@@ -40,6 +40,51 @@ pub enum DuplicateError {
     ColumnName,
 }
 
+/// Which of MySQL's JSON errors an [`Error::Json`] is; each has its own code,
+/// and a client may branch on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JsonError {
+    /// Text that is not JSON. `ER_INVALID_JSON_TEXT_IN_PARAM` (3141).
+    Text,
+    /// Not a JSON path. `ER_INVALID_JSON_PATH` (3143).
+    Path,
+    /// A value that is neither JSON nor a string where a document is wanted.
+    /// `ER_INVALID_TYPE_FOR_JSON` (3146).
+    Type,
+    /// `JSON_SEARCH`'s second argument is not `one` or `all`.
+    /// `ER_JSON_BAD_ONE_OR_ALL_ARG` (3154).
+    OneOrAll,
+    /// An object member named NULL (`JSON_OBJECTAGG`).
+    /// `ER_JSON_DOCUMENT_NULL_KEY` (3158).
+    NullKey,
+    /// `JSON_ARRAY_INSERT` at a path not ending in an array index.
+    /// `ER_INVALID_JSON_PATH_ARRAY_CELL` (3165).
+    ArrayCell,
+}
+
+impl JsonError {
+    /// MySQL's error code.
+    pub fn code(self) -> u16 {
+        match self {
+            JsonError::Text => 3141,
+            JsonError::Path => 3143,
+            JsonError::Type => 3146,
+            JsonError::OneOrAll => 3154,
+            JsonError::NullKey => 3158,
+            JsonError::ArrayCell => 3165,
+        }
+    }
+
+    /// MySQL's SQLSTATE: a bad document is a data exception, a bad path or
+    /// argument a syntax error.
+    pub fn sqlstate(self) -> &'static [u8; 5] {
+        match self {
+            JsonError::Text | JsonError::Type | JsonError::NullKey => b"22032",
+            JsonError::Path | JsonError::OneOrAll | JsonError::ArrayCell => b"42000",
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("syntax error: {0}")]
@@ -86,6 +131,10 @@ pub enum Error {
     /// 't.PRIMARY'`, `Duplicate column name 'a'`), with no prefix of ours.
     #[error("{1}")]
     Duplicate(DuplicateError, String),
+
+    /// One of MySQL's JSON errors; the message is MySQL's whole text.
+    #[error("{1}")]
+    Json(JsonError, String),
 
     /// A child row whose reference has no parent. MySQL 1452
     /// (`ER_NO_REFERENCED_ROW_2`), with its text.
@@ -296,6 +345,7 @@ impl Error {
     pub fn mysql_code(&self) -> u16 {
         match self {
             Error::Parse(_) => 1064,
+            Error::Json(kind, _) => kind.code(),
             Error::Catalog(kind, _) => match kind {
                 CatalogError::Missing => 1146,       // ER_NO_SUCH_TABLE
                 CatalogError::Exists => 1050,        // ER_TABLE_EXISTS_ERROR
@@ -378,6 +428,7 @@ impl Error {
             | Error::ReferencedRow(_)
             | Error::NotNull(_) => b"23000",
             Error::DataTruncated(..) => b"01000",
+            Error::Json(kind, _) => kind.sqlstate(),
             Error::InvalidNull => b"22004",
             Error::IncorrectValue(_) => b"22007",
             Error::ReadOnlyTransaction => b"25006",

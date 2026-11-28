@@ -83,6 +83,13 @@ pub enum AggFunc {
     /// Exact percentile (`percentile_cont` semantics) of the group's numeric
     /// values; the fraction 0..1 lives in [`AggSpec::percentile`].
     Percentile,
+    /// `JSON_ARRAYAGG(x)`: the group's values, NULL among them, as a JSON
+    /// array.
+    JsonArrayAgg,
+    /// `JSON_OBJECTAGG(k, v)`: a JSON object of the group's keys (`arg_col`)
+    /// and values ([`AggSpec::value_col`]); a key seen twice keeps its last
+    /// value.
+    JsonObjectAgg,
 }
 
 /// One aggregate to compute: function, optional argument column, DISTINCT.
@@ -109,6 +116,8 @@ pub struct AggSpec {
     /// keep scan order. The keys are collected per value and applied at `finish`,
     /// so the result is well-defined even when partial aggregates are merged.
     pub order: Vec<(usize, bool)>,
+    /// `JSON_OBJECTAGG(k, v)`: the column of `v` (`arg_col` is `k`).
+    pub value_col: Option<usize>,
 }
 
 #[derive(Clone)]
@@ -131,6 +140,11 @@ struct Acc {
     facet: HashMap<String, i64>,
     /// Numeric values collected for `PERCENTILE`/`MEDIAN`.
     pvals: Vec<f64>,
+    /// `JSON_ARRAYAGG`'s values, `JSON_OBJECTAGG`'s members.
+    json_items: Vec<elyra_core::json::Json>,
+    json_members: Vec<(String, elyra_core::json::Json)>,
+    /// `JSON_OBJECTAGG` met a NULL key, which MySQL refuses (3158).
+    json_null_key: bool,
     /// Exact decimal running sum (unscaled) and its scale.
     dsum: i128,
     dscale: u8,
@@ -153,6 +167,9 @@ impl Acc {
             concat: Vec::new(),
             facet: HashMap::new(),
             pvals: Vec::new(),
+            json_items: Vec::new(),
+            json_members: Vec::new(),
+            json_null_key: false,
             dsum: 0,
             dscale: 0,
             has_decimal: false,
@@ -323,6 +340,14 @@ impl GroupAggregator {
             .collect()
     }
 
+    /// Whether a `JSON_OBJECTAGG` met a NULL key, which MySQL refuses with
+    /// 3158; the caller turns this into that error before finalising.
+    pub fn json_null_key(&self) -> bool {
+        self.groups
+            .values()
+            .any(|(_, accs)| accs.iter().any(|a| a.json_null_key))
+    }
+
     /// Results for an aggregate over zero rows (e.g. `COUNT(*)` -> 0).
     pub fn empty_result(&self) -> Vec<Value> {
         self.aggs.iter().map(|s| finish(&Acc::new(), s)).collect()
@@ -455,6 +480,26 @@ fn update(acc: &mut Acc, spec: &AggSpec, val: Option<Value>, row: &[Value]) {
                 }
             }
         }
+        AggFunc::JsonArrayAgg => {
+            if let Some(v) = val {
+                acc.json_items.push(elyra_core::json::Json::from_value(&v));
+            }
+        }
+        AggFunc::JsonObjectAgg => {
+            let key = val.unwrap_or(Value::Null);
+            if key.is_null() {
+                acc.json_null_key = true;
+                return;
+            }
+            let value = spec
+                .value_col
+                .and_then(|c| row.get(c))
+                .unwrap_or(&Value::Null);
+            acc.json_members.push((
+                key.to_wire_string().unwrap_or_default(),
+                elyra_core::json::Json::from_value(value),
+            ));
+        }
         AggFunc::Facet => {
             if let Some(v) = val {
                 if !v.is_null() {
@@ -546,6 +591,9 @@ fn merge_acc(a: &mut Acc, b: Acc, spec: &AggSpec) {
         *a.facet.entry(k).or_insert(0) += c;
     }
     a.pvals.extend(b.pvals);
+    a.json_items.extend(b.json_items);
+    a.json_members.extend(b.json_members);
+    a.json_null_key |= b.json_null_key;
     for d in b.distinct {
         a.distinct.insert(d);
     }
@@ -570,6 +618,20 @@ fn merge_acc(a: &mut Acc, b: Acc, spec: &AggSpec) {
 
 fn finish(acc: &Acc, spec: &AggSpec) -> Value {
     match spec.func {
+        AggFunc::JsonArrayAgg => {
+            if acc.json_items.is_empty() {
+                Value::Null
+            } else {
+                Value::Json(elyra_core::json::Json::Arr(acc.json_items.clone()).to_json_string())
+            }
+        }
+        AggFunc::JsonObjectAgg => {
+            if acc.json_members.is_empty() {
+                Value::Null
+            } else {
+                Value::Json(elyra_core::json::Json::Obj(acc.json_members.clone()).to_json_string())
+            }
+        }
         AggFunc::GroupConcat => {
             if acc.concat.is_empty() {
                 Value::Null
@@ -612,13 +674,13 @@ fn finish(acc: &Acc, spec: &AggSpec) -> Value {
             if let Some(top) = spec.facet_top {
                 pairs.truncate(top);
             }
-            let obj = elyra_core::json::Json::Obj(
-                pairs
-                    .into_iter()
-                    .map(|(k, c)| (k.clone(), elyra_core::json::Json::Num(c.to_string())))
-                    .collect(),
-            );
-            Value::Json(obj.to_json_string())
+            // Written in that order, not MySQL's key order: the order is the
+            // point of a facet.
+            let pairs: Vec<(String, elyra_core::json::Json)> = pairs
+                .into_iter()
+                .map(|(k, c)| (k.clone(), elyra_core::json::Json::Num(c.to_string())))
+                .collect();
+            Value::Json(elyra_core::json::object_in_order(&pairs))
         }
         AggFunc::Percentile => {
             if acc.pvals.is_empty() {

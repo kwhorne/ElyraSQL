@@ -143,6 +143,20 @@ FROM docs;
 | `JSON_TYPE(val)` | `OBJECT`/`ARRAY`/`STRING`/`INTEGER`/`DOUBLE`/`BOOLEAN`/`NULL` |
 | `JSON_VALID(str)` | Whether a string parses as JSON |
 | `JSON_QUOTE(str)` | Wrap a string as a JSON string literal |
+| `JSON_DEPTH(doc)` | Nesting depth (1 for a scalar or an empty array/object) |
+| `JSON_PRETTY(doc)` | The document indented, one member per line |
+| `JSON_MERGE_PATCH(doc, doc, ...)` | RFC 7396 merge: a `null` member removes the key |
+| `JSON_MERGE_PRESERVE(doc, doc, ...)` | Merge keeping every value (`JSON_MERGE` is the old name) |
+| `JSON_ARRAY_APPEND(doc, path, val, ...)` | Append to the array at each path |
+| `JSON_ARRAY_INSERT(doc, path, val, ...)` | Insert at an array position (`$.a[0]`) |
+| `JSON_OVERLAPS(doc, doc)` | Whether two documents share an element, member or value |
+| `JSON_SEARCH(doc, 'one'\|'all', pattern[, escape[, path, ...]])` | Paths to the strings matching a `LIKE` pattern (case-sensitive) |
+| `CAST(x AS JSON)` | Text read as JSON; any other value as the JSON scalar it is |
+
+The aggregates `JSON_ARRAYAGG(x)` and `JSON_OBJECTAGG(key, value)` collect a
+group into a JSON array or object (see [Aggregation](aggregation.md#json_arrayagg-and-json_objectagg)).
+Errors carry MySQL's JSON error codes (3141 invalid JSON text, 3143 invalid
+path, 3146 a value that is not JSON, 3154, 3158, 3165).
 
 ```sql
 SELECT JSON_SET('{"a":1}', '$.a', 10, '$.b', 2);   -- {"a": 10, "b": 2}

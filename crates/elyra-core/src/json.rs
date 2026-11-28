@@ -211,6 +211,10 @@ impl Json {
             },
             Value::Text(s) => Json::Str(s.clone()),
             Value::Json(s) => parse(s).unwrap_or_else(|| Json::Str(s.clone())),
+            // A DATETIME or TIME always with its six fractional digits, as in
+            // MySQL: `JSON_ARRAY(NOW())` is `["2024-01-02 03:04:05.000000"]`.
+            Value::DateTime(t) => Json::Str(with_micros(crate::datetime::format_datetime(*t))),
+            Value::Time(t) => Json::Str(with_micros(crate::datetime::format_time(*t))),
             other => Json::Str(other.to_wire_string().unwrap_or_default()),
         }
     }
@@ -241,6 +245,394 @@ impl Json {
         }
         remove_recurse(self, &steps)
     }
+
+    /// `JSON_DEPTH`: 1 for a scalar or an empty array or object, else one more
+    /// than its deepest member.
+    pub fn depth(&self) -> usize {
+        let members: Box<dyn Iterator<Item = &Json>> = match self {
+            Json::Arr(items) => Box::new(items.iter()),
+            Json::Obj(pairs) => Box::new(pairs.iter().map(|(_, v)| v)),
+            _ => return 1,
+        };
+        1 + members.map(Json::depth).max().unwrap_or(0)
+    }
+
+    /// `JSON_PRETTY`: each member on its own line, indented two spaces a
+    /// level; an empty array or object stays `[]` or `{}`.
+    pub fn to_pretty_string(&self) -> String {
+        let mut out = String::new();
+        self.write_pretty(&mut out, 0);
+        out
+    }
+
+    fn write_pretty(&self, out: &mut String, level: usize) {
+        let indent = |out: &mut String, level: usize| {
+            out.push('\n');
+            out.extend(std::iter::repeat_n("  ", level));
+        };
+        match self {
+            Json::Arr(items) if !items.is_empty() => {
+                out.push('[');
+                for (i, v) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    indent(out, level + 1);
+                    v.write_pretty(out, level + 1);
+                }
+                indent(out, level);
+                out.push(']');
+            }
+            Json::Obj(pairs) if !pairs.is_empty() => {
+                out.push('{');
+                for (i, (k, v)) in mysql_key_order(pairs).into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    indent(out, level + 1);
+                    write_quoted(k, out);
+                    out.push_str(": ");
+                    v.write_pretty(out, level + 1);
+                }
+                indent(out, level);
+                out.push('}');
+            }
+            other => other.write(out),
+        }
+    }
+
+    /// `JSON_MERGE_PATCH` of two documents (RFC 7396): an object patch merges
+    /// into an object, member by member, a `null` member removing the key;
+    /// any other patch replaces the document.
+    pub fn merge_patch(self, patch: Json) -> Json {
+        let Json::Obj(patch) = patch else {
+            return patch;
+        };
+        let mut target = match self {
+            Json::Obj(pairs) => into_member_map(pairs),
+            _ => std::collections::BTreeMap::new(),
+        };
+        for (k, v) in into_member_map(patch) {
+            if v == Json::Null {
+                target.remove(&k);
+            } else {
+                let merged = target.remove(&k).unwrap_or(Json::Null).merge_patch(v);
+                target.insert(k, merged);
+            }
+        }
+        Json::Obj(target.into_iter().collect())
+    }
+
+    /// `JSON_MERGE_PRESERVE` of two documents: two objects merge, a key in
+    /// both merging its two values; anything else becomes one array of both,
+    /// a value that is not an array taken as an array of itself.
+    pub fn merge_preserve(self, other: Json) -> Json {
+        match (self, other) {
+            (Json::Obj(a), Json::Obj(b)) => {
+                let mut merged = into_member_map(a);
+                for (k, v) in into_member_map(b) {
+                    let value = match merged.remove(&k) {
+                        Some(existing) => existing.merge_preserve(v),
+                        None => v,
+                    };
+                    merged.insert(k, value);
+                }
+                Json::Obj(merged.into_iter().collect())
+            }
+            (a, b) => {
+                let mut items = match a {
+                    Json::Arr(items) => items,
+                    other => vec![other],
+                };
+                match b {
+                    Json::Arr(more) => items.extend(more),
+                    other => items.push(other),
+                }
+                Json::Arr(items)
+            }
+        }
+    }
+
+    /// `JSON_ARRAY_APPEND` at `path`: append `val` to the array there, or make
+    /// the value there an array of itself and `val`. A path to nothing changes
+    /// nothing. `Err` if `path` is not a JSON path.
+    pub fn array_append(&mut self, path: &str, val: Json) -> Result<(), PathError> {
+        let steps = parse_path(path).ok_or(PathError::Invalid)?;
+        if let Some(target) = at_path_mut(self, &steps) {
+            match target {
+                Json::Arr(items) => items.push(val),
+                other => {
+                    let old = std::mem::replace(other, Json::Null);
+                    *other = Json::Arr(vec![old, val]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `JSON_ARRAY_INSERT` at `path`, which must end in an array index:
+    /// insert `val` there, or at the end when the index is past it. A path
+    /// whose parent is not an array changes nothing.
+    pub fn array_insert(&mut self, path: &str, val: Json) -> Result<(), PathError> {
+        let mut steps = parse_path(path).ok_or(PathError::Invalid)?;
+        let Some(Step::Index(at)) = steps.pop() else {
+            return Err(PathError::NotArrayCell);
+        };
+        if let Some(Json::Arr(items)) = at_path_mut(self, &steps) {
+            items.insert(at.min(items.len()), val);
+        }
+        Ok(())
+    }
+
+    /// `JSON_OVERLAPS`: two arrays share an element, two objects share a
+    /// key with the same value, or two scalars are equal; a value that is not
+    /// an array, beside an array, is taken as an array of itself.
+    pub fn overlaps(&self, other: &Json) -> bool {
+        match (self, other) {
+            (Json::Arr(a), Json::Arr(b)) => a.iter().any(|x| b.iter().any(|y| x.same_value(y))),
+            (Json::Arr(a), b) | (b, Json::Arr(a)) => a.iter().any(|x| x.same_value(b)),
+            (Json::Obj(a), Json::Obj(b)) => {
+                let b = mysql_key_order(b);
+                mysql_key_order(a).into_iter().any(|(k, v)| {
+                    b.binary_search_by(|(bk, _)| mysql_key_cmp(bk, k))
+                        .is_ok_and(|i| b[i].1.same_value(v))
+                })
+            }
+            (a, b) => a.same_value(b),
+        }
+    }
+
+    /// Equal as MySQL compares two JSON values: numbers by value, arrays
+    /// element by element, objects key by key.
+    pub fn same_value(&self, other: &Json) -> bool {
+        match (self, other) {
+            (Json::Arr(a), Json::Arr(b)) => {
+                a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.same_value(y))
+            }
+            (Json::Obj(a), Json::Obj(b)) => {
+                let (a, b) = (mysql_key_order(a), mysql_key_order(b));
+                a.len() == b.len()
+                    && a.iter()
+                        .zip(&b)
+                        .all(|(x, y)| x.0 == y.0 && x.1.same_value(&y.1))
+            }
+            (a, b) => a.same_scalar(b),
+        }
+    }
+
+    /// `JSON_SEARCH`: the paths to the strings in the document that match the
+    /// `LIKE` pattern `pattern` (case-sensitive, `escape` its escape
+    /// character), in document order; only the first with `all` false. With
+    /// `within`, only below those paths. `Err` if one is not a JSON path.
+    pub fn search(
+        &self,
+        all: bool,
+        pattern: &str,
+        escape: char,
+        within: &[String],
+    ) -> Result<Vec<String>, PathError> {
+        let pattern: Vec<char> = pattern.chars().collect();
+        let mut found = Vec::new();
+        let roots: Vec<(String, &Json)> = if within.is_empty() {
+            vec![("$".to_string(), self)]
+        } else {
+            let mut roots = Vec::new();
+            for path in within {
+                let steps = parse_path(path).ok_or(PathError::Invalid)?;
+                if let Some(at) = at_path(self, &steps) {
+                    roots.push((render_path(&steps), at));
+                }
+            }
+            roots
+        };
+        for (path, at) in roots {
+            search_into(at, &mut path.clone(), &pattern, escape, all, &mut found);
+            if !all && !found.is_empty() {
+                break;
+            }
+        }
+        // Two overlapping `within` paths find a string once.
+        let mut seen = std::collections::HashSet::new();
+        found.retain(|p| seen.insert(p.clone()));
+        Ok(found)
+    }
+}
+
+/// Why a JSON path argument was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathError {
+    /// Not a JSON path at all (MySQL's 3143).
+    Invalid,
+    /// `JSON_ARRAY_INSERT` needs a path ending in an array index (MySQL's 3165).
+    NotArrayCell,
+}
+
+/// Whether `path` is a JSON path this module navigates (`$`, `.key`,
+/// `."key"`, `[n]`).
+pub fn is_path(path: &str) -> bool {
+    parse_path(path).is_some()
+}
+
+/// An object's members by key, a duplicated key keeping its last value.
+fn into_member_map(pairs: Vec<(String, Json)>) -> std::collections::BTreeMap<String, Json> {
+    pairs.into_iter().collect()
+}
+
+fn at_path<'a>(mut cur: &'a Json, steps: &[Step]) -> Option<&'a Json> {
+    for step in steps {
+        cur = match (cur, step) {
+            (Json::Obj(pairs), Step::Key(k)) => &pairs.iter().rev().find(|(kk, _)| kk == k)?.1,
+            (Json::Arr(items), Step::Index(i)) => items.get(*i)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+fn at_path_mut<'a>(mut cur: &'a mut Json, steps: &[Step]) -> Option<&'a mut Json> {
+    for step in steps {
+        cur = match (cur, step) {
+            (Json::Obj(pairs), Step::Key(k)) => {
+                &mut pairs.iter_mut().rev().find(|(kk, _)| kk == k)?.1
+            }
+            (Json::Arr(items), Step::Index(i)) => items.get_mut(*i)?,
+            _ => return None,
+        };
+    }
+    Some(cur)
+}
+
+/// A path as MySQL writes one: `$`, then `.key` (`."key"` when the key is
+/// not an identifier) and `[n]`.
+fn render_path(steps: &[Step]) -> String {
+    let mut out = String::from("$");
+    for step in steps {
+        match step {
+            Step::Key(k) => push_key_step(&mut out, k),
+            Step::Index(i) => out.push_str(&format!("[{i}]")),
+        }
+    }
+    out
+}
+
+fn push_key_step(out: &mut String, key: &str) {
+    out.push('.');
+    let mut chars = key.chars();
+    let identifier = chars
+        .next()
+        .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '$')
+        && chars.all(|c| c.is_alphanumeric() || c == '_' || c == '$');
+    if identifier {
+        out.push_str(key);
+    } else {
+        write_quoted(key, out);
+    }
+}
+
+fn search_into(
+    at: &Json,
+    path: &mut String,
+    pattern: &[char],
+    escape: char,
+    all: bool,
+    found: &mut Vec<String>,
+) {
+    if !all && !found.is_empty() {
+        return;
+    }
+    match at {
+        Json::Str(s) => {
+            if like(&s.chars().collect::<Vec<_>>(), pattern, escape) {
+                found.push(path.clone());
+            }
+        }
+        Json::Arr(items) => {
+            for (i, v) in items.iter().enumerate() {
+                let len = path.len();
+                path.push_str(&format!("[{i}]"));
+                search_into(v, path, pattern, escape, all, found);
+                path.truncate(len);
+            }
+        }
+        Json::Obj(pairs) => {
+            for (k, v) in mysql_key_order(pairs) {
+                let len = path.len();
+                push_key_step(path, k);
+                search_into(v, path, pattern, escape, all, found);
+                path.truncate(len);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// SQL `LIKE`, case-sensitive: `%` any run of characters, `_` one, `escape`
+/// making the next character literal.
+fn like(text: &[char], pattern: &[char], escape: char) -> bool {
+    // Iterative, with one backtrack point for the last `%`: linear in the
+    // common case, never exponential.
+    let (mut t, mut p) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        if p < pattern.len() {
+            match pattern[p] {
+                '%' => {
+                    p += 1;
+                    star = Some((p, t));
+                    continue;
+                }
+                '_' => {
+                    p += 1;
+                    t += 1;
+                    continue;
+                }
+                c => {
+                    let (lit, width) = if c == escape && p + 1 < pattern.len() {
+                        (pattern[p + 1], 2)
+                    } else {
+                        (c, 1)
+                    };
+                    if lit == text[t] {
+                        p += width;
+                        t += 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        match star {
+            Some((sp, st)) => {
+                p = sp;
+                t = st + 1;
+                star = Some((sp, st + 1));
+            }
+            None => return false,
+        }
+    }
+    pattern[p..].iter().all(|c| *c == '%')
+}
+
+/// Write `pairs` as a JSON object in the order given, not MySQL's key order
+/// -- for a result whose order means something, as `FACET`'s counts.
+pub fn object_in_order(pairs: &[(String, Json)]) -> String {
+    let mut out = String::from("{");
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        write_quoted(k, &mut out);
+        out.push_str(": ");
+        v.write(&mut out);
+    }
+    out.push('}');
+    out
+}
+
+fn with_micros(mut text: String) -> String {
+    if !text.contains('.') {
+        text.push_str(".000000");
+    }
+    text
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -822,6 +1214,237 @@ mod tests {
         ] {
             assert_eq!(canonical_number(text), mysql, "{text}");
         }
+    }
+
+    // The expected values in the tests below are MySQL 8.4's.
+
+    #[test]
+    fn depth_and_pretty() {
+        let depth = |t: &str| parse(t).unwrap().depth();
+        assert_eq!(depth("[]"), 1);
+        assert_eq!(depth("1"), 1);
+        assert_eq!(depth("{}"), 1);
+        assert_eq!(depth(r#"[1,[2,{"a":[]}]]"#), 4);
+        assert_eq!(depth(r#"{"a":{"b":1}}"#), 3);
+        let pretty = |t: &str| parse(t).unwrap().to_pretty_string();
+        assert_eq!(
+            pretty(r#"[1,{"a":2,"b":[]},{}]"#),
+            "[\n  1,\n  {\n    \"a\": 2,\n    \"b\": []\n  },\n  {}\n]"
+        );
+        assert_eq!(
+            pretty(r#"{"b":{"x":[1,2]},"a":"s"}"#),
+            "{\n  \"a\": \"s\",\n  \"b\": {\n    \"x\": [\n      1,\n      2\n    ]\n  }\n}"
+        );
+        assert_eq!(pretty("1"), "1");
+        assert_eq!(pretty("[]"), "[]");
+    }
+
+    #[test]
+    fn merge_patch_and_preserve() {
+        let patch = |a: &str, b: &str| {
+            parse(a)
+                .unwrap()
+                .merge_patch(parse(b).unwrap())
+                .to_json_string()
+        };
+        assert_eq!(
+            patch(r#"{"a":1,"b":2}"#, r#"{"b":null,"c":[1]}"#),
+            r#"{"a": 1, "c": [1]}"#
+        );
+        assert_eq!(patch("[1,2]", "[3]"), "[3]");
+        assert_eq!(
+            patch(r#"{"a":{"x":1}}"#, r#"{"a":{"y":2}}"#),
+            r#"{"a": {"x": 1, "y": 2}}"#
+        );
+        assert_eq!(patch("1", r#"{"a":1}"#), r#"{"a": 1}"#);
+        assert_eq!(patch(r#"{"a":1}"#, "2"), "2");
+        assert_eq!(
+            patch(r#"{"a":{"b":{"c":1}}}"#, r#"{"a":{"b":{"c":null,"d":[]}}}"#),
+            r#"{"a": {"b": {"d": []}}}"#
+        );
+        let preserve = |a: &str, b: &str| {
+            parse(a)
+                .unwrap()
+                .merge_preserve(parse(b).unwrap())
+                .to_json_string()
+        };
+        assert_eq!(
+            preserve(r#"{"a":1}"#, r#"{"a":2,"b":3}"#),
+            r#"{"a": [1, 2], "b": 3}"#
+        );
+        assert_eq!(preserve("[1,2]", "[3]"), "[1, 2, 3]");
+        assert_eq!(preserve("1", "2"), "[1, 2]");
+        assert_eq!(preserve("[1]", r#"{"a":1}"#), r#"[1, {"a": 1}]"#);
+        assert_eq!(preserve(r#"{"a":1}"#, "[1]"), r#"[{"a": 1}, 1]"#);
+        assert_eq!(
+            preserve(r#"{"a":[1]}"#, r#"{"a":{"b":1}}"#),
+            r#"{"a": [1, {"b": 1}]}"#
+        );
+    }
+
+    #[test]
+    fn array_append_and_insert() {
+        let append = |t: &str, path: &str, v: &str| {
+            let mut doc = parse(t).unwrap();
+            doc.array_append(path, parse(v).unwrap())
+                .map(|()| doc.to_json_string())
+        };
+        assert_eq!(append("[1,[2]]", "$", "3").unwrap(), "[1, [2], 3]");
+        assert_eq!(append("[1,[2]]", "$[1]", "3").unwrap(), "[1, [2, 3]]");
+        assert_eq!(
+            append(r#"{"a":1}"#, "$.a", "2").unwrap(),
+            r#"{"a": [1, 2]}"#
+        );
+        assert_eq!(append(r#"{"a":1}"#, "$", "2").unwrap(), r#"[{"a": 1}, 2]"#);
+        assert_eq!(append(r#"{"a":1}"#, "$.b", "2").unwrap(), r#"{"a": 1}"#);
+        assert_eq!(append("[1]", "x", "2"), Err(PathError::Invalid));
+        let insert = |t: &str, path: &str, v: &str| {
+            let mut doc = parse(t).unwrap();
+            doc.array_insert(path, parse(v).unwrap())
+                .map(|()| doc.to_json_string())
+        };
+        assert_eq!(
+            insert("[1,2,3]", "$[1]", r#""x""#).unwrap(),
+            r#"[1, "x", 2, 3]"#
+        );
+        assert_eq!(
+            insert("[1,2,3]", "$[9]", r#""x""#).unwrap(),
+            r#"[1, 2, 3, "x"]"#
+        );
+        assert_eq!(
+            insert("[1,[2,3]]", "$[1][0]", r#""x""#).unwrap(),
+            r#"[1, ["x", 2, 3]]"#
+        );
+        assert_eq!(insert(r#"{"a":1}"#, "$.a[0]", "2").unwrap(), r#"{"a": 1}"#);
+        assert_eq!(insert("[1]", "$", "2"), Err(PathError::NotArrayCell));
+        assert_eq!(insert("[1]", "$.a", "2"), Err(PathError::NotArrayCell));
+    }
+
+    #[test]
+    fn overlaps() {
+        let o = |a: &str, b: &str| parse(a).unwrap().overlaps(&parse(b).unwrap());
+        assert!(o("[1,3,5]", "[2,5]"));
+        assert!(!o("[1,3]", "[2,4]"));
+        assert!(o(r#"{"a":1,"b":2}"#, r#"{"b":2}"#));
+        assert!(!o(r#"{"a":1}"#, r#"{"a":2}"#));
+        assert!(o("5", "5"));
+        assert!(o("[5]", "5"));
+        assert!(!o("[[1]]", "[1]"));
+        assert!(o("[1.0]", "1"));
+        assert!(!o(r#"{"a":1}"#, "[1]"));
+    }
+
+    #[test]
+    fn search() {
+        let search = |t: &str, all: bool, pattern: &str, escape: char, within: &[&str]| {
+            let within: Vec<String> = within.iter().map(|p| p.to_string()).collect();
+            parse(t).unwrap().search(all, pattern, escape, &within)
+        };
+        let doc = r#"["abc",{"x":"abc"},"abd"]"#;
+        assert_eq!(search(doc, false, "abc", '\\', &[]).unwrap(), ["$[0]"]);
+        assert_eq!(
+            search(doc, true, "abc", '\\', &[]).unwrap(),
+            ["$[0]", "$[1].x"]
+        );
+        assert_eq!(
+            search(doc, true, "ab%", '\\', &[]).unwrap(),
+            ["$[0]", "$[1].x", "$[2]"]
+        );
+        assert_eq!(
+            search(doc, true, "ab_", '\\', &[]).unwrap(),
+            ["$[0]", "$[1].x", "$[2]"]
+        );
+        assert!(search(doc, true, "zz", '\\', &[]).unwrap().is_empty());
+        assert_eq!(
+            search(doc, true, "abc", '\\', &["$[1]"]).unwrap(),
+            ["$[1].x"]
+        );
+        let doc = r#"{"a":"x%y","b":"xzy"}"#;
+        assert_eq!(search(doc, true, r"x\%y", '\\', &[]).unwrap(), ["$.a"]);
+        assert_eq!(search(doc, true, "x|%y", '|', &[]).unwrap(), ["$.a"]);
+        // Case-sensitive; only strings; keys in MySQL's order.
+        assert!(search(r#"{"a":"ABC"}"#, false, "abc", '\\', &[])
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            search(r#"[1,"1"]"#, true, "1", '\\', &[]).unwrap(),
+            ["$[1]"]
+        );
+        assert_eq!(
+            search(r#"{"b":"x","a":"x"}"#, true, "x", '\\', &[]).unwrap(),
+            ["$.a", "$.b"]
+        );
+        // A key that is not an identifier is quoted.
+        assert_eq!(
+            search(
+                r#"{"a b":"x","1":"x","_c":"x","$d":"x","é":"x"}"#,
+                true,
+                "x",
+                '\\',
+                &[]
+            )
+            .unwrap(),
+            [r#"$."1""#, "$.$d", "$._c", "$.é", r#"$."a b""#]
+        );
+        // Overlapping paths find a string once.
+        assert_eq!(
+            search(r#"[["x"],["x"]]"#, true, "x", '\\', &["$[0]", "$[0]"]).unwrap(),
+            ["$[0][0]"]
+        );
+        assert_eq!(
+            search("[]", true, "x", '\\', &["x"]),
+            Err(PathError::Invalid)
+        );
+    }
+
+    #[test]
+    fn like_matches_as_sql_like() {
+        let m = |t: &str, p: &str| {
+            like(
+                &t.chars().collect::<Vec<_>>(),
+                &p.chars().collect::<Vec<_>>(),
+                '\\',
+            )
+        };
+        assert!(m("abc", "%%c"));
+        assert!(m("abc", "a%b%c%"));
+        assert!(m("ac", "a%c"));
+        assert!(!m("ac", "a_c"));
+        assert!(m("", "%"));
+        assert!(!m("", "_"));
+        assert!(m("a%", r"a\%"));
+        assert!(!m("ab", r"a\%"));
+        assert!(m("æøå", "_ø_"));
+        // Many `%`s over a long text stay quick (no exponential backtracking).
+        let text = "a".repeat(10_000);
+        assert!(!m(&text, &format!("{}b", "%a".repeat(50))));
+    }
+
+    #[test]
+    fn dates_and_times_carry_six_fractional_digits() {
+        use crate::value::Value;
+        let dt = crate::datetime::parse_datetime("2024-01-02 03:04:05").unwrap();
+        assert_eq!(
+            Json::from_value(&Value::DateTime(dt)).to_json_string(),
+            r#""2024-01-02 03:04:05.000000""#
+        );
+        assert_eq!(
+            Json::from_value(&Value::DateTime(dt + 500_000)).to_json_string(),
+            r#""2024-01-02 03:04:05.500000""#
+        );
+        assert_eq!(
+            Json::from_value(&Value::Time(3_600_000_000)).to_json_string(),
+            r#""01:00:00.000000""#
+        );
+    }
+
+    #[test]
+    fn object_in_order_keeps_the_given_order() {
+        let pairs = vec![
+            ("web".to_string(), Json::Num("5".into())),
+            ("db".to_string(), Json::Num("1".into())),
+        ];
+        assert_eq!(object_in_order(&pairs), r#"{"web": 5, "db": 1}"#);
     }
 
     #[test]

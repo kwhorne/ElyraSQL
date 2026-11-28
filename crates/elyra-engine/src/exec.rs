@@ -18726,6 +18726,8 @@ fn collect_agg_exprs(e: &Expr, out: &mut Vec<Expr>) {
                     | "bit_or"
                     | "bit_and"
                     | "bit_xor"
+                    | "json_arrayagg"
+                    | "json_objectagg"
             ) {
                 out.push(e.clone());
             }
@@ -19871,7 +19873,7 @@ fn compute_partition(
                 };
             }
         }
-        "sum" | "count" | "avg" | "min" | "max" => {
+        "sum" | "count" | "avg" | "min" | "max" | "json_arrayagg" => {
             let count_star = name == "count" && args.is_empty();
             let arg0 = args.first().copied();
             let n = idxs.len();
@@ -20865,6 +20867,15 @@ fn agg_over(name: &str, vals: &[Value], count_star: usize) -> Value {
             .max_by(|a, b| a.total_cmp(b))
             .cloned()
             .unwrap_or(Value::Null),
+        // NULLs included, as the aggregate keeps them; no rows is NULL.
+        "json_arrayagg" if !vals.is_empty() => Value::Json(
+            elyra_core::json::Json::Arr(
+                vals.iter()
+                    .map(elyra_core::json::Json::from_value)
+                    .collect(),
+            )
+            .to_json_string(),
+        ),
         _ => {
             let _ = count_star;
             Value::Null
@@ -21356,6 +21367,8 @@ fn aggregate_function(name: &str) -> bool {
             | "percentile"
             | "quantile"
             | "median"
+            | "json_arrayagg"
+            | "json_objectagg"
     )
 }
 
@@ -21376,6 +21389,7 @@ fn window_function(name: &str) -> bool {
             | "first_value"
             | "last_value"
             | "nth_value"
+            | "json_arrayagg"
     )
 }
 
@@ -21383,9 +21397,8 @@ fn validate_window_function_arity(name: &str, arity: usize) -> Result<()> {
     let valid = match name {
         "row_number" | "rank" | "dense_rank" => arity == 0,
         "lag" | "lead" => (1..=3).contains(&arity),
-        "sum" | "count" | "avg" | "min" | "max" | "ntile" | "first_value" | "last_value" => {
-            arity == 1
-        }
+        "sum" | "count" | "avg" | "min" | "max" | "ntile" | "first_value" | "last_value"
+        | "json_arrayagg" => arity == 1,
         "nth_value" => arity == 2,
         _ => {
             return Err(Error::Unsupported(format!(
