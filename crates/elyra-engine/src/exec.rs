@@ -18730,14 +18730,59 @@ fn collect_agg_exprs(e: &Expr, out: &mut Vec<Expr>) {
                     | "json_objectagg"
             ) {
                 out.push(e.clone());
+            } else if let sqlparser::ast::FunctionArguments::List(list) = &f.args {
+                // `HAVING ABS(SUM(x)) > 2`: the aggregate sits inside an
+                // ordinary function call and still has to be computed.
+                for arg in &list.args {
+                    if let sqlparser::ast::FunctionArg::Unnamed(
+                        sqlparser::ast::FunctionArgExpr::Expr(a),
+                    ) = arg
+                    {
+                        collect_agg_exprs(a, out);
+                    }
+                }
             }
         }
         Expr::BinaryOp { left, right, .. } => {
             collect_agg_exprs(left, out);
             collect_agg_exprs(right, out);
         }
-        Expr::Nested(x) | Expr::Collate { expr: x, .. } | Expr::UnaryOp { expr: x, .. } => {
-            collect_agg_exprs(x, out)
+        Expr::Nested(x)
+        | Expr::Collate { expr: x, .. }
+        | Expr::UnaryOp { expr: x, .. }
+        | Expr::IsNull(x)
+        | Expr::IsNotNull(x)
+        | Expr::Cast { expr: x, .. }
+        | Expr::InSubquery { expr: x, .. } => collect_agg_exprs(x, out),
+        Expr::Between {
+            expr, low, high, ..
+        } => {
+            collect_agg_exprs(expr, out);
+            collect_agg_exprs(low, out);
+            collect_agg_exprs(high, out);
+        }
+        Expr::InList { expr, list, .. } => {
+            collect_agg_exprs(expr, out);
+            for item in list {
+                collect_agg_exprs(item, out);
+            }
+        }
+        Expr::Like { expr, pattern, .. } => {
+            collect_agg_exprs(expr, out);
+            collect_agg_exprs(pattern, out);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            for x in operand.iter().chain(else_result.iter()) {
+                collect_agg_exprs(x, out);
+            }
+            for x in conditions.iter().chain(results) {
+                collect_agg_exprs(x, out);
+            }
         }
         _ => {}
     }

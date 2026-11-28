@@ -6,6 +6,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **An aggregate inside an expression in `HAVING`.** `HAVING ABS(SUM(x)) > 2`,
+  `HAVING CASE WHEN COUNT(*) > 1 THEN MAX(x) ELSE 0 END > 1`, and an
+  aggregate under `CAST`, `BETWEEN`, `IN`, `LIKE` or `IS NULL` failed with
+  "unknown column" unless the same aggregate was also in the select list. Such
+  aggregates are now computed like any other in `HAVING`, with the same
+  results as MySQL 8.4.
+
 ## [1.13.12] - 2026-11-28
 
 The JSON functions MySQL has and ElyraSQL lacked, MySQL's JSON error codes,
