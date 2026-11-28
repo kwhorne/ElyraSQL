@@ -17,6 +17,14 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.12"
+
+    No change to the database file; a 1.13.11 database opens in 1.13.12
+    unchanged, and no configuration changes. `FACET` lists its values by
+    count again (1.13.11 listed them in JSON key order). JSON errors now
+    carry MySQL's codes (3141, 3143, 3146, ...) instead of 1366, and
+    `JSON_SET`/`JSON_REMOVE` refuse an invalid path rather than ignoring it.
+
 !!! note "Upgrading to 1.13.11"
 
     No change to the database file; a 1.13.10 database opens in 1.13.11
@@ -992,8 +1000,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.11   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.11
+docker pull ghcr.io/kwhorne/elyrasql:1.13.12   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.12
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
