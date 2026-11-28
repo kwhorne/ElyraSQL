@@ -6,6 +6,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.13] - 2026-11-29
+
+An aggregate inside an expression in `HAVING`, such as `ABS(SUM(x))`.
+
 ### Fixed
 
 - **An aggregate inside an expression in `HAVING`.** `HAVING ABS(SUM(x)) > 2`,
@@ -14,6 +18,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
   "unknown column" unless the same aggregate was also in the select list. Such
   aggregates are now computed like any other in `HAVING`, with the same
   results as MySQL 8.4.
+
+### Upgrading
+
+- No change to the database file; a 1.13.12 database opens in 1.13.13
+  unchanged.
+- No configuration changes.
 
 ## [1.13.12] - 2026-11-28
 
