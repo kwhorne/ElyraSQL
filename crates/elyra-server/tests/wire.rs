@@ -16257,6 +16257,53 @@ async fn having_without_group_by_follows_mysql() {
 }
 
 #[tokio::test]
+async fn having_finds_aggregates_inside_expressions() {
+    // An aggregate inside a function call, CASE, CAST, BETWEEN, IN, LIKE or
+    // IS NULL in HAVING used to fail with "unknown column". Measured on
+    // MySQL 8.4; rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT g, SUM(x) FROM t GROUP BY g HAVING ABS(SUM(x)) > 2 ORDER BY g", "a,-4;b,4;d,10"),
+        ("SELECT g FROM t GROUP BY g HAVING ABS(SUM(x)) > 2 ORDER BY g", "a;b;d"),
+        ("SELECT g, COUNT(*) c FROM t GROUP BY g HAVING ROUND(AVG(x)) >= 2 ORDER BY g", "b,2;d,1"),
+        ("SELECT g FROM t GROUP BY g HAVING CASE WHEN COUNT(*) > 1 THEN MAX(x) ELSE 0 END > 1 ORDER BY g", "b"),
+        ("SELECT g FROM t GROUP BY g HAVING CAST(SUM(x) AS SIGNED) BETWEEN -5 AND 3 ORDER BY g", "a;c"),
+        ("SELECT g FROM t GROUP BY g HAVING MIN(x) IS NULL OR COALESCE(MAX(x), 0) IN (1, 10) ORDER BY g", "a;d"),
+        ("SELECT g FROM t GROUP BY g HAVING GREATEST(MIN(x), 0) = 0 ORDER BY g", "a;c"),
+        ("SELECT g FROM t GROUP BY g HAVING CONCAT(g, COUNT(*)) LIKE '%2' ORDER BY g", "a;b;c"),
+        ("SELECT 1 FROM t HAVING ABS(SUM(x)) > 2", "1"),
+        ("SELECT g, ABS(SUM(x)) s FROM t GROUP BY g HAVING ABS(SUM(x)) > 2 ORDER BY g", "a,4;b,4;d,10"),
+        ("SELECT g FROM t GROUP BY g HAVING IFNULL(SUM(x) / COUNT(x), 0) > 1 ORDER BY g", "b;d"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, g VARCHAR(5), x INT)",
+        "INSERT INTO t VALUES (1,'a',-5),(2,'a',1),(3,'b',2),(4,'b',2),(5,'c',-1),(6,'c',NULL),(7,'d',10)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn arithmetic_overflow_is_1690_as_in_mysql() {
     // (query, rows as `a,b;c,d`, NULL as `NULL`; `E<code>` for an error),
     // measured on MySQL 8.4.
