@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.12] - 2026-11-28
+
+The JSON functions MySQL has and ElyraSQL lacked, MySQL's JSON error codes,
+and `FACET` in count order again.
+
 ### Added
 
 - **The JSON functions ElyraSQL lacked.** `CAST(x AS JSON)`,
@@ -28,6 +33,17 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **An error code missing from the wire's table closed the connection.**
   The table panicked on a code it did not list, in the connection's task;
   such a code is now sent as 1105.
+
+### Upgrading
+
+- No change to the database file; a 1.13.11 database opens in 1.13.12
+  unchanged.
+- No configuration changes.
+- JSON errors carry MySQL's codes (3141 invalid JSON text, 3143 invalid
+  path, 3146 a value that is not JSON) rather than 1366; code that matched
+  on 1366 for these should match the new codes. `JSON_SET`, `JSON_INSERT`,
+  `JSON_REPLACE` and `JSON_REMOVE` now refuse an invalid path (3143)
+  instead of returning the document unchanged.
 
 ## [1.13.11] - 2026-11-28
 
