@@ -91,6 +91,21 @@ SELECT region, GROUP_CONCAT(DISTINCT name SEPARATOR '; ') FROM stores GROUP BY r
 supports `DISTINCT` and a custom `SEPARATOR`. Ordering within the group follows
 row order (an inner `ORDER BY` is not yet applied).
 
+## JSON_ARRAYAGG and JSON_OBJECTAGG
+
+```sql
+SELECT customer_id, JSON_ARRAYAGG(order_id) AS orders FROM orders GROUP BY customer_id;
+SELECT JSON_OBJECTAGG(sku, qty) FROM order_lines WHERE order_id = 7;
+-- {"A-1": 2, "B-7": 1}
+```
+
+`JSON_ARRAYAGG(x)` is a JSON array of the group's values, NULLs included;
+`JSON_OBJECTAGG(key, value)` a JSON object of its key/value pairs, a key seen
+twice keeping its last value and a NULL key refused (MySQL's 3158). Over no
+rows both are NULL. As in MySQL, they take no `DISTINCT` and no `ORDER BY`:
+the values come in the order the rows are read. `JSON_ARRAYAGG` also works as
+a window function (`JSON_ARRAYAGG(x) OVER (PARTITION BY ...)`).
+
 ## FACET — faceted search counts
 
 `FACET(col)` returns a JSON object mapping each distinct value of `col` to its

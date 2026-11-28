@@ -205,10 +205,16 @@ gaps:
   rewritten (`UPDATE t SET j = CAST(j AS CHAR)`). A double in JSON text with
   16 or 17 significant digits can read back one unit in the last place apart
   from MySQL, whose parser does not always land on the nearest double.
-  `CAST(... AS JSON)`, `JSON_MERGE_PATCH`, `JSON_ARRAYAGG`, `JSON_PRETTY`,
-  `JSON_SEARCH`, `JSON_DEPTH`, `JSON_ARRAY_APPEND` and `JSON_OVERLAPS` are not
-  yet supported, and `JSON_TYPE` reports a JSON function's DECIMAL as
-  `DOUBLE`.
+  Since 1.13.12 `CAST(... AS JSON)`, `JSON_MERGE_PATCH`,
+  `JSON_MERGE_PRESERVE`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `JSON_PRETTY`,
+  `JSON_SEARCH`, `JSON_DEPTH`, `JSON_ARRAY_APPEND`, `JSON_ARRAY_INSERT` and
+  `JSON_OVERLAPS` work as in MySQL, with its error codes. Not yet:
+  `JSON_VALUE`, `JSON_TABLE`, `JSON_STORAGE_SIZE`, `MEMBER OF`, and the `*`
+  and `**` path wildcards. Two JSON values compare as text, so
+  `CAST('1' AS JSON) = CAST('1.0' AS JSON)` is 0 (MySQL: 1); `JSON_TYPE`
+  reports a DECIMAL as `DOUBLE` and a DATE or DATETIME as `STRING`, the text
+  form not recording which it was; and an invalid-JSON message does not give
+  the position.
 - Vector search and `VEC_DISTANCE(...)` are ElyraSQL extensions (they mirror
   MySQL 9's vector direction but are not identical).
 - **Integer storage is always 64-bit**, but the declared width and `UNSIGNED`

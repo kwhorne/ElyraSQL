@@ -659,14 +659,17 @@ fn json_path(
         Value::Json(s) => elyra_core::json::parse(s),
         Value::Text(s) => elyra_core::json::parse_text(s),
         Value::Null => return Ok(Value::Null),
-        other => {
-            return Err(Error::Type(format!(
-                "-> requires a JSON value, got {other:?}"
-            )))
+        _ => {
+            return Err(Error::Json(
+                elyra_core::JsonError::Type,
+                "Invalid data type for JSON data in argument 1 to function json_extract; \
+                 a JSON string or JSON type is required."
+                    .into(),
+            ))
         }
     };
     let Some(parsed) = parsed else {
-        return Err(Error::Type("left side of -> is not valid JSON".into()));
+        return Err(invalid_json_text(1, "json_extract"));
     };
     Ok(match parsed.extract(&path) {
         Some(v) if unquote => Value::Text(v.to_unquoted()),
@@ -711,9 +714,27 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     }
 
     match name.as_str() {
-        "json_array" | "json_object" | "json_quote" | "json_valid" | "json_type"
-        | "json_length" | "json_keys" | "json_contains" | "json_set" | "json_insert"
-        | "json_replace" | "json_remove" => {
+        "json_array"
+        | "json_object"
+        | "json_quote"
+        | "json_valid"
+        | "json_type"
+        | "json_length"
+        | "json_keys"
+        | "json_contains"
+        | "json_set"
+        | "json_insert"
+        | "json_replace"
+        | "json_remove"
+        | "json_depth"
+        | "json_pretty"
+        | "json_merge_patch"
+        | "json_merge_preserve"
+        | "json_merge"
+        | "json_array_append"
+        | "json_array_insert"
+        | "json_overlaps"
+        | "json_search" => {
             let args = function_arg_exprs(f)?;
             let vals: Vec<Value> = args
                 .iter()
@@ -846,20 +867,32 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
 /// Evaluate the JSON construction / manipulation / inspection functions.
 fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
     use elyra_core::json::{self, Json, SetMode};
+    use elyra_core::JsonError;
 
-    // Parse a value as a JSON document (NULL propagates): a JSON value as it
-    // is, text as MySQL reads JSON text (see `json::parse_text`).
-    let get_doc = |v: &Value| -> Result<Option<Json>> {
+    // Argument `arg` (from 1) of `function` as a JSON document, NULL being
+    // `None`: a JSON value as it is, text read as MySQL reads JSON text (see
+    // `json::parse_text`), MySQL's 3141 if it is not JSON and 3146 for a value
+    // that is neither.
+    let get_doc_arg = |v: &Value, arg: usize, function: &str| -> Result<Option<Json>> {
         let parsed = match v {
             Value::Null => return Ok(None),
             Value::Json(s) => json::parse(s),
             Value::Text(s) => json::parse_text(s),
-            other => return Err(Error::Type(format!("not a JSON document: {other:?}"))),
+            _ => {
+                return Err(Error::Json(
+                    JsonError::Type,
+                    format!(
+                        "Invalid data type for JSON data in argument {arg} to function \
+                         {function}; a JSON string or JSON type is required."
+                    ),
+                ))
+            }
         };
         parsed
             .map(Some)
-            .ok_or_else(|| Error::Type("invalid JSON document".into()))
+            .ok_or_else(|| invalid_json_text(arg, function))
     };
+    let get_doc = |v: &Value| get_doc_arg(v, 1, name);
     let as_str = |v: &Value| -> Result<String> {
         match v {
             Value::Text(s) | Value::Json(s) => Ok(s.clone()),
@@ -921,7 +954,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             }
         },
         "json_contains" => {
-            let (target, candidate) = (get_doc(&vals[0])?, get_doc(&vals[1])?);
+            let (target, candidate) = (get_doc(&vals[0])?, get_doc_arg(&vals[1], 2, name)?);
             match (target, candidate) {
                 (Some(mut t), Some(c)) => {
                     if let Some(p) = vals.get(2) {
@@ -951,7 +984,11 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
                 )));
             }
             for pv in vals[1..].chunks(2) {
-                doc.set_path(&as_str(&pv[0])?, Json::from_value(&pv[1]), mode);
+                let path = as_str(&pv[0])?;
+                if !json::is_path(&path) {
+                    return Err(json_path_error(json::PathError::Invalid, &path));
+                }
+                doc.set_path(&path, Json::from_value(&pv[1]), mode);
             }
             Ok(Value::Json(doc.to_json_string()))
         }
@@ -960,9 +997,121 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
                 return Ok(Value::Null);
             };
             for p in &vals[1..] {
-                doc.remove_path(&as_str(p)?);
+                let path = as_str(p)?;
+                if !json::is_path(&path) {
+                    return Err(json_path_error(json::PathError::Invalid, &path));
+                }
+                doc.remove_path(&path);
             }
             Ok(Value::Json(doc.to_json_string()))
+        }
+        "json_depth" => {
+            Ok(get_doc_arg(&vals[0], 1, name)?
+                .map_or(Value::Null, |j| Value::Int(j.depth() as i64)))
+        }
+        "json_pretty" => Ok(get_doc_arg(&vals[0], 1, name)?
+            .map_or(Value::Null, |j| Value::Text(j.to_pretty_string()))),
+        "json_merge_patch" => {
+            // SQL NULL is no document; an object patch over it is still NULL,
+            // any other patch replaces it, as in MySQL.
+            let mut merged = get_doc_arg(&vals[0], 1, name)?;
+            for (i, v) in vals.iter().enumerate().skip(1) {
+                merged = match (merged, get_doc_arg(v, i + 1, name)?) {
+                    (_, None) => None,
+                    (None, Some(Json::Obj(_))) => None,
+                    (None, Some(patch)) => Some(patch),
+                    (Some(doc), Some(patch)) => Some(doc.merge_patch(patch)),
+                };
+            }
+            Ok(merged.map_or(Value::Null, |j| Value::Json(j.to_json_string())))
+        }
+        "json_merge_preserve" | "json_merge" => {
+            let mut docs = Vec::with_capacity(vals.len());
+            for (i, v) in vals.iter().enumerate() {
+                match get_doc_arg(v, i + 1, name)? {
+                    Some(doc) => docs.push(doc),
+                    None => return Ok(Value::Null),
+                }
+            }
+            let mut docs = docs.into_iter();
+            let first = docs.next().expect("arity is at least 2");
+            let merged = docs.fold(first, Json::merge_preserve);
+            Ok(Value::Json(merged.to_json_string()))
+        }
+        "json_array_append" | "json_array_insert" => {
+            let Some(mut doc) = get_doc_arg(&vals[0], 1, name)? else {
+                return Ok(Value::Null);
+            };
+            for pv in vals[1..].chunks(2) {
+                if pv[0].is_null() {
+                    return Ok(Value::Null);
+                }
+                let path = as_str(&pv[0])?;
+                let val = Json::from_value(&pv[1]);
+                let done = if name == "json_array_append" {
+                    doc.array_append(&path, val)
+                } else {
+                    doc.array_insert(&path, val)
+                };
+                done.map_err(|e| json_path_error(e, &path))?;
+            }
+            Ok(Value::Json(doc.to_json_string()))
+        }
+        "json_overlaps" => {
+            match (
+                get_doc_arg(&vals[0], 1, name)?,
+                get_doc_arg(&vals[1], 2, name)?,
+            ) {
+                (Some(a), Some(b)) => Ok(Value::Bool(a.overlaps(&b))),
+                _ => Ok(Value::Null),
+            }
+        }
+        "json_search" => {
+            let Some(doc) = get_doc_arg(&vals[0], 1, name)? else {
+                return Ok(Value::Null);
+            };
+            // The paths after the escape (`vals[4..]`, there only when given).
+            let paths = vals.get(4..).unwrap_or_default();
+            if vals[1].is_null() || vals[2].is_null() || paths.iter().any(Value::is_null) {
+                return Ok(Value::Null);
+            }
+            let all = match as_str(&vals[1])?.to_ascii_lowercase().as_str() {
+                "one" => false,
+                "all" => true,
+                _ => {
+                    return Err(Error::Json(
+                        JsonError::OneOrAll,
+                        "The oneOrAll argument to json_search may take these values: \
+                         'one' or 'all'."
+                            .into(),
+                    ))
+                }
+            };
+            let pattern = as_str(&vals[2])?;
+            // A NULL or empty escape is the default `\`, as in MySQL.
+            let escape = match vals.get(3) {
+                Some(Value::Null) | None => '\\',
+                Some(v) => {
+                    let text = as_str(v)?;
+                    let mut chars = text.chars();
+                    match (chars.next(), chars.next()) {
+                        (None, _) => '\\',
+                        (Some(c), None) => c,
+                        _ => return Err(Error::Query("Incorrect arguments to ESCAPE".into())),
+                    }
+                }
+            };
+            let within: Vec<String> = paths.iter().map(&as_str).collect::<Result<_>>()?;
+            let found = doc
+                .search(all, &pattern, escape, &within)
+                .map_err(|e| json_path_error(e, within.join(", ").as_str()))?;
+            Ok(match found.len() {
+                0 => Value::Null,
+                1 => Value::Json(Json::Str(found[0].clone()).to_json_string()),
+                _ => Value::Json(
+                    Json::Arr(found.into_iter().map(Json::Str).collect()).to_json_string(),
+                ),
+            })
         }
         other => Err(Error::Unsupported(format!(
             "unknown JSON function: {other}"
@@ -1916,6 +2065,15 @@ pub(crate) fn scalar_function_supported(name: &str) -> bool {
             | "json_insert"
             | "json_replace"
             | "json_remove"
+            | "json_depth"
+            | "json_pretty"
+            | "json_merge_patch"
+            | "json_merge_preserve"
+            | "json_merge"
+            | "json_array_append"
+            | "json_array_insert"
+            | "json_overlaps"
+            | "json_search"
             | "coalesce"
             | "isnull"
             | "strcmp"
@@ -2043,6 +2201,11 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "json_contains" => (2..=3).contains(&arity),
         "json_set" | "json_insert" | "json_replace" => arity >= 3 && arity % 2 == 1,
         "json_remove" => arity >= 2,
+        "json_depth" | "json_pretty" => arity == 1,
+        "json_merge_patch" | "json_merge_preserve" | "json_merge" => arity >= 2,
+        "json_array_append" | "json_array_insert" => arity >= 3 && arity % 2 == 1,
+        "json_overlaps" => arity == 2,
+        "json_search" => arity >= 3,
         "isnull" => arity == 1,
         "strcmp" | "ifnull" | "nvl" | "nullif" | "date_add" | "adddate" | "date_sub"
         | "subdate" => arity == 2,
@@ -2288,11 +2451,52 @@ fn str_to_int(v: &Value) -> i64 {
     }
 }
 
+/// `CAST(v AS JSON)`, as MySQL casts: text is read as JSON text (an error if
+/// it is not JSON), a JSON value stays itself, and any other value becomes
+/// the JSON scalar it is -- a number, `true`/`false`, a date or time string.
+fn cast_as_json(v: Value) -> Result<Value> {
+    use elyra_core::json::{self, Json};
+    let doc = match v {
+        Value::Json(s) => json::parse(&s).ok_or_else(|| invalid_json_text(1, "cast_as_json"))?,
+        Value::Text(s) => {
+            json::parse_text(&s).ok_or_else(|| invalid_json_text(1, "cast_as_json"))?
+        }
+        other => Json::from_value(&other),
+    };
+    Ok(Value::Json(doc.to_json_string()))
+}
+
+/// MySQL's text for a path a JSON function cannot use.
+fn json_path_error(e: elyra_core::json::PathError, path: &str) -> Error {
+    use elyra_core::JsonError;
+    match e {
+        elyra_core::json::PathError::Invalid => Error::Json(
+            JsonError::Path,
+            format!("Invalid JSON path expression: '{path}'."),
+        ),
+        elyra_core::json::PathError::NotArrayCell => Error::Json(
+            JsonError::ArrayCell,
+            "A path expression is not a path to a cell in an array.".into(),
+        ),
+    }
+}
+
+/// MySQL's 3141 text for an argument that is not JSON.
+fn invalid_json_text(arg: usize, function: &str) -> Error {
+    Error::Json(
+        elyra_core::JsonError::Text,
+        format!("Invalid JSON text in argument {arg} to function {function}: \"Invalid value.\""),
+    )
+}
+
 fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
     use elyra_core::datetime as dt;
     use sqlparser::ast::{DataType as D, ExactNumberInfo};
     if v.is_null() {
         return Ok(Value::Null);
+    }
+    if matches!(ty, D::JSON) {
+        return cast_as_json(v);
     }
     // Precise DECIMAL / binary casts need the DataType directly.
     match ty {

@@ -224,8 +224,13 @@ impl AggPlan {
             // GROUP_CONCAT, its sort-key columns. Both bypass `arg_exprs`, so both
             // must be declared here or the scan decodes them as NULL -- which for
             // the sort keys made every key compare equal and silently left the
-            // values in scan order.
-            .flat_map(|a| a.arg_col.into_iter().chain(a.order.iter().map(|&(c, _)| c)))
+            // values in scan order. `JSON_OBJECTAGG`'s value column likewise.
+            .flat_map(|a| {
+                a.arg_col
+                    .into_iter()
+                    .chain(a.value_col)
+                    .chain(a.order.iter().map(|&(c, _)| c))
+            })
             .filter(|&c| c < base)
             .collect()
     }
@@ -264,6 +269,12 @@ impl AggPlan {
 
     /// Finalise an aggregator into output rows in projection order.
     pub fn finalize(&self, agg: GroupAggregator) -> Result<(Schema, Vec<Vec<Value>>)> {
+        if agg.json_null_key() {
+            return Err(Error::Json(
+                elyra_core::JsonError::NullKey,
+                "JSON documents may not contain NULL member names.".into(),
+            ));
+        }
         let empty = agg.empty_result();
         let group_by_empty = self.group_cols.is_empty();
         let groups = agg.into_groups();
@@ -328,6 +339,8 @@ fn agg_of(expr: &Expr) -> Option<(AggFunc, &sqlparser::ast::Function)> {
         "bit_xor" => AggFunc::BitXor,
         "facet" => AggFunc::Facet,
         "percentile" | "quantile" | "median" => AggFunc::Percentile,
+        "json_arrayagg" => AggFunc::JsonArrayAgg,
+        "json_objectagg" => AggFunc::JsonObjectAgg,
         _ => return None,
     };
     Some((func, f))
@@ -337,7 +350,8 @@ pub(crate) fn validate_function_arity(name: &str, arity: usize) -> Result<()> {
     let valid = match name {
         "group_concat" => arity >= 1,
         "facet" => (1..=2).contains(&arity),
-        "percentile" | "quantile" => arity == 2,
+        "percentile" | "quantile" | "json_objectagg" => arity == 2,
+        "json_arrayagg" => arity == 1,
         "count" | "sum" | "avg" | "min" | "max" | "stddev" | "std" | "stddev_pop"
         | "stddev_samp" | "variance" | "var_pop" | "var_samp" | "bit_or" | "bit_and"
         | "bit_xor" | "median" => arity == 1,
@@ -780,6 +794,13 @@ fn register_agg(
     };
     validate_function_arity(&name, arity)?;
     let (arg_expr, distinct) = agg_arg(f);
+    // MySQL's grammar has no DISTINCT for the JSON aggregates (a 1064 there).
+    if distinct && matches!(func, AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg) {
+        return Err(Error::Parse(format!(
+            "DISTINCT is not allowed in {}",
+            name.to_ascii_uppercase()
+        )));
+    }
     if arg_expr
         .is_some_and(|expression| contains_aggregate(expression) || contains_window(expression))
     {
@@ -836,7 +857,7 @@ fn register_agg(
             ColumnType::Float
         }
         AggFunc::GroupConcat => ColumnType::Text,
-        AggFunc::Facet => ColumnType::Json,
+        AggFunc::Facet | AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => ColumnType::Json,
         AggFunc::Percentile => ColumnType::Float,
         AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor => ColumnType::UInt,
         // MySQL widens SUM over any exact input to DECIMAL, because the total
@@ -878,6 +899,28 @@ fn register_agg(
                 .or_else(|| ident_index(e, schema).map(|ci| schema.columns[ci].collation))
         })
         .unwrap_or_default();
+    // `JSON_OBJECTAGG(k, v)`: `v` is a second fed column.
+    let value_col = match (func, &f.args) {
+        (AggFunc::JsonObjectAgg, FunctionArguments::List(list)) => match list.args.get(1) {
+            Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(e))) => {
+                if contains_aggregate(e) || contains_window(e) {
+                    return Err(Error::Query(format!(
+                        "aggregate function {name} cannot contain an aggregate or window function"
+                    )));
+                }
+                Some(match ident_index(e, schema) {
+                    Some(ci) => ci,
+                    None => {
+                        let ci = schema.columns.len() + arg_exprs.len();
+                        arg_exprs.push(e.clone());
+                        ci
+                    }
+                })
+            }
+            _ => None,
+        },
+        _ => None,
+    };
     let slot = aggs.len();
     aggs.push(AggSpec {
         func,
@@ -889,6 +932,7 @@ fn register_agg(
         facet_top: facet_top_of(f),
         percentile: percentile_of(f),
         order,
+        value_col,
     });
     agg_types.push(ty);
     Ok(slot)
@@ -1295,9 +1339,26 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 | "instr" | "locate" | "position" | "ascii" | "ord" | "field" | "find_in_set"
                 | "bit_count" | "crc32" | "unix_timestamp" | "to_days" | "datediff" | "day"
                 | "dayofmonth" | "dayofweek" | "dayofyear" | "month" | "year" | "hour"
-                | "minute" | "second" | "week" | "weekday" | "quarter" | "strcmp" | "sign" => {
-                    ColumnType::Int
-                }
+                | "minute" | "second" | "week" | "weekday" | "quarter" | "strcmp" | "sign"
+                | "json_length" | "json_depth" | "json_valid" | "json_contains"
+                | "json_overlaps" => ColumnType::Int,
+                // A JSON document, as over a JSON aggregate:
+                // `JSON_OBJECT('ids', JSON_ARRAYAGG(id))`.
+                "json_extract"
+                | "json_object"
+                | "json_array"
+                | "json_set"
+                | "json_insert"
+                | "json_replace"
+                | "json_remove"
+                | "json_merge_patch"
+                | "json_merge_preserve"
+                | "json_merge"
+                | "json_array_append"
+                | "json_array_insert"
+                | "json_keys"
+                | "json_search"
+                | "json_quote" => ColumnType::Json,
                 _ => ColumnType::Text,
             }
         }

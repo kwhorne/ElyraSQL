@@ -764,9 +764,15 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         | "json_merge_preserve"
         | "json_arrayagg"
         | "json_objectagg"
-        | "json_keys" => named("json", true),
-        "json_unquote" => named("longtext", true),
-        "json_length" | "json_depth" | "json_valid" | "json_contains" => int(true),
+        | "json_keys"
+        | "json_merge"
+        | "json_array_append"
+        | "json_array_insert"
+        | "json_search" => named("json", true),
+        "json_unquote" | "json_pretty" => named("longtext", true),
+        "json_length" | "json_depth" | "json_valid" | "json_contains" | "json_overlaps" => {
+            int(true)
+        }
         _ => return None,
     })
 }

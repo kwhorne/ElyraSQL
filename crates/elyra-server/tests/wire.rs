@@ -17430,3 +17430,184 @@ async fn json_columns_store_mysqls_normal_form() {
         )
     );
 }
+
+/// The JSON functions ElyraSQL lacked, over columns, as aggregates and as a
+/// window function. Every expected value is MySQL 8.4's.
+#[tokio::test]
+async fn json_functions_match_mysql() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    // `pad` is never read: the scan decodes only what the aggregates name, so
+    // JSON_OBJECTAGG's value column must be among them.
+    c.query_drop(
+        "CREATE TABLE jo (id INT PRIMARY KEY, g INT, k VARCHAR(8), pad VARCHAR(20), \
+         v INT, d DECIMAL(5,2), j JSON)",
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        r#"INSERT INTO jo VALUES
+           (1, 1, 'b', 'x', 10, 1.50, '{"tags": ["a", "b"], "n": 1}'),
+           (2, 1, 'a', 'x', NULL, 2.00, '{"tags": ["c"], "n": 2}'),
+           (3, 2, 'c', 'x', 30, NULL, NULL),
+           (4, 2, 'c', 'x', 40, 3.25, '{"tags": [], "n": 4}')"#,
+    )
+    .await
+    .unwrap();
+
+    let grouped: Vec<(i64, String, String)> = c
+        .query("SELECT g, JSON_OBJECTAGG(k, v), JSON_ARRAYAGG(d) FROM jo GROUP BY g ORDER BY g")
+        .await
+        .unwrap();
+    assert_eq!(
+        grouped,
+        vec![
+            (1, r#"{"a": null, "b": 10}"#.into(), "[1.50, 2.00]".into()),
+            (2, r#"{"c": 40}"#.into(), "[null, 3.25]".into()),
+        ]
+    );
+    // A key seen twice keeps its last value.
+    let all: String = c
+        .query_first("SELECT JSON_OBJECTAGG(k, v) FROM jo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(all, r#"{"a": null, "b": 10, "c": 40}"#);
+    let none: Option<String> = c
+        .query_first("SELECT JSON_ARRAYAGG(v) FROM jo WHERE id > 99")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(none, None);
+    let window: Vec<(i64, String)> = c
+        .query("SELECT id, JSON_ARRAYAGG(v) OVER (PARTITION BY g) FROM jo ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        window,
+        vec![
+            (1, "[10, null]".into()),
+            (2, "[10, null]".into()),
+            (3, "[30, 40]".into()),
+            (4, "[30, 40]".into()),
+        ]
+    );
+    let nested: Vec<String> = c
+        .query("SELECT JSON_OBJECT('g', g, 'ids', JSON_ARRAYAGG(id)) FROM jo GROUP BY g ORDER BY g")
+        .await
+        .unwrap();
+    assert_eq!(
+        nested,
+        [r#"{"g": 1, "ids": [1, 2]}"#, r#"{"g": 2, "ids": [3, 4]}"#]
+    );
+
+    type PerRow = (i64, Option<String>, Option<i64>, Option<i64>);
+    let per_row: Vec<PerRow> = c
+        .query(
+            r#"SELECT id, JSON_SEARCH(j, 'all', 'c'), JSON_DEPTH(j),
+                      JSON_OVERLAPS(j->'$.tags', '["b", "c"]') FROM jo ORDER BY id"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        per_row,
+        vec![
+            (1, None, Some(3), Some(1)),
+            (2, Some(r#""$.tags[0]""#.into()), Some(3), Some(1)),
+            (3, None, None, None),
+            (4, None, Some(2), Some(0)),
+        ]
+    );
+    let edited: (String, String, String) = c
+        .query_first(
+            r#"SELECT JSON_MERGE_PATCH(j, '{"n": null, "m": true}'),
+                      JSON_ARRAY_APPEND(j, '$.tags', 'z'), JSON_ARRAY_INSERT(j, '$.tags[0]', 'y')
+               FROM jo WHERE id = 1"#,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        edited,
+        (
+            r#"{"m": true, "tags": ["a", "b"]}"#.into(),
+            r#"{"n": 1, "tags": ["a", "b", "z"]}"#.into(),
+            r#"{"n": 1, "tags": ["y", "a", "b"]}"#.into(),
+        )
+    );
+    let cast: (String, String, String, String) = c
+        .query_first(
+            "SELECT CAST(d AS JSON), CAST(j AS JSON), CAST(CONCAT('[', id, ']') AS JSON), \
+             JSON_PRETTY(j) FROM jo WHERE id = 1",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cast,
+        (
+            "1.50".into(),
+            r#"{"n": 1, "tags": ["a", "b"]}"#.into(),
+            "[1]".into(),
+            "{\n  \"n\": 1,\n  \"tags\": [\n    \"a\",\n    \"b\"\n  ]\n}".into(),
+        )
+    );
+    c.query_drop("UPDATE jo SET j = JSON_ARRAY_APPEND(j, '$.tags', 'new') WHERE id = 2")
+        .await
+        .unwrap();
+    let j: String = c
+        .query_first("SELECT j FROM jo WHERE id = 2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(j, r#"{"n": 2, "tags": ["c", "new"]}"#);
+
+    // MySQL's JSON error codes; a client may branch on them.
+    for (sql, code) in [
+        ("SELECT JSON_LENGTH(v) FROM jo WHERE id = 1", 3146),
+        ("SELECT JSON_EXTRACT(k, '$') FROM jo WHERE id = 1", 3141),
+        ("SELECT CAST('abc' AS JSON)", 3141),
+        ("SELECT JSON_SET('[1]', 'x', 1)", 3143),
+        ("SELECT JSON_SEARCH('[\"a\"]', 'some', 'a')", 3154),
+        ("SELECT JSON_ARRAY_INSERT('[1]', '$', 2)", 3165),
+    ] {
+        let err = c.query_drop(sql).await.unwrap_err();
+        assert!(
+            matches!(&err, mysql_async::Error::Server(e) if e.code == code),
+            "{sql}: {err:?}"
+        );
+    }
+    c.query_drop("INSERT INTO jo VALUES (5, 3, NULL, 'x', 50, 1.00, '1')")
+        .await
+        .unwrap();
+    let err = c
+        .query_drop("SELECT JSON_OBJECTAGG(k, v) FROM jo")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, mysql_async::Error::Server(e) if e.code == 3158),
+        "{err:?}"
+    );
+}
+
+/// FACET lists its values by count, most first, as documented -- not in
+/// JSON's key order, which a JSON object is otherwise written in.
+#[tokio::test]
+async fn facet_orders_values_by_count() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE fo (id INT PRIMARY KEY, c VARCHAR(8))")
+        .await
+        .unwrap();
+    c.query_drop(
+        "INSERT INTO fo VALUES (1,'web'),(2,'web'),(3,'web'),(4,'db'),(5,'sys'),(6,'sys')",
+    )
+    .await
+    .unwrap();
+    let facet: String = c
+        .query_first("SELECT FACET(c) FROM fo")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(facet, r#"{"web": 3, "sys": 2, "db": 1}"#);
+}

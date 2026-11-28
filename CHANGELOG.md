@@ -6,6 +6,29 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **The JSON functions ElyraSQL lacked.** `CAST(x AS JSON)`,
+  `JSON_MERGE_PATCH`, `JSON_MERGE_PRESERVE` (and its old name `JSON_MERGE`),
+  `JSON_ARRAY_APPEND`, `JSON_ARRAY_INSERT`, `JSON_OVERLAPS`, `JSON_SEARCH`,
+  `JSON_DEPTH` and `JSON_PRETTY`, and the aggregates `JSON_ARRAYAGG` and
+  `JSON_OBJECTAGG` (`JSON_ARRAYAGG` also as a window function). Each was
+  checked against MySQL 8.4, results and errors alike; they were refused
+  with 1235. A DATETIME or TIME put into JSON now carries its six
+  fractional digits, as in MySQL (`"2024-01-02 03:04:05.000000"`).
+
+### Fixed
+
+- **JSON errors carry MySQL's codes.** Invalid JSON text is 3141, an invalid
+  path 3143, a value that is neither JSON nor text 3146, as MySQL reports
+  them; they were 1366, or not an error at all for a path `JSON_SET` and
+  `JSON_REMOVE` could not read, which they ignored.
+- **`FACET` lists values by count again.** Since 1.13.11 its object came
+  back in JSON's key order rather than most-counted first, as documented.
+- **An error code missing from the wire's table closed the connection.**
+  The table panicked on a code it did not list, in the connection's task;
+  such a code is now sent as 1105.
+
 ## [1.13.11] - 2026-11-28
 
 JSON columns store and return JSON in MySQL's normal form, and

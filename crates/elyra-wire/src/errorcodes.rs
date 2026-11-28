@@ -85,7 +85,7 @@ fn main() {
     for &(code, _, ref name, _) in &es {
         println!("            {}_u16 => ErrorKind::{},", code, name);
     }
-    println!("            _ => panic!(\"Unknown error type {{}}\", x),");
+    println!("            _ => ErrorKind::ER_UNKNOWN_ERROR,");
     println!("        }}");
     println!("    }}");
     println!("}}");
@@ -1911,6 +1911,19 @@ pub enum ErrorKind {
     ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP = 1884,
     /// Slave has more GTIDs than the master has, using the master's SERVER_UUID. This may indicate that the end of the binary log was truncated or that the last binary log file was lost, e.g., after a power or disk failure when sync_binlog != 1. The master may or may not have rolled back transactions that were already replicated to the slave. Suggest to replicate any transactions that master has rolled back from slave to master, and/or commit empty transactions on master to account for transactions that have been committed on master but are not included in GTID_EXECUTED.
     ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER = 1885,
+    /// Invalid JSON text in argument %u to function %s: "%s" at position %u.
+    ER_INVALID_JSON_TEXT_IN_PARAM = 3141,
+    /// Invalid JSON path expression. The error is around character position %u.
+    ER_INVALID_JSON_PATH = 3143,
+    /// Invalid data type for JSON data in argument %u to function %s; a JSON
+    /// string or JSON type is required.
+    ER_INVALID_TYPE_FOR_JSON = 3146,
+    /// The oneOrAll argument to %s may take these values: 'one' or 'all'.
+    ER_JSON_BAD_ONE_OR_ALL_ARG = 3154,
+    /// JSON documents may not contain NULL member names.
+    ER_JSON_DOCUMENT_NULL_KEY = 3158,
+    /// A path expression is not a path to a cell in an array.
+    ER_INVALID_JSON_PATH_ARRAY_CELL = 3165,
     /// Check constraint '%s' is violated.
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
 }
@@ -2806,8 +2819,17 @@ impl From<u16> for ErrorKind {
             1883_u16 => ErrorKind::ER_PLUGIN_CANNOT_BE_UNINSTALLED,
             1884_u16 => ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP,
             1885_u16 => ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER,
+            3141_u16 => ErrorKind::ER_INVALID_JSON_TEXT_IN_PARAM,
+            3143_u16 => ErrorKind::ER_INVALID_JSON_PATH,
+            3146_u16 => ErrorKind::ER_INVALID_TYPE_FOR_JSON,
+            3154_u16 => ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG,
+            3158_u16 => ErrorKind::ER_JSON_DOCUMENT_NULL_KEY,
+            3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
-            _ => panic!("Unknown error type {}", x),
+            // A code missing from this table is a server bug, but one that
+            // must not cost the client its connection: this panicked, in the
+            // connection's task, for any code not listed.
+            _ => ErrorKind::ER_UNKNOWN_ERROR,
         }
     }
 }
@@ -3707,6 +3729,12 @@ impl ErrorKind {
             ErrorKind::ER_XAER_NOTA => b"XAE04",
             ErrorKind::ER_XA_RBROLLBACK => b"XA100",
             ErrorKind::ER_DATA_TOO_LONG => b"22001",
+            ErrorKind::ER_INVALID_JSON_TEXT_IN_PARAM
+            | ErrorKind::ER_INVALID_TYPE_FOR_JSON
+            | ErrorKind::ER_JSON_DOCUMENT_NULL_KEY => b"22032",
+            ErrorKind::ER_INVALID_JSON_PATH
+            | ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG
+            | ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL => b"42000",
             ErrorKind::ER_LOCK_DEADLOCK => b"40001",
             ErrorKind::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
             | ErrorKind::ER_OPERAND_COLUMNS
