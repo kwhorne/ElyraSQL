@@ -456,7 +456,7 @@ async fn ansi_quotes_has_its_own_plans() {
 fn plain_literals_are_what_the_parser_makes() {
     let parse = |l: &str| {
         let escaped = super::sqllex::keep_like_escapes(l);
-        sqlparser::parser::Parser::new(&sqlparser::dialect::MySqlDialect {})
+        sqlparser::parser::Parser::new(&crate::dialect::MySqlDialect {})
             .try_with_sql(escaped.as_deref().unwrap_or(l))
             .unwrap()
             .parse_expr()

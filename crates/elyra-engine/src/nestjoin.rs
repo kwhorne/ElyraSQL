@@ -140,7 +140,7 @@ fn and(left: Expr, right: Expr) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::flatten;
-    use sqlparser::dialect::MySqlDialect;
+    use crate::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     fn flat(sql: &str) -> String {

@@ -286,8 +286,8 @@ fn compilable_binary(op: &BinaryOperator, left: &Expr, right: &Expr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dialect::MySqlDialect;
     use elyra_core::{ColumnDef, ColumnType};
-    use sqlparser::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     fn schema() -> Schema {

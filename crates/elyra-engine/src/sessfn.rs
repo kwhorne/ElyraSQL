@@ -487,7 +487,7 @@ fn frozen_temporal(rendered: String, data_type: sqlparser::ast::DataType) -> Exp
 #[cfg(test)]
 mod frozen_now_tests {
     use super::rewrite;
-    use sqlparser::dialect::MySqlDialect;
+    use crate::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     fn rewritten(sql: &str, now: i64) -> String {
@@ -626,7 +626,7 @@ mod frozen_now_tests {
 #[cfg(test)]
 mod identity_tests {
     use super::{resolves_identity, rewrite_identity, Identity, DEFINER};
-    use sqlparser::dialect::MySqlDialect;
+    use crate::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     fn alice() -> Identity {

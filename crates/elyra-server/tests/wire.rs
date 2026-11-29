@@ -17481,6 +17481,66 @@ async fn json_columns_store_mysqls_normal_form() {
 /// The JSON functions ElyraSQL lacked, over columns, as aggregates and as a
 /// window function. Every expected value is MySQL 8.4's.
 #[tokio::test]
+async fn json_arrow_operators_bind_like_mysql() {
+    // `->` and `->>` bind more tightly than any operator, as in MySQL. They
+    // used to bind below `=` and `+`: `a->'$.n' = 1` was `a -> ('$.n' = 1)`
+    // and failed with 1366. Measured on MySQL 8.4; rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT a->'$.n' = 1 FROM j WHERE id = 1", "1"),
+        ("SELECT a->'$.f' = 1.5 FROM j WHERE id = 1", "1"),
+        ("SELECT a->'$.n' + 1 FROM j WHERE id = 1", "2"),
+        ("SELECT a->'$.n' * 3 - 1 FROM j WHERE id = 1", "2"),
+        ("SELECT a->'$.n' BETWEEN 0 AND 2 FROM j WHERE id = 1", "1"),
+        ("SELECT a->'$.n' = 1 AND id = 1 FROM j WHERE id = 1", "1"),
+        ("SELECT 0 < a->'$.n' FROM j WHERE id = 1", "1"),
+        ("SELECT id FROM j WHERE a->'$.n' = 1 ORDER BY id", "1"),
+        ("SELECT id FROM j WHERE a->'$.n' > 0 ORDER BY id", "1;2"),
+        (
+            "SELECT id FROM j WHERE a->'$.n' IN (1, 2) ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT id FROM j WHERE a->>'$.s' = 'abc' ORDER BY id", "1"),
+        (
+            "SELECT id FROM j WHERE a->>'$.s' LIKE 'ab%' ORDER BY id",
+            "1",
+        ),
+        (
+            "SELECT id FROM j WHERE a->>'$.s' = 'abc' OR a->'$.n' = 2 ORDER BY id",
+            "1;2",
+        ),
+        ("SELECT a->>'$.s' = b->>'$.s' FROM j WHERE id = 1", "1"),
+        ("SELECT CONCAT(a->>'$.s', '!') FROM j WHERE id = 1", "abc!"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE j (id INT PRIMARY KEY, a JSON, b JSON)",
+        r#"INSERT INTO j VALUES (1, '{"n": 1, "f": 1.5, "s": "abc"}', '{"s": "abc"}'), (2, '{"n": 2, "s": "x"}', '{}')"#,
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

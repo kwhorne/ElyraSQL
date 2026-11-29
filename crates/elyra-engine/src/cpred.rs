@@ -462,7 +462,7 @@ mod in_tests {
 
     fn parse(sql: &str) -> Expr {
         let stmt = sqlparser::parser::Parser::parse_sql(
-            &sqlparser::dialect::MySqlDialect {},
+            &crate::dialect::MySqlDialect {},
             &format!("SELECT 1 WHERE {sql}"),
         )
         .unwrap();
