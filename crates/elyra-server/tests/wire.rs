@@ -16304,6 +16304,58 @@ async fn having_finds_aggregates_inside_expressions() {
 }
 
 #[tokio::test]
+async fn column_equals_an_expression_of_other_columns() {
+    // `col = <expression of columns>` was taken for a key lookup and its other
+    // side evaluated as a constant, which failed with 1054. Generated from
+    // MySQL 8.4's answers; rows as `a;b`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT id FROM ce WHERE UPPER(a) = b ORDER BY id", "1;3;4"),
+        ("SELECT id FROM ce WHERE b = UPPER(a) ORDER BY id", "1;3;4"),
+        ("SELECT id FROM ce WHERE a = LOWER(b) ORDER BY id", "1;3;4"),
+        ("SELECT id FROM ce WHERE n = m * 2 ORDER BY id", "1;2;4"),
+        ("SELECT id FROM ce WHERE m * 2 = n ORDER BY id", "1;2;4"),
+        ("SELECT id FROM ce WHERE id = m ORDER BY id", "1;2;3;4"),
+        ("SELECT id FROM ce WHERE id = n - m ORDER BY id", "1;2;4"),
+        (
+            "SELECT id FROM ce WHERE n = m + 1 AND id > 1 ORDER BY id",
+            "",
+        ),
+        ("SELECT COUNT(*) FROM ce WHERE b = UPPER(a)", "3"),
+        (
+            "SELECT id FROM ce WHERE b = CONCAT(UPPER(a), '') OR id = 2 ORDER BY id",
+            "1;2;3;4",
+        ),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE ce (id INT PRIMARY KEY, a VARCHAR(5), b VARCHAR(5), n INT, m INT, KEY (b), KEY (n))",
+        "INSERT INTO ce VALUES (1,'x','X',2,1),(2,'y','z',4,2),(3,'q','Q',3,3),(4,'w','W',8,4)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn arithmetic_overflow_is_1690_as_in_mysql() {
     // (query, rows as `a,b;c,d`, NULL as `NULL`; `E<code>` for an error),
     // measured on MySQL 8.4.
