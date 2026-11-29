@@ -6,6 +6,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **`MEMBER OF` and `JSON_VALUE`.** Both failed with a syntax error.
+  - `v MEMBER OF (doc)` tests whether `v` equals an element of the JSON array
+    `doc` (or `doc` itself when it is not an array), by MySQL's JSON
+    comparison: `1 MEMBER OF('[1.0]')` is 1, `'A' MEMBER OF('["a"]')` and
+    `'1' MEMBER OF('[1]')` are 0.
+  - `JSON_VALUE(doc, path [RETURNING type] [{NULL | ERROR | DEFAULT value}
+    ON EMPTY] [{NULL | ERROR | DEFAULT value} ON ERROR])` returns the value
+    at `path`, as `utf8mb4_bin` text by default, or converted to `SIGNED`,
+    `UNSIGNED`, `DECIMAL(m,d)`, `DOUBLE`, `DATE`, `DATETIME`, `TIME`,
+    `YEAR`, `CHAR(n)`, `BINARY(n)` or `JSON` with MySQL's rules and error
+    codes (3966 for `ERROR ON EMPTY`, 1690 for `ERROR ON ERROR`).
+
 ### Fixed
 
 - **`->` and `->>` next to another operator.** `WHERE doc->'$.n' = 1`,
@@ -48,6 +62,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
   1054 (unknown column). The comparison was taken for a key lookup, and its
   other side evaluated as a constant. It is now evaluated per row, as any
   other filter.
+- **A JSON path's `[0]` on a value that is not an array.** MySQL reads it as
+  the value itself: `JSON_EXTRACT('{"a": 1}', '$[0]')` is `{"a": 1}`, and
+  `$.a[0].b` reaches `b` when `a` is an object. It gave NULL in
+  `JSON_EXTRACT`, `->`, `->>`, `JSON_LENGTH` and the other reading
+  functions.
 
 ## [1.13.13] - 2026-11-29
 

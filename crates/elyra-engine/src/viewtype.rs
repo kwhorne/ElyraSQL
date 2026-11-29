@@ -770,6 +770,22 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         | "json_array_insert"
         | "json_search" => named("json", true),
         "json_unquote" | "json_pretty" => named("longtext", true),
+        "json_value" => {
+            use crate::jsonvalue::Ret;
+            match crate::jsonvalue::returning(f) {
+                Ret::Text(Some(n)) => varchar(u64::from(n), true),
+                Ret::Text(None) => named("longtext", true),
+                Ret::Binary(_) => named("longblob", true),
+                Ret::Signed | Ret::Year => bigint(true),
+                Ret::Unsigned => bigint_unsigned(true),
+                Ret::Decimal(m, d) => decimal(u64::from(m), u64::from(d), true),
+                Ret::Double => double(true),
+                Ret::Date => named("date", true),
+                Ret::Time(_) => named("time", true),
+                Ret::DateTime(_) => named("datetime", true),
+                Ret::Json => named("json", true),
+            }
+        }
         "json_length" | "json_depth" | "json_valid" | "json_contains" | "json_overlaps" => {
             int(true)
         }

@@ -251,6 +251,15 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             })
         }
         Expr::BinaryOp { left, op, right } => match op {
+            op if crate::jsonvalue::is_member_of(op) => {
+                // A BOOLEAN column is a number to MySQL's JSON comparator; TRUE
+                // and a comparison's result are JSON true.
+                let v = match eval_row(left, schema, row)? {
+                    Value::Bool(b) if is_column_ref(left) => Value::Int(i64::from(b)),
+                    v => v,
+                };
+                crate::jsonvalue::member_of(v, eval_row(right, schema, row)?)
+            }
             BinaryOperator::Arrow => {
                 json_path(eval_row(left, schema, row)?, right, schema, row, false)
             }
@@ -708,6 +717,13 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             return Err(Error::Query("JSON_EXTRACT expects (doc, path)".into()));
         }
         return json_path(eval_row(args[0], schema, row)?, args[1], schema, row, false);
+    }
+    if name == "json_value" {
+        let vals: Vec<Value> = function_arg_exprs(f)?
+            .iter()
+            .map(|e| eval_row(e, schema, row))
+            .collect::<Result<_>>()?;
+        return crate::jsonvalue::eval(&vals);
     }
     if name == "json_unquote" {
         let args = function_arg_exprs(f)?;
@@ -2069,6 +2085,7 @@ pub(crate) fn scalar_function_supported(name: &str) -> bool {
     if matches!(
         name.as_str(),
         "json_extract"
+            | "json_value"
             | "json_unquote"
             | "json_array"
             | "json_object"
@@ -2211,6 +2228,8 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "field" | "elt" | "concat_ws" | "greatest" | "least" => arity >= 2,
         "concat" | "char" | "coalesce" => arity >= 1,
         "json_extract" => arity == 2,
+        // With its clauses, the five arguments `jsonvalue` adds.
+        "json_value" => arity == 2 || arity == 7,
         "json_unquote" | "json_quote" | "json_valid" | "json_type" => arity == 1,
         "json_array" => true,
         "json_object" => arity.is_multiple_of(2),
@@ -3979,6 +3998,11 @@ pub(crate) fn derived_collation(e: &Expr) -> Option<Collation> {
                 .unwrap_or_default();
             match name.as_str() {
                 "json_unquote" | "json_type" => Some(Collation::Bin),
+                "json_value" => matches!(
+                    crate::jsonvalue::returning(f),
+                    crate::jsonvalue::Ret::Text(_)
+                )
+                .then_some(Collation::Bin),
                 "concat" | "concat_ws" | "lower" | "lcase" | "upper" | "ucase" | "substring"
                 | "substr" | "mid" | "left" | "right" | "trim" | "ltrim" | "rtrim" | "replace"
                 | "reverse" | "lpad" | "rpad" | "ifnull" | "coalesce" | "min" | "max" => {

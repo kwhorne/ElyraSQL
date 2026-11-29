@@ -23,6 +23,7 @@ mod ft;
 mod idalloc;
 mod index;
 mod indexddl;
+mod jsonvalue;
 mod keyenc;
 pub mod lockmgr;
 mod nestjoin;

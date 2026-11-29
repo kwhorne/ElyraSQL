@@ -1926,6 +1926,8 @@ pub enum ErrorKind {
     ER_INVALID_JSON_PATH_ARRAY_CELL = 3165,
     /// Check constraint '%s' is violated.
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
+    /// No value was found by '%s' on the specified path.
+    ER_MISSING_JSON_VALUE = 3966,
 }
 
 impl From<u16> for ErrorKind {
@@ -2826,6 +2828,7 @@ impl From<u16> for ErrorKind {
             3158_u16 => ErrorKind::ER_JSON_DOCUMENT_NULL_KEY,
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
+            3966_u16 => ErrorKind::ER_MISSING_JSON_VALUE,
             // A code missing from this table is a server bug, but one that
             // must not cost the client its connection: this panicked, in the
             // connection's task, for any code not listed.
@@ -3732,6 +3735,7 @@ impl ErrorKind {
             ErrorKind::ER_INVALID_JSON_TEXT_IN_PARAM
             | ErrorKind::ER_INVALID_TYPE_FOR_JSON
             | ErrorKind::ER_JSON_DOCUMENT_NULL_KEY => b"22032",
+            ErrorKind::ER_MISSING_JSON_VALUE => b"22035",
             ErrorKind::ER_INVALID_JSON_PATH
             | ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG
             | ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL => b"42000",

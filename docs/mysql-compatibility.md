@@ -208,9 +208,13 @@ gaps:
   Since 1.13.12 `CAST(... AS JSON)`, `JSON_MERGE_PATCH`,
   `JSON_MERGE_PRESERVE`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `JSON_PRETTY`,
   `JSON_SEARCH`, `JSON_DEPTH`, `JSON_ARRAY_APPEND`, `JSON_ARRAY_INSERT` and
-  `JSON_OVERLAPS` work as in MySQL, with its error codes. Not yet:
-  `JSON_VALUE`, `JSON_TABLE`, `JSON_STORAGE_SIZE`, `MEMBER OF`, and the `*`
-  and `**` path wildcards. JSON compares as in MySQL: two JSON values by
+  `JSON_OVERLAPS` work as in MySQL, with its error codes. `v MEMBER OF
+  (doc)` and `JSON_VALUE(doc, path [RETURNING type] [... ON EMPTY] [... ON
+  ERROR])` work as in MySQL, with its conversions and error codes; a
+  RETURNING `FLOAT` is kept as `DOUBLE`. A path leg `[0]` on a value that is
+  not an array is the value itself, as in MySQL. Not yet: `JSON_TABLE`,
+  `JSON_STORAGE_SIZE`, `JSON_CONTAINS_PATH`, and the `*` and `**` path
+  wildcards (a path with one is refused with 3143). JSON compares as in MySQL: two JSON values by
   value and type (`1` equals `1.0`, strings case-sensitively, null < number <
   string < object < array < boolean), which `ORDER BY`, `MIN`/`MAX`,
   `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in
