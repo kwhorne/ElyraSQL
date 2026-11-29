@@ -207,7 +207,7 @@ fn xor(left: Expr, right: Expr) -> Expr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sqlparser::dialect::MySqlDialect;
+    use crate::dialect::MySqlDialect;
 
     fn select(sql: &str) -> String {
         parse_sql(&MySqlDialect {}, &format!("SELECT {sql}"))

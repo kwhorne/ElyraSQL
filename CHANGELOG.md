@@ -6,6 +6,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`->` and `->>` next to another operator.** `WHERE doc->'$.n' = 1`,
+  `doc->>'$.name' = 'x'`, `doc->'$.n' + 1` and every other use of the JSON
+  operators beside a comparison or arithmetic failed with 1366. The parser
+  bound `->` more loosely than `=` and `+`, so `doc->'$.n' = 1` was read as
+  `doc -> ('$.n' = 1)`. Both operators now bind more tightly than any other,
+  as in MySQL, and the same queries give MySQL 8.4's results.
+
 ## [1.13.13] - 2026-11-29
 
 An aggregate inside an expression in `HAVING`, such as `ABS(SUM(x))`.

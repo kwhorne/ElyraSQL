@@ -780,9 +780,9 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
 #[cfg(test)]
 mod tests {
     use super::{decl, expr_column, ViewColumn};
+    use crate::dialect::MySqlDialect;
     use elyra_core::Collation;
     use sqlparser::ast::{Expr, SelectItem, SetExpr, Statement};
-    use sqlparser::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     /// `id INT NOT NULL`, `amt DECIMAL(10,2) NOT NULL`, `p DECIMAL(5,3)`,

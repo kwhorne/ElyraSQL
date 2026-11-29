@@ -7,9 +7,9 @@
 //! and run with its parameters -- here the values of user variables -- in its
 //! tree, or substituted into its text when it has no plan.
 
+use crate::dialect::MySqlDialect;
 use crate::{params, Engine, Error, PreparedPlan, Privilege, QueryResult, Result, Session};
 use elyra_core::Value;
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

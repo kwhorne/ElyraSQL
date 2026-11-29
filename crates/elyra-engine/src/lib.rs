@@ -15,6 +15,7 @@ mod colcache;
 pub mod collmig;
 mod cpred;
 mod definer;
+mod dialect;
 pub mod embedix;
 mod eval;
 mod exec;
@@ -48,10 +49,10 @@ mod zonemap;
 pub use session::{Isolation, Session};
 pub use sort::cleanup_stale_tempfiles;
 
+use crate::dialect::MySqlDialect;
 use elyra_core::{CatalogError, ColumnType, Error, Privilege, Result, Schema, Value};
 use elyra_storage::Db;
 use sqlparser::ast::Statement;
-use sqlparser::dialect::MySqlDialect;
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::Parser;
 use sqlparser::tokenizer::{Token, Tokenizer};
@@ -7701,10 +7702,10 @@ mod mysql_ddl_compat_tests {
         Engine, MysqlRename, PrivilegedAction,
     };
     use crate::catalog;
+    use crate::dialect::MySqlDialect;
     use elyra_core::Privilege;
     use elyra_storage::Db;
     use sqlparser::ast::{Statement, TableConstraint};
-    use sqlparser::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     #[test]

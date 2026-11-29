@@ -13204,7 +13204,7 @@ pub fn load_insert(spec: &LoadSpec, rows: Vec<Vec<Expr>>) -> Result<sqlparser::a
         spec.table,
         load_column_list(spec)
     );
-    let mut stmts = crate::opprec::parse_sql(&sqlparser::dialect::MySqlDialect {}, &sql)
+    let mut stmts = crate::opprec::parse_sql(&crate::dialect::MySqlDialect {}, &sql)
         .map_err(|e| Error::Parse(format!("LOAD DATA: {e}")))?;
     match (stmts.pop(), stmts.is_empty()) {
         (Some(sqlparser::ast::Statement::Insert(mut ins)), true) => {
@@ -13236,7 +13236,7 @@ fn load_column_list(spec: &LoadSpec) -> String {
 #[cfg(test)]
 mod load_data_tests {
     use super::{load_batches, load_insert, LoadSpec};
-    use sqlparser::dialect::MySqlDialect;
+    use crate::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     fn spec() -> LoadSpec {
@@ -21276,8 +21276,8 @@ pub(crate) async fn query_materialized_relations(
 #[cfg(test)]
 mod query_relation_validation_tests {
     use super::collect_query_relations_inner;
+    use crate::dialect::MySqlDialect;
     use sqlparser::ast::Statement;
-    use sqlparser::dialect::MySqlDialect;
     use sqlparser::parser::Parser;
 
     #[test]
@@ -22307,7 +22307,7 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
     // A stored view's text, parsed again: `\_` and `\%` keep their backslash.
     let kept = crate::sqllex::keep_like_escapes(sql);
     let sql = kept.as_deref().unwrap_or(sql);
-    let dialect = sqlparser::dialect::MySqlDialect {};
+    let dialect = crate::dialect::MySqlDialect {};
     let stmts = crate::opprec::parse_sql(&dialect, sql).map_err(|e| Error::Parse(e.to_string()))?;
     match stmts.into_iter().next() {
         Some(sqlparser::ast::Statement::Query(mut q)) => {
