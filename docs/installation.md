@@ -17,6 +17,13 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.13"
+
+    No change to the database file; a 1.13.12 database opens in 1.13.13
+    unchanged, and no configuration changes. An aggregate inside an
+    expression in `HAVING` (`HAVING ABS(SUM(x)) > 2`) now works instead of
+    failing with "unknown column".
+
 !!! note "Upgrading to 1.13.12"
 
     No change to the database file; a 1.13.11 database opens in 1.13.12
@@ -1000,8 +1007,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.12   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.12
+docker pull ghcr.io/kwhorne/elyrasql:1.13.13   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.13
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
