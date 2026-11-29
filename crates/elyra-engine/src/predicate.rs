@@ -52,6 +52,12 @@ pub(crate) fn unary_value(op: &UnaryOperator, v: Value) -> Result<Value> {
     match (op, v) {
         (UnaryOperator::Not, v) => Ok(if v.is_null() {
             Value::Null // NOT NULL = NULL (three-valued logic)
+        } else if matches!(v, Value::Json(_)) {
+            // MySQL evaluates `NOT doc` as `doc = 0` compared as JSON: only a
+            // JSON zero is true; `true`, `false` and `"a"` all give 0.
+            Value::Bool(
+                v.compare_sql(&Value::Int(0), Collation::Ci) == Some(std::cmp::Ordering::Equal),
+            )
         } else {
             Value::Bool(!truthy(&v))
         }),
@@ -185,7 +191,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     saw_null = true;
                     continue;
                 }
-                if v.compare_coll(&rv, coll) == Some(std::cmp::Ordering::Equal) {
+                if v.compare_sql(&rv, coll) == Some(std::cmp::Ordering::Equal) {
                     found = true;
                     break;
                 }
@@ -229,8 +235,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 .unwrap_or(Collation::Ci);
             // `x BETWEEN a AND b` is `x >= a AND x <= b` with three-valued logic:
             // a NULL bound yields NULL unless the other test already forces FALSE.
-            let ge = cmp(&v, &lo, coll)?.map(|o| o.is_ge());
-            let le = cmp(&v, &hi, coll)?.map(|o| o.is_le());
+            // Not `cmp`: MySQL's BETWEEN does not convert a bound to JSON, so
+            // `doc BETWEEN 'a' AND 'c'` compares the document's text.
+            let ge = v.compare_coll(&lo, coll).map(|o| o.is_ge());
+            let le = v.compare_coll(&hi, coll).map(|o| o.is_le());
             let inside = match (ge, le) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
@@ -297,6 +305,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 let r = eval_row(right, schema, row)?;
                 let r = against_integer_column(left, &l, right, r);
                 let l = against_integer_column(right, &r, left, l);
+                let l = bool_column_as_number(left, l, &r);
+                let r = bool_column_as_number(right, r, &l);
                 binary(l, op, || Ok(r), || cmp_collation(left, right, schema))
             }
             _ => binary(
@@ -1816,9 +1826,15 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
                 Value::Null
             } else {
                 let want_max = name == "greatest";
+                // MySQL's GREATEST and LEAST compare JSON arguments as their
+                // text, not as JSON: GREATEST('"a"', '1') is '1'.
+                let as_text = |v: &Value| match v {
+                    Value::Json(s) => Value::Text(s.clone()),
+                    other => other.clone(),
+                };
                 let mut best = a[0].clone();
                 for v in &a[1..] {
-                    if let Some(ord) = v.compare(&best) {
+                    if let Some(ord) = as_text(v).compare(&as_text(&best)) {
                         if (want_max && ord == Ordering::Greater)
                             || (!want_max && ord == Ordering::Less)
                         {
@@ -3386,6 +3402,18 @@ pub(crate) fn against_integer_column(
     }
 }
 
+/// A BOOLEAN column's value compared with JSON, as MySQL compares it: a
+/// BOOLEAN column is a TINYINT, so its `true` is the number 1, where the
+/// literal `TRUE` (and a comparison's result) is JSON `true`.
+pub(crate) fn bool_column_as_number(e: &Expr, v: Value, other: &Value) -> Value {
+    match v {
+        Value::Bool(b) if matches!(other, Value::Json(_)) && is_column_ref(e) => {
+            Value::Int(i64::from(b))
+        }
+        v => v,
+    }
+}
+
 pub(crate) fn is_column_ref(e: &Expr) -> bool {
     match e {
         Expr::Nested(inner) => is_column_ref(inner),
@@ -3783,10 +3811,11 @@ fn arith_symbol(op: &BinaryOperator) -> &'static str {
     }
 }
 
-/// Three-way compare with SQL cross-type coercion; `None` when either side is
-/// NULL. Delegates to the shared [`Value::compare_coll`].
+/// Three-way compare as a comparison operator compares, with SQL cross-type
+/// coercion and JSON against a non-JSON value as JSON; `None` when either
+/// side is NULL. Delegates to the shared [`Value::compare_sql`].
 fn cmp(l: &Value, r: &Value, coll: Collation) -> Result<Option<std::cmp::Ordering>> {
-    Ok(l.compare_coll(r, coll))
+    Ok(l.compare_sql(r, coll))
 }
 
 /// Collation of a bare/qualified column reference, or of an explicit

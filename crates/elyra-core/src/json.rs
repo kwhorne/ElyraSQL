@@ -402,6 +402,119 @@ impl Json {
         }
     }
 
+    /// Order two JSON values as MySQL compares them (`=`, `<`, `ORDER BY`,
+    /// `MIN`/`MAX`). Values of different types order by type: null, number,
+    /// string, object, array, boolean. Numbers compare by value, integers
+    /// exactly; strings by their bytes (no collation: `"B"` < `"a"`); arrays
+    /// element by element, a shorter prefix first; objects with fewer members
+    /// first, then member by member in key order, key before value.
+    pub fn compare(&self, other: &Json) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Json::Null, Json::Null) => Ordering::Equal,
+            (Json::Num(a), Json::Num(b)) => compare_numbers(a, b),
+            (Json::Str(a), Json::Str(b)) => a.as_bytes().cmp(b.as_bytes()),
+            (Json::Bool(a), Json::Bool(b)) => a.cmp(b),
+            (Json::Arr(a), Json::Arr(b)) => a
+                .iter()
+                .zip(b)
+                .map(|(x, y)| x.compare(y))
+                .find(|o| o.is_ne())
+                .unwrap_or_else(|| a.len().cmp(&b.len())),
+            (Json::Obj(a), Json::Obj(b)) => a.len().cmp(&b.len()).then_with(|| {
+                mysql_key_order(a)
+                    .iter()
+                    .zip(mysql_key_order(b))
+                    .map(|(x, y)| {
+                        x.0.as_bytes()
+                            .cmp(y.0.as_bytes())
+                            .then_with(|| x.1.compare(&y.1))
+                    })
+                    .find(|o| o.is_ne())
+                    .unwrap_or(Ordering::Equal)
+            }),
+            _ => self.type_rank().cmp(&other.type_rank()),
+        }
+    }
+
+    /// Where a JSON type sorts among the others in [`Json::compare`].
+    fn type_rank(&self) -> u8 {
+        match self {
+            Json::Null => 0,
+            Json::Num(_) => 1,
+            Json::Str(_) => 2,
+            Json::Obj(_) => 3,
+            Json::Arr(_) => 4,
+            Json::Bool(_) => 5,
+        }
+    }
+
+    /// Append a key that is the same for two values exactly when
+    /// [`Json::compare`] finds them equal (`1`, `1.0` and `1e0` share one), for
+    /// `GROUP BY`, `DISTINCT` and hash joins. Self-delimiting.
+    pub fn push_key(&self, out: &mut Vec<u8>) {
+        match self {
+            Json::Null => out.push(0),
+            Json::Num(n) => {
+                out.push(1);
+                match number_value(n) {
+                    Number::Int(i) => {
+                        out.push(0);
+                        out.extend_from_slice(&i.to_le_bytes());
+                    }
+                    Number::Double(d) if d.fract() == 0.0 && d.abs() < 1.0e38 => {
+                        out.push(0);
+                        out.extend_from_slice(&(d as i128).to_le_bytes());
+                    }
+                    Number::Double(d) => {
+                        out.push(1);
+                        out.extend_from_slice(&crate::value::canonical_f64_bits(d).to_le_bytes());
+                    }
+                }
+            }
+            Json::Str(s) => {
+                out.push(2);
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s.as_bytes());
+            }
+            Json::Obj(members) => {
+                out.push(3);
+                out.extend_from_slice(&(members.len() as u32).to_le_bytes());
+                for (key, value) in mysql_key_order(members) {
+                    out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                    out.extend_from_slice(key.as_bytes());
+                    value.push_key(out);
+                }
+            }
+            Json::Arr(items) => {
+                out.push(4);
+                out.extend_from_slice(&(items.len() as u32).to_le_bytes());
+                for item in items {
+                    item.push_key(out);
+                }
+            }
+            Json::Bool(b) => {
+                out.push(5);
+                out.push(u8::from(*b));
+            }
+        }
+    }
+
+    /// The value in a numeric context (`+ 0`, `IF`, `SUM`), as MySQL converts
+    /// it: a number as itself, `true` as 1 and `false` as 0, a string by its
+    /// leading number (`"12"` is 12); null, arrays and objects are 0.
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            Json::Num(n) => match number_value(n) {
+                Number::Int(i) => i as f64,
+                Number::Double(d) => d,
+            },
+            Json::Bool(b) => f64::from(u8::from(*b)),
+            Json::Str(s) => crate::value::mysql_numeric_prefix(s),
+            Json::Null | Json::Arr(_) | Json::Obj(_) => 0.0,
+        }
+    }
+
     /// Equal as MySQL compares two JSON values: numbers by value, arrays
     /// element by element, objects key by key.
     pub fn same_value(&self, other: &Json) -> bool {
@@ -1000,6 +1113,61 @@ fn into_mysql_key_order(mut pairs: Vec<(String, Json)>) -> Vec<(String, Json)> {
     pairs
 }
 
+/// A JSON number's value: an integer while its text is one (and fits), else
+/// a double, as MySQL reads it.
+enum Number {
+    Int(i128),
+    Double(f64),
+}
+
+fn number_value(text: &str) -> Number {
+    if !text.contains(['.', 'e', 'E']) {
+        if let Ok(i) = text.parse::<i128>() {
+            return Number::Int(i);
+        }
+    }
+    Number::Double(text.parse::<f64>().unwrap_or(0.0))
+}
+
+/// Order two JSON numbers by value. Integers compare exactly, also against a
+/// double (`9007199254740993 > 9007199254740992.0`); two doubles as doubles,
+/// so a decimal with more digits than a double holds compares as MySQL's does.
+fn compare_numbers(a: &str, b: &str) -> std::cmp::Ordering {
+    match (number_value(a), number_value(b)) {
+        (Number::Int(x), Number::Int(y)) => x.cmp(&y),
+        (Number::Int(x), Number::Double(y)) => compare_int_double(x, y),
+        (Number::Double(x), Number::Int(y)) => compare_int_double(y, x).reverse(),
+        // `partial_cmp`, not `total_cmp`: -0.0 equals 0.0.
+        (Number::Double(x), Number::Double(y)) => {
+            x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal)
+        }
+    }
+}
+
+/// An integer against a double, exactly.
+fn compare_int_double(i: i128, d: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    if d.is_nan() {
+        return Ordering::Equal;
+    }
+    if d >= 1.0e38 {
+        return Ordering::Less;
+    }
+    if d <= -1.0e38 {
+        return Ordering::Greater;
+    }
+    let whole = d.trunc();
+    i.cmp(&(whole as i128)).then_with(|| {
+        if d > whole {
+            Ordering::Less
+        } else if d < whole {
+            Ordering::Greater
+        } else {
+            Ordering::Equal
+        }
+    })
+}
+
 /// Two JSON numbers equal by value: as integers while both are, else as
 /// doubles.
 fn same_number(a: &str, b: &str) -> bool {
@@ -1436,6 +1604,59 @@ mod tests {
             Json::from_value(&Value::Time(3_600_000_000)).to_json_string(),
             r#""01:00:00.000000""#
         );
+    }
+
+    #[test]
+    fn compares_as_mysql_does() {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        // (a, b, a compared with b), each measured on MySQL 8.4.
+        for (a, b, want) in [
+            ("1", "1.0", Equal),
+            ("[1, 2]", "[1, 2.0]", Equal),
+            (r#"{"a": 1}"#, r#"{"a": 1.00}"#, Equal),
+            ("9007199254740993", "9007199254740992", Greater),
+            ("9007199254740993", "9007199254740992.0", Greater),
+            ("18446744073709551615", "9223372036854775807", Greater),
+            ("1.0000000000000000001", "1", Equal),
+            (r#""ABC""#, r#""abc""#, Less),
+            (r#""B""#, r#""a""#, Less),
+            // Types: null < number < string < object < array < boolean.
+            ("null", "-1e300", Less),
+            ("99", r#""0""#, Less),
+            (r#""z""#, "{}", Less),
+            ("{}", "[]", Less),
+            ("[]", "false", Less),
+            ("false", "true", Less),
+            // Arrays: element by element, then the shorter first.
+            ("[]", "[0]", Less),
+            ("[2]", "[1, 5]", Greater),
+            ("[1, 2]", "[1, 2, 0]", Less),
+            // Objects: fewer members first, then member by member in key
+            // order (shorter key first), key before value.
+            (r#"{"z": 1}"#, r#"{"a": 1, "b": 2}"#, Less),
+            (r#"{"a": 2}"#, r#"{"b": 1}"#, Less),
+            (r#"{"aa": 1}"#, r#"{"b": 1}"#, Less),
+            (r#"{"b": 2, "aa": 1}"#, r#"{"b": 1, "aa": 2}"#, Greater),
+            (r#"{"b": 1, "ab": 0}"#, r#"{"b": 1, "aa": 0}"#, Greater),
+        ] {
+            let (x, y) = (parse(a).unwrap(), parse(b).unwrap());
+            assert_eq!(x.compare(&y), want, "{a} vs {b}");
+            assert_eq!(y.compare(&x), want.reverse(), "{b} vs {a}");
+        }
+    }
+
+    #[test]
+    fn numeric_context_follows_mysql() {
+        for (doc, want) in [
+            ("true", 1.0),
+            ("false", 0.0),
+            (r#""12""#, 12.0),
+            ("1.5", 1.5),
+            ("[1]", 0.0),
+            ("null", 0.0),
+        ] {
+            assert_eq!(parse(doc).unwrap().as_f64(), want, "{doc}");
+        }
     }
 
     #[test]

@@ -153,7 +153,12 @@ impl Value {
     /// native numeric type rather than SQL's implicit conversion.
     pub fn as_mysql_f64(&self) -> Option<f64> {
         match self {
-            Value::Text(s) | Value::Json(s) => Some(mysql_numeric_prefix(s)),
+            Value::Text(s) => Some(mysql_numeric_prefix(s)),
+            // `true` is 1, `"12"` is 12, a number itself (see `Json::as_f64`).
+            Value::Json(s) => Some(match crate::json::parse(s) {
+                Some(doc) => doc.as_f64(),
+                None => mysql_numeric_prefix(s),
+            }),
             _ => self.as_f64(),
         }
     }
@@ -169,6 +174,13 @@ impl Value {
         use Value::*;
         if self.is_null() || other.is_null() {
             return None;
+        }
+        // Two JSON values compare as JSON, whatever the collation: `1` equals
+        // `1.0`, `[1, 2]` equals `[1, 2.0]`, and types order as in MySQL.
+        if let (Json(a), Json(b)) = (self, other) {
+            if let (Some(a), Some(b)) = (crate::json::parse(a), crate::json::parse(b)) {
+                return Some(a.compare(&b));
+            }
         }
         // Case-sensitive text comparison for the binary collation.
         if coll.is_bin() {
@@ -234,6 +246,27 @@ impl Value {
         }
     }
 
+    /// Compare as MySQL's comparison operators do (`=`, `<>`, `<`, `<=`, `>`,
+    /// `>=`, `<=>`, `IN`). The same as [`Self::compare_coll`] unless one side
+    /// is JSON and the other is not: then the other side is converted to JSON
+    /// and the two compare as JSON. A string becomes a JSON string (so
+    /// `doc->'$.name' = 'abc'` matches `"abc"`, case-sensitively), a number a
+    /// JSON number, `TRUE`/`FALSE` a JSON boolean. A date or time sorts above
+    /// every JSON value ElyraSQL stores, as MySQL's temporal JSON types do.
+    /// `BETWEEN`, `CASE` and the functions keep [`Self::compare_coll`], as in
+    /// MySQL.
+    pub fn compare_sql(&self, other: &Value, coll: crate::Collation) -> Option<Ordering> {
+        match (self, other) {
+            (Value::Json(doc), v) if !matches!(v, Value::Json(_) | Value::Null) => {
+                json_against(doc, v).or_else(|| self.compare_coll(other, coll))
+            }
+            (v, Value::Json(doc)) if !matches!(v, Value::Null) => json_against(doc, v)
+                .map(Ordering::reverse)
+                .or_else(|| self.compare_coll(other, coll)),
+            _ => self.compare_coll(other, coll),
+        }
+    }
+
     /// A canonical, type-tagged, collation-folded key for grouping, DISTINCT,
     /// hash joins, and set-operation de-duplication. Two values that compare
     /// equal under the default collation produce the same key; values of
@@ -260,9 +293,18 @@ impl Value {
                 out.push(3);
                 out.extend_from_slice(&canonical_f64_bits(*f).to_le_bytes());
             }
-            Value::Text(s) | Value::Json(s) => {
+            Value::Text(s) => {
                 out.push(4);
                 push_folded(out, s);
+            }
+            // JSON keys on its value (see `Json::push_key`): `1` and `1.0` in
+            // one group, `"a"` and `"A"` in two, whatever the collation.
+            Value::Json(s) => {
+                out.push(13);
+                match crate::json::parse(s) {
+                    Some(doc) => doc.push_key(out),
+                    None => push_folded(out, s),
+                }
             }
             // UInt that fits in i64 keys identically to Int (so 5 == 5 across
             // signedness for GROUP BY/DISTINCT); larger values get their own tag.
@@ -342,7 +384,7 @@ impl Value {
     /// (which uses a single collation), never across.
     pub fn push_collation_key_coll(&self, out: &mut Vec<u8>, coll: crate::Collation) {
         match self {
-            Value::Text(s) | Value::Json(s) if coll.is_bin() => {
+            Value::Text(s) if coll.is_bin() => {
                 out.push(4);
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
@@ -453,6 +495,25 @@ impl Value {
     }
 }
 
+/// `doc` against a non-JSON SQL value, as MySQL's comparison operators
+/// compare them: the value converted to JSON. `None` if `doc` is not JSON or
+/// the value has no JSON form.
+fn json_against(doc: &str, v: &Value) -> Option<Ordering> {
+    use crate::json::Json;
+    let doc = crate::json::parse(doc)?;
+    let v = match v {
+        Value::Text(s) => Json::Str(s.clone()),
+        Value::Bytes(b) => Json::Str(String::from_utf8_lossy(b).into_owned()),
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(..) | Value::Bool(_) => Json::from_value(v),
+        Value::Float(f) if f.is_finite() => Json::from_value(v),
+        // MySQL's DATE, TIME and DATETIME JSON types sort above every type a
+        // stored document holds, so a JSON string is never equal to a date.
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => return Some(Ordering::Less),
+        _ => return None,
+    };
+    Some(doc.compare(&v))
+}
+
 /// Canonical bit pattern of an `f64` for hashing/grouping keys. Collapses
 /// `-0.0` and `+0.0` (which have different sign bits but compare equal in SQL)
 /// to the same key, and maps every NaN to one canonical NaN so that grouping,
@@ -469,7 +530,7 @@ pub fn canonical_f64_bits(f: f64) -> u64 {
 
 /// MySQL converts the leading numeric portion of a string in numeric context.
 /// A string with no numeric prefix converts to zero.
-fn mysql_numeric_prefix(value: &str) -> f64 {
+pub(crate) fn mysql_numeric_prefix(value: &str) -> f64 {
     let value = value.trim_start();
     let bytes = value.as_bytes();
     let mut end = usize::from(matches!(bytes.first(), Some(b'+') | Some(b'-')));
@@ -1238,12 +1299,36 @@ mod collation_key_encoding_tests {
                 old_key(&Value::Text(s.into())),
                 "{s}"
             );
-            assert_eq!(
-                key(&Value::Json(s.into())),
-                old_key(&Value::Json(s.into())),
-                "{s}"
-            );
         }
+    }
+
+    #[test]
+    fn json_keys_are_equal_exactly_when_the_values_compare_equal() {
+        let json = |s: &str| key(&Value::Json(s.into()));
+        for (a, b) in [
+            ("1", "1.0"),
+            ("1", "1e0"),
+            ("1.5", "1.50"),
+            ("0", "-0.0"),
+            ("[1, 2]", "[1.0, 2]"),
+            (r#"{"a": 1, "bb": [2]}"#, r#"{"bb": [2.0], "a": 1.0}"#),
+            ("null", "null"),
+        ] {
+            assert_eq!(json(a), json(b), "{a} = {b}");
+        }
+        for (a, b) in [
+            (r#""a""#, r#""A""#),
+            (r#""1""#, "1"),
+            ("true", "1"),
+            ("[1, 2]", "[2, 1]"),
+            ("[1]", "1"),
+            ("9007199254740993", "9007199254740992"),
+            (r#"{"a": 1}"#, r#"{"a": 1, "b": 2}"#),
+        ] {
+            assert_ne!(json(a), json(b), "{a} <> {b}");
+        }
+        // JSON never shares a key with text of the same spelling.
+        assert_ne!(json(r#""a""#), key(&Value::Text(r#""a""#.into())));
     }
 
     #[test]

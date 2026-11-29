@@ -14,6 +14,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
   bound `->` more loosely than `=` and `+`, so `doc->'$.n' = 1` was read as
   `doc -> ('$.n' = 1)`. Both operators now bind more tightly than any other,
   as in MySQL, and the same queries give MySQL 8.4's results.
+- **JSON comparisons.** JSON compared as text, case-insensitively. Now it
+  compares as in MySQL:
+  - Two JSON values compare by value and type: `1` equals `1.0`, `[1, 2]`
+    equals `[1, 2.0]`, strings compare case-sensitively, and types order
+    null < number < string < object < array < boolean. `ORDER BY`,
+    `MIN`/`MAX`, `DISTINCT`, `GROUP BY` and `NULLIF` follow the same rules.
+  - In `=`, `<>`, `<`, `<=`, `>`, `>=`, `<=>` and `IN`, a non-JSON value is
+    converted to JSON first. `doc->'$.name' = 'abc'` and
+    `JSON_EXTRACT(doc, '$.name') = 'abc'` now match the JSON string `"abc"`
+    (they never matched), `doc->'$.active' = TRUE` matches `true`, and
+    `json_col = '"abc"'` no longer matches. A BOOLEAN column compares as
+    the number it is.
+  - In numeric context, JSON `true` is 1 and `"12"` is 12, so
+    `IF(doc->'$.active', …)` and `doc->'$.n' + 0` work. `NOT doc` is
+    `doc = 0`, as in MySQL.
+  - `BETWEEN`, `CASE`, `GREATEST` and `LEAST` still compare JSON as text,
+    as MySQL does.
 
 ## [1.13.13] - 2026-11-29
 
