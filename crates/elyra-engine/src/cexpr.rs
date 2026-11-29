@@ -106,6 +106,16 @@ impl CExpr {
                         | BinaryOperator::GtEq
                         | BinaryOperator::Spaceship
                 ) {
+                    // A BOOLEAN column compares with JSON as a number, which
+                    // the interpreter decides per row from the operands'
+                    // values (`predicate::bool_column_as_number`).
+                    let boolean = |c: &CExpr| {
+                        matches!(c, CExpr::Col(i) if schema.columns.get(*i)
+                            .is_some_and(|c| c.ty == elyra_core::ColumnType::Bool))
+                    };
+                    if boolean(&l) || boolean(&r) {
+                        return ast(expr);
+                    }
                     integer_column_constant(&l, right, &mut r, schema);
                     integer_column_constant(&r, left, &mut l, schema);
                 }
@@ -177,7 +187,7 @@ impl CExpr {
                         saw_null = true;
                         continue;
                     }
-                    if v.compare_coll(rv, *collation) == Some(std::cmp::Ordering::Equal) {
+                    if v.compare_sql(rv, *collation) == Some(std::cmp::Ordering::Equal) {
                         return Ok(Value::Bool(!*negated));
                     }
                 }

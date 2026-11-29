@@ -17541,6 +17541,125 @@ async fn json_arrow_operators_bind_like_mysql() {
 }
 
 #[tokio::test]
+async fn json_compares_as_mysql() {
+    // Two JSON values compare by value and type, and JSON against a non-JSON
+    // value in a comparison operator with that value converted to JSON. They
+    // compared as text. Generated from MySQL 8.4's answers; rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT id FROM jc WHERE a = b ORDER BY id", "1;2;3;4;5;8"),
+        ("SELECT id FROM jc WHERE a <> b ORDER BY id", "6;7;9;10"),
+        ("SELECT id FROM jc WHERE a < b ORDER BY id", "9"),
+        ("SELECT id FROM jc WHERE a > b ORDER BY id", "6;7;10"),
+        ("SELECT id FROM jc WHERE a <=> b ORDER BY id", "1;2;3;4;5;8"),
+        ("SELECT id FROM jc ORDER BY a, id", "8;1;2;7;4;10;3;9;5;6"),
+        (
+            "SELECT id FROM jc ORDER BY b DESC, id",
+            "9;5;3;4;10;2;1;6;7;8",
+        ),
+        (
+            "SELECT MAX(a), MIN(a), MAX(b), MIN(b) FROM jc",
+            "true,null,[3, 1, 2],null",
+        ),
+        ("SELECT COUNT(DISTINCT b) FROM jc", "8"),
+        (
+            "SELECT COUNT(*) FROM jc GROUP BY b ORDER BY COUNT(*) DESC, MIN(id) LIMIT 1",
+            "3",
+        ),
+        ("SELECT id FROM jc WHERE a = 'abc' ORDER BY id", "4"),
+        ("SELECT id FROM jc WHERE a = '\"abc\"' ORDER BY id", ""),
+        ("SELECT id FROM jc WHERE a = s ORDER BY id", "4"),
+        ("SELECT id FROM jc WHERE a = 1 ORDER BY id", "1"),
+        ("SELECT id FROM jc WHERE a = TRUE ORDER BY id", "6"),
+        ("SELECT id FROM jc WHERE b = flag ORDER BY id", "1;6"),
+        (
+            "SELECT id FROM jc WHERE a IN ('abc', 'b') ORDER BY id",
+            "4;10",
+        ),
+        (
+            "SELECT id FROM jc WHERE a NOT IN ('abc', 'b') ORDER BY id",
+            "1;2;3;5;6;7;8;9",
+        ),
+        ("SELECT id FROM jc WHERE a->'$.s' = 'abc'", "9"),
+        ("SELECT id FROM jc WHERE a->'$.s' = 'ABC'", ""),
+        ("SELECT id FROM jc WHERE a->'$.t' = TRUE", "9"),
+        ("SELECT id FROM jc WHERE a->'$.f' = 1.5", "9"),
+        (
+            "SELECT id FROM jc WHERE a->'$.z' IS NULL",
+            "1;2;3;4;5;6;7;8;10",
+        ),
+        (
+            "SELECT id FROM jc WHERE JSON_EXTRACT(a, '$.s') = 'abc'",
+            "9",
+        ),
+        ("SELECT CAST('1' AS JSON) = CAST('1.0' AS JSON)", "1"),
+        ("SELECT CAST('\"B\"' AS JSON) < CAST('\"a\"' AS JSON)", "1"),
+        ("SELECT CAST('{}' AS JSON) < CAST('[]' AS JSON)", "1"),
+        (
+            "SELECT CAST('[1,2]' AS JSON) < CAST('[1,2,0]' AS JSON)",
+            "1",
+        ),
+        (
+            "SELECT CAST('9007199254740993' AS JSON) = 9007199254740992",
+            "0",
+        ),
+        (
+            "SELECT CAST('\"2024-01-02\"' AS JSON) < CAST('2024-01-02' AS DATE)",
+            "1",
+        ),
+        (
+            "SELECT NULLIF(CAST('1' AS JSON), CAST('1.0' AS JSON))",
+            "NULL",
+        ),
+        (
+            "SELECT NOT CAST('true' AS JSON), NOT CAST('0' AS JSON)",
+            "0,1",
+        ),
+        (
+            "SELECT CAST('true' AS JSON) + 0, CAST('\"12\"' AS JSON) + 0",
+            "1,12",
+        ),
+        ("SELECT IF(CAST('true' AS JSON), 'y', 'n')", "y"),
+        ("SELECT CAST('\"b\"' AS JSON) BETWEEN 'a' AND 'c'", "0"),
+        (
+            "SELECT CASE CAST('\"a\"' AS JSON) WHEN 'a' THEN 'yes' ELSE 'no' END",
+            "no",
+        ),
+        (
+            "SELECT GREATEST(CAST('\"a\"' AS JSON), CAST('1' AS JSON))",
+            "1",
+        ),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE jc (id INT PRIMARY KEY, a JSON, b JSON, flag BOOLEAN, s VARCHAR(10))",
+        r#"INSERT INTO jc VALUES (1,'1','1.0',TRUE,'abc'),(2,'1.50','1.5',FALSE,'abc'),(3,'{"x":1,"y":2}','{"y":2,"x":1.0}',TRUE,'abc'),(4,'"abc"','"abc"',FALSE,'abc'),(5,'[1,2]','[1,2.0]',TRUE,'ABC'),(6,'true','1',TRUE,'abc'),(7,'"1"','1',FALSE,'abc'),(8,'null','null',FALSE,'abc'),(9,'{"n":1,"s":"abc","f":1.5,"t":true,"z":null}','[3,1,2]',TRUE,'abc'),(10,'"b"','"a"',FALSE,'abc')"#,
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

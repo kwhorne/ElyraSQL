@@ -210,11 +210,19 @@ gaps:
   `JSON_SEARCH`, `JSON_DEPTH`, `JSON_ARRAY_APPEND`, `JSON_ARRAY_INSERT` and
   `JSON_OVERLAPS` work as in MySQL, with its error codes. Not yet:
   `JSON_VALUE`, `JSON_TABLE`, `JSON_STORAGE_SIZE`, `MEMBER OF`, and the `*`
-  and `**` path wildcards. Two JSON values compare as text, so
-  `CAST('1' AS JSON) = CAST('1.0' AS JSON)` is 0 (MySQL: 1); `JSON_TYPE`
-  reports a DECIMAL as `DOUBLE` and a DATE or DATETIME as `STRING`, the text
-  form not recording which it was; and an invalid-JSON message does not give
-  the position.
+  and `**` path wildcards. JSON compares as in MySQL: two JSON values by
+  value and type (`1` equals `1.0`, strings case-sensitively, null < number <
+  string < object < array < boolean), which `ORDER BY`, `MIN`/`MAX`,
+  `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in
+  `=`, `<`, `<=>`, `IN` and the rest with that value converted to JSON
+  (`doc->'$.name' = 'abc'` matches `"abc"`). `BETWEEN`, `CASE`, `GREATEST`
+  and `LEAST` compare JSON as text, as MySQL does. Since the text form does
+  not record that a value was a date, `CAST(d AS JSON) = d` is 0 (MySQL: 1)
+  and `JSON_TYPE` reports a DATE or DATETIME as `STRING` and a DECIMAL as
+  `DOUBLE`. A BOOLEAN column is `true`/`false` in `JSON_ARRAY` and the
+  other JSON constructors, where MySQL has `1`/`0` (it compares with JSON
+  as a number, as in MySQL). An invalid-JSON message does not give the
+  position.
 - Vector search and `VEC_DISTANCE(...)` are ElyraSQL extensions (they mirror
   MySQL 9's vector direction but are not identical).
 - **Integer storage is always 64-bit**, but the declared width and `UNSIGNED`
