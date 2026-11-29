@@ -14956,7 +14956,13 @@ fn eq_col_literal(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
     // Coerce the literal to the column's type so index/PK key encoding matches
     // the stored entries (e.g. a DATE column vs a '2024-01-01' text literal).
     let col = &def.schema.columns[idx];
-    let original = eval_expr(lit_expr)?;
+    // The other side need not be a constant: `col = UPPER(other_col)` names a
+    // column and has no value without a row. It is no key lookup then; the
+    // scan's filter evaluates it per row. Propagating the error refused every
+    // such comparison with 1054.
+    let Ok(original) = eval_expr(lit_expr) else {
+        return Ok(None);
+    };
     match coerce(original.clone(), &col.ty, &col.name) {
         // A literal the column cannot hold exactly (`k = 1024.5` on an INT key)
         // matches nothing; seeking the rounded key would match the wrong row, so

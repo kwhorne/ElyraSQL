@@ -31,6 +31,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
     `doc = 0`, as in MySQL.
   - `BETWEEN`, `CASE`, `GREATEST` and `LEAST` still compare JSON as text,
     as MySQL does.
+- **A column compared with an expression of other columns.**
+  `WHERE b = UPPER(a)`, `WHERE n = m * 2`, `WHERE id = n - m` and every
+  other `column = expression` whose expression names a column failed with
+  1054 (unknown column). The comparison was taken for a key lookup, and its
+  other side evaluated as a constant. It is now evaluated per row, as any
+  other filter.
 
 ## [1.13.13] - 2026-11-29
 
