@@ -865,9 +865,14 @@ fn parse_path(path: &str) -> Option<Vec<Step>> {
                     while p < b.len() && b[p] != b'.' && b[p] != b'[' {
                         p += 1;
                     }
-                    steps.push(Step::Key(
-                        String::from_utf8_lossy(&b[start..p]).into_owned(),
-                    ));
+                    let key = &b[start..p];
+                    // `$.` names nothing, and `$.*` / `$**` are wildcards
+                    // this module does not navigate: refused (3143) rather
+                    // than read as a member named `*`.
+                    if key.is_empty() || key.contains(&b'*') {
+                        return None;
+                    }
+                    steps.push(Step::Key(String::from_utf8_lossy(key).into_owned()));
                 }
             }
             b'[' => {

@@ -1359,7 +1359,7 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 | "dayofmonth" | "dayofweek" | "dayofyear" | "month" | "year" | "hour"
                 | "minute" | "second" | "week" | "weekday" | "quarter" | "strcmp" | "sign"
                 | "json_length" | "json_depth" | "json_valid" | "json_contains"
-                | "json_overlaps" => ColumnType::Int,
+                | "json_overlaps" | "json_contains_path" => ColumnType::Int,
                 // A JSON document, as over a JSON aggregate:
                 // `JSON_OBJECT('ids', JSON_ARRAYAGG(id))`.
                 "json_extract"

@@ -786,9 +786,8 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
                 Ret::Json => named("json", true),
             }
         }
-        "json_length" | "json_depth" | "json_valid" | "json_contains" | "json_overlaps" => {
-            int(true)
-        }
+        "json_length" | "json_depth" | "json_valid" | "json_contains" | "json_overlaps"
+        | "json_contains_path" => int(true),
         _ => return None,
     })
 }

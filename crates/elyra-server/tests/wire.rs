@@ -17924,6 +17924,98 @@ async fn member_of_and_json_value_match_mysql() {
 }
 
 #[tokio::test]
+async fn json_contains_path_matches_mysql() {
+    // JSON_CONTAINS_PATH was missing (1235), so Laravel's
+    // `whereJsonContainsKey` failed. Also: JSON_EXTRACT with several paths,
+    // a path with a wildcard or an empty key refused with 3143 (it was read
+    // as a member named `*`, or gave NULL), and 1582 for a built-in called
+    // with the wrong number of arguments. Generated from MySQL 8.4's answers;
+    // rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":1,\"b\":{\"c\":2}}', 'one', '$.a'), JSON_CONTAINS_PATH('{\"a\":1,\"b\":{\"c\":2}}', 'one', '$.x'), JSON_CONTAINS_PATH('{\"a\":1,\"b\":{\"c\":2}}', 'one', '$.x', '$.a')", "1,0,1"),
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":1,\"b\":{\"c\":2}}', 'all', '$.x', '$.a'), JSON_CONTAINS_PATH('{\"a\":1,\"b\":{\"c\":2}}', 'all', '$.b.c', '$.a'), JSON_CONTAINS_PATH('{\"a\":1,\"b\":{\"c\":2}}', 'ALL', '$.b.c'), JSON_CONTAINS_PATH('{\"a\":1,\"b\":{\"c\":2}}', 'One', '$.b.d')", "0,1,1,0"),
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":null}', 'one', '$.a'), JSON_CONTAINS_PATH('[1,2]', 'one', '$[1]'), JSON_CONTAINS_PATH('[1,2]', 'one', '$[2]'), JSON_CONTAINS_PATH('{\"a\":1}', 'one', '$[0]'), JSON_CONTAINS_PATH('{\"a\":1}', 'one', '$')", "1,1,0,1,1"),
+        ("SELECT JSON_CONTAINS_PATH(NULL, 'one', '$.a'), JSON_CONTAINS_PATH('{\"a\":1}', NULL, '$.a'), JSON_CONTAINS_PATH('{\"a\":1}', 'one', NULL)", "NULL,NULL,NULL"),
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":1}', 'one', '$.a', NULL), JSON_CONTAINS_PATH('{\"a\":1}', 'one', '$.x', NULL), JSON_CONTAINS_PATH('{\"a\":1}', 'all', '$.a', NULL), JSON_CONTAINS_PATH('{\"a\":1}', 'all', '$.x', NULL), JSON_CONTAINS_PATH('{\"a\":1}', 'one', '$.a', 'bad')", "1,NULL,NULL,0,1"),
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":[1,{\"b\":2}]}', 'one', '$.a[1].b'), JSON_CONTAINS_PATH('{\"a b\":1}', 'one', '$.\"a b\"')", "1,1"),
+        ("SELECT id FROM cp WHERE IFNULL(JSON_CONTAINS_PATH(`options`, 'one', '$.\"language\"'), 0) ORDER BY id", "1;2"),
+        ("SELECT id FROM cp WHERE NOT IFNULL(JSON_CONTAINS_PATH(`options`, 'one', '$.\"language\"'), 0) ORDER BY id", "3;4;5"),
+        ("SELECT id FROM cp WHERE IFNULL(JSON_CONTAINS_PATH(`options`, 'one', '$.\"meta\".\"x\"'), 0) ORDER BY id", "1"),
+        ("SELECT id FROM cp WHERE IFNULL(JSON_CONTAINS_PATH(`options`, 'one', '$.\"languages\"[1]'), 0) ORDER BY id", "1"),
+        ("SELECT id FROM cp WHERE IFNULL(JSON_CONTAINS_PATH(`options`, 'one', '$[1].\"b\"'), 0) ORDER BY id", "5"),
+        ("SELECT id, JSON_CONTAINS_PATH(options, 'all', '$.language', '$.languages') FROM cp ORDER BY id", "1,1;2,0;3,0;4,NULL;5,0"),
+        ("SELECT COUNT(*) FROM cp WHERE JSON_CONTAINS_PATH(options, 'one', '$.other', '$.meta')", "2"),
+        ("SELECT JSON_EXTRACT('{\"a\":1,\"b\":[2],\"c\":null}', '$.a', '$.b'), JSON_EXTRACT('{\"a\":1,\"b\":[2],\"c\":null}', '$.x', '$.y'), JSON_EXTRACT('{\"a\":1,\"b\":[2],\"c\":null}', '$.x', '$.c'), JSON_EXTRACT('{\"a\":1,\"b\":[2],\"c\":null}', '$.a', NULL)", "[1, [2]],NULL,[null],NULL"),
+        ("SELECT id, JSON_EXTRACT(options, '$.language', '$.other') FROM cp ORDER BY id", "1,[\"en\"];2,[null];3,[1];4,NULL;5,NULL"),
+    ];
+    let errors: &[(&str, u16)] = &[
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":1}', 'any', '$.a')", 3154),
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":1}', 'one', 'a')", 3143),
+        ("SELECT JSON_CONTAINS_PATH('nope', 'one', '$.a')", 3141),
+        ("SELECT JSON_CONTAINS_PATH(1, 'one', '$.a')", 3146),
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":1}', 'one')", 1582),
+        ("SELECT JSON_CONTAINS_PATH('{\"a\":1}', 1, '$.a')", 3154),
+        ("SELECT JSON_EXTRACT('{\"a\":1}')", 1582),
+        ("SELECT JSON_EXTRACT('{\"a\":1}', '$.')", 3143),
+        ("SELECT JSON_EXTRACT('{\"a\":1}', 'x')", 3143),
+        ("SELECT JSON_EXTRACT('{\"a\":1}', '$.a', 'bad')", 3143),
+        ("SELECT JSON_SEARCH('{}')", 1582),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE cp (id INT PRIMARY KEY, options JSON)",
+        r#"INSERT INTO cp VALUES (1,'{"language":"en","languages":["en","no"],"meta":{"x":null}}'),(2,'{"language":null}'),(3,'{"other":1}'),(4,NULL),(5,'[{"a":1},{"b":2}]')"#,
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+    for (sql, code) in errors {
+        match c.query_drop(*sql).await {
+            Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, *code, "{sql}: {e:?}"),
+            other => panic!("{sql}: expected error {code}, got {other:?}"),
+        }
+    }
+    // Laravel's `whereJsonContainsKey('options->language')` and
+    // `whereJsonDoesntContainKey`, as binary-protocol prepared statements.
+    let has: Vec<i64> = c
+        .exec(
+            "select id from `cp` where ifnull(json_contains_path(`options`, 'one', '$.\"language\"'), 0) and id > ? order by id",
+            (0,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(has, vec![1, 2]);
+    let lacks: Vec<i64> = c
+        .exec(
+            "select id from `cp` where not ifnull(json_contains_path(`options`, 'one', '$.\"language\"'), 0) and id > ? order by id",
+            (0,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(lacks, vec![3, 4, 5]);
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

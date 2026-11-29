@@ -212,9 +212,10 @@ gaps:
   (doc)` and `JSON_VALUE(doc, path [RETURNING type] [... ON EMPTY] [... ON
   ERROR])` work as in MySQL, with its conversions and error codes; a
   RETURNING `FLOAT` is kept as `DOUBLE`. A path leg `[0]` on a value that is
-  not an array is the value itself, as in MySQL. Not yet: `JSON_TABLE`,
-  `JSON_STORAGE_SIZE`, `JSON_CONTAINS_PATH`, and the `*` and `**` path
-  wildcards (a path with one is refused with 3143). JSON compares as in MySQL: two JSON values by
+  not an array is the value itself, as in MySQL. `JSON_CONTAINS_PATH` and
+  `JSON_EXTRACT` with several paths work as in MySQL. Not yet: `JSON_TABLE`,
+  `JSON_STORAGE_SIZE`, and the `*` and `**` path wildcards (a path with one
+  is refused with 3143). JSON compares as in MySQL: two JSON values by
   value and type (`1` equals `1.0`, strings case-sensitively, null < number <
   string < object < array < boolean), which `ORDER BY`, `MIN`/`MAX`,
   `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in

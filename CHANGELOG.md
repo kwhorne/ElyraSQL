@@ -19,6 +19,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
     `UNSIGNED`, `DECIMAL(m,d)`, `DOUBLE`, `DATE`, `DATETIME`, `TIME`,
     `YEAR`, `CHAR(n)`, `BINARY(n)` or `JSON` with MySQL's rules and error
     codes (3966 for `ERROR ON EMPTY`, 1690 for `ERROR ON ERROR`).
+- **`JSON_CONTAINS_PATH`.** It was missing (1235), so Laravel's
+  `whereJsonContainsKey` and `whereJsonDoesntContainKey` failed. It takes
+  `'one'` or `'all'` and its paths in order, as MySQL does: a NULL or a bad
+  path after the answer is known is not looked at.
+- **`JSON_EXTRACT` with several paths.** `JSON_EXTRACT(doc, '$.a', '$.b')`
+  returns the values found as an array, NULL when none is; it was refused.
 
 ### Fixed
 
@@ -67,6 +73,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `$.a[0].b` reaches `b` when `a` is an object. It gave NULL in
   `JSON_EXTRACT`, `->`, `->>`, `JSON_LENGTH` and the other reading
   functions.
+- **JSON paths with a wildcard or an empty key.** `$.*` was read as a
+  member named `*`, so `JSON_EXTRACT(doc, '$.*')` gave NULL and
+  `JSON_SET(doc, '$.*', 1)` added a member `"*"`. A path ElyraSQL does not
+  navigate (`$.*`, `$**`, `$[*]`, `$.`) is now refused with 3143, and so is
+  any invalid path in `JSON_EXTRACT`, `->` and `->>`, which gave NULL.
+- **Wrong number of arguments to a built-in function** gives MySQL's 1582
+  (`ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT`) instead of 1105.
 
 ## [1.13.13] - 2026-11-29
 
