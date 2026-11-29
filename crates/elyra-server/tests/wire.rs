@@ -17712,6 +17712,90 @@ async fn json_compares_as_mysql() {
 }
 
 #[tokio::test]
+async fn json_unquote_results_compare_as_utf8mb4_bin() {
+    // `->>`, `JSON_UNQUOTE` and `JSON_TYPE` give `utf8mb4_bin` text, as in
+    // MySQL: case- and accent-sensitive in comparisons, LIKE, IN, BETWEEN,
+    // ORDER BY, GROUP BY, DISTINCT and MIN/MAX, unless a column's collation or
+    // an explicit COLLATE decides. They compared case-insensitively.
+    // Generated from MySQL 8.4's answers; rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT id FROM ju WHERE doc->>'$.s' = 'abc' ORDER BY id", "1"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' = 'ABC' ORDER BY id", "2"),
+        ("SELECT id FROM ju WHERE JSON_UNQUOTE(JSON_EXTRACT(doc, '$.s')) = 'abc' ORDER BY id", "1"),
+        ("SELECT id FROM ju WHERE JSON_UNQUOTE(JSON_EXTRACT(doc, '$.\"s\"')) = 'Abc' ORDER BY id", "3"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' LIKE 'a%' ORDER BY id", "1;6"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' LIKE 'A%' ORDER BY id", "2;3"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' IN ('abc', 'b') ORDER BY id", "1;4"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' <> 'abc' ORDER BY id", "2;3;4;5;6"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' > 'b' ORDER BY id", "5"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' BETWEEN 'a' AND 'b' ORDER BY id", "1;4;6"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' = 'cafe' ORDER BY id", ""),
+        ("SELECT id FROM ju ORDER BY doc->>'$.s', id", "2;3;6;1;4;5"),
+        ("SELECT id FROM ju ORDER BY JSON_UNQUOTE(JSON_EXTRACT(doc, '$.s')) DESC, id", "5;4;1;6;3;2"),
+        ("SELECT doc->>'$.s' AS s, COUNT(*) FROM ju GROUP BY s ORDER BY s", "ABC,1;Abc,1;a,1;abc,1;b,1;café,1"),
+        ("SELECT COUNT(DISTINCT doc->>'$.s') FROM ju", "6"),
+        ("SELECT MAX(doc->>'$.s'), MIN(doc->>'$.s') FROM ju", "café,ABC"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' = name ORDER BY id", "1;2;4;5;6"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' = nb ORDER BY id", "1;2;4;6"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' = 'ABC' COLLATE utf8mb4_0900_ai_ci ORDER BY id", "1;2;3"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' COLLATE utf8mb4_0900_ai_ci = 'ABC' ORDER BY id", "1;2;3"),
+        ("SELECT id FROM ju WHERE LOWER(doc->>'$.s') = 'abc' ORDER BY id", "1;2;3"),
+        ("SELECT id FROM ju WHERE CONCAT(doc->>'$.s', '') = 'ABC' ORDER BY id", "2"),
+        ("SELECT id FROM ju WHERE doc->>'$.n' = '1' ORDER BY id", "1"),
+        ("SELECT id FROM ju WHERE doc->>'$.n' = 1 ORDER BY id", "1"),
+        ("SELECT id FROM ju WHERE doc->>'$.n' > 3 ORDER BY id", "4;5;6"),
+        ("SELECT JSON_UNQUOTE('\"abc\"') = 'ABC'", "0"),
+        ("SELECT JSON_TYPE(doc) = 'object' FROM ju WHERE id = 1", "0"),
+        ("SELECT id FROM ju WHERE JSON_UNQUOTE(doc->'$.s') = 'ABC' ORDER BY id", "2"),
+        ("SELECT id FROM ju WHERE STRCMP(doc->>'$.s', 'ABC') = 0 ORDER BY id", "2"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' REGEXP '^a' ORDER BY id", "1;6"),
+        ("SELECT REPLACE(doc->>'$.s', 'A', 'z') FROM ju WHERE id = 3", "zbc"),
+        ("SELECT id FROM ju WHERE doc->>'$.s' = UPPER('abc') ORDER BY id", "2"),
+        ("SELECT DISTINCT doc->>'$.s' FROM ju ORDER BY 1", "ABC;Abc;a;abc;b;café"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE ju (id INT PRIMARY KEY, doc JSON, name VARCHAR(20), nb VARCHAR(20) COLLATE utf8mb4_bin)",
+        r#"INSERT INTO ju VALUES (1,'{"s":"abc","n":1}','ABC','abc'),(2,'{"s":"ABC","n":2}','abc','ABC'),(3,'{"s":"Abc","n":3}','x','x'),(4,'{"s":"b","n":4}','B','b'),(5,'{"s":"café","n":5}','cafe','cafe'),(6,'{"s":"a","n":6}','a','a')"#,
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+    // Laravel's `where('doc->s', $value)`, as a binary-protocol prepared
+    // statement.
+    for (value, want) in [("abc", vec![1i64]), ("ABC", vec![2]), ("cafe", vec![])] {
+        let got: Vec<i64> = c
+            .exec(
+                "select id from ju where json_unquote(json_extract(`doc`, '$.\"s\"')) = ? order by id",
+                (value,),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, want, "{value}");
+    }
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

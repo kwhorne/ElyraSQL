@@ -8346,9 +8346,26 @@ async fn select_inner(
                 si.distinct = None;
             }
             let res = Box::pin(select(db, vindex, &inner_q)).await?;
-            let QueryResult::Rows(stream) = res else {
+            let QueryResult::Rows(mut stream) = res else {
                 return Ok(res);
             };
+            // A select-list expression whose function gives its result a
+            // collation (`DISTINCT doc->>'$.s'` is `utf8mb4_bin`) de-duplicates
+            // under it; the projection paths leave computed columns at the
+            // default.
+            if s.projection.len() == stream.schema.columns.len() {
+                for (item, column) in s.projection.iter().zip(&mut stream.schema.columns) {
+                    if let sqlparser::ast::SelectItem::UnnamedExpr(e)
+                    | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } = item
+                    {
+                        if let Some(c) = predicate::explicit_collation(e)
+                            .or_else(|| predicate::derived_collation(e))
+                        {
+                            column.collation = c;
+                        }
+                    }
+                }
+            }
             return Ok(QueryResult::Rows(
                 distinct_rows(stream, d_offset, d_limit, distinct_max(), db.cancel_token()).await?,
             ));
@@ -27187,6 +27204,9 @@ fn order_key_collations(order: &[(Expr, bool)], schema: &Schema) -> Vec<elyra_co
 
 /// The collation of a direct column-reference expression, else the default.
 fn expr_collation(e: &Expr, schema: &Schema) -> elyra_core::Collation {
+    if let Some(explicit) = predicate::explicit_collation(e) {
+        return explicit;
+    }
     let index = match e {
         Expr::Identifier(id) => predicate::resolve_index(&id.value, schema).ok(),
         Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
@@ -27198,6 +27218,7 @@ fn expr_collation(e: &Expr, schema: &Schema) -> elyra_core::Collation {
     };
     index
         .map(|index| schema.columns[index].collation)
+        .or_else(|| predicate::derived_collation(e))
         .unwrap_or(elyra_core::Collation::Ci)
 }
 
