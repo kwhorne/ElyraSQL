@@ -216,7 +216,13 @@ gaps:
   `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in
   `=`, `<`, `<=>`, `IN` and the rest with that value converted to JSON
   (`doc->'$.name' = 'abc'` matches `"abc"`). `BETWEEN`, `CASE`, `GREATEST`
-  and `LEAST` compare JSON as text, as MySQL does. Since the text form does
+  and `LEAST` compare JSON as text, as MySQL does. The text `->>`,
+  `JSON_UNQUOTE` and `JSON_TYPE` return is `utf8mb4_bin`, as in MySQL:
+  `doc->>'$.name' = 'abc'` does not match `"ABC"`, and `ORDER BY`,
+  `GROUP BY`, `DISTINCT`, `LIKE` and `MIN`/`MAX` on it are case- and
+  accent-sensitive. A column's collation outranks it (`doc->>'$.name' =
+  name_col` compares under the column's), and so does an explicit
+  `COLLATE`. The `COLLATION()` function is not supported. Since the text form does
   not record that a value was a date, `CAST(d AS JSON) = d` is 0 (MySQL: 1)
   and `JSON_TYPE` reports a DATE or DATETIME as `STRING` and a DECIMAL as
   `DOUBLE`. A BOOLEAN column is `true`/`false` in `JSON_ARRAY` and the

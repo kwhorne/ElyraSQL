@@ -232,6 +232,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let coll = explicit_collation(low)
                 .or_else(|| explicit_collation(high))
                 .or_else(|| expr_collation(expr, schema))
+                .or_else(|| derived_collation(expr))
                 .unwrap_or(Collation::Ci);
             // `x BETWEEN a AND b` is `x >= a AND x <= b` with three-valued logic:
             // a NULL bound yields NULL unless the other test already forces FALSE.
@@ -777,7 +778,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             if a.is_null() || b.is_null() {
                 return Ok(Value::Null);
             }
-            let o = a.compare_coll(&b, Collation::Ci);
+            let o = a.compare_coll(&b, cmp_collation(args_exprs[0], args_exprs[1], schema));
             return Ok(match o {
                 Some(std::cmp::Ordering::Less) => Value::Int(-1),
                 Some(std::cmp::Ordering::Greater) => Value::Int(1),
@@ -3850,6 +3851,14 @@ pub(crate) fn explicit_collation(e: &Expr) -> Option<Collation> {
             ..
         } => Some(Collation::Bin),
         Expr::Nested(inner) => explicit_collation(inner),
+        // The parser attaches a trailing `COLLATE` to the path:
+        // `doc->>'$.s' COLLATE x` is `doc ->> ('$.s' COLLATE x)`. In MySQL it
+        // names the collation of the whole `doc->>'$.s'`.
+        Expr::BinaryOp {
+            op: BinaryOperator::Arrow | BinaryOperator::LongArrow,
+            right,
+            ..
+        } if matches!(right.as_ref(), Expr::Collate { .. }) => explicit_collation(right),
         _ => None,
     }
 }
@@ -3933,12 +3942,63 @@ pub(crate) fn cmp_collation(l: &Expr, r: &Expr, schema: &Schema) -> Collation {
     if let Some(explicit) = explicit_collation(l).or_else(|| explicit_collation(r)) {
         return explicit;
     }
-    if matches!(expr_collation(l, schema), Some(Collation::Bin))
-        || matches!(expr_collation(r, schema), Some(Collation::Bin))
-    {
-        Collation::Bin
-    } else {
-        Collation::Ci
+    let (lc, rc) = (expr_collation(l, schema), expr_collation(r, schema));
+    if lc == Some(Collation::Bin) || rc == Some(Collation::Bin) {
+        return Collation::Bin;
+    }
+    // A column's collation outranks one a function derives, as MySQL's
+    // coercibility has it: `doc->>'$.name' = name_col` compares under the
+    // column's `utf8mb4_0900_ai_ci`, `doc->>'$.name' = 'abc'` under the
+    // `utf8mb4_bin` of `->>`.
+    if lc.is_some() || rc.is_some() {
+        return Collation::Ci;
+    }
+    derived_collation(l)
+        .or_else(|| derived_collation(r))
+        .unwrap_or(Collation::Ci)
+}
+
+/// The collation a string function gives its result, where it is not the
+/// default: `utf8mb4_bin` for `->>`, `JSON_UNQUOTE` and `JSON_TYPE`, as in
+/// MySQL, and carried through the string functions that keep their
+/// argument's collation (`CONCAT(doc->>'$.s', '')` is still `_bin`).
+/// Outranked by a column's collation (see [`cmp_collation`]).
+pub(crate) fn derived_collation(e: &Expr) -> Option<Collation> {
+    match e {
+        Expr::Nested(inner) => derived_collation(inner),
+        Expr::BinaryOp {
+            op: BinaryOperator::LongArrow,
+            ..
+        } => Some(Collation::Bin),
+        Expr::Function(f) => {
+            let name = f
+                .name
+                .0
+                .last()
+                .map(|i| i.value.to_ascii_lowercase())
+                .unwrap_or_default();
+            match name.as_str() {
+                "json_unquote" | "json_type" => Some(Collation::Bin),
+                "concat" | "concat_ws" | "lower" | "lcase" | "upper" | "ucase" | "substring"
+                | "substr" | "mid" | "left" | "right" | "trim" | "ltrim" | "rtrim" | "replace"
+                | "reverse" | "lpad" | "rpad" | "ifnull" | "coalesce" | "min" | "max" => {
+                    match &f.args {
+                        sqlparser::ast::FunctionArguments::List(list) => {
+                            list.args.iter().find_map(|arg| match arg {
+                                sqlparser::ast::FunctionArg::Unnamed(
+                                    sqlparser::ast::FunctionArgExpr::Expr(a),
+                                ) => derived_collation(a),
+                                _ => None,
+                            })
+                        }
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        }
+        Expr::Substring { expr, .. } | Expr::Trim { expr, .. } => derived_collation(expr),
+        _ => None,
     }
 }
 

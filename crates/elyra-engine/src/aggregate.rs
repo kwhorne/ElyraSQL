@@ -664,7 +664,8 @@ pub fn build_plan(
                 name: alias.unwrap_or_else(|| expr.to_string()),
                 ty: agg_types[slot].clone(),
                 nullable: true,
-                collation: ci,
+                // `MAX(doc->>'$.s')` keeps the `_bin` of its argument.
+                collation: crate::predicate::derived_collation(expr).unwrap_or(ci),
                 qualifier: Vec::new(),
                 result_metadata: Default::default(),
             });
@@ -690,7 +691,9 @@ pub fn build_plan(
                     name: alias.unwrap_or_else(|| expr.to_string()),
                     ty: infer_computed_type(expr, schema),
                     nullable: true,
-                    collation: crate::predicate::explicit_collation(expr).unwrap_or(ci),
+                    collation: crate::predicate::explicit_collation(expr)
+                        .or_else(|| crate::predicate::derived_collation(expr))
+                        .unwrap_or(ci),
                     qualifier: Vec::new(),
                     result_metadata: Default::default(),
                 });
@@ -708,7 +711,9 @@ pub fn build_plan(
             name: alias.unwrap_or_else(|| expr.to_string()),
             ty: infer_computed_type(expr, schema),
             nullable: true,
-            collation: crate::predicate::explicit_collation(expr).unwrap_or(ci),
+            collation: crate::predicate::explicit_collation(expr)
+                .or_else(|| crate::predicate::derived_collation(expr))
+                .unwrap_or(ci),
             qualifier: Vec::new(),
             result_metadata: Default::default(),
         });
@@ -734,10 +739,15 @@ pub fn build_plan(
         .map(|&c| match schema.columns.get(c) {
             Some(col) => col.collation,
             // An appended computed group column has no stored collation: an
-            // explicit `COLLATE` gives it one, else case-insensitive.
+            // explicit `COLLATE` gives it one, or the function computing it
+            // (`GROUP BY doc->>'$.s'` groups under `utf8mb4_bin`), else
+            // case-insensitive.
             None => arg_exprs
                 .get(c - schema.columns.len())
-                .and_then(crate::predicate::explicit_collation)
+                .and_then(|e| {
+                    crate::predicate::explicit_collation(e)
+                        .or_else(|| crate::predicate::derived_collation(e))
+                })
                 .unwrap_or(elyra_core::Collation::Ci),
         })
         .collect();
@@ -897,6 +907,7 @@ fn register_agg(
         .and_then(|e| {
             crate::predicate::explicit_collation(e)
                 .or_else(|| ident_index(e, schema).map(|ci| schema.columns[ci].collation))
+                .or_else(|| crate::predicate::derived_collation(e))
         })
         .unwrap_or_default();
     // `JSON_OBJECTAGG(k, v)`: `v` is a second fed column.

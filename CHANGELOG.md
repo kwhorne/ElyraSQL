@@ -31,6 +31,17 @@ All notable changes to ElyraSQL are documented here. The format is based on
     `doc = 0`, as in MySQL.
   - `BETWEEN`, `CASE`, `GREATEST` and `LEAST` still compare JSON as text,
     as MySQL does.
+- **`->>` and `JSON_UNQUOTE` compare case-sensitively.** Their result is
+  `utf8mb4_bin` text in MySQL, and so is `JSON_TYPE`'s. Here it compared
+  under the default case- and accent-insensitive collation, so
+  `doc->>'$.name' = 'abc'` also matched `"ABC"` and `"Abc"`, and Laravel's
+  `where('doc->name', 'abc')` returned rows MySQL does not. Comparisons,
+  `LIKE`, `IN`, `BETWEEN`, `REGEXP`, `STRCMP`, `ORDER BY`, `GROUP BY`,
+  `DISTINCT` and `MIN`/`MAX` now use `utf8mb4_bin` for them, also through
+  `CONCAT` and the other string functions that keep their argument's
+  collation. A column's collation outranks it, as in MySQL
+  (`doc->>'$.name' = name_col` compares under the column's), and so does an
+  explicit `COLLATE`, which now applies to the whole `doc->>'$.name'`.
 - **A column compared with an expression of other columns.**
   `WHERE b = UPPER(a)`, `WHERE n = m * 2`, `WHERE id = n - m` and every
   other `column = expression` whose expression names a column failed with
