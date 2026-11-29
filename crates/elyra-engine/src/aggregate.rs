@@ -1205,6 +1205,12 @@ fn decimal_scale_of(expr: &Expr, schema: &Schema) -> Option<u8> {
                 .last()
                 .map(|i| i.value.to_ascii_lowercase())
                 .unwrap_or_default();
+            if name == "json_value" {
+                return match crate::jsonvalue::returning(f) {
+                    crate::jsonvalue::Ret::Decimal(_, scale) => Some(scale),
+                    _ => None,
+                };
+            }
             let (first, _) = agg_arg(f);
             let first = first?;
             match name.as_str() {
@@ -1334,6 +1340,7 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 .map(|i| i.value.to_ascii_lowercase())
                 .unwrap_or_default();
             match n.as_str() {
+                "json_value" => crate::jsonvalue::returning(f).column_type(),
                 "round" | "abs" | "ceil" | "ceiling" | "floor" | "sqrt" | "pow" | "power"
                 | "sum" | "avg" | "min" | "max" | "truncate" | "mod" => ColumnType::Float,
                 // Functions that return an integer even though their argument is

@@ -8,6 +8,9 @@
 //! where the operator is used most. In MySQL, `column->path` is a primary: it
 //! binds more tightly than any operator around it.
 //!
+//! It also parses MySQL 8's `v MEMBER OF (doc)` and `JSON_VALUE(... RETURNING
+//! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]).
+//!
 //! Every other behaviour is MySQL's dialect, delegated. [`Dialect::dialect`]
 //! reports sqlparser's `MySqlDialect`, so the parser's `dialect_of!` checks
 //! take the MySQL branches exactly as before.
@@ -18,6 +21,8 @@ use sqlparser::ast::{Expr, Statement};
 use sqlparser::dialect::{Dialect, Precedence};
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
+
+use crate::jsonvalue;
 
 /// sqlparser's MySQL dialect with `->` and `->>` binding as in MySQL. Named
 /// like the dialect it wraps so `MySqlDialect {}` reads the same everywhere.
@@ -55,12 +60,22 @@ impl Dialect for MySqlDialect {
         BASE.supports_numeric_prefix()
     }
 
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if jsonvalue::at_json_value(parser) {
+            return Some(jsonvalue::parse_json_value(parser));
+        }
+        BASE.parse_prefix(parser)
+    }
+
     fn parse_infix(
         &self,
         parser: &mut Parser,
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
+        if jsonvalue::at_member_of(parser) {
+            return Some(jsonvalue::parse_member_of(parser, expr));
+        }
         BASE.parse_infix(parser, expr, precedence)
     }
 
@@ -85,6 +100,10 @@ impl Dialect for MySqlDialect {
             // Above multiplication (and unary minus): `column->path` is a
             // primary, so nothing on either side can take its operands.
             Token::Arrow | Token::LongArrow => Some(Ok(self.prec_value(Precedence::DoubleColon))),
+            // A predicate on a bit expression, as `IN` is in MySQL: above `=`
+            // (`a = b MEMBER OF (d)` is `a = (b MEMBER OF (d))`), below `|`
+            // and arithmetic (`a + 1 MEMBER OF (d)` tests `a + 1`).
+            _ if jsonvalue::at_member_of(parser) => Some(Ok(self.prec_value(Precedence::Pipe))),
             _ => BASE.get_next_precedence(parser),
         }
     }
@@ -136,6 +155,20 @@ mod tests {
         };
         assert_eq!(op(&left), &BinaryOperator::Arrow);
         assert_eq!(op(&right), &BinaryOperator::LongArrow);
+    }
+
+    #[test]
+    fn member_of_binds_like_in() {
+        let member_of = BinaryOperator::Custom(crate::jsonvalue::MEMBER_OF.into());
+        assert_eq!(op(&expr("a MEMBER OF (d)")), &member_of);
+        assert_eq!(op(&expr("a + 1 member of(d)")), &member_of);
+        assert_eq!(op(&expr("a | b MEMBER OF (d)")), &member_of);
+        assert_eq!(op(&expr("a = b MEMBER OF (d)")), &BinaryOperator::Eq);
+        assert_eq!(op(&expr("a MEMBER OF (d) AND b")), &BinaryOperator::And);
+        // `member` is still a name.
+        Parser::parse_sql(&MySqlDialect {}, "SELECT member FROM t").unwrap();
+        Parser::parse_sql(&MySqlDialect {}, "SELECT a member FROM t").unwrap();
+        Parser::parse_sql(&MySqlDialect {}, "SELECT json_value FROM t").unwrap();
     }
 
     #[test]

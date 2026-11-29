@@ -60,6 +60,9 @@ pub enum JsonError {
     /// `JSON_ARRAY_INSERT` at a path not ending in an array index.
     /// `ER_INVALID_JSON_PATH_ARRAY_CELL` (3165).
     ArrayCell,
+    /// `JSON_VALUE ... ERROR ON EMPTY` found nothing at its path.
+    /// `ER_MISSING_JSON_VALUE` (3966).
+    Missing,
 }
 
 impl JsonError {
@@ -72,6 +75,7 @@ impl JsonError {
             JsonError::OneOrAll => 3154,
             JsonError::NullKey => 3158,
             JsonError::ArrayCell => 3165,
+            JsonError::Missing => 3966,
         }
     }
 
@@ -81,6 +85,7 @@ impl JsonError {
         match self {
             JsonError::Text | JsonError::Type | JsonError::NullKey => b"22032",
             JsonError::Path | JsonError::OneOrAll | JsonError::ArrayCell => b"42000",
+            JsonError::Missing => b"22035",
         }
     }
 }

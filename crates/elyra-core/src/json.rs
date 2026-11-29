@@ -125,6 +125,9 @@ impl Json {
             cur = match (cur, step) {
                 (Json::Obj(pairs), Step::Key(k)) => &pairs.iter().find(|(kk, _)| *kk == k)?.1,
                 (Json::Arr(items), Step::Index(i)) => items.get(i)?,
+                // MySQL reads any other value as an array of itself:
+                // `'{"a":1}'` at `$[0]` is the object.
+                (other, Step::Index(0)) => other,
                 _ => return None,
             };
         }
@@ -596,6 +599,7 @@ fn at_path<'a>(mut cur: &'a Json, steps: &[Step]) -> Option<&'a Json> {
         cur = match (cur, step) {
             (Json::Obj(pairs), Step::Key(k)) => &pairs.iter().rev().find(|(kk, _)| kk == k)?.1,
             (Json::Arr(items), Step::Index(i)) => items.get(*i)?,
+            (other, Step::Index(0)) => other,
             _ => return None,
         };
     }

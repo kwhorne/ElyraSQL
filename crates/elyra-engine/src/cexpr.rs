@@ -283,7 +283,9 @@ fn ast(expr: &Expr) -> CExpr {
 /// stay interpreted.
 fn compilable_binary(op: &BinaryOperator, left: &Expr, right: &Expr) -> bool {
     match op {
-        BinaryOperator::Arrow | BinaryOperator::LongArrow => false,
+        // `MEMBER OF` reads a BOOLEAN column as a number, which needs the
+        // expression; the row evaluator has it.
+        BinaryOperator::Arrow | BinaryOperator::LongArrow | BinaryOperator::Custom(_) => false,
         BinaryOperator::Plus | BinaryOperator::Minus
             if matches!(right, Expr::Interval(_)) || matches!(left, Expr::Interval(_)) =>
         {

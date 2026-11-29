@@ -17796,6 +17796,134 @@ async fn json_unquote_results_compare_as_utf8mb4_bin() {
 }
 
 #[tokio::test]
+async fn member_of_and_json_value_match_mysql() {
+    // MySQL 8's `v MEMBER OF (doc)` and `JSON_VALUE(doc, path [RETURNING type]
+    // [... ON EMPTY] [... ON ERROR])`, which did not parse. Generated from
+    // MySQL 8.4's answers; rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT 3 MEMBER OF('[1,2,3]'), 4 MEMBER OF('[1,2,3]')", "1,0"),
+        ("SELECT 'a' MEMBER OF('[\"a\",\"b\"]'), 'A' MEMBER OF('[\"a\",\"b\"]')", "1,0"),
+        ("SELECT '[1]' MEMBER OF('[[1],2]'), CAST('[1]' AS JSON) MEMBER OF('[[1],2]'), JSON_ARRAY(1) MEMBER OF('[[1],2]')", "0,1,1"),
+        ("SELECT 1 MEMBER OF('1'), 1 MEMBER OF('[1.0]'), 1.0 MEMBER OF('[1]'), '1' MEMBER OF('[1]')", "1,1,1,0"),
+        ("SELECT NULL MEMBER OF('[1]'), 1 MEMBER OF(NULL)", "NULL,NULL"),
+        ("SELECT TRUE MEMBER OF('[true]'), 1 MEMBER OF('[true]'), 1 MEMBER OF('{\"a\":1}')", "1,0,0"),
+        ("SELECT 1 + 1 MEMBER OF('[1,2]'), 1 = 1 MEMBER OF('[1,2]'), NOT 1 MEMBER OF('[1,2]'), 1 member of ('[1]')", "1,1,0,1"),
+        ("SELECT id FROM mv WHERE 3 MEMBER OF(tags) ORDER BY id", "1;4"),
+        ("SELECT id FROM mv WHERE 'a' MEMBER OF(tags) ORDER BY id", "1"),
+        ("SELECT id FROM mv WHERE n MEMBER OF(tags) ORDER BY id", "1;2"),
+        ("SELECT id FROM mv WHERE 'a' MEMBER OF(doc->'$.tags') ORDER BY id", "1"),
+        ("SELECT id FROM mv WHERE NOT 'a' MEMBER OF(tags) ORDER BY id", "2;3;4"),
+        ("SELECT id, flag MEMBER OF('[1]'), flag MEMBER OF('[true]') FROM mv ORDER BY id", "1,1,0;2,0,0;3,NULL,NULL;4,1,0;5,0,0"),
+        ("SELECT COUNT(*) FROM mv WHERE 'c' MEMBER OF(tags)", "1"),
+        ("SELECT JSON_VALUE('{\"a\":1}', '$.a'), JSON_VALUE('{\"a\":\"x\"}', '$.a'), JSON_VALUE('{\"a\":[1]}', '$.a'), JSON_VALUE('{\"a\":{\"b\":1}}', '$.a')", "1,x,[1],{\"b\": 1}"),
+        ("SELECT JSON_VALUE('{\"a\":null}', '$.a'), JSON_VALUE('{\"a\":1}', '$.b'), JSON_VALUE('{\"a\":true}', '$.a'), JSON_VALUE('{\"a\":1.50}', '$.a')", "NULL,NULL,true,1.5"),
+        ("SELECT JSON_VALUE('{\"a\":\"12\"}', '$.a' RETURNING SIGNED), JSON_VALUE('{\"a\":\"12x\"}', '$.a' RETURNING SIGNED), JSON_VALUE('{\"a\":12.6}', '$.a' RETURNING SIGNED), JSON_VALUE('{\"a\":2.5}', '$.a' RETURNING SIGNED)", "12,NULL,13,2"),
+        ("SELECT JSON_VALUE('{\"a\":-1}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{\"a\":18446744073709551615}', '$.a' RETURNING UNSIGNED), JSON_VALUE('{\"a\":\" 12\"}', '$.a' RETURNING SIGNED), JSON_VALUE('{\"a\":\"12 \"}', '$.a' RETURNING SIGNED)", "NULL,18446744073709551615,12,NULL"),
+        ("SELECT JSON_VALUE('{\"a\":12.678}', '$.a' RETURNING DECIMAL(5,2)), JSON_VALUE('{\"a\":12.678}', '$.a' RETURNING DECIMAL(3,2)), JSON_VALUE('{\"a\":\"5.5\"}', '$.a' RETURNING DECIMAL), JSON_VALUE('{\"a\":\"1e1\"}', '$.a' RETURNING DECIMAL(3,1))", "12.68,NULL,6,10.0"),
+        ("SELECT JSON_VALUE('{\"a\":\"2020-01-02\"}', '$.a' RETURNING DATE), JSON_VALUE('{\"a\":\"2020-02-30\"}', '$.a' RETURNING DATE), JSON_VALUE('{\"a\":\"20200102\"}', '$.a' RETURNING DATE), JSON_VALUE('{\"a\":20200102}', '$.a' RETURNING DATE)", "2020-01-02,NULL,2020-01-02,NULL"),
+        ("SELECT JSON_VALUE('{\"a\":\"2020-01-02 03:04:05.5\"}', '$.a' RETURNING DATETIME), JSON_VALUE('{\"a\":\"2020-01-02\"}', '$.a' RETURNING DATETIME), JSON_VALUE('{\"a\":\"2020-01-02T03:04:05\"}', '$.a' RETURNING DATETIME)", "2020-01-02 03:04:05,NULL,NULL"),
+        ("SELECT JSON_VALUE('{\"a\":\"abcdef\"}', '$.a' RETURNING CHAR(3)), JSON_VALUE('{\"a\":\"ü\"}', '$.a' RETURNING CHAR(1)), JSON_VALUE('{\"a\":\"xy\"}', '$.a' RETURNING CHAR)", "NULL,ü,xy"),
+        ("SELECT JSON_VALUE('{\"a\":[1]}', '$.a' RETURNING JSON), JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING JSON), JSON_VALUE('{\"a\":true}', '$.a' RETURNING SIGNED)", "[1],\"x\",1"),
+        ("SELECT JSON_VALUE('{\"a\":1}', '$.b' DEFAULT 'd' ON EMPTY), JSON_VALUE('{\"a\":1}', '$.b' NULL ON EMPTY), JSON_VALUE('{\"a\":1}', '$.b' DEFAULT -1 ON EMPTY)", "d,NULL,-1"),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING SIGNED DEFAULT 5 ON ERROR), JSON_VALUE('{\"a\":1}', '$.b' RETURNING SIGNED DEFAULT 7 ON EMPTY DEFAULT 8 ON ERROR), JSON_VALUE('nope', '$.a' DEFAULT 'x' ON ERROR), JSON_VALUE('nope', '$.a')", "5,7,x,NULL"),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a') = 'X', JSON_VALUE('{\"a\":\"ABC\"}', '$.a') LIKE 'abc', json_value('[1,2]', '$[1]'), JSON_VALUE('{\"a b\":1}', '$.\"a b\"')", "0,0,2,1"),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING CHAR(10) CHARACTER SET utf8mb4), JSON_VALUE('{\"a\":\"5\"}', '$.a' RETURNING SIGNED INTEGER), JSON_VALUE('{\"a\":\"2012\"}', '$.a' RETURNING YEAR)", "x,5,2012"),
+        ("SELECT id, JSON_VALUE(doc, '$.name') FROM mv ORDER BY id", "1,abc;2,ABC;3,Abd;4,NULL;5,NULL"),
+        ("SELECT id FROM mv WHERE JSON_VALUE(doc, '$.name') = 'abc'", "1"),
+        ("SELECT JSON_VALUE(doc, '$.name') AS nm, COUNT(*) FROM mv GROUP BY nm ORDER BY nm", "NULL,2;ABC,1;Abd,1;abc,1"),
+        ("SELECT id, JSON_VALUE(doc, '$.age' RETURNING SIGNED), JSON_VALUE(doc, '$.age' RETURNING DECIMAL(5,1)) FROM mv ORDER BY id", "1,30,30.0;2,41,41.0;3,6,5.5;4,NULL,NULL;5,NULL,NULL"),
+        ("SELECT SUM(JSON_VALUE(doc, '$.price' RETURNING DECIMAL(6,2))) FROM mv", "19.75"),
+        ("SELECT id, JSON_VALUE(doc, '$.when' RETURNING DATE), JSON_VALUE(doc, '$.when' RETURNING DATETIME) FROM mv ORDER BY id", "1,2024-01-02,NULL;2,2023-12-31,2023-12-31 10:00:00;3,NULL,NULL;4,NULL,NULL;5,NULL,NULL"),
+        ("SELECT id FROM mv WHERE JSON_VALUE(doc, '$.age' RETURNING SIGNED) > 10 ORDER BY id", "1;2"),
+        ("SELECT id, JSON_VALUE(doc, '$.age' RETURNING SIGNED DEFAULT -1 ON EMPTY DEFAULT -2 ON ERROR) FROM mv ORDER BY id", "1,30;2,41;3,6;4,-1;5,NULL"),
+        ("SELECT id, JSON_VALUE(doc, '$.tags'), JSON_VALUE(doc, '$.tags' RETURNING JSON) FROM mv ORDER BY id", "1,[\"a\", \"b\"],[\"a\", \"b\"];2,[\"c\"],[\"c\"];3,NULL,NULL;4,NULL,NULL;5,NULL,NULL"),
+        ("SELECT id, JSON_VALUE(txt, '$[0]') FROM mv WHERE id < 5 ORDER BY id", "1,1;2,x;3,NULL;4,{\"a\": 1}"),
+        ("SELECT JSON_EXTRACT('{\"a\":1}', '$[0]'), JSON_EXTRACT('5', '$[0]'), JSON_EXTRACT('5', '$[1]'), JSON_EXTRACT('{\"a\":{\"b\":2}}', '$.a[0].b'), JSON_LENGTH('{\"a\":1}', '$[0]')", "{\"a\": 1},5,NULL,2,1"),
+    ];
+    let errors: &[(&str, u16)] = &[
+        ("SELECT 1 MEMBER OF('[1')", 3141),
+        ("SELECT 1 MEMBER OF(2)", 3146),
+        ("SELECT JSON_VALUE('{\"a\":1}', '$.b' ERROR ON EMPTY)", 3966),
+        ("SELECT JSON_VALUE('nope', '$.a' ERROR ON ERROR)", 3141),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING SIGNED ERROR ON ERROR)", 1690),
+        ("SELECT JSON_VALUE('{\"a\":\"abcdef\"}', '$.a' RETURNING CHAR(3) ERROR ON ERROR)", 1690),
+        ("SELECT JSON_VALUE('{\"a\":1}', '$.a' RETURNING SIGNED DEFAULT 'q' ON ERROR)", 1292),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING SIGNED DEFAULT 7.6 ON ERROR)", 1292),
+        ("SELECT JSON_VALUE('{\"a\":1}', '$.a' RETURNING CHAR(1) DEFAULT 'qq' ON EMPTY)", 1690),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING DECIMAL(4,1) DEFAULT 1.25 ON ERROR)", 1690),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING JSON DEFAULT 'q' ON ERROR)", 3141),
+        ("SELECT JSON_VALUE(1, '$')", 3146),
+        ("SELECT JSON_VALUE('{\"a\":1}', 'nope')", 3143),
+        ("SELECT JSON_VALUE('{\"a\":1}', NULL)", 1064),
+        ("SELECT JSON_VALUE('{\"a\":1}', '$.b' DEFAULT NULL ON EMPTY)", 1064),
+        ("SELECT JSON_VALUE('{\"a\":1}', '$.b' DEFAULT 8 ON ERROR DEFAULT 7 ON EMPTY)", 1064),
+        ("SELECT JSON_VALUE('{\"a\":\"x\"}', '$.a' RETURNING VARCHAR(5))", 1064),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE mv (id INT PRIMARY KEY, doc JSON, tags JSON, txt VARCHAR(100), n INT, flag BOOLEAN)",
+        r#"INSERT INTO mv VALUES (1,'{"name":"abc","age":30,"price":"12.50","when":"2024-01-02","tags":["a","b"]}','["a","b",3]','[1,2]',3,TRUE),(2,'{"name":"ABC","age":"41","price":7.25,"when":"2023-12-31 10:00:00","tags":["c"]}','["c",1]','["x"]',1,FALSE),(3,'{"name":"Abd","age":5.5,"when":"bad"}','[]',NULL,2,NULL),(4,'{"other":1}','[3,"3"]','{"a":1}',NULL,TRUE),(5,NULL,NULL,'nope',5,FALSE)"#,
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+    for (sql, code) in errors {
+        match c.query_drop(*sql).await {
+            Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, *code, "{sql}: {e:?}"),
+            other => panic!("{sql}: expected error {code}, got {other:?}"),
+        }
+    }
+    // Binary-protocol prepared statements: a bound value in MEMBER OF, and
+    // JSON_VALUE's RETURNING type as the result's column type.
+    for (value, want) in [("a", vec![1i64]), ("A", vec![]), ("c", vec![2])] {
+        let got: Vec<i64> = c
+            .exec(
+                "select id from mv where ? member of(tags) order by id",
+                (value,),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, want, "{value}");
+    }
+    let got: Vec<(i64, Option<i64>, Option<String>)> = c
+        .exec(
+            "select id, json_value(doc, '$.age' returning signed), json_value(doc, '$.name') \
+             from mv where id <= ? order by id",
+            (3,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        got,
+        vec![
+            (1, Some(30), Some("abc".into())),
+            (2, Some(41), Some("ABC".into())),
+            (3, Some(6), Some("Abd".into())),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
