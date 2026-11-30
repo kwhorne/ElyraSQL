@@ -667,7 +667,18 @@ pub fn build_plan(
                 // `MAX(doc->>'$.s')` keeps the `_bin` of its argument.
                 collation: crate::predicate::derived_collation(expr).unwrap_or(ci),
                 qualifier: Vec::new(),
-                result_metadata: Default::default(),
+                // `MAX(b)` over a `DATETIME(3)` is a `DATETIME(3)` too.
+                result_metadata: elyra_core::ResultColumnMetadata {
+                    fractional_digits: match func {
+                        AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                            ident_index(arg, schema)
+                                .and_then(|i| schema.columns[i].result_metadata.fractional_digits)
+                                .or_else(|| crate::predicate::cast_fractional_digits(arg))
+                        }),
+                        _ => None,
+                    },
+                    ..Default::default()
+                },
             });
             plan.push(OutCol::Agg(slot));
             continue;
@@ -695,7 +706,10 @@ pub fn build_plan(
                         .or_else(|| crate::predicate::derived_collation(expr))
                         .unwrap_or(ci),
                     qualifier: Vec::new(),
-                    result_metadata: Default::default(),
+                    result_metadata: elyra_core::ResultColumnMetadata {
+                        fractional_digits: crate::predicate::cast_fractional_digits(expr),
+                        ..Default::default()
+                    },
                 });
                 plan.push(OutCol::Computed(Box::new(expr.clone())));
             }
@@ -858,6 +872,12 @@ fn register_agg(
     if func == AggFunc::Count && arg.is_none() {
         func = AggFunc::CountStar;
     }
+    // A `DATETIME(3)` sums at scale 3, as MySQL's does: its fraction is the
+    // number's (`20240115103000.125`).
+    let temporal_digits = arg
+        .and_then(|ci| schema.columns.get(ci))
+        .and_then(|c| c.result_metadata.fractional_digits)
+        .unwrap_or(0);
     let ty = match func {
         AggFunc::CountStar | AggFunc::Count => ColumnType::Int,
         // AVG divides, so over an exact input it follows the division rule:
@@ -876,7 +896,10 @@ fn register_agg(
             }
             // A date or time averages as its number (`YYYYMMDD`, ...), exactly.
             Some(ColumnType::Date) | Some(ColumnType::DateTime) | Some(ColumnType::Time) => {
-                ColumnType::Decimal(MAX_DECIMAL_PRECISION, elyra_core::DIV_SCALE_INCREMENT)
+                ColumnType::Decimal(
+                    MAX_DECIMAL_PRECISION,
+                    temporal_digits.saturating_add(elyra_core::DIV_SCALE_INCREMENT),
+                )
             }
             _ => ColumnType::Float,
         },
@@ -901,7 +924,7 @@ fn register_agg(
             // 2024-01-15 is 20240115. Declared DATE, the sum ended the
             // connection when it came back as a number.
             Some(ColumnType::Date) | Some(ColumnType::DateTime) | Some(ColumnType::Time) => {
-                ColumnType::Decimal(MAX_DECIMAL_PRECISION, 0)
+                ColumnType::Decimal(MAX_DECIMAL_PRECISION, temporal_digits)
             }
             other => other.unwrap_or(ColumnType::Float),
         },
@@ -1515,6 +1538,22 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
             }
         }
         Expr::Nested(e) | Expr::Collate { expr: e, .. } => infer_computed_type(e, schema),
+        // A cast to a date or time is that type; it was declared text, so
+        // `CAST(x AS TIME)` and a `TIME '…'` literal in a grouped query went
+        // out as strings.
+        Expr::Cast {
+            data_type: sqlparser::ast::DataType::Date,
+            ..
+        } => ColumnType::Date,
+        Expr::Cast {
+            data_type:
+                sqlparser::ast::DataType::Datetime(_) | sqlparser::ast::DataType::Timestamp(..),
+            ..
+        } => ColumnType::DateTime,
+        Expr::Cast {
+            data_type: sqlparser::ast::DataType::Time(..),
+            ..
+        } => ColumnType::Time,
         // A CASE is as exact as the branch it returns; take the first branch
         // that says anything definite, which is how the value will be typed too.
         Expr::Case {

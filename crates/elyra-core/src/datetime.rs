@@ -150,6 +150,62 @@ pub fn format_time(micros: i64) -> String {
     }
 }
 
+/// Round microseconds to `digits` fractional-second digits, half away from
+/// zero, as MySQL does when a value is stored in a `DATETIME(n)`/`TIME(n)` or
+/// cast to one: 10:30:00.5 in a `DATETIME` is 10:30:01. A DATETIME rounds its
+/// fraction of the second (so a date before 1970 does too); a TIME rounds
+/// its magnitude.
+pub fn round_fraction(micros: i64, digits: u8, signed_span: bool) -> i64 {
+    let unit = 10i64.pow(6 - u32::from(digits.min(6)));
+    if unit == 1 {
+        return micros;
+    }
+    if signed_span {
+        let magnitude = micros.unsigned_abs() as i64;
+        let rounded = (magnitude + unit / 2) / unit * unit;
+        return if micros < 0 { -rounded } else { rounded };
+    }
+    let fraction = micros.rem_euclid(1_000_000);
+    let whole = micros - fraction;
+    whole + (fraction + unit / 2) / unit * unit
+}
+
+/// The `.f…` of a value at exactly `digits` digits (none for 0).
+fn fraction_digits(micros_of_second: u64, digits: u8) -> String {
+    if digits == 0 {
+        return String::new();
+    }
+    let all = format!("{micros_of_second:06}");
+    format!(".{}", &all[..usize::from(digits.min(6))])
+}
+
+/// `format_datetime` with exactly `digits` fractional digits, as MySQL sends
+/// a `DATETIME(n)`: `2024-01-15 10:30:00.000` for `DATETIME(3)`.
+pub fn format_datetime_digits(micros: i64, digits: u8) -> String {
+    let secs = micros.div_euclid(1_000_000);
+    let frac = micros.rem_euclid(1_000_000) as u64;
+    let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
+    let tod = secs.rem_euclid(86_400);
+    let (h, mi, s) = (tod / 3600, (tod % 3600) / 60, tod % 60);
+    format!(
+        "{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}{}",
+        fraction_digits(frac, digits)
+    )
+}
+
+/// `format_time` with exactly `digits` fractional digits, as MySQL sends a
+/// `TIME(n)`.
+pub fn format_time_digits(micros: i64, digits: u8) -> String {
+    let sign = if micros < 0 { "-" } else { "" };
+    let magnitude = micros.unsigned_abs();
+    let secs = magnitude / 1_000_000;
+    let (h, mi, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
+    format!(
+        "{sign}{h:02}:{mi:02}:{s:02}{}",
+        fraction_digits(magnitude % 1_000_000, digits)
+    )
+}
+
 /// Format days-since-epoch as `YYYY-MM-DD`.
 pub fn format_date(days: i32) -> String {
     let (y, m, d) = civil_from_days(days as i64);

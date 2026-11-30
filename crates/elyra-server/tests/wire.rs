@@ -18430,6 +18430,97 @@ async fn temporal_values_in_arithmetic_match_mysql() {
 }
 
 #[tokio::test]
+async fn fractional_seconds_match_mysql() {
+    // A DATETIME(n), TIMESTAMP(n) or TIME(n) column -- and a plain DATETIME or
+    // TIME, which is n = 0 -- rounds what is written to it to n digits, as
+    // MySQL does, and sends exactly n digits. A value was stored as written
+    // (`'10:30:00.5'` in a DATETIME stayed .5, so `= '10:30:01'` was false)
+    // and always sent with six digits. Also `CAST(x AS DATETIME(n))` and the
+    // temporal literals, and a literal's column keeps its written name.
+    // Generated from MySQL 8.4's answers; rows as `a,b;c,d`, `OK` for a
+    // statement without rows.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT * FROM fs ORDER BY id", "1,2024-01-15 10:30:01,2024-01-15 10:30:00.126,10:30:01,10:30:00.13,2024-01-15 10:30:00.100000,1;2,2024-01-16 00:00:00,2025-01-01 00:00:00.000,-10:30:01,838:00:00.00,NULL,1;3,1970-01-01 00:00:00,1960-06-01 12:00:00.001,00:00:00,00:00:00.00,2024-01-01 00:00:00.000000,2"),
+        ("SELECT a = '2024-01-15 10:30:01', b = '2024-01-15 10:30:00.126', c = '10:30:01', d = '10:30:00.13' FROM fs WHERE id = 1", "1,1,1,1"),
+        ("SELECT b, d FROM fs WHERE b > '2024-06-01' ORDER BY id", "2025-01-01 00:00:00.000,838:00:00.00"),
+        ("SELECT MAX(b), MIN(d), MAX(a), MIN(e) FROM fs", "2025-01-01 00:00:00.000,00:00:00.00,2024-01-16 00:00:00,2024-01-01 00:00:00.000000"),
+        ("SELECT g, MAX(b) FROM fs GROUP BY g ORDER BY g", "1,2025-01-01 00:00:00.000;2,1960-06-01 12:00:00.001"),
+        ("SELECT fs.b, fj.x FROM fs JOIN fj ON fj.fid = fs.id ORDER BY fs.id", "2024-01-15 10:30:00.126,2024-02-02 02:02:02.03;1960-06-01 12:00:00.001,2024-02-02 02:02:02.02"),
+        ("SELECT * FROM fv ORDER BY id", "1,2024-01-15 10:30:00.126,10:30:00.13;2,2025-01-01 00:00:00.000,838:00:00.00;3,1960-06-01 12:00:00.001,00:00:00.00"),
+        ("SELECT * FROM (SELECT b, d FROM fs) t ORDER BY b", "1960-06-01 12:00:00.001,00:00:00.00;2024-01-15 10:30:00.126,10:30:00.13;2025-01-01 00:00:00.000,838:00:00.00"),
+        ("SELECT TIME '10:30:00.25', TIMESTAMP '2024-01-15 10:30:00.5', TIMESTAMP '2024-01-15 10:30:00.000'", "10:30:00.25,2024-01-15 10:30:00.5,2024-01-15 10:30:00.000"),
+        ("SELECT CAST('2024-01-15 10:30:00.5' AS DATETIME), CAST('10:30:00.125' AS TIME(2)), CAST('2024-01-15 10:30:00.1' AS DATETIME(3)), CAST('10:30:00.5' AS TIME)", "2024-01-15 10:30:01,10:30:00.13,2024-01-15 10:30:00.100,10:30:01"),
+        ("SELECT CAST(b AS DATETIME), CAST(b AS DATETIME(1)) FROM fs WHERE id = 1", "2024-01-15 10:30:00,2024-01-15 10:30:00.1"),
+        ("UPDATE fs SET b = '2024-01-01 00:00:00.0004', d = '01:00:00.555' WHERE id = 1", "OK"),
+        ("SELECT b, d FROM fs WHERE id = 1", "2024-01-01 00:00:00.000,01:00:00.56"),
+        ("INSERT INTO fs (id, b) VALUES (9, '2024-03-03 03:03:03.9995')", "OK"),
+        ("SELECT b FROM fs WHERE id = 9", "2024-03-03 03:03:04.000"),
+        ("INSERT INTO fs (id, b) SELECT 10, x FROM fj WHERE id = 1", "OK"),
+        ("SELECT b FROM fs WHERE id = 10", "2024-02-02 02:02:02.030"),
+        ("SELECT COUNT(*) FROM fs WHERE b = '2024-01-01 00:00:00'", "1"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE fs (id INT PRIMARY KEY, a DATETIME, b DATETIME(3), c TIME, d TIME(2), e TIMESTAMP(6) NULL, g INT)",
+        "INSERT INTO fs VALUES (1,'2024-01-15 10:30:00.5','2024-01-15 10:30:00.1256','10:30:00.5','10:30:00.125','2024-01-15 10:30:00.1',1),(2,'2024-01-15 23:59:59.9999','2024-12-31 23:59:59.9996','-10:30:00.5','837:59:59.999',NULL,1),(3,'1969-12-31 23:59:59.5','1960-06-01 12:00:00.0005','00:00:00.4','-00:00:00.004','2024-01-01 00:00:00',2)",
+        "CREATE TABLE fj (id INT PRIMARY KEY, fid INT, x DATETIME(2))",
+        "INSERT INTO fj VALUES (1,1,'2024-02-02 02:02:02.025'),(2,3,'2024-02-02 02:02:02.015')",
+        "CREATE VIEW fv AS SELECT id, b, d FROM fs",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let got = match c.query::<mysql_async::Row, _>(*sql).await {
+            Err(e) => panic!("{sql}: {e}"),
+            Ok(rows) if rows.is_empty() && !sql.starts_with("SELECT") => "OK".to_string(),
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.unwrap()
+                        .into_iter()
+                        .map(|v| match v {
+                            mysql_async::Value::NULL => "NULL".to_string(),
+                            mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        };
+        assert_eq!(got, *want, "{sql}");
+    }
+    // The result metadata gives the digits, as MySQL's does.
+    let rows: Vec<mysql_async::Row> = c
+        .query("SELECT a, b, c, d, e, TIME '10:30:00.25', CAST('1:2:3' AS TIME(4)) FROM fs WHERE id = 3")
+        .await
+        .unwrap();
+    let decimals: Vec<u8> = rows[0].columns_ref().iter().map(|c| c.decimals()).collect();
+    assert_eq!(decimals, vec![0, 3, 0, 2, 6, 2, 4]);
+    assert_eq!(rows[0].columns_ref()[5].name_str(), "TIME '10:30:00.25'");
+    // A bound parameter is rounded on the way in, and the binary protocol
+    // reads the stored value back.
+    c.exec_drop(
+        "INSERT INTO fs (id, b, d) VALUES (?, ?, ?)",
+        (20, "2024-05-05 05:05:05.0015", "01:02:03.005"),
+    )
+    .await
+    .unwrap();
+    let (b, d): (String, String) = c
+        .exec_first(
+            "SELECT CAST(b AS CHAR), CAST(d AS CHAR) FROM fs WHERE id = ?",
+            (20,),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(b.starts_with("2024-05-05 05:05:05.002"), "{b}");
+    assert!(d.starts_with("01:02:03.01"), "{d}");
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
