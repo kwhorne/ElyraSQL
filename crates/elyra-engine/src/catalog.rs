@@ -173,6 +173,7 @@ impl TableDef {
                 // Filled in by `load` from the declared-type sidecar, which is
                 // a separate storage key and so not reachable from here.
                 character_max_length: None,
+                fractional_digits: None,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {
@@ -510,6 +511,81 @@ pub struct ColumnDeclaration {
     pub numeric_scale: Option<u64>,
 }
 
+impl ColumnDeclaration {
+    /// The fractional-second digits of a DATETIME, TIMESTAMP or TIME column:
+    /// `n` of `datetime(n)`, 0 without one. `None` for any other type.
+    /// `time_marked`: the table has [`coldecl_time_key`].
+    pub fn fractional_digits(&self, time_marked: bool) -> Option<u8> {
+        if !matches!(self.data_type.as_str(), "datetime" | "timestamp" | "time") {
+            return None;
+        }
+        // Before 1.13.15 a `TIME(n)` was declared plain `time`, so in a table
+        // from then a plain `time` may be one with digits: leave it unknown
+        // rather than round a stored fraction away. `datetime` and
+        // `timestamp` always kept theirs.
+        if !time_marked && self.data_type == "time" && !self.column_type.contains('(') {
+            return None;
+        }
+        Some(
+            self.column_type
+                .split_once('(')
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .and_then(|(digits, _)| digits.trim().parse::<u8>().ok())
+                .map_or(0, |n| n.min(6)),
+        )
+    }
+}
+
+#[cfg(test)]
+mod fractional_digit_tests {
+    use super::ColumnDeclaration;
+
+    fn declared(data_type: &str, column_type: &str) -> ColumnDeclaration {
+        ColumnDeclaration {
+            data_type: data_type.into(),
+            column_type: column_type.into(),
+            character_maximum_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+        }
+    }
+
+    #[test]
+    fn declared_digits_and_older_plain_time() {
+        assert_eq!(
+            declared("datetime", "datetime(3)").fractional_digits(false),
+            Some(3)
+        );
+        assert_eq!(
+            declared("datetime", "datetime").fractional_digits(false),
+            Some(0)
+        );
+        assert_eq!(
+            declared("timestamp", "timestamp(6)").fractional_digits(false),
+            Some(6)
+        );
+        assert_eq!(
+            declared("time", "time(2)").fractional_digits(false),
+            Some(2)
+        );
+        // A table from before 1.13.15 declared `TIME(2)` as plain `time` too.
+        assert_eq!(declared("time", "time").fractional_digits(false), None);
+        assert_eq!(declared("time", "time").fractional_digits(true), Some(0));
+        assert_eq!(declared("date", "date").fractional_digits(true), None);
+        assert_eq!(
+            declared("varchar", "varchar(3)").fractional_digits(true),
+            None
+        );
+    }
+}
+
+/// Marks a table whose declarations were written since 1.13.15, where a plain
+/// `time` is a `TIME(0)`. Before, a `TIME(n)` was declared plain `time` too,
+/// so without the mark a plain `time` has unknown fractional digits.
+pub fn coldecl_time_key(table: &str) -> Vec<u8> {
+    format!("coldecltime::{table}").into_bytes()
+}
+
 pub fn coldecl_key(table: &str) -> Vec<u8> {
     format!("coldecl::{table}").into_bytes()
 }
@@ -807,6 +883,9 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
     // than in `TableDef::decode`. The result is cached with the definition, so
     // this costs one extra read per cache miss, not per query.
     if let Some(declarations) = load_declarations(db, table).await? {
+        let time_marked = crate::schemacache::get(db, coldecl_time_key(table))
+            .await?
+            .is_some();
         for (column, declaration) in def
             .schema
             .columns
@@ -816,6 +895,7 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             column.result_metadata.character_max_length = declaration
                 .character_maximum_length
                 .and_then(|length| u32::try_from(length).ok());
+            column.result_metadata.fractional_digits = declaration.fractional_digits(time_marked);
         }
     }
     if db.schema_cache_ok() {

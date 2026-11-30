@@ -19,8 +19,8 @@
 use elyra_core::datetime::{civil_from_days, days_from_civil};
 use elyra_core::{Error, Result};
 use sqlparser::ast::{
-    CastKind, DataType, Expr, Statement, TimezoneInfo, Value as SqlValue, Visit, VisitMut, Visitor,
-    VisitorMut,
+    CastKind, DataType, Expr, Ident, Query, SelectItem, SetExpr, Statement, TimezoneInfo,
+    Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut,
 };
 use std::ops::ControlFlow;
 
@@ -369,11 +369,17 @@ fn cast(kind: Kind, normal: String, digits: u8) -> Expr {
 }
 
 /// Turn each valid temporal literal in `statements` into a `CAST` of its
-/// normal form. Invalid ones stay, for [`check`] to report.
+/// normal form. Invalid ones stay, for [`check`] to report. A select-list
+/// item holding one keeps the name it was written with, as in MySQL
+/// (`TIME '10:30:00.25'`, not `CAST('10:30:00.25' AS TIME(2))`).
 pub(crate) fn rewrite(statements: &mut [Statement]) {
     struct Rewrite;
     impl VisitorMut for Rewrite {
         type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            name_items(&mut query.body);
+            ControlFlow::Continue(())
+        }
         fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
             if let Expr::TypedString { data_type, value } = expr {
                 if let Some(kind) = Kind::of(data_type) {
@@ -388,6 +394,52 @@ pub(crate) fn rewrite(statements: &mut [Statement]) {
     for statement in statements {
         let _ = statement.visit(&mut Rewrite);
     }
+}
+
+/// Give each unnamed select-list item that holds a valid temporal literal its
+/// written text as its name, before the literal is rewritten.
+fn name_items(body: &mut SetExpr) {
+    match body {
+        SetExpr::Select(select) => {
+            for item in &mut select.projection {
+                if let SelectItem::UnnamedExpr(expr) = item {
+                    if has_literal(expr) {
+                        let name = expr.to_string();
+                        let expr = std::mem::replace(expr, Expr::Value(SqlValue::Null));
+                        *item = SelectItem::ExprWithAlias {
+                            expr,
+                            alias: Ident::with_quote('`', name),
+                        };
+                    }
+                }
+            }
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            name_items(left);
+            name_items(right);
+        }
+        _ => {}
+    }
+}
+
+/// Whether `expr` holds a temporal literal [`rewrite`] will turn into a cast.
+fn has_literal(expr: &Expr) -> bool {
+    struct Find(bool);
+    impl Visitor for Find {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if let Expr::TypedString { data_type, value } = expr {
+                if Kind::of(data_type).is_some_and(|kind| normalize(kind, value).is_ok()) {
+                    self.0 = true;
+                    return ControlFlow::Break(());
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut find = Find(false);
+    let _ = expr.visit(&mut find);
+    find.0
 }
 
 /// The error for a temporal literal [`rewrite`] left: 1525 for a string that

@@ -2738,7 +2738,37 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
     } else {
         return Err(Error::Unsupported(format!("unsupported CAST target: {tn}")));
     };
-    Ok(out)
+    // `CAST(x AS DATETIME(n))` / `TIME(n)` rounds to n fractional digits, and
+    // to none without (n), as MySQL does: `CAST('… 10:30:00.5' AS DATETIME)`
+    // is 10:30:01. The fraction was kept whatever the target.
+    Ok(match (out, fractional_digits_of(ty)) {
+        (Value::DateTime(t), Some(digits)) => Value::DateTime(dt::round_fraction(t, digits, false)),
+        (Value::Time(t), Some(digits)) => Value::Time(dt::round_fraction(t, digits, true)),
+        (out, _) => out,
+    })
+}
+
+/// The fractional-second digits a DATETIME, TIMESTAMP or TIME type keeps: its
+/// `(n)`, or 0. `None` for any other type.
+fn fractional_digits_of(ty: &sqlparser::ast::DataType) -> Option<u8> {
+    use sqlparser::ast::DataType as D;
+    match ty {
+        D::Datetime(p) | D::Timestamp(p, _) | D::Time(p, _) => {
+            Some(p.map_or(0, |p| p.min(6) as u8))
+        }
+        _ => None,
+    }
+}
+
+/// The fractional-second digits of `CAST(x AS DATETIME(n))` or `TIME(n)` --
+/// what a `TIMESTAMP '… .25'` literal is rewritten to -- for its result
+/// column's metadata. `None` for anything else.
+pub(crate) fn cast_fractional_digits(expr: &Expr) -> Option<u8> {
+    match expr {
+        Expr::Nested(e) => cast_fractional_digits(e),
+        Expr::Cast { data_type, .. } => fractional_digits_of(data_type),
+        _ => None,
+    }
 }
 
 fn fill_random(buf: &mut [u8]) {

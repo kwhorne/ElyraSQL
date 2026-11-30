@@ -434,6 +434,14 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
                 .unwrap_or_else(|| "timestamp".into());
             declaration("timestamp", column_type, None, None, None)
         }
+        // `TIME(2)` keeps its precision, as `DATETIME(n)` does: it decides how
+        // values are rounded and shown. It was declared plain `time`.
+        DataType::Time(precision, _) => {
+            let column_type = precision
+                .map(|precision| format!("time({precision})"))
+                .unwrap_or_else(|| "time".into());
+            declaration("time", column_type, None, None, None)
+        }
         DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
             let (precision, scale) = exact_number(info);
             declaration(
@@ -654,6 +662,7 @@ pub async fn create_table(
         for key in [
             catalog::colwidth_key as fn(&str) -> Vec<u8>,
             catalog::coldecl_key,
+            catalog::coldecl_time_key,
             catalog::tblcomment_key,
             catalog::tblcollation_key,
         ] {
@@ -964,6 +973,8 @@ pub async fn create_table(
             catalog::coldecl_key(&name),
             bincode::serialize(&declarations).map_err(|e| Error::Storage(e.to_string()))?,
         ),
+        // Its declarations say `TIME(n)` as `time(n)` (see the key).
+        (catalog::coldecl_time_key(&name), b"1".to_vec()),
     ];
     // Kept for the columns added later (DROP removes it).
     if table_collation == elyra_core::Collation::Bin {
@@ -4138,7 +4149,7 @@ async fn create_table_as(
         let mut r = vec![Value::Null; def.schema.columns.len()];
         for (i, col) in def.schema.columns.iter().enumerate() {
             if let Some(v) = row.get(i) {
-                r[i] = coerce(v.clone(), &col.ty, &col.name)?;
+                r[i] = coerce_into(v.clone(), col)?;
             }
         }
         if db.strict_sql_mode() {
@@ -5809,6 +5820,7 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
     for key in [
         catalog::colwidth_key as fn(&str) -> Vec<u8>,
         catalog::coldecl_key,
+        catalog::coldecl_time_key,
         catalog::tblcomment_key,
         catalog::tblcollation_key,
     ] {
@@ -6307,7 +6319,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             let bound = bind_values(expr, insert, &def.schema);
             let v = predicate::eval_row(&bound, &def.schema, &merged)?;
             let col = &def.schema.columns[*idx];
-            merged[*idx] = coerce_for_session(db, v, &col.ty, &col.name)?;
+            merged[*idx] = round_to_column(coerce_for_session(db, v, &col.ty, &col.name)?, col);
         }
         Ok(merged)
     };
@@ -6357,7 +6369,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 if !provided[i] && generated_exprs[i].is_none() {
                     if let Some(de) = &default_exprs[i] {
                         let col = &def.schema.columns[i];
-                        row[i] = coerce(eval_expr(de)?, &col.ty, &col.name)?;
+                        row[i] = coerce_into(eval_expr(de)?, col)?;
                     }
                 }
             }
@@ -6393,11 +6405,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             for i in 0..ncols {
                 if let Some(ge) = &generated_exprs[i] {
                     let col = &def.schema.columns[i];
-                    row[i] = coerce(
-                        predicate::eval_row(ge, &def.schema, &row)?,
-                        &col.ty,
-                        &col.name,
-                    )?;
+                    row[i] = coerce_into(predicate::eval_row(ge, &def.schema, &row)?, col)?;
                 }
             }
         }
@@ -7444,7 +7452,7 @@ fn apply_before_trigger(
                 Some(crate::sessfn::DEFINER),
             );
             let val = predicate::eval_row(&expr, &empty, &[])?;
-            row[ci] = coerce(val, &schema.columns[ci].ty, &schema.columns[ci].name)?;
+            row[ci] = coerce_into(val, &schema.columns[ci])?;
         }
     }
     Ok(())
@@ -8650,7 +8658,7 @@ async fn select_inner(
                 nullable: true,
                 collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
-                result_metadata: Default::default(),
+                result_metadata: expression_metadata(&e),
             });
             vals.push(v);
         }
@@ -16928,6 +16936,7 @@ async fn join_on_row_subqueries(
 /// and so on) instead of failing.
 fn coerce_assigned(db: &Session, v: Value, col: &ColumnDef, ignore: bool) -> Result<Value> {
     coerce_with_mode(v, &col.ty, &col.name, db.strict_sql_mode() && !ignore)
+        .map(|v| round_to_column(v, col))
 }
 
 /// One row an UPDATE changes, with its assignments applied.
@@ -18520,9 +18529,11 @@ fn project_exprs(
             nullable,
             collation,
             qualifier: Vec::new(),
-            result_metadata: source_column
-                .map(|index| schema.columns[index].result_metadata)
-                .unwrap_or_default(),
+            result_metadata: match (source_column, p) {
+                (Some(index), _) => schema.columns[index].result_metadata,
+                (None, Proj::Expr(e)) => expression_metadata(e),
+                (None, Proj::Col(_)) => Default::default(),
+            },
         });
     }
 
@@ -18543,6 +18554,16 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
             .or_else(|| name.0.last().map(|name| name.value.clone())),
         TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
         _ => None,
+    }
+}
+
+/// Result metadata an expression carries by itself: the fractional-second
+/// digits of `CAST(x AS DATETIME(n))` / `TIME(n)`, which is also what a
+/// `TIMESTAMP '… .25'` literal becomes.
+fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
+    elyra_core::ResultColumnMetadata {
+        fractional_digits: predicate::cast_fractional_digits(expr),
+        ..Default::default()
     }
 }
 
@@ -22619,7 +22640,7 @@ fn set_working_rows(db: &Session, name: &str, schema: &Schema, rows: &[Vec<Value
         let mut row = vec![Value::Null; schema.columns.len()];
         for (i, col) in schema.columns.iter().enumerate() {
             if let Some(v) = r.get(i) {
-                row[i] = coerce(v.clone(), &col.ty, &col.name)?;
+                row[i] = coerce_into(v.clone(), col)?;
             }
         }
         held.push(row);
@@ -27562,6 +27583,7 @@ async fn table_delete_keys(db: &Session, name: &str) -> Result<Vec<Vec<u8>>> {
         temp_owner_key(name),
         catalog::colwidth_key(name),
         catalog::coldecl_key(name),
+        catalog::coldecl_time_key(name),
         catalog::tblcomment_key(name),
         catalog::tblcollation_key(name),
         partmeta_key(name),
@@ -27601,6 +27623,29 @@ fn source_rows(source: &SqlQuery) -> Result<Option<&[Vec<sqlparser::ast::Expr>]>
 }
 
 /// Coerce a literal value to a column's declared type.
+/// A value as written to `col`: converted to its type, and a DATETIME or TIME
+/// rounded to the column's fractional-second digits, as MySQL stores it
+/// (`'10:30:00.5'` in a `DATETIME` is 10:30:01). Comparisons and key lookups
+/// use [`coerce`], which does not round: MySQL compares a constant at its own
+/// precision.
+fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
+    coerce(v, &col.ty, &col.name).map(|v| round_to_column(v, col))
+}
+
+/// `v` rounded to `col`'s fractional-second digits, when it has them.
+fn round_to_column(v: Value, col: &ColumnDef) -> Value {
+    let Some(digits) = col.result_metadata.fractional_digits else {
+        return v;
+    };
+    match v {
+        Value::DateTime(t) => {
+            Value::DateTime(elyra_core::datetime::round_fraction(t, digits, false))
+        }
+        Value::Time(t) => Value::Time(elyra_core::datetime::round_fraction(t, digits, true)),
+        other => other,
+    }
+}
+
 fn coerce(v: Value, ty: &ColumnType, col: &str) -> Result<Value> {
     coerce_with_mode(v, ty, col, true)
 }

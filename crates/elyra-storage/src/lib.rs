@@ -291,6 +291,7 @@ pub const SCHEMA_PREFIXES: &[&[u8]] = &[
     b"viewsec::",
     b"matview::",
     b"coldecl::",
+    b"coldecltime::",
     b"colwidth::",
     b"meta::generation::",
 ];

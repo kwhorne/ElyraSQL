@@ -276,11 +276,18 @@ gaps:
   a `TIMESTAMP` literal with a time zone offset (`'… 10:30:00+01:00'`) is
   refused with 1235 (use `CONVERT_TZ`), and the ODBC forms `{d '…'}`,
   `{t '…'}` and `{ts '…'}` are a syntax error.
-- **Fractional seconds are shown with six digits.** A `DATETIME(3)` column, a
-  `TIME '10:30:00.25'` literal or a `CAST(… AS DATETIME(1))` keeps its value,
-  but a client reads the fraction as six digits (`10:30:00.250000`) where
-  MySQL shows the type's own (`10:30:00.25`), and the result metadata gives
-  no fractional precision.
+- **Fractional seconds** work as in MySQL for columns (since 1.13.15): a
+  `DATETIME(n)`, `TIMESTAMP(n)` or `TIME(n)` -- and a plain `DATETIME`, which
+  is n = 0 -- rounds what is written to it to n digits and sends exactly n
+  (`2024-01-15 10:30:00.120` from a `DATETIME(3)`), with n in the result
+  metadata, also through views, joins, derived tables and `MIN`/`MAX`; so do
+  `CAST(x AS DATETIME(n))` and `TIME '10:30:00.25'`-style literals. Not yet:
+  another expression over such a column (`CONCAT(b, '')`, `CAST(b AS
+  CHAR)`, `b + INTERVAL 1 DAY`, `IFNULL(b, …)`) or `NOW(3)` sends six digits
+  when there is a fraction (the value is right); and a plain `TIME` column
+  in a table created before 1.13.15 keeps a fraction written to it, since
+  its declaration cannot tell `TIME` from `TIME(n)`. A `TIMESTAMP` column is
+  sent with the DATETIME type code.
 - **Dates and times as numbers** work as in MySQL (since 1.13.15): where a
   number is wanted, a DATE is `YYYYMMDD`, a DATETIME `YYYYMMDDHHMMSS` and a
   TIME `[-]HHMMSS` (a DECIMAL with a fraction of a second), so `d + 0`,

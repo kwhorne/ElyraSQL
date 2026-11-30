@@ -40,6 +40,18 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `ROUND(2.5e0)` and `ROUND('2.5')` are 2 (they were 3), `ROUND(0.5e0)` is 0.
   `ROUND`, `FLOOR` and `CEIL` of a DOUBLE, a string or a date are DOUBLE, as
   in MySQL; they were BIGINT.
+- **Fractional seconds.** A `DATETIME(n)`, `TIMESTAMP(n)` or `TIME(n)`
+  column, and a plain `DATETIME` (n = 0), kept whatever fraction was written
+  to it and sent six digits. MySQL rounds a written value to the column's n
+  digits and sends exactly n: `'10:30:00.5'` in a `DATETIME` is 10:30:01,
+  `'… 10:30:00.1256'` in a `DATETIME(3)` is `.126`. So `WHERE a = '… 10:30:01'`
+  found nothing here. Now INSERT, UPDATE, `INSERT ... SELECT`, defaults and
+  generated columns round as MySQL does, a column is sent with its own
+  digits and reports them in the result metadata -- through views, joins,
+  derived tables and `MIN`/`MAX` too -- and `CAST(x AS DATETIME(n))` /
+  `TIME(n)` and the temporal literals round and report theirs. `TIME(n)` is
+  declared `time(n)` (it was `time`), and a literal in the select list keeps
+  its written name (`TIME '10:30:00.25'`, not its `CAST`).
 - **A negative TIME printed a sign on each part.** `CAST('-10:30:00' AS
   TIME)` and a TIME column holding it read back as `-10:-30:00`, and
   `'-00:30:00'` was read as `00:30:00`, half an hour off in the other
@@ -59,6 +71,17 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `MAX(COALESCE(n, 0))` and `MAX(n) > 1` or `COUNT(*) = 2` in a grouped
   query came back as the string `"1"`; they are now the number 1, as in
   MySQL.
+
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A `DATETIME(n)`/`TIMESTAMP(n)` value stored before with more than n
+  fractional digits is sent rounded to n, as MySQL would have stored it, but
+  compares at the digits it has until written again; `UPDATE t SET c = c`
+  stores it rounded. A `TIME` column in a table created before keeps the
+  fraction written to it, since its declaration cannot tell `TIME` from
+  `TIME(n)`; `ALTER TABLE t MODIFY c TIME(n)` makes it round.
 
 ## [1.13.14] - 2026-11-30
 

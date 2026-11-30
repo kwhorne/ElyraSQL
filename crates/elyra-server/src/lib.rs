@@ -427,19 +427,33 @@ fn column_length(column: &elyra_core::ColumnDef) -> u32 {
             dimensions.saturating_mul(16).saturating_add(2)
         }
         elyra_core::ColumnType::Date => 10,
-        elyra_core::ColumnType::DateTime => 19,
+        // `DATETIME(3)` is 23 wide: 19 and a point and three digits.
+        elyra_core::ColumnType::DateTime => 19 + fraction_width(column),
         elyra_core::ColumnType::Decimal(precision, scale) => {
             u32::from(*precision) + 1 + u32::from(*scale > 0)
         }
-        elyra_core::ColumnType::Time => 10,
+        elyra_core::ColumnType::Time => 10 + fraction_width(column),
         elyra_core::ColumnType::Json => u32::MAX,
     }
 }
 
-fn column_decimals(ty: &elyra_core::ColumnType) -> u8 {
-    match ty {
+/// The width a temporal column's fraction adds: a point and its digits.
+fn fraction_width(column: &elyra_core::ColumnDef) -> u32 {
+    match column.result_metadata.fractional_digits {
+        Some(digits) if digits > 0 => 1 + u32::from(digits),
+        _ => 0,
+    }
+}
+
+fn column_decimals(column: &elyra_core::ColumnDef) -> u8 {
+    match &column.ty {
         elyra_core::ColumnType::Float => 31,
         elyra_core::ColumnType::Decimal(_, scale) => *scale,
+        // A `DATETIME(3)` / `TIME(2)` reports its fractional digits, as MySQL
+        // does; clients size and format the value by it.
+        elyra_core::ColumnType::DateTime | elyra_core::ColumnType::Time => {
+            column.result_metadata.fractional_digits.unwrap_or(0)
+        }
         _ => 0,
     }
 }
@@ -456,7 +470,7 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
         } else {
             elyra_wire::BINARY_COLLATION
         },
-        decimals: column_decimals(&column.ty),
+        decimals: column_decimals(column),
     }
 }
 
@@ -861,7 +875,7 @@ async fn stream_rows<W: AsyncWrite + Send + Unpin>(
             // Encode each cell as the type advertised in the result metadata.
             // This matters for binary prepared statements.
             for (v, column) in row.iter().zip(&stream.schema.columns) {
-                write_cell(rw, v, &column.ty)?;
+                write_cell(rw, v, column)?;
             }
             rw.end_row().await?;
         }
@@ -1011,8 +1025,9 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
 #[derive(Debug, Clone, Copy)]
 enum WireTemporal {
     Date(i32),
-    DateTime(i64),
-    Time(i64),
+    /// The value and the column's fractional-second digits, when known.
+    DateTime(i64, Option<u8>),
+    Time(i64, Option<u8>),
     /// A non-strict invalid DATE is retained by the engine as MySQL's zero
     /// date sentinel rather than as a representable calendar date.
     ZeroDate,
@@ -1024,8 +1039,17 @@ impl WireTemporal {
     fn text(self) -> String {
         match self {
             WireTemporal::Date(days) => elyra_core::datetime::format_date(days),
-            WireTemporal::DateTime(micros) => elyra_core::datetime::format_datetime(micros),
-            WireTemporal::Time(micros) => elyra_core::datetime::format_time(micros),
+            // Exactly the column's digits, as MySQL sends a `DATETIME(3)`:
+            // `.120`, and `.000` for a whole second. Without them, six digits
+            // when there is a fraction.
+            WireTemporal::DateTime(micros, Some(digits)) => {
+                elyra_core::datetime::format_datetime_digits(micros, digits)
+            }
+            WireTemporal::DateTime(micros, None) => elyra_core::datetime::format_datetime(micros),
+            WireTemporal::Time(micros, Some(digits)) => {
+                elyra_core::datetime::format_time_digits(micros, digits)
+            }
+            WireTemporal::Time(micros, None) => elyra_core::datetime::format_time(micros),
             WireTemporal::ZeroDate => "0000-00-00".to_string(),
             WireTemporal::ZeroDateTime => "0000-00-00 00:00:00".to_string(),
         }
@@ -1048,7 +1072,9 @@ impl ToMysqlValue for WireTemporal {
             WireTemporal::ZeroDate if column.coltype == ColumnType::MYSQL_TYPE_DATE => {
                 writer.write_all(&[4, 0, 0, 0, 0])
             }
-            WireTemporal::DateTime(micros) if column.coltype == ColumnType::MYSQL_TYPE_DATETIME => {
+            WireTemporal::DateTime(micros, _)
+                if column.coltype == ColumnType::MYSQL_TYPE_DATETIME =>
+            {
                 let seconds = micros.div_euclid(1_000_000);
                 let fraction = micros.rem_euclid(1_000_000) as u32;
                 let days = seconds.div_euclid(86_400);
@@ -1071,7 +1097,7 @@ impl ToMysqlValue for WireTemporal {
             WireTemporal::ZeroDateTime if column.coltype == ColumnType::MYSQL_TYPE_DATETIME => {
                 writer.write_all(&[7, 0, 0, 0, 0, 0, 0, 0])
             }
-            WireTemporal::Time(micros) if column.coltype == ColumnType::MYSQL_TYPE_TIME => {
+            WireTemporal::Time(micros, _) if column.coltype == ColumnType::MYSQL_TYPE_TIME => {
                 let negative = micros.is_negative();
                 let magnitude = micros.unsigned_abs();
                 let days = magnitude / 86_400_000_000;
@@ -1117,9 +1143,26 @@ fn invalid_temporal_value(message: &str) -> io::Error {
 fn write_cell<W: AsyncWrite + Send + Unpin>(
     rw: &mut elyra_wire::RowWriter<'_, W>,
     v: &elyra_core::Value,
-    ty: &elyra_core::ColumnType,
+    column: &elyra_core::ColumnDef,
 ) -> std::io::Result<()> {
     use elyra_core::{ColumnType, Value};
+    let ty = &column.ty;
+    let digits = column.result_metadata.fractional_digits;
+    // A value is sent rounded to its column's digits. Written since 1.13.15
+    // it already is; one stored before, with more digits, goes out as MySQL
+    // would have stored it -- the value `UPDATE t SET c = c` now writes.
+    let rounded;
+    let v = match (v, digits) {
+        (Value::DateTime(t), Some(n)) => {
+            rounded = Value::DateTime(elyra_core::datetime::round_fraction(*t, n, false));
+            &rounded
+        }
+        (Value::Time(t), Some(n)) => {
+            rounded = Value::Time(elyra_core::datetime::round_fraction(*t, n, true));
+            &rounded
+        }
+        _ => v,
+    };
 
     if v.is_null() {
         return rw.write_col(None::<i64>);
@@ -1170,15 +1213,17 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
             _ => Err(incompatible_wire_value(v, ty)),
         },
         ColumnType::DateTime => match v {
-            Value::DateTime(micros) => rw.write_col(WireTemporal::DateTime(*micros)),
+            Value::DateTime(micros) => rw.write_col(WireTemporal::DateTime(*micros, digits)),
             Value::Text(value) if value == "0000-00-00 00:00:00" => {
                 rw.write_col(WireTemporal::ZeroDateTime)
             }
             _ => Err(incompatible_wire_value(v, ty)),
         },
         ColumnType::Time => match v {
-            Value::Time(micros) => rw.write_col(WireTemporal::Time(*micros)),
-            Value::Text(value) if value == "00:00:00" => rw.write_col(WireTemporal::Time(0)),
+            Value::Time(micros) => rw.write_col(WireTemporal::Time(*micros, digits)),
+            Value::Text(value) if value == "00:00:00" => {
+                rw.write_col(WireTemporal::Time(0, digits))
+            }
             _ => Err(incompatible_wire_value(v, ty)),
         },
         // Decimal and JSON both use length-encoded binary values in the MySQL

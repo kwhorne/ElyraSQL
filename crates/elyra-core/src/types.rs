@@ -150,6 +150,13 @@ pub struct ResultColumnMetadata {
     /// it. Held here rather than in [`ColumnType`] because the storage type is
     /// bincode-encoded into the catalog by position.
     pub character_max_length: Option<u32>,
+    /// Fractional-second digits of a DATETIME, TIMESTAMP or TIME: the `3` of
+    /// `DATETIME(3)`, 0 for a plain `DATETIME`. A value written to the column
+    /// is rounded to it and sent with exactly that many digits, as in MySQL.
+    /// `None` when unknown -- an expression, or a table written before
+    /// declared types were stored -- and then a value is sent with six
+    /// digits when it has a fraction and none when it has not.
+    pub fractional_digits: Option<u8>,
 }
 
 impl ColumnDef {
@@ -281,6 +288,7 @@ mod schema_metadata_tests {
                     unique_key: index == 1,
                     auto_increment: index == 0,
                     character_max_length: Some(64),
+                    fractional_digits: None,
                 };
                 column
             })

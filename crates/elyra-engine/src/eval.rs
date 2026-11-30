@@ -43,7 +43,11 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
             nullable: true,
             collation: elyra_core::Collation::Ci,
             qualifier: Vec::new(),
-            result_metadata: Default::default(),
+            // `TIME '10:30:00.25'` is a TIME(2), sent with two digits.
+            result_metadata: elyra_core::ResultColumnMetadata {
+                fractional_digits: crate::predicate::cast_fractional_digits(expr),
+                ..Default::default()
+            },
         });
         row.push(value);
     }
