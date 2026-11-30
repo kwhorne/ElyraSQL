@@ -683,6 +683,12 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         | "second" | "week" | "weekday" | "weekofyear" | "quarter" | "yearweek" | "datediff"
         | "microsecond" | "period_diff" => int(true),
         "dayname" | "monthname" => varchar(9, true),
+        // A TIME for a TIME, a DATETIME for a date, text for anything else.
+        "addtime" | "subtime" => match arg(0)?.declaration.data_type.as_str() {
+            "time" => named("time", true),
+            "date" | "datetime" | "timestamp" => named("datetime", true),
+            _ => varchar(29, true),
+        },
         "date_add" | "date_sub" | "adddate" | "subdate" => {
             let d = arg(0)?;
             match d.declaration.data_type.as_str() {
