@@ -416,7 +416,7 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
         Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => ty(inner),
         Expr::Value(value) => literal(value),
         Expr::UnaryOp { op, expr: inner } => match op {
-            UnaryOperator::Not => Some(int(ty(inner)?.nullable)),
+            UnaryOperator::Not | UnaryOperator::BangNot => Some(int(ty(inner)?.nullable)),
             UnaryOperator::Minus | UnaryOperator::Plus => {
                 let operand = ty(inner)?;
                 // `-2` stays an `int`; `-id` widens, as any arithmetic does.

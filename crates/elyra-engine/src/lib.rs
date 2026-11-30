@@ -2376,11 +2376,6 @@ impl Engine {
         if let Some(rewritten) = rewrite_tilde(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
-        // Rewrite the `!` logical-NOT prefix into `(NOT (...))` (after `~` so a
-        // mixed `!~x` is already parenthesised).
-        if let Some(rewritten) = rewrite_bang(&subst_sql) {
-            subst_sql = Cow::Owned(rewritten);
-        }
         if let Some(rewritten) = strip_sql_no_cache(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
@@ -2406,7 +2401,7 @@ impl Engine {
                     || subst_sql.contains("<<")
                     || subst_sql.contains(">>")
                 {
-                    opprec::parse_sql(&sqlparser::dialect::GenericDialect {}, subst_sql.as_ref())
+                    opprec::parse_sql(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
                         .map_err(|_| Error::Parse(e.to_string()))?
                 } else {
                     return Err(Error::Parse(e.to_string()));
@@ -6975,42 +6970,6 @@ fn parse_dml_limit(sql: &str) -> Option<DmlLimit> {
 /// Quote-aware; processes right-to-left so nested `~~x` works. Returns None if
 /// there is no top-level `~`, or if any `~`'s operand isn't a shape we can bound
 /// safely (then the original is left to fail parsing rather than be mis-scoped).
-/// Rewrite MySQL's high-precedence logical-NOT prefix `!x` into `(NOT (x))` (no
-/// SQL dialect parses a bare `!` prefix). Wrapping the tightly-bound operand in
-/// parentheses preserves `!`'s precedence: `!a = b` becomes `(NOT (a)) = b`, i.e.
-/// `(!a) = b`, not `NOT (a = b)`. Skips the `!=` operator and string/quoted
-/// contexts. Runs after `rewrite_tilde`, so `!~a` is already `!(...)`.
-fn rewrite_bang(sql: &str) -> Option<String> {
-    if !sql.contains('!') {
-        return None;
-    }
-    let mut s = sql.to_string();
-    // Rewrite the right-most `!` each pass, so nested `!!x` resolves inside-out.
-    while let Some(p) = last_top_level_bang(&s) {
-        let b = s.as_bytes();
-        let mut j = p + 1;
-        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-            j += 1;
-        }
-        let Some(end) = tilde_operand_end(&s, j) else {
-            return None; // un-boundable operand -> abandon the rewrite
-        };
-        let operand = &s[j..end];
-        let replaced = format!("(NOT ({operand}))");
-        s = format!("{}{}{}", &s[..p], replaced, &s[end..]);
-    }
-    Some(s)
-}
-
-/// Right-most top-level `!` that is a prefix operator (not part of `!=`), outside
-/// string/quoted contexts.
-fn last_top_level_bang(s: &str) -> Option<usize> {
-    crate::sqllex::rfind_top_level(s, |sql, c| {
-        // A `!` not immediately followed by `=` is the prefix operator.
-        c.byte == b'!' && sql.as_bytes().get(c.index + 1) != Some(&b'=')
-    })
-}
-
 fn rewrite_tilde(sql: &str) -> Option<String> {
     if !sql.contains('~') {
         return None;
@@ -7160,9 +7119,6 @@ pub fn fuzz_preprocess_parse(sql: &str) {
     if let Some(x) = rewrite_tilde(&s) {
         s = x;
     }
-    if let Some(x) = rewrite_bang(&s) {
-        s = x;
-    }
     if let Some(x) = strip_sql_no_cache(&s) {
         s = x;
     }
@@ -7181,7 +7137,7 @@ pub fn fuzz_preprocess_parse(sql: &str) {
     // Parse both dialects (the generic one is the ROLLUP / shift fallback).
     let _ = opprec::parse_sql(&MySqlDialect {}, &s);
     if s.to_ascii_lowercase().contains("rollup") || s.contains("<<") || s.contains(">>") {
-        let _ = opprec::parse_sql(&sqlparser::dialect::GenericDialect {}, &s);
+        let _ = opprec::parse_sql(&crate::dialect::GenericDialect {}, &s);
     }
 }
 

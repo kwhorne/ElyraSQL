@@ -50,7 +50,7 @@ pub(crate) fn identifier_eq(left: &str, right: &str) -> bool {
 /// and compiled expressions (`crate::cexpr`), so both agree exactly.
 pub(crate) fn unary_value(op: &UnaryOperator, v: Value) -> Result<Value> {
     match (op, v) {
-        (UnaryOperator::Not, v) => Ok(if v.is_null() {
+        (UnaryOperator::Not | UnaryOperator::BangNot, v) => Ok(if v.is_null() {
             Value::Null // NOT NULL = NULL (three-valued logic)
         } else if matches!(v, Value::Json(_)) {
             // MySQL evaluates `NOT doc` as `doc = 0` compared as JSON: only a
