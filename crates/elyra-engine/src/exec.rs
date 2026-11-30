@@ -23029,7 +23029,7 @@ fn null_truth_values(expr: &Expr, qualifier: &str, recursive_columns: &[String])
         Expr::Value(sqlparser::ast::Value::Null) => SqlTruth(SqlTruth::UNKNOWN),
         Expr::Nested(inner) => null_truth_values(inner, qualifier, recursive_columns),
         Expr::UnaryOp {
-            op: UnaryOperator::Not,
+            op: UnaryOperator::Not | UnaryOperator::BangNot,
             expr,
         } => null_truth_values(expr, qualifier, recursive_columns).not(),
         Expr::BinaryOp {

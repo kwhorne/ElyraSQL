@@ -20,6 +20,14 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`!` as NOT.** MySQL's `!x` was rewritten as text into `(NOT (x))`, which
+  gave up -- and the statement failed with 1064 -- inside parentheses
+  (`SUM(!b)`, `IF(!b, 'y', 'n')`), before a string (`!'abc'`) or `-1`, and
+  `!!1` came out 1 where MySQL reads `!!` as one `!` (0). `!` is parsed
+  now, binding as tightly as in MySQL, and its column is named `!b` as in
+  MySQL rather than `(NOT (b))`. A query with `GROUP BY ... WITH ROLLUP` or
+  `<<`/`>>`, which is parsed a second way, also takes `!`, `->` next to an
+  operator, `MEMBER OF` and `JSON_VALUE` now.
 - **A negative TIME printed a sign on each part.** `CAST('-10:30:00' AS
   TIME)` and a TIME column holding it read back as `-10:-30:00`, and
   `'-00:30:00'` was read as `00:30:00`, half an hour off in the other

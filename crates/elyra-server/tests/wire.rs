@@ -18224,6 +18224,82 @@ async fn temporal_literals_match_mysql() {
 }
 
 #[tokio::test]
+async fn bang_not_matches_mysql() {
+    // MySQL's `!x` was a text rewrite into `(NOT (x))` that gave up -- and
+    // the statement failed with 1064 -- inside parentheses (`SUM(!b)`,
+    // `IF(!b, ...)`), before a string or `-1`, and read `!!1` as 1 where
+    // MySQL's lexer reads `!!` as one `!`. It is parsed now, at MySQL's
+    // precedence, also in the statements parsed again for `WITH ROLLUP`.
+    // Generated from MySQL 8.4's answers; rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT !1, !0, !NULL, !2, !-1, !1.5, !0.0", "0,1,NULL,0,0,0,1"),
+        ("SELECT !'abc', !'1', !''", "1,0,1"),
+        ("SELECT !!1, !!0, !!!1, !!NULL, ! !1", "0,1,1,NULL,1"),
+        ("SELECT !b, !n, !s FROM bt ORDER BY id", "0,0,1;1,1,1;NULL,NULL,NULL;0,0,1"),
+        ("SELECT SUM(!b), SUM(!n), AVG(!b) FROM bt", "1,1,0.3333"),
+        ("SELECT IF(!b, 'y', 'n'), CASE WHEN !b THEN 1 ELSE 0 END FROM bt ORDER BY id", "n,0;y,1;n,0;n,0"),
+        ("SELECT id FROM bt WHERE !b ORDER BY id", "2"),
+        ("SELECT id FROM bt WHERE !(n > 1) ORDER BY id", "2;4"),
+        ("SELECT id FROM bt WHERE NOT !b ORDER BY id", "1;4"),
+        ("SELECT !1 + 1, !0 + 1, -!0, !1 * 5, 5 * !0", "1,2,-1,0,5"),
+        ("SELECT !1 = 0, !(1 = 0), !1 = 1, !1 BETWEEN 0 AND 1, !1 IN (0)", "1,1,0,1,1"),
+        ("SELECT !n > 0, !n IS NULL, !n LIKE '0', !n DIV 1 FROM bt ORDER BY id", "0,0,1,0;1,0,0,1;NULL,1,NULL,NULL;0,0,1,0"),
+        ("SELECT !b AND 1, !b OR 0 FROM bt ORDER BY id", "0,0;1,1;NULL,NULL;0,0"),
+        ("SELECT !1 | 2, !0 & 1, !1 ^ 1, !1 || 1", "2,1,1,1"),
+        ("SELECT 1 != 2, 1 !=2, 3!=3", "1,1,0"),
+        ("SELECT !EXISTS(SELECT 1 FROM bt WHERE id=9), !(SELECT 0)", "1,1"),
+        ("SELECT !j->'$.k' FROM bt ORDER BY id", "0;0;NULL;0"),
+        ("SELECT b, SUM(!n), COUNT(*) FROM bt GROUP BY b WITH ROLLUP ORDER BY GROUPING(b), b", "NULL,NULL,1;0,1,1;1,0,2;NULL,1,4"),
+        ("SELECT j->'$.k' = 1 AS one, COUNT(*) FROM bt GROUP BY one WITH ROLLUP ORDER BY GROUPING(one), one", "NULL,1;0,1;1,2;NULL,4"),
+        ("SELECT n << 1, !b FROM bt ORDER BY id", "6,0;0,1;NULL,NULL;18446744073709551612,0"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE bt (id INT PRIMARY KEY, b BOOLEAN, n INT, s VARCHAR(10), j JSON)",
+        r#"INSERT INTO bt VALUES (1,1,3,'a','{"k":1}'),(2,0,0,'0','{"k":2}'),(3,NULL,NULL,NULL,NULL),(4,1,-2,'x','{"k":1}')"#,
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        assert_eq!(got, *want, "{sql}");
+    }
+    // The column is named as written, as in MySQL, not `(NOT (b))`.
+    let rows: Vec<mysql_async::Row> = c.query("SELECT !b FROM bt WHERE id = 1").await.unwrap();
+    assert_eq!(rows[0].columns_ref()[0].name_str(), "!b");
+    // And over the binary protocol.
+    let ids: Vec<i64> = c
+        .exec("SELECT id FROM bt WHERE !b AND id > ? ORDER BY id", (0,))
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![2]);
+    // A view keeps the expression's meaning when its text is read back:
+    // `! !1` is two negations, `!!1` one.
+    c.query_drop("CREATE VIEW bv AS SELECT ! !1 AS a, !!1 AS b, !(1=1) AS c, !1 = 0 AS d")
+        .await
+        .unwrap();
+    let row: (i64, i64, i64, i64) = c.query_first("SELECT * FROM bv").await.unwrap().unwrap();
+    assert_eq!(row, (1, 0, 0, 1));
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
