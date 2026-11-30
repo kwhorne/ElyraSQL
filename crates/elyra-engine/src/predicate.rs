@@ -101,6 +101,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
     let expr_root = expr;
     match expr {
         Expr::Value(v) => literal(v),
+        // A temporal literal the parse left is one MySQL refuses (see
+        // `temporal`); `check` normally reports it first.
+        Expr::TypedString { data_type, value }
+            if crate::temporal::error(data_type, value).is_some() =>
+        {
+            Err(crate::temporal::error(data_type, value)
+                .unwrap_or_else(|| Error::Parse(value.clone())))
+        }
         Expr::Nested(e) => eval_row(e, schema, row),
         // `COLLATE` changes how a value compares, not the value; the comparison
         // finds it through `cmp_collation`.

@@ -35,6 +35,7 @@ mod proc;
 mod rowdec;
 mod schemacache;
 mod sessfn;
+mod temporal;
 pub use sessfn::Identity;
 mod session;
 mod sort;
@@ -2412,6 +2413,10 @@ impl Engine {
                 }
             }
         };
+        // An invalid `DATE '…'` / `TIME '…'` / `TIMESTAMP '…'` is an error
+        // before the statement runs, as in MySQL (1525), even where it would
+        // never be evaluated.
+        temporal::check(&statements)?;
 
         Ok(Frontend {
             statements,

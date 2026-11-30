@@ -300,6 +300,11 @@ pub enum Error {
     #[error("{0}")]
     IncorrectValue(String),
 
+    /// A literal that is not a value of its type, such as `DATE '2024-02-30'`.
+    /// MySQL 1525 (`ER_WRONG_VALUE`), with its text.
+    #[error("{0}")]
+    WrongValue(String),
+
     /// A built-in function called with the wrong number of arguments. MySQL
     /// 1582 (`ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT`); the function's name.
     #[error("Incorrect parameter count in the call to native function '{0}'")]
@@ -394,6 +399,7 @@ impl Error {
             Error::NoDefault(_) => 1364,  // ER_NO_DEFAULT_FOR_FIELD
             Error::IncorrectValue(_) => 1292, // ER_TRUNCATED_WRONG_VALUE
             Error::ParamCount(_) => 1582, // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+            Error::WrongValue(_) => 1525, // ER_WRONG_VALUE
             Error::TargetInSubquery(_) => 1093, // ER_UPDATE_TABLE_USED
             Error::ViewPreventsOperation(..) => 1443, // ER_VIEW_PREVENT_UPDATE
             Error::UndeclaredVariable(_) => 1327, // ER_SP_UNDECLARED_VAR

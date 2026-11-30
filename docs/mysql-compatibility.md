@@ -267,6 +267,22 @@ gaps:
   with several of them is consistent, as in MySQL. The local forms carry the
   session offset (above); the `UTC_*` forms do not. `SYSDATE()` is the exception:
   it reads the clock when it runs.
+- **Temporal literals.** `DATE '2024-01-15'`, `TIME '10:30:00'` and
+  `TIMESTAMP '2024-01-15 10:30:00'` work as in MySQL (since 1.13.15), in every
+  form MySQL takes: any punctuation between the parts (`DATE '2024/01/15'`),
+  two-digit years (`'24-01-15'`), digits only (`'20240115'`, `TIME '103000'`),
+  TIME's day prefix (`'1 10:30'`), and a fraction rounded to microseconds. An
+  invalid one is error 1525 before the statement runs, as in MySQL. Not yet:
+  a `TIMESTAMP` literal with a time zone offset (`'… 10:30:00+01:00'`) is
+  refused with 1235 (use `CONVERT_TZ`), and the ODBC forms `{d '…'}`,
+  `{t '…'}` and `{ts '…'}` are a syntax error.
+- **Fractional seconds are shown with six digits.** A `DATETIME(3)` column, a
+  `TIME '10:30:00.25'` literal or a `CAST(… AS DATETIME(1))` keeps its value,
+  but a client reads the fraction as six digits (`10:30:00.250000`) where
+  MySQL shows the type's own (`10:30:00.25`), and the result metadata gives
+  no fractional precision.
+- **Temporal values in arithmetic.** `d + 0` over a DATE (MySQL: `20240115`)
+  and the like are refused with 1366.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,

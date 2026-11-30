@@ -6,8 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **`DATE '…'`, `TIME '…'` and `TIMESTAMP '…'` literals.** They failed with
+  1235. They take every form MySQL does -- any punctuation between the parts
+  (`DATE '2024/01/15'`), two-digit years (`'24-01-15'` is 2024), digits only
+  (`'20240115'`, `TIME '103000'`), TIME's day prefix (`TIME '1 10:30'` is
+  34:30:00), and a fraction rounded to microseconds -- in `WHERE`, `INSERT`,
+  `UPDATE`, views and prepared statements alike. An invalid one (`DATE
+  '2024-02-30'`, `TIME '839:00:00'`, `TIMESTAMP '2024-01-15'`) is error 1525
+  before the statement runs, as in MySQL. A `TIMESTAMP` literal with a time
+  zone offset is refused (1235) rather than read in the wrong zone.
+
 ### Fixed
 
+- **A negative TIME printed a sign on each part.** `CAST('-10:30:00' AS
+  TIME)` and a TIME column holding it read back as `-10:-30:00`, and
+  `'-00:30:00'` was read as `00:30:00`, half an hour off in the other
+  direction. Both now read and print as in MySQL.
 - **`SUM` and `AVG` of a comparison are exact DECIMALs.** `SUM(status =
   'paid')`, `SUM(n > 4)`, `AVG(active = 1)` and the same over `AND`/`OR`,
   `IN`, `BETWEEN`, `LIKE`, `IS NULL`, `IF`, `CASE`, `COALESCE`/`IFNULL`, a
