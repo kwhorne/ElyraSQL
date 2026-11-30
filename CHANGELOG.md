@@ -6,6 +6,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.16] - 2026-11-30
+
+Date and time strings in every form MySQL reads, and the `YEAR` column type.
+
 ### Added
 
 - **The `YEAR` column type.** It was refused with 1235. A value written to one
@@ -39,6 +43,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `TIME()` read their argument as a TIME (`HOUR('100:00:00')` is 100); and a
   seventh digit of a fraction rounds it (`'… 10:30:00.1234567'` is
   .123457).
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- Some statements now give MySQL's answers where they gave others: text such
+  as `'20240115'`, `'2024/01/15'` or `'103000'` is read as a date or time
+  where it was NULL or refused, so `CAST`, date functions and comparisons
+  over it return values, and an `INSERT` of it succeeds; a `DATE` compared
+  with text that has a time of day compares as a datetime (`d =
+  '2024-01-15 10:00:00'` no longer matches 2024-01-15).
+- An invalid date or time written in strict mode is now error 1292, as in
+  MySQL; it was 1366. An application matching on 1366 for this should match
+  1292.
+- `YEAR(d)` is typed YEAR in a result (BIGINT before), as in MySQL; grouped,
+  it is still an integer. A client that reads YEAR as a date by default --
+  Connector/J with `yearIsDateType=true` -- now does so here, as against
+  MySQL.
 
 ## [1.13.15] - 2026-11-30
 

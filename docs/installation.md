@@ -17,6 +17,15 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.16"
+
+    No change to the database file; a 1.13.15 database opens in 1.13.16
+    unchanged, and no configuration changes. Date and time text in MySQL's
+    other forms (`'20240115'`, `'2024/01/15'`, `'103000'`) is now read as a
+    date or time, where it was NULL or refused; an invalid one written in
+    strict mode is error 1292 (it was 1366), as in MySQL. `YEAR` columns
+    work, and `YEAR(d)` is typed YEAR in a result, as in MySQL.
+
 !!! note "Upgrading to 1.13.15"
 
     No change to the database file; a 1.13.14 database opens in 1.13.15
@@ -1030,8 +1039,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.15   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.15
+docker pull ghcr.io/kwhorne/elyrasql:1.13.16   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.16
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
