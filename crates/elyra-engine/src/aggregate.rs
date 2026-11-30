@@ -677,6 +677,13 @@ pub fn build_plan(
                         }),
                         _ => None,
                     },
+                    // `MIN(y)` over a YEAR is a YEAR.
+                    year: matches!(func, AggFunc::Min | AggFunc::Max)
+                        && agg_arg(f).0.is_some_and(|arg| {
+                            ident_index(arg, schema)
+                                .is_some_and(|i| schema.columns[i].result_metadata.year)
+                                || crate::predicate::is_year_expr(arg)
+                        }),
                     ..Default::default()
                 },
             });
@@ -706,6 +713,8 @@ pub fn build_plan(
                         .or_else(|| crate::predicate::derived_collation(expr))
                         .unwrap_or(ci),
                     qualifier: Vec::new(),
+                    // `YEAR(d)` here is an integer: grouped, MySQL sends it
+                    // as one, not as a YEAR.
                     result_metadata: elyra_core::ResultColumnMetadata {
                         fractional_digits: crate::predicate::cast_fractional_digits(expr),
                         ..Default::default()
@@ -1554,6 +1563,10 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
             data_type: sqlparser::ast::DataType::Time(..),
             ..
         } => ColumnType::Time,
+        Expr::Cast {
+            data_type: sqlparser::ast::DataType::Custom(name, _),
+            ..
+        } if crate::exec::is_year_type(name) => ColumnType::Int,
         // A CASE is as exact as the branch it returns; take the first branch
         // that says anything definite, which is how the value will be typed too.
         Expr::Case {

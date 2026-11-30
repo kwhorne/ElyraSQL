@@ -174,6 +174,8 @@ impl TableDef {
                 // a separate storage key and so not reachable from here.
                 character_max_length: None,
                 fractional_digits: None,
+                year: false,
+                zerofill: false,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {
@@ -896,6 +898,8 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
                 .character_maximum_length
                 .and_then(|length| u32::try_from(length).ok());
             column.result_metadata.fractional_digits = declaration.fractional_digits(time_marked);
+            column.result_metadata.year = declaration.data_type == "year";
+            column.result_metadata.zerofill = column.result_metadata.year;
         }
     }
     if db.schema_cache_ok() {

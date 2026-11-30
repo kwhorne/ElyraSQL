@@ -18623,6 +18623,139 @@ async fn date_strings_match_mysql() {
 }
 
 #[tokio::test]
+async fn year_type_matches_mysql() {
+    // A YEAR column, as in MySQL: 1-69 is 2001-2069 and 70-99 1970-1999, `0`
+    // is 0000 but `'0'` 2000, a fraction rounds, a date gives its year; 1900,
+    // 2156 and -1 are out of range (1264), `'abc'` not a number (1366),
+    // `'2024x'` truncated (1265); `YEAR(2)` is 1818. A column's value goes
+    // out as `0000`, an expression's (`MIN(y)`, `CAST(x AS YEAR)`) as it is.
+    // The type was refused with 1235. Generated from MySQL 8.4's answers;
+    // rows as `a,b;c,d`, `OK` for a statement, `E<code>` for an error.
+    let cases: &[(&str, &str)] = &[
+        ("CREATE TABLE ty2 (a YEAR(2))", "E1818"),
+        ("CREATE TABLE ty2 (a YEAR(4), b YEAR NOT NULL DEFAULT 2000, c YEAR DEFAULT '24')", "OK"),
+        ("INSERT INTO ty VALUES (1, 2024), (2, '2024'), (3, 24), (4, '24'), (5, 0), (6, '0'), (7, '00'), (8, 70), (9, 1901), (10, 2155)", "OK"),
+        ("INSERT INTO ty VALUES (14, 2024.6), (17, DATE '2023-05-06'), (18, '1999.5'), (19, NULL), (20, 69), (21, '0000')", "OK"),
+        ("INSERT INTO ty VALUES (11, 1900)", "E1264"),
+        ("INSERT INTO ty VALUES (12, 2156)", "E1264"),
+        ("INSERT INTO ty VALUES (13, 'abc')", "E1366"),
+        ("INSERT INTO ty VALUES (15, '2024x')", "E1265"),
+        ("INSERT INTO ty VALUES (16, -1)", "E1264"),
+        ("INSERT INTO ty VALUES (22, 99.5)", "E1264"),
+        ("SELECT id, y FROM ty ORDER BY id", "1,2024;2,2024;3,2024;4,2024;5,0000;6,2000;7,2000;8,1970;9,1901;10,2155;14,2025;17,2023;18,2000;19,NULL;20,2069;21,0000"),
+        ("SELECT y + 1, y * 2, y = 2024, y = '2024', y DIV 100, -y FROM ty WHERE id = 1", "2025,4048,1,1,20,-2024"),
+        ("SELECT id, y FROM ty WHERE y < 2000 ORDER BY id", "5,0000;8,1970;9,1901;21,0000"),
+        ("SELECT id FROM ty WHERE y BETWEEN 1990 AND 2001 ORDER BY id", "6;7;18"),
+        ("SELECT id FROM ty ORDER BY y, id", "19;5;21;9;8;6;7;18;17;1;2;3;4;14;20;10"),
+        ("SELECT MIN(y), MAX(y), SUM(y), AVG(y), COUNT(DISTINCT y) FROM ty", "0,2155,26239,1749.2667,9"),
+        ("SELECT CAST(y AS SIGNED), IFNULL(y, 0) FROM ty WHERE id = 5", "0,0"),
+        ("SELECT CAST(2024 AS YEAR), CAST('24' AS YEAR), CAST(24 AS YEAR), CAST(1900 AS YEAR), CAST(DATE '2023-05-06' AS YEAR), CAST('abc' AS YEAR), CAST('0' AS YEAR), CAST(0 AS YEAR)", "2024,2024,2024,NULL,2023,NULL,2000,0"),
+        ("SELECT YEAR('2024-01-15'), YEAR(DATE '2024-01-15') + 0", "2024,2024"),
+        ("INSERT INTO ty2 (a) VALUES (0)", "OK"),
+        ("SELECT a, b, c FROM ty2", "0000,2000,2024"),
+        ("UPDATE ty SET y = y + 1 WHERE id = 1", "OK"),
+        ("UPDATE ty SET y = 2155 + 1 WHERE id = 1", "E1264"),
+        ("SELECT y FROM ty WHERE id = 1", "2025"),
+        ("SHOW COLUMNS FROM ty", "id,int,NO,PRI,NULL,;y,year,YES,MUL,NULL,"),
+        ("SELECT DATA_TYPE, COLUMN_TYPE, NUMERIC_PRECISION FROM information_schema.COLUMNS WHERE TABLE_NAME = 'ty' AND COLUMN_NAME = 'y'", "year,year,NULL"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE ty (id INT PRIMARY KEY, y YEAR, KEY(y))")
+        .await
+        .unwrap();
+    for (sql, want) in cases {
+        let got = match c.query::<mysql_async::Row, _>(*sql).await {
+            Err(mysql_async::Error::Server(e)) => format!("E{}", e.code),
+            Err(e) => panic!("{sql}: {e}"),
+            Ok(rows)
+                if rows.is_empty() && !sql.starts_with("SELECT") && !sql.starts_with("SHOW") =>
+            {
+                "OK".to_string()
+            }
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.unwrap()
+                        .into_iter()
+                        .map(|v| match v {
+                            mysql_async::Value::NULL => "NULL".to_string(),
+                            mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        };
+        assert_eq!(got, *want, "{sql}");
+    }
+    // The column is described as MySQL describes it: YEAR, four wide,
+    // UNSIGNED ZEROFILL; an expression's YEAR UNSIGNED BINARY. Grouped,
+    // `YEAR(d)` is an integer, as in MySQL.
+    use mysql_async::consts::ColumnFlags as F;
+    let rows: Vec<mysql_async::Row> = c
+        .query("SELECT y, CAST(0 AS YEAR), YEAR('2024-01-15') FROM ty WHERE id = 5")
+        .await
+        .unwrap();
+    let rows_min: Vec<mysql_async::Row> = c.query("SELECT MIN(y) FROM ty").await.unwrap();
+    let columns = rows[0]
+        .columns_ref()
+        .iter()
+        .chain(rows_min[0].columns_ref())
+        .collect::<Vec<_>>();
+    for (i, column) in columns.iter().enumerate() {
+        let name = column.name_str();
+        assert_eq!(
+            column.column_type(),
+            MySqlColumnType::MYSQL_TYPE_YEAR,
+            "{name}"
+        );
+        assert_eq!(column.column_length(), 4, "{name}");
+        let flags = if i == 0 {
+            F::UNSIGNED_FLAG | F::ZEROFILL_FLAG
+        } else {
+            F::UNSIGNED_FLAG | F::BINARY_FLAG
+        };
+        assert!(column.flags().contains(flags), "{name}");
+        assert_eq!(i == 0, column.flags().contains(F::ZEROFILL_FLAG), "{name}");
+    }
+    let rows: Vec<mysql_async::Row> = c
+        .query("SELECT YEAR(CAST('2024-01-15' AS DATE)) AS g, COUNT(*) FROM ty GROUP BY g")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows[0].columns_ref()[0].column_type(),
+        MySqlColumnType::MYSQL_TYPE_LONGLONG
+    );
+    // Over the binary protocol a YEAR is two bytes, and a bound parameter
+    // is written by the YEAR rules.
+    c.exec_drop("INSERT INTO ty VALUES (?, ?)", (30, 45))
+        .await
+        .unwrap();
+    c.exec_drop("INSERT INTO ty VALUES (?, ?)", (31, "1999"))
+        .await
+        .unwrap();
+    let years: Vec<(i64, u16)> = c
+        .exec(
+            "SELECT id, y FROM ty WHERE id IN (?, ?, ?) ORDER BY id",
+            (5, 30, 31),
+        )
+        .await
+        .unwrap();
+    assert_eq!(years, vec![(5, 0), (30, 2045), (31, 1999)]);
+    let err = c
+        .exec_drop("INSERT INTO ty VALUES (?, ?)", (32, 1800))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1264),
+        "{err}"
+    );
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

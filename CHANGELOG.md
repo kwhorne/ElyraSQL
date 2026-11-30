@@ -6,6 +6,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **The `YEAR` column type.** It was refused with 1235. A value written to one
+  follows MySQL's YEAR rules: 1-69 is 2001-2069, 70-99 is 1970-1999, `0` is
+  0000 but `'0'` and `'00'` are 2000, a fraction rounds, a date gives its
+  year; out of range (1900, 2156, -1) is 1264, `'abc'` 1366 and `'2024x'`
+  1265 in strict mode, and what MySQL stores without it. `YEAR(4)` is
+  `YEAR`; another width is 1818. The column goes out as MySQL sends it: the
+  YEAR type code, `UNSIGNED ZEROFILL`, four digits wide (`0000`), two bytes
+  over the binary protocol; `SHOW COLUMNS` and `information_schema` say
+  `year`. `CAST(x AS YEAR)` works, and `YEAR(d)`, `CAST(x AS YEAR)` and
+  `MIN`/`MAX` of a YEAR are typed YEAR, as in MySQL (`YEAR(d)` was a
+  BIGINT).
+
 ### Fixed
 
 - **Date and time strings in MySQL's other forms.** Only `YYYY-MM-DD[

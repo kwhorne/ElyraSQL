@@ -157,6 +157,14 @@ pub struct ResultColumnMetadata {
     /// declared types were stored -- and then a value is sent with six
     /// digits when it has a fraction and none when it has not.
     pub fractional_digits: Option<u8>,
+    /// A `YEAR`: a column declared so, or `YEAR(d)`, `CAST(x AS YEAR)` or
+    /// `MIN`/`MAX` of one. Its integer value is a year (0 for 0000), written
+    /// to a column by MySQL's YEAR rules and sent with the YEAR type code.
+    pub year: bool,
+    /// A YEAR column's own value, which MySQL describes as `ZEROFILL` and
+    /// sends four digits wide (`0000`); an expression's YEAR goes out as it
+    /// is (`0`).
+    pub zerofill: bool,
 }
 
 impl ColumnDef {
@@ -289,6 +297,8 @@ mod schema_metadata_tests {
                     auto_increment: index == 0,
                     character_max_length: Some(64),
                     fractional_digits: None,
+                    year: false,
+                    zerofill: false,
                 };
                 column
             })

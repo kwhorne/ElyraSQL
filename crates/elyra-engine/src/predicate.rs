@@ -2666,6 +2666,15 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
         }
         _ => {}
     }
+    // `CAST(x AS YEAR)`: MySQL's YEAR rules, NULL for no year.
+    if let D::Custom(name, _) = ty {
+        if crate::exec::is_year_type(name) {
+            return Ok(match v.to_year() {
+                Some((year, None | Some(elyra_core::YearWarning::Truncated))) => Value::Int(year),
+                _ => Value::Null,
+            });
+        }
+    }
     let tn = ty.to_string().to_ascii_uppercase();
     let out = if tn.starts_with("CHAR")
         || tn.starts_with("VARCHAR")
@@ -2744,6 +2753,24 @@ fn fractional_digits_of(ty: &sqlparser::ast::DataType) -> Option<u8> {
             Some(p.map_or(0, |p| p.min(6) as u8))
         }
         _ => None,
+    }
+}
+
+/// A YEAR by itself: `YEAR(d)` and `CAST(x AS YEAR)`, which MySQL types
+/// YEAR.
+pub(crate) fn is_year_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_year_expr(e),
+        Expr::Cast {
+            data_type: sqlparser::ast::DataType::Custom(name, _),
+            ..
+        } => crate::exec::is_year_type(name),
+        Expr::Function(f) => {
+            f.name.0.len() == 1
+                && f.name.0[0].value.eq_ignore_ascii_case("year")
+                && matches!(&f.args, sqlparser::ast::FunctionArguments::List(list) if list.args.len() == 1)
+        }
+        _ => false,
     }
 }
 
