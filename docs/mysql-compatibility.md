@@ -291,8 +291,7 @@ gaps:
 - **Dates and times as numbers** work as in MySQL (since 1.13.15): where a
   number is wanted, a DATE is `YYYYMMDD`, a DATETIME `YYYYMMDDHHMMSS` and a
   TIME `[-]HHMMSS` (a DECIMAL with a fraction of a second), so `d + 0`,
-  `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers. Not
-  yet: the `YEAR` column type is refused (1235).
+  `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers.
 - **Date and time strings** are read as MySQL reads them (since 1.13.16) --
   in `CAST`, a date or time function's argument, a comparison, and a value
   written to a `DATE`, `DATETIME` or `TIME` column: any punctuation between
@@ -308,6 +307,18 @@ gaps:
   (`d = 'abc'`) finds nothing, where MySQL refuses it with 1525; and a
   `TIME` literal compared with text compares as a time, where MySQL compares
   the two as text.
+- **`YEAR` columns** work as in MySQL (since 1.13.16): a number 1-69 is
+  2001-2069 and 70-99 1970-1999, `0` is 0000 but `'0'` and `'00'` are 2000, a
+  fraction rounds (`'1999.5'` is 2000), a date gives its year; 1900, 2156 and
+  -1 are refused with 1264, `'abc'` with 1366 and `'2024x'` with 1265 (stored
+  as MySQL stores them in non-strict mode or with `IGNORE`). `YEAR(4)` is
+  `YEAR`, and any other width is 1818. The column is sent with the YEAR type
+  code, `UNSIGNED ZEROFILL`, four digits wide (`0000`); `YEAR(d)`, `CAST(x AS
+  YEAR)` and `MIN`/`MAX` of a YEAR are YEARs too, sent as they are, as in
+  MySQL. Not yet: a YEAR column compared with a two-digit number or text
+  (`y = 24`, `y = '24'`) compares with 24 itself, where MySQL reads it as
+  2024; a YEAR of 0 as text (`CONCAT(y, '')`) is `0`, not `0000`; and
+  `COALESCE` and `CASE` over a YEAR are integers, not YEARs.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,

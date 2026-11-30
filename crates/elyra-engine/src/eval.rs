@@ -46,6 +46,7 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
             // `TIME '10:30:00.25'` is a TIME(2), sent with two digits.
             result_metadata: elyra_core::ResultColumnMetadata {
                 fractional_digits: crate::predicate::cast_fractional_digits(expr),
+                year: crate::predicate::is_year_expr(expr),
                 ..Default::default()
             },
         });

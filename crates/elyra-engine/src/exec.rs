@@ -452,8 +452,17 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
                 Some(scale),
             )
         }
+        DataType::Custom(name, _) if is_year_type(name) => {
+            map_type(dt)?;
+            declaration("year", "year", None, None, None)
+        }
         _ => declaration_from_storage_type(&map_type(dt)?),
     })
+}
+
+/// `YEAR` as a column type or a CAST target.
+pub(crate) fn is_year_type(name: &sqlparser::ast::ObjectName) -> bool {
+    name.0.len() == 1 && name.0[0].value.eq_ignore_ascii_case("year")
 }
 
 /// Metadata fallback for catalogs created before declared-type sidecars existed.
@@ -598,6 +607,15 @@ fn map_type(dt: &DataType) -> Result<ColumnType> {
                     Error::Type("VECTOR requires a dimension, e.g. VECTOR(768)".into())
                 })?;
             ColumnType::Vector(dim)
+        }
+        // A YEAR is stored as its year, an integer (0 for 0000); its
+        // declaration marks it. `YEAR(4)` is the same, and any other width is
+        // MySQL's 1818.
+        DataType::Custom(name, args) if is_year_type(name) => {
+            if args.iter().any(|width| width.trim() != "4") {
+                return Err(Error::InvalidYearWidth);
+            }
+            ColumnType::Int
         }
         // Spatial geometry columns are stored as WKT text.
         DataType::Custom(name, _)
@@ -6319,7 +6337,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             let bound = bind_values(expr, insert, &def.schema);
             let v = predicate::eval_row(&bound, &def.schema, &merged)?;
             let col = &def.schema.columns[*idx];
-            merged[*idx] = round_to_column(coerce_for_session(db, v, &col.ty, &col.name)?, col);
+            merged[*idx] = coerce_to_column(v, col, db.strict_sql_mode())?;
         }
         Ok(merged)
     };
@@ -16935,8 +16953,7 @@ async fn join_on_row_subqueries(
 /// way MySQL's non-strict mode does (an invalid date becomes the zero date,
 /// and so on) instead of failing.
 fn coerce_assigned(db: &Session, v: Value, col: &ColumnDef, ignore: bool) -> Result<Value> {
-    coerce_with_mode(v, &col.ty, &col.name, db.strict_sql_mode() && !ignore)
-        .map(|v| round_to_column(v, col))
+    coerce_to_column(v, col, db.strict_sql_mode() && !ignore)
 }
 
 /// One row an UPDATE changes, with its assignments applied.
@@ -18563,6 +18580,7 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
 fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
     elyra_core::ResultColumnMetadata {
         fractional_digits: predicate::cast_fractional_digits(expr),
+        year: predicate::is_year_expr(expr),
         ..Default::default()
     }
 }
@@ -27629,7 +27647,40 @@ fn source_rows(source: &SqlQuery) -> Result<Option<&[Vec<sqlparser::ast::Expr>]>
 /// use [`coerce`], which does not round: MySQL compares a constant at its own
 /// precision.
 fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
-    coerce(v, &col.ty, &col.name).map(|v| round_to_column(v, col))
+    coerce_to_column(v, col, true)
+}
+
+/// `v` as written to `col`, in strict SQL mode or not: converted to its
+/// type, a YEAR by MySQL's YEAR rules, and a DATETIME or TIME rounded to the
+/// column's fractional-second digits.
+fn coerce_to_column(v: Value, col: &ColumnDef, strict: bool) -> Result<Value> {
+    if col.result_metadata.year {
+        return year_into(v, &col.name, strict);
+    }
+    coerce_with_mode(v, &col.ty, &col.name, strict).map(|v| round_to_column(v, col))
+}
+
+/// `v` written to the YEAR column `col`, as MySQL writes it: `24` is 2024,
+/// `'0'` is 2000, `1900` is out of range (1264), `'abc'` not a number (1366)
+/// and `'2024x'` truncated (1265) -- refused in strict mode, stored as MySQL
+/// stores them without it.
+fn year_into(v: Value, col: &str, strict: bool) -> Result<Value> {
+    let Some((year, warning)) = v.to_year() else {
+        return Ok(Value::Null);
+    };
+    match warning {
+        Some(warning) if strict => Err(match warning {
+            elyra_core::YearWarning::OutOfRange => {
+                Error::OutOfRange(format!("Out of range value for column '{col}'"))
+            }
+            elyra_core::YearWarning::NotANumber => Error::Type(format!(
+                "Incorrect integer value: '{}' for column '{col}'",
+                v.to_wire_string().unwrap_or_default()
+            )),
+            elyra_core::YearWarning::Truncated => Error::DataTruncated(col.to_string(), 1),
+        }),
+        _ => Ok(Value::Int(year)),
+    }
 }
 
 /// `v` rounded to `col`'s fractional-second digits, when it has them.
@@ -27648,10 +27699,6 @@ fn round_to_column(v: Value, col: &ColumnDef) -> Value {
 
 fn coerce(v: Value, ty: &ColumnType, col: &str) -> Result<Value> {
     coerce_with_mode(v, ty, col, true)
-}
-
-fn coerce_for_session(db: &Session, v: Value, ty: &ColumnType, col: &str) -> Result<Value> {
-    coerce_with_mode(v, ty, col, db.strict_sql_mode())
 }
 
 fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Result<Value> {

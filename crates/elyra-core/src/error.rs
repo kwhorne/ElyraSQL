@@ -350,6 +350,11 @@ pub enum Error {
     #[error("Query was empty")]
     EmptyQuery,
 
+    /// `YEAR(n)` with a width other than 4. MySQL 1818
+    /// (`ER_INVALID_YEAR_COLUMN_LENGTH`).
+    #[error("Invalid display width. Use YEAR instead.")]
+    InvalidYearWidth,
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -420,6 +425,7 @@ impl Error {
             Error::MaxPreparedStmts(_) => 1461, // ER_MAX_PREPARED_STMT_COUNT_REACHED
             Error::UnsupportedPs => 1295, // ER_UNSUPPORTED_PS
             Error::EmptyQuery => 1065,    // ER_EMPTY_QUERY
+            Error::InvalidYearWidth => 1818, // ER_INVALID_YEAR_COLUMN_LENGTH
             _ => 1105,
         }
     }

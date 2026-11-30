@@ -252,6 +252,65 @@ impl Value {
         }
     }
 
+    /// This value as a YEAR, by MySQL's rules for one (`Field_year::store`):
+    /// a number 1-69 is 2001-2069, 70-99 is 1970-1999, 1901-2155 itself and 0
+    /// is 0000; text alike, but `'0'` and `'00'` are 2000 and only `'0000'`
+    /// is 0000; a fraction rounds (`'1999.5'` is 2000); a date gives its year.
+    /// Returns the year -- 0 for 0000 -- with what MySQL warns of, which
+    /// strict mode refuses: then the year is what non-strict mode stores.
+    /// `None` for NULL.
+    pub fn to_year(&self) -> Option<(i64, Option<YearWarning>)> {
+        let (number, keep_zero, warning) = match self {
+            Value::Null => return None,
+            Value::Date(d) => {
+                return Some((crate::datetime::civil_from_days(i64::from(*d)).0, None))
+            }
+            Value::DateTime(t) => {
+                let days = t.div_euclid(86_400_000_000);
+                return Some((crate::datetime::civil_from_days(days).0, None));
+            }
+            Value::Int(i) => (i128::from(*i), true, None),
+            Value::UInt(u) => (i128::from(*u), true, None),
+            Value::Bool(b) => (i128::from(*b), true, None),
+            Value::Decimal(units, scale) => {
+                let unit = 10i128.checked_pow(u32::from(*scale)).unwrap_or(i128::MAX);
+                let (whole, rest) = (units / unit, units % unit);
+                let rounded = if rest.unsigned_abs() * 2 >= unit.unsigned_abs() {
+                    whole + units.signum()
+                } else {
+                    whole
+                };
+                (rounded, true, None)
+            }
+            Value::Float(f) if f.is_finite() && f.abs() < 1e30 => {
+                (f.round_ties_even() as i128, true, None)
+            }
+            Value::Float(_) => return Some((0, Some(YearWarning::OutOfRange))),
+            Value::Time(_) => match self.temporal_number() {
+                Some(Value::Int(n)) => (i128::from(n), true, None),
+                _ => return Some((0, Some(YearWarning::OutOfRange))),
+            },
+            other => {
+                let text = match other {
+                    Value::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
+                    _ => other.to_wire_string().unwrap_or_default(),
+                };
+                let (number, warning) = year_text_number(&text);
+                (number, text.len() == 4, warning)
+            }
+        };
+        if number < 0 || (100..=1900).contains(&number) || number > 2155 {
+            return Some((0, Some(YearWarning::OutOfRange)));
+        }
+        let year = match number as i64 {
+            0 if keep_zero => 0,
+            n @ 0..=69 => 2000 + n,
+            n @ 70..=99 => 1900 + n,
+            n => n,
+        };
+        Some((year, warning))
+    }
+
     /// The number MySQL reads a date or time as where a number is wanted
     /// (`d + 0`, `SUM(d)`, `d = 20240115`): a DATE is `YYYYMMDD`, a DATETIME
     /// `YYYYMMDDHHMMSS` and a TIME `[-]HHMMSS`, an integer -- or a DECIMAL
@@ -736,6 +795,72 @@ pub(crate) fn mysql_numeric_prefix(value: &str) -> f64 {
     value[..end].parse().unwrap_or(0.0)
 }
 
+/// What MySQL warns of when it writes a value to a YEAR; strict mode
+/// refuses the value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum YearWarning {
+    /// Not a year MySQL keeps (1900, 2156, -1): 1264.
+    OutOfRange,
+    /// Text with no number (`'abc'`): 1366.
+    NotANumber,
+    /// Text after the number (`'2024x'`): 1265.
+    Truncated,
+}
+
+/// The integer MySQL reads text as for a YEAR (`strntoull10rnd`): leading
+/// space, a sign, digits, a fraction that rounds half up, an exponent.
+fn year_text_number(text: &str) -> (i128, Option<YearWarning>) {
+    let b = text.as_bytes();
+    let mut i = 0;
+    while i < b.len() && b[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    let negative = i < b.len() && b[i] == b'-';
+    if i < b.len() && (b[i] == b'-' || b[i] == b'+') {
+        i += 1;
+    }
+    let mut mantissa = String::new();
+    let mut digits = 0;
+    while i < b.len() && b[i].is_ascii_digit() {
+        mantissa.push(char::from(b[i]));
+        digits += 1;
+        i += 1;
+    }
+    if i < b.len() && b[i] == b'.' {
+        let mut j = i + 1;
+        while j < b.len() && b[j].is_ascii_digit() {
+            j += 1;
+        }
+        if digits > 0 || j > i + 1 {
+            digits += j - i - 1;
+            mantissa.push_str(&text[i..j]);
+            i = j;
+        }
+    }
+    if digits == 0 {
+        return (0, Some(YearWarning::NotANumber));
+    }
+    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+        let mut j = i + 1;
+        if j < b.len() && (b[j] == b'-' || b[j] == b'+') {
+            j += 1;
+        }
+        if j < b.len() && b[j].is_ascii_digit() {
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            mantissa.push_str(&text[i..j]);
+            i = j;
+        }
+    }
+    let value: f64 = mantissa.parse().unwrap_or(0.0);
+    // Half up, as MySQL rounds a number written as text.
+    let magnitude = (value + 0.5).floor().min(1e30) as i128;
+    let number = if negative { -magnitude } else { magnitude };
+    let truncated = b[i..].iter().any(|c| !c.is_ascii_whitespace());
+    (number, truncated.then_some(YearWarning::Truncated))
+}
+
 /// Exact ordering of a `u64` against an `i64` (no f64 rounding).
 fn cmp_u64_i64(a: u64, b: i64) -> Ordering {
     if b < 0 {
@@ -1070,6 +1195,49 @@ mod decimal_tests {
         assert_eq!(rescale_decimal(1234, 3, 2), Some(123));
         assert_eq!(rescale_decimal(1235, 3, 2), Some(124));
         assert_eq!(rescale_decimal(123, 2, 4), Some(12_300));
+    }
+}
+
+#[cfg(test)]
+mod year_tests {
+    use super::*;
+
+    // MySQL 8.4's answers for a value written to a YEAR column.
+    #[test]
+    fn values_become_years_as_in_mysql() {
+        let text = |s: &str| Value::Text(s.into()).to_year();
+        let ok = |y| Some((y, None));
+        assert_eq!(Value::Int(2024).to_year(), ok(2024));
+        assert_eq!(Value::Int(24).to_year(), ok(2024));
+        assert_eq!(Value::Int(69).to_year(), ok(2069));
+        assert_eq!(Value::Int(70).to_year(), ok(1970));
+        assert_eq!(Value::Int(0).to_year(), ok(0));
+        assert_eq!(Value::Int(1901).to_year(), ok(1901));
+        assert_eq!(Value::Int(2155).to_year(), ok(2155));
+        assert_eq!(Value::Decimal(20246, 1).to_year(), ok(2025));
+        assert_eq!(Value::Date(19483).to_year(), ok(2023));
+        assert_eq!(text("2024"), ok(2024));
+        assert_eq!(text("24"), ok(2024));
+        assert_eq!(text("0"), ok(2000));
+        assert_eq!(text("00"), ok(2000));
+        assert_eq!(text("0000"), ok(0));
+        assert_eq!(text("1999.5"), ok(2000));
+        assert_eq!(Value::Null.to_year(), None);
+        for v in [
+            Value::Int(1900),
+            Value::Int(2156),
+            Value::Int(-1),
+            Value::Int(100),
+            Value::Decimal(995, 1),
+        ] {
+            assert_eq!(
+                v.to_year(),
+                Some((0, Some(YearWarning::OutOfRange))),
+                "{v:?}"
+            );
+        }
+        assert_eq!(text("abc").unwrap().1, Some(YearWarning::NotANumber));
+        assert_eq!(text("2024x"), Some((2024, Some(YearWarning::Truncated))));
     }
 }
 

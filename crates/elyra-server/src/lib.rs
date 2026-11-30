@@ -375,6 +375,13 @@ fn column_flags(column: &elyra_core::ColumnDef) -> ColumnFlags {
     if matches!(column.ty, elyra_core::ColumnType::UInt) {
         flags |= ColumnFlags::UNSIGNED_FLAG;
     }
+    // A YEAR column is UNSIGNED ZEROFILL, as MySQL describes it; a YEAR
+    // expression UNSIGNED BINARY.
+    if column.result_metadata.zerofill {
+        flags |= ColumnFlags::UNSIGNED_FLAG | ColumnFlags::ZEROFILL_FLAG;
+    } else if column.result_metadata.year {
+        flags |= ColumnFlags::UNSIGNED_FLAG | ColumnFlags::BINARY_FLAG;
+    }
     flags
 }
 
@@ -410,6 +417,9 @@ fn is_character_column(ty: &elyra_core::ColumnType) -> bool {
 }
 
 fn column_length(column: &elyra_core::ColumnDef) -> u32 {
+    if column.result_metadata.year {
+        return 4;
+    }
     let declared = column.result_metadata.character_max_length;
     match &column.ty {
         elyra_core::ColumnType::Bool => 1,
@@ -462,7 +472,11 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
     Column {
         table,
         column: column.name.clone(),
-        coltype: column_type(&column.ty),
+        coltype: if column.result_metadata.year {
+            ColumnType::MYSQL_TYPE_YEAR
+        } else {
+            column_type(&column.ty)
+        },
         colflags: column_flags(column),
         column_length: column_length(column),
         charset: if is_character_column(&column.ty) {
@@ -1020,6 +1034,31 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
         .await
 }
 
+/// A YEAR result value, and whether it is a column's (`ZEROFILL`): as text
+/// a column's is four digits (`0000` for 0) and an expression's as it is;
+/// over the binary protocol both are two bytes, as MySQL sends them.
+#[derive(Debug, Clone, Copy)]
+struct WireYear(i64, bool);
+
+impl ToMysqlValue for WireYear {
+    fn to_mysql_text<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        if self.1 {
+            format!("{:04}", self.0).to_mysql_text(writer)
+        } else {
+            self.0.to_string().to_mysql_text(writer)
+        }
+    }
+
+    fn to_mysql_bin<W: Write>(&self, writer: &mut W, column: &Column) -> io::Result<()> {
+        if column.coltype != ColumnType::MYSQL_TYPE_YEAR {
+            return self.0.to_mysql_bin(writer, column);
+        }
+        let year =
+            u16::try_from(self.0).map_err(|_| invalid_temporal_value("year out of range"))?;
+        writer.write_all(&year.to_le_bytes())
+    }
+}
+
 /// A temporal result value encoded according to its MySQL binary wire type.
 /// Text result sets retain the engine's existing canonical string rendering.
 #[derive(Debug, Clone, Copy)]
@@ -1166,6 +1205,15 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
 
     if v.is_null() {
         return rw.write_col(None::<i64>);
+    }
+    // A YEAR goes out as two bytes over the binary protocol, and a YEAR
+    // column's value four digits wide as text: `0000` for 0.
+    if column.result_metadata.year {
+        let year = match v {
+            Value::Int(i) => *i,
+            _ => numeric_wire_value(v, ty)? as i64,
+        };
+        return rw.write_col(WireYear(year, column.result_metadata.zerofill));
     }
 
     match ty {
