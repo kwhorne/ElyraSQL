@@ -166,6 +166,92 @@ impl Value {
         }
     }
 
+    /// A number as MySQL splits it to read it as a date or time: its sign,
+    /// whole part and fraction in nanoseconds. `None` for anything else.
+    pub fn temporal_parts(&self) -> Option<(bool, u64, u32)> {
+        match self {
+            Value::Int(i) => Some((*i < 0, i.unsigned_abs(), 0)),
+            Value::UInt(u) => Some((false, *u, 0)),
+            Value::Bool(b) => Some((false, u64::from(*b), 0)),
+            Value::Decimal(units, scale) => {
+                let unit = 10u128.checked_pow(u32::from(*scale))?;
+                let magnitude = units.unsigned_abs();
+                let fraction = magnitude % unit;
+                let nanos = if *scale <= 9 {
+                    fraction * 10u128.pow(9 - u32::from(*scale))
+                } else {
+                    fraction / 10u128.pow(u32::from(*scale) - 9)
+                };
+                Some((
+                    *units < 0,
+                    u64::try_from(magnitude / unit).ok()?,
+                    nanos as u32,
+                ))
+            }
+            Value::Float(f) if f.is_finite() && f.abs() < 1.8e19 => {
+                let magnitude = f.abs();
+                let nanos = ((magnitude.fract() * 1e9).round() as u32).min(999_999_999);
+                Some((*f < 0.0, magnitude.trunc() as u64, nanos))
+            }
+            _ => None,
+        }
+    }
+
+    /// This value read as a DATE or DATETIME, as MySQL reads a CAST's operand,
+    /// a date function's argument or the other side of a comparison: text as
+    /// [`crate::datetime::read_datetime`] reads it (`'20240115'`,
+    /// `'2024/01/15'`), a number as `YYYYMMDD[HHMMSS]`. `None` for anything
+    /// that is not one, and for a TIME.
+    pub fn read_datetime(&self) -> Option<crate::datetime::DateTimeRead> {
+        use crate::datetime::{self as dt, DateTimeRead};
+        match self {
+            Value::Date(d) => Some(DateTimeRead {
+                micros: i64::from(*d) * 86_400_000_000,
+                has_time: false,
+                truncated: false,
+            }),
+            Value::DateTime(t) => Some(DateTimeRead {
+                micros: *t,
+                has_time: true,
+                truncated: false,
+            }),
+            Value::Text(s) | Value::Json(s) => dt::read_datetime(s),
+            Value::Bytes(b) => std::str::from_utf8(b).ok().and_then(dt::read_datetime),
+            _ => {
+                let (negative, whole, nanos) = self.temporal_parts()?;
+                if negative {
+                    return None;
+                }
+                dt::number_to_datetime(i64::try_from(whole).ok()?, nanos, true)
+            }
+        }
+    }
+
+    /// This value read as a TIME, as MySQL reads a CAST's operand or a time
+    /// function's argument: text as [`crate::datetime::read_time`] reads it
+    /// (`'10:30'`, `'103000'`), a number as `HHMMSS`, a DATETIME as its time
+    /// of day and a DATE as midnight.
+    pub fn read_time(&self) -> Option<crate::datetime::TimeRead> {
+        use crate::datetime::{self as dt, TimeRead};
+        let exact = |micros| {
+            Some(TimeRead {
+                micros,
+                truncated: false,
+            })
+        };
+        match self {
+            Value::Time(t) => exact(*t),
+            Value::DateTime(t) => exact(t.rem_euclid(86_400_000_000)),
+            Value::Date(_) => exact(0),
+            Value::Text(s) | Value::Json(s) => dt::read_time(s),
+            Value::Bytes(b) => std::str::from_utf8(b).ok().and_then(dt::read_time),
+            _ => {
+                let (negative, whole, nanos) = self.temporal_parts()?;
+                dt::number_to_time(negative, whole, nanos)
+            }
+        }
+    }
+
     /// The number MySQL reads a date or time as where a number is wanted
     /// (`d + 0`, `SUM(d)`, `d = 20240115`): a DATE is `YYYYMMDD`, a DATETIME
     /// `YYYYMMDDHHMMSS` and a TIME `[-]HHMMSS`, an integer -- or a DECIMAL
@@ -270,6 +356,12 @@ impl Value {
             ) => other
                 .temporal_number()
                 .and_then(|n| self.compare_coll(&n, coll)),
+            // Against text, a date compares as a datetime when the text has a
+            // time of day, as in MySQL: `d = '2024-01-15 10:00:00'` does not
+            // hold for 2024-01-15.
+            (Date(_), Text(_)) | (Text(_), Date(_)) => to_micros(self)
+                .zip(to_micros(other))
+                .map(|(a, b)| a.cmp(&b)),
             (Date(_), _) | (_, Date(_)) => {
                 to_days(self).zip(to_days(other)).map(|(a, b)| a.cmp(&b))
             }
@@ -653,14 +745,16 @@ fn cmp_u64_i64(a: u64, b: i64) -> Ordering {
     }
 }
 
+// Text against a date or time is read as MySQL reads it (`'20240115'`,
+// `'2024/01/15'`, `'103000'`), text after the value dropped with it.
 fn to_days(v: &Value) -> Option<i64> {
     match v {
         Value::Date(d) => Some(*d as i64),
         Value::DateTime(m) => Some(m.div_euclid(86_400_000_000)),
         Value::Int(i) => Some(*i),
-        Value::Text(s) => crate::datetime::parse_date(s)
-            .map(|d| d as i64)
-            .or_else(|| crate::datetime::parse_datetime(s).map(|m| m.div_euclid(86_400_000_000))),
+        Value::Text(s) => {
+            crate::datetime::read_datetime(s).map(|r| r.micros.div_euclid(86_400_000_000))
+        }
         _ => None,
     }
 }
@@ -670,7 +764,7 @@ fn to_micros(v: &Value) -> Option<i64> {
         Value::DateTime(t) => Some(*t),
         Value::Date(d) => Some(*d as i64 * 86_400 * 1_000_000),
         Value::Int(i) => Some(*i),
-        Value::Text(s) => crate::datetime::parse_datetime(s),
+        Value::Text(s) => crate::datetime::read_datetime(s).map(|r| r.micros),
         _ => None,
     }
 }
@@ -678,7 +772,7 @@ fn to_micros(v: &Value) -> Option<i64> {
 fn to_micros_of_day(v: &Value) -> Option<i64> {
     match v {
         Value::Time(t) => Some(*t),
-        Value::Text(s) => crate::datetime::parse_time(s),
+        Value::Text(s) => crate::datetime::read_time(s).map(|r| r.micros),
         _ => None,
     }
 }

@@ -292,9 +292,22 @@ gaps:
   number is wanted, a DATE is `YYYYMMDD`, a DATETIME `YYYYMMDDHHMMSS` and a
   TIME `[-]HHMMSS` (a DECIMAL with a fraction of a second), so `d + 0`,
   `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers. Not
-  yet: a date *string* in a form other than `YYYY-MM-DD` (`'20240115'`,
-  `'2024/01/15'`) is not read as a date where one is compared or cast, and
-  the `YEAR` column type is refused (1235).
+  yet: the `YEAR` column type is refused (1235).
+- **Date and time strings** are read as MySQL reads them (since 1.13.16) --
+  in `CAST`, a date or time function's argument, a comparison, and a value
+  written to a `DATE`, `DATETIME` or `TIME` column: any punctuation between
+  the parts (`'2024/01/15'`, `'2024.1.5 10.30'`), two-digit years
+  (`'24-01-15'` is 2024, `'70-01-15'` 1970), digits only (`'20240115'`,
+  `'240115103000'`), a `T` before the time, and for a TIME `'103000'`,
+  `'10:30'`, `'1 10:30:00'` and a datetime's time of day; numbers likewise
+  (`20240115`, `103000`, `1030.5`). Text after the value (`'2024-01-15x'`)
+  is dropped in a `SELECT` and refused by an `INSERT` or `UPDATE` with 1292,
+  as in strict mode; a TIME beyond ±838:59:59 is clipped to it, or refused.
+  Not yet: a time zone offset in a string (`'… 10:30:00+05:00'`) is dropped
+  rather than applied; comparing a `DATE` column with text that is no date
+  (`d = 'abc'`) finds nothing, where MySQL refuses it with 1525; and a
+  `TIME` literal compared with text compares as a time, where MySQL compares
+  the two as text.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,

@@ -28,110 +28,499 @@ pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// Parse `YYYY-MM-DD` into days since epoch.
-pub fn parse_date(s: &str) -> Option<i32> {
-    let s = s.trim();
-    let mut it = s.splitn(3, '-');
-    let y: i64 = it.next()?.parse().ok()?;
-    let m: u32 = it.next()?.parse().ok()?;
-    let d: u32 = it.next()?.parse().ok()?;
-    if !(0..=9999).contains(&y) || !(1..=12).contains(&m) || d < 1 {
-        return None;
+/// Days in `month` (1-12) of `year`.
+fn days_in_month(year: u64, month: u64) -> u64 {
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    match month {
+        2 if leap => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
     }
-    // Reject a day that doesn't exist in the month (e.g. 2024-02-30, 2023-02-29,
-    // 2024-04-31) rather than silently rolling it over.
-    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
-    let dim = [
-        31,
-        if leap { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ][(m - 1) as usize];
-    if d > dim {
-        return None;
-    }
-    days_from_civil(y, m, d).try_into().ok()
 }
 
-/// Parse `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` into microseconds since epoch.
-pub fn parse_datetime(s: &str) -> Option<i64> {
-    let s = s.trim();
-    let (date_part, time_part) = match s.split_once([' ', 'T']) {
-        Some((d, t)) => (d, Some(t)),
-        None => (s, None),
-    };
-    let days = parse_date(date_part)? as i64;
-    let mut micros = days.checked_mul(86_400)?.checked_mul(1_000_000)?;
-    if let Some(t) = time_part {
-        let (hms, frac) = match t.split_once('.') {
-            Some((a, b)) => (a, Some(b)),
-            None => (t, None),
-        };
-        let mut it = hms.splitn(3, ':');
-        let h: i64 = it.next()?.parse().ok()?;
-        let mi: i64 = it.next().unwrap_or("0").parse().ok()?;
-        let se: i64 = it.next().unwrap_or("0").parse().ok()?;
-        if !(0..=23).contains(&h) || !(0..=59).contains(&mi) || !(0..=59).contains(&se) {
-            return None;
-        }
-        let seconds = h
-            .checked_mul(3_600)?
-            .checked_add(mi.checked_mul(60)?)?
-            .checked_add(se)?;
-        micros = micros.checked_add(seconds.checked_mul(1_000_000)?)?;
-        if let Some(f) = frac {
-            let f = format!("{:0<6}", &f[..f.len().min(6)]);
-            micros = micros.checked_add(f.parse::<i64>().ok()?)?;
-        }
-    }
-    Some(micros)
+/// A date or datetime read from text or a number by [`read_datetime`] or
+/// [`number_to_datetime`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DateTimeRead {
+    /// Microseconds since 1970-01-01 00:00:00.
+    pub micros: i64,
+    /// A time of day was given (`'2024-01-15 10:30'`, `20240115103000`), so
+    /// MySQL reads the value as a DATETIME rather than a DATE.
+    pub has_time: bool,
+    /// Something was dropped: text after the value (`'2024-01-15x'`), or a
+    /// number's fraction where it has no place. MySQL keeps the value with a
+    /// warning, and a strict INSERT or UPDATE refuses it.
+    pub truncated: bool,
 }
 
-/// Parse `[-]HH:MM:SS[.ffffff]` into microseconds since midnight.
-pub fn parse_time(s: &str) -> Option<i64> {
-    let s = s.trim();
-    // The sign belongs to the whole value: `-00:30:00` is half an hour
-    // before midnight, which reading the hours as `-0` lost.
-    if let Some(rest) = s.strip_prefix('-') {
-        if rest.starts_with('-') {
-            return None;
-        }
-        return parse_time(rest).map(|micros| -micros);
+/// A time read from text or a number by [`read_time`] or [`number_to_time`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeRead {
+    /// Signed microseconds, within ±838:59:59.
+    pub micros: i64,
+    /// Text followed the value, or it was beyond ±838:59:59 and was clipped
+    /// to it. MySQL keeps the value with a warning, and a strict INSERT or
+    /// UPDATE refuses it.
+    pub truncated: bool,
+}
+
+/// The largest TIME, 838:59:59, in microseconds.
+pub const TIME_MAX_MICROS: i64 = (838 * 3600 + 59 * 60 + 59) * 1_000_000;
+
+/// Fields of a date or datetime as `str_to_datetime` in MySQL's
+/// `my_time.cc` reads them.
+struct Fields {
+    year: u64,
+    month: u64,
+    day: u64,
+    hour: u64,
+    minute: u64,
+    second: u64,
+    micros: u64,
+    /// The digit after the sixth of the fraction is 5 or more.
+    round_up: bool,
+    has_time: bool,
+    truncated: bool,
+}
+
+/// Why text is not a date or datetime.
+enum NotRead {
+    /// It does not have a date's shape. Read as a TIME, it may still be one.
+    Shape,
+    /// It has one, but a part is out of range (`'2024-13-01'`).
+    Invalid,
+}
+
+fn is_space(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// MySQL's `str_to_datetime`, for the default SQL mode: a run of digits is
+/// read with fixed widths (`YYYYMMDD`, `YYMMDDHHMMSS`, ...), anything else
+/// as parts between delimiters, which may be any punctuation (`2024/01/15`,
+/// `2024.1.5`, `2024-01-15T10:30`). A two-digit year is 2000-2069 or
+/// 1970-1999. `time_context`: read on behalf of a TIME (MySQL's
+/// `TIME_FUZZY_DATE | TIME_DATETIME_ONLY`), which takes a zero date and only
+/// a datetime with a space before its time.
+fn str_to_datetime(b: &[u8], time_context: bool) -> Result<Fields, NotRead> {
+    let end = b.len();
+    let mut s = 0;
+    while s < end && is_space(b[s]) {
+        s += 1;
     }
-    let (hms, frac) = match s.split_once('.') {
-        Some((a, b)) => (a, Some(b)),
-        None => (s, None),
-    };
-    let mut it = hms.splitn(3, ':');
-    let h: i64 = it.next()?.parse().ok()?;
-    let mi: i64 = it.next()?.parse().ok()?;
-    let se: i64 = it.next().unwrap_or("0").parse().ok()?;
-    if !(-838..=838).contains(&h) || !(0..=59).contains(&mi) || !(0..=59).contains(&se) {
-        return None;
+    if s == end || !b[s].is_ascii_digit() {
+        return Err(NotRead::Shape);
     }
-    let seconds = h
-        .checked_mul(3_600)?
-        .checked_add(if h < 0 {
-            mi.checked_mul(-60)?
+    let mut pos = s;
+    while pos < end && (b[pos].is_ascii_digit() || b[pos] == b'T') {
+        pos += 1;
+    }
+    let digits = pos - s;
+    // Only digits (and a fraction): the fixed-width form.
+    let internal = pos == end || b[pos] == b'.';
+    let mut year_length = 0;
+    let mut field_length: usize = if internal {
+        year_length = if digits == 4 || digits == 8 || digits >= 14 {
+            4
         } else {
-            mi.checked_mul(60)?
-        })?
-        .checked_add(if h < 0 { -se } else { se })?;
-    let mut micros = seconds.checked_mul(1_000_000)?;
-    if let Some(f) = frac {
-        let f = format!("{:0<6}", &f[..f.len().min(6)]);
-        let fraction = f.parse::<i64>().ok()?;
-        micros = micros.checked_add(if h < 0 { -fraction } else { fraction })?;
+            2
+        };
+        year_length
+    } else {
+        4
+    };
+    let mut date = [0u64; 7];
+    let mut date_len = [0usize; 7];
+    let mut not_zero = false;
+    let mut found_delimiter = false;
+    let mut found_space = false;
+    let mut last_field_pos = s;
+    let mut i = 0;
+    while i < 7 && s < end && b[s].is_ascii_digit() {
+        let start = s;
+        let mut value = u64::from(b[s] - b'0');
+        s += 1;
+        // Delimited parts run to the next delimiter; fixed-width ones, and
+        // the fraction, have their width.
+        let scan_until_delimiter = !internal && i != 6;
+        while s < end && b[s].is_ascii_digit() {
+            if !scan_until_delimiter {
+                field_length = field_length.wrapping_sub(1);
+                if field_length == 0 {
+                    break;
+                }
+            }
+            value = value
+                .saturating_mul(10)
+                .saturating_add(u64::from(b[s] - b'0'));
+            s += 1;
+        }
+        date_len[i] = s - start;
+        if value > 999_999 {
+            return Err(NotRead::Shape);
+        }
+        date[i] = value;
+        not_zero |= value != 0;
+        field_length = 2;
+        last_field_pos = s;
+        if s == end {
+            i += 1;
+            break;
+        }
+        // `20240115T103000`.
+        if i == 2 && b[s] == b'T' {
+            s += 1;
+            i += 1;
+            continue;
+        }
+        if i == 5 {
+            if b[s] == b'.' {
+                s += 1;
+                last_field_pos = s;
+                field_length = 6;
+            } else if b[s].is_ascii_digit() {
+                i += 1;
+                break;
+            }
+            i += 1;
+            continue;
+        }
+        while s < end && (b[s].is_ascii_punctuation() || is_space(b[s])) {
+            if is_space(b[s]) {
+                // Only between the date and the time.
+                if i != 2 && i != 6 {
+                    return Err(NotRead::Shape);
+                }
+                found_space = true;
+            }
+            s += 1;
+            found_delimiter = true;
+        }
+        i += 1;
     }
-    Some(micros)
+    if found_delimiter && !found_space && time_context {
+        return Err(NotRead::Shape);
+    }
+    let mut s = last_field_pos;
+    // A seventh digit of the fraction rounds it; the rest are dropped.
+    let mut round_up = false;
+    if i == 7 && date_len[6] == 6 && s < end && b[s].is_ascii_digit() {
+        round_up = b[s] >= b'5';
+        while s < end && b[s].is_ascii_digit() {
+            s += 1;
+        }
+    }
+    let fields = i;
+    if !internal {
+        year_length = date_len[0];
+    }
+    if date_len[6] > 0 && date_len[6] < 6 {
+        date[6] *= 10u64.pow(6 - date_len[6] as u32);
+    }
+    let mut year = date[0];
+    if year_length == 2 && not_zero {
+        year += if year < 70 { 2000 } else { 1900 };
+    }
+    let (month, day, hour, minute, second) = (date[1], date[2], date[3], date[4], date[5]);
+    if fields < 3
+        || year > 9999
+        || month > 12
+        || day > 31
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return Err(NotRead::Invalid);
+    }
+    if not_zero {
+        if !time_context && (month == 0 || day == 0) {
+            return Err(NotRead::Invalid);
+        }
+        if month != 0 && day > days_in_month(year, month) {
+            return Err(NotRead::Invalid);
+        }
+    } else if !time_context {
+        return Err(NotRead::Invalid);
+    }
+    Ok(Fields {
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        micros: date[6],
+        round_up,
+        has_time: fields > 3,
+        truncated: b[s..].iter().any(|&c| !is_space(c)),
+    })
+}
+
+impl Fields {
+    /// Microseconds into the day, a seventh fraction digit rounded in.
+    fn time_of_day(&self) -> i64 {
+        ((self.hour * 3600 + self.minute * 60 + self.second) * 1_000_000 + self.micros) as i64
+            + i64::from(self.round_up)
+    }
+
+    fn read(&self) -> DateTimeRead {
+        let days = days_from_civil(self.year as i64, self.month as u32, self.day as u32);
+        DateTimeRead {
+            micros: days * 86_400_000_000 + self.time_of_day(),
+            has_time: self.has_time,
+            truncated: self.truncated,
+        }
+    }
+}
+
+/// Text read as a DATE or DATETIME the way MySQL reads it: `'2024-01-15'`,
+/// `'20240115'`, `'240115'`, `'2024/1/15 10.30'`, `'2024-01-15T10:30:00'`.
+/// `None` when it is not one (`'abc'`, `'2024-13-01'`, `'2024-02-30'`, or a
+/// zero date). Text after the value is dropped and noted in `truncated`.
+pub fn read_datetime(s: &str) -> Option<DateTimeRead> {
+    str_to_datetime(s.as_bytes(), false).ok().map(|f| f.read())
+}
+
+/// Text read as a TIME the way MySQL's `str_to_time` reads it:
+/// `'[-][D ]HH:MM:SS[.f]'` and its shorter forms (`'10:30'` is 10:30:00),
+/// one number as `HHMMSS` (`'1030'` is 00:10:30), or a datetime's time of
+/// day (`'2024-01-15 10:30:00'`). A value beyond ±838:59:59 is clipped to it.
+pub fn read_time(s: &str) -> Option<TimeRead> {
+    let b = s.as_bytes();
+    let end = b.len();
+    let mut s = 0;
+    while s < end && is_space(b[s]) {
+        s += 1;
+    }
+    let negative = s < end && b[s] == b'-';
+    if negative {
+        s += 1;
+    }
+    if s == end {
+        return None;
+    }
+    if end - s >= 12 {
+        match str_to_datetime(&b[s..], true) {
+            Ok(f) => {
+                return Some(TimeRead {
+                    micros: f.time_of_day(),
+                    truncated: f.truncated,
+                })
+            }
+            Err(NotRead::Invalid) => return None,
+            Err(NotRead::Shape) => {}
+        }
+    }
+    let digit = |c: u8| u64::from(c - b'0');
+    let mut any_digit = false;
+    let mut value: u64 = 0;
+    while s < end && b[s].is_ascii_digit() {
+        value = value * 10 + digit(b[s]);
+        if value > u64::from(u32::MAX) {
+            return None;
+        }
+        any_digit = true;
+        s += 1;
+    }
+    let end_of_days = s;
+    while s < end && is_space(b[s]) {
+        s += 1;
+    }
+    // Days, hours, minutes, seconds.
+    let mut date = [0u64; 4];
+    if end - s > 1 && s != end_of_days && b[s].is_ascii_digit()
+        || end - s > 1 && b[s] == b':' && b[s + 1].is_ascii_digit()
+    {
+        let mut state = if b[s] == b':' {
+            date[1] = value;
+            s += 1;
+            2
+        } else {
+            date[0] = value;
+            1
+        };
+        loop {
+            value = 0;
+            while s < end && b[s].is_ascii_digit() {
+                value = value * 10 + digit(b[s]);
+                if value > u64::from(u32::MAX) {
+                    return None;
+                }
+                any_digit = true;
+                s += 1;
+            }
+            date[state] = value;
+            state += 1;
+            if state == 4 || end - s < 2 || b[s] != b':' || !b[s + 1].is_ascii_digit() {
+                break;
+            }
+            s += 1;
+        }
+    } else {
+        // One number: HHMMSS.
+        date = [0, value / 10_000, value / 100 % 100, value % 100];
+    }
+    let mut fraction = 0u64;
+    let mut round_up = false;
+    if end - s >= 2 && b[s] == b'.' && b[s + 1].is_ascii_digit() {
+        s += 1;
+        let mut width = 0;
+        while s < end && b[s].is_ascii_digit() {
+            if width < 6 {
+                fraction = fraction * 10 + digit(b[s]);
+            }
+            width += 1;
+            s += 1;
+        }
+        if width < 6 {
+            fraction *= 10u64.pow(6 - width);
+        } else if width > 6 {
+            // MySQL rounds on the fraction's last digit, not its seventh.
+            round_up = b[s - 1] >= b'5';
+        }
+        any_digit = true;
+    } else if end - s == 1 && b[s] == b'.' {
+        s += 1;
+    }
+    // An exponent (`1e3`) is not a time.
+    if end - s > 1
+        && (b[s] == b'e' || b[s] == b'E')
+        && (b[s + 1].is_ascii_digit()
+            || (b[s + 1] == b'-' || b[s + 1] == b'+') && end - s > 2 && b[s + 2].is_ascii_digit())
+    {
+        return None;
+    }
+    let truncated = b[s..].iter().any(|&c| !is_space(c));
+    if truncated && !any_digit {
+        return None;
+    }
+    let [days, hours, minutes, seconds] = date;
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    let total = ((days * 24 + hours) as i128 * 3600 + (minutes * 60 + seconds) as i128) * 1_000_000
+        + i128::from(fraction)
+        + i128::from(round_up);
+    let clipped = total > i128::from(TIME_MAX_MICROS);
+    let magnitude = total.min(i128::from(TIME_MAX_MICROS)) as i64;
+    Some(TimeRead {
+        micros: if negative { -magnitude } else { magnitude },
+        truncated: truncated || clipped,
+    })
+}
+
+/// A number read as a DATE or DATETIME, as MySQL's `number_to_datetime`
+/// reads it: `YYYYMMDD`, `YYMMDD`, `YYYYMMDDHHMMSS` or `YYMMDDHHMMSS`, a
+/// two-digit year being 2000-2069 or 1970-1999. `nanos`: the number's
+/// fraction, which counts only toward a DATETIME. `fuzzy`: as CAST and a
+/// function's argument read it, where a date before year 1000 may be written
+/// short (`1000101` is 0100-01-01); an INSERT does not.
+pub fn number_to_datetime(number: i64, nanos: u32, fuzzy: bool) -> Option<DateTimeRead> {
+    let mut nr = number;
+    let mut has_time = false;
+    if nr == 0 || nr >= 10_000_101_000_000 {
+        if nr > 99_999_999_999_999 {
+            return None;
+        }
+        has_time = true;
+    } else if nr < 101 {
+        return None;
+    } else if nr <= 691_231 {
+        nr = (nr + 20_000_000) * 1_000_000;
+    } else if nr < 700_101 {
+        return None;
+    } else if nr <= 991_231 {
+        nr = (nr + 19_000_000) * 1_000_000;
+    } else if nr < 10_000_101 && !fuzzy {
+        return None;
+    } else if nr <= 99_991_231 {
+        nr *= 1_000_000;
+    } else if nr < 101_000_000 {
+        return None;
+    } else {
+        has_time = true;
+        if nr <= 691_231_235_959 {
+            nr += 20_000_000_000_000;
+        } else if nr < 700_101_000_000 {
+            return None;
+        } else if nr <= 991_231_235_959 {
+            nr += 19_000_000_000_000;
+        }
+    }
+    let (date, time) = (nr / 1_000_000, nr % 1_000_000);
+    let fields = Fields {
+        year: (date / 10_000) as u64,
+        month: (date / 100 % 100) as u64,
+        day: (date % 100) as u64,
+        hour: (time / 10_000) as u64,
+        minute: (time / 100 % 100) as u64,
+        second: (time % 100) as u64,
+        micros: if has_time { u64::from(nanos / 1000) } else { 0 },
+        round_up: has_time && nanos % 1000 >= 500,
+        has_time,
+        truncated: !has_time && nanos != 0,
+    };
+    if fields.year > 9999
+        || fields.month > 12
+        || fields.day > 31
+        || fields.hour > 23
+        || fields.minute > 59
+        || fields.second > 59
+        || fields.month == 0
+        || fields.day == 0
+        || fields.day > days_in_month(fields.year, fields.month)
+    {
+        return None;
+    }
+    Some(fields.read())
+}
+
+/// A number read as a TIME, as MySQL's `number_to_time` reads it: `HHMMSS`,
+/// or a datetime's time of day for a number of 11 digits or more
+/// (`20240115103000` is 10:30:00). `None` for one beyond ±838:59:59.
+pub fn number_to_time(negative: bool, number: u64, nanos: u32) -> Option<TimeRead> {
+    let magnitude = if number > 8_385_959 {
+        if negative || number < 10_000_000_000 {
+            return None;
+        }
+        let dt = number_to_datetime(i64::try_from(number).ok()?, nanos, true)?;
+        return Some(TimeRead {
+            micros: dt.micros.rem_euclid(86_400_000_000),
+            truncated: false,
+        });
+    } else {
+        let (hours, minutes, seconds) = (number / 10_000, number / 100 % 100, number % 100);
+        if minutes > 59 || seconds > 59 {
+            return None;
+        }
+        (((hours * 3600 + minutes * 60 + seconds) * 1_000_000 + u64::from(nanos / 1000)) as i64
+            + i64::from(nanos % 1000 >= 500))
+        .min(TIME_MAX_MICROS)
+    };
+    Some(TimeRead {
+        micros: if negative { -magnitude } else { magnitude },
+        truncated: false,
+    })
+}
+
+/// Text as a DATE, days since 1970-01-01, for a value stored in a DATE
+/// column: what [`read_datetime`] reads, with nothing after it. A datetime
+/// gives its date.
+pub fn parse_date(s: &str) -> Option<i32> {
+    parse_datetime(s).and_then(|micros| i32::try_from(micros.div_euclid(86_400_000_000)).ok())
+}
+
+/// Text as a DATETIME, microseconds since 1970-01-01, for a value stored in
+/// a DATETIME column: what [`read_datetime`] reads, with nothing after it.
+pub fn parse_datetime(s: &str) -> Option<i64> {
+    read_datetime(s).filter(|r| !r.truncated).map(|r| r.micros)
+}
+
+/// Text as a TIME, signed microseconds, for a value stored in a TIME column:
+/// what [`read_time`] reads, with nothing after it and not clipped.
+pub fn parse_time(s: &str) -> Option<i64> {
+    read_time(s).filter(|r| !r.truncated).map(|r| r.micros)
 }
 
 /// Format microseconds-since-midnight as `[-]HH:MM:SS[.ffffff]`. A negative
@@ -246,6 +635,142 @@ mod tests {
         let s = "2024-06-15 13:45:30";
         let t = parse_datetime(s).unwrap();
         assert_eq!(format_datetime(t), s);
+    }
+
+    // Expected values are MySQL 8.4's `CAST(x AS DATETIME(6))` and
+    // `CAST(x AS TIME(6))`.
+    #[test]
+    fn reads_text_as_mysql_does() {
+        let dt = |s: &str| read_datetime(s).map(|r| format_datetime(r.micros));
+        for (text, want) in [
+            ("20240115", "2024-01-15 00:00:00"),
+            ("240115", "2024-01-15 00:00:00"),
+            ("2024/01/15", "2024-01-15 00:00:00"),
+            ("2024-1-5", "2024-01-05 00:00:00"),
+            ("24-01-15", "2024-01-15 00:00:00"),
+            ("70-01-15", "1970-01-15 00:00:00"),
+            ("69-01-15", "2069-01-15 00:00:00"),
+            ("0024-01-30", "0024-01-30 00:00:00"),
+            ("20240115103000", "2024-01-15 10:30:00"),
+            ("2024/01/15 10.30.00", "2024-01-15 10:30:00"),
+            ("2024-01-15T10:30", "2024-01-15 10:30:00"),
+            ("20240115T103000", "2024-01-15 10:30:00"),
+            ("2024-01-15 10", "2024-01-15 10:00:00"),
+            ("2024-01-15.5", "2024-01-15 05:00:00"),
+            ("1:2:3", "0001-02-03 00:00:00"),
+            ("2024-01-15 10:30:00.1234567", "2024-01-15 10:30:00.123457"),
+            ("2024-01-15 10:30:00.12345649", "2024-01-15 10:30:00.123456"),
+        ] {
+            assert_eq!(dt(text).as_deref(), Some(want), "{text}");
+        }
+        for text in [
+            "2024011",
+            "2024-13-01",
+            "2024-02-30",
+            "2023-02-29",
+            "2024-01",
+            "2024",
+            "",
+            "abc",
+            "2024 01 15",
+            "2024-01 15",
+            "0000-00-00",
+            "2024-00-15",
+            "2024-01-15 24:00:00",
+        ] {
+            assert_eq!(dt(text), None, "{text}");
+        }
+        // Text after the value is dropped, and noted.
+        let read = read_datetime("2024-01-15x").unwrap();
+        assert!(read.truncated && !read.has_time);
+        assert!(!read_datetime(" 2024-01-15  ").unwrap().truncated);
+        assert!(read_datetime("2024-01-15 10:30").unwrap().has_time);
+        assert_eq!(parse_date("2024-01-15x"), None);
+        assert_eq!(parse_date("2024-01-15 10:30:00"), parse_date("2024-01-15"));
+
+        let time = |s: &str| read_time(s).map(|r| format_time(r.micros));
+        for (text, want) in [
+            ("103000", "10:30:00"),
+            ("1030", "00:10:30"),
+            ("30", "00:00:30"),
+            ("10:30", "10:30:00"),
+            ("1 10:30:00", "34:30:00"),
+            ("2 3:4", "51:04:00"),
+            ("2 3", "00:00:02"),
+            ("-103000", "-10:30:00"),
+            ("- 10:30", "-10:30:00"),
+            (":30", "00:30:00"),
+            ("10.30", "00:00:10.300000"),
+            (".5", "00:00:00.500000"),
+            ("12x", "00:00:12"),
+            ("2024-01-15", "00:20:24"),
+            ("2024-01-15 10:30:00", "10:30:00"),
+            ("2024-01-15T10:30:00", "00:20:24"),
+            ("20240115", "838:59:59"),
+            ("839:00:00", "838:59:59"),
+            ("-839:00:00", "-838:59:59"),
+            ("10:30:00.12345649", "10:30:00.123457"),
+            ("10:30:00.9999995", "10:30:01"),
+            ("100000000000", "00:00:00"),
+        ] {
+            assert_eq!(time(text).as_deref(), Some(want), "{text}");
+        }
+        for text in [
+            "10:60:00",
+            "1234567",
+            "1e3",
+            "10:30:00e1",
+            "x",
+            "--10:30",
+            "-",
+            ":",
+            "123456789012",
+        ] {
+            assert_eq!(time(text), None, "{text}");
+        }
+        assert!(read_time("839:00:00").unwrap().truncated);
+        assert_eq!(parse_time("839:00:00"), None);
+        assert_eq!(parse_time("103000"), Some(37_800_000_000));
+    }
+
+    #[test]
+    fn reads_numbers_as_mysql_does() {
+        let date = |n: i64| number_to_datetime(n, 0, true).map(|r| format_datetime(r.micros));
+        assert_eq!(date(20240115).as_deref(), Some("2024-01-15 00:00:00"));
+        assert_eq!(date(240115).as_deref(), Some("2024-01-15 00:00:00"));
+        assert_eq!(date(101).as_deref(), Some("2000-01-01 00:00:00"));
+        assert_eq!(date(700101).as_deref(), Some("1970-01-01 00:00:00"));
+        assert_eq!(date(1000101).as_deref(), Some("0100-01-01 00:00:00"));
+        assert_eq!(date(1231235959).as_deref(), Some("2000-12-31 23:59:59"));
+        assert_eq!(date(20240115103000).as_deref(), Some("2024-01-15 10:30:00"));
+        for n in [0, 99, 20241301, 99999999999999] {
+            assert_eq!(date(n), None, "{n}");
+        }
+        // Only CAST and functions take a short date before year 1000.
+        assert_eq!(number_to_datetime(1000101, 0, false), None);
+        // A fraction counts toward a DATETIME, and is dropped from a DATE.
+        let read = number_to_datetime(20240115103000, 250_000_000, false).unwrap();
+        assert_eq!(format_datetime(read.micros), "2024-01-15 10:30:00.250000");
+        assert!(
+            number_to_datetime(20240115, 500_000_000, false)
+                .unwrap()
+                .truncated
+        );
+
+        let time = |neg: bool, n: u64, nanos: u32| {
+            number_to_time(neg, n, nanos).map(|r| format_time(r.micros))
+        };
+        assert_eq!(time(false, 103000, 0).as_deref(), Some("10:30:00"));
+        assert_eq!(
+            time(false, 1030, 700_000_000).as_deref(),
+            Some("00:10:30.700000")
+        );
+        assert_eq!(time(true, 1030, 0).as_deref(), Some("-00:10:30"));
+        assert_eq!(time(false, 8385959, 0).as_deref(), Some("838:59:59"));
+        assert_eq!(time(false, 20240115103000, 0).as_deref(), Some("10:30:00"));
+        for n in [8390000, 1060, 20240115] {
+            assert_eq!(time(false, n, 0), None, "{n}");
+        }
     }
 
     #[test]
