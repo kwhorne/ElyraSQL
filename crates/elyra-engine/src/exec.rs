@@ -8672,7 +8672,12 @@ async fn select_inner(
             };
             cols.push(ColumnDef {
                 name,
-                ty: infer_val(&v),
+                ty: match &v {
+                    Value::Null => {
+                        predicate::time_arith_type(&e, &|_| None).unwrap_or(ColumnType::Text)
+                    }
+                    v => infer_val(v),
+                },
                 nullable: true,
                 collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
@@ -18520,6 +18525,11 @@ fn project_exprs(
                         .map(|r| &r[ci])
                         .find(|v| !v.is_null())
                         .map(infer_val)
+                        .or_else(|| {
+                            predicate::time_arith_type(e, &|arg| {
+                                direct_column(arg).map(|i| schema.columns[i].ty.clone())
+                            })
+                        })
                         .unwrap_or(ColumnType::Text),
                     true,
                     // `x COLLATE utf8mb4_bin AS k` keeps its collation, so
@@ -18548,7 +18558,13 @@ fn project_exprs(
             qualifier: Vec::new(),
             result_metadata: match (source_column, p) {
                 (Some(index), _) => schema.columns[index].result_metadata,
-                (None, Proj::Expr(e)) => expression_metadata(e),
+                (None, Proj::Expr(e)) => elyra_core::ResultColumnMetadata {
+                    // `ADDTIME(t, '00:00:00.5')` over a TIME(3) has 3 digits.
+                    fractional_digits: predicate::fractional_digits_with(e, &|arg| {
+                        direct_column(arg).map(|i| predicate::column_precision(&schema.columns[i]))
+                    }),
+                    ..expression_metadata(e)
+                },
                 (None, Proj::Col(_)) => Default::default(),
             },
         });
@@ -18576,7 +18592,7 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
 
 /// Result metadata an expression carries by itself: the fractional-second
 /// digits of `CAST(x AS DATETIME(n))` / `TIME(n)`, which is also what a
-/// `TIMESTAMP '… .25'` literal becomes.
+/// `TIMESTAMP '… .25'` literal becomes, and of `ADDTIME()` over constants.
 fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
     elyra_core::ResultColumnMetadata {
         fractional_digits: predicate::cast_fractional_digits(expr),

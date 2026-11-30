@@ -18756,6 +18756,124 @@ async fn year_type_matches_mysql() {
 }
 
 #[tokio::test]
+async fn time_addition_matches_mysql() {
+    // TIMESTAMP(x), TIMESTAMP(x, t), ADDTIME(x, t) and SUBTIME(x, t), which
+    // were unknown functions (1235). TIMESTAMP is a DATETIME; ADDTIME of a
+    // TIME is a TIME, of a DATE or DATETIME a DATETIME, and of text or a
+    // number text -- a time, or a datetime when it reads as one. A time sum
+    // is clipped to 838:59:59, a datetime beyond 9999 or before 0001 is
+    // NULL, and so is a datetime added. The digits are the most the
+    // arguments have. Generated from MySQL 8.4's answers; rows as
+    // `a,b;c,d`, `E<code>` for an error.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT TIMESTAMP('2024-01-02'), TIMESTAMP('2024-01-02 03:04:05.123'), TIMESTAMP('2024-01-02 03:04:05.123456789'), TIMESTAMP(20240102), TIMESTAMP(20240102030405), TIMESTAMP('2024/01/02 10.11.12')", "2024-01-02 00:00:00,2024-01-02 03:04:05.123,2024-01-02 03:04:05.123457,2024-01-02 00:00:00,2024-01-02 03:04:05,2024-01-02 10:11:12"),
+        ("SELECT TIMESTAMP('2024-01-02', '12:00:00'), TIMESTAMP('2024-01-02 23:00:00', '02:00:00'), TIMESTAMP('2024-12-31 23:00:00', '02:00:00.5'), TIMESTAMP('2024-01-02', '-01:00:00'), TIMESTAMP('2024-01-02', '1 02:00:00'), TIMESTAMP(20240102, 10.5)", "2024-01-02 12:00:00,2024-01-03 01:00:00,2025-01-01 01:00:00.5,2024-01-01 23:00:00,2024-01-03 02:00:00,2024-01-02 00:00:10.5"),
+        ("SELECT TIMESTAMP('abc'), TIMESTAMP('2024-02-30'), TIMESTAMP('2024-01-02', 'abc'), TIMESTAMP(NULL), TIMESTAMP('2024-01-02', NULL), TIMESTAMP('9999-12-31 23:00:00', '02:00:00'), TIMESTAMP('0001-01-01 00:30:00', '-01:00:00')", "NULL,NULL,NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT TIMESTAMP('2024-01-02', '900:00:00'), TIMESTAMP('2024-01-02', '2024-01-02 01:00:00'), TIMESTAMP(DATE '2024-01-02', TIME '01:00:00.5')", "2024-02-05 22:59:59,NULL,2024-01-02 01:00:00.5"),
+        ("SELECT ADDTIME('2024-01-02 03:04:05', '01:00:00'), ADDTIME('2024-01-02 23:04:05', '1 01:00:00'), ADDTIME('2024-01-02 03:04:05.5', '00:00:00.6'), ADDTIME('2024-01-02 01:00:00', '-900:00:00')", "2024-01-02 04:04:05,2024-01-04 00:04:05,2024-01-02 03:04:06.100000,2023-11-28 02:00:01"),
+        ("SELECT ADDTIME('03:04:05', '01:00:00'), ADDTIME('23:00:00', '02:00:00'), ADDTIME('800:00:00', '100:00:00'), ADDTIME('-01:00:00', '00:30:00'), ADDTIME('01:00:00', '-02:00:00'), ADDTIME('01:00:00.5', '00:00:00.25'), ADDTIME('2024-01-02', '01:00:00')", "04:04:05,25:00:00,838:59:59,-00:30:00,-01:00:00,01:00:00.750000,01:20:24"),
+        ("SELECT ADDTIME('abc', '01:00:00'), ADDTIME('01:00:00', 'abc'), ADDTIME('01:00:00', '2024-01-02 01:00:00'), ADDTIME(NULL, '01:00:00'), ADDTIME('0000-00-00 01:00:00', '01:00:00')", "NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT ADDTIME(10000, 100), ADDTIME(20240102030405, 100), ADDTIME(1.5, 1), ADDTIME('1', 1), ADDTIME('10:00:00', 1e1), ADDTIME(CAST('10:00:00.5' AS TIME(1)), '01:00:00')", "01:01:00,2024-01-02 03:05:05,00:00:02.500000,00:00:02,10:00:10,11:00:00.5"),
+        ("SELECT SUBTIME('2024-01-02 00:30:00', '01:00:00'), SUBTIME('01:00:00', '02:00:00'), SUBTIME('-838:00:00', '10:00:00'), SUBTIME(DATE '2024-01-02', '00:00:01')", "2024-01-01 23:30:00,-01:00:00,-838:59:59,2024-01-01 23:59:59"),
+        ("SELECT TIMESTAMP(d), TIMESTAMP(dt3), TIMESTAMP(s), TIMESTAMP(d, t), TIMESTAMP(d, t6), TIMESTAMP(dt3, t6), TIMESTAMP(s, t), TIMESTAMP(dt, dt) FROM ta ORDER BY id", "2024-01-31 00:00:00,2024-01-31 23:59:59.123,2024-03-01 10:00:00.000000,2024-01-31 10:00:00,2024-01-30 22:29:59.500000,2024-01-31 22:29:58.623000,2024-03-01 20:00:00.000000,NULL;NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT ADDTIME(dt, t), ADDTIME(dt3, t6), ADDTIME(d, '25:00:00'), ADDTIME(t, t), ADDTIME(t, t6), ADDTIME(t, '830:00:00'), ADDTIME(t, '-830:00:00'), ADDTIME(s, t), ADDTIME(t, dt), ADDTIME('01:00:00', d) FROM ta ORDER BY id", "2024-02-01 09:59:59,2024-01-31 22:29:58.623000,2024-02-01 01:00:00,20:00:00,08:29:59.500000,838:59:59,-820:00:00,2024-03-01 20:00:00,NULL,745:00:00;NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT SUBTIME(dt, t), SUBTIME(t, t6), SUBTIME(t, '-830:00:00') FROM ta ORDER BY id", "2024-01-31 13:59:59,11:30:00.500000,838:59:59;NULL,NULL,NULL"),
+        ("SELECT id FROM ta WHERE ADDTIME(dt, '00:00:01') = '2024-02-01 00:00:00'", "1"),
+        ("SELECT id FROM ta WHERE TIMESTAMP(d, t) > '2024-01-31 09:00:00'", "1"),
+        ("SELECT TIMESTAMP('2024-01-02') + 0, DATE(TIMESTAMP('2024-01-02', '25:00:00')), TIMESTAMP('2024-01-02') = '2024-01-02 00:00:00', CONCAT(ADDTIME('01:00:00.5', '00:00:00'), 'x')", "20240102000000,2024-01-03,1,01:00:00.500000x"),
+        ("SELECT d, ADDTIME(t, '00:00:00.5'), TIMESTAMP(d, t) FROM ta GROUP BY d, t ORDER BY d", "NULL,NULL,NULL;2024-01-31,10:00:00.5,2024-01-31 10:00:00"),
+        ("SELECT TIMESTAMP()", "E1064"),
+        ("SELECT TIMESTAMP(1, 2, 3)", "E1064"),
+        ("SELECT ADDTIME('1')", "E1582"),
+        ("SELECT SUBTIME('1', '2', '3')", "E1582"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE ta (id INT PRIMARY KEY, d DATE, dt DATETIME, dt3 DATETIME(3), t TIME, t6 TIME(6), s VARCHAR(40))",
+        "INSERT INTO ta VALUES (1, '2024-01-31', '2024-01-31 23:59:59', '2024-01-31 23:59:59.123', '10:00:00', '-01:30:00.5', '2024-03-01 10:00:00')",
+        "INSERT INTO ta VALUES (2, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let got = match c.query::<mysql_async::Row, _>(*sql).await {
+            Err(mysql_async::Error::Server(e)) => format!("E{}", e.code),
+            Err(e) => panic!("{sql}: {e}"),
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.unwrap()
+                        .into_iter()
+                        .map(|v| match v {
+                            mysql_async::Value::NULL => "NULL".to_string(),
+                            mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        };
+        assert_eq!(got, *want, "{sql}");
+    }
+    // The type and digits MySQL gives each, a column of NULLs included.
+    use mysql_async::consts::ColumnType as T;
+    for (sql, want) in [
+        (
+            "SELECT TIMESTAMP(d, t6), ADDTIME(t, t6), ADDTIME(dt3, '00:00:01'), TIMESTAMP('2024-01-02 03:04:05.123'), TIMESTAMP(s), SUBTIME(d, t) FROM ta WHERE id = 1",
+            vec![
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 0),
+            ],
+        ),
+        (
+            "SELECT TIMESTAMP(dt, dt), ADDTIME(t, dt), SUBTIME(d, dt) FROM ta",
+            vec![
+                (T::MYSQL_TYPE_DATETIME, 0),
+                (T::MYSQL_TYPE_TIME, 0),
+                (T::MYSQL_TYPE_DATETIME, 0),
+            ],
+        ),
+        (
+            "SELECT TIMESTAMP('abc'), TIMESTAMP('2024-01-02', '01:00:00.25')",
+            vec![(T::MYSQL_TYPE_DATETIME, 6), (T::MYSQL_TYPE_DATETIME, 2)],
+        ),
+    ] {
+        let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+        let got: Vec<_> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| (c.column_type(), c.decimals()))
+            .collect();
+        assert_eq!(got, want, "{sql}");
+    }
+    // Over the binary protocol, with bound times.
+    let row: mysql_async::Row = c
+        .exec_first(
+            "SELECT ADDTIME(t, ?), TIMESTAMP(d, ?), SUBTIME(dt, ?) FROM ta WHERE id = ?",
+            ("00:00:00.5", "01:00:00", "24:00:00", 1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    use mysql_async::Value as V;
+    assert_eq!(
+        row.unwrap(),
+        [
+            V::Time(false, 0, 10, 0, 0, 500_000),
+            V::Date(2024, 1, 31, 1, 0, 0, 0),
+            V::Date(2024, 1, 30, 23, 59, 59, 0),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

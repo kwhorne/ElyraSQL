@@ -80,6 +80,8 @@ struct Fields {
     micros: u64,
     /// The digit after the sixth of the fraction is 5 or more.
     round_up: bool,
+    /// Digits of the fraction as written, at most 6.
+    digits: u8,
     has_time: bool,
     truncated: bool,
 }
@@ -90,6 +92,9 @@ enum NotRead {
     Shape,
     /// It has one, but a part is out of range (`'2024-13-01'`).
     Invalid,
+    /// A zero date or one with a zero month or day (`'2024-00-15'`), which
+    /// MySQL reads only where it allows a fuzzy date. The fraction's digits.
+    ZeroPart(u8),
 }
 
 fn is_space(b: u8) -> bool {
@@ -233,15 +238,16 @@ fn str_to_datetime(b: &[u8], time_context: bool) -> Result<Fields, NotRead> {
     {
         return Err(NotRead::Invalid);
     }
+    let zero_part = NotRead::ZeroPart(date_len[6].min(6) as u8);
     if not_zero {
-        if !time_context && (month == 0 || day == 0) {
-            return Err(NotRead::Invalid);
-        }
         if month != 0 && day > days_in_month(year, month) {
             return Err(NotRead::Invalid);
         }
+        if !time_context && (month == 0 || day == 0) {
+            return Err(zero_part);
+        }
     } else if !time_context {
-        return Err(NotRead::Invalid);
+        return Err(zero_part);
     }
     Ok(Fields {
         year,
@@ -252,6 +258,7 @@ fn str_to_datetime(b: &[u8], time_context: bool) -> Result<Fields, NotRead> {
         second,
         micros: date[6],
         round_up,
+        digits: date_len[6].min(6) as u8,
         has_time: fields > 3,
         truncated: b[s..].iter().any(|&c| !is_space(c)),
     })
@@ -282,11 +289,48 @@ pub fn read_datetime(s: &str) -> Option<DateTimeRead> {
     str_to_datetime(s.as_bytes(), false).ok().map(|f| f.read())
 }
 
+/// The digits of the fraction of text that [`read_datetime`] reads, as
+/// written and at most 6: what MySQL types a constant's precision by
+/// (`'2024-01-15 10:30:00.25'` has 2), a date with a zero part included.
+/// `None` for text that is no date.
+pub fn datetime_text_digits(s: &str) -> Option<u8> {
+    match str_to_datetime(s.as_bytes(), false) {
+        Ok(f) => Some(f.digits),
+        // MySQL types it as a fuzzy date, which this is (`'0000-00-00'`).
+        Err(NotRead::ZeroPart(digits)) => Some(digits),
+        Err(_) => None,
+    }
+}
+
 /// Text read as a TIME the way MySQL's `str_to_time` reads it:
 /// `'[-][D ]HH:MM:SS[.f]'` and its shorter forms (`'10:30'` is 10:30:00),
 /// one number as `HHMMSS` (`'1030'` is 00:10:30), or a datetime's time of
 /// day (`'2024-01-15 10:30:00'`). A value beyond ±838:59:59 is clipped to it.
 pub fn read_time(s: &str) -> Option<TimeRead> {
+    read_time_text(s).map(|(read, _)| match read {
+        TimeText::Time(time) | TimeText::DateTime { time, .. } => time,
+    })
+}
+
+/// What MySQL's `str_to_time` makes of text: a TIME, or a whole datetime,
+/// which `ADDTIME` keeps as one (`ADDTIME('2024-01-15 10:30:00', '1:00')`
+/// is a datetime) and other readers take the time of day of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeText {
+    Time(TimeRead),
+    DateTime {
+        /// `None` for a date with a zero part (`'0000-00-00 10:30:00'`),
+        /// which still has a time of day.
+        datetime: Option<DateTimeRead>,
+        /// Its time of day.
+        time: TimeRead,
+    },
+}
+
+/// [`read_time`], telling a datetime from a time, with the digits of the
+/// fraction as written (at most 6): what MySQL types a constant's precision
+/// by (`'10:30:00.25'` has 2).
+pub fn read_time_text(s: &str) -> Option<(TimeText, u8)> {
     let b = s.as_bytes();
     let end = b.len();
     let mut s = 0;
@@ -303,12 +347,18 @@ pub fn read_time(s: &str) -> Option<TimeRead> {
     if end - s >= 12 {
         match str_to_datetime(&b[s..], true) {
             Ok(f) => {
-                return Some(TimeRead {
+                let time = TimeRead {
                     micros: f.time_of_day(),
                     truncated: f.truncated,
-                })
+                };
+                let whole = f.year != 0 && f.month != 0 && f.day != 0;
+                let datetime = TimeText::DateTime {
+                    datetime: whole.then(|| f.read()),
+                    time,
+                };
+                return Some((datetime, f.digits));
             }
-            Err(NotRead::Invalid) => return None,
+            Err(NotRead::Invalid | NotRead::ZeroPart(_)) => return None,
             Err(NotRead::Shape) => {}
         }
     }
@@ -363,6 +413,7 @@ pub fn read_time(s: &str) -> Option<TimeRead> {
     }
     let mut fraction = 0u64;
     let mut round_up = false;
+    let mut digits = 0;
     if end - s >= 2 && b[s] == b'.' && b[s + 1].is_ascii_digit() {
         s += 1;
         let mut width = 0;
@@ -373,6 +424,7 @@ pub fn read_time(s: &str) -> Option<TimeRead> {
             width += 1;
             s += 1;
         }
+        digits = width.min(6) as u8;
         if width < 6 {
             fraction *= 10u64.pow(6 - width);
         } else if width > 6 {
@@ -404,10 +456,11 @@ pub fn read_time(s: &str) -> Option<TimeRead> {
         + i128::from(round_up);
     let clipped = total > i128::from(TIME_MAX_MICROS);
     let magnitude = total.min(i128::from(TIME_MAX_MICROS)) as i64;
-    Some(TimeRead {
+    let time = TimeRead {
         micros: if negative { -magnitude } else { magnitude },
         truncated: truncated || clipped,
-    })
+    };
+    Some((TimeText::Time(time), digits))
 }
 
 /// A number read as a DATE or DATETIME, as MySQL's `number_to_datetime`
@@ -458,6 +511,7 @@ pub fn number_to_datetime(number: i64, nanos: u32, fuzzy: bool) -> Option<DateTi
         second: (time % 100) as u64,
         micros: if has_time { u64::from(nanos / 1000) } else { 0 },
         round_up: has_time && nanos % 1000 >= 500,
+        digits: 0,
         has_time,
         truncated: !has_time && nanos != 0,
     };
@@ -731,6 +785,53 @@ mod tests {
         assert!(read_time("839:00:00").unwrap().truncated);
         assert_eq!(parse_time("839:00:00"), None);
         assert_eq!(parse_time("103000"), Some(37_800_000_000));
+    }
+
+    #[test]
+    fn tells_a_datetime_from_a_time_and_counts_digits() {
+        let time = |s| match read_time_text(s) {
+            Some((TimeText::Time(t), digits)) => Some((t.micros, digits)),
+            _ => None,
+        };
+        assert_eq!(time("10:30:00.25"), Some((37_800_250_000, 2)));
+        assert_eq!(time("-1 01:00"), Some((-90_000_000_000, 0)));
+        assert_eq!(time("10.1234567"), Some((10_123_457, 6)));
+        // A datetime, with its time of day for a TIME.
+        let Some((
+            TimeText::DateTime {
+                datetime,
+                time: of_day,
+            },
+            digits,
+        )) = read_time_text("2024-01-15 10:30:00.5")
+        else {
+            panic!("a datetime");
+        };
+        assert_eq!(
+            datetime.map(|d| format_datetime(d.micros)),
+            Some("2024-01-15 10:30:00.500000".into())
+        );
+        assert_eq!((of_day.micros, digits), (37_800_500_000, 1));
+        // A zero date has a time of day, but is no datetime.
+        assert!(matches!(
+            read_time_text("0000-00-00 10:30:00"),
+            Some((TimeText::DateTime { datetime: None, .. }, 0))
+        ));
+        // '2024-01-15' is short of a datetime, so a time: 00:20:24.
+        assert_eq!(time("2024-01-15"), Some((1_224_000_000, 0)));
+        assert_eq!(
+            read_time("2024-01-15 10:30:00").map(|t| t.micros),
+            Some(37_800_000_000)
+        );
+
+        assert_eq!(datetime_text_digits("2024-01-15 10:30:00.123"), Some(3));
+        assert_eq!(datetime_text_digits("2024-01-15"), Some(0));
+        assert_eq!(datetime_text_digits("20240115103000.1234567"), Some(6));
+        // MySQL types a date with a zero part too.
+        assert_eq!(datetime_text_digits("0000-00-00"), Some(0));
+        assert_eq!(datetime_text_digits("2024-01-00 10:00:00.5"), Some(1));
+        assert_eq!(datetime_text_digits("2024-02-30"), None);
+        assert_eq!(datetime_text_digits("abc"), None);
     }
 
     #[test]

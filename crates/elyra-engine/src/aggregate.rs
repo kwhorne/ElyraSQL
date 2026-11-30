@@ -716,7 +716,10 @@ pub fn build_plan(
                     // `YEAR(d)` here is an integer: grouped, MySQL sends it
                     // as one, not as a YEAR.
                     result_metadata: elyra_core::ResultColumnMetadata {
-                        fractional_digits: crate::predicate::cast_fractional_digits(expr),
+                        fractional_digits: crate::predicate::fractional_digits_with(expr, &|arg| {
+                            ident_index(arg, schema)
+                                .map(|i| crate::predicate::column_precision(&schema.columns[i]))
+                        }),
                         ..Default::default()
                     },
                 });
@@ -1519,6 +1522,12 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
         && is_integer_expr(expr, schema)
     {
         return ColumnType::Int;
+    }
+    // `ADDTIME(t, '1:00')` over a TIME is a TIME, `TIMESTAMP(d)` a DATETIME.
+    if let Some(ty) = crate::predicate::time_arith_type(expr, &|arg| {
+        ident_index(arg, schema).map(|i| schema.columns[i].ty.clone())
+    }) {
+        return ty;
     }
     match expr {
         Expr::BinaryOp { op, .. } => {

@@ -47,6 +47,26 @@ Units: `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`,
 `TIMESTAMPADD` and as a bare `d + INTERVAL n UNIT` / `d - INTERVAL n UNIT`
 operator.
 
+A time is added with `TIMESTAMP`, `ADDTIME` and `SUBTIME`:
+
+```sql
+TIMESTAMP('2024-01-15')                    -- 2024-01-15 00:00:00
+TIMESTAMP('2024-01-15', '25:30:00')        -- 2024-01-16 01:30:00
+ADDTIME('2024-01-15 23:00:00', '1 01:00')  -- 2024-01-17 00:00:00
+ADDTIME('10:00:00', '-12:00:00')           -- -02:00:00
+SUBTIME(dt, '00:00:00.5')
+```
+
+| Function | Result |
+|----------|--------|
+| `TIMESTAMP(x)` | `x` as a DATETIME; a TIME on today's date |
+| `TIMESTAMP(x, t)` | the time `t` added to `x` read as a DATETIME |
+| `ADDTIME(x, t)`, `SUBTIME(x, t)` | `t` added to or taken from `x`: a TIME for a TIME, a DATETIME for a DATE or DATETIME, and text for text or a number |
+
+As in MySQL, a time sum is clipped to ±838:59:59, a datetime outside years
+1-9999 is NULL, and so is `t` when it is a datetime. The result has as many
+fractional-second digits as the most precise argument.
+
 ### Time zones
 
 | Function | Result |

@@ -6,6 +6,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **`TIMESTAMP()`, `ADDTIME()` and `SUBTIME()`.** They were refused as
+  unknown functions (1235). `TIMESTAMP(x)` is `x` as a DATETIME (a TIME on
+  today's date) and `TIMESTAMP(x, t)` adds the time `t` to it. `ADDTIME(x, t)`
+  and `SUBTIME(x, t)` give a TIME for a TIME, a DATETIME for a DATE or
+  DATETIME, and text for text or a number, which is read as a time or, when
+  it is one, a datetime (`ADDTIME('2024-01-15 23:00', '1:00')`). As in MySQL
+  8.4, a time sum is clipped to ±838:59:59, a datetime outside years 1-9999
+  is NULL, and so is a datetime given as `t`; the result has the
+  fractional-second digits of its most precise argument, in the result
+  metadata too, and its type when every row is NULL. Views over them get
+  MySQL's column types.
+
 ## [1.13.16] - 2026-11-30
 
 Date and time strings in every form MySQL reads, and the `YEAR` column type.

@@ -35,7 +35,13 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
             }
         };
         let value = eval_expr(expr)?;
-        let ty = infer_type(&value);
+        let ty = match &value {
+            // `TIMESTAMP('abc')` is a NULL DATETIME.
+            Value::Null => {
+                crate::predicate::time_arith_type(expr, &|_| None).unwrap_or(ColumnType::Text)
+            }
+            value => infer_type(value),
+        };
         let _ = i;
         columns.push(ColumnDef {
             name,

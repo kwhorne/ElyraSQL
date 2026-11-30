@@ -307,6 +307,16 @@ gaps:
   (`d = 'abc'`) finds nothing, where MySQL refuses it with 1525; and a
   `TIME` literal compared with text compares as a time, where MySQL compares
   the two as text.
+- **`TIMESTAMP()`, `ADDTIME()` and `SUBTIME()`** work as in MySQL (since
+  1.13.17): `TIMESTAMP(x[, t])` is a DATETIME, and `ADDTIME`/`SUBTIME` of a
+  TIME a TIME, of a DATE or DATETIME a DATETIME, and of text or a number text
+  (a time, or a datetime when the text is one), each with the digits of its
+  most precise argument. Not yet: a text result used as a number
+  (`ADDTIME('01:00:00', '1') + 0`) is the number its text starts with, where
+  MySQL reads the time (10001); `TIMESTAMP(x, t)` of a date with a zero part
+  (`'2024-00-00'`) is NULL, where MySQL computes one; and a TIME as
+  `TIMESTAMP`'s first argument takes today's date in UTC rather than in the
+  session's time zone.
 - **`YEAR` columns** work as in MySQL (since 1.13.16): a number 1-69 is
   2001-2069 and 70-99 1970-1999, `0` is 0000 but `'0'` and `'00'` are 2000, a
   fraction rounds (`'1999.5'` is 2000), a date gives its year; 1900, 2156 and
