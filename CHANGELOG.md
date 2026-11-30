@@ -19,6 +19,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
   fractional-second digits of its most precise argument, in the result
   metadata too, and its type when every row is NULL. Views over them get
   MySQL's column types.
+- **`TIMEDIFF()`.** It was refused as an unknown function (1235).
+  `TIMEDIFF(a, b)` is `a - b` as a TIME, clipped to ±838:59:59, with the
+  digits of its most precise argument. As in MySQL 8.4, both are read as
+  dates when either is a DATE or DATETIME and as times otherwise, and two of
+  different kinds -- a time and a datetime, a DATE and a DATETIME, a TIME and
+  a date -- give NULL.
+
+### Fixed
+
+- **The BINARY flag on dates and times.** MySQL sends every DATE, DATETIME,
+  TIMESTAMP and TIME column and expression with the BINARY flag; Elyra sent
+  none with it. They now have it, except `COALESCE`, `IFNULL`, `IF`,
+  `NULLIF`, `CASE`, `GREATEST` and `LEAST` over a date or time, which MySQL
+  describes as utf8mb4 text without the flag, and which are now sent so.
 
 ## [1.13.16] - 2026-11-30
 

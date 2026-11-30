@@ -176,6 +176,7 @@ impl TableDef {
                 fractional_digits: None,
                 year: false,
                 zerofill: false,
+                hybrid: false,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {

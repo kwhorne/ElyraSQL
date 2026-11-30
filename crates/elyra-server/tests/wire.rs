@@ -18874,6 +18874,151 @@ async fn time_addition_matches_mysql() {
 }
 
 #[tokio::test]
+async fn timediff_matches_mysql() {
+    // TIMEDIFF(a, b), which was an unknown function (1235): `a - b` as a
+    // TIME, clipped to 838:59:59. Both are read as dates when either is a
+    // DATE or DATETIME, and as times otherwise, and must then be of one kind:
+    // a time and a datetime, a DATE and a DATETIME, or a TIME and a date are
+    // NULL. Generated from MySQL 8.4's answers; rows as `a,b;c,d`, `E<code>`
+    // for an error.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT TIMEDIFF('10:00:00', '08:30:00'), TIMEDIFF('08:30:00', '10:00:00'), TIMEDIFF('-10:00:00', '08:00:00'), TIMEDIFF('-10:00:00', '-08:00:00'), TIMEDIFF('1 02:00:00', '03:00:00')", "01:30:00,-01:30:00,-18:00:00,-02:00:00,23:00:00"),
+        ("SELECT TIMEDIFF('2024-01-02 10:00:00', '2024-01-01 08:30:00'), TIMEDIFF('2024-01-01 08:30:00', '2024-01-02 10:00:00'), TIMEDIFF('2024-03-01 00:00:00', '2024-01-01 00:00:00'), TIMEDIFF('800:00:00', '-100:00:00')", "25:30:00,-25:30:00,838:59:59,838:59:59"),
+        ("SELECT TIMEDIFF('2024-01-02 10:00:00', '08:30:00'), TIMEDIFF('10:00:00', '2024-01-02 08:30:00'), TIMEDIFF('2024-01-02', '2024-01-01'), TIMEDIFF('abc', '01:00:00'), TIMEDIFF('01:00:00', NULL), TIMEDIFF('10:00', '1e1')", "NULL,NULL,00:00:00,NULL,NULL,NULL"),
+        ("SELECT TIMEDIFF('10:00:00.5', '08:30:00.25'), TIMEDIFF('10:00:00', '08:30:00.123456789'), TIMEDIFF(1.5, 0.25), TIMEDIFF(TIME '10:00:00.5', TIME '01:00:00')", "01:30:00.25,01:29:59.876543,00:00:01.25,09:00:00.5"),
+        ("SELECT TIMEDIFF(100, 30), TIMEDIFF(20240102030405, 20240101030405), TIMEDIFF(20240102030405, 30405)", "00:00:30,24:00:00,NULL"),
+        ("SELECT TIMEDIFF(dt, dt3), TIMEDIFF(dt, d), TIMEDIFF(d, d), TIMEDIFF(t, t6), TIMEDIFF(t, dt), TIMEDIFF(dt, t) FROM tdf ORDER BY id", "-00:00:00.123,NULL,00:00:00,11:30:00.500000,NULL,NULL;NULL,NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT TIMEDIFF(dt, '2024-01-01 00:00:00'), TIMEDIFF(t, '01:00:00'), TIMEDIFF(s, dt), TIMEDIFF(n, 30), TIMEDIFF(t, n), TIMEDIFF(d, '2024-01-30'), TIMEDIFF(d, '2024-01-30 00:00:00') FROM tdf ORDER BY id", "743:59:59,09:00:00,706:00:01.000000,00:00:30,09:59:00,24:00:00,NULL;NULL,NULL,NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT TIMEDIFF(CAST('2024-01-02' AS DATE), CAST('2024-01-01' AS DATE)), TIMEDIFF(DATE '2024-01-02', TIMESTAMP '2024-01-01 00:00:00'), TIMEDIFF(NOW(), NOW())", "24:00:00,NULL,00:00:00"),
+        ("SELECT TIMEDIFF('10:00:00', '08:30:00') + 0, TIME_TO_SEC(TIMEDIFF('10:00:00', '08:30:00')), HOUR(TIMEDIFF('2024-01-10 00:00:00', '2024-01-01 00:00:00'))", "13000,5400,216"),
+        ("SELECT id FROM tdf WHERE TIMEDIFF(dt, '2024-01-31 00:00:00') > '12:00:00'", "1"),
+        ("SELECT TIMEDIFF('1')", "E1582"),
+        ("SELECT TIMEDIFF('1', '2', '3')", "E1582"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE tdf (id INT PRIMARY KEY, d DATE, dt DATETIME, dt3 DATETIME(3), t TIME, t6 TIME(6), s VARCHAR(40), n INT)",
+        "INSERT INTO tdf VALUES (1, '2024-01-31', '2024-01-31 23:59:59', '2024-01-31 23:59:59.123', '10:00:00', '-01:30:00.5', '2024-03-01 10:00:00', 100)",
+        "INSERT INTO tdf VALUES (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let got = match c.query::<mysql_async::Row, _>(*sql).await {
+            Err(mysql_async::Error::Server(e)) => format!("E{}", e.code),
+            Err(e) => panic!("{sql}: {e}"),
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.unwrap()
+                        .into_iter()
+                        .map(|v| match v {
+                            mysql_async::Value::NULL => "NULL".to_string(),
+                            mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        };
+        assert_eq!(got, *want, "{sql}");
+    }
+    // A TIME with the digits of its most precise argument, a column of
+    // NULLs included.
+    use mysql_async::consts::ColumnType as T;
+    let rows: Vec<mysql_async::Row> = c
+        .query("SELECT TIMEDIFF(dt, dt3), TIMEDIFF(t, t6), TIMEDIFF('abc', '1'), TIMEDIFF(t, dt) FROM tdf WHERE id = 1")
+        .await
+        .unwrap();
+    let got: Vec<_> = rows[0]
+        .columns_ref()
+        .iter()
+        .map(|c| (c.column_type(), c.decimals()))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (T::MYSQL_TYPE_TIME, 3),
+            (T::MYSQL_TYPE_TIME, 6),
+            (T::MYSQL_TYPE_TIME, 6),
+            (T::MYSQL_TYPE_TIME, 0)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn dates_and_times_are_binary_as_in_mysql() {
+    // MySQL describes every DATE, DATETIME, TIMESTAMP and TIME -- a column, a
+    // cast, a literal, a date function -- with the BINARY flag and the binary
+    // charset; COALESCE, IFNULL, IF, NULLIF, CASE, GREATEST and LEAST over
+    // one it describes as text, in utf8mb4 and without the flag. Elyra set
+    // the flag on none.
+    use mysql_async::consts::ColumnFlags as F;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE tb (id INT PRIMARY KEY, d DATE NOT NULL, dt DATETIME(3), ts TIMESTAMP NULL, t TIME, s VARCHAR(10), y YEAR)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO tb VALUES (1, '2024-01-01', '2024-01-01 10:00:00', '2024-01-01 10:00:00', '10:00:00', 'a', 2024)")
+        .await
+        .unwrap();
+    let binary = [
+        "d",
+        "dt",
+        "ts",
+        "t",
+        "CAST('2024-01-01' AS DATE)",
+        "DATE '2024-01-01'",
+        "TIME '10:00:00'",
+        "NOW()",
+        "DATE_ADD(d, INTERVAL 1 DAY)",
+        "d + INTERVAL 1 DAY",
+        "DATE(dt)",
+        "TIMEDIFF(t, t)",
+        "ADDTIME(t, '1')",
+        "DATE(COALESCE(d, d))",
+        "MAX(dt)",
+    ];
+    let text = [
+        "COALESCE(d, d)",
+        "IFNULL(dt, dt)",
+        "IF(id = 1, d, d)",
+        "CASE WHEN id = 1 THEN t END",
+        "GREATEST(d, d)",
+        "LEAST(dt, dt)",
+    ];
+    for (expressions, is_binary) in [(&binary[..], true), (&text[..], false)] {
+        for e in expressions {
+            let sql = if e.starts_with("MAX(") {
+                format!("SELECT {e} FROM tb")
+            } else {
+                format!("SELECT {e} FROM tb WHERE id = 1")
+            };
+            let rows: Vec<mysql_async::Row> = c.query(&sql).await.unwrap();
+            let column = &rows[0].columns_ref()[0];
+            assert_eq!(column.flags().contains(F::BINARY_FLAG), is_binary, "{e}");
+            assert_eq!(
+                column.character_set(),
+                if is_binary { 63 } else { 255 },
+                "{e}"
+            );
+        }
+    }
+    // Other types keep theirs: text is not BINARY, a YEAR is UNSIGNED
+    // ZEROFILL.
+    let rows: Vec<mysql_async::Row> = c.query("SELECT s, y FROM tb").await.unwrap();
+    let columns = rows[0].columns_ref();
+    assert!(!columns[0].flags().contains(F::BINARY_FLAG));
+    assert!(!columns[1].flags().contains(F::BINARY_FLAG));
+    assert!(columns[1].flags().contains(F::ZEROFILL_FLAG));
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

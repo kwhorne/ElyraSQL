@@ -53,6 +53,7 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
             result_metadata: elyra_core::ResultColumnMetadata {
                 fractional_digits: crate::predicate::cast_fractional_digits(expr),
                 year: crate::predicate::is_year_expr(expr),
+                hybrid: crate::predicate::is_hybrid_expr(expr),
                 ..Default::default()
             },
         });

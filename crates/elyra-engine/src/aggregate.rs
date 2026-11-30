@@ -716,6 +716,7 @@ pub fn build_plan(
                     // `YEAR(d)` here is an integer: grouped, MySQL sends it
                     // as one, not as a YEAR.
                     result_metadata: elyra_core::ResultColumnMetadata {
+                        hybrid: crate::predicate::is_hybrid_expr(expr),
                         fractional_digits: crate::predicate::fractional_digits_with(expr, &|arg| {
                             ident_index(arg, schema)
                                 .map(|i| crate::predicate::column_precision(&schema.columns[i]))
