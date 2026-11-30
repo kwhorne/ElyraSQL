@@ -20630,10 +20630,17 @@ impl<'a> WindowAggregate<'a> {
         schema: &Schema,
         idxs: &[usize],
     ) -> Result<Self> {
+        // A predicate's TRUE/FALSE is the integer 1/0, as in MySQL, so
+        // `SUM(status = 'paid') OVER ()` stays an exact integer sum.
         let values = match arg {
             Some(expr) => idxs
                 .iter()
-                .map(|&index| predicate::eval_row(expr, schema, &rows[index]))
+                .map(|&index| {
+                    predicate::eval_row(expr, schema, &rows[index]).map(|v| match v {
+                        Value::Bool(b) => Value::Int(i64::from(b)),
+                        other => other,
+                    })
+                })
                 .collect::<Result<Vec<_>>>()?,
             None => vec![Value::Null; idxs.len()],
         };
@@ -20775,7 +20782,10 @@ impl<'a> WindowAggregate<'a> {
                 }
                 let integer_sum = self.integer_sums[end] - self.integer_sums[lo];
                 if self.name == "avg" {
-                    Ok(Value::Float(integer_sum as f64 / count as f64))
+                    // Exact, at scale `div_precision_increment`, as the
+                    // non-window AVG over integers: 5.0000, not 5.
+                    Ok(elyra_olap::exact_avg(integer_sum, 0, count as i64)
+                        .unwrap_or(Value::Float(integer_sum as f64 / count as f64)))
                 } else {
                     // DECIMAL at scale 0, matching the non-window SUM: MySQL
                     // widens an integer sum rather than risking the column's
@@ -20824,9 +20834,10 @@ mod window_incremental_tests {
             count.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
             Value::Int(2)
         );
+        // Exact at scale 4, as MySQL's AVG over integers: 2.0000.
         assert_eq!(
             avg.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
-            Value::Float(2.0)
+            Value::Decimal(20000, 4)
         );
         assert_eq!(
             sum.evaluate(2, 1, &idxs, &rows, &schema).unwrap(),

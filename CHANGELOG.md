@@ -6,6 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`SUM` and `AVG` of a comparison are exact DECIMALs.** `SUM(status =
+  'paid')`, `SUM(n > 4)`, `AVG(active = 1)` and the same over `AND`/`OR`,
+  `IN`, `BETWEEN`, `LIKE`, `IS NULL`, `IF`, `CASE`, `COALESCE`/`IFNULL`, a
+  bit operation or an integer function such as `CHAR_LENGTH` were DOUBLE,
+  so a client read `2.0` where MySQL sends `2`, and `AVG` gave `0.5` for
+  MySQL's `0.5000`. They are DECIMAL now, as in MySQL: at scale 0 for
+  `SUM`, at scale 4 for `AVG`, and at the widest branch's scale when `IF` or
+  `CASE` returns a DECIMAL (`SUM(IF(paid, amount, 0))`). The same holds as
+  window functions, where `AVG` over integers (`AVG(n) OVER ()`) is now
+  DECIMAL too.
+- **`MIN`/`MAX` of a comparison, and a comparison of aggregates, are
+  integers.** `MAX(status = 'paid')`, `MAX(IF(n > 4, 1, 0))`,
+  `MAX(COALESCE(n, 0))` and `MAX(n) > 1` or `COUNT(*) = 2` in a grouped
+  query came back as the string `"1"`; they are now the number 1, as in
+  MySQL.
+
 ## [1.13.14] - 2026-11-30
 
 JSON compares as in MySQL, `->` binds as tightly as in MySQL, and `MEMBER OF`,
