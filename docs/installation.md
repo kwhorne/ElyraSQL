@@ -17,6 +17,17 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.14"
+
+    No change to the database file; a 1.13.13 database opens in 1.13.14
+    unchanged, and no configuration changes. JSON now compares as in MySQL:
+    `doc->'$.name' = 'abc'` matches the JSON string `"abc"`, `json_col =
+    '"abc"'` no longer does, and `doc->>'$.name'` compares case-sensitively
+    (`utf8mb4_bin`). Queries on JSON may therefore return other rows than
+    before, the rows MySQL returns. An invalid JSON path, including the
+    wildcards `$.*`, `$**` and `$[*]`, is refused with 3143 instead of
+    giving NULL.
+
 !!! note "Upgrading to 1.13.13"
 
     No change to the database file; a 1.13.12 database opens in 1.13.13
@@ -1007,8 +1018,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.13   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.13
+docker pull ghcr.io/kwhorne/elyrasql:1.13.14   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.14
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
