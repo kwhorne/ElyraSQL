@@ -95,9 +95,17 @@ pub fn parse_datetime(s: &str) -> Option<i64> {
     Some(micros)
 }
 
-/// Parse `HH:MM:SS[.ffffff]` into microseconds since midnight.
+/// Parse `[-]HH:MM:SS[.ffffff]` into microseconds since midnight.
 pub fn parse_time(s: &str) -> Option<i64> {
     let s = s.trim();
+    // The sign belongs to the whole value: `-00:30:00` is half an hour
+    // before midnight, which reading the hours as `-0` lost.
+    if let Some(rest) = s.strip_prefix('-') {
+        if rest.starts_with('-') {
+            return None;
+        }
+        return parse_time(rest).map(|micros| -micros);
+    }
     let (hms, frac) = match s.split_once('.') {
         Some((a, b)) => (a, Some(b)),
         None => (s, None),
@@ -126,15 +134,19 @@ pub fn parse_time(s: &str) -> Option<i64> {
     Some(micros)
 }
 
-/// Format microseconds-since-midnight as `HH:MM:SS[.ffffff]`.
+/// Format microseconds-since-midnight as `[-]HH:MM:SS[.ffffff]`. A negative
+/// TIME carries one sign for the whole value, as MySQL prints it
+/// (`-10:30:00`); each part used to carry its own (`-10:-30:00`).
 pub fn format_time(micros: i64) -> String {
-    let secs = micros.div_euclid(1_000_000);
-    let frac = micros.rem_euclid(1_000_000);
+    let sign = if micros < 0 { "-" } else { "" };
+    let micros = micros.unsigned_abs();
+    let secs = micros / 1_000_000;
+    let frac = micros % 1_000_000;
     let (h, mi, s) = (secs / 3600, (secs % 3600) / 60, secs % 60);
     if frac == 0 {
-        format!("{h:02}:{mi:02}:{s:02}")
+        format!("{sign}{h:02}:{mi:02}:{s:02}")
     } else {
-        format!("{h:02}:{mi:02}:{s:02}.{frac:06}")
+        format!("{sign}{h:02}:{mi:02}:{s:02}.{frac:06}")
     }
 }
 

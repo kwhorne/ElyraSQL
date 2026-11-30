@@ -18124,6 +18124,106 @@ async fn sum_of_a_comparison_matches_mysql() {
 }
 
 #[tokio::test]
+async fn temporal_literals_match_mysql() {
+    // `DATE '…'`, `TIME '…'` and `TIMESTAMP '…'` were refused (1235). They
+    // take MySQL's forms -- any punctuation, two-digit years, digits only,
+    // TIME's day prefix, a fraction rounded to microseconds -- and an invalid
+    // one is 1525 before the statement runs, as in MySQL. A negative TIME
+    // read and printed with a sign on each part (`-10:-30:00`, and
+    // `-00:30:00` as `00:30:00`). Generated from MySQL 8.4's answers; rows
+    // as `a,b;c,d`, `OK` for a statement without rows, `E<code>` for an
+    // error.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT DATE '2024-01-15', TIME '10:30:00', TIMESTAMP '2024-01-15 10:30:00'", "2024-01-15,10:30:00,2024-01-15 10:30:00"),
+        ("SELECT DATE '2024-1-5', DATE '20240115', DATE '240115', DATE '2024/01/15', DATE '99-01-15', DATE ' 2024-01-15 '", "2024-01-05,2024-01-15,2024-01-15,2024-01-15,1999-01-15,2024-01-15"),
+        ("SELECT TIME '10:30', TIME '1030', TIME '103000', TIME '1 10:30', TIME '25:00:00', TIME '838:59:59'", "10:30:00,00:10:30,10:30:00,34:30:00,25:00:00,838:59:59"),
+        ("SELECT TIME '-10:30:00', TIME '-0:30:00', TIME '10:30:00.25' > TIME '10:30:00.24' AND TIME '10:30:00.25' < TIME '10:30:00.26', TIME '10:30:00.9999995' = TIME '10:30:01', TIME '0.5' = TIME '00:00:00.5'", "-10:30:00,-00:30:00,1,1,1"),
+        ("SELECT TIMESTAMP '2024-01-15T10:30:00', TIMESTAMP '20240115103000', TIMESTAMP '2024-01-15 10:30', TIMESTAMP '2024/01/15 10.30.00'", "2024-01-15 10:30:00,2024-01-15 10:30:00,2024-01-15 10:30:00,2024-01-15 10:30:00"),
+        ("SELECT TIMESTAMP '2024-01-15 10:30:00.5' > TIMESTAMP '2024-01-15 10:30:00.49', TIMESTAMP '2024-12-31 23:59:59.9999995' = '2025-01-01 00:00:00', TIMESTAMP '2024-01-15 10:30:00.1234567' = TIMESTAMP '2024-01-15 10:30:00.123457'", "1,1,1"),
+        ("SELECT DATE '2024-01-15' + INTERVAL 1 DAY, DATE '2024-01-31' + INTERVAL 1 MONTH, TIMESTAMP '2024-01-15 23:30:00' + INTERVAL 1 HOUR", "2024-01-16,2024-02-29,2024-01-16 00:30:00"),
+        ("SELECT id FROM tl WHERE d = DATE '2024-01-15'", "1"),
+        ("SELECT id FROM tl WHERE d = DATE '2024-01-15'", "1"),
+        ("SELECT id FROM tl WHERE d BETWEEN DATE '2024-01-01' AND DATE '2024-02-01' ORDER BY id", "1"),
+        ("SELECT id FROM tl WHERE dt < TIMESTAMP '2024-02-01 00:00:00' ORDER BY id", "1"),
+        ("SELECT id FROM tl WHERE t < TIME '00:00:00' ORDER BY id", "2"),
+        ("SELECT id FROM tl WHERE t > TIME '800:00:00' ORDER BY id", "3"),
+        ("SELECT id FROM tl WHERE d IN (DATE '2024-01-15', DATE '2023-12-31') ORDER BY id", "1;3"),
+        ("SELECT DATEDIFF(DATE '2024-03-01', DATE '2024-01-01'), DATE_FORMAT(DATE '2024-01-15', '%d.%m.%Y'), CONCAT(DATE '2024-01-15', 'x')", "60,15.01.2024,2024-01-15x"),
+        ("SELECT DATE '2024-01-15' = '2024-01-15', DATE '2024-01-15' < DATE '2024-01-16', TIME '10:30:00' = '10:30:00'", "1,1,1"),
+        ("SELECT GREATEST(DATE '2024-01-15', DATE '2024-02-01'), IF(1, DATE '2024-01-15', NULL)", "2024-02-01,2024-01-15"),
+        ("SELECT id FROM tv ORDER BY id", "1;2"),
+        ("INSERT INTO tl VALUES (4, DATE '2024-05-06', TIMESTAMP '2024-05-06 07:08:09', TIME '-00:30:00')", "OK"),
+        ("UPDATE tl SET d = DATE '2024-06-01' WHERE id = 4", "OK"),
+        ("SELECT d, dt, t FROM tl WHERE id = 4", "2024-06-01,2024-05-06 07:08:09,-00:30:00"),
+        ("DELETE FROM tl WHERE d = DATE '2024-06-01'", "OK"),
+        ("SELECT COUNT(*) FROM tl", "3"),
+        ("SELECT CAST('-00:30:00' AS TIME), CAST('-10:30:00' AS TIME), t FROM tl WHERE id = 2", "-00:30:00,-10:30:00,-01:00:00"),
+        ("SELECT DATE '2024-02-30'", "E1525"),
+        ("SELECT DATE '2023-02-29'", "E1525"),
+        ("SELECT DATE '0000-00-00'", "E1525"),
+        ("SELECT DATE '2024-01-15 10:00:00'", "E1525"),
+        ("SELECT DATE 'x'", "E1525"),
+        ("SELECT TIME '839:00:00'", "E1525"),
+        ("SELECT TIME '10:60:00'", "E1525"),
+        ("SELECT TIME ''", "E1525"),
+        ("SELECT TIMESTAMP '2024-01-15'", "E1525"),
+        ("SELECT TIMESTAMP '2024-01-15 24:00:00'", "E1525"),
+        ("SELECT id FROM tl WHERE 1 = 0 AND d = DATE '2024-13-01'", "E1525"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE tl (id INT PRIMARY KEY, d DATE, dt DATETIME, t TIME)",
+        "INSERT INTO tl VALUES (1,'2024-01-15','2024-01-15 10:30:00','10:30:00'),(2,'2024-03-01','2024-03-01 00:00:00','-01:00:00'),(3,'2023-12-31',NULL,'838:59:59')",
+        "CREATE VIEW tv AS SELECT id FROM tl WHERE d >= DATE '2024-01-01' AND t < TIME '12:00:00'",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, want) in cases {
+        let got = match c.query::<mysql_async::Row, _>(*sql).await {
+            Err(mysql_async::Error::Server(e)) => format!("E{}", e.code),
+            Err(e) => panic!("{sql}: {e}"),
+            Ok(rows) if rows.is_empty() && !sql.starts_with("SELECT") => "OK".to_string(),
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.unwrap()
+                        .into_iter()
+                        .map(|v| match v {
+                            mysql_async::Value::NULL => "NULL".to_string(),
+                            mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        };
+        assert_eq!(got, *want, "{sql}");
+    }
+    // A literal beside a parameter, over the binary protocol.
+    let ids: Vec<i64> = c
+        .exec(
+            "SELECT id FROM tl WHERE d >= DATE '2024-01-01' AND t < TIME '12:00:00' AND id > ? ORDER BY id",
+            (0,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![1, 2]);
+    match c
+        .exec_drop(
+            "SELECT id FROM tl WHERE d = DATE '2024-02-30' AND id > ?",
+            (0,),
+        )
+        .await
+    {
+        Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, 1525, "{e:?}"),
+        other => panic!("expected 1525, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
