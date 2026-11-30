@@ -691,6 +691,9 @@ fn json_path(
     let Some(parsed) = parsed else {
         return Err(invalid_json_text(1, "json_extract"));
     };
+    if !elyra_core::json::is_path(&path) {
+        return Err(json_path_error(elyra_core::json::PathError::Invalid, &path));
+    }
     Ok(match parsed.extract(&path) {
         Some(v) if unquote => Value::Text(v.to_unquoted()),
         Some(v) => Value::Json(v.to_json_string()),
@@ -713,10 +716,31 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
 
     if name == "json_extract" {
         let args = function_arg_exprs(f)?;
-        if args.len() != 2 {
-            return Err(Error::Query("JSON_EXTRACT expects (doc, path)".into()));
+        if args.len() < 2 {
+            return Err(Error::ParamCount("JSON_EXTRACT".into()));
         }
-        return json_path(eval_row(args[0], schema, row)?, args[1], schema, row, false);
+        let doc = eval_row(args[0], schema, row)?;
+        if args.len() == 2 {
+            return json_path(doc, args[1], schema, row, false);
+        }
+        // Several paths: the values found, in an array; NULL when none is,
+        // or when the document or any path is NULL.
+        if doc.is_null() {
+            return Ok(Value::Null);
+        }
+        let mut found = Vec::new();
+        for path in &args[1..] {
+            if eval_row(path, schema, row)?.is_null() {
+                return Ok(Value::Null);
+            }
+            if let Value::Json(v) = json_path(doc.clone(), path, schema, row, false)? {
+                found.push(v);
+            }
+        }
+        if found.is_empty() {
+            return Ok(Value::Null);
+        }
+        return Ok(Value::Json(format!("[{}]", found.join(", "))));
     }
     if name == "json_value" {
         let vals: Vec<Value> = function_arg_exprs(f)?
@@ -761,6 +785,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         | "json_array_append"
         | "json_array_insert"
         | "json_overlaps"
+        | "json_contains_path"
         | "json_search" => {
             let args = function_arg_exprs(f)?;
             let vals: Vec<Value> = args
@@ -1092,6 +1117,45 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
                 (Some(a), Some(b)) => Ok(Value::Bool(a.overlaps(&b))),
                 _ => Ok(Value::Null),
             }
+        }
+        "json_contains_path" => {
+            let Some(doc) = get_doc_arg(&vals[0], 1, name)? else {
+                return Ok(Value::Null);
+            };
+            if vals[1].is_null() {
+                return Ok(Value::Null);
+            }
+            let all = match as_str(&vals[1])?.to_ascii_lowercase().as_str() {
+                "one" => false,
+                "all" => true,
+                _ => {
+                    return Err(Error::Json(
+                        JsonError::OneOrAll,
+                        "The oneOrAll argument to json_contains_path may take these \
+                         values: 'one' or 'all'."
+                            .into(),
+                    ))
+                }
+            };
+            // The paths in order, as MySQL takes them: 'one' is answered by
+            // the first path found and 'all' by the first missing, and a NULL
+            // or a bad path after that answer is never looked at.
+            for p in &vals[2..] {
+                if p.is_null() {
+                    return Ok(Value::Null);
+                }
+                let path = match p {
+                    Value::Text(s) | Value::Json(s) => s.clone(),
+                    other => other.to_wire_string().unwrap_or_default(),
+                };
+                if !json::is_path(&path) {
+                    return Err(json_path_error(json::PathError::Invalid, &path));
+                }
+                if doc.extract(&path).is_some() != all {
+                    return Ok(Value::Bool(!all));
+                }
+            }
+            Ok(Value::Bool(all))
         }
         "json_search" => {
             let Some(doc) = get_doc_arg(&vals[0], 1, name)? else {
@@ -2107,6 +2171,7 @@ pub(crate) fn scalar_function_supported(name: &str) -> bool {
             | "json_array_append"
             | "json_array_insert"
             | "json_overlaps"
+            | "json_contains_path"
             | "json_search"
             | "coalesce"
             | "isnull"
@@ -2227,7 +2292,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "insert" => arity == 4,
         "field" | "elt" | "concat_ws" | "greatest" | "least" => arity >= 2,
         "concat" | "char" | "coalesce" => arity >= 1,
-        "json_extract" => arity == 2,
+        "json_extract" => arity >= 2,
         // With its clauses, the five arguments `jsonvalue` adds.
         "json_value" => arity == 2 || arity == 7,
         "json_unquote" | "json_quote" | "json_valid" | "json_type" => arity == 1,
@@ -2241,7 +2306,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "json_merge_patch" | "json_merge_preserve" | "json_merge" => arity >= 2,
         "json_array_append" | "json_array_insert" => arity >= 3 && arity % 2 == 1,
         "json_overlaps" => arity == 2,
-        "json_search" => arity >= 3,
+        "json_search" | "json_contains_path" => arity >= 3,
         "isnull" => arity == 1,
         "strcmp" | "ifnull" | "nvl" | "nullif" | "date_add" | "adddate" | "date_sub"
         | "subdate" => arity == 2,
@@ -2258,10 +2323,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
     if valid {
         Ok(())
     } else {
-        Err(Error::Query(format!(
-            "invalid argument count for {}",
-            name.to_ascii_uppercase()
-        )))
+        Err(Error::ParamCount(name.to_ascii_uppercase()))
     }
 }
 

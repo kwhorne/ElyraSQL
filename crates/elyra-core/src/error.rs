@@ -300,6 +300,11 @@ pub enum Error {
     #[error("{0}")]
     IncorrectValue(String),
 
+    /// A built-in function called with the wrong number of arguments. MySQL
+    /// 1582 (`ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT`); the function's name.
+    #[error("Incorrect parameter count in the call to native function '{0}'")]
+    ParamCount(String),
+
     /// A scalar subquery that returned more than one row. MySQL 1242
     /// (`ER_SUBQUERY_NO_1_ROW`), with its text.
     #[error("Subquery returns more than 1 row")]
@@ -388,6 +393,7 @@ impl Error {
             Error::InvalidNull => 1138,   // ER_INVALID_USE_OF_NULL
             Error::NoDefault(_) => 1364,  // ER_NO_DEFAULT_FOR_FIELD
             Error::IncorrectValue(_) => 1292, // ER_TRUNCATED_WRONG_VALUE
+            Error::ParamCount(_) => 1582, // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
             Error::TargetInSubquery(_) => 1093, // ER_UPDATE_TABLE_USED
             Error::ViewPreventsOperation(..) => 1443, // ER_VIEW_PREVENT_UPDATE
             Error::UndeclaredVariable(_) => 1327, // ER_SP_UNDECLARED_VAR
@@ -436,6 +442,7 @@ impl Error {
             Error::Json(kind, _) => kind.sqlstate(),
             Error::InvalidNull => b"22004",
             Error::IncorrectValue(_) => b"22007",
+            Error::ParamCount(_) => b"42000",
             Error::ReadOnlyTransaction => b"25006",
             Error::TransactionInProgress => b"25001",
             Error::IntoColumnCount | Error::SubqueryRows => b"21000",
