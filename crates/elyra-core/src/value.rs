@@ -154,6 +154,9 @@ impl Value {
     pub fn as_mysql_f64(&self) -> Option<f64> {
         match self {
             Value::Text(s) => Some(mysql_numeric_prefix(s)),
+            Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
+                self.temporal_number().and_then(|n| n.as_f64())
+            }
             // `true` is 1, `"12"` is 12, a number itself (see `Json::as_f64`).
             Value::Json(s) => Some(match crate::json::parse(s) {
                 Some(doc) => doc.as_f64(),
@@ -161,6 +164,62 @@ impl Value {
             }),
             _ => self.as_f64(),
         }
+    }
+
+    /// The number MySQL reads a date or time as where a number is wanted
+    /// (`d + 0`, `SUM(d)`, `d = 20240115`): a DATE is `YYYYMMDD`, a DATETIME
+    /// `YYYYMMDDHHMMSS` and a TIME `[-]HHMMSS`, an integer -- or a DECIMAL
+    /// carrying the fraction of a second, to its last significant digit, when
+    /// there is one. `None` for anything else.
+    pub fn temporal_number(&self) -> Option<Value> {
+        let (whole, micros): (i128, i64) = match self {
+            Value::Date(days) => {
+                let (y, m, d) = crate::datetime::civil_from_days(i64::from(*days));
+                (
+                    i128::from(y * 10_000 + i64::from(m) * 100 + i64::from(d)),
+                    0,
+                )
+            }
+            Value::DateTime(t) => {
+                let secs = t.div_euclid(1_000_000);
+                let (y, m, d) = crate::datetime::civil_from_days(secs.div_euclid(86_400));
+                let tod = secs.rem_euclid(86_400);
+                let date = y * 10_000 + i64::from(m) * 100 + i64::from(d);
+                let clock = tod / 3600 * 10_000 + tod / 60 % 60 * 100 + tod % 60;
+                (
+                    i128::from(date) * 1_000_000 + i128::from(clock),
+                    t.rem_euclid(1_000_000),
+                )
+            }
+            Value::Time(t) => {
+                let abs = t.unsigned_abs();
+                let secs = (abs / 1_000_000) as i64;
+                let clock = secs / 3600 * 10_000 + secs / 60 % 60 * 100 + secs % 60;
+                let sign = if *t < 0 { -1 } else { 1 };
+                let micros = (abs % 1_000_000) as i64;
+                if micros == 0 {
+                    return Some(Value::Int(sign * clock));
+                }
+                let mut units = i128::from(clock) * 1_000_000 + i128::from(micros);
+                let mut scale = 6u8;
+                while units % 10 == 0 {
+                    units /= 10;
+                    scale -= 1;
+                }
+                return Some(Value::Decimal(i128::from(sign) * units, scale));
+            }
+            _ => return None,
+        };
+        if micros == 0 {
+            return Some(Value::Int(whole as i64));
+        }
+        let mut units = whole * 1_000_000 + i128::from(micros);
+        let mut scale = 6u8;
+        while units % 10 == 0 {
+            units /= 10;
+            scale -= 1;
+        }
+        Some(Value::Decimal(units, scale))
     }
 
     /// SQL comparison with implicit cross-type coercion. `None` when either
@@ -195,6 +254,22 @@ impl Value {
             }
         }
         match (self, other) {
+            // A date or time against a number compares as numbers, as in
+            // MySQL: `d = 20240115` holds for 2024-01-15, and `t > 100000`
+            // for 10:30:00. The number was read as days or microseconds
+            // since 1970, so neither matched.
+            (
+                Date(_) | DateTime(_) | Time(_),
+                Int(_) | UInt(_) | Float(_) | Decimal(..) | Bool(_),
+            ) => self
+                .temporal_number()
+                .and_then(|n| n.compare_coll(other, coll)),
+            (
+                Int(_) | UInt(_) | Float(_) | Decimal(..) | Bool(_),
+                Date(_) | DateTime(_) | Time(_),
+            ) => other
+                .temporal_number()
+                .and_then(|n| self.compare_coll(&n, coll)),
             (Date(_), _) | (_, Date(_)) => {
                 to_days(self).zip(to_days(other)).map(|(a, b)| a.cmp(&b))
             }

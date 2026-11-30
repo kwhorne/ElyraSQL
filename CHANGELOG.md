@@ -28,6 +28,18 @@ All notable changes to ElyraSQL are documented here. The format is based on
   MySQL rather than `(NOT (b))`. A query with `GROUP BY ... WITH ROLLUP` or
   `<<`/`>>`, which is parsed a second way, also takes `!`, `->` next to an
   operator, `MEMBER OF` and `JSON_VALUE` now.
+- **Dates and times as numbers.** A DATE, DATETIME or TIME where a number
+  is wanted is its number in MySQL -- `YYYYMMDD`, `YYYYMMDDHHMMSS`,
+  `[-]HHMMSS`, a DECIMAL with a fraction of a second. Here `d + 0` and any
+  other arithmetic on one failed with 1366; `SUM(d)`, `-d`, `ABS(d)` and
+  `d & 1` were NULL, and `SUM` over a DATE column could end the connection;
+  `d = 20240115` and `t > 100000` were false (the number was read as days or
+  microseconds since 1970); and `CAST(d AS SIGNED)` was 2024. All now give
+  MySQL's answers, through an index too.
+- **`ROUND` of a DOUBLE or a string rounds half to even**, as MySQL does:
+  `ROUND(2.5e0)` and `ROUND('2.5')` are 2 (they were 3), `ROUND(0.5e0)` is 0.
+  `ROUND`, `FLOOR` and `CEIL` of a DOUBLE, a string or a date are DOUBLE, as
+  in MySQL; they were BIGINT.
 - **A negative TIME printed a sign on each part.** `CAST('-10:30:00' AS
   TIME)` and a TIME column holding it read back as `-10:-30:00`, and
   `'-00:30:00'` was read as `00:30:00`, half an hour off in the other
