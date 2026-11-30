@@ -833,6 +833,19 @@ fn register_agg(
                 // rather than a scale-0 DECIMAL.
                 let ty = if is_integer_expr(e, schema) {
                     Some(ColumnType::Int)
+                } else if matches!(
+                    e,
+                    Expr::BinaryOp {
+                        op: sqlparser::ast::BinaryOperator::BitwiseAnd
+                            | sqlparser::ast::BinaryOperator::BitwiseOr
+                            | sqlparser::ast::BinaryOperator::BitwiseXor
+                            | sqlparser::ast::BinaryOperator::PGBitwiseShiftLeft
+                            | sqlparser::ast::BinaryOperator::PGBitwiseShiftRight,
+                        ..
+                    }
+                ) {
+                    // Bit arithmetic is BIGINT UNSIGNED in MySQL.
+                    Some(ColumnType::UInt)
                 } else {
                     decimal_scale_of(e, schema)
                         .map(|scale| ColumnType::Decimal(MAX_DECIMAL_PRECISION, scale))
@@ -1102,15 +1115,149 @@ fn rewrite_aggregates(
 /// saturating here is safe and keeps the arithmetic below simple.
 const MAX_DECIMAL_PRECISION: u8 = 65;
 
-/// Scale of `expr`'s result if it is DECIMAL, else `None`.
-///
-/// Only the numeric shapes matter: the declared type decides the wire type, so
-/// answering `Float` for `AVG` over a DECIMAL column sends an exact value as a
-/// DOUBLE and the client sees binary rounding on a figure the engine computed
-/// exactly.
-/// Whether `expr` is exact integer arithmetic: integer columns and literals under
-/// `+`, `-`, `*`, `%` and `DIV`. MySQL types such an expression as `BIGINT`, so
-/// `MIN`/`MAX` over it is `BIGINT` and `SUM`/`AVG` an exact `DECIMAL`.
+/// Whether `expr` is a predicate: a comparison, `AND`/`OR`/`XOR`/`NOT`,
+/// `IS [NOT] NULL`/`TRUE`/`FALSE`, `BETWEEN`, `IN`, `LIKE`, `REGEXP`,
+/// `MEMBER OF`, `EXISTS` or `TRUE`/`FALSE`. Its value is 1, 0 or NULL, and MySQL
+/// types it as an integer: `SUM(status = 'paid')` is an exact DECIMAL and
+/// `MAX(n > 4)` a BIGINT.
+fn is_predicate(expr: &Expr) -> bool {
+    use sqlparser::ast::BinaryOperator::*;
+    match expr {
+        Expr::Nested(e) => is_predicate(e),
+        Expr::BinaryOp { op, .. } => {
+            matches!(
+                op,
+                Eq | NotEq | Lt | LtEq | Gt | GtEq | Spaceship | And | Or | Xor
+            ) || crate::jsonvalue::is_member_of(op)
+        }
+        Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Not | sqlparser::ast::UnaryOperator::BangNot,
+            ..
+        } => true,
+        Expr::IsNull(_)
+        | Expr::IsNotNull(_)
+        | Expr::IsTrue(_)
+        | Expr::IsNotTrue(_)
+        | Expr::IsFalse(_)
+        | Expr::IsNotFalse(_)
+        | Expr::IsUnknown(_)
+        | Expr::IsNotUnknown(_)
+        | Expr::IsDistinctFrom(..)
+        | Expr::IsNotDistinctFrom(..)
+        | Expr::InList { .. }
+        | Expr::InSubquery { .. }
+        | Expr::Between { .. }
+        | Expr::Like { .. }
+        | Expr::ILike { .. }
+        | Expr::RLike { .. }
+        | Expr::SimilarTo { .. }
+        | Expr::Exists { .. }
+        | Expr::Value(sqlparser::ast::Value::Boolean(_)) => true,
+        _ => false,
+    }
+}
+
+/// Built-in functions whose result is always an integer, whatever their
+/// arguments: `LENGTH(s)` is a BIGINT even though `s` is text.
+fn is_integer_function(name: &str) -> bool {
+    matches!(
+        name,
+        "count"
+            | "grouping"
+            | "isnull"
+            | "regexp_like"
+            | "length"
+            | "char_length"
+            | "character_length"
+            | "octet_length"
+            | "bit_length"
+            | "instr"
+            | "locate"
+            | "position"
+            | "ascii"
+            | "ord"
+            | "field"
+            | "find_in_set"
+            | "bit_count"
+            | "crc32"
+            | "to_days"
+            | "datediff"
+            | "day"
+            | "dayofmonth"
+            | "dayofweek"
+            | "dayofyear"
+            | "month"
+            | "year"
+            | "hour"
+            | "minute"
+            | "second"
+            | "week"
+            | "weekday"
+            | "quarter"
+            | "strcmp"
+            | "sign"
+            | "json_length"
+            | "json_depth"
+            | "json_valid"
+            | "json_contains"
+            | "json_overlaps"
+            | "json_contains_path"
+    )
+}
+
+/// The expressions a conditional can return: `IF`'s two branches, every
+/// argument of `IFNULL`, `COALESCE`, `GREATEST` and `LEAST`, `NULLIF`'s
+/// first, and each `THEN` and the `ELSE` of a `CASE`. MySQL types the
+/// conditional by combining them, so it is as exact as they are.
+fn branches(expr: &Expr) -> Option<Vec<&Expr>> {
+    match expr {
+        Expr::Case {
+            results,
+            else_result,
+            ..
+        } => Some(
+            results
+                .iter()
+                .chain(else_result.iter().map(|e| e.as_ref()))
+                .collect(),
+        ),
+        Expr::Function(f) => {
+            let name = f.name.0.last()?.value.to_ascii_lowercase();
+            let FunctionArguments::List(list) = &f.args else {
+                return None;
+            };
+            let args: Vec<&Expr> = list
+                .args
+                .iter()
+                .map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            match name.as_str() {
+                "if" if args.len() == 3 => Some(args[1..].to_vec()),
+                "nullif" if args.len() == 2 => Some(args[..1].to_vec()),
+                "ifnull" | "coalesce" | "greatest" | "least" if !args.is_empty() => Some(args),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_null_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_null_literal(e),
+        Expr::Value(sqlparser::ast::Value::Null) => true,
+        _ => false,
+    }
+}
+
+/// Whether `expr` is an exact integer: integer columns and literals under `+`,
+/// `-`, `*`, `%` and `DIV`, a predicate, an integer function, or a conditional
+/// whose branches all are (NULL aside). MySQL types such an expression as
+/// `BIGINT`, so `MIN`/`MAX` over it is `BIGINT` and `SUM`/`AVG` an exact
+/// `DECIMAL`.
 fn is_integer_expr(expr: &Expr, schema: &Schema) -> bool {
     use sqlparser::ast::BinaryOperator::*;
     match expr {
@@ -1137,15 +1284,44 @@ fn is_integer_expr(expr: &Expr, schema: &Schema) -> bool {
                     matches!(c.ty, ColumnType::Int | ColumnType::UInt | ColumnType::Bool)
                 })
         }
+        _ if is_predicate(expr) => true,
         Expr::BinaryOp { left, op, right } => {
             matches!(op, Plus | Minus | Multiply | Modulo | MyIntegerDivide)
                 && is_integer_expr(left, schema)
                 && is_integer_expr(right, schema)
         }
-        _ => false,
+        _ => {
+            if let Some(branches) = branches(expr) {
+                return branches.iter().any(|b| !is_null_literal(b))
+                    && branches
+                        .iter()
+                        .all(|b| is_null_literal(b) || is_integer_expr(b, schema));
+            }
+            match expr {
+                Expr::Function(f) => {
+                    let name = f
+                        .name
+                        .0
+                        .last()
+                        .map(|i| i.value.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    match name.as_str() {
+                        "abs" => agg_arg(f).0.is_some_and(|e| is_integer_expr(e, schema)),
+                        _ => is_integer_function(&name),
+                    }
+                }
+                _ => false,
+            }
+        }
     }
 }
 
+/// Scale of `expr`'s result if it is DECIMAL, else `None`.
+///
+/// Only the numeric shapes matter: the declared type decides the wire type, so
+/// answering `Float` for `AVG` over a DECIMAL column sends an exact value as a
+/// DOUBLE and the client sees binary rounding on a figure the engine computed
+/// exactly.
 fn decimal_scale_of(expr: &Expr, schema: &Schema) -> Option<u8> {
     use sqlparser::ast::BinaryOperator::*;
     match expr {
@@ -1198,6 +1374,27 @@ fn decimal_scale_of(expr: &Expr, schema: &Schema) -> Option<u8> {
                 _ => None,
             }
         }
+        // A conditional with a DECIMAL branch is DECIMAL at the widest
+        // branch's scale; an integer branch is exact at scale 0 and a NULL
+        // adds nothing. One inexact branch makes the whole inexact, and one
+        // with integers alone is an integer, not a DECIMAL.
+        _ if branches(expr).is_some() => {
+            let branches = branches(expr)?;
+            let mut widest = None;
+            for b in branches {
+                if is_null_literal(b) {
+                    continue;
+                }
+                match decimal_scale_of(b, schema) {
+                    Some(scale) if !is_integer_expr(b, schema) => {
+                        widest = Some(widest.map_or(scale, |w: u8| w.max(scale)));
+                    }
+                    _ if is_integer_expr(b, schema) => {}
+                    _ => return None,
+                }
+            }
+            widest
+        }
         Expr::Function(f) => {
             let name = f
                 .name
@@ -1219,11 +1416,15 @@ fn decimal_scale_of(expr: &Expr, schema: &Schema) -> Option<u8> {
                 // exceed the column's own range.
                 "min" | "max" | "abs" => decimal_scale_of(first, schema),
                 "sum" => decimal_scale_of(first, schema).or_else(|| {
-                    matches!(infer_computed_type(first, schema), ColumnType::Int).then_some(0)
+                    (is_integer_expr(first, schema)
+                        || matches!(infer_computed_type(first, schema), ColumnType::Int))
+                    .then_some(0)
                 }),
-                // AVG divides, so it follows the division rule.
+                // AVG divides, so it follows the division rule; an integer
+                // argument is exact at scale 0.
                 "avg" => Some(
-                    decimal_scale_of(first, schema)?
+                    decimal_scale_of(first, schema)
+                        .or_else(|| is_integer_expr(first, schema).then_some(0))?
                         .saturating_add(elyra_core::DIV_SCALE_INCREMENT),
                 ),
                 // ROUND/TRUNCATE keep the narrower of the requested digits and
@@ -1269,6 +1470,13 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
     // DOUBLE and the client re-introduces the binary rounding the engine avoided.
     if let Some(scale) = decimal_scale_of(expr, schema) {
         return ColumnType::Decimal(MAX_DECIMAL_PRECISION, scale);
+    }
+    // A predicate or an integer conditional is a BIGINT: `MAX(n) > 1` is the
+    // number 1, not the string "1". A column keeps its own type.
+    if !matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+        && is_integer_expr(expr, schema)
+    {
+        return ColumnType::Int;
     }
     match expr {
         Expr::BinaryOp { op, .. } => {
@@ -1350,16 +1558,9 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 // COUNT is an integer; `register_agg` already types it that
                 // way, and calling it a float here made `SUM(x) / COUNT(*)`
                 // look inexact and fall off the decimal path.
-                "count" => ColumnType::Int,
-                // Rollup level bits; MySQL types it BIGINT.
-                "grouping" => ColumnType::Int,
-                "length" | "char_length" | "character_length" | "octet_length" | "bit_length"
-                | "instr" | "locate" | "position" | "ascii" | "ord" | "field" | "find_in_set"
-                | "bit_count" | "crc32" | "unix_timestamp" | "to_days" | "datediff" | "day"
-                | "dayofmonth" | "dayofweek" | "dayofyear" | "month" | "year" | "hour"
-                | "minute" | "second" | "week" | "weekday" | "quarter" | "strcmp" | "sign"
-                | "json_length" | "json_depth" | "json_valid" | "json_contains"
-                | "json_overlaps" | "json_contains_path" => ColumnType::Int,
+                // `grouping` is the rollup level bits; MySQL types it BIGINT.
+                "unix_timestamp" => ColumnType::Int,
+                _ if is_integer_function(&n) => ColumnType::Int,
                 // A JSON document, as over a JSON aggregate:
                 // `JSON_OBJECT('ids', JSON_ARRAYAGG(id))`.
                 "json_extract"

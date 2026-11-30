@@ -18016,6 +18016,114 @@ async fn json_contains_path_matches_mysql() {
 }
 
 #[tokio::test]
+async fn sum_of_a_comparison_matches_mysql() {
+    // SUM and AVG of a comparison, a predicate, IF/CASE/COALESCE or an
+    // integer function were DOUBLE; MySQL gives an exact DECIMAL (AVG at
+    // scale 4), so `SUM(status = 'paid')` reached clients as 2.0. MIN/MAX
+    // of a predicate, and a predicate over aggregates (`MAX(n) > 1`), came
+    // back as the string "1" instead of an integer. Generated from MySQL
+    // 8.4's answers: rows as `a,b;c,d`, and each column's type as decimal,
+    // double, int or string.
+    let cases: &[(&str, &str, &str)] = &[
+        ("SELECT SUM(status='paid'), SUM(n>4), SUM(status<>'paid') FROM st", "2,2,2", "decimal,decimal,decimal"),
+        ("SELECT SUM(status='paid') FROM st WHERE id>10", "NULL", "decimal"),
+        ("SELECT g, SUM(status='paid'), SUM(n IS NULL) FROM st GROUP BY g ORDER BY g", "1,1,0;2,1,1", "int,decimal,decimal"),
+        ("SELECT SUM(n BETWEEN 1 AND 5), SUM(status IN ('paid','void')), SUM(status LIKE 'p%'), SUM(status REGEXP '^p') FROM st", "2,3,2,2", "decimal,decimal,decimal,decimal"),
+        ("SELECT SUM(NOT b), SUM(n>4 AND b), SUM(status='paid' OR n>6), SUM(n>4 XOR b), SUM(b IS TRUE) FROM st", "1,1,3,2,2", "decimal,decimal,decimal,decimal,decimal"),
+        ("SELECT SUM(d>2), SUM(n<=>NULL), SUM(u>4), SUM(b=1), SUM(1=1), SUM(true), SUM(false) FROM st", "2,1,3,2,4,4,0", "decimal,decimal,decimal,decimal,decimal,decimal,decimal"),
+        ("SELECT SUM(ISNULL(n)), SUM(EXISTS(SELECT 1)), SUM(id IN (SELECT n FROM st)) FROM st", "1,4,1", "decimal,decimal,decimal"),
+        ("SELECT SUM(IF(status='paid',1,0)), SUM(CASE WHEN status='paid' THEN 1 ELSE 0 END), SUM(CASE WHEN n>4 THEN 1 END) FROM st", "2,2,2", "decimal,decimal,decimal"),
+        ("SELECT SUM(IF(n>4,2,NULL)), SUM(IF(n>4,2.5,0)), SUM(IF(n>4,n,0)), SUM(IF(n>4,'1',0)) FROM st", "4,5.0,12,2", "decimal,decimal,decimal,double"),
+        ("SELECT SUM(COALESCE(n,0)), SUM(IFNULL(n,0)), SUM(COALESCE(d,0)), SUM(CASE status WHEN 'paid' THEN n ELSE 0 END) FROM st", "15,15,6.75,3", "decimal,decimal,decimal,decimal"),
+        ("SELECT SUM(CASE WHEN n>4 THEN 1.5 ELSE 0 END), SUM(CASE WHEN n>4 THEN 1 ELSE 0.5 END) FROM st", "3.0,3.0", "decimal,decimal"),
+        ("SELECT SUM(u & 1), SUM(-(n>4)), SUM(ABS(n>4)), SUM(CHAR_LENGTH(status)), SUM(FIELD(status,'paid','open')) FROM st", "2,-2,2,16,4", "decimal,decimal,decimal,decimal,decimal"),
+        ("SELECT SUM(status='paid')/COUNT(*), SUM(status='paid')*100, SUM(status='paid')+SUM(n), SUM(status='paid')/2 FROM st", "0.5000,200,17,1.0000", "decimal,decimal,decimal,decimal"),
+        ("SELECT AVG(status='paid'), AVG(n>4), AVG(status='paid')*100, ROUND(AVG(status='paid')*100,1) FROM st", "0.5000,0.6667,50.0000,50.0", "decimal,decimal,decimal,decimal"),
+        ("SELECT MAX(status='paid'), MIN(n>4), MAX(IF(n>4,1,0)), MAX(COALESCE(n,0)) FROM st", "1,0,1,7", "int,int,int,int"),
+        ("SELECT g, MAX(n)>1, COUNT(*)=2, SUM(n>4) > 0 FROM st GROUP BY g ORDER BY g", "1,1,1,1;2,1,1,1", "int,int,int,int"),
+        ("SELECT SUM(DISTINCT status='paid') FROM st", "1", "decimal"),
+        ("SELECT SUM(status='paid') OVER (), SUM(n>4) OVER (ORDER BY id), AVG(status='paid') OVER (), AVG(n) OVER () FROM st ORDER BY id", "2,0,0.5000,5.0000;2,1,0.5000,5.0000;2,1,0.5000,5.0000;2,2,0.5000,5.0000", "decimal,decimal,decimal,decimal"),
+        ("SELECT g FROM st GROUP BY g HAVING SUM(status='paid') = 1 ORDER BY g", "1;2", "int"),
+        ("SELECT SUM(status='paid') FROM st GROUP BY g WITH ROLLUP", "1;1;2", "decimal"),
+        ("SELECT * FROM (SELECT g, SUM(status='paid') s FROM st GROUP BY g) x ORDER BY g", "1,1;2,1", "int,decimal"),
+        ("SELECT sc.region, SUM(st.status='paid'), AVG(st.n>4) FROM st JOIN sc ON sc.g=st.g GROUP BY sc.region ORDER BY sc.region", "nord,1,0.5000;sor,1,1.0000", "string,decimal,decimal"),
+        ("SELECT g, paid, share FROM sv ORDER BY g", "1,1,0.5000;2,1,1.0000", "int,decimal,decimal"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE st (id INT PRIMARY KEY, status VARCHAR(10), n INT, d DECIMAL(6,2), b BOOLEAN, g INT, u INT UNSIGNED)",
+        "INSERT INTO st VALUES (1,'paid',3,1.50,1,1,4),(2,'open',5,2.25,0,1,5),(3,'paid',NULL,NULL,NULL,2,6),(4,'void',7,3.00,1,2,7)",
+        "CREATE TABLE sc (g INT PRIMARY KEY, region VARCHAR(10))",
+        "INSERT INTO sc VALUES (1,'nord'),(2,'sor')",
+        "CREATE VIEW sv AS SELECT g, SUM(status='paid') paid, AVG(n>4) share FROM st GROUP BY g",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    fn kind(t: MySqlColumnType) -> &'static str {
+        match t {
+            MySqlColumnType::MYSQL_TYPE_NEWDECIMAL | MySqlColumnType::MYSQL_TYPE_DECIMAL => {
+                "decimal"
+            }
+            MySqlColumnType::MYSQL_TYPE_DOUBLE | MySqlColumnType::MYSQL_TYPE_FLOAT => "double",
+            MySqlColumnType::MYSQL_TYPE_TINY
+            | MySqlColumnType::MYSQL_TYPE_SHORT
+            | MySqlColumnType::MYSQL_TYPE_INT24
+            | MySqlColumnType::MYSQL_TYPE_LONG
+            | MySqlColumnType::MYSQL_TYPE_LONGLONG => "int",
+            _ => "string",
+        }
+    }
+    fn render(rows: Vec<mysql_async::Row>) -> (String, String) {
+        let types = rows
+            .first()
+            .map(|r| {
+                r.columns_ref()
+                    .iter()
+                    .map(|c| kind(c.column_type()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let values = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        mysql_async::Value::Int(i) => i.to_string(),
+                        mysql_async::Value::UInt(u) => u.to_string(),
+                        mysql_async::Value::Double(f) => f.to_string(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        (values, types)
+    }
+    for (sql, want, types) in cases {
+        let text: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let (got, got_types) = render(text);
+        assert_eq!(got, *want, "{sql}");
+        assert_eq!(got_types, *types, "{sql}");
+        // The binary protocol encodes each value by its declared type, so a
+        // value that disagrees with it would decode wrongly here.
+        let binary: Vec<mysql_async::Row> = c
+            .exec(*sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("prepared {sql}: {e}"));
+        let (got, got_types) = render(binary);
+        assert_eq!(got, *want, "prepared {sql}");
+        assert_eq!(got_types, *types, "prepared {sql}");
+    }
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
