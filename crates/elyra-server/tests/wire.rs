@@ -18300,6 +18300,136 @@ async fn bang_not_matches_mysql() {
 }
 
 #[tokio::test]
+async fn temporal_values_in_arithmetic_match_mysql() {
+    // A DATE, DATETIME or TIME where a number is wanted is its number in
+    // MySQL: `YYYYMMDD`, `YYYYMMDDHHMMSS`, `[-]HHMMSS`, a DECIMAL with a
+    // fraction of a second. `d + 0` was refused (1366); `SUM(d)`, `-d`,
+    // `ABS(d)` and `d & 1` were NULL; `d = 20240115` was false; and
+    // `CAST(d AS SIGNED)` was 2024. Also ROUND of a DOUBLE or a string, which
+    // MySQL rounds half to even (`ROUND('2.5')` is 2, it was 3), and
+    // ROUND/FLOOR/CEIL of one, which are DOUBLE. Generated from MySQL 8.4's
+    // answers; rows as `a,b;c,d`.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT d + 0, dt + 0, dt3 + 0, ts + 0, t + 0, t2 + 0 FROM ta ORDER BY id", "20240115,20240115103000,20240115103000.125,20240115103000,103000,-10203.45;NULL,NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT d - 1, dt - 1, t - 1, d * 2, t * 2, d / 2, t / 2 FROM ta WHERE id=1", "20240114,20240115102999,102999,40480230,206000,10120057.5000,51500.0000"),
+        ("SELECT d + 1.5, dt + 0.5, t + 1e0, 1 + d, 2 * t FROM ta WHERE id=1", "20240116.5,20240115103000.5,103001,20240116,206000"),
+        ("SELECT -d, -t, -dt FROM ta WHERE id=1", "-20240115,-103000,-20240115103000"),
+        ("SELECT d DIV 100, d % 100, t DIV 100, t % 100, d & 1, t | 0, dt ^ 0 FROM ta WHERE id=1", "202401,15,1030,0,1,103000,20240115103000"),
+        ("SELECT d + d, d - d, t - t, dt - d FROM ta WHERE id=1", "40480230,0,0,20240094862885"),
+        ("SELECT SUM(d), SUM(t), AVG(d), SUM(dt), SUM(dt3), SUM(t2) FROM ta", "20240115,103000,20240115.0000,20240115103000,20240115103000.125,-10203.45"),
+        ("SELECT MAX(d) + 0, MIN(t) + 0 FROM ta", "20240115,103000"),
+        ("SELECT CAST('2024-01-15' AS DATE) + 0, DATE '2024-01-15' + 0, TIME '10:30:00' + 0, TIMESTAMP '2024-01-15 10:30:00' + 0, TIME '-10:30:00' + 0", "20240115,20240115,103000,20240115103000,-103000"),
+        ("SELECT TIMESTAMP '2024-01-15 10:30:00.5' + 0, TIME '10:30:00.25' + 0", "20240115103000.5,103000.25"),
+        ("SELECT ABS(d), ROUND(t), FLOOR(dt), CEIL(d), d + '1' FROM ta WHERE id=1", "20240115,103000,20240115103000,20240115,20240116"),
+        ("SELECT d > 20240101, d = 20240115, t > 100000, dt = 20240115103000, 20240115 = d FROM ta WHERE id=1", "1,1,1,1,1"),
+        ("SELECT DATE '2024-01-15' > 5, DATE '2024-01-15' = 20240115.5, TIME '10:30:00' = 103000.0", "1,0,1"),
+        ("SELECT CAST(d AS SIGNED), CAST(t AS UNSIGNED), CAST(dt AS DECIMAL(20,2)), CAST(dt3 AS SIGNED), CAST(t2 AS SIGNED), CAST(d AS DOUBLE) FROM ta WHERE id=1", "20240115,103000,20240115103000.00,20240115103000,-10203,20240115"),
+        ("SELECT id FROM ta WHERE d + 0 = 20240115", "1"),
+        ("SELECT COUNT(*) FROM tk WHERE d = 20240115", "2"),
+        ("SELECT COUNT(*) FROM tk WHERE d > 20240115", "1"),
+        ("SELECT COUNT(*) FROM tk WHERE d BETWEEN 20240101 AND 20240131", "2"),
+        ("SELECT COUNT(*) FROM tk WHERE d IN (20240115, 20231231)", "3"),
+        ("SELECT COUNT(*) FROM tk WHERE dt >= 20240116000000", "2"),
+        ("SELECT COUNT(*) FROM tk WHERE t < 110000", "2"),
+        ("SELECT d + 0 AS n, COUNT(*) FROM tk GROUP BY n ORDER BY n", "20231231,1;20240115,2;20240201,1"),
+        ("SELECT ROUND(1.5e0), ROUND('2.5'), FLOOR(1.5e0), CEIL('1.2'), FLOOR(1.5), CEIL(7), ROUND(2.5e0, 1), TRUNCATE(2.56e0, 0)", "2,2,1,2,1,7,2.5,2"),
+        ("SELECT ROUND(0.5e0), ROUND(-2.5e0), ROUND(3.5e0), ROUND(0.125e0, 2), ROUND(25e0, -1), ROUND(35e0, -1), ROUND('0.5')", "0,-2,4,0.12,20,40,0"),
+        ("SELECT ROUND(2.5), ROUND(-2.5), ROUND(0.125, 2), ROUND(25, -1), ROUND(35, -1)", "3,-3,0.13,30,40"),
+    ];
+    // Each column's type as decimal, double, int or string.
+    let typed: &[(&str, &str, &str)] = &[
+        (
+            "SELECT d + 0, dt + 0, t + 0, dt3 + 0, d / 2 FROM ta WHERE id = 1",
+            "20240115,20240115103000,103000,20240115103000.125,10120057.5000",
+            "int,int,int,decimal,decimal",
+        ),
+        (
+            "SELECT -d, ABS(d), ROUND(t), FLOOR(dt), d + '1' FROM ta WHERE id = 1",
+            "-20240115,20240115,103000,20240115103000,20240116",
+            "double,double,double,double,double",
+        ),
+        (
+            "SELECT SUM(d), AVG(d), SUM(t) FROM ta",
+            "20240115,20240115.0000,103000",
+            "decimal,decimal,decimal",
+        ),
+        (
+            "SELECT CAST(d AS SIGNED), CAST(dt AS DECIMAL(20,2)) FROM ta WHERE id = 1",
+            "20240115,20240115103000.00",
+            "int,decimal",
+        ),
+        (
+            "SELECT ROUND(1.5e0), ROUND('2.5'), FLOOR(1.5e0), CEIL('1.2'), FLOOR(1.5), CEIL(7)",
+            "2,2,1,2,1,7",
+            "double,double,double,double,int,int",
+        ),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE ta (id INT PRIMARY KEY, d DATE, dt DATETIME, dt3 DATETIME(3), ts TIMESTAMP NULL, t TIME, t2 TIME(2))",
+        "INSERT INTO ta VALUES (1,'2024-01-15','2024-01-15 10:30:00','2024-01-15 10:30:00.125','2024-01-15 10:30:00','10:30:00','-01:02:03.45'),(2,NULL,NULL,NULL,NULL,NULL,NULL)",
+        "CREATE TABLE tk (id INT PRIMARY KEY, d DATE, dt DATETIME, t TIME, KEY(d), KEY(dt), KEY(t))",
+        "INSERT INTO tk VALUES (1,'2024-01-15','2024-01-15 05:30:00','10:30:00'),(2,'2024-01-15','2024-01-16 00:00:00','01:00:00'),(3,'2024-02-01','2024-02-01 12:00:00','23:00:00'),(4,'2023-12-31',NULL,NULL)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    fn render(rows: Vec<mysql_async::Row>) -> (String, String) {
+        let types = rows
+            .first()
+            .map(|r| {
+                r.columns_ref()
+                    .iter()
+                    .map(|c| match c.column_type() {
+                        MySqlColumnType::MYSQL_TYPE_NEWDECIMAL => "decimal",
+                        MySqlColumnType::MYSQL_TYPE_DOUBLE => "double",
+                        MySqlColumnType::MYSQL_TYPE_TINY
+                        | MySqlColumnType::MYSQL_TYPE_LONG
+                        | MySqlColumnType::MYSQL_TYPE_LONGLONG => "int",
+                        _ => "string",
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap_or_default();
+        let values = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        (values, types)
+    }
+    for (sql, want) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(render(rows).0, *want, "{sql}");
+    }
+    for (sql, want, types) in typed {
+        let rows: Vec<mysql_async::Row> =
+            c.query(*sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let (got, got_types) = render(rows);
+        assert_eq!(got, *want, "{sql}");
+        assert_eq!(got_types, *types, "{sql}");
+    }
+    // A number against an indexed DATE, over the binary protocol.
+    let ids: Vec<i64> = c
+        .exec("SELECT id FROM tk WHERE d = ? ORDER BY id", (20240115,))
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![1, 2]);
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

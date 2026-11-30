@@ -28941,7 +28941,8 @@ mod numeric_evaluation_coercion_tests {
                 Value::Float(3.25),
                 Value::Float(4.5),
                 Value::Float(3.5),
-                Value::Int(4),
+                // ROUND of a string is a DOUBLE in MySQL.
+                Value::Float(4.0),
                 Value::Float(3.0),
                 Value::Int(86_400),
             ]]
@@ -28961,7 +28962,7 @@ mod numeric_evaluation_coercion_tests {
                 Value::Float(1.0),
                 Value::Float(0.0),
                 Value::Float(0.0),
-                Value::Int(0),
+                Value::Float(0.0),
                 Value::Float(0.0),
                 Value::Int(0),
                 Value::Null,

@@ -281,8 +281,13 @@ gaps:
   but a client reads the fraction as six digits (`10:30:00.250000`) where
   MySQL shows the type's own (`10:30:00.25`), and the result metadata gives
   no fractional precision.
-- **Temporal values in arithmetic.** `d + 0` over a DATE (MySQL: `20240115`)
-  and the like are refused with 1366.
+- **Dates and times as numbers** work as in MySQL (since 1.13.15): where a
+  number is wanted, a DATE is `YYYYMMDD`, a DATETIME `YYYYMMDDHHMMSS` and a
+  TIME `[-]HHMMSS` (a DECIMAL with a fraction of a second), so `d + 0`,
+  `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers. Not
+  yet: a date *string* in a form other than `YYYY-MM-DD` (`'20240115'`,
+  `'2024/01/15'`) is not read as a date where one is compared or cast, and
+  the `YEAR` column type is refused (1235).
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,

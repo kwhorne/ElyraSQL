@@ -874,6 +874,10 @@ fn register_agg(
             Some(ColumnType::Int) | Some(ColumnType::UInt) | Some(ColumnType::Bool) => {
                 ColumnType::Decimal(MAX_DECIMAL_PRECISION, elyra_core::DIV_SCALE_INCREMENT)
             }
+            // A date or time averages as its number (`YYYYMMDD`, ...), exactly.
+            Some(ColumnType::Date) | Some(ColumnType::DateTime) | Some(ColumnType::Time) => {
+                ColumnType::Decimal(MAX_DECIMAL_PRECISION, elyra_core::DIV_SCALE_INCREMENT)
+            }
             _ => ColumnType::Float,
         },
         AggFunc::StddevPop | AggFunc::StddevSamp | AggFunc::VarPop | AggFunc::VarSamp => {
@@ -891,6 +895,12 @@ fn register_agg(
                 ColumnType::Decimal(MAX_DECIMAL_PRECISION, scale)
             }
             Some(ColumnType::Int) | Some(ColumnType::UInt) | Some(ColumnType::Bool) => {
+                ColumnType::Decimal(MAX_DECIMAL_PRECISION, 0)
+            }
+            // A date or time sums as its number, as in MySQL: `SUM(d)` over
+            // 2024-01-15 is 20240115. Declared DATE, the sum ended the
+            // connection when it came back as a number.
+            Some(ColumnType::Date) | Some(ColumnType::DateTime) | Some(ColumnType::Time) => {
                 ColumnType::Decimal(MAX_DECIMAL_PRECISION, 0)
             }
             other => other.unwrap_or(ColumnType::Float),

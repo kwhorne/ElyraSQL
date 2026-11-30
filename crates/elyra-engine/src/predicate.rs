@@ -458,14 +458,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             };
             Ok(Value::Text(res))
         }
-        Expr::Ceil { expr, .. } => Ok(match eval_row(expr, schema, row)?.as_mysql_f64() {
-            Some(x) => Value::Int(x.ceil() as i64),
-            None => Value::Null,
-        }),
-        Expr::Floor { expr, .. } => Ok(match eval_row(expr, schema, row)?.as_mysql_f64() {
-            Some(x) => Value::Int(x.floor() as i64),
-            None => Value::Null,
-        }),
+        Expr::Ceil { expr, .. } => Ok(math1i(&[eval_row(expr, schema, row)?], f64::ceil)),
+        Expr::Floor { expr, .. } => Ok(math1i(&[eval_row(expr, schema, row)?], f64::floor)),
         Expr::Position { expr, r#in } => {
             let sub = eval_row(expr, schema, row)?.to_wire_string();
             let s = eval_row(r#in, schema, row)?.to_wire_string();
@@ -1485,9 +1479,23 @@ fn math1(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
 }
 fn math1i(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
     match nnum(a, 0) {
+        // An approximate argument -- a DOUBLE, a string, a date or time --
+        // gives a DOUBLE in MySQL: `FLOOR(1.5e0)` is 1.0e0, not 1.
+        Some(x) if is_approximate(a.first()) => Value::Float(f(x)),
         Some(x) => Value::Int(f(x) as i64),
         None => Value::Null,
     }
+}
+
+/// Whether MySQL computes on `v` as a DOUBLE: anything but an exact number
+/// (an integer, a boolean, a DECIMAL).
+fn is_approximate(v: Option<&Value>) -> bool {
+    !matches!(
+        v,
+        None | Some(
+            Value::Int(_) | Value::UInt(_) | Value::Bool(_) | Value::Decimal(..) | Value::Null
+        )
+    )
 }
 /// EXP and POW overflow to infinity where MySQL refuses with 1690
 /// (`DOUBLE value is out of range in 'exp(1000)'`). `math1` has already turned
@@ -1894,12 +1902,17 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
                 _ => match nnum(a, 0) {
                     Some(x) => {
                         let m = 10f64.powi(digits);
+                        // MySQL rounds a DOUBLE half to even, as C's rint()
+                        // does: `ROUND(2.5e0)` and `ROUND('2.5')` are 2. Half
+                        // away from zero is for exact values only (above).
                         let r = if half_away {
-                            (x * m).round() / m
+                            (x * m).round_ties_even() / m
                         } else {
                             (x * m).trunc() / m
                         };
-                        if digits <= 0 {
+                        if is_approximate(a.first()) {
+                            Value::Float(r)
+                        } else if digits <= 0 {
                             Value::Int(r as i64)
                         } else {
                             Value::Float(r)
@@ -2604,6 +2617,25 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
     if matches!(ty, D::JSON) {
         return cast_as_json(v);
     }
+    // A date or time cast to a number is its number, as in MySQL:
+    // `CAST(d AS SIGNED)` is 20240115. It read the text's leading digits
+    // (2024), and a DECIMAL cast gave NULL.
+    let v = match v {
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
+            let tn = ty.to_string().to_ascii_uppercase();
+            let numeric = matches!(ty, D::Decimal(_) | D::Numeric(_) | D::Dec(_))
+                || [
+                    "SIGNED", "UNSIGNED", "INT", "BIGINT", "DOUBLE", "FLOAT", "REAL",
+                ]
+                .iter()
+                .any(|t| tn.starts_with(t));
+            match v.temporal_number() {
+                Some(n) if numeric => n,
+                _ => v,
+            }
+        }
+        other => other,
+    };
     // Precise DECIMAL / binary casts need the DataType directly.
     match ty {
         D::Decimal(info) | D::Numeric(info) | D::Dec(info) => {
@@ -3723,8 +3755,13 @@ fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
     // path below rather than falling through to the float one: `TRUE + 1` and
     // `(1 = 1) + 1` are 2, not 2.0. Comparisons and `!`/`NOT` all produce
     // Bool, so this covers every predicate used as a number.
+    // A date or time is its number (`YYYYMMDD`, ...), as in MySQL: `d + 0`
+    // is 20240115. It was refused with 1366.
     let as_int = |v: Value| match v {
         Value::Bool(b) => Value::Int(i64::from(b)),
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
+            v.temporal_number().unwrap_or(Value::Null)
+        }
         other => other,
     };
     let (l, r) = (as_int(l), as_int(r));

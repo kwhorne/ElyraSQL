@@ -400,6 +400,13 @@ fn update(acc: &mut Acc, spec: &AggSpec, val: Option<Value>, row: &[Value]) {
             }
         }
         AggFunc::Sum | AggFunc::Avg => {
+            // A date or time sums as its number, exactly (`YYYYMMDD`, ...).
+            let val = val.map(|v| match v {
+                Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
+                    v.temporal_number().unwrap_or(Value::Null)
+                }
+                other => other,
+            });
             if let Some(v) = val {
                 if let Some(n) = num(&v) {
                     if distinct && !acc.distinct.insert(v.collation_key_coll(spec.collation)) {
