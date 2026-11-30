@@ -6,6 +6,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.15] - 2026-11-30
+
+`DATE`, `TIME` and `TIMESTAMP` literals, fractional seconds as in MySQL,
+dates and times as numbers, `!` as NOT, and `SUM` of a comparison as an exact
+DECIMAL.
+
 ### Added
 
 - **`DATE '…'`, `TIME '…'` and `TIMESTAMP '…'` literals.** They failed with
@@ -76,6 +82,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 ### Upgrading
 
 - No change to the database file and no configuration changes.
+- Some queries now return MySQL's answers where they returned others:
+  a value written to a `DATETIME`, `DATETIME(n)`, `TIMESTAMP(n)` or `TIME(n)`
+  column is rounded to its digits (`'10:30:00.5'` in a `DATETIME` is
+  10:30:01); `d = 20240115` compares a date with a number as MySQL does;
+  `ROUND` of a DOUBLE or a string rounds half to even (`ROUND(2.5e0)` is 2);
+  `SUM`/`AVG` of a comparison and `SUM(d)` are DECIMAL, and `ROUND`/`FLOOR`/
+  `CEIL` of a DOUBLE are DOUBLE, so a client reads `2` rather than `2.0`.
 - A `DATETIME(n)`/`TIMESTAMP(n)` value stored before with more than n
   fractional digits is sent rounded to n, as MySQL would have stored it, but
   compares at the digits it has until written again; `UPDATE t SET c = c`

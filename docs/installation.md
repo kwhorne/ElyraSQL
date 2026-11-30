@@ -17,6 +17,18 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.15"
+
+    No change to the database file; a 1.13.14 database opens in 1.13.15
+    unchanged, and no configuration changes. A value written to a
+    `DATETIME`, `DATETIME(n)`, `TIMESTAMP(n)` or `TIME(n)` column is now
+    rounded to its fractional digits and sent with exactly that many, as in
+    MySQL; a value stored before with more digits is sent rounded, and
+    `UPDATE t SET c = c` stores it so. A plain `TIME` column in a table from
+    before 1.13.15 keeps the fraction written to it (`ALTER TABLE t MODIFY c
+    TIME(n)` makes it round). `ROUND` of a DOUBLE rounds half to even, and a
+    date compared with a number compares as MySQL does.
+
 !!! note "Upgrading to 1.13.14"
 
     No change to the database file; a 1.13.13 database opens in 1.13.14
@@ -1018,8 +1030,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.14   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.14
+docker pull ghcr.io/kwhorne/elyrasql:1.13.15   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.15
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
