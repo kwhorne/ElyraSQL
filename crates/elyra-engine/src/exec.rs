@@ -5235,7 +5235,7 @@ async fn validate_column_change(
         }
         let coerced = match coerce(value.clone(), change.ty, change.name) {
             Ok(coerced) => coerced,
-            Err(Error::Type(_)) if temporal.is_some() => {
+            Err(Error::Type(_) | Error::IncorrectValue(_)) if temporal.is_some() => {
                 return Err(Error::IncorrectValue(format!(
                     "Incorrect {} value: '{}' for column '{}' at row {row_number}",
                     temporal.unwrap_or_default(),
@@ -27672,24 +27672,35 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
         (ColumnType::Bytes, Value::Text(s)) => Value::Bytes(s.into_bytes()),
         (ColumnType::Bytes, Value::Bytes(b)) => Value::Bytes(b),
         (ColumnType::Date, Value::Date(d)) => Value::Date(d),
-        (ColumnType::Date, Value::Text(s)) => {
-            match elyra_core::datetime::parse_date(&s).or_else(|| {
-                // MySQL accepts a valid datetime-shaped string for a DATE
-                // column and stores its date component. Client libraries can
-                // bind date values in this form.
-                elyra_core::datetime::parse_datetime(&s)
-                    .map(|micros| micros.div_euclid(86_400_000_000) as i32)
-            }) {
-                Some(date) => Value::Date(date),
-                None if !strict => Value::Text("0000-00-00".into()),
-                None => return Err(Error::Type(format!("invalid DATE literal: {s}"))),
-            }
-        }
+        // Text or a number in any form MySQL reads as a date (`'20240115'`,
+        // `'2024/01/15'`, `20240115`; a datetime gives its date). Only
+        // `YYYY-MM-DD[ HH:MM:SS]` used to be taken. Text after the value, or
+        // a number's fraction, is refused in strict mode, as in MySQL, and
+        // dropped without it.
+        (
+            ColumnType::Date,
+            v @ (Value::Text(_)
+            | Value::Int(_)
+            | Value::UInt(_)
+            | Value::Decimal(..)
+            | Value::Float(_)),
+        ) => match stored_datetime(&v).filter(|r| !(strict && r.truncated)) {
+            Some(read) => Value::Date(read.micros.div_euclid(86_400_000_000) as i32),
+            None if !strict => Value::Text("0000-00-00".into()),
+            None => return Err(incorrect_temporal("date", &v, col)),
+        },
         (ColumnType::DateTime, Value::DateTime(t)) => Value::DateTime(t),
-        (ColumnType::DateTime, Value::Text(s)) => match elyra_core::datetime::parse_datetime(&s) {
-            Some(datetime) => Value::DateTime(datetime),
+        (
+            ColumnType::DateTime,
+            v @ (Value::Text(_)
+            | Value::Int(_)
+            | Value::UInt(_)
+            | Value::Decimal(..)
+            | Value::Float(_)),
+        ) => match stored_datetime(&v).filter(|r| !(strict && r.truncated)) {
+            Some(read) => Value::DateTime(read.micros),
             None if !strict => Value::Text("0000-00-00 00:00:00".into()),
-            None => return Err(Error::Type(format!("invalid DATETIME literal: {s}"))),
+            None => return Err(incorrect_temporal("datetime", &v, col)),
         },
         (ColumnType::Decimal(_, sc), Value::Text(s)) => elyra_core::value::parse_decimal(&s, *sc)
             .map(|(u, s)| Value::Decimal(u, s))
@@ -27709,10 +27720,21 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
             Value::Decimal(v, *sc)
         }
         (ColumnType::Time, Value::Time(t)) => Value::Time(t),
-        (ColumnType::Time, Value::Text(s)) => match elyra_core::datetime::parse_time(&s) {
-            Some(time) => Value::Time(time),
+        // `'103000'`, `'10:30'`, `'1 10:30:00'`, `103000` and `1030.5` as in
+        // MySQL; a value beyond ±838:59:59 is refused in strict mode, and
+        // clipped to it without.
+        (
+            ColumnType::Time,
+            v @ (Value::Text(_)
+            | Value::Int(_)
+            | Value::UInt(_)
+            | Value::Decimal(..)
+            | Value::Float(_)
+            | Value::DateTime(_)),
+        ) => match v.read_time().filter(|r| !(strict && r.truncated)) {
+            Some(time) => Value::Time(time.micros),
             None if !strict => Value::Text("00:00:00".into()),
-            None => return Err(Error::Type(format!("invalid TIME literal: {s}"))),
+            None => return Err(incorrect_temporal("time", &v, col)),
         },
         // Stored as MySQL stores it, normalised (see `json::canonical`): read
         // back, `{"b":1,"a":2}` is `{"a": 2, "b": 1}`, as from MySQL. A JSON
@@ -27820,6 +27842,32 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
             )))
         }
     })
+}
+
+/// `v` read for a DATE or DATETIME column: text as MySQL reads it, a number
+/// as `YYYYMMDD[HHMMSS]` -- as an INSERT does, without the short dates
+/// before year 1000 that CAST takes. `truncated` when text followed the
+/// value or a DATE's number had a fraction (`20240115.5`).
+fn stored_datetime(v: &Value) -> Option<elyra_core::datetime::DateTimeRead> {
+    match v {
+        Value::Text(s) => elyra_core::datetime::read_datetime(s),
+        _ => {
+            let (negative, whole, nanos) = v.temporal_parts()?;
+            if negative {
+                return None;
+            }
+            elyra_core::datetime::number_to_datetime(i64::try_from(whole).ok()?, nanos, false)
+        }
+    }
+}
+
+/// MySQL's 1292 for a value that is not a date or time of a column's type:
+/// `Incorrect date value: 'abc' for column 'd'`.
+fn incorrect_temporal(kind: &str, v: &Value, col: &str) -> Error {
+    Error::IncorrectValue(format!(
+        "Incorrect {kind} value: '{}' for column '{col}'",
+        v.to_wire_string().unwrap_or_default()
+    ))
 }
 
 fn round_decimal_to_integer(units: i128, scale: u8) -> i128 {

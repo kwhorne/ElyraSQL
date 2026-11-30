@@ -6,6 +6,26 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Date and time strings in MySQL's other forms.** Only `YYYY-MM-DD[
+  HH:MM:SS]` and `HH:MM:SS` were read as a date or time: `'20240115'`,
+  `'2024/01/15'`, `'24-01-15'`, `'2024-01-15T10:30'`, `'103000'` and
+  `'1 10:30:00'` were NULL in `CAST` and every date function (`YEAR`,
+  `DATEDIFF`, `DATE_ADD`, ...), never matched in a comparison, and were
+  refused with 1366 by an `INSERT`. They are now read as MySQL's
+  `str_to_datetime` and `str_to_time` read them, and numbers as
+  `number_to_datetime` and `number_to_time` do (`CAST(20240115 AS DATE)`,
+  `INSERT ... VALUES (20240115)` into a DATE, `103000` into a TIME). Text
+  after the value (`'2024-01-15x'`) is dropped with the value kept in a
+  `SELECT`, and refused in strict mode with MySQL's 1292 (it was 1366), or
+  kept without it; a TIME beyond ±838:59:59 is clipped. A DATE compared with
+  text that has a time of day compares as a datetime (`d = '2024-01-15
+  10:00:00'` no longer holds for 2024-01-15); `HOUR`, `MINUTE`, `SECOND` and
+  `TIME()` read their argument as a TIME (`HOUR('100:00:00')` is 100); and a
+  seventh digit of a fraction rounds it (`'… 10:30:00.1234567'` is
+  .123457).
+
 ## [1.13.15] - 2026-11-30
 
 `DATE`, `TIME` and `TIMESTAMP` literals, fractional seconds as in MySQL,

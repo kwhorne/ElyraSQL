@@ -581,8 +581,9 @@ fn convert(j: &Json, ret: Ret) -> Option<Value> {
         Ret::DateTime(fsp) => match j {
             Json::Str(s) => {
                 let s = s.trim();
-                // A date alone, or `T` between the parts, is not a DATETIME here.
-                if !s.contains(' ') {
+                // A date alone, or `T` between the parts, is not a DATETIME
+                // here; digits alone (`20240115103000`) are, as in MySQL.
+                if !s.contains(' ') && !s.bytes().all(|b| b.is_ascii_digit()) {
                     return None;
                 }
                 elyra_core::datetime::parse_datetime(s).map(|t| Value::DateTime(truncate(t, fsp)))
@@ -688,19 +689,10 @@ fn decimal(text: &str, m: u8, d: u8) -> Option<Value> {
     (units.unsigned_abs() < 10u128.checked_pow(u32::from(m))?).then_some(Value::Decimal(units, d))
 }
 
-/// A DATE from `YYYY-M-D`, `YYYYMMDD` or a DATETIME's text.
+/// A DATE from any text MySQL reads as one (`2024-1-5`, `20240115`,
+/// `2024/01/15`, a DATETIME's text), with nothing after it.
 fn date(s: &str) -> Option<i32> {
-    use elyra_core::datetime::{parse_date, parse_datetime};
-    if let Some(d) = parse_date(s) {
-        return Some(d);
-    }
-    if s.contains(' ') {
-        return parse_datetime(s).map(|t| t.div_euclid(86_400_000_000) as i32);
-    }
-    if s.len() == 8 && s.bytes().all(|b| b.is_ascii_digit()) {
-        return parse_date(&format!("{}-{}-{}", &s[..4], &s[4..6], &s[6..]));
-    }
-    None
+    elyra_core::datetime::parse_date(s)
 }
 
 /// A TIME from `[D ]HH:MM[:SS[.f]]` or a DATETIME's text (its time of day).
@@ -716,6 +708,11 @@ fn time(s: &str) -> Option<i64> {
                 .filter(|t| *t <= 838 * 3_600_000_000 + 59 * 60_000_000 + 59_000_000);
         }
         return parse_datetime(s).map(|t| t.rem_euclid(DAY));
+    }
+    // Only `H:MM[:SS]`, or a datetime's digits: here MySQL does not read
+    // `103000` as a time.
+    if !s.contains(':') && !(s.len() >= 12 && s.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
     }
     parse_time(s)
 }

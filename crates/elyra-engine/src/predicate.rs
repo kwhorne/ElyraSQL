@@ -1611,8 +1611,8 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             Some(m) => Value::Date(m.div_euclid(86_400_000_000) as i32),
             None => Value::Null,
         },
-        "time" => match to_micros(&a[0]) {
-            Some(m) => Value::Time(m.rem_euclid(86_400_000_000)),
+        "time" => match a[0].read_time() {
+            Some(t) => Value::Time(t.micros),
             None => Value::Null,
         },
         "datediff" => match (to_micros(&a[0]), to_micros(&a[1])) {
@@ -1730,8 +1730,8 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             None => Value::Null,
         },
         // TO_DAYS: day number since year 0 (MySQL: TO_DAYS('1970-01-01') = 719528).
-        "to_days" => match sstr(a, 0).and_then(|s| elyra_core::datetime::parse_date(&s)) {
-            Some(d) => Value::Int(d as i64 + 719_528),
+        "to_days" => match to_micros(&a[0]) {
+            Some(m) => Value::Int(m.div_euclid(86_400_000_000) + 719_528),
             None => Value::Null,
         },
         // INSERT(str, pos, len, newstr): replace `len` chars at 1-based `pos`.
@@ -2707,34 +2707,21 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
     {
         v.as_mysql_f64().map(Value::Float).unwrap_or(Value::Null)
     } else if tn.starts_with("DATETIME") || tn.starts_with("TIMESTAMP") {
-        match &v {
-            Value::DateTime(_) => v,
-            Value::Date(d) => Value::DateTime(*d as i64 * 86_400_000_000),
-            _ => v
-                .to_wire_string()
-                .and_then(|s| dt::parse_datetime(&s))
-                .map(Value::DateTime)
-                .unwrap_or(Value::Null),
-        }
+        // Text and numbers as MySQL reads them (`'20240115103000'`,
+        // `'2024/01/15 10.30'`, `20240115`); only `YYYY-MM-DD[ HH:MM:SS]`
+        // text used to convert.
+        v.read_datetime()
+            .map(|r| Value::DateTime(r.micros))
+            .unwrap_or(Value::Null)
     } else if tn.starts_with("DATE") {
-        match &v {
-            Value::Date(_) => v,
-            Value::DateTime(m) => Value::Date(m.div_euclid(86_400_000_000) as i32),
-            _ => v
-                .to_wire_string()
-                .and_then(|s| dt::parse_date(&s))
-                .map(Value::Date)
-                .unwrap_or(Value::Null),
-        }
+        v.read_datetime()
+            .and_then(|r| i32::try_from(r.micros.div_euclid(86_400_000_000)).ok())
+            .map(Value::Date)
+            .unwrap_or(Value::Null)
     } else if tn.starts_with("TIME") {
-        match &v {
-            Value::Time(_) => v,
-            _ => v
-                .to_wire_string()
-                .and_then(|s| dt::parse_time(&s))
-                .map(Value::Time)
-                .unwrap_or(Value::Null),
-        }
+        v.read_time()
+            .map(|r| Value::Time(r.micros))
+            .unwrap_or(Value::Null)
     } else {
         return Err(Error::Unsupported(format!("unsupported CAST target: {tn}")));
     };
@@ -2800,16 +2787,14 @@ fn rand_f64() -> f64 {
 }
 
 /// Convert a value to microseconds-since-epoch (dates midnight-aligned).
+/// Text and numbers are read as MySQL reads a date function's argument:
+/// `'20240115'`, `'2024/01/15'` and `20240115` are 2024-01-15. Only
+/// `YYYY-MM-DD[ HH:MM:SS]` used to be, and the rest gave NULL.
 fn to_micros(v: &Value) -> Option<i64> {
     match v {
-        Value::Date(d) => Some(*d as i64 * 86_400_000_000),
-        Value::DateTime(m) => Some(*m),
         Value::Time(t) => Some(*t),
         Value::Null => None,
-        _ => v.to_wire_string().and_then(|s| {
-            elyra_core::datetime::parse_datetime(&s)
-                .or_else(|| elyra_core::datetime::parse_date(&s).map(|d| d as i64 * 86_400_000_000))
-        }),
+        _ => v.read_datetime().map(|r| r.micros),
     }
 }
 
@@ -2829,6 +2814,20 @@ fn parts(v: &Value) -> Option<(i64, u32, u32, u32, u32, u32)> {
 }
 
 fn date_part(v: &Value, unit: &str) -> Value {
+    // HOUR, MINUTE and SECOND read their argument as a TIME, as in MySQL:
+    // `HOUR('103000')` is 10, and `HOUR('100:00:00')` is 100.
+    if let Some(of) = ["hour", "minute", "second"]
+        .iter()
+        .position(|u| unit.eq_ignore_ascii_case(u))
+    {
+        return match v.read_time() {
+            Some(t) => {
+                let seconds = t.micros.unsigned_abs() / 1_000_000;
+                Value::Int([seconds / 3600, seconds / 60 % 60, seconds % 60][of] as i64)
+            }
+            None => Value::Null,
+        };
+    }
     let (y, mo, d, h, mi, s) = match parts(v) {
         Some(p) => p,
         None => return Value::Null,
@@ -3214,18 +3213,10 @@ fn apply_interval(base: Value, n: i64, unit: &str) -> Value {
         // A string operand behaves as a DATE when it has no time part and as a
         // DATETIME when it does (MySQL infers the result type this way, so
         // `DATE_ADD('2024-01-31', INTERVAL 1 MONTH)` returns a DATE).
-        _ => {
-            let Some(s) = base.to_wire_string() else {
-                return Value::Null;
-            };
-            if let Some(d) = elyra_core::datetime::parse_date(&s) {
-                (d as i64 * 86_400_000_000, true)
-            } else if let Some(m) = elyra_core::datetime::parse_datetime(&s) {
-                (m, false)
-            } else {
-                return Value::Null;
-            }
-        }
+        _ => match base.read_datetime() {
+            Some(read) => (read.micros, !read.has_time),
+            None => return Value::Null,
+        },
     };
     let time_unit = matches!(unit, "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND");
     match unit {

@@ -18521,6 +18521,108 @@ async fn fractional_seconds_match_mysql() {
 }
 
 #[tokio::test]
+async fn date_strings_match_mysql() {
+    // Text and numbers are read as dates and times the way MySQL reads them
+    // -- in CAST, a date or time function's argument, a comparison, and a
+    // value written to a DATE, DATETIME or TIME column: `'20240115'`,
+    // `'240115'`, `'2024/01/15'`, `'2024.1.5'`, `'24-01-15'` (2024),
+    // `'2024-01-15T10:30'`, `'103000'` and `'1 10:30:00'` as a TIME,
+    // `20240115` and `103000` as numbers. Only `YYYY-MM-DD[ HH:MM:SS]` and
+    // `HH:MM:SS` used to be read; the rest were NULL in a SELECT and refused
+    // with 1366 by an INSERT. Text after the value is dropped in a SELECT and
+    // refused by an INSERT, with MySQL's 1292. Generated from MySQL 8.4's
+    // answers; rows as `a,b;c,d`, `OK` for a statement, `E<code>` for an
+    // error.
+    let cases: &[(&str, &str)] = &[
+        ("SELECT CAST('20240115' AS DATE), CAST('240115' AS DATE), CAST('2024/01/15' AS DATE), CAST('2024.1.5' AS DATE), CAST('24-01-15' AS DATE), CAST('70-01-15' AS DATE), CAST('0024-01-30' AS DATE)", "2024-01-15,2024-01-15,2024-01-15,2024-01-05,2024-01-15,1970-01-15,0024-01-30"),
+        ("SELECT CAST('20240115103000' AS DATETIME), CAST('240115103000' AS DATETIME), CAST('2024/01/15 10.30.00' AS DATETIME), CAST('2024-01-15T10:30' AS DATETIME), CAST('20240115T103000' AS DATETIME), CAST('2024-01-15 10' AS DATETIME), CAST('2024^01^15 1:2:3' AS DATETIME)", "2024-01-15 10:30:00,2024-01-15 10:30:00,2024-01-15 10:30:00,2024-01-15 10:30:00,2024-01-15 10:30:00,2024-01-15 10:00:00,2024-01-15 01:02:03"),
+        ("SELECT CAST('2024-01-15x' AS DATE), CAST('2024-01-15 junk' AS DATE), CAST('2024-01-15.5' AS DATETIME), CAST('2024-01-15 10:30:00 PM' AS DATETIME), CAST(' 2024-01-15  ' AS DATE)", "2024-01-15,2024-01-15,2024-01-15 05:00:00,2024-01-15 10:30:00,2024-01-15"),
+        ("SELECT CAST('2024011' AS DATE), CAST('2024-13-01' AS DATE), CAST('2024-02-30' AS DATE), CAST('2024-01' AS DATE), CAST('abc' AS DATE), CAST('' AS DATE), CAST('2024 01 15' AS DATE), CAST('0000-00-00' AS DATE)", "NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL"),
+        ("SELECT CAST('2024-01-15 10:30:00.1234567' AS DATETIME(6)), CAST('2024-01-15 10:30:00.4999999' AS DATETIME), CAST('2024-01-15 10:30:00.12345649' AS DATETIME(6))", "2024-01-15 10:30:00.123457,2024-01-15 10:30:01,2024-01-15 10:30:00.123456"),
+        ("SELECT CAST('103000' AS TIME), CAST('1030' AS TIME), CAST('30' AS TIME), CAST('10:30' AS TIME), CAST('1 10:30:00' AS TIME), CAST('-103000' AS TIME), CAST(':30' AS TIME), CAST('2 3:4' AS TIME)", "10:30:00,00:10:30,00:00:30,10:30:00,34:30:00,-10:30:00,00:30:00,51:04:00"),
+        ("SELECT CAST('2024-01-15 10:30:00' AS TIME), CAST('20240115103000' AS TIME), CAST('2024-01-15' AS TIME), CAST('839:00:00' AS TIME), CAST('-839:00:00' AS TIME), CAST('10:60:00' AS TIME), CAST('1e3' AS TIME), CAST('x' AS TIME)", "10:30:00,10:30:00,00:20:24,838:59:59,-838:59:59,NULL,NULL,NULL"),
+        ("SELECT CAST('10.30' AS TIME(6)), CAST('.5' AS TIME(6)), CAST('10:30:00.12345649' AS TIME(6)), CAST('12x' AS TIME), CAST('--10:30' AS TIME)", "00:00:10.300000,00:00:00.500000,10:30:00.123457,00:00:12,NULL"),
+        ("SELECT CAST(20240115 AS DATE), CAST(240115 AS DATE), CAST(101 AS DATE), CAST(99 AS DATE), CAST(1000101 AS DATE), CAST(20240115103000 AS DATETIME), CAST(1231235959 AS DATETIME), CAST(20240115.5 AS DATE)", "2024-01-15,2024-01-15,2000-01-01,NULL,0100-01-01,2024-01-15 10:30:00,2000-12-31 23:59:59,2024-01-15"),
+        ("SELECT CAST(103000 AS TIME), CAST(1030.7 AS TIME(1)), CAST(-1030 AS TIME), CAST(8390000 AS TIME), CAST(20240115103000 AS TIME), CAST(1060 AS TIME)", "10:30:00,00:10:30.7,-00:10:30,NULL,10:30:00,NULL"),
+        ("SELECT YEAR('20240115'), MONTH('2024/01/15'), DAY(20240115), DAYOFWEEK('20240115'), DATEDIFF('20240115', '2024/01/01'), TO_DAYS('240115'), LAST_DAY('2024/02/03')", "2024,1,15,2,14,739265,2024-02-29"),
+        ("SELECT DATE('20240115103000'), TIME('103000'), HOUR('103000'), MINUTE('10:30'), SECOND(103005), HOUR('100:00:00'), DATE_FORMAT('2024.01.15', '%Y-%m-%d'), DAYNAME('20240115')", "2024-01-15,10:30:00,10,30,5,100,2024-01-15,Monday"),
+        ("SELECT DATE_ADD('20240115', INTERVAL 1 DAY), DATE_ADD('20240115103000', INTERVAL 1 SECOND), DATE_ADD(20240115, INTERVAL 1 DAY), DATE_SUB('2024/01/15', INTERVAL 1 MONTH)", "2024-01-16,2024-01-15 10:30:01,2024-01-16,2023-12-15"),
+        ("SELECT '20240115' = DATE '2024-01-15', '2024/01/15' < DATE '2024-01-16', DATE '2024-01-15' = '2024-01-15 10:00:00'", "1,1,0"),
+        ("INSERT INTO td VALUES (1, '20240115', '20240115103000', '103000')", "OK"),
+        ("INSERT INTO td VALUES (2, '2024/01/16', '2024/01/16 10.30.00.5', '10:30')", "OK"),
+        ("INSERT INTO td VALUES (3, 20240117, 20240117103000.25, 1030.5)", "OK"),
+        ("INSERT INTO td VALUES (4, '240118', '2024-01-18T10:30', '1 10:30:00')", "OK"),
+        ("INSERT INTO td VALUES (5, '2024-01-19 10:30:00', '2024-01-19', '2024-01-19 10:30:00')", "OK"),
+        ("INSERT INTO td (id, d) VALUES (10, '2024-01-15x')", "E1292"),
+        ("INSERT INTO td (id, d) VALUES (11, '2024011')", "E1292"),
+        ("INSERT INTO td (id, d) VALUES (12, 240119.5)", "E1292"),
+        ("INSERT INTO td (id, d) VALUES (13, 99)", "E1292"),
+        ("INSERT INTO td (id, dt) VALUES (14, '2024-01-15 10:30:00 PM')", "E1292"),
+        ("INSERT INTO td (id, t) VALUES (15, '839:00:00')", "E1292"),
+        ("INSERT INTO td (id, t) VALUES (16, '10:30:00x')", "E1292"),
+        ("INSERT INTO td (id, d) VALUES (17, 'abc')", "E1292"),
+        ("SELECT id, d, dt, t FROM td ORDER BY id", "1,2024-01-15,2024-01-15 10:30:00.000000,10:30:00.000000;2,2024-01-16,2024-01-16 10:30:00.500000,10:30:00.000000;3,2024-01-17,2024-01-17 10:30:00.250000,00:10:30.500000;4,2024-01-18,2024-01-18 10:30:00.000000,34:30:00.000000;5,2024-01-19,2024-01-19 00:00:00.000000,10:30:00.000000"),
+        ("SELECT id FROM td WHERE d = '20240115'", "1"),
+        ("SELECT id FROM td WHERE d > '2024/01/16' ORDER BY id", "3;4;5"),
+        ("SELECT id FROM td WHERE d BETWEEN '20240115' AND '2024.01.16' ORDER BY id", "1;2"),
+        ("SELECT id FROM td WHERE dt = '20240115103000'", "1"),
+        ("SELECT id FROM td WHERE d IN ('20240115', '2024/01/17') ORDER BY id", "1;3"),
+        ("SELECT id FROM td WHERE t = '103000' ORDER BY id", "1;2;5"),
+        ("SELECT id FROM td WHERE d = '2024-01-15 00:00:00'", "1"),
+        ("SELECT id FROM td WHERE d = '2024-01-15 10:00:00'", ""),
+        ("UPDATE td SET d = '20250101', t = 235959 WHERE id = 4", "OK"),
+        ("SELECT d, t FROM td WHERE id = 4", "2025-01-01,23:59:59.000000"),
+        ("UPDATE td SET d = '2025-01-01x' WHERE id = 4", "E1292"),
+    ];
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE td (id INT PRIMARY KEY, d DATE, dt DATETIME(6), t TIME(6))")
+        .await
+        .unwrap();
+    for (sql, want) in cases {
+        let got = match c.query::<mysql_async::Row, _>(*sql).await {
+            Err(mysql_async::Error::Server(e)) => format!("E{}", e.code),
+            Err(e) => panic!("{sql}: {e}"),
+            Ok(rows) if rows.is_empty() && !sql.starts_with("SELECT") => "OK".to_string(),
+            Ok(rows) => rows
+                .into_iter()
+                .map(|row| {
+                    row.unwrap()
+                        .into_iter()
+                        .map(|v| match v {
+                            mysql_async::Value::NULL => "NULL".to_string(),
+                            mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                            other => format!("{other:?}"),
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .collect::<Vec<_>>()
+                .join(";"),
+        };
+        assert_eq!(got, *want, "{sql}");
+    }
+    // Bound parameters over the binary protocol: a number and text in
+    // MySQL's other forms.
+    c.exec_drop(
+        "INSERT INTO td (id, d, t) VALUES (?, ?, ?)",
+        (30, 20240130, "1030"),
+    )
+    .await
+    .unwrap();
+    let ids: Vec<i64> = c
+        .query("SELECT id FROM td WHERE d = '2024-01-30' AND t = '00:10:30'")
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![30]);
+    let ids: Vec<i64> = c
+        .exec("SELECT id FROM td WHERE d = ? ORDER BY id", ("2024/01/30",))
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![30]);
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
