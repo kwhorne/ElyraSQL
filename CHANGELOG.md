@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.14] - 2026-11-30
+
+JSON compares as in MySQL, `->` binds as tightly as in MySQL, and `MEMBER OF`,
+`JSON_VALUE` and `JSON_CONTAINS_PATH`.
+
 ### Added
 
 - **`MEMBER OF` and `JSON_VALUE`.** Both failed with a syntax error.
@@ -80,6 +85,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
   any invalid path in `JSON_EXTRACT`, `->` and `->>`, which gave NULL.
 - **Wrong number of arguments to a built-in function** gives MySQL's 1582
   (`ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT`) instead of 1105.
+
+### Upgrading
+
+- No change to the database file; a 1.13.13 database opens in 1.13.14
+  unchanged.
+- No configuration changes.
+- JSON comparisons now follow MySQL, so some queries return other rows than
+  before -- the rows MySQL returns. `doc->'$.name' = 'abc'` now matches the
+  JSON string `"abc"`; `json_col = '"abc"'` no longer does; `doc->>'$.name'
+  = 'abc'` no longer matches `"ABC"`. Add `COLLATE utf8mb4_0900_ai_ci` (or
+  compare `LOWER(...)`) where a case-insensitive match is wanted.
+- An invalid JSON path, including the wildcards `$.*`, `$**` and `$[*]`
+  that ElyraSQL does not yet navigate, is refused with 3143 in
+  `JSON_EXTRACT`, `->` and `->>` instead of giving NULL.
 
 ## [1.13.13] - 2026-11-29
 
