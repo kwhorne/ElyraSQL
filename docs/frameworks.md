@@ -161,7 +161,8 @@ Two things to know about what that statement does here:
   (`Europe/Oslo`) is still refused, needing a zone table with DST rules a fixed
   offset cannot express.
 - `PIPES_AS_CONCAT` is honoured: with it set, `||` concatenates; without it,
-  `||` is logical OR, as in MySQL.
+  `||` is logical OR, as in MySQL. A view, `CHECK` or generated column keeps
+  the meaning of the mode it was created in.
 
 Set `ELYRASQL_STMT_DESCRIBE=on` on the server if a driver needs prepared-result
 columns resolved by name at prepare time (sqlx benefits from this).

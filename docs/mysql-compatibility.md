@@ -259,7 +259,10 @@ gaps:
   instant, and `CONVERT_TZ()` shifts by a fixed offset (`+HH:MM`, `SYSTEM`,
   `UTC`); a named zone returns NULL there, as MySQL does with no time-zone tables
   loaded. `||` follows MySQL: logical OR by default, string concatenation under
-  `PIPES_AS_CONCAT`. `@@sql_mode` keeps the client's flag order rather than
+  `PIPES_AS_CONCAT`. In a view, a `CHECK`, a generated column, a `DEFAULT` and
+  `CREATE TABLE ... AS SELECT` the meaning is fixed by the mode the statement
+  ran in, and a view stores it as `OR` or `CONCAT()` (since 1.13.17; a view
+  stored before then reads its `||` in the querying session's mode). `@@sql_mode` keeps the client's flag order rather than
   MySQL's canonical one.
 - **`NOW()` is frozen per statement.** `NOW()`, `CURRENT_TIMESTAMP`,
   `LOCALTIME`/`LOCALTIMESTAMP`, `CURDATE`, `CURTIME` and the `UTC_*` forms return
