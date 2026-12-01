@@ -19019,6 +19019,125 @@ async fn dates_and_times_are_binary_as_in_mysql() {
 }
 
 #[tokio::test]
+async fn columns_are_named_as_written() {
+    // MySQL names an unaliased select item by its text and a string literal by
+    // its value. Elyra resolves NOW(), DATABASE(), USER() and the like to
+    // literals before running a query, and named the column after the literal:
+    // `CAST('2026-12-01 10:00:00' AS DATETIME)`, `'shop'`, `'abc'`.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE nt (id INT PRIMARY KEY, a INT)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO nt VALUES (1, 2)").await.unwrap();
+    c.query_drop("CREATE VIEW nv AS SELECT NOW(), USER(), 'abc', DATABASE()")
+        .await
+        .unwrap();
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "SELECT NOW(), now(), CURDATE(), CURTIME(), UTC_TIMESTAMP()",
+            &[
+                "NOW()",
+                "now()",
+                "CURDATE()",
+                "CURTIME()",
+                "UTC_TIMESTAMP()",
+            ],
+        ),
+        (
+            "SELECT CURRENT_TIMESTAMP, CURRENT_DATE, LOCALTIME, utc_date(), UNIX_TIMESTAMP()",
+            &[
+                "CURRENT_TIMESTAMP",
+                "CURRENT_DATE",
+                "LOCALTIME",
+                "utc_date()",
+                "UNIX_TIMESTAMP()",
+            ],
+        ),
+        (
+            "SELECT DATABASE(), USER(), CURRENT_USER, CONNECTION_ID(), LAST_INSERT_ID()",
+            &[
+                "DATABASE()",
+                "USER()",
+                "CURRENT_USER",
+                "CONNECTION_ID()",
+                "LAST_INSERT_ID()",
+            ],
+        ),
+        (
+            "SELECT 'abc', 'it''s', '', _utf8mb4'u', 1, 1 || 0, NOW() + 0, (SELECT NOW())",
+            &[
+                "abc",
+                "it's",
+                "",
+                "u",
+                "1",
+                "1 || 0",
+                "NOW() + 0",
+                "(SELECT NOW())",
+            ],
+        ),
+        (
+            "SELECT a, COUNT(*), CURDATE(), NOW() AS n FROM nt GROUP BY a",
+            &["a", "COUNT(*)", "CURDATE()", "n"],
+        ),
+        (
+            "SELECT nt.id, CURDATE(), 'x' FROM nt WHERE id = 1",
+            &["id", "CURDATE()", "x"],
+        ),
+        (
+            "SELECT d.`NOW()`, d.`USER()`, d.abc FROM (SELECT NOW(), USER(), 'abc') d",
+            &["NOW()", "USER()", "abc"],
+        ),
+        ("SELECT DATABASE() UNION ALL SELECT 'x'", &["DATABASE()"]),
+        (
+            "SELECT * FROM nv",
+            &["NOW()", "USER()", "abc", "DATABASE()"],
+        ),
+        (
+            "SELECT abc, `USER()` FROM nv WHERE abc = 'abc'",
+            &["abc", "USER()"],
+        ),
+    ];
+    for (sql, names) in cases {
+        let rows: Vec<mysql_async::Row> = c.query(*sql).await.unwrap();
+        let got: Vec<String> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        assert_eq!(got, *names, "{sql}");
+        // The same names over the binary protocol.
+        let rows: Vec<mysql_async::Row> = c.exec(*sql, ()).await.unwrap();
+        let got: Vec<String> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        assert_eq!(got, *names, "prepared: {sql}");
+    }
+    // A view's columns, and a table created from a query, are named alike.
+    let names: Vec<String> = c
+        .query(
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_name = 'nv' ORDER BY ordinal_position",
+        )
+        .await
+        .unwrap();
+    assert_eq!(names, ["NOW()", "USER()", "abc", "DATABASE()"]);
+    c.query_drop("CREATE TABLE nc AS SELECT CURDATE(), 'abc'")
+        .await
+        .unwrap();
+    let rows: Vec<mysql_async::Row> = c.query("SELECT * FROM nc").await.unwrap();
+    let got: Vec<String> = rows[0]
+        .columns_ref()
+        .iter()
+        .map(|c| c.name_str().into_owned())
+        .collect();
+    assert_eq!(got, ["CURDATE()", "abc"]);
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
