@@ -17,6 +17,17 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.17"
+
+    No change to the database file; a 1.13.16 database opens in 1.13.17
+    unchanged, and no configuration changes. Columns are named as in MySQL
+    (`SELECT NOW()` is `NOW()`, `SELECT 'ok'` is `ok`), dates and times are
+    sent with the BINARY flag, and `||` in a new view, `CHECK` or generated
+    column means OR by default, as in MySQL. An existing view reads its `||`
+    in the session's mode, so one that relied on it concatenating should be
+    recreated with `CONCAT()`; an existing `CHECK` or generated column keeps
+    concatenating. See the changelog.
+
 !!! note "Upgrading to 1.13.16"
 
     No change to the database file; a 1.13.15 database opens in 1.13.16
@@ -1039,8 +1050,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.16   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.16
+docker pull ghcr.io/kwhorne/elyrasql:1.13.17   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.17
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
