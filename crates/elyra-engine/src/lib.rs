@@ -1047,10 +1047,12 @@ impl Engine {
         // Never parse a pathologically deep expression (stack-overflow guard).
         guard_sql_complexity(sql).ok()?;
         let sql = crate::sqllex::keep_like_escapes(sql).unwrap_or_else(|| sql.to_string());
-        let stmts = opprec::parse_sql(&MySqlDialect {}, &sql).ok()?;
+        let mut stmts = opprec::parse_sql(&MySqlDialect {}, &sql).ok()?;
         if stmts.len() != 1 {
             return None;
         }
+        // Named as execution names them: a string literal by its value.
+        sessfn::keeping_column_names(&mut stmts[0], |_| {});
         let Statement::Query(q) = &stmts[0] else {
             return None;
         };
@@ -2478,30 +2480,40 @@ impl Engine {
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
-            sessfn::rewrite(
-                &mut stmt,
-                sess.last_insert_id(),
-                sess.row_count(),
-                &database,
-                // One instant per statement, so every NOW()-family read agrees.
-                predicate::wall_micros(),
-                // The session offset: the local now-family and
-                // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
-                sess.time_zone_offset_minutes(),
-            );
-            if sessfn::resolves_identity(&stmt) {
-                sessfn::rewrite_identity(&mut stmt, &sess.identity(), sess.definer());
+            let rewrite = |stmt: &mut Statement| {
+                sessfn::rewrite(
+                    stmt,
+                    sess.last_insert_id(),
+                    sess.row_count(),
+                    &database,
+                    // One instant per statement, so every NOW()-family read agrees.
+                    predicate::wall_micros(),
+                    // The session offset: the local now-family and
+                    // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
+                    sess.time_zone_offset_minutes(),
+                );
+                if sessfn::resolves_identity(stmt) {
+                    sessfn::rewrite_identity(stmt, &sess.identity(), sess.definer());
+                }
+                // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
+                nestjoin::flatten(stmt);
+                // `||` means logical OR by default and string concatenation under
+                // PIPES_AS_CONCAT (MySQL). sqlparser parses it as one operator either
+                // way; the stateless evaluator concatenates it, so when the mode is
+                // off we rewrite it to OR here, where the session mode is known.
+                if !sess.pipes_as_concat() {
+                    rewrite_pipes_to_or(stmt);
+                }
+                rewrite_introducers(stmt);
+            };
+            // The rewrites replace expressions; a query's columns keep the
+            // names it wrote, as MySQL's do. No other statement returns
+            // columns named by its expressions.
+            if matches!(*stmt, Statement::Query(_)) {
+                sessfn::keeping_column_names(&mut *stmt, rewrite);
+            } else {
+                rewrite(&mut stmt);
             }
-            // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
-            nestjoin::flatten(&mut stmt);
-            // `||` means logical OR by default and string concatenation under
-            // PIPES_AS_CONCAT (MySQL). sqlparser parses it as one operator either
-            // way; the stateless evaluator concatenates it, so when the mode is
-            // off we rewrite it to OR here, where the session mode is known.
-            if !sess.pipes_as_concat() {
-                rewrite_pipes_to_or(&mut stmt);
-            }
-            rewrite_introducers(&mut stmt);
             predicate::check_collations(&stmt)?;
             let need = required_privilege(&stmt);
             let effective = self

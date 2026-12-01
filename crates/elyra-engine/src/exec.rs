@@ -2148,7 +2148,7 @@ async fn view_columns(
             format!("no such table: {view}"),
         ));
     };
-    let mut query = parse_query(&sql)?;
+    let mut query = parse_view_query(&sql)?;
     normalize_query_qualifiers(&mut query, &db.database())?;
     query_columns(db, vindex, &query, depth).await
 }
@@ -4099,7 +4099,11 @@ async fn create_table_as(
     ct: &CreateTable,
     q: &SqlQuery,
 ) -> Result<QueryResult> {
-    let (qschema, rows) = run_subquery_schema(db, vindex, q).await?;
+    // The new columns are named as MySQL names the query's: a string literal
+    // by its value.
+    let mut q = q.clone();
+    crate::sessfn::keeping_column_names(&mut q, |_| {});
+    let (qschema, rows) = run_subquery_schema(db, vindex, &q).await?;
     let declarations = (!ct.columns.is_empty())
         .then(|| {
             ct.columns
@@ -21831,7 +21835,8 @@ async fn static_factor_schema(
             }
             let table = stored_table_ident(db, name)?;
             if let Some(sql) = catalog::load_view(db, &table).await? {
-                let schema = Box::pin(static_query_schema(db, &parse_query(&sql)?, outer)).await?;
+                let schema =
+                    Box::pin(static_query_schema(db, &parse_view_query(&sql)?, outer)).await?;
                 return qualify_static_schema(db, schema, factor);
             }
             resolve_table(db, factor)
@@ -22346,6 +22351,16 @@ async fn view_factor(db: &Session, tf: &TableFactor) -> Result<bool> {
     }
 }
 
+/// A view's stored query, its columns named as MySQL names them: an unaliased
+/// string literal by its value, every other expression by its text. The
+/// executor names a literal by its text, quotes and all, and a view stored
+/// before its query was named that way still reads with MySQL's names.
+fn parse_view_query(sql: &str) -> Result<SqlQuery> {
+    let mut query = parse_query(sql)?;
+    crate::sessfn::keeping_column_names(&mut query, |_| {});
+    Ok(query)
+}
+
 async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
     if information_schema_view(tf).is_some() || names_local_relation(tf) {
         return Ok(());
@@ -22353,7 +22368,7 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
     if let TableFactor::Table { name, alias, .. } = tf {
         let table = stored_table_ident(db, name)?;
         if let Some(sql) = catalog::load_view(db, &table).await? {
-            let mut vq = parse_query(&sql)?;
+            let mut vq = parse_view_query(&sql)?;
             // `CURRENT_USER()` in a view is its definer's account, or, `SQL
             // SECURITY INVOKER`, the invoker's; `USER()` is the connection's.
             let security = view_security(db, &table).await?;
@@ -22362,7 +22377,9 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
             } else {
                 Some(security.definer)
             };
-            crate::sessfn::rewrite_identity(&mut vq, &db.identity(), definer.as_deref());
+            crate::sessfn::keeping_column_names(&mut vq, |vq| {
+                crate::sessfn::rewrite_identity(vq, &db.identity(), definer.as_deref())
+            });
             let al = alias.clone().unwrap_or_else(|| sqlparser::ast::TableAlias {
                 name: sqlparser::ast::Ident::new(table),
                 columns: Vec::new(),

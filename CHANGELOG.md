@@ -34,6 +34,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `NULLIF`, `CASE`, `GREATEST` and `LEAST` over a date or time, which MySQL
   describes as utf8mb4 text without the flag, and which are now sent so.
 
+- **Column names of `NOW()`, `DATABASE()`, `USER()` and string literals.**
+  Functions resolved before a query runs named their column after the value:
+  `SELECT NOW()` was `CAST('2026-12-01 10:00:00' AS DATETIME)`, `DATABASE()`
+  `'shop'`, `USER()` `'app@10.0.0.5'`, and `1 || 0` `1 OR 0`, so a client
+  reading the row by name (`$row['NOW()']`) found nothing. A string literal
+  was named with its quotes (`'ok'`, where MySQL says `ok`). Columns are now
+  named as MySQL names them, also in derived tables, views, `CREATE TABLE
+  ... AS SELECT` and prepared statements.
+
 ## [1.13.16] - 2026-11-30
 
 Date and time strings in every form MySQL reads, and the `YEAR` column type.

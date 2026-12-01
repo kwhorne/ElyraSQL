@@ -325,6 +325,16 @@ gaps:
   MySQL describes as utf8mb4 text without the flag. Not yet: a view's or
   derived table's date column keeps the binary charset, where MySQL sends
   utf8mb4.
+- **Columns are named as MySQL names them** (since 1.13.17): an unaliased
+  select item by its text, a string literal by its value (`SELECT 'ok'` is
+  `ok`), also when the expression was resolved before the query ran:
+  `SELECT NOW()` is `NOW()`, `DATABASE()` is `DATABASE()`, `USER()` is
+  `USER()`, `1 || 0` is `1 || 0`. The same holds for a derived table, a view
+  (`information_schema.columns` and `SHOW COLUMNS` too), `CREATE TABLE ...
+  AS SELECT` and a prepared statement. Not yet: the text is the parser's
+  rendering, not the query's own, so spacing and keyword case can differ
+  (`NOW( )` is `NOW()`, `CONCAT('a','b')` is `CONCAT('a', 'b')`, `x'41'` is
+  `X'41'`).
 - **`YEAR` columns** work as in MySQL (since 1.13.16): a number 1-69 is
   2001-2069 and 70-99 1970-1999, `0` is 0000 but `'0'` and `'00'` are 2000, a
   fraction rounds (`'1999.5'` is 2000), a date gives its year; 1900, 2156 and

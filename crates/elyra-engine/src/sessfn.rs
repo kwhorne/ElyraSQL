@@ -115,6 +115,121 @@ fn niladic_name(e: &Expr) -> Option<String> {
     Some(f.name.0.last()?.value.to_ascii_lowercase())
 }
 
+/// Run `rewrite` over `stmt`, keeping the column names its select lists wrote.
+///
+/// MySQL names an unaliased select item by its text as written, and a string
+/// literal by its value: `SELECT NOW(), 'ok'` has the columns `NOW()` and `ok`.
+/// The pre-passes that run before execution -- the session functions above,
+/// `||` as `OR`, character-set introducers -- replace expressions, and the
+/// executor names a column by the expression it runs, so `NOW()` was named
+/// `CAST('2026-12-01 10:00:00' AS DATETIME)` and `DATABASE()` `'shop'`, and a
+/// client reading `$row['NOW()']` found nothing. Each item whose name the
+/// rewrite would change gets the name it had as an alias. With no rewrite at
+/// all it still names string literals by their value, as a view or `CREATE
+/// TABLE ... AS SELECT` needs.
+pub fn keeping_column_names<V: sqlparser::ast::VisitMut>(
+    node: &mut V,
+    rewrite: impl FnOnce(&mut V),
+) {
+    let mut written = Names::Record(Vec::new());
+    let _ = node.visit(&mut written);
+    let Names::Record(names) = written else {
+        unreachable!()
+    };
+    rewrite(node);
+    if names.iter().all(Option::is_none) {
+        return;
+    }
+    let _ = node.visit(&mut Names::Restore(names.into_iter()));
+}
+
+/// The two passes of [`keeping_column_names`]: record each select item's
+/// written name, then alias the items whose name changed. Both visit the
+/// queries in the same order, and the rewrites add or remove no select item,
+/// so the n-th item recorded is the n-th restored.
+enum Names {
+    Record(Vec<Option<String>>),
+    Restore(std::vec::IntoIter<Option<String>>),
+}
+
+impl sqlparser::ast::VisitorMut for Names {
+    type Break = ();
+
+    fn pre_visit_query(&mut self, query: &mut Query) -> std::ops::ControlFlow<()> {
+        self.select_items(&mut query.body);
+        std::ops::ControlFlow::Continue(())
+    }
+}
+
+impl Names {
+    /// Every select list of a query body, the branches of a `UNION` included;
+    /// a nested query is visited on its own.
+    fn select_items(&mut self, body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                for item in &mut select.projection {
+                    self.item(item);
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                self.select_items(left);
+                self.select_items(right);
+            }
+            _ => {}
+        }
+    }
+
+    fn item(&mut self, item: &mut sqlparser::ast::SelectItem) {
+        use sqlparser::ast::{Ident, SelectItem};
+        match self {
+            Names::Record(names) => names.push(match item {
+                SelectItem::UnnamedExpr(e) => written_name(e),
+                _ => None,
+            }),
+            Names::Restore(names) => {
+                let Some(Some(name)) = names.next() else {
+                    return;
+                };
+                let SelectItem::UnnamedExpr(e) = item else {
+                    return;
+                };
+                if e.to_string() == name {
+                    return;
+                }
+                let expr = std::mem::replace(e, Expr::Value(SqlValue::Null));
+                *item = SelectItem::ExprWithAlias {
+                    expr,
+                    alias: Ident::with_quote('`', name),
+                };
+            }
+        }
+    }
+}
+
+/// The name MySQL gives an unaliased select item, or `None` for a column,
+/// which keeps the name the executor gives it, and for a number, which the
+/// rewrites leave alone.
+fn written_name(e: &Expr) -> Option<String> {
+    match e {
+        // `CURRENT_USER` without parentheses, which `rewrite_identity`
+        // replaces; every other bare name is a column.
+        Expr::Identifier(ident) => (ident.quote_style.is_none()
+            && ident.value.eq_ignore_ascii_case("current_user"))
+        .then(|| ident.value.clone()),
+        Expr::CompoundIdentifier(_) | Expr::Value(SqlValue::Number(..)) => None,
+        Expr::Value(
+            SqlValue::SingleQuotedString(s)
+            | SqlValue::DoubleQuotedString(s)
+            | SqlValue::NationalStringLiteral(s),
+        )
+        | Expr::IntroducedString {
+            value: SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s),
+            ..
+        } => Some(s.clone()),
+        e => Some(e.to_string()),
+    }
+}
+
 /// Rewrite session-state functions in `stmt` to literal values.
 pub fn rewrite(
     stmt: &mut Statement,
