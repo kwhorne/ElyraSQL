@@ -18597,6 +18597,7 @@ fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
     elyra_core::ResultColumnMetadata {
         fractional_digits: predicate::cast_fractional_digits(expr),
         year: predicate::is_year_expr(expr),
+        hybrid: predicate::is_hybrid_expr(expr),
         ..Default::default()
     }
 }

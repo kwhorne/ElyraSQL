@@ -165,6 +165,10 @@ pub struct ResultColumnMetadata {
     /// sends four digits wide (`0000`); an expression's YEAR goes out as it
     /// is (`0`).
     pub zerofill: bool,
+    /// A date or time from `COALESCE`, `IFNULL`, `IF`, `NULLIF`, `CASE`,
+    /// `GREATEST` or `LEAST`, which MySQL describes as text: in utf8mb4,
+    /// without the BINARY flag every other DATE, DATETIME and TIME has.
+    pub hybrid: bool,
 }
 
 impl ColumnDef {
@@ -299,6 +303,7 @@ mod schema_metadata_tests {
                     fractional_digits: None,
                     year: false,
                     zerofill: false,
+                    hybrid: false,
                 };
                 column
             })

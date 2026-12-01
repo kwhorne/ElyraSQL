@@ -381,8 +381,18 @@ fn column_flags(column: &elyra_core::ColumnDef) -> ColumnFlags {
         flags |= ColumnFlags::UNSIGNED_FLAG | ColumnFlags::ZEROFILL_FLAG;
     } else if column.result_metadata.year {
         flags |= ColumnFlags::UNSIGNED_FLAG | ColumnFlags::BINARY_FLAG;
+    } else if is_temporal(column) && !column.result_metadata.hybrid {
+        // MySQL describes a DATE, DATETIME or TIME as BINARY, a column and
+        // an expression alike.
+        flags |= ColumnFlags::BINARY_FLAG;
     }
     flags
+}
+
+/// A DATE, DATETIME or TIME (a TIMESTAMP is a DATETIME here).
+fn is_temporal(column: &elyra_core::ColumnDef) -> bool {
+    use elyra_core::ColumnType as T;
+    matches!(column.ty, T::Date | T::DateTime | T::Time)
 }
 
 fn column_type(ty: &elyra_core::ColumnType) -> ColumnType {
@@ -479,7 +489,10 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
         },
         colflags: column_flags(column),
         column_length: column_length(column),
-        charset: if is_character_column(&column.ty) {
+        // `COALESCE(d, d)` is a DATE in utf8mb4 in MySQL.
+        charset: if is_character_column(&column.ty)
+            || is_temporal(column) && column.result_metadata.hybrid
+        {
             elyra_wire::UTF8MB4_0900_AI_CI
         } else {
             elyra_wire::BINARY_COLLATION

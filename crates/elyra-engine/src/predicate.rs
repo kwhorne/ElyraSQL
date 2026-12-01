@@ -1620,6 +1620,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             Some(time) => add_time(&a[0], time, 1, true),
             None => add_time(&a[0], &Value::Time(0), 1, true),
         },
+        "timediff" => time_diff(&a[0], &a[1]),
         "addtime" => add_time(&a[0], &a[1], 1, false),
         "subtime" => add_time(&a[0], &a[1], -1, false),
         "datediff" => match (to_micros(&a[0]), to_micros(&a[1])) {
@@ -2246,7 +2247,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "utc_timestamp" | "utc_time" => arity <= 1,
         "utc_date" => arity == 0,
         "convert_tz" => arity == 3,
-        "addtime" | "subtime" => arity == 2,
+        "addtime" | "subtime" | "timediff" => arity == 2,
         // MySQL's grammar has TIMESTAMP with one or two arguments, so any
         // other count is a syntax error, not a wrong count.
         "timestamp" if !(1..=2).contains(&arity) => {
@@ -2771,6 +2772,24 @@ fn fractional_digits_of(ty: &sqlparser::ast::DataType) -> Option<u8> {
     }
 }
 
+/// `COALESCE`, `IFNULL`, `IF`, `NULLIF`, `CASE`, `GREATEST` or `LEAST`,
+/// whose date or time result MySQL describes as text (see
+/// [`elyra_core::ResultColumnMetadata::hybrid`]).
+pub(crate) fn is_hybrid_expr(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_hybrid_expr(e),
+        Expr::Case { .. } => true,
+        Expr::Function(f) => {
+            f.name.0.len() == 1
+                && matches!(
+                    f.name.0[0].value.to_ascii_lowercase().as_str(),
+                    "coalesce" | "ifnull" | "nvl" | "if" | "nullif" | "greatest" | "least"
+                )
+        }
+        _ => false,
+    }
+}
+
 /// A YEAR by itself: `YEAR(d)` and `CAST(x AS YEAR)`, which MySQL types
 /// YEAR.
 pub(crate) fn is_year_expr(expr: &Expr) -> bool {
@@ -2796,8 +2815,9 @@ pub(crate) fn cast_fractional_digits(expr: &Expr) -> Option<u8> {
     fractional_digits_with(expr, &|_| None)
 }
 
-/// [`cast_fractional_digits`], and the digits of `TIMESTAMP()`, `ADDTIME()`
-/// and `SUBTIME()`: the most their arguments have, as MySQL types them.
+/// [`cast_fractional_digits`], and the digits of `TIMESTAMP()`, `ADDTIME()`,
+/// `SUBTIME()` and `TIMEDIFF()`: the most their arguments have, as MySQL
+/// types them.
 /// `column` gives a column's digits as such an argument (see
 /// [`column_precision`]), `None` where it is not known.
 pub(crate) fn fractional_digits_with(
@@ -2809,7 +2829,10 @@ pub(crate) fn fractional_digits_with(
         Expr::Cast { data_type, .. } => fractional_digits_of(data_type),
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = f.name.0[0].value.to_ascii_lowercase();
-            if !matches!(name.as_str(), "timestamp" | "addtime" | "subtime") {
+            if !matches!(
+                name.as_str(),
+                "timestamp" | "addtime" | "subtime" | "timediff"
+            ) {
                 return None;
             }
             let args = function_arg_exprs(f).ok()?;
@@ -2818,8 +2841,8 @@ pub(crate) fn fractional_digits_with(
                 [first, second] => (*first, Some(*second)),
                 _ => return None,
             };
-            // TIMESTAMP reads its first argument as a datetime, ADDTIME as
-            // a time; the second is a time.
+            // TIMESTAMP reads its first argument as a datetime, ADDTIME and
+            // TIMEDIFF as a time; the second is a time.
             let first = argument_precision(first, column, name != "timestamp")?;
             match second {
                 Some(second) => Some(first.max(argument_precision(second, column, true)?)),
@@ -2830,10 +2853,11 @@ pub(crate) fn fractional_digits_with(
     }
 }
 
-/// The type of `TIMESTAMP()`, `ADDTIME()` and `SUBTIME()` from their
-/// arguments' types, for a result that has no value to tell it by (all
-/// NULL): TIMESTAMP is a DATETIME, and ADDTIME of a TIME a TIME and of a
-/// DATE or DATETIME a DATETIME. `column` gives a column's type.
+/// The type of `TIMESTAMP()`, `ADDTIME()`, `SUBTIME()` and `TIMEDIFF()`
+/// from their arguments' types, for a result that has no value to tell it
+/// by (all NULL): TIMESTAMP is a DATETIME, TIMEDIFF a TIME, and ADDTIME of a
+/// TIME a TIME and of a DATE or DATETIME a DATETIME. `column` gives a
+/// column's type.
 pub(crate) fn time_arith_type(
     expr: &Expr,
     column: &dyn Fn(&Expr) -> Option<elyra_core::ColumnType>,
@@ -2846,8 +2870,10 @@ pub(crate) fn time_arith_type(
         };
     };
     let name = (f.name.0.len() == 1).then(|| f.name.0[0].value.to_ascii_lowercase())?;
-    if name == "timestamp" {
-        return Some(T::DateTime);
+    match name.as_str() {
+        "timestamp" => return Some(T::DateTime),
+        "timediff" => return Some(T::Time),
+        _ => {}
     }
     if name != "addtime" && name != "subtime" {
         return None;
@@ -2942,6 +2968,77 @@ fn rand_f64() -> f64 {
     let mut b = [0u8; 8];
     fill_random(&mut b);
     (u64::from_le_bytes(b) >> 11) as f64 / (1u64 << 53) as f64
+}
+
+/// `TIMEDIFF(a, b)`, as MySQL's `Item_func_timediff` computes it: `a - b`
+/// as a TIME, clipped to ±838:59:59. Both are read as dates when either is
+/// a DATE or DATETIME, and as times otherwise; they must then be of one kind
+/// -- two times, two dates or two datetimes (`TIMEDIFF(d, '2024-01-30')` is
+/// a day, `TIMEDIFF(dt, d)` NULL) -- and a TIME with a date is NULL too.
+fn time_diff(a: &Value, b: &Value) -> Value {
+    use elyra_core::datetime::{self as dt, TimeText};
+    #[derive(PartialEq)]
+    enum Kind {
+        Time,
+        Date,
+        DateTime,
+    }
+    let with_date = |v: &Value| matches!(v, Value::Date(_) | Value::DateTime(_));
+    if a.is_null()
+        || b.is_null()
+        || with_date(a) && matches!(b, Value::Time(_))
+        || with_date(b) && matches!(a, Value::Time(_))
+    {
+        return Value::Null;
+    }
+    let dates = with_date(a) || with_date(b);
+    let text = |v: &Value| match v {
+        Value::Text(s) | Value::Json(s) => Some(s.clone()),
+        Value::Bytes(b) => std::str::from_utf8(b).ok().map(str::to_owned),
+        _ => None,
+    };
+    let read = |v: &Value| -> Option<(Kind, i64)> {
+        if dates {
+            return match v {
+                Value::Date(d) => Some((Kind::Date, i64::from(*d) * 86_400_000_000)),
+                Value::DateTime(m) => Some((Kind::DateTime, *m)),
+                _ => v.read_datetime().map(|r| {
+                    let kind = if r.has_time {
+                        Kind::DateTime
+                    } else {
+                        Kind::Date
+                    };
+                    (kind, r.micros)
+                }),
+            };
+        }
+        match (v, text(v)) {
+            (Value::Time(t), _) => Some((Kind::Time, *t)),
+            (_, Some(s)) => match dt::read_time_text(&s)? {
+                (TimeText::Time(t), _) => Some((Kind::Time, t.micros)),
+                (TimeText::DateTime { datetime, .. }, _) => {
+                    Some((Kind::DateTime, datetime?.micros))
+                }
+            },
+            _ => match v.temporal_parts()? {
+                // A number of 11 digits or more is a datetime.
+                (false, whole, nanos) if whole >= 10_000_000_000 => {
+                    let r = dt::number_to_datetime(i64::try_from(whole).ok()?, nanos, true)?;
+                    Some((Kind::DateTime, r.micros))
+                }
+                (negative, whole, nanos) => Some((
+                    Kind::Time,
+                    dt::number_to_time(negative, whole, nanos)?.micros,
+                )),
+            },
+        }
+    };
+    match (read(a), read(b)) {
+        (Some((ka, ma)), Some((kb, mb))) if ka == kb => {
+            Value::Time((ma - mb).clamp(-dt::TIME_MAX_MICROS, dt::TIME_MAX_MICROS))
+        }
+        _ => Value::Null,
+    }
 }
 
 /// `ADDTIME(a, b)`, `SUBTIME(a, b)` (`sign` -1) and `TIMESTAMP(a, b)`

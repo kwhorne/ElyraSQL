@@ -62,10 +62,13 @@ SUBTIME(dt, '00:00:00.5')
 | `TIMESTAMP(x)` | `x` as a DATETIME; a TIME on today's date |
 | `TIMESTAMP(x, t)` | the time `t` added to `x` read as a DATETIME |
 | `ADDTIME(x, t)`, `SUBTIME(x, t)` | `t` added to or taken from `x`: a TIME for a TIME, a DATETIME for a DATE or DATETIME, and text for text or a number |
+| `TIMEDIFF(a, b)` | `a - b` as a TIME: two times, two dates or two datetimes (`TIMEDIFF('2024-01-02 10:00', '2024-01-01 08:30')` is `25:30:00`) |
 
-As in MySQL, a time sum is clipped to ±838:59:59, a datetime outside years
-1-9999 is NULL, and so is `t` when it is a datetime. The result has as many
-fractional-second digits as the most precise argument.
+As in MySQL, a time sum or difference is clipped to ±838:59:59, a datetime
+outside years 1-9999 is NULL, and so is `t` when it is a datetime.
+`TIMEDIFF` of a time and a datetime, or of a DATE and a DATETIME, is NULL.
+The result has as many fractional-second digits as the most precise
+argument.
 
 ### Time zones
 
