@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.17] - 2026-12-01
+
+`TIMESTAMP()`, `ADDTIME()`, `SUBTIME()` and `TIMEDIFF()`; columns named and
+described as in MySQL; `||` with one meaning wherever it is stored.
+
 ### Added
 
 - **`TIMESTAMP()`, `ADDTIME()` and `SUBTIME()`.** They were refused as
@@ -52,6 +57,25 @@ All notable changes to ElyraSQL are documented here. The format is based on
   the mode the statement ran in, as in MySQL: a view stores `OR` or
   `CONCAT()` and keeps its column names, and gives the same rows in either
   mode.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- Columns are named as in MySQL: `SELECT NOW()` is `NOW()`, `DATABASE()` is
+  `DATABASE()`, and a string literal is its value (`SELECT 'ok'` is `ok`, it
+  was `'ok'`). Code that read such a column by Elyra's old name -- the
+  `CAST(...)` text, or a literal with its quotes -- should use MySQL's name.
+- Dates and times are sent with the BINARY flag and the binary charset, as
+  MySQL sends them; `COALESCE`, `IF`, `CASE` and the like over one are sent as
+  utf8mb4 text. A client that decides by the flag how to read a value now
+  reads them as it does against MySQL.
+- `||` in a new view, `CHECK`, generated column, `DEFAULT` or `CREATE TABLE
+  ... AS SELECT` means OR, or CONCAT under `PIPES_AS_CONCAT`; it concatenated
+  before. A view created before 1.13.17 reads its `||` in the querying
+  session's mode -- OR by default -- so one that relied on concatenation
+  should be recreated with `CONCAT()`. A `CHECK`, `DEFAULT` or generated
+  column created before keeps concatenating, as it did; recreate it to give
+  its `||` MySQL's meaning.
 
 ## [1.13.16] - 2026-11-30
 
