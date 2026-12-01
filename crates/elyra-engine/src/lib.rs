@@ -2497,19 +2497,23 @@ impl Engine {
                 }
                 // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
                 nestjoin::flatten(stmt);
-                // `||` means logical OR by default and string concatenation under
-                // PIPES_AS_CONCAT (MySQL). sqlparser parses it as one operator either
-                // way; the stateless evaluator concatenates it, so when the mode is
-                // off we rewrite it to OR here, where the session mode is known.
+                // `||` is OR or CONCAT by the session's mode, known here.
                 if !sess.pipes_as_concat() {
-                    rewrite_pipes_to_or(stmt);
+                    rewrite_pipes(stmt, false);
+                } else if !runs_now(stmt) {
+                    rewrite_pipes(stmt, true);
                 }
                 rewrite_introducers(stmt);
             };
-            // The rewrites replace expressions; a query's columns keep the
-            // names it wrote, as MySQL's do. No other statement returns
-            // columns named by its expressions.
-            if matches!(*stmt, Statement::Query(_)) {
+            // The rewrites replace expressions; the columns of a query, a view
+            // and a table created from a query keep the names it wrote, as
+            // MySQL's do. No other statement names columns by its expressions.
+            if matches!(
+                &*stmt,
+                Statement::Query(_)
+                    | Statement::CreateView { .. }
+                    | Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
+            ) {
                 sessfn::keeping_column_names(&mut *stmt, rewrite);
             } else {
                 rewrite(&mut stmt);
@@ -3906,20 +3910,47 @@ fn statement_starts_implicit_transaction(statement: &Statement) -> bool {
     )
 }
 
-/// sqlparser accepts one SET assignment at a time, while MySQL accepts a
-/// comma-separated list (including `SET NAMES ..., SESSION sql_mode = ...`).
-/// Split only top-level commas so commas inside mode strings, function calls,
-/// and parenthesized tuple assignments remain intact.
-/// Rewrite every `||` (`StringConcat`) to logical `OR` in a statement's
-/// expressions. Used when `PIPES_AS_CONCAT` is off, so the evaluator's concat
-/// handling of `StringConcat` is reached only when the mode is on.
-fn rewrite_pipes_to_or(stmt: &mut Statement) {
-    exec::walk_statement_exprs_mut(stmt, &mut |e| {
-        if let sqlparser::ast::Expr::BinaryOp { op, .. } = e {
-            if matches!(op, sqlparser::ast::BinaryOperator::StringConcat) {
-                *op = sqlparser::ast::BinaryOperator::Or;
+/// A statement whose expressions are evaluated as it runs, never stored.
+fn runs_now(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+    )
+}
+
+/// Give every `||` in `node` its meaning: logical `OR` by default, `CONCAT`
+/// under `PIPES_AS_CONCAT` (`concat`). sqlparser parses both as one operator,
+/// which the evaluator concatenates, so in the default mode it becomes `OR`.
+///
+/// Every expression is reached, a view's query, a `CHECK`, a `DEFAULT` and a
+/// generated column included: MySQL fixes the meaning when it parses the
+/// statement, in the mode of the moment, and stores `(a or b)` or
+/// `concat(a,b)`. Only the statements that run now, which need no
+/// `CONCAT`, are left to the evaluator under `PIPES_AS_CONCAT`.
+pub(crate) fn rewrite_pipes<V: sqlparser::ast::VisitMut>(node: &mut V, concat: bool) {
+    use sqlparser::ast::{BinaryOperator, Expr};
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if let Expr::BinaryOp {
+            left,
+            op: op @ BinaryOperator::StringConcat,
+            right,
+        } = e
+        {
+            if concat {
+                let null = || Box::new(Expr::Value(sqlparser::ast::Value::Null));
+                let args = vec![
+                    *std::mem::replace(left, null()),
+                    *std::mem::replace(right, null()),
+                ];
+                *e = sessfn::call_expr("concat", args);
+            } else {
+                *op = BinaryOperator::Or;
             }
         }
+        std::ops::ControlFlow::<()>::Continue(())
     });
 }
 
@@ -3948,6 +3979,10 @@ fn rewrite_introducers(stmt: &mut Statement) {
     });
 }
 
+/// sqlparser accepts one SET assignment at a time, while MySQL accepts a
+/// comma-separated list (including `SET NAMES ..., SESSION sql_mode = ...`).
+/// Split only top-level commas so commas inside mode strings, function calls,
+/// and parenthesized tuple assignments remain intact.
 fn rewrite_multi_set(sql: &str) -> Option<String> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
     if !trimmed

@@ -43,6 +43,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
   named as MySQL names them, also in derived tables, views, `CREATE TABLE
   ... AS SELECT` and prepared statements.
 
+- **`||` in views, `CHECK`, generated columns and `CREATE TABLE ... AS
+  SELECT`.** `||` was given its meaning -- logical OR by default, CONCAT under
+  `PIPES_AS_CONCAT` -- only in SELECT, INSERT, UPDATE and DELETE; everywhere
+  else it concatenated. A view's `1 || 0` was `'10'` where MySQL says 1,
+  `CHECK (a || b)` let `(0, 0)` in, a generated `a || 0` was 50 for 5, and
+  `CREATE TABLE t AS SELECT 1 || 0` stored `'10'`. The meaning is now fixed by
+  the mode the statement ran in, as in MySQL: a view stores `OR` or
+  `CONCAT()` and keeps its column names, and gives the same rows in either
+  mode.
+
 ## [1.13.16] - 2026-11-30
 
 Date and time strings in every form MySQL reads, and the `YEAR` column type.

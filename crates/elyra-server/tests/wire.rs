@@ -19138,6 +19138,63 @@ async fn columns_are_named_as_written() {
 }
 
 #[tokio::test]
+async fn pipes_in_views_and_tables_mean_what_they_meant() {
+    // `||` is OR by default and CONCAT under PIPES_AS_CONCAT, fixed when MySQL
+    // parses the statement: a view, a CHECK, a generated column and CREATE
+    // TABLE ... AS SELECT keep the meaning of the mode they were created in.
+    // Elyra gave `||` its meaning only in SELECT, INSERT, UPDATE and DELETE,
+    // and every stored one concatenated: a view's `1 || 0` was '10', and
+    // `CHECK (a || b)` let (0, 0) in.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE VIEW pv AS SELECT 1 || 0 AS o, 'a' || 'b', 0 || NULL AS n",
+        "CREATE TABLE pk (a INT, b INT, CHECK (a || b))",
+        "CREATE TABLE pd (a INT, g INT AS (a || 0))",
+        "INSERT INTO pd (a) VALUES (5)",
+        "CREATE TABLE pt AS SELECT 1 || 0, 'x' AS s",
+        "SET SESSION sql_mode = CONCAT(@@sql_mode, ',PIPES_AS_CONCAT')",
+        "CREATE VIEW pc AS SELECT 1 || 0 AS o, 'a' || 'b' AS s",
+    ] {
+        c.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // Each view keeps its meaning in either mode.
+    for mode in ["", "DEFAULT"] {
+        if !mode.is_empty() {
+            c.query_drop(format!("SET SESSION sql_mode = {mode}"))
+                .await
+                .unwrap();
+        }
+        let row: (Option<i64>, Option<i64>, Option<i64>) =
+            c.query_first("SELECT * FROM pv").await.unwrap().unwrap();
+        assert_eq!(row, (Some(1), Some(0), None), "{mode}");
+        let row: (String, String) = c.query_first("SELECT * FROM pc").await.unwrap().unwrap();
+        assert_eq!(row, ("10".to_string(), "ab".to_string()), "{mode}");
+    }
+    // A view's columns keep the names it wrote.
+    let rows: Vec<mysql_async::Row> = c.query("SELECT * FROM pv").await.unwrap();
+    let names: Vec<String> = rows[0]
+        .columns_ref()
+        .iter()
+        .map(|c| c.name_str().into_owned())
+        .collect();
+    assert_eq!(names, ["o", "'a' || 'b'", "n"]);
+    let err = c
+        .query_drop("INSERT INTO pk VALUES (0, 0)")
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("pk_chk_1"), "{err}");
+    c.query_drop("INSERT INTO pk VALUES (1, 0)").await.unwrap();
+    let g: Option<i64> = c.query_first("SELECT g FROM pd").await.unwrap();
+    assert_eq!(g, Some(1));
+    let rows: Vec<mysql_async::Row> = c.query("SELECT * FROM pt").await.unwrap();
+    assert_eq!(rows[0].columns_ref()[0].name_str(), "1 || 0");
+    assert_eq!(rows[0].get::<i64, _>(0), Some(1));
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

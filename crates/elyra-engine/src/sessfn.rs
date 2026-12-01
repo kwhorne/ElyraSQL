@@ -546,7 +546,7 @@ fn fn_call_args(f: &sqlparser::ast::Function) -> Option<Vec<Expr>> {
 }
 
 /// Build a bare `name(args...)` function-call expression.
-fn call_expr(name: &str, args: Vec<Expr>) -> Expr {
+pub(crate) fn call_expr(name: &str, args: Vec<Expr>) -> Expr {
     use sqlparser::ast::{
         Function, FunctionArg, FunctionArgExpr, FunctionArgumentList, FunctionArguments, Ident,
         ObjectName,
