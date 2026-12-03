@@ -26,7 +26,7 @@ serde_json = "1"
 
 # The server's allocator on Linux (see `main.rs`).
 [target.'cfg(target_os = "linux")'.dependencies]
-tikv-jemallocator = { version = "0.6", features = ["background_threads"] }
+tikv-jemallocator = { version = "0.7", features = ["background_threads"] }
 
 [dev-dependencies]
 serde_json = "1"
