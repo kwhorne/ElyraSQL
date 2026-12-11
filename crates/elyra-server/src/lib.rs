@@ -290,6 +290,59 @@ impl ElyraShim {
         *self.privilege.lock().unwrap()
     }
 
+    /// Run one text statement, with its timeout, metrics, process-list entry
+    /// and audit record.
+    async fn run_text(
+        &mut self,
+        query: &str,
+        found_rows: bool,
+    ) -> elyra_core::Result<Vec<elyra_engine::QueryResult>> {
+        let privilege = self.privilege();
+        let user = self.user();
+        self.session.set_client_found_rows(found_rows);
+        self.procs.begin_query(self.conn_id, query);
+        let start = std::time::Instant::now();
+        let res =
+            with_query_timeout(
+                self.engine
+                    .execute_text(query, privilege, &user, &self.session),
+            )
+            .await;
+        self.metrics.record(query, res.is_ok(), start.elapsed());
+        self.procs.end_query(self.conn_id);
+        if let Some(a) = &self.audit {
+            a.record(self.conn_id, &user, query, res.is_ok());
+        }
+        res
+    }
+
+    /// The statements of one query, each run and its result sent in turn,
+    /// every result but the last flagged `SERVER_MORE_RESULTS_EXISTS`. An
+    /// error is the last result: the statements after it do not run.
+    async fn on_statements<W: AsyncWrite + Send + Unpin>(
+        &mut self,
+        statements: &[String],
+        results: QueryResultWriter<'_, W>,
+    ) -> Result<(), std::io::Error> {
+        let found_rows = results.client_found_rows();
+        let mut writer = results;
+        for (i, statement) in statements.iter().enumerate() {
+            let outcomes = match self.run_text(statement, found_rows).await {
+                Ok(outcomes) => outcomes,
+                Err(e) => return writer.error(elyra_kind(&e), e.to_string().as_bytes()).await,
+            };
+            let in_trans = self.session.in_txn();
+            if i + 1 == statements.len() {
+                return write_outcomes(outcomes, writer, in_trans, is_call(statement)).await;
+            }
+            match write_more_outcomes(outcomes, writer, in_trans, is_call(statement)).await? {
+                Some(next) => writer = next,
+                None => return Ok(()),
+            }
+        }
+        writer.no_more_results().await
+    }
+
     /// Intercept the observability queries (`SHOW STATUS` / `SHOW PROCESSLIST`)
     /// and return their column names and rows, if this is one.
     fn observ_result(&self, query: &str) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
@@ -793,26 +846,19 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        // Several statements: each runs alone and sends its own result, as in
+        // MySQL, and the first error ends them. They used to go to the engine
+        // as one text, whose first statement's result was all that was sent,
+        // and whose text passes read only the first statement's head.
+        if results.client_multi_results() {
+            if let Some(statements) = elyra_engine::sqllex::split_statements(query) {
+                return self.on_statements(&statements, results).await;
+            }
+        }
         if let Some((cols, rows)) = self.observ_result(query) {
             return write_string_rows(results, &cols, rows, self.session.in_txn()).await;
         }
-        let privilege = self.privilege();
-        let user = self.user();
-        self.session
-            .set_client_found_rows(results.client_found_rows());
-        self.procs.begin_query(self.conn_id, query);
-        let start = std::time::Instant::now();
-        let res =
-            with_query_timeout(
-                self.engine
-                    .execute_text(query, privilege, &user, &self.session),
-            )
-            .await;
-        self.metrics.record(query, res.is_ok(), start.elapsed());
-        self.procs.end_query(self.conn_id);
-        if let Some(a) = &self.audit {
-            a.record(self.conn_id, &user, query, res.is_ok());
-        }
+        let res = self.run_text(query, results.client_found_rows()).await;
         match res {
             Ok(outcomes) => {
                 write_outcomes(outcomes, results, self.session.in_txn(), is_call(query)).await
@@ -985,6 +1031,74 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
                 })
                 .await
         }
+    }
+}
+
+/// One statement's results with more statements' to follow, each flagged
+/// `SERVER_MORE_RESULTS_EXISTS`: a `CALL`'s every result, any other
+/// statement's one. `None` when a result set ended in an error, which ends
+/// the query.
+async fn write_more_outcomes<'a, W: AsyncWrite + Send + Unpin>(
+    outcomes: Vec<QueryResult>,
+    results: QueryResultWriter<'a, W>,
+    in_trans: bool,
+    call: bool,
+) -> Result<Option<QueryResultWriter<'a, W>>, std::io::Error> {
+    let status_flags = transaction_status(in_trans);
+    let mut outcomes = outcomes.into_iter();
+    let outcomes: Vec<QueryResult> = if call {
+        outcomes.collect()
+    } else {
+        outcomes.next().into_iter().collect()
+    };
+    let mut writer = results;
+    if outcomes.is_empty() {
+        return Ok(Some(
+            writer.complete_one(ok_response(None, status_flags)).await?,
+        ));
+    }
+    for outcome in outcomes {
+        writer = match outcome {
+            QueryResult::Rows(mut stream) => {
+                let mut rw = writer.start_owned(columns_of(&stream)).await?;
+                if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
+                    let msg = e.to_string().into_bytes();
+                    rw.finish_error(elyra_kind(&e), &msg).await?;
+                    return Ok(None);
+                }
+                rw.finish_one_with_status(status_flags).await?
+            }
+            other => {
+                writer
+                    .complete_one(ok_response(Some(other), status_flags))
+                    .await?
+            }
+        };
+    }
+    Ok(Some(writer))
+}
+
+/// The OK packet for a statement's outcome that is not a result set.
+fn ok_response(outcome: Option<QueryResult>, status_flags: StatusFlags) -> OkResponse {
+    let (affected_rows, last_insert_id, info) = match outcome {
+        Some(QueryResult::Insert {
+            affected_rows,
+            last_insert_id,
+            info,
+        }) => (affected_rows, last_insert_id, info),
+        Some(QueryResult::AffectedInfo {
+            affected_rows,
+            info,
+        }) => (affected_rows, 0, info),
+        Some(other) => (other.affected_rows().unwrap_or(0), 0, String::new()),
+        None => (0, 0, String::new()),
+    };
+    OkResponse {
+        affected_rows,
+        last_insert_id,
+        status_flags,
+        info,
+        ..Default::default()
     }
 }
 

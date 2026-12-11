@@ -328,6 +328,16 @@ gaps:
   MySQL describes as utf8mb4 text without the flag. Not yet: a view's or
   derived table's date column keeps the binary charset, where MySQL sends
   utf8mb4.
+- **Several statements in one query** (since 1.13.18) run one by one, each
+  sending its own result flagged `SERVER_MORE_RESULTS_EXISTS`, as MySQL sends
+  them; an error is the last result, and the statements after it do not run.
+  A `CREATE PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT` keeps its body's
+  `;`. Not yet: a query of several statements is accepted whether or not the
+  client set `CLIENT_MULTI_STATEMENTS`.
+- **Outer joins over the binary protocol** (since 1.13.18): a column on the
+  side of a LEFT, RIGHT or FULL JOIN that can be left without a row is
+  described as nullable, as in MySQL. Not yet: key flags (`PRI_KEY`,
+  `PART_KEY`) and `NO_DEFAULT_VALUE` differ from MySQL's in joins.
 - **Columns are named as MySQL names them** (since 1.13.17): an unaliased
   select item by its text, a string literal by its value (`SELECT 'ok'` is
   `ok`), also when the expression was resolved before the query ran:

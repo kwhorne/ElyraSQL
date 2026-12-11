@@ -6,6 +6,29 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **An outer join closed a prepared statement's connection.** A NOT NULL
+  column on the side of a LEFT, RIGHT or FULL JOIN that can be left without
+  a row kept its NOT_NULL flag, and when a row had no match, the binary
+  protocol (`COM_STMT_EXECUTE`, which `mysql_async`, sqlx, JDBC with
+  `useServerPrepStmts` and mysql-connector's prepared cursors use) refused
+  the NULL and closed the connection. Such a column is now nullable, as in
+  MySQL -- also through a derived table, and in a `UNION` whose later
+  branch has the NULL -- and a NULL is never refused at the wire.
+- **Types beside a correlated subquery.** In a select list with a
+  correlated subquery, DATE and DECIMAL columns, and the subquery's own
+  `SUM()`, `MAX(date)` or arithmetic over it, were sent as VAR_STRING and
+  text values, so a typed client failed to decode them. They now have
+  their types, as in MySQL, with or without a join.
+- **Queries of several statements.** `SET FOREIGN_KEY_CHECKS = 0; DROP
+  TABLE a, b`, as Laravel's `migrate:fresh` sends it, failed with 1064: a
+  query starting with `SET` was read as one `SET` statement, and the
+  statements after it did not run. A query of several statements also
+  answered with the first statement's result only. Each statement now runs
+  on its own and sends its result, as in MySQL, and an error ends the
+  query, the statements after it not run.
+
 ## [1.13.17] - 2026-12-01
 
 `TIMESTAMP()`, `ADDTIME()`, `SUBTIME()` and `TIMEDIFF()`; columns named and

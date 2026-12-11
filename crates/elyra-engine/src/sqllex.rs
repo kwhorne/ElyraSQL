@@ -461,6 +461,60 @@ pub fn split_top_level(sql: &str, sep: char) -> Vec<String> {
     out
 }
 
+/// The statements of a multi-statement text, split on its top-level `;`, or
+/// `None` when it holds one statement (a trailing `;` or comment is not
+/// another).
+///
+/// Each statement runs on its own, as MySQL runs them: the text passes before
+/// the parse read a statement's head, so `SET a = 0; DROP TABLE x, y` was
+/// taken as one `SET` with the assignments `a = 0; DROP TABLE x` and `y`.
+/// A text that defines a procedure, function, trigger or event is left whole:
+/// its body has `;` of its own, inside `BEGIN ... END`.
+pub fn split_statements(sql: &str) -> Option<Vec<String>> {
+    if !sql.contains(';') {
+        return None;
+    }
+    let statements: Vec<String> = split_top_level(sql, ';')
+        .into_iter()
+        .filter(|part| has_code(part))
+        .collect();
+    if statements.len() < 2 || statements.iter().any(|s| defines_routine(s)) {
+        return None;
+    }
+    Some(statements)
+}
+
+/// Whether `part` holds a statement: code that is not white space, or a
+/// version comment (`/*!40101 SET NAMES utf8 */`), which is code to MySQL.
+fn has_code(part: &str) -> bool {
+    part.contains("/*!") || code_bytes(part).any(|c| !c.byte.is_ascii_whitespace())
+}
+
+/// Whether `statement` is a `CREATE` of a procedure, function, trigger or
+/// event, whose body may hold `;`. Read from its first words, past a
+/// `DEFINER = ...` clause; `CREATE TABLE`, `VIEW` and the rest end the look.
+fn defines_routine(statement: &str) -> bool {
+    let code: String = code_bytes(statement)
+        .take(256)
+        .map(|c| (c.byte as char).to_ascii_lowercase())
+        .collect();
+    let mut words = code
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|w| !w.is_empty());
+    if words.next() != Some("create") {
+        return false;
+    }
+    for word in words.take(12) {
+        match word {
+            "procedure" | "function" | "trigger" | "event" => return true,
+            "table" | "view" | "index" | "database" | "schema" | "user" | "role" | "temporary"
+            | "unique" | "fulltext" | "spatial" | "server" | "tablespace" => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Byte offset of the first top-level code byte satisfying `want`, which is
 /// given the whole statement and the candidate's offset so it can look ahead.
 pub fn find_top_level(sql: &str, want: impl Fn(&str, CodeByte) -> bool) -> Option<usize> {
@@ -882,6 +936,41 @@ mod tests {
     #[test]
     fn mysql_version_id_is_the_reported_version() {
         assert_eq!(super::mysql_version_id(), 80012);
+    }
+
+    #[test]
+    fn splits_statements_but_not_routine_bodies() {
+        let split = |s: &str| split_statements(s);
+        assert_eq!(
+            split("SET FOREIGN_KEY_CHECKS = 0; DROP TABLE a, b"),
+            Some(vec![
+                "SET FOREIGN_KEY_CHECKS = 0".to_string(),
+                " DROP TABLE a, b".to_string()
+            ])
+        );
+        assert_eq!(split("SELECT 1;"), None);
+        assert_eq!(split("SELECT 1; -- done\n"), None);
+        assert_eq!(split("SELECT ';'"), None);
+        assert_eq!(split("SELECT 1 /* ; */"), None);
+        assert_eq!(
+            split("/*!40101 SET NAMES utf8 */; SELECT 1"),
+            Some(vec![
+                "/*!40101 SET NAMES utf8 */".to_string(),
+                " SELECT 1".to_string()
+            ])
+        );
+        assert_eq!(
+            split("CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END"),
+            None
+        );
+        assert_eq!(
+            split("CREATE DEFINER=`root`@`%` TRIGGER t BEFORE INSERT ON x FOR EACH ROW BEGIN SET @a = 1; END"),
+            None
+        );
+        assert_eq!(
+            split("CREATE TABLE event (id INT); SELECT 1").map(|v| v.len()),
+            Some(2)
+        );
     }
 
     #[test]
