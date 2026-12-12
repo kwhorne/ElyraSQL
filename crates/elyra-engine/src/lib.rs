@@ -7265,6 +7265,18 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
         Some(k) => (after[..k].trim_end(), Some(after[k..].trim())),
         None => (after, None),
     };
+    // A row alias, `SET a = 1 AS new [(x)]`, follows the assignments; it
+    // goes after the VALUES list. A top-level AS cannot be part of an
+    // assignment's value (a CAST's AS is inside its parentheses).
+    let (assigns, row_alias) = match crate::sqllex::code_bytes(assigns)
+        .find(|c| c.depth == 0 && crate::sqllex::keyword_at(assigns, c.index, "AS"))
+    {
+        Some(c) => (
+            assigns[..c.index].trim_end(),
+            Some(assigns[c.index..].trim()),
+        ),
+        None => (assigns, None),
+    };
 
     let mut cols = Vec::new();
     let mut vals = Vec::new();
@@ -7293,6 +7305,10 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
         cols.join(", "),
         vals.join(", ")
     );
+    if let Some(alias) = row_alias {
+        out.push(' ');
+        out.push_str(alias);
+    }
     if let Some(sfx) = suffix {
         out.push(' ');
         out.push_str(sfx);
@@ -7444,6 +7460,19 @@ mod insert_set_tests {
         assert_eq!(
             rewrite_insert_set("INSERT INTO t SET a = 1, b = 2").unwrap(),
             "INSERT INTO t (a, b) VALUES (1, 2)"
+        );
+    }
+
+    #[test]
+    fn row_alias_follows_the_values() {
+        assert_eq!(
+            rewrite_insert_set(
+                "INSERT INTO t SET a = CAST(1 AS CHAR), b = 2 AS new (x, y) \
+                 ON DUPLICATE KEY UPDATE b = new.y"
+            )
+            .unwrap(),
+            "INSERT INTO t (a, b) VALUES (CAST(1 AS CHAR), 2) AS new (x, y) \
+             ON DUPLICATE KEY UPDATE b = new.y"
         );
     }
 

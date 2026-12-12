@@ -284,6 +284,20 @@ pub enum Error {
     #[error("Not unique table/alias: '{0}'")]
     NotUniqueTable(String),
 
+    /// A column name that two sources in scope have, such as a bare name
+    /// in `ON DUPLICATE KEY UPDATE` beside a row alias. MySQL 1052
+    /// (`ER_NON_UNIQ_ERROR`), with its text.
+    #[error("Column '{0}' in field list is ambiguous")]
+    AmbiguousColumn(String),
+
+    /// A list of column names of another length than the columns it names,
+    /// such as `INSERT ... AS new(a)` for two columns. MySQL 1353
+    /// (`ER_VIEW_WRONG_LIST`), with its text.
+    #[error(
+        "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts"
+    )]
+    ColumnNameCount,
+
     /// An `INSERT` that leaves out a NOT NULL column with no default. MySQL
     /// 1364 (`ER_NO_DEFAULT_FOR_FIELD`), with its text.
     #[error("Field '{0}' doesn't have a default value")]
@@ -417,6 +431,8 @@ impl Error {
             Error::TableNotLocked(_) => 1100, // ER_TABLE_NOT_LOCKED
             Error::ConflictingReadLock => 1223, // ER_CANT_UPDATE_WITH_READLOCK
             Error::NotUniqueTable(_) => 1066, // ER_NONUNIQ_TABLE
+            Error::AmbiguousColumn(_) => 1052, // ER_NON_UNIQ_ERROR
+            Error::ColumnNameCount => 1353, // ER_VIEW_WRONG_LIST
             Error::UnknownCollation(_) => 1273, // ER_UNKNOWN_COLLATION
             Error::CollationCharset(_) => 1253, // ER_COLLATION_CHARSET_MISMATCH
             Error::CollationMix(..) => 1267, // ER_CANT_AGGREGATE_2COLLATIONS
@@ -462,6 +478,7 @@ impl Error {
             Error::UndeclaredVariable(_) => b"42000",
             Error::RoutineMissing(..) => b"42000",
             Error::NotUniqueTable(_) => b"42000",
+            Error::AmbiguousColumn(_) => b"23000",
             Error::CollationCharset(_) => b"42000",
             Error::MaxPreparedStmts(_) | Error::EmptyQuery => b"42000",
             _ => b"HY000",

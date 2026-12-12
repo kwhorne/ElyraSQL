@@ -19423,6 +19423,100 @@ async fn multi_statements_run_each_statement_and_answer_each() {
 }
 
 #[tokio::test]
+async fn insert_row_alias_names_the_incoming_row() {
+    // MySQL 8.0.19's `INSERT ... VALUES (...) AS new ON DUPLICATE KEY UPDATE
+    // c = new.c`, which replaces the deprecated `VALUES(c)` and is what
+    // Laravel writes for every upsert -- its database session and cache
+    // stores among them. The alias was ignored, and `new.c` an unknown
+    // column (1054), so every request with database sessions failed.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE sessions (id VARCHAR(255) PRIMARY KEY, user_id BIGINT UNSIGNED NULL, \
+         ip_address VARCHAR(45) NULL, payload LONGTEXT NOT NULL, last_activity INT NOT NULL)",
+    )
+    .await
+    .unwrap();
+    let upsert = "insert into `sessions` (`user_id`, `ip_address`, `payload`, `last_activity`, \
+                  `id`) values (null, ?, ?, ?, ?) as `excluded` on duplicate key update \
+                  `user_id` = `excluded`.`user_id`, `ip_address` = `excluded`.`ip_address`, \
+                  `payload` = `excluded`.`payload`, `last_activity` = `excluded`.`last_activity`";
+    // As in MySQL: 1 for a new row, 2 for a changed one, 0 for no change.
+    for (args, affected) in [
+        (("127.0.0.1", "p1", 100, "s1"), 1),
+        (("10.0.0.1", "p2", 200, "s1"), 2),
+        (("10.0.0.1", "p2", 200, "s1"), 0),
+    ] {
+        c.exec_drop(upsert, args).await.unwrap();
+        assert_eq!(c.affected_rows(), affected, "{args:?}");
+    }
+    let row: Option<(String, String, i64)> = c
+        .query_first("SELECT ip_address, payload, last_activity FROM sessions WHERE id = 's1'")
+        .await
+        .unwrap();
+    assert_eq!(row, Some(("10.0.0.1".into(), "p2".into(), 200)));
+
+    // Column aliases name the inserted columns, also bare; the table's own
+    // value is the table's name. `INSERT ... SET` takes the alias too.
+    c.exec_drop(
+        "INSERT INTO sessions (id, payload, last_activity) VALUES (?, ?, ?) AS n(i, pl, la) \
+         ON DUPLICATE KEY UPDATE last_activity = sessions.last_activity + n.la, \
+         payload = CONCAT(pl, '!')",
+        ("s1", "x", 1),
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO sessions SET id = 's2', payload = 'q', last_activity = 5 AS r \
+         ON DUPLICATE KEY UPDATE last_activity = r.last_activity",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(String, String, i64)> = c
+        .query("SELECT id, payload, last_activity FROM sessions ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("s1".into(), "x!".into(), 201),
+            ("s2".into(), "q".into(), 5)
+        ]
+    );
+
+    // MySQL's errors: a column the row does not have, a bare name that
+    // both the table and the row have, a wrong number of column aliases,
+    // and an alias that is the table's own name.
+    for (sql, code) in [
+        (
+            "INSERT INTO sessions (id, payload) VALUES ('s9', 'p') AS n \
+             ON DUPLICATE KEY UPDATE last_activity = n.last_activity",
+            1054,
+        ),
+        (
+            "INSERT INTO sessions (id, payload, last_activity) VALUES ('s1', 'p', 1) AS n \
+             ON DUPLICATE KEY UPDATE last_activity = n.last_activity + last_activity",
+            1052,
+        ),
+        (
+            "INSERT INTO sessions (id, payload, last_activity) VALUES ('s9', 'p', 1) AS n(a) \
+             ON DUPLICATE KEY UPDATE last_activity = a",
+            1353,
+        ),
+        (
+            "INSERT INTO sessions (id, payload, last_activity) VALUES ('s9', 'p', 1) AS sessions \
+             ON DUPLICATE KEY UPDATE last_activity = sessions.last_activity",
+            1066,
+        ),
+    ] {
+        match c.query_drop(sql).await {
+            Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, code, "{sql}: {e}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
