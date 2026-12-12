@@ -8880,6 +8880,8 @@ async fn select_inner(
             cols.push(ColumnDef {
                 name,
                 ty: match &v {
+                    // `NULL = 1` is a NULL BIGINT.
+                    Value::Null if crate::aggregate::is_predicate(&e) => ColumnType::Int,
                     Value::Null => {
                         predicate::time_arith_type(&e, &|_| None).unwrap_or(ColumnType::Text)
                     }
@@ -18803,6 +18805,8 @@ fn project_exprs(
                                 direct_column(arg).map(|i| schema.columns[i].ty.clone())
                             })
                         })
+                        // A predicate over no rows, or only NULLs, is a BIGINT.
+                        .or_else(|| crate::aggregate::is_predicate(e).then_some(ColumnType::Int))
                         .unwrap_or(ColumnType::Text),
                     true,
                     // `x COLLATE utf8mb4_bin AS k` keeps its collation, so
@@ -18877,7 +18881,9 @@ fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
 
 fn infer_val(v: &Value) -> ColumnType {
     match v {
-        Value::Bool(_) => ColumnType::Bool,
+        // A comparison, `NOT x` or `TRUE` is a BIGINT in MySQL; only a BOOL
+        // column itself (and `MIN`/`MAX` of one) is sent as a TINYINT.
+        Value::Bool(_) => ColumnType::Int,
         Value::Int(_) => ColumnType::Int,
         Value::UInt(_) => ColumnType::UInt,
         Value::Float(_) => ColumnType::Float,

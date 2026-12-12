@@ -1130,7 +1130,7 @@ impl Engine {
                 Expr::Value(V::SingleQuotedString(_)) | Expr::Value(V::DoubleQuotedString(_)) => {
                     ColumnType::Text
                 }
-                Expr::Value(V::Boolean(_)) => ColumnType::Bool,
+                Expr::Value(V::Boolean(_)) => ColumnType::Int,
                 Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => expr_type(inner, col),
                 Expr::Function(f) => {
                     match f

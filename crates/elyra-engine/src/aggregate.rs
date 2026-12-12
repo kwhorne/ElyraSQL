@@ -1231,7 +1231,7 @@ const MAX_DECIMAL_PRECISION: u8 = 65;
 /// `MEMBER OF`, `EXISTS` or `TRUE`/`FALSE`. Its value is 1, 0 or NULL, and MySQL
 /// types it as an integer: `SUM(status = 'paid')` is an exact DECIMAL and
 /// `MAX(n > 4)` a BIGINT.
-fn is_predicate(expr: &Expr) -> bool {
+pub(crate) fn is_predicate(expr: &Expr) -> bool {
     use sqlparser::ast::BinaryOperator::*;
     match expr {
         Expr::Nested(e) => is_predicate(e),
