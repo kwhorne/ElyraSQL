@@ -479,9 +479,21 @@ fn is_character_column(ty: &elyra_core::ColumnType) -> bool {
     matches!(ty, elyra_core::ColumnType::Text)
 }
 
+/// A TINYINT column, or `MIN`/`MAX` of one: an integer MySQL sends as a TINY.
+fn is_tiny(column: &elyra_core::ColumnDef) -> bool {
+    column.result_metadata.tiny_width.is_some()
+        && matches!(
+            column.ty,
+            elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
+        )
+}
+
 fn column_length(column: &elyra_core::ColumnDef) -> u32 {
     if column.result_metadata.year {
         return 4;
+    }
+    if let (true, Some(width)) = (is_tiny(column), column.result_metadata.tiny_width) {
+        return u32::from(width);
     }
     let declared = column.result_metadata.character_max_length;
     match &column.ty {
@@ -537,6 +549,8 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
         column: column.name.clone(),
         coltype: if column.result_metadata.year {
             ColumnType::MYSQL_TYPE_YEAR
+        } else if is_tiny(column) {
+            ColumnType::MYSQL_TYPE_TINY
         } else {
             column_type(&column.ty)
         },
@@ -1341,6 +1355,23 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
             _ => numeric_wire_value(v, ty)? as i64,
         };
         return rw.write_col(WireYear(year, column.result_metadata.zerofill));
+    }
+    // A TINYINT goes out one byte wide, as its TINY type says; a value the
+    // byte cannot hold is not one a TINYINT column stores.
+    if is_tiny(column) {
+        let value = match v {
+            Value::Int(i) => *i,
+            Value::UInt(u) => i64::try_from(*u).map_err(|_| incompatible_wire_value(v, ty))?,
+            _ => numeric_wire_value(v, ty)? as i64,
+        };
+        return match ty {
+            elyra_core::ColumnType::UInt => u8::try_from(value)
+                .map_err(|_| incompatible_wire_value(v, ty))
+                .and_then(|byte| rw.write_col(byte)),
+            _ => i8::try_from(value)
+                .map_err(|_| incompatible_wire_value(v, ty))
+                .and_then(|byte| rw.write_col(byte)),
+        };
     }
 
     match ty {

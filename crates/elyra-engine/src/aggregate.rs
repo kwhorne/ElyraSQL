@@ -684,6 +684,14 @@ pub fn build_plan(
                                 .is_some_and(|i| schema.columns[i].result_metadata.year)
                                 || crate::predicate::is_year_expr(arg)
                         }),
+                    // `MAX(t)` over a TINYINT is a TINYINT.
+                    tiny_width: match func {
+                        AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                            ident_index(arg, schema)
+                                .and_then(|i| schema.columns[i].result_metadata.tiny_width)
+                        }),
+                        _ => None,
+                    },
                     ..Default::default()
                 },
             });
@@ -1473,6 +1481,11 @@ fn decimal_scale_of(expr: &Expr, schema: &Schema) -> Option<u8> {
                 None if integral(e) => Some(0),
                 None => None,
             };
+            // No DECIMAL on either side: integers stay integers (`n + 0` is a
+            // BIGINT), but `n / 2` is a DECIMAL, as MySQL divides.
+            if ls.is_none() && rs.is_none() && !matches!(op, Divide) {
+                return None;
+            }
             let (ls, rs) = (scale_of(ls, left), scale_of(rs, right));
             if ls.is_none() && rs.is_none() {
                 return None;

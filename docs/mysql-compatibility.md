@@ -342,10 +342,17 @@ gaps:
   `LONGLONG` as MySQL sends them: `n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
   `BETWEEN`, `IN`, `LIKE`, `EXISTS`, and `COALESCE`/`IF` over a BOOL, also
   over no rows and `NULL = 1`. A BOOL column itself, and `MIN`/`MAX` of one,
-  stays a `TINY`. Not yet: a `TINYINT(1)` column is a `LONGLONG` where MySQL
-  sends `TINY`; a scalar subquery of a BOOL column, `(SELECT b FROM t)`, is a
-  `LONGLONG` where MySQL sends `TINY`; a predicate under `GROUP BY` or
-  `DISTINCT` is a `LONGLONG` where MySQL sends `LONG`.
+  stays a `TINY`. Not yet: a scalar subquery of a BOOL or TINYINT column,
+  `(SELECT b FROM t)`, is a `LONGLONG` where MySQL sends `TINY`; a predicate
+  under `GROUP BY` or `DISTINCT` is a `LONGLONG` where MySQL sends `LONG`.
+- **TINYINT columns** (since 1.13.22) are sent as `TINY`, one byte wide over
+  the binary protocol, as MySQL sends them: `TINYINT(1)` (Laravel's boolean)
+  with length 1, `TINYINT` with 4 and `TINYINT UNSIGNED` with 3 and the
+  UNSIGNED flag. So is `MIN`/`MAX` of one, and the column through a derived
+  table, a view, a join and a `UNION` of TINYINTs; arithmetic over one,
+  `COALESCE` and `IF` are BIGINTs, as in MySQL. They are still stored as
+  64-bit integers. Not yet: `SMALLINT`, `MEDIUMINT` and `INT` are sent as
+  `LONGLONG`, where MySQL sends `SHORT`, `INT24` and `LONG`.
 - **`UNION`, `INTERSECT` and `EXCEPT` column types** (since 1.13.21) are
   aggregated from every branch as MySQL aggregates them, and every value is
   converted to them: a BOOL and an integer are a BIGINT, a signed and an

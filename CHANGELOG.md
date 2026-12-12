@@ -6,6 +6,18 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **TINYINT columns are sent as TINY.** A `TINYINT(1)` -- Laravel's
+  boolean column -- a `TINYINT` and a `TINYINT UNSIGNED` went out as
+  `LONGLONG`; MySQL describes each as a `TINY` and sends it one byte wide
+  over the binary protocol, and so does ElyraSQL now, with MySQL's lengths
+  (1, 4, 3) and the UNSIGNED flag. `MIN`/`MAX` of one, and the column through
+  a derived table, a view, a join or a `UNION` of TINYINTs, stays a TINY.
+- **Integer arithmetic in a grouped query is a BIGINT.** `n + 0`, `n * 2`
+  or `n - 1` in a query with `GROUP BY` went out as a DECIMAL; it is a
+  BIGINT, as in MySQL. `n / 2` stays a DECIMAL.
+
 ## [1.13.21] - 2026-12-12
 
 Comparisons sent as BIGINTs, and `UNION` columns typed from every branch.
