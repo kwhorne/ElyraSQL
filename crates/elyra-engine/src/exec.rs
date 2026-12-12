@@ -6160,7 +6160,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         matches!(source.body.as_ref(), SetExpr::Values(values)
             if values.rows.iter().all(|row| row.is_empty()))
     });
-    let target: Vec<usize> = if ins.columns.is_empty() && only_empty_rows {
+    let target_columns: Vec<usize> = if ins.columns.is_empty() && only_empty_rows {
         Vec::new()
     } else if ins.columns.is_empty() {
         (0..def.schema.columns.len()).collect()
@@ -6181,6 +6181,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             })
             .collect::<Result<_>>()?
     };
+    let target = target_columns.clone();
 
     let source = ins
         .source
@@ -6233,7 +6234,16 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             let qualifier = canonical_relation_qualifier(db, Some(&ins.table_name), &target);
             let validation_schema = qualify_relation_schema(def.schema.clone(), &qualifier);
             let ctes = std::collections::HashMap::new();
+            let row_alias = insert_row_alias(&ins, &def.schema, &target_columns, &target.value)?;
             for a in assigns {
+                let value = match &row_alias {
+                    Some(alias) => alias.as_values(&a.value, &def.schema)?,
+                    None => a.value.clone(),
+                };
+                let a = &Assignment {
+                    target: a.target.clone(),
+                    value,
+                };
                 validate_expression_column_references(
                     db,
                     &a.value,
@@ -6999,6 +7009,127 @@ async fn replace_conflicts(
         removed,
         affected,
     })
+}
+
+/// MySQL 8.0.19's row alias, `INSERT ... VALUES (...) AS new [(c1, ...)]`:
+/// the name the incoming row has in `ON DUPLICATE KEY UPDATE`, and the names
+/// of its columns -- the inserted columns, under the given names or their
+/// own. It replaces `VALUES(col)`, deprecated since 8.0.20,
+/// and is what Laravel writes for every upsert on MySQL; it was ignored, and
+/// `new.col` an unknown column.
+struct RowAlias {
+    alias: String,
+    /// (name in the update, the table's column it stands for).
+    columns: Vec<(String, String)>,
+    /// Column aliases were given: they are names in the update by
+    /// themselves too (`AS new(m, n) ... UPDATE c = m + n`).
+    bare: bool,
+}
+
+impl RowAlias {
+    /// `expr` with each reference to the incoming row as `VALUES(col)`.
+    /// As in MySQL, `alias.col` must name one of the row's columns (1054),
+    /// and without column aliases a bare column name is ambiguous between
+    /// the table and the row (1052).
+    fn as_values(&self, expr: &Expr, table: &Schema) -> Result<Expr> {
+        let error = std::cell::RefCell::new(None);
+        let values = |name: &str| -> Option<Expr> {
+            self.columns
+                .iter()
+                .find(|(alias, _)| predicate::identifier_eq(alias, name))
+                .map(|(_, column)| {
+                    crate::sessfn::call_expr(
+                        "values",
+                        vec![Expr::Identifier(sqlparser::ast::Ident::new(column))],
+                    )
+                })
+        };
+        let mapped = map_expr(expr, &|e| match e {
+            Expr::CompoundIdentifier(parts)
+                if parts.len() == 2 && predicate::identifier_eq(&parts[0].value, &self.alias) =>
+            {
+                let found = values(&parts[1].value);
+                if found.is_none() {
+                    error
+                        .borrow_mut()
+                        .get_or_insert(Error::UnknownColumn(format!(
+                            "{}.{}",
+                            parts[0].value, parts[1].value
+                        )));
+                }
+                found
+            }
+            Expr::Identifier(name) if self.bare => values(&name.value),
+            Expr::Identifier(name)
+                if table
+                    .columns
+                    .iter()
+                    .any(|c| predicate::identifier_eq(&c.name, &name.value)) =>
+            {
+                error
+                    .borrow_mut()
+                    .get_or_insert(Error::AmbiguousColumn(name.value.clone()));
+                None
+            }
+            _ => None,
+        });
+        match error.into_inner() {
+            Some(e) => Err(e),
+            None => Ok(mapped),
+        }
+    }
+}
+
+/// The row alias of `ins`, if it has one; `target` is the schema index of
+/// each inserted column, and `table` the name or alias of the table.
+fn insert_row_alias(
+    ins: &Insert,
+    schema: &Schema,
+    target: &[usize],
+    table: &str,
+) -> Result<Option<RowAlias>> {
+    let Some(aliases) = &ins.insert_alias else {
+        return Ok(None);
+    };
+    let alias = aliases
+        .row_alias
+        .0
+        .last()
+        .map(|i| i.value.clone())
+        .unwrap_or_default();
+    if predicate::identifier_eq(&alias, table) {
+        return Err(Error::NotUniqueTable(alias));
+    }
+    // The parser gives an empty list for `AS alias` with no column names.
+    let names = aliases.col_aliases.as_deref().filter(|n| !n.is_empty());
+    let columns = match names {
+        Some(names) => {
+            if names.len() != target.len() {
+                return Err(Error::ColumnNameCount);
+            }
+            names
+                .iter()
+                .zip(target)
+                .map(|(name, &i)| (name.value.clone(), schema.columns[i].name.clone()))
+                .collect()
+        }
+        // The row has the inserted columns only, as in MySQL: after
+        // `(id, v) VALUES (...) AS new`, `new.w` is an unknown column.
+        None => target
+            .iter()
+            .map(|&i| {
+                (
+                    schema.columns[i].name.clone(),
+                    schema.columns[i].name.clone(),
+                )
+            })
+            .collect(),
+    };
+    Ok(Some(RowAlias {
+        alias,
+        columns,
+        bare: names.is_some(),
+    }))
 }
 
 /// Replace `VALUES(col)` references (MySQL ON DUPLICATE KEY UPDATE) with the

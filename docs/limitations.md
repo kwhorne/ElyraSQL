@@ -57,7 +57,7 @@ judge fit before deploying.
   binding them as a list is also one query instead of one per row.
 - `INSERT ... SET col = val, ...` (MySQL shorthand) is supported — it is
   rewritten to `INSERT ... (cols) VALUES (...)` before parsing, including
-  `ON DUPLICATE KEY UPDATE`.
+  `ON DUPLICATE KEY UPDATE` and a row alias (`SET a = 1 AS new`).
 - Comma-style multi-table `UPDATE t1, t2 SET ... WHERE ...` is supported — it is
   rewritten to `UPDATE t1 CROSS JOIN t2 SET ... WHERE ...` (the WHERE supplies
   the join condition) before parsing.

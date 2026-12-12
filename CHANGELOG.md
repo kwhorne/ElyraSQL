@@ -6,6 +6,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **The row alias of `INSERT ... ON DUPLICATE KEY UPDATE`.** MySQL 8.0.19's
+  `INSERT INTO t (a, b) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE
+  b = new.b`, which replaces `VALUES(b)` (deprecated since 8.0.20), was
+  refused with 1054 (`unknown column: new.b`). Laravel writes it for every
+  upsert on a MySQL connection, its database session and cache stores
+  among them, so with `SESSION_DRIVER=database` every request failed. The
+  alias now names the inserted row, as in MySQL: `new.col` is the value
+  that would have been inserted, column aliases (`AS new(x, y)`) name the
+  inserted columns and can stand alone, and `INSERT ... SET` takes the
+  alias too. MySQL's errors come with it: 1054 for a column the row does
+  not have (only the inserted columns are in it), 1052 for a bare name the
+  table and the row both have, 1353 for a wrong number of column aliases,
+  1066 for an alias that is the table's name.
+
 ## [1.13.18] - 2026-12-12
 
 Prepared statements over outer joins and beside correlated subqueries, and

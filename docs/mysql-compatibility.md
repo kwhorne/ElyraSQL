@@ -328,6 +328,11 @@ gaps:
   MySQL describes as utf8mb4 text without the flag. Not yet: a view's or
   derived table's date column keeps the binary charset, where MySQL sends
   utf8mb4.
+- **The row alias of an upsert** (since 1.13.19): `INSERT ... VALUES (...)
+  AS new [(c1, ...)] ON DUPLICATE KEY UPDATE c = new.c`, as MySQL 8.0.19 has
+  it, besides `VALUES(c)`. The row has the inserted columns, under the
+  column aliases if given. Not yet: the 1054 message is Elyra's
+  (`unknown column: new.x`), not MySQL's wording.
 - **Several statements in one query** (since 1.13.18) run one by one, each
   sending its own result flagged `SERVER_MORE_RESULTS_EXISTS`, as MySQL sends
   them; an error is the last result, and the statements after it do not run.
