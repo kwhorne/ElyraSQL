@@ -6,6 +6,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.22] - 2026-12-12
+
+TINYINT columns sent as TINY, and integer arithmetic in a grouped query as
+BIGINT.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A `TINYINT` column, `TINYINT(1)` included, is described as `TINY` and sent
+  one byte wide over the binary protocol, not as `LONGLONG`. Drivers that
+  decode an integer see no difference; a client that matched on the
+  LONGLONG type code, or read a fixed 8-byte value, should accept TINY, as
+  against MySQL.
+- `n + 0`, `n * 2` or `n - 1` in a query with `GROUP BY` is described as a
+  BIGINT, not a DECIMAL. A client that decoded it as a decimal string should
+  decode the integer.
+
 ### Fixed
 
 - **TINYINT columns are sent as TINY.** A `TINYINT(1)` -- Laravel's
