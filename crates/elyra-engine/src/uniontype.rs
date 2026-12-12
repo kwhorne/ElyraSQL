@@ -147,10 +147,11 @@ fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultCol
         metadata.unique_key &= other.unique_key;
         metadata.auto_increment &= other.auto_increment;
         metadata.hybrid |= other.hybrid;
-        // A TINYINT only when every branch's column is one.
-        metadata.tiny_width = metadata
-            .tiny_width
-            .zip(other.tiny_width)
+        // An INT and a SMALLINT are an INT, as MySQL widens them; with a
+        // BIGINT, a BIGINT.
+        metadata.declared_int = metadata
+            .declared_int
+            .zip(other.declared_int)
             .map(|(a, b)| a.max(b));
     }
     metadata

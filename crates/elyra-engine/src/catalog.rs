@@ -177,7 +177,7 @@ impl TableDef {
                 year: false,
                 zerofill: false,
                 hybrid: false,
-                tiny_width: None,
+                declared_int: None,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {
@@ -516,30 +516,37 @@ pub struct ColumnDeclaration {
 }
 
 impl ColumnDeclaration {
-    /// The display width of a TINYINT column stored as an integer: the `1` of
-    /// `tinyint(1)`, 4 for a plain `tinyint` and 3 for `tinyint unsigned`.
-    /// `None` for any other column, and for a BOOL, which has its own type.
-    pub fn tiny_width(&self, ty: &elyra_core::ColumnType) -> Option<u8> {
-        if self.data_type != "tinyint"
-            || !matches!(
-                ty,
-                elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
-            )
-        {
+    /// The narrower-than-BIGINT integer type of a column stored as an
+    /// integer, and its display width as MySQL reports it: the `1` of
+    /// `tinyint(1)`, else 4 for a `tinyint`, 6 for a `smallint`, 9 for a
+    /// `mediumint` and 11 for an `int`, one less unsigned. `None` for a
+    /// BIGINT, any other column, and a BOOL, which has its own type.
+    pub fn declared_int(&self, ty: &elyra_core::ColumnType) -> Option<elyra_core::DeclaredInt> {
+        use elyra_core::IntKind;
+        if !matches!(
+            ty,
+            elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
+        ) {
             return None;
         }
+        let (kind, signed_width) = match self.data_type.as_str() {
+            "tinyint" => (IntKind::Tiny, 4),
+            "smallint" => (IntKind::Short, 6),
+            "mediumint" => (IntKind::Medium, 9),
+            "int" => (IntKind::Long, 11),
+            _ => return None,
+        };
+        let unsigned = self.column_type.contains("unsigned");
         let declared = self
             .column_type
-            .strip_prefix("tinyint(")
+            .strip_prefix(self.data_type.as_str())
+            .and_then(|rest| rest.strip_prefix('('))
             .and_then(|rest| rest.split_once(')'))
             .and_then(|(width, _)| width.parse().ok());
-        Some(
-            declared.unwrap_or(if self.column_type.contains("unsigned") {
-                3
-            } else {
-                4
-            }),
-        )
+        Some(elyra_core::DeclaredInt {
+            kind,
+            width: declared.unwrap_or(signed_width - u8::from(unsigned)),
+        })
     }
 
     /// The fractional-second digits of a DATETIME, TIMESTAMP or TIME column:
@@ -928,7 +935,7 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             column.result_metadata.fractional_digits = declaration.fractional_digits(time_marked);
             column.result_metadata.year = declaration.data_type == "year";
             column.result_metadata.zerofill = column.result_metadata.year;
-            column.result_metadata.tiny_width = declaration.tiny_width(&column.ty);
+            column.result_metadata.declared_int = declaration.declared_int(&column.ty);
         }
     }
     if db.schema_cache_ok() {
