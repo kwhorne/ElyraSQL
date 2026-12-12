@@ -36,6 +36,7 @@ mod rowdec;
 mod schemacache;
 mod sessfn;
 mod temporal;
+mod uniontype;
 pub use sessfn::Identity;
 mod session;
 mod sort;

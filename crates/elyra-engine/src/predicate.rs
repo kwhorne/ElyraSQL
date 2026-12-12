@@ -1348,7 +1348,7 @@ pub(crate) fn wall_micros() -> i64 {
 
 /// Fallback for a now-family call the pre-pass did not reach (rare): the live
 /// clock. Normal execution substitutes these before evaluation.
-fn now_micros() -> i64 {
+pub(crate) fn now_micros() -> i64 {
     wall_micros()
 }
 

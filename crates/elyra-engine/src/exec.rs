@@ -22288,14 +22288,16 @@ async fn static_set_schema(
             .map(|(output, _)| output),
         SetExpr::Query(query) => Box::pin(static_query_schema_scoped(db, query, outer, ctes)).await,
         SetExpr::SetOperation { left, right, .. } => {
-            let left = Box::pin(static_set_schema(db, left, outer, ctes)).await?;
-            let right = Box::pin(static_set_schema(db, right, outer, ctes)).await?;
-            if left.columns.len() != right.columns.len() {
-                return Err(Error::Query(
-                    "set-operation arms have different column counts".into(),
-                ));
+            let left_schema = Box::pin(static_set_schema(db, left, outer, ctes)).await?;
+            let right_schema = Box::pin(static_set_schema(db, right, outer, ctes)).await?;
+            if left_schema.columns.len() != right_schema.columns.len() {
+                return Err(Error::IntoColumnCount);
             }
-            Ok(left)
+            // The types every arm aggregates to, as the result has them.
+            Ok(crate::uniontype::set_operation_schema(&[
+                (&left_schema, crate::uniontype::null_literal_columns(left)),
+                (&right_schema, crate::uniontype::null_literal_columns(right)),
+            ]))
         }
         SetExpr::Values(_) | SetExpr::Table(_) => Err(Error::Unsupported(
             "query form is not supported by execution".into(),
@@ -24596,27 +24598,24 @@ async fn execute_set_query(
     // Neither is a real limit on the work -- the branches are independent.
     if matches!(op, SetOperator::Union) {
         let branches = flatten_union_chain(query.body.as_ref(), set_quantifier);
-        let (first_schema, first_rows) =
-            run_subquery_schema(db, vindex, &branch_query(branches[0])).await?;
-        schema = first_schema;
+        let mut results = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            results.push(run_subquery_schema(db, vindex, &branch_query(branch)).await?);
+        }
+        schema = set_operation_result(&branches, &mut results)?;
 
         if all {
-            out = first_rows;
-            for branch in &branches[1..] {
-                out.extend(run_subquery(db, vindex, &branch_query(branch)).await?);
+            for (_, rows) in results {
+                out.extend(rows);
             }
         } else {
-            // One dedup across every branch. Equivalent to the nested pairwise
-            // form: set union is associative, and every branch here shares the
-            // same quantifier.
+            // One dedup across every branch, of values already converted to
+            // the result's types: `1 UNION '1'` is one row. Equivalent to the
+            // nested pairwise form: set union is associative, and every branch
+            // here shares the same quantifier.
             let mut seen = std::collections::HashSet::new();
-            for r in first_rows {
-                if seen.insert(key(&r)) {
-                    out.push(r);
-                }
-            }
-            for branch in &branches[1..] {
-                for r in run_subquery(db, vindex, &branch_query(branch)).await? {
+            for (_, rows) in results {
+                for r in rows {
                     if seen.insert(key(&r)) {
                         out.push(r);
                     }
@@ -24627,10 +24626,13 @@ async fn execute_set_query(
         // INTERSECT and EXCEPT stay pairwise and recursive. Neither is
         // associative the way UNION is -- `A EXCEPT B EXCEPT C` is not a
         // three-way operation -- so flattening them would change results.
-        let (pair_schema, mut left_rows) =
-            run_subquery_schema(db, vindex, &branch_query(left)).await?;
-        let right_rows = run_subquery(db, vindex, &branch_query(right)).await?;
-        schema = pair_schema;
+        let mut results = vec![
+            run_subquery_schema(db, vindex, &branch_query(left)).await?,
+            run_subquery_schema(db, vindex, &branch_query(right)).await?,
+        ];
+        schema = set_operation_result(&[left.as_ref(), right.as_ref()], &mut results)?;
+        let right_rows = results.pop().map(|(_, rows)| rows).unwrap_or_default();
+        let mut left_rows = results.pop().map(|(_, rows)| rows).unwrap_or_default();
         match op {
             SetOperator::Union => unreachable!("handled above"),
             SetOperator::Intersect => {
@@ -24677,9 +24679,8 @@ async fn execute_set_query(
         None => None,
     };
     apply_offset_limit(&mut out, offset, limit);
-    // The columns are the first branch's, but any branch can put a NULL in
-    // one that is NOT NULL there; such a column is nullable, as MySQL
-    // describes it.
+    // Any branch can put a NULL in a column NOT NULL in every branch's
+    // description; such a column is nullable, as MySQL describes it.
     let mut schema = schema;
     for (i, column) in schema.columns.iter_mut().enumerate() {
         if !column.nullable && out.iter().any(|row| row.get(i).is_some_and(Value::is_null)) {
@@ -24687,6 +24688,33 @@ async fn execute_set_query(
         }
     }
     Ok(QueryResult::Rows(RowStream::literal(schema, out)))
+}
+
+/// The columns of a set operation over `branches`, whose results are
+/// `results`, with every branch's values converted to their types, as MySQL
+/// aggregates them. Branches selecting different numbers of columns are
+/// MySQL's 1222.
+fn set_operation_result(
+    branches: &[&SetExpr],
+    results: &mut [(Schema, Vec<Vec<Value>>)],
+) -> Result<Schema> {
+    let width = results[0].0.columns.len();
+    if results
+        .iter()
+        .any(|(schema, _)| schema.columns.len() != width)
+    {
+        return Err(Error::IntoColumnCount);
+    }
+    let described: Vec<(&Schema, Vec<bool>)> = results
+        .iter()
+        .zip(branches)
+        .map(|((schema, _), branch)| (schema, crate::uniontype::null_literal_columns(branch)))
+        .collect();
+    let schema = crate::uniontype::set_operation_schema(&described);
+    for (branch_schema, rows) in results.iter_mut() {
+        crate::uniontype::convert_rows(rows, branch_schema, &schema);
+    }
+    Ok(schema)
 }
 
 /// Execute a subquery and return both its schema and rows (for derived tables).
