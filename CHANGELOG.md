@@ -6,6 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.23] - 2026-12-12
+
+SMALLINT, MEDIUMINT and INT columns sent as SHORT, INT24 and LONG.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A `SMALLINT`, `MEDIUMINT` or `INT` column -- an `id` from Laravel's
+  `increments()`, an `integer()` -- is described as `SHORT`, `INT24` or
+  `LONG` with MySQL's length (6, 9, 11; one less unsigned), and sent two,
+  four or four bytes wide over the binary protocol, not as an eight-byte
+  `LONGLONG`. Drivers that decode an integer (mysql_async, mysqlnd/PDO,
+  mysql2, Connector/J, Go's driver) see no difference. A client that matched
+  on the LONGLONG type code, or read a fixed eight bytes from a binary row,
+  should follow the column's type, as against MySQL.
+- A `UNION` of a TINYINT and an INT is described as the INT (`LONG`), not
+  `LONGLONG`.
+
 ### Fixed
 
 - **SMALLINT, MEDIUMINT and INT columns are sent as SHORT, INT24 and LONG.**
