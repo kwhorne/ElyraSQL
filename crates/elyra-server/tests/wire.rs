@@ -19861,6 +19861,86 @@ async fn union_columns_take_the_type_every_branch_aggregates_to() {
 }
 
 #[tokio::test]
+async fn tinyint_columns_are_sent_as_tiny() {
+    // A TINYINT, and a TINYINT(1) above all -- Laravel's boolean column --
+    // went out as a LONGLONG: it is stored as a 64-bit integer, as every
+    // integer is. MySQL describes it as a TINY and sends it one byte wide.
+    // Types and values as MySQL 8.4 sends them.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_ti (id INT PRIMARY KEY, t1 TINYINT(1), t4 TINYINT, \
+         tu TINYINT UNSIGNED, n INT)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO zz_ti VALUES (1, 1, -128, 255, 5), (2, 5, 127, 0, 6)")
+        .await
+        .unwrap();
+
+    let sql = "SELECT t1, t4, tu, MAX(t1), MIN(t4), t1 + 0, COALESCE(t1, 0) FROM zz_ti \
+               WHERE id = 1 GROUP BY t1, t4, tu";
+    let expected = [
+        (T::MYSQL_TYPE_TINY, false, 1),
+        (T::MYSQL_TYPE_TINY, false, 4),
+        (T::MYSQL_TYPE_TINY, true, 3),
+        (T::MYSQL_TYPE_TINY, false, 1),
+        (T::MYSQL_TYPE_TINY, false, 4),
+        (T::MYSQL_TYPE_LONGLONG, false, 20),
+        (T::MYSQL_TYPE_LONGLONG, false, 20),
+    ];
+    let described = |row: &mysql_async::Row| -> Vec<(T, bool, u32)> {
+        row.columns_ref()
+            .iter()
+            .map(|c| {
+                (
+                    c.column_type(),
+                    c.flags().contains(MySqlColumnFlags::UNSIGNED_FLAG),
+                    c.column_length(),
+                )
+            })
+            .collect()
+    };
+    let text: mysql_async::Row = c.query_first(sql).await.unwrap().unwrap();
+    assert_eq!(described(&text), expected);
+    let binary: mysql_async::Row = c.exec_first(sql, ()).await.unwrap().unwrap();
+    assert_eq!(described(&binary), expected);
+    // One byte wide over the binary protocol, the extremes included.
+    let values: (i8, i8, u8, i8, i8, i64, i64) = mysql_async::from_row(binary);
+    assert_eq!(values, (1, -128, 255, 1, -128, 1, 1));
+    let values: Vec<(i8, i8, u8)> = c
+        .exec("SELECT t1, t4, tu FROM zz_ti ORDER BY id", ())
+        .await
+        .unwrap();
+    assert_eq!(values, [(1, -128, 255), (5, 127, 0)]);
+
+    // Through a derived table, a view and a UNION of TINYINTs it stays one;
+    // a UNION with an INT is the INT.
+    c.query_drop("CREATE VIEW zz_tiv AS SELECT t1 FROM zz_ti")
+        .await
+        .unwrap();
+    for (sql, ty) in [
+        (
+            "SELECT t1 FROM (SELECT t1 FROM zz_ti) AS d",
+            T::MYSQL_TYPE_TINY,
+        ),
+        ("SELECT t1 FROM zz_tiv", T::MYSQL_TYPE_TINY),
+        (
+            "SELECT t1 FROM zz_ti UNION ALL SELECT t4 FROM zz_ti",
+            T::MYSQL_TYPE_TINY,
+        ),
+        (
+            "SELECT t1 FROM zz_ti UNION ALL SELECT n FROM zz_ti",
+            T::MYSQL_TYPE_LONGLONG,
+        ),
+    ] {
+        let rows: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+        assert_eq!(rows[0].columns_ref()[0].column_type(), ty, "{sql}");
+    }
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

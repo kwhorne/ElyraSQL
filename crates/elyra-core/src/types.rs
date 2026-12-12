@@ -169,6 +169,11 @@ pub struct ResultColumnMetadata {
     /// `GREATEST` or `LEAST`, which MySQL describes as text: in utf8mb4,
     /// without the BINARY flag every other DATE, DATETIME and TIME has.
     pub hybrid: bool,
+    /// A TINYINT column, and `MIN`/`MAX` of one: its display width, the `1`
+    /// of `TINYINT(1)` (4 for a plain TINYINT, 3 unsigned). It is stored as a
+    /// 64-bit integer, as every integer is, but MySQL describes it as a
+    /// `TINY` and sends it one byte wide over the binary protocol.
+    pub tiny_width: Option<u8>,
 }
 
 impl ColumnDef {
@@ -304,6 +309,7 @@ mod schema_metadata_tests {
                     year: false,
                     zerofill: false,
                     hybrid: false,
+                    tiny_width: None,
                 };
                 column
             })

@@ -177,6 +177,7 @@ impl TableDef {
                 year: false,
                 zerofill: false,
                 hybrid: false,
+                tiny_width: None,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {
@@ -515,6 +516,32 @@ pub struct ColumnDeclaration {
 }
 
 impl ColumnDeclaration {
+    /// The display width of a TINYINT column stored as an integer: the `1` of
+    /// `tinyint(1)`, 4 for a plain `tinyint` and 3 for `tinyint unsigned`.
+    /// `None` for any other column, and for a BOOL, which has its own type.
+    pub fn tiny_width(&self, ty: &elyra_core::ColumnType) -> Option<u8> {
+        if self.data_type != "tinyint"
+            || !matches!(
+                ty,
+                elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
+            )
+        {
+            return None;
+        }
+        let declared = self
+            .column_type
+            .strip_prefix("tinyint(")
+            .and_then(|rest| rest.split_once(')'))
+            .and_then(|(width, _)| width.parse().ok());
+        Some(
+            declared.unwrap_or(if self.column_type.contains("unsigned") {
+                3
+            } else {
+                4
+            }),
+        )
+    }
+
     /// The fractional-second digits of a DATETIME, TIMESTAMP or TIME column:
     /// `n` of `datetime(n)`, 0 without one. `None` for any other type.
     /// `time_marked`: the table has [`coldecl_time_key`].
@@ -901,6 +928,7 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             column.result_metadata.fractional_digits = declaration.fractional_digits(time_marked);
             column.result_metadata.year = declaration.data_type == "year";
             column.result_metadata.zerofill = column.result_metadata.year;
+            column.result_metadata.tiny_width = declaration.tiny_width(&column.ty);
         }
     }
     if db.schema_cache_ok() {
