@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.19] - 2026-12-12
+
+The row alias of `INSERT ... ON DUPLICATE KEY UPDATE`, as Laravel writes
+every upsert.
+
 ### Fixed
 
 - **The row alias of `INSERT ... ON DUPLICATE KEY UPDATE`.** MySQL 8.0.19's
@@ -21,6 +26,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
   not have (only the inserted columns are in it), 1052 for a bare name the
   table and the row both have, 1353 for a wrong number of column aliases,
   1066 for an alias that is the table's name.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A row alias was ignored before: an upsert that used it failed, and one
+  that had it without using it ran as if it were not there. Such an upsert
+  is now checked as MySQL checks it: a bare column name in the update
+  (`AS new ON DUPLICATE KEY UPDATE v = v + 1`) is ambiguous (1052) --
+  qualify it with the table's name -- and an alias that is the table's own
+  name is refused (1066).
 
 ## [1.13.18] - 2026-12-12
 
