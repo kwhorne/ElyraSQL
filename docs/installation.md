@@ -17,6 +17,15 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.18"
+
+    No change to the database file; a 1.13.17 database opens in 1.13.18
+    unchanged, and no configuration changes. Prepared statements over an
+    outer join no longer close the connection, columns beside a correlated
+    subquery keep their DATE and DECIMAL types, and a query of several
+    statements runs each and sends a result for each, as in MySQL. See the
+    changelog.
+
 !!! note "Upgrading to 1.13.17"
 
     No change to the database file; a 1.13.16 database opens in 1.13.17
@@ -1050,8 +1059,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.17   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.17
+docker pull ghcr.io/kwhorne/elyrasql:1.13.18   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.18
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.18] - 2026-12-12
+
+Prepared statements over outer joins and beside correlated subqueries, and
+queries of several statements, as MySQL answers them.
+
 ### Fixed
 
 - **An outer join closed a prepared statement's connection.** A NOT NULL
@@ -28,6 +33,26 @@ All notable changes to ElyraSQL are documented here. The format is based on
   answered with the first statement's result only. Each statement now runs
   on its own and sends its result, as in MySQL, and an error ends the
   query, the statements after it not run.
+
+### Security
+
+- **serde_json 1.0.157**, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659 (1.0.154 before). The JSON column type and functions
+  have their own parser; serde_json reads the requests of `elyrasql mcp`
+  and the answers of an embedding provider, where a deeply nested message
+  could overflow the stack.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A column from the side of an outer join that can be left without a row is
+  described as nullable, as in MySQL; it was NOT NULL. A client that reads
+  the flag to choose a non-optional type now gets an optional one, as
+  against MySQL.
+- A query of several statements now sends a result for each statement, and
+  stops at the first error. A client that read only the first result and
+  ignored the rest should read them all, or send the statements one by one,
+  as MySQL requires too.
 
 ## [1.13.17] - 2026-12-01
 
