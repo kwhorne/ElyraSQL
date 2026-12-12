@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.20] - 2026-12-12
+
+`RETURNING` refused as MySQL refuses it, aggregates inside `IS NULL`, and
+MySQL's types for expressions over aggregates.
+
 ### Fixed
 
 - **`INSERT ... RETURNING` was ignored.** MySQL has no `RETURNING` on
@@ -32,6 +37,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
   UNSIGNED operand is `bigint unsigned`, as are `ABS(u)` and `u DIV 2`,
   and a common type of UNSIGNED and signed integers (`COALESCE`, `IF`,
   `GREATEST`, `CASE`) is a `decimal(20,0)`.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `INSERT`, `REPLACE`, `UPDATE` and `DELETE ... RETURNING` now fail with
+  1064 and write nothing; they wrote the row and returned none before. A
+  client that sent one should drop the clause and read the id from the OK
+  packet (`LAST_INSERT_ID()`), as against MySQL.
+- An expression over aggregates may be described with another type than
+  before: `COALESCE(MAX(n), 0)` as a BIGINT, not a VAR_STRING;
+  `COALESCE(MAX(x), 0)` over a DOUBLE as a DOUBLE; `MAX(u) + 1` over a
+  BIGINT UNSIGNED as a BIGINT UNSIGNED, not a DOUBLE. These are MySQL's
+  types. A client that decoded the old type as a string should decode the
+  number.
+- A view's computed column over a BIGINT UNSIGNED shows MySQL's type in
+  `information_schema.COLUMNS` and `SHOW COLUMNS`: `bigint unsigned` for
+  `u + 1`, `decimal(20,0)` for `COALESCE(u, 0)`.
 
 ## [1.13.19] - 2026-12-12
 
