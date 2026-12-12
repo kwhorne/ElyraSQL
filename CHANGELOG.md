@@ -14,6 +14,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
   ElyraSQL now, over the text and the binary protocol. `NULL = 1` and a
   predicate over no rows were a `VAR_STRING` and are a `LONGLONG` too. A BOOL
   column itself, and `MIN`/`MAX` of one, stays a `TINY`, as in MySQL.
+- **`UNION` gave wrong values and closed the connection.** A `UNION`,
+  `INTERSECT` or `EXCEPT` took its column types from its first branch and
+  kept the other branches' values as they were. `SELECT b FROM t UNION ALL
+  SELECT 7` over a BOOL returned 1 for the 7, and `SELECT 1 UNION ALL SELECT
+  'abc'`, a number column with a text, DATE or DATETIME mixed in, closed the
+  connection. The column types are now aggregated from every branch as MySQL
+  aggregates them, and the values converted to them: `n UNION 'x'` is text,
+  an INT and a DECIMAL(10,2) a DECIMAL with `5.00`, a DATE and a DATETIME a
+  DATETIME, and `SELECT NULL UNION SELECT 5` a BIGINT. Branches of different
+  widths are MySQL's 1222 instead of 1105.
 
 ## [1.13.20] - 2026-12-12
 

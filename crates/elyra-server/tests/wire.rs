@@ -19745,6 +19745,122 @@ async fn comparisons_are_bigints_and_a_bool_column_a_tinyint() {
 }
 
 #[tokio::test]
+async fn union_columns_take_the_type_every_branch_aggregates_to() {
+    // A UNION took its column types from its first branch and kept every
+    // other branch's values as they were: 7 under a BOOL came back as 1, and
+    // a string under an integer was a value the wire could not encode, so the
+    // connection was closed. Types and values as MySQL 8.4 sends them.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_u (id INT PRIMARY KEY, b BOOL, n INT, u BIGINT UNSIGNED, \
+         d DECIMAL(10,2), f DOUBLE, dt DATE, dtm DATETIME)",
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO zz_u VALUES (1, 1, 5, 18446744073709551615, 1.50, 2.5, \
+         '2024-01-15', '2024-01-15 10:30:00')",
+    )
+    .await
+    .unwrap();
+
+    let cases: [(&str, T, &[Option<&str>]); 10] = [
+        (
+            "SELECT b FROM zz_u UNION ALL SELECT 7",
+            T::MYSQL_TYPE_LONGLONG,
+            &[Some("1"), Some("7")],
+        ),
+        (
+            "SELECT n FROM zz_u UNION ALL SELECT 'x'",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("5"), Some("x")],
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT 'abc'",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("1"), Some("abc")],
+        ),
+        (
+            "SELECT n FROM zz_u UNION ALL SELECT u FROM zz_u",
+            T::MYSQL_TYPE_NEWDECIMAL,
+            &[Some("5"), Some("18446744073709551615")],
+        ),
+        (
+            "SELECT n FROM zz_u UNION ALL SELECT d FROM zz_u",
+            T::MYSQL_TYPE_NEWDECIMAL,
+            &[Some("5.00"), Some("1.50")],
+        ),
+        (
+            "SELECT d FROM zz_u UNION ALL SELECT f FROM zz_u",
+            T::MYSQL_TYPE_DOUBLE,
+            &[Some("1.5"), Some("2.5")],
+        ),
+        (
+            "SELECT d FROM zz_u UNION ALL SELECT 'x'",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("1.50"), Some("x")],
+        ),
+        (
+            "SELECT dt FROM zz_u UNION ALL SELECT dtm FROM zz_u",
+            T::MYSQL_TYPE_DATETIME,
+            &[Some("2024-01-15 00:00:00"), Some("2024-01-15 10:30:00")],
+        ),
+        (
+            "SELECT dt FROM zz_u UNION ALL SELECT 5",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("2024-01-15"), Some("5")],
+        ),
+        (
+            "SELECT NULL UNION ALL SELECT 5",
+            T::MYSQL_TYPE_LONGLONG,
+            &[None, Some("5")],
+        ),
+    ];
+    for (sql, ty, expected) in cases {
+        // Text protocol: the type, and the values as text.
+        let mut result = c.query_iter(sql).await.unwrap();
+        let described = result.columns().unwrap()[0].column_type();
+        let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+        let text: Vec<Option<String>> = rows
+            .iter()
+            .map(|r| match r.as_ref(0).unwrap() {
+                mysql_async::Value::NULL => None,
+                mysql_async::Value::Bytes(b) => Some(String::from_utf8(b.clone()).unwrap()),
+                other => Some(other.as_sql(true)),
+            })
+            .collect();
+        let expected: Vec<Option<String>> =
+            expected.iter().map(|v| v.map(str::to_string)).collect();
+        assert_eq!((described, &text), (ty, &expected), "{sql}");
+        // Binary protocol: the same type, and every row encodes.
+        let rows: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+        assert_eq!(rows[0].columns_ref()[0].column_type(), ty, "{sql}");
+        assert_eq!(rows.len(), expected.len(), "{sql}");
+    }
+
+    // A dedup compares converted values: `1 UNION '1'` is one row.
+    let one: Vec<String> = c.query("SELECT 1 UNION SELECT '1'").await.unwrap();
+    assert_eq!(one, ["1"]);
+    // INTERSECT and EXCEPT aggregate the same way.
+    let except: Vec<String> = c
+        .query("SELECT n FROM zz_u EXCEPT SELECT 'x'")
+        .await
+        .unwrap();
+    assert_eq!(except, ["5"]);
+    // Branches of different widths are MySQL's 1222.
+    let err = c
+        .query_drop("SELECT 1, 2 UNION SELECT 3")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, mysql_async::Error::Server(e) if e.code == 1222),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;

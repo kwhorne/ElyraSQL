@@ -345,8 +345,18 @@ gaps:
   stays a `TINY`. Not yet: a `TINYINT(1)` column is a `LONGLONG` where MySQL
   sends `TINY`; a scalar subquery of a BOOL column, `(SELECT b FROM t)`, is a
   `LONGLONG` where MySQL sends `TINY`; a predicate under `GROUP BY` or
-  `DISTINCT` is a `LONGLONG` where MySQL sends `LONG`; and a `UNION` takes
-  its column types from its first branch.
+  `DISTINCT` is a `LONGLONG` where MySQL sends `LONG`.
+- **`UNION`, `INTERSECT` and `EXCEPT` column types** (since 1.13.21) are
+  aggregated from every branch as MySQL aggregates them, and every value is
+  converted to them: a BOOL and an integer are a BIGINT, a signed and an
+  unsigned integer a DECIMAL, an integer and a DECIMAL the DECIMAL with its
+  scale (`5` is `5.00`), a DECIMAL and a DOUBLE a DOUBLE, mixed dates and
+  times a DATETIME (a TIME on today's date), and a number or a date with
+  text, or JSON with anything but JSON, text. A bare `NULL` branch does not
+  count: `SELECT NULL UNION SELECT 5` is a BIGINT. A dedup compares the
+  converted values, so `SELECT 1 UNION SELECT '1'` is one row. Branches of
+  different widths are 1222. Not yet: JSON mixed with another type is sent
+  as `VAR_STRING` where MySQL sends `BLOB`, as a `TEXT` column is.
 - **The row alias of an upsert** (since 1.13.19): `INSERT ... VALUES (...)
   AS new [(c1, ...)] ON DUPLICATE KEY UPDATE c = new.c`, as MySQL 8.0.19 has
   it, besides `VALUES(c)`. The row has the inserted columns, under the
