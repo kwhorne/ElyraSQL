@@ -37,6 +37,8 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         let value = eval_expr(expr)?;
         let ty = match &value {
             // `TIMESTAMP('abc')` is a NULL DATETIME.
+            // `NULL = 1` is a NULL BIGINT.
+            Value::Null if crate::aggregate::is_predicate(expr) => ColumnType::Int,
             Value::Null => {
                 crate::predicate::time_arith_type(expr, &|_| None).unwrap_or(ColumnType::Text)
             }
@@ -189,7 +191,9 @@ fn invalid_hex_literal(hex: &str) -> Error {
 fn infer_type(v: &Value) -> ColumnType {
     match v {
         Value::Null => ColumnType::Text,
-        Value::Bool(_) => ColumnType::Bool,
+        // A comparison or `TRUE` is a BIGINT in MySQL, not a TINYINT(1):
+        // only a BOOL column itself is sent as TINY.
+        Value::Bool(_) => ColumnType::Int,
         Value::Int(_) => ColumnType::Int,
         Value::UInt(_) => ColumnType::UInt,
         Value::Float(_) => ColumnType::Float,

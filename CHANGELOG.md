@@ -6,6 +6,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Comparisons are sent as BIGINTs.** `n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
+  `BETWEEN`, `IN`, `LIKE`, `EXISTS`, and `COALESCE` or `IF` over a BOOL went
+  out as `TINY`; MySQL sends every one of them as `LONGLONG`, and so does
+  ElyraSQL now, over the text and the binary protocol. `NULL = 1` and a
+  predicate over no rows were a `VAR_STRING` and are a `LONGLONG` too. A BOOL
+  column itself, and `MIN`/`MAX` of one, stays a `TINY`, as in MySQL.
+
 ## [1.13.20] - 2026-12-12
 
 `RETURNING` refused as MySQL refuses it, aggregates inside `IS NULL`, and

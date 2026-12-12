@@ -336,9 +336,17 @@ gaps:
   `COUNT(*) + 1` a BIGINT, `COALESCE(MAX(u), 0)` over a BIGINT UNSIGNED a
   DECIMAL. Not yet: an expression without aggregates is typed by its
   values, so `COALESCE(u, 0)` there is a BIGINT UNSIGNED where MySQL has a
-  DECIMAL, a comparison is a TINYINT where MySQL has a BIGINT, and a
-  column computed over no rows is a VAR_STRING. A row comparison,
-  `(a, b) = (1, 2)`, is not supported (1235).
+  DECIMAL, and a column computed over no rows is a VAR_STRING. A row
+  comparison, `(a, b) = (1, 2)`, is not supported (1235).
+- **Comparisons and other predicates** (since 1.13.21) are BIGINTs, sent as
+  `LONGLONG` as MySQL sends them: `n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
+  `BETWEEN`, `IN`, `LIKE`, `EXISTS`, and `COALESCE`/`IF` over a BOOL, also
+  over no rows and `NULL = 1`. A BOOL column itself, and `MIN`/`MAX` of one,
+  stays a `TINY`. Not yet: a `TINYINT(1)` column is a `LONGLONG` where MySQL
+  sends `TINY`; a scalar subquery of a BOOL column, `(SELECT b FROM t)`, is a
+  `LONGLONG` where MySQL sends `TINY`; a predicate under `GROUP BY` or
+  `DISTINCT` is a `LONGLONG` where MySQL sends `LONG`; and a `UNION` takes
+  its column types from its first branch.
 - **The row alias of an upsert** (since 1.13.19): `INSERT ... VALUES (...)
   AS new [(c1, ...)] ON DUPLICATE KEY UPDATE c = new.c`, as MySQL 8.0.19 has
   it, besides `VALUES(c)`. The row has the inserted columns, under the

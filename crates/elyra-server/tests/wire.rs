@@ -19653,6 +19653,98 @@ async fn aggregates_inside_is_and_their_result_types() {
 }
 
 #[tokio::test]
+async fn comparisons_are_bigints_and_a_bool_column_a_tinyint() {
+    // A comparison, `NOT x`, `TRUE` or `x IS NULL` went out as a TINY: MySQL
+    // sends every one of them as a LONGLONG. Only a BOOL column itself, and
+    // MIN/MAX of one, is a TINY. Types as MySQL 8.4 sends them, over the text
+    // and the binary protocol.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE zz_b (id INT PRIMARY KEY, b BOOL, n INT, s VARCHAR(10))")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO zz_b VALUES (1, 1, 5, 'a')")
+        .await
+        .unwrap();
+
+    let sql = "SELECT n = 5, NOT b, TRUE, n IS NULL, n BETWEEN 1 AND 9, n IN (1, 5), \
+               s LIKE 'a%', n = 5 AND b, EXISTS (SELECT 1 FROM zz_b), COALESCE(b, 0), \
+               IF(n = 5, b, 0), b, (n = 5) + 1, NULL = 1 FROM zz_b";
+    let expected = [
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_TINY,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+    ];
+    let types = |row: &mysql_async::Row| -> Vec<T> {
+        row.columns_ref().iter().map(|c| c.column_type()).collect()
+    };
+    let text: mysql_async::Row = c.query_first(sql).await.unwrap().unwrap();
+    assert_eq!(types(&text), expected);
+    let binary: mysql_async::Row = c.exec_first(sql, ()).await.unwrap().unwrap();
+    assert_eq!(types(&binary), expected);
+    let values: Vec<Option<i64>> = (0..expected.len())
+        .map(|i| binary.get::<Option<i64>, _>(i).unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            Some(1),
+            Some(0),
+            Some(1),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            None
+        ]
+    );
+
+    // Without FROM, over no rows, and through a derived table and a view.
+    for sql in [
+        "SELECT 1 = 1, NULL = 1, FALSE",
+        "SELECT n = 5, n IS NULL FROM zz_b WHERE id = 0",
+        "SELECT x FROM (SELECT n = 5 AS x FROM zz_b) AS d",
+    ] {
+        let result = c.exec_iter(sql, ()).await.unwrap();
+        let columns: Vec<T> = result
+            .columns()
+            .unwrap()
+            .iter()
+            .map(|c| c.column_type())
+            .collect();
+        result.drop_result().await.unwrap();
+        assert!(
+            !columns.is_empty() && columns.iter().all(|&t| t == T::MYSQL_TYPE_LONGLONG),
+            "{sql}: {columns:?}"
+        );
+    }
+    let max: mysql_async::Row = c
+        .query_first("SELECT MAX(b), MAX(n = 5) FROM zz_b")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(types(&max), [T::MYSQL_TYPE_TINY, T::MYSQL_TYPE_LONGLONG]);
+}
+
+#[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
     let mut c = srv.conn().await;
