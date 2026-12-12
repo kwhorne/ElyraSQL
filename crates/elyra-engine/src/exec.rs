@@ -466,7 +466,7 @@ pub(crate) fn is_year_type(name: &sqlparser::ast::ObjectName) -> bool {
 }
 
 /// Metadata fallback for catalogs created before declared-type sidecars existed.
-fn declaration_from_storage_type(ty: &ColumnType) -> catalog::ColumnDeclaration {
+pub(crate) fn declaration_from_storage_type(ty: &ColumnType) -> catalog::ColumnDeclaration {
     match ty {
         ColumnType::Bool => declaration("tinyint", "tinyint(1)", None, Some(3), Some(0)),
         ColumnType::Int => declaration("bigint", "bigint", None, Some(19), Some(0)),

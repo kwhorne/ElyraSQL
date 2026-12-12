@@ -2587,7 +2587,7 @@ async fn prepared_aggregate_rows_match_declared_result_types() {
         .await
         .unwrap();
 
-    let row: (String, i64) = c
+    let row: (f64, i64) = c
         .exec_first(
             "SELECT
                 COALESCE(
@@ -2606,10 +2606,10 @@ async fn prepared_aggregate_rows_match_declared_result_types() {
     // ABS keeps it exact rather than detouring through f64. It still reads as an
     // integer here because the value is whole.
     //
-    // `difference` comes back as text because COALESCE has no inferred type --
-    // MySQL sends it as DOUBLE. That divergence predates this test and is
-    // untouched by the decimal work; it is asserted as-is rather than hidden.
-    assert_eq!(row, ("400".into(), 1));
+    // `difference` is a DOUBLE, as MySQL sends it: COALESCE of a DOUBLE and an
+    // integer. It came back as text, COALESCE over aggregates having had no
+    // type of its own.
+    assert_eq!(row, (400.0, 1));
 }
 
 /// Qualified wildcard `alias.*` in the projection expands to that table's
@@ -19514,6 +19514,142 @@ async fn insert_row_alias_names_the_incoming_row() {
             other => panic!("{sql}: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn returning_is_refused_as_mysql_refuses_it() {
+    // MySQL has no `INSERT/REPLACE/UPDATE/DELETE ... RETURNING`; it is a
+    // syntax error there. It was accepted and the clause ignored: the row
+    // was written and none came back, so a client that asked for the new
+    // id got neither the row nor an error.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_r (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+         name VARCHAR(50) NOT NULL)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO zz_r (name) VALUES ('kept')")
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO zz_r (name) VALUES ('a') RETURNING id",
+        "INSERT INTO zz_r (name) SELECT 'b' RETURNING id, name",
+        "REPLACE INTO zz_r (id, name) VALUES (1, 'c') RETURNING *",
+        "UPDATE zz_r SET name = 'd' RETURNING id",
+        "DELETE FROM zz_r WHERE id = 1 RETURNING id",
+    ] {
+        for prepared in [false, true] {
+            let result = if prepared {
+                c.exec_drop(sql, ()).await
+            } else {
+                c.query_drop(sql).await
+            };
+            match result {
+                Err(mysql_async::Error::Server(e)) => {
+                    assert_eq!(e.code, 1064, "{sql}: {e}");
+                    assert!(e.message.contains("near 'RETURNING"), "{sql}: {e}");
+                }
+                other => panic!("{sql} (prepared: {prepared}): {other:?}"),
+            }
+        }
+    }
+    // Nothing was written, and RETURNING in JSON_VALUE is unaffected.
+    let rows: Vec<(u64, String)> = c.query("SELECT id, name FROM zz_r").await.unwrap();
+    assert_eq!(rows, [(1, "kept".to_string())]);
+    let n: Option<i64> = c
+        .query_first("SELECT JSON_VALUE('{\"a\": 5}', '$.a' RETURNING SIGNED)")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(5));
+}
+
+#[tokio::test]
+async fn aggregates_inside_is_and_their_result_types() {
+    // `MAX(id) IS NOT NULL` was refused with 1235: an aggregate was evaluated
+    // only inside arithmetic, functions and CASE. And an expression over
+    // aggregates had no type of its own: `COALESCE(MAX(n), 0)` went out as
+    // VAR_STRING, `MAX(u) + 1` over a BIGINT UNSIGNED as DOUBLE,
+    // `COUNT(*) + 1` as DECIMAL -- not what a typed client decodes.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_g (g INT, v INT NULL, u BIGINT UNSIGNED, s VARCHAR(10), d DECIMAL(10,2))",
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO zz_g VALUES (1, 1, 10, 'ab', 1.50), (1, NULL, 20, 'cd', 2.00), \
+         (2, NULL, 30, NULL, NULL), (3, 5, 40, 'x', 3.25), (3, 7, 50, 'y', 4.00)",
+    )
+    .await
+    .unwrap();
+
+    type Group = (i64, i64, i64, i64, Option<i64>, Option<i64>);
+    let rows: Vec<Group> = c
+        .exec(
+            "SELECT g, MAX(v) IS NULL, SUM(v) IS NOT NULL, (MAX(v) > 3) IS TRUE, \
+             MAX(v) BETWEEN 2 AND 6, MAX(s) LIKE 'c%' FROM zz_g GROUP BY g ORDER BY g",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (1, 0, 1, 0, Some(0), Some(1)),
+            (2, 1, 0, 0, None, None),
+            (3, 0, 1, 1, Some(0), Some(0)),
+        ]
+    );
+    let groups: Vec<i64> = c
+        .exec(
+            "SELECT g FROM zz_g GROUP BY g HAVING MAX(v) IS NOT NULL ORDER BY g",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(groups, [1, 3]);
+
+    // Types and UNSIGNED flags as MySQL 8.4 sends them, over the binary
+    // protocol, and the values decode as those types.
+    let row: mysql_async::Row = c
+        .exec_first(
+            "SELECT MAX(u) + 1, COALESCE(MAX(v), 0), COUNT(*) + 1, COALESCE(MAX(u), 0), \
+             MAX(u) > 0, COALESCE(MAX(d), 0), MAX(u) - MIN(u), MAX(id_free) IS NULL \
+             FROM zz_g, (SELECT NULL AS id_free) AS f",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let described: Vec<(T, bool)> = row
+        .columns_ref()
+        .iter()
+        .map(|c| {
+            (
+                c.column_type(),
+                c.flags().contains(MySqlColumnFlags::UNSIGNED_FLAG),
+            )
+        })
+        .collect();
+    assert_eq!(
+        described,
+        [
+            (T::MYSQL_TYPE_LONGLONG, true),
+            (T::MYSQL_TYPE_LONGLONG, false),
+            (T::MYSQL_TYPE_LONGLONG, false),
+            (T::MYSQL_TYPE_NEWDECIMAL, false),
+            (T::MYSQL_TYPE_LONGLONG, false),
+            (T::MYSQL_TYPE_NEWDECIMAL, false),
+            (T::MYSQL_TYPE_LONGLONG, true),
+            (T::MYSQL_TYPE_LONGLONG, false),
+        ]
+    );
+    let values: (u64, i64, i64, String, i64, String, u64, i64) = mysql_async::from_row(row);
+    assert_eq!(values, (51, 7, 6, "50".into(), 1, "4.00".into(), 40, 1));
 }
 
 #[tokio::test]
