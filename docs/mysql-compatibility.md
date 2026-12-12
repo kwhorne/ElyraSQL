@@ -144,12 +144,14 @@ g JSON, h INT, i BIGINT UNSIGNED, j DECIMAL(10,2))`:
 | `BINARY(4)` | 4 | 63 | `BLOB`, MySQL sends `STRING` |
 | `BLOB` | 65535 | 63 | matches |
 | `JSON` | 4294967295 | 63 | matches |
-| `INT` | 20 | 63 | `LONGLONG`, MySQL sends `LONG` (11) |
+| `INT` | 11 | 63 | matches (since 1.13.23) |
 | `BIGINT UNSIGNED` | 20 | 63 | matches |
 | `DECIMAL(10,2)` | 12 | 63 | matches |
 
-Widths and collations agree with MySQL everywhere except `INT`, which is stored
-as a 64-bit integer and advertised as such. The type-code differences come from
+Widths and collations agree with MySQL. Every integer is stored as a 64-bit
+integer, but a `TINYINT`, `SMALLINT`, `MEDIUMINT` or `INT` is advertised as
+its declared type (`TINY`, `SHORT`, `INT24`, `LONG`) with MySQL's width, and
+sent that wide over the binary protocol. The type-code differences come from
 collapsing all character types onto one storage type and all binary types onto
 another; drivers decode both correctly, but a client that inspects type codes
 will see `VAR_STRING` where MySQL says `STRING` or `BLOB`.
@@ -351,8 +353,17 @@ gaps:
   UNSIGNED flag. So is `MIN`/`MAX` of one, and the column through a derived
   table, a view, a join and a `UNION` of TINYINTs; arithmetic over one,
   `COALESCE` and `IF` are BIGINTs, as in MySQL. They are still stored as
-  64-bit integers. Not yet: `SMALLINT`, `MEDIUMINT` and `INT` are sent as
-  `LONGLONG`, where MySQL sends `SHORT`, `INT24` and `LONG`.
+  64-bit integers.
+- **SMALLINT, MEDIUMINT and INT columns** (since 1.13.23) are sent as
+  `SHORT`, `INT24` and `LONG`, two, four and four bytes wide over the binary
+  protocol, with MySQL's lengths (6, 9 and 11; one less unsigned; an explicit
+  display width such as `INT(11)` as declared) and the UNSIGNED flag. `MIN`/
+  `MAX` of one keeps its type, and a `UNION` of two is the wider: an INT and
+  a SMALLINT are an INT, an INT and a BIGINT a BIGINT. A BIGINT, and
+  arithmetic over any integer, is a `LONGLONG`. Not yet: a scalar subquery
+  of such a column, `(SELECT i FROM t)`, is a `LONGLONG` where MySQL keeps
+  the column's type, and a `UNION` of a signed and an unsigned INT is a
+  DECIMAL where MySQL has a BIGINT.
 - **`UNION`, `INTERSECT` and `EXCEPT` column types** (since 1.13.21) are
   aggregated from every branch as MySQL aggregates them, and every value is
   converted to them: a BOOL and an integer are a BIGINT, a signed and an

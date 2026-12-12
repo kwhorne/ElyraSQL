@@ -169,11 +169,30 @@ pub struct ResultColumnMetadata {
     /// `GREATEST` or `LEAST`, which MySQL describes as text: in utf8mb4,
     /// without the BINARY flag every other DATE, DATETIME and TIME has.
     pub hybrid: bool,
-    /// A TINYINT column, and `MIN`/`MAX` of one: its display width, the `1`
-    /// of `TINYINT(1)` (4 for a plain TINYINT, 3 unsigned). It is stored as a
-    /// 64-bit integer, as every integer is, but MySQL describes it as a
-    /// `TINY` and sends it one byte wide over the binary protocol.
-    pub tiny_width: Option<u8>,
+    /// A TINYINT, SMALLINT, MEDIUMINT or INT column, and `MIN`/`MAX` of one:
+    /// which, and its display width. It is stored as a 64-bit integer, as
+    /// every integer is, but MySQL describes it as a `TINY`, `SHORT`, `INT24`
+    /// or `LONG` and sends it that wide over the binary protocol. `None` for
+    /// a BIGINT and for an expression.
+    pub declared_int: Option<DeclaredInt>,
+}
+
+/// The integer type a column was declared with, narrower than the BIGINT it
+/// is stored as. Ordered by width, so the wider of two is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntKind {
+    Tiny,
+    Short,
+    Medium,
+    Long,
+}
+
+/// A declared [`IntKind`] and its display width: the `1` of `TINYINT(1)`, 11
+/// for a plain INT, 10 for an INT UNSIGNED.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeclaredInt {
+    pub kind: IntKind,
+    pub width: u8,
 }
 
 impl ColumnDef {
@@ -309,7 +328,7 @@ mod schema_metadata_tests {
                     year: false,
                     zerofill: false,
                     hybrid: false,
-                    tiny_width: None,
+                    declared_int: None,
                 };
                 column
             })

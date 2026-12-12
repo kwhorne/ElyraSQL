@@ -479,21 +479,32 @@ fn is_character_column(ty: &elyra_core::ColumnType) -> bool {
     matches!(ty, elyra_core::ColumnType::Text)
 }
 
-/// A TINYINT column, or `MIN`/`MAX` of one: an integer MySQL sends as a TINY.
-fn is_tiny(column: &elyra_core::ColumnDef) -> bool {
-    column.result_metadata.tiny_width.is_some()
-        && matches!(
+/// A TINYINT, SMALLINT, MEDIUMINT or INT column, or `MIN`/`MAX` of one: an
+/// integer MySQL sends narrower than a BIGINT.
+fn declared_int(column: &elyra_core::ColumnDef) -> Option<elyra_core::DeclaredInt> {
+    column.result_metadata.declared_int.filter(|_| {
+        matches!(
             column.ty,
             elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
         )
+    })
+}
+
+fn declared_int_type(declared: elyra_core::DeclaredInt) -> ColumnType {
+    match declared.kind {
+        elyra_core::IntKind::Tiny => ColumnType::MYSQL_TYPE_TINY,
+        elyra_core::IntKind::Short => ColumnType::MYSQL_TYPE_SHORT,
+        elyra_core::IntKind::Medium => ColumnType::MYSQL_TYPE_INT24,
+        elyra_core::IntKind::Long => ColumnType::MYSQL_TYPE_LONG,
+    }
 }
 
 fn column_length(column: &elyra_core::ColumnDef) -> u32 {
     if column.result_metadata.year {
         return 4;
     }
-    if let (true, Some(width)) = (is_tiny(column), column.result_metadata.tiny_width) {
-        return u32::from(width);
+    if let Some(declared) = declared_int(column) {
+        return u32::from(declared.width);
     }
     let declared = column.result_metadata.character_max_length;
     match &column.ty {
@@ -549,8 +560,8 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
         column: column.name.clone(),
         coltype: if column.result_metadata.year {
             ColumnType::MYSQL_TYPE_YEAR
-        } else if is_tiny(column) {
-            ColumnType::MYSQL_TYPE_TINY
+        } else if let Some(declared) = declared_int(column) {
+            declared_int_type(declared)
         } else {
             column_type(&column.ty)
         },
@@ -1356,21 +1367,22 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
         };
         return rw.write_col(WireYear(year, column.result_metadata.zerofill));
     }
-    // A TINYINT goes out one byte wide, as its TINY type says; a value the
-    // byte cannot hold is not one a TINYINT column stores.
-    if is_tiny(column) {
+    // A TINYINT, SMALLINT, MEDIUMINT or INT goes out as wide as its type
+    // says: the wire narrows an `isize`/`usize` to the column's type and
+    // refuses a value it cannot hold, which no such column stores.
+    if declared_int(column).is_some() {
         let value = match v {
-            Value::Int(i) => *i,
-            Value::UInt(u) => i64::try_from(*u).map_err(|_| incompatible_wire_value(v, ty))?,
-            _ => numeric_wire_value(v, ty)? as i64,
+            Value::Int(i) => i128::from(*i),
+            Value::UInt(u) => i128::from(*u),
+            _ => numeric_wire_value(v, ty)? as i128,
         };
         return match ty {
-            elyra_core::ColumnType::UInt => u8::try_from(value)
+            elyra_core::ColumnType::UInt => usize::try_from(value)
                 .map_err(|_| incompatible_wire_value(v, ty))
-                .and_then(|byte| rw.write_col(byte)),
-            _ => i8::try_from(value)
+                .and_then(|n| rw.write_col(n)),
+            _ => isize::try_from(value)
                 .map_err(|_| incompatible_wire_value(v, ty))
-                .and_then(|byte| rw.write_col(byte)),
+                .and_then(|n| rw.write_col(n)),
         };
     }
 

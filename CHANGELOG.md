@@ -6,6 +6,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **SMALLINT, MEDIUMINT and INT columns are sent as SHORT, INT24 and LONG.**
+  Each went out as a `LONGLONG`, eight bytes wide, because every integer is
+  stored as a 64-bit integer. MySQL describes them as `SHORT`, `INT24` and
+  `LONG` and sends them two, four and four bytes wide, with lengths 6, 9 and
+  11 (one less unsigned); so does ElyraSQL now, as it does a TINYINT since
+  1.13.22. `MIN`/`MAX` of one keeps its type, and a `UNION` of two is the
+  wider of them. A BIGINT stays a `LONGLONG`.
+
 ## [1.13.22] - 2026-12-12
 
 TINYINT columns sent as TINY, and integer arithmetic in a grouped query as

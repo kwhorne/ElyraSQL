@@ -19930,8 +19930,111 @@ async fn tinyint_columns_are_sent_as_tiny() {
             "SELECT t1 FROM zz_ti UNION ALL SELECT t4 FROM zz_ti",
             T::MYSQL_TYPE_TINY,
         ),
+        // A TINYINT and an INT are the INT, as MySQL widens them.
         (
             "SELECT t1 FROM zz_ti UNION ALL SELECT n FROM zz_ti",
+            T::MYSQL_TYPE_LONG,
+        ),
+    ] {
+        let rows: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+        assert_eq!(rows[0].columns_ref()[0].column_type(), ty, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn smallint_mediumint_and_int_columns_are_sent_as_mysql_sends_them() {
+    // A SMALLINT, MEDIUMINT or INT went out as a LONGLONG, eight bytes wide:
+    // each is stored as a 64-bit integer. MySQL describes them as SHORT,
+    // INT24 and LONG, sends them two, four and four bytes wide, and gives them
+    // lengths 6, 9 and 11 (one less unsigned). A BIGINT stays a LONGLONG.
+    // Types, lengths and values as MySQL 8.4 sends them.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_in (id INT UNSIGNED PRIMARY KEY, s SMALLINT, su SMALLINT UNSIGNED, \
+         m MEDIUMINT, i INT, iu INT UNSIGNED, i11 INT(11), b BIGINT)",
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO zz_in VALUES \
+         (1, -32768, 65535, -8388608, -2147483648, 4294967295, 7, 5), \
+         (2, 32767, 0, 8388607, 2147483647, 0, 8, 6)",
+    )
+    .await
+    .unwrap();
+
+    let sql = "SELECT id, s, su, m, i, iu, i11, b FROM zz_in ORDER BY id";
+    let expected = [
+        (T::MYSQL_TYPE_LONG, true, 10),
+        (T::MYSQL_TYPE_SHORT, false, 6),
+        (T::MYSQL_TYPE_SHORT, true, 5),
+        (T::MYSQL_TYPE_INT24, false, 9),
+        (T::MYSQL_TYPE_LONG, false, 11),
+        (T::MYSQL_TYPE_LONG, true, 10),
+        (T::MYSQL_TYPE_LONG, false, 11),
+        (T::MYSQL_TYPE_LONGLONG, false, 20),
+    ];
+    let described = |row: &mysql_async::Row| -> Vec<(T, bool, u32)> {
+        row.columns_ref()
+            .iter()
+            .map(|c| {
+                (
+                    c.column_type(),
+                    c.flags().contains(MySqlColumnFlags::UNSIGNED_FLAG),
+                    c.column_length(),
+                )
+            })
+            .collect()
+    };
+    let text: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(described(&text[0]), expected);
+    let binary: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+    assert_eq!(described(&binary[0]), expected);
+    // As wide as the type over the binary protocol, the extremes included.
+    type Ints = (u32, i16, u16, i32, i32, u32, i32, i64);
+    let values: Vec<Ints> = binary.into_iter().map(mysql_async::from_row).collect();
+    assert_eq!(
+        values,
+        [
+            (1, -32768, 65535, -8388608, -2147483648, 4294967295, 7, 5),
+            (2, 32767, 0, 8388607, 2147483647, 0, 8, 6),
+        ]
+    );
+
+    // MIN/MAX keep the type, arithmetic is a BIGINT, and a UNION is the wider.
+    let row: mysql_async::Row = c
+        .exec_first(
+            "SELECT MAX(s), MIN(i), MAX(iu), i + 0 FROM zz_in GROUP BY i ORDER BY i",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.columns_ref()
+            .iter()
+            .map(|c| c.column_type())
+            .collect::<Vec<_>>(),
+        [
+            T::MYSQL_TYPE_SHORT,
+            T::MYSQL_TYPE_LONG,
+            T::MYSQL_TYPE_LONG,
+            T::MYSQL_TYPE_LONGLONG
+        ]
+    );
+    for (sql, ty) in [
+        (
+            "SELECT i FROM zz_in UNION ALL SELECT s FROM zz_in",
+            T::MYSQL_TYPE_LONG,
+        ),
+        (
+            "SELECT m FROM zz_in UNION ALL SELECT s FROM zz_in",
+            T::MYSQL_TYPE_INT24,
+        ),
+        (
+            "SELECT i FROM zz_in UNION ALL SELECT b FROM zz_in",
             T::MYSQL_TYPE_LONGLONG,
         ),
     ] {
