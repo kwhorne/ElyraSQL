@@ -6,6 +6,33 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`INSERT ... RETURNING` was ignored.** MySQL has no `RETURNING` on
+  `INSERT`, `REPLACE`, `UPDATE` or `DELETE`, and refuses it as a syntax
+  error. ElyraSQL accepted it, wrote the row and sent no row back, so a
+  client that asked for the new id got neither the row nor an error. It
+  is now refused with MySQL's 1064 (`... near 'RETURNING id' at line 1`)
+  and nothing is written. `JSON_VALUE(... RETURNING type)` is unaffected.
+- **An aggregate inside `IS NULL`.** `MAX(id) IS NOT NULL` was refused
+  with 1235: an aggregate was evaluated per group only inside arithmetic,
+  functions and `CASE`. It now is inside `IS [NOT] NULL`, `IS [NOT]
+  TRUE/FALSE/UNKNOWN`, `BETWEEN`, `IN (...)`, `LIKE` and `REGEXP` too, in
+  the select list, `HAVING` and `ORDER BY`.
+- **The types of expressions over aggregates.** An expression over
+  aggregates was typed by a rule of its own: `COALESCE(MAX(n), 0)` went
+  out as VAR_STRING, `MAX(u) + 1` over a BIGINT UNSIGNED as DOUBLE,
+  `COUNT(*) + 1` as DECIMAL, and `COALESCE` over a DOUBLE as text. A typed
+  client (`mysql_async`, sqlx) failed to decode them as the numbers they
+  are. They now have MySQL's types, from the rules views already use: an
+  integer is a BIGINT, signed or UNSIGNED as in MySQL.
+- **UNSIGNED in a view's column types.** A view's computed column ignored
+  UNSIGNED: `u + 1` over a BIGINT UNSIGNED was `bigint`, and
+  `COALESCE(u, 0)` `bigint` too. As in MySQL, integer arithmetic with an
+  UNSIGNED operand is `bigint unsigned`, as are `ABS(u)` and `u DIV 2`,
+  and a common type of UNSIGNED and signed integers (`COALESCE`, `IF`,
+  `GREATEST`, `CASE`) is a `decimal(20,0)`.
+
 ## [1.13.19] - 2026-12-12
 
 The row alias of `INSERT ... ON DUPLICATE KEY UPDATE`, as Laravel writes

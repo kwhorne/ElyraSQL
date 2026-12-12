@@ -50,7 +50,36 @@ pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statemen
     }
     // `DATE '2024-01-15'` and the other typed temporal literals (see the module).
     crate::temporal::rewrite(&mut statements);
+    refuse_returning(sql, &statements)?;
     Ok(statements)
+}
+
+/// MySQL has no `INSERT`/`REPLACE`/`UPDATE`/`DELETE ... RETURNING` (MariaDB
+/// and PostgreSQL do), and refuses it as a syntax error. The parser takes
+/// the clause, and it was ignored: the row was written and no row came
+/// back, so a client that asked for the inserted id got nothing and no
+/// error.
+fn refuse_returning(sql: &str, statements: &[Statement]) -> Result<(), ParserError> {
+    let returning = statements.iter().any(|s| match s {
+        Statement::Insert(i) => i.returning.is_some(),
+        Statement::Update { returning, .. } => returning.is_some(),
+        Statement::Delete(d) => d.returning.is_some(),
+        _ => false,
+    });
+    if !returning {
+        return Ok(());
+    }
+    // The clause is at the top level, after the statement's own parentheses
+    // (a `JSON_VALUE(... RETURNING type)` is inside its call's).
+    let near = crate::sqllex::code_bytes(sql)
+        .filter(|c| c.depth == 0 && crate::sqllex::keyword_at(sql, c.index, "RETURNING"))
+        .last()
+        .map(|c| sql[c.index..].trim_end().trim_end_matches(';').trim_end())
+        .unwrap_or("RETURNING");
+    Err(ParserError::ParserError(format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to your \
+         MySQL server version for the right syntax to use near '{near}' at line 1"
+    )))
 }
 
 /// `sql` with each `DIV` / `MOD` / `XOR` operator rewritten (see the module docs), or

@@ -734,9 +734,15 @@ pub fn build_plan(
         // `__agg_i` reference and evaluate the rest per group.
         let rewritten =
             rewrite_aggregates(expr, schema, &mut aggs, &mut arg_exprs, &mut agg_types)?;
+        // MySQL's type where its rules give a number; the values are
+        // encoded to it on the wire.
+        let ty = crate::viewtype::numeric_result_type(expr, &|e| {
+            ident_index(e, schema).map(|i| schema.columns[i].ty.clone())
+        })
+        .unwrap_or_else(|| infer_computed_type(expr, schema));
         out_cols.push(ColumnDef {
             name: alias.unwrap_or_else(|| expr.to_string()),
-            ty: infer_computed_type(expr, schema),
+            ty,
             nullable: true,
             collation: crate::predicate::explicit_collation(expr)
                 .or_else(|| crate::predicate::derived_collation(expr))
@@ -1008,49 +1014,151 @@ fn register_agg(
     Ok(slot)
 }
 
-/// Does `expr` contain an aggregate function anywhere?
-fn contains_aggregate(expr: &Expr) -> bool {
-    if agg_of(expr).is_some() {
-        return true;
-    }
-    match expr {
+/// The operands of the scalar forms an aggregate can sit in, for
+/// `contains_aggregate` and `rewrite_aggregates` alike, so the two agree on
+/// which expressions are evaluated per group. None for any other form (a
+/// subquery's aggregates are its own).
+fn operands(expr: &Expr) -> Option<Vec<&Expr>> {
+    Some(match expr {
         Expr::Nested(e)
         | Expr::Collate { expr: e, .. }
         | Expr::UnaryOp { expr: e, .. }
         | Expr::Cast { expr: e, .. }
         | Expr::IsNull(e)
-        | Expr::IsNotNull(e) => contains_aggregate(e),
-        Expr::BinaryOp { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e) => vec![e.as_ref()],
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right)
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::ILike {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::RLike {
+            expr: left,
+            pattern: right,
+            ..
+        } => vec![left.as_ref(), right.as_ref()],
         Expr::Between {
             expr, low, high, ..
-        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &f.args {
-                list.args.iter().any(|a| match a {
+        } => vec![expr.as_ref(), low.as_ref(), high.as_ref()],
+        Expr::InList { expr, list, .. } => std::iter::once(expr.as_ref()).chain(list).collect(),
+        Expr::Tuple(items) => items.iter().collect(),
+        Expr::Function(f) => match &f.args {
+            FunctionArguments::List(list) => list
+                .args
+                .iter()
+                .filter_map(|a| match a {
                     FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
                     | FunctionArg::Named {
                         arg: FunctionArgExpr::Expr(e),
                         ..
-                    } => contains_aggregate(e),
-                    _ => false,
+                    } => Some(e),
+                    _ => None,
                 })
-            } else {
-                false
-            }
-        }
+                .collect(),
+            _ => Vec::new(),
+        },
         Expr::Case {
             operand,
             conditions,
             results,
             else_result,
-        } => {
-            operand.as_deref().is_some_and(contains_aggregate)
-                || conditions.iter().any(contains_aggregate)
-                || results.iter().any(contains_aggregate)
-                || else_result.as_deref().is_some_and(contains_aggregate)
+        } => operand
+            .as_deref()
+            .into_iter()
+            .chain(conditions)
+            .chain(results)
+            .chain(else_result.as_deref())
+            .collect(),
+        _ => return None,
+    })
+}
+
+/// `operands`, to change in place.
+fn operands_mut(expr: &mut Expr) -> Option<Vec<&mut Expr>> {
+    Some(match expr {
+        Expr::Nested(e)
+        | Expr::Collate { expr: e, .. }
+        | Expr::UnaryOp { expr: e, .. }
+        | Expr::Cast { expr: e, .. }
+        | Expr::IsNull(e)
+        | Expr::IsNotNull(e)
+        | Expr::IsTrue(e)
+        | Expr::IsNotTrue(e)
+        | Expr::IsFalse(e)
+        | Expr::IsNotFalse(e)
+        | Expr::IsUnknown(e)
+        | Expr::IsNotUnknown(e) => vec![e.as_mut()],
+        Expr::BinaryOp { left, right, .. }
+        | Expr::IsDistinctFrom(left, right)
+        | Expr::IsNotDistinctFrom(left, right)
+        | Expr::Like {
+            expr: left,
+            pattern: right,
+            ..
         }
-        _ => false,
-    }
+        | Expr::ILike {
+            expr: left,
+            pattern: right,
+            ..
+        }
+        | Expr::RLike {
+            expr: left,
+            pattern: right,
+            ..
+        } => vec![left.as_mut(), right.as_mut()],
+        Expr::Between {
+            expr, low, high, ..
+        } => vec![expr.as_mut(), low.as_mut(), high.as_mut()],
+        Expr::InList { expr, list, .. } => std::iter::once(expr.as_mut()).chain(list).collect(),
+        Expr::Tuple(items) => items.iter_mut().collect(),
+        Expr::Function(f) => match &mut f.args {
+            FunctionArguments::List(list) => list
+                .args
+                .iter_mut()
+                .filter_map(|a| match a {
+                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(e),
+                        ..
+                    } => Some(e),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => operand
+            .as_deref_mut()
+            .into_iter()
+            .chain(conditions)
+            .chain(results)
+            .chain(else_result.as_deref_mut())
+            .collect(),
+        _ => return None,
+    })
+}
+
+/// Does `expr` contain an aggregate function anywhere?
+fn contains_aggregate(expr: &Expr) -> bool {
+    agg_of(expr).is_some()
+        || operands(expr).is_some_and(|ops| ops.into_iter().any(contains_aggregate))
 }
 
 fn contains_window(expr: &Expr) -> bool {
@@ -1099,57 +1207,14 @@ fn rewrite_aggregates(
         return Ok(expr.clone());
     }
     let mut e = expr.clone();
-    match &mut e {
-        Expr::Nested(inner)
-        | Expr::Collate { expr: inner, .. }
-        | Expr::UnaryOp { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. } => {
-            **inner = rewrite_aggregates(inner, schema, aggs, arg_exprs, agg_types)?;
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            **left = rewrite_aggregates(left, schema, aggs, arg_exprs, agg_types)?;
-            **right = rewrite_aggregates(right, schema, aggs, arg_exprs, agg_types)?;
-        }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &mut f.args {
-                for a in &mut list.args {
-                    match a {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(x))
-                        | FunctionArg::Named {
-                            arg: FunctionArgExpr::Expr(x),
-                            ..
-                        } => {
-                            *x = rewrite_aggregates(x, schema, aggs, arg_exprs, agg_types)?;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                **o = rewrite_aggregates(o, schema, aggs, arg_exprs, agg_types)?;
-            }
-            for c in conditions.iter_mut() {
-                *c = rewrite_aggregates(c, schema, aggs, arg_exprs, agg_types)?;
-            }
-            for r in results.iter_mut() {
-                *r = rewrite_aggregates(r, schema, aggs, arg_exprs, agg_types)?;
-            }
-            if let Some(er) = else_result {
-                **er = rewrite_aggregates(er, schema, aggs, arg_exprs, agg_types)?;
-            }
-        }
-        _ => {
-            return Err(Error::Unsupported(
-                "aggregate nested in an unsupported expression".into(),
-            ))
-        }
+    // `contains_aggregate` found one among the operands, so there are some.
+    let Some(ops) = operands_mut(&mut e) else {
+        return Err(Error::Unsupported(
+            "aggregate nested in an unsupported expression".into(),
+        ));
+    };
+    for op in ops {
+        *op = rewrite_aggregates(op, schema, aggs, arg_exprs, agg_types)?;
     }
     Ok(e)
 }

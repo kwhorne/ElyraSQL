@@ -328,6 +328,17 @@ gaps:
   MySQL describes as utf8mb4 text without the flag. Not yet: a view's or
   derived table's date column keeps the binary charset, where MySQL sends
   utf8mb4.
+- **`RETURNING`** (since 1.13.20) on `INSERT`, `REPLACE`, `UPDATE` and
+  `DELETE` is refused with 1064, as MySQL refuses it; ElyraSQL does not
+  return rows from a write as MariaDB does.
+- **Expressions over aggregates** (since 1.13.20) have MySQL's result
+  types, signed and UNSIGNED: `COALESCE(MAX(n), 0)` is a BIGINT,
+  `COUNT(*) + 1` a BIGINT, `COALESCE(MAX(u), 0)` over a BIGINT UNSIGNED a
+  DECIMAL. Not yet: an expression without aggregates is typed by its
+  values, so `COALESCE(u, 0)` there is a BIGINT UNSIGNED where MySQL has a
+  DECIMAL, a comparison is a TINYINT where MySQL has a BIGINT, and a
+  column computed over no rows is a VAR_STRING. A row comparison,
+  `(a, b) = (1, 2)`, is not supported (1235).
 - **The row alias of an upsert** (since 1.13.19): `INSERT ... VALUES (...)
   AS new [(c1, ...)] ON DUPLICATE KEY UPDATE c = new.c`, as MySQL 8.0.19 has
   it, besides `VALUES(c)`. The row has the inserted columns, under the

@@ -42,6 +42,9 @@ enum Num {
     Int {
         digits: u64,
         literal: bool,
+        /// An UNSIGNED column: arithmetic over it is unsigned, and a common
+        /// type of it and a signed integer is a DECIMAL, as in MySQL.
+        unsigned: bool,
     },
     Decimal {
         precision: u64,
@@ -84,6 +87,13 @@ fn int(nullable: bool) -> ViewColumn {
 fn bigint(nullable: bool) -> ViewColumn {
     column(
         decl("bigint", "bigint".into(), None, Some(19), Some(0)),
+        nullable,
+    )
+}
+
+fn int_unsigned(nullable: bool) -> ViewColumn {
+    column(
+        decl("int", "int unsigned".into(), None, Some(10), Some(0)),
         nullable,
     )
 }
@@ -152,6 +162,7 @@ fn numeric(c: &ViewColumn) -> Option<Num> {
         return Some(Num::Int {
             digits,
             literal: true,
+            unsigned: false,
         });
     }
     let d = &c.declaration;
@@ -160,6 +171,7 @@ fn numeric(c: &ViewColumn) -> Option<Num> {
             Some(Num::Int {
                 digits: d.numeric_precision.unwrap_or(10),
                 literal: false,
+                unsigned: d.column_type.ends_with("unsigned"),
             })
         }
         "decimal" => Some(Num::Decimal {
@@ -220,13 +232,16 @@ pub(crate) fn implicit_default(declaration: &ColumnDeclaration) -> Option<String
 /// The type of a numeric result.
 fn of_num(num: Num, nullable: bool) -> ViewColumn {
     match num {
-        Num::Int { digits, literal } => {
-            if literal || digits <= 9 {
-                int(nullable)
-            } else {
-                bigint(nullable)
-            }
-        }
+        Num::Int {
+            digits,
+            literal,
+            unsigned,
+        } => match (unsigned, literal || digits <= 9) {
+            (false, true) => int(nullable),
+            (false, false) => bigint(nullable),
+            (true, true) => int_unsigned(nullable),
+            (true, false) => bigint_unsigned(nullable),
+        },
         Num::Decimal { precision, scale } => decimal(precision, scale, nullable),
         Num::Float => double(nullable),
     }
@@ -255,11 +270,16 @@ fn arithmetic(op: &BinaryOperator, a: Num, b: Num, nullable: bool) -> ViewColumn
             Num::Int { literal: true, .. }
         )
     );
+    // Integer arithmetic with an UNSIGNED operand is unsigned.
+    let unsigned = [a, b]
+        .iter()
+        .any(|n| matches!(n, Num::Int { unsigned: true, .. }));
     match op {
         BinaryOperator::Divide => {
             let scale = s1 + 4;
             decimal(p1 - s1 + s2 + scale, scale, nullable)
         }
+        BinaryOperator::MyIntegerDivide if unsigned => bigint_unsigned(nullable),
         BinaryOperator::MyIntegerDivide => bigint(nullable),
         _ if both_int => of_num(
             Num::Int {
@@ -268,6 +288,7 @@ fn arithmetic(op: &BinaryOperator, a: Num, b: Num, nullable: bool) -> ViewColumn
                     _ => p1.max(p2) + 1,
                 },
                 literal: both_literal,
+                unsigned,
             },
             nullable,
         ),
@@ -322,10 +343,20 @@ fn common(values: &[ViewColumn], nullable: bool) -> Option<ViewColumn> {
         let literal = nums
             .iter()
             .all(|n| matches!(n, Num::Int { literal: true, .. }));
-        return Some(if literal {
-            int(nullable)
-        } else {
-            bigint(nullable)
+        let unsigned = nums
+            .iter()
+            .filter(|n| matches!(n, Num::Int { unsigned: true, .. }))
+            .count();
+        // UNSIGNED and signed integers have no integer type in common:
+        // `COALESCE(u, 0)` over a BIGINT UNSIGNED is a `decimal(20,0)`.
+        if unsigned > 0 && unsigned < nums.len() {
+            let digits = nums.iter().map(|n| as_decimal(*n).0).max()?;
+            return Some(decimal(digits, 0, nullable));
+        }
+        return Some(match (literal, unsigned > 0) {
+            (true, _) => int(nullable),
+            (false, true) => bigint_unsigned(nullable),
+            (false, false) => bigint(nullable),
         });
     }
     let scale = nums.iter().map(|n| as_decimal(*n).1).max()?;
@@ -406,6 +437,44 @@ pub(crate) fn expr_column(
     Some(match expr {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column,
         _ => with_implicit_default(column),
+    })
+}
+
+/// The result type of a numeric `expr` by MySQL's rules, for a result
+/// column; `column_type` gives the storage type of a column it names. None
+/// for an expression these rules do not cover or whose result is not a
+/// number, which the caller types its own way.
+///
+/// For an expression over aggregates, whose values ElyraSQL computes in
+/// its own numeric variants: `COALESCE(MAX(n), 0)` is a BIGINT, not text,
+/// and `MAX(u) + 1` over a BIGINT UNSIGNED one, not a DOUBLE.
+pub(crate) fn numeric_result_type(
+    expr: &Expr,
+    column_type: &dyn Fn(&Expr) -> Option<elyra_core::ColumnType>,
+) -> Option<elyra_core::ColumnType> {
+    use elyra_core::ColumnType;
+    let column_of = |e: &Expr| {
+        let ty = column_type(e)?;
+        Some(column(
+            crate::exec::declaration_from_storage_type(&ty),
+            true,
+        ))
+    };
+    let declaration = typed(expr, &column_of)?.declaration;
+    Some(match declaration.data_type.as_str() {
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
+            if declaration.column_type.ends_with("unsigned") {
+                ColumnType::UInt
+            } else {
+                ColumnType::Int
+            }
+        }
+        "decimal" => ColumnType::Decimal(
+            u8::try_from(declaration.numeric_precision?).ok()?,
+            u8::try_from(declaration.numeric_scale?).ok()?,
+        ),
+        "double" | "float" => ColumnType::Float,
+        _ => return None,
     })
 }
 
@@ -714,6 +783,7 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         "nullif" => {
             let c = arg(0)?;
             match numeric(&c) {
+                Some(Num::Int { unsigned: true, .. }) => bigint_unsigned(true),
                 Some(Num::Int { .. }) => bigint(true),
                 _ => ViewColumn {
                     nullable: true,
@@ -731,6 +801,7 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         "abs" => {
             let c = arg(0)?;
             match numeric(&c)? {
+                Num::Int { unsigned: true, .. } => bigint_unsigned(c.nullable),
                 Num::Int { .. } => bigint(c.nullable),
                 num => of_num(num, c.nullable),
             }
