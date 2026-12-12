@@ -6,6 +6,25 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.21] - 2026-12-12
+
+Comparisons sent as BIGINTs, and `UNION` columns typed from every branch.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A comparison or other predicate (`n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
+  `EXISTS`, ...) is described as a BIGINT (`LONGLONG`), not a TINYINT; a
+  BOOL column itself is still a TINYINT. Drivers that decode either as an
+  integer see no difference; a client that matched on the TINY type code
+  should accept LONGLONG, as against MySQL.
+- A `UNION`, `INTERSECT` or `EXCEPT` whose branches have different types
+  now returns MySQL's type and the values converted to it: a number mixed
+  with text is text, an integer with a DECIMAL the DECIMAL (`5` is `5.00`),
+  a DATE with a DATETIME a DATETIME. Such a query used to return wrong values
+  or close the connection. Branches of different widths fail with 1222
+  instead of 1105.
+
 ### Fixed
 
 - **Comparisons are sent as BIGINTs.** `n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
