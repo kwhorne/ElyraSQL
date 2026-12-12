@@ -2053,6 +2053,16 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
+        // Several statements run one by one, each as if sent alone; see
+        // `sqllex::split_statements`. A server that writes a result per
+        // statement splits them itself.
+        if let Some(statements) = sqllex::split_statements(sql) {
+            let mut out = Vec::new();
+            for statement in &statements {
+                out.extend(Box::pin(self.execute_text(statement, privilege, user, sess)).await?);
+            }
+            return Ok(out);
+        }
         if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
             return res;
         }

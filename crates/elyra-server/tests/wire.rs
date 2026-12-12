@@ -19194,6 +19194,234 @@ async fn pipes_in_views_and_tables_mean_what_they_meant() {
     assert_eq!(rows[0].get::<i64, _>(0), Some(1));
 }
 
+/// The tables of a report from a Laravel application moved to a Rust
+/// driver (`mysql_async`), which runs every query as a server-side prepared
+/// statement: an order may have no customer.
+async fn orders_and_customers(c: &mut mysql_async::Conn) {
+    for sql in [
+        "CREATE TABLE zz_customers (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+         name VARCHAR(100) NOT NULL, city VARCHAR(100) NULL)",
+        "CREATE TABLE zz_orders (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+         customer_id BIGINT UNSIGNED NULL, due_date DATE NOT NULL, total DECIMAL(12,2) NOT NULL)",
+        "INSERT INTO zz_customers (name, city) VALUES ('Acme', NULL)",
+        "INSERT INTO zz_orders (customer_id, due_date, total) VALUES \
+         (1, '2026-12-01', 100.00), (NULL, '2026-12-02', 50.00)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn outer_joins_are_nullable_over_the_binary_protocol() {
+    // A NOT NULL column on the side an outer join can leave without a row
+    // kept its NOT_NULL flag, and the binary-protocol writer, sent a NULL in
+    // it, closed the connection ("given NULL value for NOT NULL column").
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    orders_and_customers(&mut c).await;
+    let cases: &[(&str, &[bool])] = &[
+        (
+            "SELECT zz_customers.name FROM zz_orders LEFT JOIN zz_customers \
+             ON zz_customers.id = zz_orders.customer_id ORDER BY zz_orders.id",
+            &[false],
+        ),
+        (
+            "SELECT o.due_date, c.name FROM zz_customers c RIGHT JOIN zz_orders o \
+             ON c.id = o.customer_id ORDER BY o.id",
+            &[true, false],
+        ),
+        (
+            "SELECT o.id, c.name, c2.name FROM zz_orders o LEFT JOIN zz_customers c \
+             ON c.id = o.customer_id JOIN zz_customers c2 ON c2.id = 1 ORDER BY o.id",
+            &[true, false, true],
+        ),
+        (
+            "SELECT d.name FROM zz_orders o LEFT JOIN (SELECT id, name FROM zz_customers) d \
+             ON d.id = o.customer_id ORDER BY o.id",
+            &[false],
+        ),
+        (
+            "SELECT x.name FROM (SELECT c.name FROM zz_orders o LEFT JOIN zz_customers c \
+             ON c.id = o.customer_id ORDER BY o.id) x",
+            &[false],
+        ),
+        (
+            "SELECT name FROM zz_customers UNION ALL SELECT c.name FROM zz_orders o \
+             LEFT JOIN zz_customers c ON c.id = o.customer_id",
+            &[false],
+        ),
+    ];
+    for (sql, not_null) in cases {
+        let rows: Vec<mysql_async::Row> = c
+            .exec(*sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let flags: Vec<bool> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.flags().contains(MySqlColumnFlags::NOT_NULL_FLAG))
+            .collect();
+        assert_eq!(flags, *not_null, "{sql}");
+        assert!(
+            rows.iter().any(|r| r.as_ref(rows[0].len() - 1).is_some()),
+            "{sql}"
+        );
+    }
+    let names: Vec<Option<String>> = c
+        .exec(
+            "SELECT zz_customers.name FROM zz_orders LEFT JOIN zz_customers \
+             ON zz_customers.id = zz_orders.customer_id ORDER BY zz_orders.id",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names, [Some("Acme".to_string()), None]);
+}
+
+#[tokio::test]
+async fn correlated_subqueries_keep_column_types() {
+    // Beside a correlated subquery in the select list, DATE and DECIMAL
+    // columns -- and the subquery's own SUM() or MAX() -- were sent as
+    // VAR_STRING, which a typed client cannot decode as a date or an amount.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    orders_and_customers(&mut c).await;
+    let cases: &[(&str, &[T])] = &[
+        (
+            "SELECT zz_orders.due_date, (SELECT SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.customer_id = zz_orders.id) AS c FROM zz_orders WHERE zz_orders.id = 1",
+            &[T::MYSQL_TYPE_DATE, T::MYSQL_TYPE_NEWDECIMAL],
+        ),
+        (
+            "SELECT zz_orders.total, (SELECT COUNT(*) FROM zz_customers AS c \
+             WHERE c.id = zz_orders.customer_id) AS n FROM zz_orders WHERE zz_orders.id = 1",
+            &[T::MYSQL_TYPE_NEWDECIMAL, T::MYSQL_TYPE_LONGLONG],
+        ),
+        (
+            "SELECT COALESCE((SELECT SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.id = zz_orders.id), 0) AS s FROM zz_orders",
+            &[T::MYSQL_TYPE_NEWDECIMAL],
+        ),
+        (
+            "SELECT (SELECT -SUM(o2.total) FROM zz_orders AS o2 WHERE o2.id = zz_orders.id) AS s \
+             FROM zz_orders",
+            &[T::MYSQL_TYPE_NEWDECIMAL],
+        ),
+        (
+            "SELECT o.total - (SELECT SUM(o2.total) FROM zz_orders o2 WHERE o2.id = o.id) AS d, \
+             (SELECT MAX(o2.due_date) FROM zz_orders o2 WHERE o2.id = o.id) AS md FROM zz_orders o",
+            &[T::MYSQL_TYPE_NEWDECIMAL, T::MYSQL_TYPE_DATE],
+        ),
+        // A join and a correlated subquery, as a query builder writes them.
+        (
+            "SELECT zz_orders.id, zz_orders.due_date, zz_orders.total, zz_customers.name, \
+             COALESCE((SELECT -SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.customer_id = zz_orders.id AND o2.id NOT IN (5, 6)), 0) AS credited \
+             FROM zz_orders LEFT JOIN zz_customers ON zz_customers.id = zz_orders.customer_id \
+             ORDER BY zz_orders.id",
+            &[
+                T::MYSQL_TYPE_LONGLONG,
+                T::MYSQL_TYPE_DATE,
+                T::MYSQL_TYPE_NEWDECIMAL,
+                T::MYSQL_TYPE_VAR_STRING,
+                T::MYSQL_TYPE_NEWDECIMAL,
+            ],
+        ),
+    ];
+    for (sql, types) in cases {
+        let rows: Vec<mysql_async::Row> = c
+            .exec(*sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got: Vec<T> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.column_type())
+            .collect();
+        assert_eq!(got, *types, "{sql}");
+    }
+    // The values decode as the types say.
+    let row: (mysql_async::Value, String, String) = c
+        .exec_first(
+            "SELECT zz_orders.due_date, zz_orders.total, (SELECT SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.customer_id = zz_orders.id) AS c FROM zz_orders WHERE zz_orders.id = 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.0, mysql_async::Value::Date(2026, 12, 1, 0, 0, 0, 0));
+    assert_eq!((row.1.as_str(), row.2.as_str()), ("100.00", "100.00"));
+}
+
+#[tokio::test]
+async fn multi_statements_run_each_statement_and_answer_each() {
+    // `SET FOREIGN_KEY_CHECKS = 0; DROP TABLE a, b`, as Laravel's
+    // migrate:fresh sends it, was read as one SET whose assignments ran on
+    // into the DROP (1064). Any query of several statements answered with
+    // the first statement's result only, and one starting with SET ran
+    // nothing after it.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE zz_drop_a (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TABLE zz_drop_b (id INT PRIMARY KEY, a_id INT, \
+         FOREIGN KEY (a_id) REFERENCES zz_drop_a (id))",
+    )
+    .await
+    .unwrap();
+    c.query_drop("SET FOREIGN_KEY_CHECKS = 0; DROP TABLE zz_drop_a, zz_drop_b")
+        .await
+        .unwrap();
+    let left: Vec<String> = c.query("SHOW TABLES LIKE 'zz_drop%'").await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+
+    // A result per statement, in order.
+    let mut result = c
+        .query_iter("SET @a = 1; SET @b = 2, @c = 3; SELECT @a, @b, @c; SELECT 4")
+        .await
+        .unwrap();
+    let mut sets = Vec::new();
+    while !result.is_empty() {
+        let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+        sets.push(
+            rows.iter()
+                .map(|r| {
+                    (0..r.len())
+                        .map(|i| r.get::<i64, _>(i).unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    drop(result);
+    assert_eq!(
+        sets,
+        [vec![], vec![], vec![vec![1, 2, 3]], vec![vec![4]]],
+        "result sets"
+    );
+
+    // An error is the last result: the statements after it do not run.
+    let mut result = c
+        .query_iter("SELECT 1; SELECT * FROM zz_nope; SET @after = 1")
+        .await
+        .unwrap();
+    let first: Vec<i64> = result.collect().await.unwrap();
+    assert_eq!(first, [1]);
+    assert!(result.collect::<mysql_async::Row>().await.is_err());
+    drop(result);
+    let after: Option<Option<i64>> = c.query_first("SELECT @after").await.unwrap();
+    assert_eq!(after, Some(None));
+
+    // A procedure's body keeps its own `;`.
+    c.query_drop("CREATE PROCEDURE zz_p() BEGIN SELECT 1; SELECT 2; END")
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;

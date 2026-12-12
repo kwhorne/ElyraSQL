@@ -8286,12 +8286,84 @@ async fn select_with_stack(
 
     let _nesting = QueryNestingGuard::enter()?;
     let mut future = Box::pin(select_inner(db, vindex, query));
-    std::future::poll_fn(move |context| {
+    let mut result = std::future::poll_fn(move |context| {
         stacker::maybe_grow(RED_ZONE, STACK_SIZE, || {
             std::future::Future::poll(future.as_mut(), context)
         })
     })
-    .await
+    .await?;
+    if let (QueryResult::Rows(stream), SetExpr::Select(select)) = (&mut result, query.body.as_ref())
+    {
+        outer_joined_columns_are_nullable(select, &mut stream.schema);
+    }
+    Ok(result)
+}
+
+/// Mark nullable the result columns an outer join can leave without a row:
+/// those of the right side of a LEFT JOIN, the left of a RIGHT JOIN and both
+/// sides of a FULL JOIN, as MySQL describes them. They kept their table's
+/// NOT NULL, and a binary-protocol client was sent a NULL in a column it was
+/// told could hold none -- which closed the connection.
+fn outer_joined_columns_are_nullable(select: &Select, schema: &mut Schema) {
+    let mut outer: Vec<String> = Vec::new();
+    for from in &select.from {
+        let mut before = factor_names(&from.relation);
+        for join in &from.joins {
+            let names = factor_names(&join.relation);
+            match &join.join_operator {
+                JoinOperator::LeftOuter(_) => outer.extend(names.iter().cloned()),
+                JoinOperator::RightOuter(_) => outer.extend(before.iter().cloned()),
+                JoinOperator::FullOuter(_) => {
+                    outer.extend(before.iter().cloned());
+                    outer.extend(names.iter().cloned());
+                }
+                _ => {}
+            }
+            before.extend(names);
+        }
+    }
+    if outer.is_empty() {
+        return;
+    }
+    for i in 0..schema.columns.len() {
+        let joined = schema
+            .table_of(i)
+            .is_some_and(|table| outer.iter().any(|o| o.eq_ignore_ascii_case(table)));
+        if joined {
+            schema.columns[i].nullable = true;
+        }
+    }
+}
+
+/// The names the relations of `factor` are known by: its alias, or a table's
+/// own name; every relation of a parenthesised join.
+fn factor_names(factor: &TableFactor) -> Vec<String> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => alias
+            .as_ref()
+            .map(|a| a.name.value.clone())
+            .or_else(|| name.0.last().map(|i| i.value.clone()))
+            .into_iter()
+            .collect(),
+        TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. } => {
+            alias.iter().map(|a| a.name.value.clone()).collect()
+        }
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => match alias {
+            Some(a) => vec![a.name.value.clone()],
+            None => std::iter::once(&table_with_joins.relation)
+                .chain(table_with_joins.joins.iter().map(|j| &j.relation))
+                .flat_map(factor_names)
+                .collect(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 async fn select_inner(
@@ -11654,6 +11726,66 @@ fn bind_row(db: &Session, expr: &Expr, schema: &Schema, row: &[Value]) -> Result
     }
 }
 
+/// `expr` with `bind` applied to its subqueries only: the outer row is bound
+/// into them, and the expression's own column references stay columns, read
+/// from the row with their types. Binding those too made a DATE or DECIMAL
+/// column beside a correlated subquery a string literal, typed as text.
+fn bind_in_subqueries(expr: &Expr, bind: &dyn Fn(&Expr) -> Result<Expr>) -> Result<Expr> {
+    let error = std::cell::RefCell::new(None);
+    let bound = map_expr(expr, &|e| match e {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => match bind(e) {
+            Ok(bound) => Some(bound),
+            Err(e) => {
+                error.borrow_mut().get_or_insert(e);
+                None
+            }
+        },
+        _ => None,
+    });
+    match error.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(bound),
+    }
+}
+
+/// The result column for a projected expression evaluated per row: a column
+/// reference keeps its source column's type, nullability, collation and
+/// metadata; any other expression is typed by its first non-NULL value, or,
+/// all NULL, by what it computes, and carries its own metadata.
+fn per_row_column<'v>(
+    name: String,
+    expr: &Expr,
+    source: Option<&ColumnDef>,
+    mut values: impl Iterator<Item = &'v Value>,
+    column_of: &dyn Fn(&Expr) -> Option<ColumnDef>,
+) -> ColumnDef {
+    if let Some(source) = source {
+        return ColumnDef {
+            name,
+            qualifier: Vec::new(),
+            ..source.clone()
+        };
+    }
+    let ty = values
+        .find(|v| !v.is_null())
+        .map(infer_val)
+        .or_else(|| predicate::time_arith_type(expr, &|arg| column_of(arg).map(|c| c.ty)))
+        .unwrap_or(ColumnType::Text);
+    ColumnDef {
+        name,
+        ty,
+        nullable: true,
+        collation: predicate::explicit_collation(expr).unwrap_or(elyra_core::Collation::Ci),
+        qualifier: Vec::new(),
+        result_metadata: elyra_core::ResultColumnMetadata {
+            fractional_digits: predicate::fractional_digits_with(expr, &|arg| {
+                column_of(arg).map(|c| predicate::column_precision(&c))
+            }),
+            ..expression_metadata(expr)
+        },
+    }
+}
+
 /// Execute a join whose WHERE or SELECT list has a correlated subquery: build
 /// the joined rows, then bind outer references and resolve the subqueries per
 /// row for both the filter and the projection.
@@ -11826,7 +11958,7 @@ async fn join_correlated_select(
             match item {
                 Projection::Column(index) => vals.push(row[*index].clone()),
                 Projection::Expr(expr) => {
-                    let bound = bind_row(db, expr, &schema, row)?;
+                    let bound = bind_in_subqueries(expr, &|e| bind_row(db, e, &schema, row))?;
                     let resolved =
                         resolve_subqueries_with_outer(db, vindex, bound, &schema, row).await?;
                     vals.push(predicate::eval_row(&resolved, &schema, row)?);
@@ -11836,13 +11968,19 @@ async fn join_correlated_select(
         out_rows.push(vals);
     }
 
+    let column_of = |e: &Expr| expr_col_index(e, &schema).map(|i| schema.columns[i].clone());
     for index in inferred {
-        outcols[index].ty = out_rows
-            .iter()
-            .map(|row| &row[index])
-            .find(|v| !v.is_null())
-            .map(infer_val)
-            .unwrap_or(ColumnType::Text);
+        let Projection::Expr(expr) = projection[index] else {
+            continue;
+        };
+        let name = std::mem::take(&mut outcols[index].name);
+        outcols[index] = per_row_column(
+            name,
+            expr,
+            column_of(expr).as_ref(),
+            out_rows.iter().map(|row| &row[index]),
+            &column_of,
+        );
     }
     Ok(QueryResult::Rows(RowStream::literal(
         Schema::with_tables(outcols, outtables),
@@ -23586,7 +23724,8 @@ async fn correlated_select(
                     continue;
                 }
             };
-            let bound = bind_outer(db, expr, outer, &def.schema, row);
+            let bound =
+                bind_in_subqueries(expr, &|e| Ok(bind_outer(db, e, outer, &def.schema, row)))?;
             let resolved =
                 resolve_subqueries_with_outer(db, vindex, bound, &def.schema, row).await?;
             vals.push(predicate::eval_row(&resolved, &def.schema, row)?);
@@ -23620,19 +23759,29 @@ async fn correlated_select(
                     _ => format!("col{}", cols.len()),
                 };
                 let ci = cols.len();
-                let ty = out_rows
-                    .first()
-                    .and_then(|r| r.get(ci))
-                    .map(infer_val)
-                    .unwrap_or(ColumnType::Text);
-                cols.push(ColumnDef {
+                let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+                else {
+                    unreachable!()
+                };
+                let column_of = |e: &Expr| {
+                    let index = match e {
+                        Expr::Identifier(i) => {
+                            predicate::resolve_index_parts(std::slice::from_ref(i), &def.schema)
+                        }
+                        Expr::CompoundIdentifier(parts) => {
+                            predicate::resolve_index_parts(parts, &def.schema)
+                        }
+                        _ => return None,
+                    };
+                    index.ok().map(|i| def.schema.columns[i].clone())
+                };
+                cols.push(per_row_column(
                     name,
-                    ty,
-                    nullable: true,
-                    collation: elyra_core::Collation::Ci,
-                    qualifier: Vec::new(),
-                    result_metadata: Default::default(),
-                });
+                    expr,
+                    column_of(expr).as_ref(),
+                    out_rows.iter().filter_map(|r| r.get(ci)),
+                    &column_of,
+                ));
             }
         }
     }
@@ -24391,6 +24540,15 @@ async fn execute_set_query(
         None => None,
     };
     apply_offset_limit(&mut out, offset, limit);
+    // The columns are the first branch's, but any branch can put a NULL in
+    // one that is NOT NULL there; such a column is nullable, as MySQL
+    // describes it.
+    let mut schema = schema;
+    for (i, column) in schema.columns.iter_mut().enumerate() {
+        if !column.nullable && out.iter().any(|row| row.get(i).is_some_and(Value::is_null)) {
+            column.nullable = true;
+        }
+    }
     Ok(QueryResult::Rows(RowStream::literal(schema, out)))
 }
 
@@ -24570,16 +24728,34 @@ async fn materialize_query_result(result: QueryResult) -> Result<(Schema, Vec<Ve
 }
 
 fn value_to_expr(v: &Value) -> Expr {
-    use sqlparser::ast::Value as V;
+    use sqlparser::ast::{DataType, TimezoneInfo, Value as V};
+    // A DECIMAL, DATE, DATETIME or TIME stays one: a DECIMAL as the exact
+    // number it is, a date or time as the CAST a literal of it becomes, with
+    // its fractional digits. As a string, a correlated subquery's SUM() or
+    // MAX(date) -- and arithmetic over it -- was text or a DOUBLE.
+    let temporal = |data_type: fn(Option<u64>) -> DataType| {
+        let text = v.to_wire_string().unwrap_or_default();
+        let digits = text
+            .rsplit_once('.')
+            .map(|(_, fraction)| fraction.len() as u64)
+            .filter(|&digits| digits > 0);
+        Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast,
+            expr: Box::new(Expr::Value(V::SingleQuotedString(text))),
+            data_type: data_type(digits),
+            format: None,
+        }
+    };
     let lit = match v {
         Value::Null => V::Null,
         Value::Bool(b) => V::Boolean(*b),
         Value::Int(i) => V::Number(i.to_string(), false),
         Value::UInt(u) => V::Number(u.to_string(), false),
         Value::Float(f) => V::Number(f.to_string(), false),
-        Value::Decimal(..) | Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
-            V::SingleQuotedString(v.to_wire_string().unwrap_or_default())
-        }
+        Value::Decimal(..) => V::Number(v.to_wire_string().unwrap_or_default(), false),
+        Value::Date(_) => return temporal(|_| DataType::Date),
+        Value::DateTime(_) => return temporal(DataType::Datetime),
+        Value::Time(_) => return temporal(|digits| DataType::Time(digits, TimezoneInfo::None)),
         Value::Text(s) | Value::Json(s) => V::SingleQuotedString(s.clone()),
         Value::Bytes(_) | Value::Vector(_) => {
             V::SingleQuotedString(v.to_wire_string().unwrap_or_default())

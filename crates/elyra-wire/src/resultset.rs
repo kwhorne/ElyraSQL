@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::io::{self, Write};
 
 use byteorder::WriteBytesExt;
-use mysql_common::constants::{CapabilityFlags, ColumnFlags, StatusFlags};
+use mysql_common::constants::{CapabilityFlags, StatusFlags};
 use tokio::io::AsyncWrite;
 
 use crate::packet_writer::PacketWriter;
@@ -170,7 +170,16 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     /// See [`RowWriter`](struct.RowWriter.html).
     pub async fn start(mut self, columns: &'a [Column]) -> io::Result<RowWriter<'a, W>> {
         self.finalize(true).await?;
-        RowWriter::new(self, columns).await
+        RowWriter::new(self, Cow::Borrowed(columns)).await
+    }
+
+    /// [`start`](struct.QueryResultWriter.html#method.start) with columns the
+    /// writer keeps, so the `QueryResultWriter` it yields back for the next
+    /// resultset does not borrow them: a server that learns each resultset's
+    /// columns only as it runs the statement can loop over several.
+    pub async fn start_owned(mut self, columns: Vec<Column>) -> io::Result<RowWriter<'a, W>> {
+        self.finalize(true).await?;
+        RowWriter::new(self, Cow::Owned(columns)).await
     }
 
     /// Send an empty resultset response to the client indicating that `rows` rows were affected by
@@ -241,7 +250,7 @@ pub struct RowWriter<'a, W: AsyncWrite + Unpin> {
     result: Option<QueryResultWriter<'a, W>>,
     bitmap_len: usize,
     data: Vec<u8>,
-    columns: &'a [Column],
+    columns: Cow<'a, [Column]>,
 
     // next column to write for the current row
     // NOTE: (ab)used to track number of *rows* for a zero-column resultset
@@ -255,7 +264,7 @@ where
 {
     async fn new(
         result: QueryResultWriter<'a, W>,
-        columns: &'a [Column],
+        columns: Cow<'a, [Column]>,
     ) -> io::Result<RowWriter<'a, W>> {
         let bitmap_len = (columns.len() + 7 + 2) / 8;
         let client_capabilities = result.client_capabilities;
@@ -278,7 +287,7 @@ where
     async fn start(&mut self) -> io::Result<()> {
         if !self.columns.is_empty() {
             writers::column_definitions(
-                self.columns,
+                &*self.columns,
                 self.result.as_mut().unwrap().writer,
                 self.client_capabilities,
             )
@@ -322,17 +331,13 @@ where
                 )
             })?;
             if v.is_null() {
-                if c.colflags.contains(ColumnFlags::NOT_NULL_FLAG) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "given NULL value for NOT NULL column",
-                    ));
-                } else {
-                    // https://web.archive.org/web/20170404144156/https://dev.mysql.com/doc/internals/en/null-bitmap.html
-                    // NULL-bitmap-byte = ((field-pos + offset) / 8)
-                    // NULL-bitmap-bit  = ((field-pos + offset) % 8)
-                    self.data[(self.col + 2) / 8] |= 1u8 << ((self.col + 2) % 8);
-                }
+                // A NULL is sent as one even in a column described NOT NULL:
+                // the description is wrong then, and refusing the row closed
+                // the client's connection over it.
+                // https://web.archive.org/web/20170404144156/https://dev.mysql.com/doc/internals/en/null-bitmap.html
+                // NULL-bitmap-byte = ((field-pos + offset) / 8)
+                // NULL-bitmap-bit  = ((field-pos + offset) % 8)
+                self.data[(self.col + 2) / 8] |= 1u8 << ((self.col + 2) % 8);
             } else {
                 v.to_mysql_bin(&mut self.data, c)?;
             }
