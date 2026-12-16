@@ -331,11 +331,11 @@ impl ElyraShim {
                 Ok(outcomes) => outcomes,
                 Err(e) => return writer.error(elyra_kind(&e), e.to_string().as_bytes()).await,
             };
-            let in_trans = self.session.in_txn();
+            let status = session_status(&self.session);
             if i + 1 == statements.len() {
-                return write_outcomes(outcomes, writer, in_trans, is_call(statement)).await;
+                return write_outcomes(outcomes, writer, status, is_call(statement)).await;
             }
-            match write_more_outcomes(outcomes, writer, in_trans, is_call(statement)).await? {
+            match write_more_outcomes(outcomes, writer, status, is_call(statement)).await? {
                 Some(next) => writer = next,
                 None => return Ok(()),
             }
@@ -803,7 +803,13 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         }
         match res {
             Ok(outcomes) => {
-                write_outcomes(outcomes, results, self.session.in_txn(), is_call(&sql)).await
+                write_outcomes(
+                    outcomes,
+                    results,
+                    session_status(&self.session),
+                    is_call(&sql),
+                )
+                .await
             }
             Err(e) => {
                 results
@@ -834,6 +840,13 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             self.session.set_database(&old.database());
         }
         drop(old);
+    }
+
+    /// `COM_PING`, `COM_INIT_DB` and `COM_RESET_CONNECTION` answer with the
+    /// session's real flags: a client pings to learn whether its transaction
+    /// is still open.
+    fn status_flags(&self) -> StatusFlags {
+        session_status(&self.session)
     }
 
     async fn on_init<'a>(
@@ -881,12 +894,18 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             }
         }
         if let Some((cols, rows)) = self.observ_result(query) {
-            return write_string_rows(results, &cols, rows, self.session.in_txn()).await;
+            return write_string_rows(results, &cols, rows, session_status(&self.session)).await;
         }
         let res = self.run_text(query, results.client_found_rows()).await;
         match res {
             Ok(outcomes) => {
-                write_outcomes(outcomes, results, self.session.in_txn(), is_call(query)).await
+                write_outcomes(
+                    outcomes,
+                    results,
+                    session_status(&self.session),
+                    is_call(query),
+                )
+                .await
             }
             Err(e) => {
                 results
@@ -902,7 +921,7 @@ async fn write_string_rows<W: AsyncWrite + Send + Unpin>(
     results: QueryResultWriter<'_, W>,
     col_names: &[&str],
     rows: Vec<Vec<String>>,
-    in_trans: bool,
+    status: StatusFlags,
 ) -> Result<(), std::io::Error> {
     let cols: Vec<Column> = col_names
         .iter()
@@ -923,19 +942,29 @@ async fn write_string_rows<W: AsyncWrite + Send + Unpin>(
         }
         rw.end_row().await?;
     }
-    rw.finish_with_status(transaction_status(in_trans)).await
+    rw.finish_with_status(status).await
 }
 
 /// Rows pulled from storage per batch while streaming a result set. Bounds
 /// per-connection memory regardless of table size.
 const STREAM_BATCH: usize = 1024;
 
-fn transaction_status(in_trans: bool) -> StatusFlags {
-    if in_trans {
-        StatusFlags::SERVER_STATUS_IN_TRANS
-    } else {
-        StatusFlags::empty()
+/// The status flags MySQL puts in every OK and EOF packet:
+/// `SERVER_STATUS_IN_TRANS` while a transaction is open (and
+/// `SERVER_STATUS_IN_TRANS_READONLY` when it is read-only), and
+/// `SERVER_STATUS_AUTOCOMMIT` when autocommit is on.
+fn session_status(session: &elyra_engine::Session) -> StatusFlags {
+    let mut flags = StatusFlags::empty();
+    if session.autocommit() {
+        flags |= StatusFlags::SERVER_STATUS_AUTOCOMMIT;
     }
+    if session.in_txn() {
+        flags |= StatusFlags::SERVER_STATUS_IN_TRANS;
+        if session.in_read_only_txn() {
+            flags |= StatusFlags::SERVER_STATUS_IN_TRANS_READONLY;
+        }
+    }
+    flags
 }
 
 /// The wire columns of a result set.
@@ -990,12 +1019,12 @@ fn is_call(sql: &str) -> bool {
 async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
     mut outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'_, W>,
-    in_trans: bool,
+    status: StatusFlags,
     call: bool,
 ) -> Result<(), std::io::Error> {
     // Report an open transaction in the OK status flags so clients can track
     // transaction state correctly.
-    let status_flags = transaction_status(in_trans);
+    let status_flags = status;
     if call && outcomes.len() > 1 {
         return write_call_outcomes(outcomes, results, status_flags).await;
     }
@@ -1066,10 +1095,10 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
 async fn write_more_outcomes<'a, W: AsyncWrite + Send + Unpin>(
     outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'a, W>,
-    in_trans: bool,
+    status: StatusFlags,
     call: bool,
 ) -> Result<Option<QueryResultWriter<'a, W>>, std::io::Error> {
-    let status_flags = transaction_status(in_trans);
+    let status_flags = status;
     let mut outcomes = outcomes.into_iter();
     let outcomes: Vec<QueryResult> = if call {
         outcomes.collect()

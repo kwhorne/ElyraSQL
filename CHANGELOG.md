@@ -6,6 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`COM_PING` reported no open transaction.** The OK packet for `COM_PING`
+  had no status flags, so inside a transaction `SERVER_STATUS_IN_TRANS` was
+  cleared, also after a failed statement left the transaction open. A client
+  that pings to learn whether its transaction survived an error -- Laravel
+  for Rust 0.4 does -- took it for gone: it sent no `ROLLBACK TO SAVEPOINT`,
+  dropped the connection, and lost the outer transaction with the inner one.
+  `COM_PING`, `COM_INIT_DB`, `COM_RESET_CONNECTION`, `COM_FIELD_LIST` and the
+  OK packet after authentication now carry the session's flags, as MySQL's
+  do.
+- **`SERVER_STATUS_AUTOCOMMIT` and `SERVER_STATUS_IN_TRANS_READONLY`.** No OK
+  or EOF packet carried either flag, so a client reading autocommit from the
+  status (PyMySQL's `get_autocommit()`) saw it off. Every OK and EOF packet
+  now has `SERVER_STATUS_AUTOCOMMIT` while autocommit is on and
+  `SERVER_STATUS_IN_TRANS_READONLY` in a read-only transaction, and the
+  handshake greeting `SERVER_STATUS_AUTOCOMMIT`, as in MySQL.
+
 ## [1.13.23] - 2026-12-12
 
 SMALLINT, MEDIUMINT and INT columns sent as SHORT, INT24 and LONG.
