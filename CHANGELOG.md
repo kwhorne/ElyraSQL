@@ -6,6 +6,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.24] - 2026-12-16
+
+The status flags of `COM_PING` and every other OK packet, as MySQL sends them.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- The OK packet for `COM_PING` inside a transaction has
+  `SERVER_STATUS_IN_TRANS`. A client that pings to check its transaction
+  after an error (Laravel for Rust 0.4) now keeps it and its connection.
+- Every OK and EOF packet has `SERVER_STATUS_AUTOCOMMIT` while autocommit is
+  on, and `SERVER_STATUS_IN_TRANS_READONLY` in a read-only transaction. A
+  client that reads autocommit from the status flags (PyMySQL's
+  `get_autocommit()`) now sees it on, as against MySQL.
+
 ### Fixed
 
 - **`COM_PING` reported no open transaction.** The OK packet for `COM_PING`
