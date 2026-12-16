@@ -347,6 +347,14 @@ gaps:
   stays a `TINY`. Not yet: a scalar subquery of a BOOL or TINYINT column,
   `(SELECT b FROM t)`, is a `LONGLONG` where MySQL sends `TINY`; a predicate
   under `GROUP BY` or `DISTINCT` is a `LONGLONG` where MySQL sends `LONG`.
+- **Status flags** (since 1.13.24) in every OK and EOF packet are the
+  session's, as MySQL sends them: `SERVER_STATUS_IN_TRANS` while a
+  transaction is open, `SERVER_STATUS_IN_TRANS_READONLY` in a read-only one,
+  and `SERVER_STATUS_AUTOCOMMIT` while autocommit is on -- also in the OK
+  packets for `COM_PING`, `COM_INIT_DB`, `COM_RESET_CONNECTION` and the end
+  of authentication, which had none, so a ping inside a transaction reports
+  it open. Not yet: `COM_SET_OPTION` is answered with an OK packet where
+  MySQL sends an EOF packet; both carry the same flags.
 - **TINYINT columns** (since 1.13.22) are sent as `TINY`, one byte wide over
   the binary protocol, as MySQL sends them: `TINYINT(1)` (Laravel's boolean)
   with length 1, `TINYINT` with 4 and `TINYINT UNSIGNED` with 3 and the

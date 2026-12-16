@@ -28,13 +28,19 @@ use crate::{Column, ErrorKind, StatementData};
 /// Convenience type for responding to a client `USE <db>` command.
 pub struct InitWriter<'a, W> {
     pub(crate) client_capabilities: CapabilityFlags,
+    /// The session's status flags, sent in the OK packet.
+    pub(crate) status_flags: StatusFlags,
     pub(crate) writer: &'a mut PacketWriter<W>,
 }
 
 impl<'a, W: 'a + AsyncWrite + Unpin> InitWriter<'a, W> {
     /// Tell client that database context has been changed
     pub async fn ok(self) -> io::Result<()> {
-        writers::write_ok_packet(self.writer, self.client_capabilities, OkResponse::default()).await
+        let ok = OkResponse {
+            status_flags: self.status_flags,
+            ..Default::default()
+        };
+        writers::write_ok_packet(self.writer, self.client_capabilities, ok).await
     }
 
     /// Tell client that there was a problem changing the database context.

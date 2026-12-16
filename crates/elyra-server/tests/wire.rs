@@ -20043,6 +20043,150 @@ async fn smallint_mediumint_and_int_columns_are_sent_as_mysql_sends_them() {
     }
 }
 
+/// A bare-bones MySQL client over a socket, for what `mysql_async` does not
+/// expose: the status flags of an OK packet.
+struct RawConn {
+    stream: tokio::net::TcpStream,
+}
+
+impl RawConn {
+    /// Log in as `root` without a password and select no database.
+    async fn connect(port: u16) -> RawConn {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut conn = RawConn { stream };
+        let _greeting = conn.read_packet().await;
+        // CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
+        let capabilities: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
+        let mut response = Vec::new();
+        response.extend_from_slice(&capabilities.to_le_bytes());
+        response.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+        response.push(255); // utf8mb4_0900_ai_ci
+        response.extend_from_slice(&[0; 23]);
+        response.extend_from_slice(b"root\0");
+        response.push(0); // no auth response
+        response.extend_from_slice(b"mysql_native_password\0");
+        conn.write_packet(1, &response).await;
+        let ok = conn.read_packet().await;
+        assert_eq!(ok[0], 0x00, "login: {ok:?}");
+        conn
+    }
+
+    async fn read_packet(&mut self) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 4];
+        self.stream.read_exact(&mut header).await.unwrap();
+        let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        self.stream.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    async fn write_packet(&mut self, seq: u8, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let len = (payload.len() as u32).to_le_bytes();
+        self.stream
+            .write_all(&[len[0], len[1], len[2], seq])
+            .await
+            .unwrap();
+        self.stream.write_all(payload).await.unwrap();
+    }
+
+    /// Send a command and return the status flags of the OK packet it gets.
+    async fn command(&mut self, command: u8, argument: &[u8]) -> u16 {
+        let mut payload = vec![command];
+        payload.extend_from_slice(argument);
+        self.write_packet(0, &payload).await;
+        let ok = self.read_packet().await;
+        assert_eq!(ok[0], 0x00, "an OK packet: {ok:?}");
+        // 0x00, affected rows and last insert id as length-encoded integers
+        // (one byte each when below 251), then the two-byte status flags.
+        let mut at = 1;
+        for _ in 0..2 {
+            at += match ok[at] {
+                0xfc => 3,
+                0xfd => 4,
+                0xfe => 9,
+                _ => 1,
+            };
+        }
+        u16::from_le_bytes([ok[at], ok[at + 1]])
+    }
+
+    async fn query(&mut self, sql: &str) -> u16 {
+        self.command(0x03, sql.as_bytes()).await
+    }
+}
+
+#[tokio::test]
+async fn ping_and_other_bare_ok_packets_carry_the_session_status() {
+    // The OK packet for COM_PING had no status flags: inside a transaction
+    // SERVER_STATUS_IN_TRANS was cleared, so a client that pings to learn
+    // whether its transaction survived an error -- Laravel for Rust 0.4 --
+    // took it for gone and dropped the connection. No OK packet carried
+    // SERVER_STATUS_AUTOCOMMIT either. Flags as MySQL 8.4 sends them.
+    const IN_TRANS: u16 = 0x0001;
+    const AUTOCOMMIT: u16 = 0x0002;
+    const IN_TRANS_READONLY: u16 = 0x2000;
+    const COM_INIT_DB: u8 = 0x02;
+    const COM_PING: u8 = 0x0e;
+    const COM_RESET_CONNECTION: u8 = 0x1f;
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+
+    assert_eq!(c.command(COM_INIT_DB, b"elyra").await, AUTOCOMMIT);
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT);
+    assert_eq!(
+        c.query("CREATE TABLE zz_ping_t (id INT PRIMARY KEY)").await,
+        AUTOCOMMIT
+    );
+
+    assert_eq!(c.query("BEGIN").await, AUTOCOMMIT | IN_TRANS);
+    assert_eq!(
+        c.query("INSERT INTO zz_ping_t VALUES (1)").await,
+        AUTOCOMMIT | IN_TRANS
+    );
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT | IN_TRANS);
+    assert_eq!(
+        c.command(COM_INIT_DB, b"elyra").await,
+        AUTOCOMMIT | IN_TRANS
+    );
+    c.query("SAVEPOINT sp1").await;
+    // A failed statement leaves the transaction open, and a ping says so.
+    c.write_packet(0, b"\x03INSERT INTO zz_ping_t VALUES (1)")
+        .await;
+    let err = c.read_packet().await;
+    assert_eq!((err[0], u16::from_le_bytes([err[1], err[2]])), (0xff, 1062));
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT | IN_TRANS);
+    assert_eq!(
+        c.query("ROLLBACK TO SAVEPOINT sp1").await,
+        AUTOCOMMIT | IN_TRANS
+    );
+
+    // A reset ends the transaction: its OK packet has none.
+    assert_eq!(c.command(COM_RESET_CONNECTION, b"").await, AUTOCOMMIT);
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT);
+
+    // With autocommit off, a write opens a transaction a ping reports.
+    c.query("SET autocommit = 0").await;
+    assert_eq!(c.command(COM_PING, b"").await, 0);
+    assert_eq!(c.query("INSERT INTO zz_ping_t VALUES (2)").await, IN_TRANS);
+    assert_eq!(c.command(COM_PING, b"").await, IN_TRANS);
+    c.query("ROLLBACK").await;
+    c.query("SET autocommit = 1").await;
+
+    // A read-only transaction says so too.
+    assert_eq!(
+        c.query("START TRANSACTION READ ONLY").await,
+        AUTOCOMMIT | IN_TRANS | IN_TRANS_READONLY
+    );
+    assert_eq!(
+        c.command(COM_PING, b"").await,
+        AUTOCOMMIT | IN_TRANS | IN_TRANS_READONLY
+    );
+}
+
 #[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;

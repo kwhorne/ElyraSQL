@@ -285,6 +285,16 @@ pub trait AsyncMysqlShim<W: Send> {
     {
     }
 
+    /// The session's server status flags -- `SERVER_STATUS_IN_TRANS` while a
+    /// transaction is open, `SERVER_STATUS_AUTOCOMMIT` as autocommit is set --
+    /// for an OK packet the protocol layer writes itself: for `COM_PING`,
+    /// `COM_INIT_DB`, `COM_RESET_CONNECTION` and the end of authentication.
+    /// MySQL sends the real flags there as in any other OK packet, and a
+    /// client may ping only to read them.
+    fn status_flags(&self) -> StatusFlags {
+        StatusFlags::empty()
+    }
+
     /// Called when the client issues a query for immediate execution.
     ///
     /// Results should be returned using the given
@@ -451,6 +461,7 @@ where
             Some(Ok(db)) => {
                 let w = InitWriter {
                     client_capabilities: self.client_capabilities,
+                    status_flags: self.shim.status_flags(),
                     writer: &mut self.writer,
                 };
                 self.shim.on_init(db, w).await?;
@@ -459,7 +470,10 @@ where
                 writers::write_ok_packet(
                     &mut self.writer,
                     self.client_capabilities,
-                    OkResponse::default(),
+                    OkResponse {
+                        status_flags: self.shim.status_flags(),
+                        ..Default::default()
+                    },
                 )
                 .await?;
             }
@@ -702,7 +716,8 @@ where
         writer.write_all(&server_capabilities_vec[..2])?; // The lower 2 bytes of the Capabilities Flags, 0x42
                                                           // self.writer.write_all(&[0x00, 0x42])?;
         writer.write_all(&[0x21])?; // UTF8_GENERAL_CI
-        writer.write_all(&[0x00, 0x00])?; // status_flags
+                                    // status_flags: SERVER_STATUS_AUTOCOMMIT, as a new session has it.
+        writer.write_all(&StatusFlags::SERVER_STATUS_AUTOCOMMIT.bits().to_le_bytes())?;
         writer.write_all(&server_capabilities_vec[2..4])?; // The upper 2 bytes of the Capabilities Flags
 
         if default_auth_plugin.is_empty() {
@@ -882,6 +897,7 @@ where
                 if let Some(Ok(db)) = handshake.db.as_ref().map(|x| std::str::from_utf8(x)) {
                     let w = InitWriter {
                         client_capabilities: self.client_capabilities,
+                        status_flags: self.shim.status_flags(),
                         writer: &mut self.writer,
                     };
                     self.shim.on_init(db, w).await?;
@@ -896,7 +912,10 @@ where
                     writers::write_ok_packet(
                         &mut self.writer,
                         self.client_capabilities,
-                        OkResponse::default(),
+                        OkResponse {
+                            status_flags: self.shim.status_flags(),
+                            ..Default::default()
+                        },
                     )
                     .await?;
                 }
@@ -920,6 +939,7 @@ where
                     match cmd.1 {
                         Command::Query(q) => {
                             if q.starts_with(b"SELECT @@") || q.starts_with(b"select @@") {
+                                let status = self.shim.status_flags();
                                 let w = QueryResultWriter::new(
                                     &mut self.writer,
                                     false,
@@ -942,7 +962,7 @@ where
                                     b"max_allowed_packet" => {
                                         let mut w = w.start(cols).await?;
                                         w.write_row(iter::once(67108864u32)).await?;
-                                        w.finish().await?;
+                                        w.finish_with_status(status).await?;
                                     }
                                     _ => match ::std::str::from_utf8(q) {
                                         Ok(query) => self.shim.on_query(query, w).await?,
@@ -954,6 +974,7 @@ where
                             {
                                 let w = InitWriter {
                                     client_capabilities: self.client_capabilities,
+                                    status_flags: self.shim.status_flags(),
                                     writer: &mut self.writer,
                                 };
                                 let schema = ::std::str::from_utf8(&q[b"USE ".len()..])
@@ -1047,6 +1068,7 @@ where
                             // see https://github.com/datafuselabs/databend/issues/4439
                             let ok_packet = OkResponse {
                                 header: 0xfe,
+                                status_flags: self.shim.status_flags(),
                                 ..Default::default()
                             };
                             writers::write_ok_packet(
@@ -1059,6 +1081,7 @@ where
                         Command::Init(schema) => {
                             let w = InitWriter {
                                 client_capabilities: self.client_capabilities,
+                                status_flags: self.shim.status_flags(),
                                 writer: &mut self.writer,
                             };
                             self.shim
@@ -1074,7 +1097,10 @@ where
                             writers::write_ok_packet(
                                 &mut self.writer,
                                 self.client_capabilities,
-                                OkResponse::default(),
+                                OkResponse {
+                                    status_flags: self.shim.status_flags(),
+                                    ..Default::default()
+                                },
                             )
                             .await?;
                         }
@@ -1087,7 +1113,10 @@ where
                             writers::write_ok_packet(
                                 &mut self.writer,
                                 self.client_capabilities,
-                                OkResponse::default(),
+                                OkResponse {
+                                    status_flags: self.shim.status_flags(),
+                                    ..Default::default()
+                                },
                             )
                             .await?;
                         }
@@ -1117,7 +1146,10 @@ where
                     writers::write_ok_packet(
                         &mut self.writer,
                         self.client_capabilities,
-                        OkResponse::default(),
+                        OkResponse {
+                            status_flags: self.shim.status_flags(),
+                            ..Default::default()
+                        },
                     )
                     .await?;
                     self.writer.flush_all().await?;

@@ -883,6 +883,16 @@ impl Session {
         self.txn.lock().unwrap().is_some()
     }
 
+    /// Whether the open transaction is read-only (`START TRANSACTION READ
+    /// ONLY`, or `SET TRANSACTION READ ONLY` before it).
+    pub fn in_read_only_txn(&self) -> bool {
+        self.txn
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|tx| tx.read_only)
+    }
+
     /// Whether the process-wide schema caches (table definitions, triggers,
     /// the foreign keys that reference a table, other schema keys) answer for
     /// this session as its own reads would.
