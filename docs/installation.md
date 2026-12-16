@@ -17,6 +17,15 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.24"
+
+    No change to the database file; a 1.13.23 database opens in 1.13.24
+    unchanged, and no configuration changes. `COM_PING` and the other OK
+    packets carry the session's status flags, so a ping inside a
+    transaction reports it open, and every OK packet has
+    `SERVER_STATUS_AUTOCOMMIT` while autocommit is on, as in MySQL. See the
+    changelog.
+
 !!! note "Upgrading to 1.13.23"
 
     No change to the database file; a 1.13.22 database opens in 1.13.23
@@ -1098,8 +1107,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.23   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.23
+docker pull ghcr.io/kwhorne/elyrasql:1.13.24   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.24
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
