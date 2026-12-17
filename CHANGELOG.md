@@ -6,6 +6,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.26] - 2026-12-17
+
+Unknown commands as MySQL's 1047, and the statement, statistics and debug
+commands answered as MySQL answers them.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A command MySQL 8.4 does not know or has removed is 1047 `Unknown command`
+  where it got an OK packet. A client that sent one and took the OK for
+  success now sees the error.
+- `COM_STMT_EXECUTE` of an unknown statement id is 1243, and a statement
+  command too short for its fields 1835, where the connection was closed.
+
 ### Fixed
 
 - **Unknown commands got an OK packet**, as though carried out -- also
