@@ -304,6 +304,19 @@ pub trait AsyncMysqlShim<W: Send> {
     {
     }
 
+    /// `COM_STATISTICS`: MySQL's one line of server status, as `mysqladmin
+    /// status` prints it.
+    fn statistics(&self) -> String {
+        "Uptime: 0  Threads: 0  Questions: 0  Slow queries: 0  Opens: 0  \
+         Flush tables: 0  Open tables: 0  Queries per second avg: 0.000"
+            .to_string()
+    }
+
+    /// `COM_DEBUG`: whether the user may ask for it -- MySQL's `SUPER`.
+    fn may_debug(&self) -> bool {
+        true
+    }
+
     /// Called when the client issues a query for immediate execution.
     ///
     /// Results should be returned using the given
@@ -1020,12 +1033,18 @@ where
                                 .await?;
                         }
                         Command::Execute { stmt, params } => {
-                            let state = stmts.get_mut(&stmt).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("asked to execute unknown statement {}", stmt),
+                            // An id the client never prepared, or closed, is
+                            // MySQL's 1243; it used to drop the connection.
+                            let Some(state) = stmts.get_mut(&stmt) else {
+                                writers::write_err(
+                                    ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                                    unknown_statement(stmt).as_bytes(),
+                                    &mut self.writer,
                                 )
-                            })?;
+                                .await?;
+                                self.writer.flush_all().await?;
+                                continue;
+                            };
                             if state.long_data_overflow {
                                 // Streamed parameter data went over
                                 // `max_allowed_packet`. COM_STMT_SEND_LONG_DATA has
@@ -1052,12 +1071,11 @@ where
                             }
                         }
                         Command::SendLongData { stmt, param, data } => {
-                            let state = stmts.get_mut(&stmt).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("got long data packet for unknown statement {}", stmt),
-                                )
-                            })?;
+                            // No reply, as in MySQL: data for an unknown id is
+                            // dropped. It used to drop the connection.
+                            let Some(state) = stmts.get_mut(&stmt) else {
+                                continue;
+                            };
                             // Bound the accumulated parameter data. This command
                             // has no reply and the buffer is only cleared by an
                             // execute, so an unbounded stream that never executes
@@ -1178,27 +1196,143 @@ where
                                 }
                             }
                         }
+                        Command::StmtReset(payload) => {
+                            // Drops the parameter data sent with
+                            // COM_STMT_SEND_LONG_DATA, as MySQL's does.
+                            match statement_id(payload, 4) {
+                                None => {
+                                    writers::write_err(
+                                        ErrorKind::ER_MALFORMED_PACKET,
+                                        b"Malformed communication packet.",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                Some(stmt) => match stmts.get_mut(&stmt) {
+                                    Some(state) => {
+                                        state.reset_long_data();
+                                        writers::write_ok_packet(
+                                            &mut self.writer,
+                                            self.client_capabilities,
+                                            OkResponse {
+                                                status_flags: self.shim.status_flags(),
+                                                ..Default::default()
+                                            },
+                                        )
+                                        .await?;
+                                    }
+                                    None => {
+                                        writers::write_err(
+                                            ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                                            unknown_statement(stmt).as_bytes(),
+                                            &mut self.writer,
+                                        )
+                                        .await?;
+                                    }
+                                },
+                            }
+                        }
+                        Command::StmtFetch(payload) => {
+                            // No statement is executed with a cursor here, so a
+                            // fetch finds none open: MySQL's 1421.
+                            match statement_id(payload, 8) {
+                                None => {
+                                    writers::write_err(
+                                        ErrorKind::ER_MALFORMED_PACKET,
+                                        b"Malformed communication packet.",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                Some(stmt) if stmts.contains_key(&stmt) => {
+                                    writers::write_err(
+                                        ErrorKind::ER_STMT_HAS_NO_OPEN_CURSOR,
+                                        format!("The statement ({stmt}) has no open cursor.")
+                                            .as_bytes(),
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                Some(stmt) => {
+                                    writers::write_err(
+                                        ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                                        unknown_statement(stmt).as_bytes(),
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                        Command::Statistics => {
+                            // A bare string, no packet header byte.
+                            let line = self.shim.statistics();
+                            self.writer.write_all(line.as_bytes())?;
+                            self.writer.end_packet().await?;
+                        }
+                        Command::Debug => {
+                            if self.shim.may_debug() {
+                                writers::write_eof_reply(
+                                    &mut self.writer,
+                                    self.client_capabilities,
+                                    self.shim.status_flags(),
+                                )
+                                .await?;
+                            } else {
+                                writers::write_err(
+                                    ErrorKind::ER_SPECIFIC_ACCESS_DENIED_ERROR,
+                                    b"Access denied; you need (at least one of) the SUPER \
+                                      privilege(s) for this operation",
+                                    &mut self.writer,
+                                )
+                                .await?;
+                            }
+                        }
                     }
                     self.writer.flush_all().await?;
                 }
                 Err(_) => {
-                    // if parser err, we need also stay the conn,
-                    // because we can not support all command.
-                    writers::write_ok_packet(
-                        &mut self.writer,
-                        self.client_capabilities,
-                        OkResponse {
-                            status_flags: self.shim.status_flags(),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
+                    // A statement command too short for its fields is
+                    // malformed, any other command unknown -- MySQL's 1835 and
+                    // 1047, the connection kept. An unknown command used to get
+                    // an OK packet, as though it had been carried out.
+                    let malformed = packet.first().is_some_and(|&b| {
+                        b == crate::myc::constants::Command::COM_STMT_EXECUTE as u8
+                            || b == crate::myc::constants::Command::COM_STMT_SEND_LONG_DATA as u8
+                            || b == crate::myc::constants::Command::COM_STMT_CLOSE as u8
+                    });
+                    if malformed {
+                        writers::write_err(
+                            ErrorKind::ER_MALFORMED_PACKET,
+                            b"Malformed communication packet.",
+                            &mut self.writer,
+                        )
+                        .await?;
+                    } else {
+                        writers::write_err(
+                            ErrorKind::ER_UNKNOWN_COM_ERROR,
+                            b"Unknown command",
+                            &mut self.writer,
+                        )
+                        .await?;
+                    }
                     self.writer.flush_all().await?;
                 }
             }
         }
         Ok(())
     }
+}
+
+/// The statement id at the head of a statement command's payload, if the
+/// payload holds the `min` bytes the command needs.
+fn statement_id(payload: &[u8], min: usize) -> Option<u32> {
+    (payload.len() >= min)
+        .then(|| u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]))
+}
+
+/// MySQL's 1243 message for a statement id it does not know.
+fn unknown_statement(stmt: u32) -> String {
+    format!("Unknown prepared statement handler ({stmt}) given to mysql_stmt_precheck")
 }
 
 #[cfg(test)]

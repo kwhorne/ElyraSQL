@@ -858,6 +858,15 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         self.multi_statements = Some(multi_statements);
     }
 
+    fn statistics(&self) -> String {
+        self.metrics.statistics_line()
+    }
+
+    /// `COM_DEBUG` needs MySQL's `SUPER`: an administrator here.
+    fn may_debug(&self) -> bool {
+        *self.privilege.lock().unwrap() == elyra_core::Privilege::Admin
+    }
+
     async fn on_init<'a>(
         &'a mut self,
         schema: &'a str,

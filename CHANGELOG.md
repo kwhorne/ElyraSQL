@@ -6,6 +6,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Unknown commands got an OK packet**, as though carried out -- also
+  `COM_SHUTDOWN`, `COM_PROCESS_KILL` and the replication commands. They are
+  MySQL's 1047 `Unknown command` now, the connection kept.
+- **A statement command for an unknown id dropped the connection.**
+  `COM_STMT_EXECUTE` of an id never prepared, or closed, is MySQL's 1243;
+  `COM_STMT_SEND_LONG_DATA` for one is dropped without a reply, as MySQL
+  drops it; and a statement command too short for its fields is 1835, where
+  it closed the connection too.
+- **`COM_STMT_RESET`, `COM_STMT_FETCH`, `COM_STATISTICS` and `COM_DEBUG`**
+  got the same bare OK. `COM_STMT_RESET` now drops the statement's
+  `COM_STMT_SEND_LONG_DATA` data (1243 for an unknown id), `COM_STMT_FETCH`
+  is 1421 (no statement runs with a cursor), `COM_STATISTICS` answers
+  MySQL's status line, the one `mysqladmin status` prints, and
+  `COM_DEBUG` an EOF packet, 1227 for a user who is not an administrator.
+
 ## [1.13.25] - 2026-12-17
 
 `COM_SET_OPTION` as MySQL answers it, and the multi-statements option it sets.
