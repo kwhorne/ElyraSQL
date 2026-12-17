@@ -484,6 +484,28 @@ pub fn split_statements(sql: &str) -> Option<Vec<String>> {
     Some(statements)
 }
 
+/// Where the second statement of a multi-statement text starts: the byte
+/// offset of its first code past white space, or `None` for one statement
+/// (see [`split_statements`]). MySQL, with multi-statements off, reports its
+/// syntax error there.
+pub fn second_statement_start(sql: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    let mut seen_first = false;
+    for part in split_top_level(sql, ';') {
+        if has_code(&part) {
+            if seen_first {
+                let lead = code_bytes(&part)
+                    .find(|c| !c.byte.is_ascii_whitespace())
+                    .map_or(0, |c| c.index);
+                return Some(offset + lead);
+            }
+            seen_first = true;
+        }
+        offset += part.len() + 1;
+    }
+    None
+}
+
 /// Whether `part` holds a statement: code that is not white space, or a
 /// version comment (`/*!40101 SET NAMES utf8 */`), which is code to MySQL.
 fn has_code(part: &str) -> bool {
@@ -982,6 +1004,22 @@ mod tests {
         assert_eq!(
             split_top_level(r"n = 'O\'Brien, Jr.', age = 5", ','),
             vec![r"n = 'O\'Brien, Jr.'", " age = 5"]
+        );
+    }
+
+    #[test]
+    fn second_statement_start_skips_space_and_empty_statements() {
+        assert_eq!(second_statement_start("SELECT 1"), None);
+        assert_eq!(second_statement_start("SELECT 1;"), None);
+        assert_eq!(second_statement_start("SELECT 1; -- c"), None);
+        assert_eq!(second_statement_start("SELECT 1;;"), None);
+        assert_eq!(second_statement_start("SELECT 'a;b'"), None);
+        let sql = "SELECT 1;\n\n  SELECT 2";
+        assert_eq!(&sql[second_statement_start(sql).unwrap()..], "SELECT 2");
+        let sql = "SELECT 1;; SELECT ';'; x";
+        assert_eq!(
+            &sql[second_statement_start(sql).unwrap()..],
+            "SELECT ';'; x"
         );
     }
 

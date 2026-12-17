@@ -31,6 +31,25 @@ pub(crate) async fn write_eof_packet<W: AsyncWrite + Unpin>(
     w.end_packet().await
 }
 
+/// The end-of-file reply MySQL gives `COM_SET_OPTION`: an EOF packet, or for
+/// a client with `CLIENT_DEPRECATE_EOF` the OK packet that stands for one --
+/// headed `0xFE`, and without the info string even with
+/// `CLIENT_SESSION_TRACK`, as MySQL writes it.
+pub(crate) async fn write_eof_reply<W: AsyncWrite + Unpin>(
+    w: &mut PacketWriter<W>,
+    client_capabilities: CapabilityFlags,
+    s: StatusFlags,
+) -> io::Result<()> {
+    if client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
+        w.write_all(&[0xFE, 0x00, 0x00])?; // header, affected rows, last insert id
+        w.write_u16::<LittleEndian>(s.bits())?;
+        w.write_all(&[0x00, 0x00])?; // no warnings
+        w.end_packet().await
+    } else {
+        write_eof_packet(w, s).await
+    }
+}
+
 pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
     w: &mut PacketWriter<W>,
     client_capabilities: CapabilityFlags,

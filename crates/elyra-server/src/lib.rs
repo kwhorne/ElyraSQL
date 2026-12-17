@@ -203,6 +203,10 @@ pub struct ElyraShim {
     /// Per-connection transaction state (BEGIN/COMMIT/ROLLBACK).
     session: Session,
     stmts: HashMap<u32, Prepared>,
+    /// Multi-statements as `COM_SET_OPTION` last set them, `None` until it
+    /// does: a text of several statements then runs for a client that reads
+    /// several results.
+    multi_statements: Option<bool>,
     next_id: u32,
     metrics: Arc<Metrics>,
     procs: Arc<ProcRegistry>,
@@ -268,6 +272,7 @@ impl ElyraShim {
             privilege: std::sync::Mutex::new(elyra_core::Privilege::Read),
             session,
             stmts: HashMap::new(),
+            multi_statements: None,
             next_id: 1,
             metrics,
             procs,
@@ -849,6 +854,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         session_status(&self.session)
     }
 
+    async fn on_set_option(&mut self, multi_statements: bool) {
+        self.multi_statements = Some(multi_statements);
+    }
+
     async fn on_init<'a>(
         &'a mut self,
         schema: &'a str,
@@ -888,9 +897,20 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // MySQL, and the first error ends them. They used to go to the engine
         // as one text, whose first statement's result was all that was sent,
         // and whose text passes read only the first statement's head.
-        if results.client_multi_results() {
-            if let Some(statements) = elyra_engine::sqllex::split_statements(query) {
+        // With multi-statements turned off by `COM_SET_OPTION`, MySQL refuses
+        // the text with a syntax error at the second statement, and runs none.
+        let multi = self
+            .multi_statements
+            .unwrap_or_else(|| results.client_multi_statements() || results.client_multi_results());
+        if let Some(statements) = elyra_engine::sqllex::split_statements(query) {
+            if multi {
                 return self.on_statements(&statements, results).await;
+            }
+            if self.multi_statements == Some(false) {
+                let message = second_statement_error(query);
+                return results
+                    .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
+                    .await;
             }
         }
         if let Some((cols, rows)) = self.observ_result(query) {
@@ -948,6 +968,19 @@ async fn write_string_rows<W: AsyncWrite + Send + Unpin>(
 /// Rows pulled from storage per batch while streaming a result set. Bounds
 /// per-connection memory regardless of table size.
 const STREAM_BATCH: usize = 1024;
+
+/// MySQL's 1064 for a text of several statements while multi-statements are
+/// off: near the second statement, at its line, the near text cut at 80
+/// characters as MySQL cuts it.
+fn second_statement_error(query: &str) -> String {
+    let at = elyra_engine::sqllex::second_statement_start(query).unwrap_or(0);
+    let near: String = query[at..].chars().take(80).collect();
+    let line = 1 + query[..at].matches('\n').count();
+    format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to your \
+         MySQL server version for the right syntax to use near '{near}' at line {line}"
+    )
+}
 
 /// The status flags MySQL puts in every OK and EOF packet:
 /// `SERVER_STATUS_IN_TRANS` while a transaction is open (and

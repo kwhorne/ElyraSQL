@@ -20052,13 +20052,18 @@ struct RawConn {
 impl RawConn {
     /// Log in as `root` without a password and select no database.
     async fn connect(port: u16) -> RawConn {
+        RawConn::connect_with(port, 0).await
+    }
+
+    /// As [`RawConn::connect`], asking for the capabilities `extra` too.
+    async fn connect_with(port: u16, extra: u32) -> RawConn {
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
         let mut conn = RawConn { stream };
         let _greeting = conn.read_packet().await;
         // CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
-        let capabilities: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000;
+        let capabilities: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000 | extra;
         let mut response = Vec::new();
         response.extend_from_slice(&capabilities.to_le_bytes());
         response.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
@@ -20117,6 +20122,110 @@ impl RawConn {
     async fn query(&mut self, sql: &str) -> u16 {
         self.command(0x03, sql.as_bytes()).await
     }
+
+    /// Send a command and return the first packet of its reply as it is.
+    async fn reply(&mut self, command: u8, argument: &[u8]) -> Vec<u8> {
+        let mut payload = vec![command];
+        payload.extend_from_slice(argument);
+        self.write_packet(0, &payload).await;
+        self.read_packet().await
+    }
+}
+
+/// The error code and message of an ERR packet.
+fn raw_error(packet: &[u8]) -> (u16, String) {
+    assert_eq!(packet[0], 0xff, "an ERR packet: {packet:?}");
+    let code = u16::from_le_bytes([packet[1], packet[2]]);
+    // 0xff, the code, '#' and the five-byte SQL state, then the message.
+    (code, String::from_utf8_lossy(&packet[9..]).into_owned())
+}
+
+#[tokio::test]
+async fn set_option_answers_eof_and_switches_multi_statements() {
+    // COM_SET_OPTION got an OK packet where MySQL 8.4 sends an EOF packet --
+    // or, for a client with CLIENT_DEPRECATE_EOF, the OK packet headed 0xFE
+    // that stands for one -- and the option was ignored. PHP's mysqlnd turns
+    // multi-statements on and off this way around multi_query(). Bytes and
+    // errors as MySQL 8.4 sends them.
+    const COM_SET_OPTION: u8 = 0x1b;
+    const ON: &[u8] = &[0, 0];
+    const OFF: &[u8] = &[1, 0];
+    const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+    const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+    const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000;
+    let srv = TestServer::start().await;
+
+    // Without CLIENT_DEPRECATE_EOF: an EOF packet -- 0xFE, no warnings, the
+    // status flags.
+    let mut c = RawConn::connect_with(srv.port, CLIENT_MULTI_RESULTS).await;
+    assert_eq!(c.reply(COM_SET_OPTION, ON).await, [0xfe, 0, 0, 0x02, 0]);
+    assert_eq!(c.reply(COM_SET_OPTION, OFF).await, [0xfe, 0, 0, 0x02, 0]);
+
+    let mut c = RawConn::connect_with(
+        srv.port,
+        CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS | CLIENT_DEPRECATE_EOF,
+    )
+    .await;
+    c.command(0x02, b"elyra").await;
+    c.query("CREATE TABLE zz_setopt_t (a INT)").await;
+    // With it: the OK packet headed 0xFE, without an info string.
+    assert_eq!(
+        c.reply(COM_SET_OPTION, OFF).await,
+        [0xfe, 0, 0, 0x02, 0, 0, 0]
+    );
+    // Off: a text of two statements is a syntax error at the second, and
+    // neither runs. A trailing `;` or comment is not a second statement.
+    let (code, message) = raw_error(
+        &c.reply(
+            0x03,
+            b"INSERT INTO zz_setopt_t VALUES (1);\n  INSERT INTO zz_setopt_t VALUES (2)",
+        )
+        .await,
+    );
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'INSERT INTO zz_setopt_t VALUES (2)' at line 2"),
+        "{message}"
+    );
+    assert_eq!(
+        c.query("INSERT INTO zz_setopt_t VALUES (1); -- one").await,
+        0x02
+    );
+    // In a transaction the flags say so.
+    c.query("BEGIN").await;
+    assert_eq!(
+        c.reply(COM_SET_OPTION, ON).await,
+        [0xfe, 0, 0, 0x03, 0, 0, 0]
+    );
+    c.query("ROLLBACK").await;
+    // On again: both run, each with its own OK, the first with
+    // SERVER_MORE_RESULTS_EXISTS.
+    assert_eq!(
+        c.query("INSERT INTO zz_setopt_t VALUES (2); INSERT INTO zz_setopt_t VALUES (3)")
+            .await,
+        0x0a
+    );
+    let last = c.read_packet().await;
+    assert_eq!(last[0], 0x00, "the second statement's OK: {last:?}");
+    // An option other than on and off is unknown; a payload under two bytes
+    // is malformed.
+    assert_eq!(
+        raw_error(&c.reply(COM_SET_OPTION, &[2, 0]).await),
+        (1047, "Unknown command".to_string())
+    );
+    assert_eq!(
+        raw_error(&c.reply(COM_SET_OPTION, &[0]).await),
+        (1835, "Malformed communication packet.".to_string())
+    );
+    // The rows 1, 2 and 3: the refused text inserted nothing.
+    assert_eq!(
+        c.reply(0x03, b"SELECT COUNT(*) FROM zz_setopt_t").await,
+        [1]
+    );
+    let _column = c.read_packet().await;
+    assert_eq!(c.read_packet().await, [1, b'3']);
+    assert_eq!(c.read_packet().await[0], 0xfe);
+    c.query("DROP TABLE zz_setopt_t").await;
 }
 
 #[tokio::test]

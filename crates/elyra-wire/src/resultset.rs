@@ -224,6 +224,13 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
         )
     }
 
+    /// Whether the client asked to send several statements in one text
+    /// (`CLIENT_MULTI_STATEMENTS`), which implies several results.
+    pub fn client_multi_statements(&self) -> bool {
+        self.client_capabilities
+            .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS)
+    }
+
     /// Whether the client asked for an UPDATE's matched rows rather than its
     /// changed ones (`CLIENT_FOUND_ROWS`).
     pub fn client_found_rows(&self) -> bool {

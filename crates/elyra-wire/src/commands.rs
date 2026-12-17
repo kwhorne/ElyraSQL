@@ -183,6 +183,8 @@ pub enum Command<'a> {
     Quit,
     ResetConnection,
     ChangeUser(&'a [u8]),
+    /// `COM_SET_OPTION`: its payload, the option as a 2-byte integer.
+    SetOption(&'a [u8]),
 }
 
 /// A `COM_CHANGE_USER` request.
@@ -298,6 +300,10 @@ pub fn parse(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
         map(
             preceded(tag(&[CommandByte::COM_CHANGE_USER as u8]), rest),
             Command::ChangeUser,
+        ),
+        map(
+            preceded(tag(&[CommandByte::COM_SET_OPTION as u8]), rest),
+            Command::SetOption,
         ),
     ))(i)
 }

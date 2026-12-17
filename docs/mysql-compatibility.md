@@ -353,8 +353,12 @@ gaps:
   and `SERVER_STATUS_AUTOCOMMIT` while autocommit is on -- also in the OK
   packets for `COM_PING`, `COM_INIT_DB`, `COM_RESET_CONNECTION` and the end
   of authentication, which had none, so a ping inside a transaction reports
-  it open. Not yet: `COM_SET_OPTION` is answered with an OK packet where
-  MySQL sends an EOF packet; both carry the same flags.
+  it open.
+- **`COM_SET_OPTION`** (since 1.13.25) is answered with an EOF packet, or
+  for a client with `CLIENT_DEPRECATE_EOF` the OK packet headed `0xFE` that
+  stands for one, byte for byte as MySQL sends them, and turns
+  multi-statements on (`0`) or off (`1`). Another option is MySQL's 1047,
+  a payload under two bytes its 1835.
 - **TINYINT columns** (since 1.13.22) are sent as `TINY`, one byte wide over
   the binary protocol, as MySQL sends them: `TINYINT(1)` (Laravel's boolean)
   with length 1, `TINYINT` with 4 and `TINYINT UNSIGNED` with 3 and the
@@ -392,8 +396,13 @@ gaps:
   sending its own result flagged `SERVER_MORE_RESULTS_EXISTS`, as MySQL sends
   them; an error is the last result, and the statements after it do not run.
   A `CREATE PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT` keeps its body's
-  `;`. Not yet: a query of several statements is accepted whether or not the
-  client set `CLIENT_MULTI_STATEMENTS`.
+  `;`. With multi-statements turned off by `COM_SET_OPTION` (since 1.13.25),
+  such a query is MySQL's 1064 near the second statement, and none of it
+  runs. Not yet: until a client sends `COM_SET_OPTION`, a query of several
+  statements is accepted when it set `CLIENT_MULTI_STATEMENTS` or
+  `CLIENT_MULTI_RESULTS`, where MySQL asks for the first; and a client with
+  neither has every statement run and only the first one's result sent,
+  where MySQL refuses the query with 1064.
 - **Outer joins over the binary protocol** (since 1.13.18): a column on the
   side of a LEFT, RIGHT or FULL JOIN that can be left without a row is
   described as nullable, as in MySQL. Not yet: key flags (`PRI_KEY`,
