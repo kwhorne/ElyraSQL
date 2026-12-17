@@ -6,6 +6,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`COM_SET_OPTION` was answered with an OK packet, and did nothing.**
+  MySQL answers it with an EOF packet -- for a client with
+  `CLIENT_DEPRECATE_EOF`, the OK packet headed `0xFE` that stands for one --
+  and turns multi-statements on or off. PHP's mysqlnd sends it around
+  `multi_query()`. The reply is now MySQL's byte for byte, with the
+  session's status flags; with multi-statements off, a query of several
+  statements is MySQL's 1064 near the second one, and none of it runs. An
+  option other than on (0) and off (1) is 1047, a payload under two bytes
+  1835, as in MySQL.
+- **`CLIENT_MULTI_STATEMENTS` on its own** did not let a query of several
+  statements run: only `CLIENT_MULTI_RESULTS` did, and the text went to the
+  engine whole. Either flag now runs them one by one, each with its result.
+
 ## [1.13.24] - 2026-12-16
 
 The status flags of `COM_PING` and every other OK packet, as MySQL sends them.

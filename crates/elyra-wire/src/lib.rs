@@ -295,6 +295,15 @@ pub trait AsyncMysqlShim<W: Send> {
         StatusFlags::empty()
     }
 
+    /// `COM_SET_OPTION`: the client turns multi-statements on (`true`,
+    /// `MYSQL_OPTION_MULTI_STATEMENTS_ON`) or off. A text of several
+    /// statements is refused while they are off, as in MySQL.
+    async fn on_set_option<'a>(&'a mut self, _multi_statements: bool)
+    where
+        W: 'async_trait,
+    {
+    }
+
     /// Called when the client issues a query for immediate execution.
     ///
     /// Results should be returned using the given
@@ -1136,6 +1145,38 @@ where
                             stmts.clear();
                             self.shim.on_reset(true).await;
                             self.change_user(change, seq).await?;
+                        }
+                        Command::SetOption(payload) => {
+                            // MySQL reads the option from the first two bytes and
+                            // answers an EOF packet; a shorter payload is malformed
+                            // and an option other than on (0) or off (1) unknown.
+                            match payload.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]])) {
+                                Some(option @ (0 | 1)) => {
+                                    self.shim.on_set_option(option == 0).await;
+                                    writers::write_eof_reply(
+                                        &mut self.writer,
+                                        self.client_capabilities,
+                                        self.shim.status_flags(),
+                                    )
+                                    .await?;
+                                }
+                                Some(_) => {
+                                    writers::write_err(
+                                        ErrorKind::ER_UNKNOWN_COM_ERROR,
+                                        b"Unknown command",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                None => {
+                                    writers::write_err(
+                                        ErrorKind::ER_MALFORMED_PACKET,
+                                        b"Malformed communication packet.",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                            }
                         }
                     }
                     self.writer.flush_all().await?;
