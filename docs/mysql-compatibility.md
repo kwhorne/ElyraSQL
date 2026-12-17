@@ -359,6 +359,18 @@ gaps:
   stands for one, byte for byte as MySQL sends them, and turns
   multi-statements on (`0`) or off (`1`). Another option is MySQL's 1047,
   a payload under two bytes its 1835.
+- **Other commands** (since 1.13.26) answer as MySQL 8.4's do, the
+  connection kept: a command MySQL does not know or has removed
+  (`COM_SLEEP`, `COM_CREATE_DB`, `COM_SHUTDOWN`, `COM_PROCESS_KILL`,
+  `COM_TIME`, the replication commands, ...) is 1047 `Unknown command`;
+  `COM_STATISTICS` is the one line `mysqladmin status` prints (no table
+  cache, so its opens and open tables are 0); `COM_DEBUG` is an EOF packet
+  for an administrator and 1227 for anyone else; `COM_STMT_RESET` drops the
+  statement's long data and answers OK; `COM_STMT_FETCH` is 1421, no
+  statement running with a cursor; and a statement command naming an
+  unknown id is 1243, one too short for its fields 1835. Not yet:
+  `COM_CLONE` is 1047 where MySQL without the clone plugin says 1524, and
+  `COM_FIELD_LIST` answers an empty field list for any table.
 - **TINYINT columns** (since 1.13.22) are sent as `TINY`, one byte wide over
   the binary protocol, as MySQL sends them: `TINYINT(1)` (Laravel's boolean)
   with length 1, `TINYINT` with 4 and `TINYINT UNSIGNED` with 3 and the

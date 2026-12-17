@@ -185,6 +185,14 @@ pub enum Command<'a> {
     ChangeUser(&'a [u8]),
     /// `COM_SET_OPTION`: its payload, the option as a 2-byte integer.
     SetOption(&'a [u8]),
+    /// `COM_STMT_RESET`: its payload, the statement id.
+    StmtReset(&'a [u8]),
+    /// `COM_STMT_FETCH`: its payload, the statement id and a row count.
+    StmtFetch(&'a [u8]),
+    /// `COM_STATISTICS`.
+    Statistics,
+    /// `COM_DEBUG`.
+    Debug,
 }
 
 /// A `COM_CHANGE_USER` request.
@@ -305,6 +313,18 @@ pub fn parse(i: &[u8]) -> nom::IResult<&[u8], Command<'_>> {
             preceded(tag(&[CommandByte::COM_SET_OPTION as u8]), rest),
             Command::SetOption,
         ),
+        map(
+            preceded(tag(&[CommandByte::COM_STMT_RESET as u8]), rest),
+            Command::StmtReset,
+        ),
+        map(
+            preceded(tag(&[CommandByte::COM_STMT_FETCH as u8]), rest),
+            Command::StmtFetch,
+        ),
+        map(tag(&[CommandByte::COM_STATISTICS as u8]), |_| {
+            Command::Statistics
+        }),
+        map(tag(&[CommandByte::COM_DEBUG as u8]), |_| Command::Debug),
     ))(i)
 }
 

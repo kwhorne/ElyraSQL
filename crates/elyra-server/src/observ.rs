@@ -179,6 +179,24 @@ impl Metrics {
         s
     }
 
+    /// The one line `COM_STATISTICS` answers, in MySQL's form. There is no
+    /// table cache, so its opens and open tables are 0.
+    pub fn statistics_line(&self) -> String {
+        let uptime = self.start.elapsed().as_secs();
+        let questions = self.questions.load(Ordering::Relaxed);
+        let per_second = if uptime == 0 {
+            0.0
+        } else {
+            questions as f64 / uptime as f64
+        };
+        format!(
+            "Uptime: {uptime}  Threads: {}  Questions: {questions}  Slow queries: {}  \
+             Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: {per_second:.3}",
+            self.conns_current.load(Ordering::Relaxed),
+            self.slow.load(Ordering::Relaxed),
+        )
+    }
+
     /// `(Variable_name, Value)` rows for `SHOW STATUS`.
     pub fn status_rows(&self) -> Vec<(String, String)> {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed).to_string();

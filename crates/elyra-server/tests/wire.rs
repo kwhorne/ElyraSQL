@@ -20141,6 +20141,90 @@ fn raw_error(packet: &[u8]) -> (u16, String) {
 }
 
 #[tokio::test]
+async fn unknown_commands_are_1047_and_statement_commands_answer_as_mysql() {
+    // Any command the parser did not know got an OK packet, as though it had
+    // been carried out, and a statement command with an unknown id or too
+    // short a payload dropped the connection. Replies as MySQL 8.4 sends them,
+    // the connection kept throughout.
+    const COM_PING: u8 = 0x0e;
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+    let unknown = (1047, "Unknown command".to_string());
+    let malformed = (1835, "Malformed communication packet.".to_string());
+
+    // COM_SLEEP, COM_CREATE_DB, COM_SHUTDOWN, COM_PROCESS_KILL, COM_TIME,
+    // COM_DAEMON and bytes past the last command are unknown to MySQL 8.4.
+    for command in [0x00, 0x05, 0x08, 0x0c, 0x0f, 0x1d, 0x22, 0x63, 0xff] {
+        assert_eq!(
+            raw_error(&c.reply(command, b"").await),
+            unknown,
+            "command {command:#04x}"
+        );
+    }
+    assert_eq!(c.command(COM_PING, b"").await, 0x02);
+
+    // COM_STATISTICS: one line of status, no header byte.
+    let line = String::from_utf8(c.reply(0x09, b"").await).unwrap();
+    assert!(line.starts_with("Uptime: "), "{line}");
+    assert!(line.contains("  Threads: "), "{line}");
+    assert!(line.contains("  Queries per second avg: "), "{line}");
+    // COM_DEBUG: an EOF packet for an administrator.
+    assert_eq!(c.reply(0x0d, b"").await, [0xfe, 0, 0, 0x02, 0]);
+
+    // A prepared statement, to reset and fetch from.
+    let prepared = c.reply(0x16, b"SELECT ?").await;
+    assert_eq!(prepared[0], 0x00, "{prepared:?}");
+    let stmt = u32::from_le_bytes([prepared[1], prepared[2], prepared[3], prepared[4]]);
+    let columns = u16::from_le_bytes([prepared[5], prepared[6]]);
+    let params = u16::from_le_bytes([prepared[7], prepared[8]]);
+    for count in [params, columns] {
+        if count > 0 {
+            for _ in 0..=count {
+                c.read_packet().await; // the definitions and their EOF
+            }
+        }
+    }
+    let id = stmt.to_le_bytes();
+    let mut fetch = id.to_vec();
+    fetch.extend_from_slice(&1u32.to_le_bytes());
+
+    // COM_STMT_RESET: OK for the statement, 1243 for an unknown one.
+    assert_eq!(c.command(0x1a, &id).await, 0x02);
+    assert_eq!(
+        raw_error(&c.reply(0x1a, &99u32.to_le_bytes()).await),
+        (
+            1243,
+            "Unknown prepared statement handler (99) given to mysql_stmt_precheck".to_string()
+        )
+    );
+    assert_eq!(raw_error(&c.reply(0x1a, &[1, 0]).await), malformed);
+    // COM_STMT_FETCH: no statement runs with a cursor.
+    assert_eq!(
+        raw_error(&c.reply(0x1c, &fetch).await),
+        (1421, format!("The statement ({stmt}) has no open cursor."))
+    );
+    assert_eq!(raw_error(&c.reply(0x1c, &id).await), malformed);
+
+    // COM_STMT_EXECUTE of an unknown id is 1243, a short one 1835.
+    let mut execute = 999u32.to_le_bytes().to_vec();
+    execute.push(0);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    assert_eq!(raw_error(&c.reply(0x17, &execute).await).0, 1243);
+    assert_eq!(raw_error(&c.reply(0x17, &[1, 0, 0, 0]).await), malformed);
+    // COM_STMT_SEND_LONG_DATA has no reply, for an unknown id either; a
+    // short one, or a short COM_STMT_CLOSE, is 1835.
+    let mut long_data = 999u32.to_le_bytes().to_vec();
+    long_data.extend_from_slice(&[0, 0]);
+    long_data.extend_from_slice(b"abc");
+    c.write_packet(0, &[&[0x18u8][..], &long_data].concat())
+        .await;
+    assert_eq!(c.command(COM_PING, b"").await, 0x02);
+    assert_eq!(raw_error(&c.reply(0x18, &[1]).await), malformed);
+    assert_eq!(raw_error(&c.reply(0x19, &[1]).await), malformed);
+    assert_eq!(c.command(COM_PING, b"").await, 0x02);
+}
+
+#[tokio::test]
 async fn set_option_answers_eof_and_switches_multi_statements() {
     // COM_SET_OPTION got an OK packet where MySQL 8.4 sends an EOF packet --
     // or, for a client with CLIENT_DEPRECATE_EOF, the OK packet headed 0xFE
