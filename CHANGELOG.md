@@ -6,6 +6,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.25] - 2026-12-17
+
+`COM_SET_OPTION` as MySQL answers it, and the multi-statements option it sets.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `COM_SET_OPTION` is answered with an EOF packet (for `CLIENT_DEPRECATE_EOF`,
+  the OK packet headed `0xFE`) where it was an OK packet.
+- A client that turns multi-statements off with `COM_SET_OPTION` gets 1064
+  for a query of several statements, and none of it runs; it used to run.
+  Clients that never send it are unchanged, apart from
+  `CLIENT_MULTI_STATEMENTS` on its own now running several statements.
+
 ### Fixed
 
 - **`COM_SET_OPTION` was answered with an OK packet, and did nothing.**
