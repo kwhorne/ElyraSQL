@@ -6,6 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.27] - 2026-12-18
+
+Several statements in one query only for a client that asked for them, as in
+MySQL.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A query of several statements from a client that did not set
+  `CLIENT_MULTI_STATEMENTS` nor turn multi-statements on with
+  `COM_SET_OPTION` is 1064 near the second statement, and none of it runs,
+  where all of it ran. This is what MySQL 8.4 does. A client that asks --
+  `mysql_async`, PDO, the `mysql` client, mysqli's `multi_query()` -- is
+  unaffected; the server now offers the flag, so one that masks its flags
+  with the server's can ask for it.
+- `COM_STMT_PREPARE` of several statements is that 1064, where it was
+  prepared.
+
 ### Fixed
 
 - **Several statements in one query ran for a client that had not asked for
