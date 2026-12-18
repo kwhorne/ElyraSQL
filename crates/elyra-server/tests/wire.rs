@@ -5570,14 +5570,28 @@ async fn duplicate_key_update_honors_unique_secondary_indexes() {
     c.query_drop("INSERT INTO keyed_values (`key`, label) VALUES ('d', 'old-d')")
         .await
         .unwrap();
-    let err = c
-        .query_drop(
-            "INSERT INTO keyed_values (id, `key`, label) VALUES (1, 'd', 'conflict')
-             ON DUPLICATE KEY UPDATE label = VALUES(label)",
-        )
+    // Colliding with two rows, on the primary key and on a unique key, the
+    // primary key's row is updated, as in MySQL. This was an error of
+    // Elyra's own ("more than one unique row").
+    c.query_drop(
+        "INSERT INTO keyed_values (id, `key`, label) VALUES (1, 'd', 'conflict')
+         ON DUPLICATE KEY UPDATE label = VALUES(label)",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i64, String, String)> = c
+        .query("SELECT id, `key`, label FROM keyed_values ORDER BY id")
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("more than one unique row"));
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, "a".into(), "conflict".into()),
+            (2, "b".into(), "new-b".into()),
+            (5, "c".into(), "second".into()),
+            (7, "d".into(), "old-d".into()),
+        ]
+    );
 }
 
 /// SELECT DISTINCT deduplicates (was previously a no-op), applies LIMIT after

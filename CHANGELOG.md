@@ -6,6 +6,30 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`INSERT ... ON DUPLICATE KEY UPDATE` now updates a row as an UPDATE
+  does.** An update that changed the primary key wrote the row back under
+  its old key, so `WHERE id = <new id>` did not find it. The updated row's
+  unique keys were not checked, so it could take a value another row held.
+  Its generated columns were not recomputed, its NOT NULL and CHECK
+  constraints were not checked, and foreign keys referencing a key it
+  changed got no ON UPDATE action. It fired AFTER INSERT where MySQL fires
+  BEFORE and AFTER UPDATE. Each row now runs in order against the rows as
+  the statement left them, as in MySQL: a key one row gives up is free for
+  the next. The update can fail with 1062, 1048, 3819 or 1451, and assigning
+  a generated column is 3105.
+- **An upsert row that collided with two rows** (on the primary key and on
+  a unique key) was an error of Elyra's own, "upsert conflicts with more
+  than one unique row". As in MySQL, the row with that primary key is
+  updated.
+- **`LAST_INSERT_ID(expr)` returned 0.** It returns `expr`. In an
+  `ON DUPLICATE KEY UPDATE` it also sets `LAST_INSERT_ID()` and the OK's
+  insert id, so the common `id = LAST_INSERT_ID(id)` reports the updated
+  row's id. Before, it set the id to 0.
+- **An upsert row that updated another row still set `LAST_INSERT_ID()`** to
+  the id it was given. As in MySQL, only a row that is inserted sets it.
+
 ## [1.13.28] - 2026-12-18
 
 A security release. Prepared statements read their parameters as MySQL

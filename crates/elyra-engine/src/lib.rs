@@ -11823,3 +11823,311 @@ mod schema_cache_race_tests {
 
 #[cfg(test)]
 mod prepared_plan_tests;
+
+#[cfg(test)]
+mod upsert_tests {
+    //! `INSERT ... ON DUPLICATE KEY UPDATE` updates the row it collides with
+    //! as an UPDATE would. Every expected value is one MySQL 8.4 returned for
+    //! the same statements.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    async fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    /// The rows of `sql`, each as its values joined by spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn err(e: &Engine, s: &crate::Session, sql: &str) -> Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    /// The insert id an INSERT's OK reports.
+    async fn insert_id(e: &Engine, s: &crate::Session, sql: &str) -> u64 {
+        match run(e, s, sql).await {
+            QueryResult::Insert { last_insert_id, .. } => last_insert_id,
+            _ => panic!("expected an insert: {sql}"),
+        }
+    }
+
+    /// A new primary key moves the row, and its new keys must be free. The row
+    /// used to stay under its old key: `WHERE id = 3` found nothing, and the
+    /// unique key it took from another row was not checked.
+    #[tokio::test]
+    async fn an_update_that_changes_a_key_moves_the_row_and_checks_its_keys() {
+        let (e, s) = engine().await;
+        run(&e, &s, "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE)").await;
+        run(&e, &s, "INSERT INTO t VALUES (1, 10), (2, 20)").await;
+        let dup = "INSERT INTO t VALUES (1, 99) ON DUPLICATE KEY UPDATE id = 3, u = 20";
+        assert_eq!(err(&e, &s, dup).await.mysql_code(), 1062);
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM t ORDER BY id").await,
+            ["1 10", "2 20"]
+        );
+
+        run(
+            &e,
+            &s,
+            "INSERT INTO t VALUES (1, 99) ON DUPLICATE KEY UPDATE id = 3",
+        )
+        .await;
+        assert_eq!(rows(&e, &s, "SELECT * FROM t WHERE id = 3").await, ["3 10"]);
+        assert!(rows(&e, &s, "SELECT * FROM t WHERE id = 1")
+            .await
+            .is_empty());
+        assert_eq!(rows(&e, &s, "SELECT id FROM t WHERE u = 10").await, ["3"]);
+        let dup = "INSERT INTO t VALUES (3, 0) ON DUPLICATE KEY UPDATE id = 2";
+        assert_eq!(err(&e, &s, dup).await.mysql_code(), 1062);
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM t ORDER BY id").await,
+            ["2 20", "3 10"]
+        );
+    }
+
+    /// The updated row has its generated columns recomputed and must satisfy
+    /// NOT NULL and its CHECK constraints; a generated column is not assigned.
+    #[tokio::test]
+    async fn an_updated_row_is_validated_as_an_update_is() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE g (id INT PRIMARY KEY, a INT NOT NULL, \
+             x INT AS (a * 2) STORED, CHECK (a < 100))",
+        )
+        .await;
+        run(&e, &s, "INSERT INTO g (id, a) VALUES (1, 1)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO g (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE a = VALUES(a) + 1",
+        )
+        .await;
+        assert_eq!(rows(&e, &s, "SELECT * FROM g").await, ["1 6 12"]);
+        for (update, code) in [("x = 7", 3105), ("a = NULL", 1048), ("a = 500", 3819)] {
+            let sql =
+                format!("INSERT INTO g (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE {update}");
+            assert_eq!(err(&e, &s, &sql).await.mysql_code(), code, "{update}");
+        }
+        assert_eq!(
+            err(
+                &e,
+                &s,
+                "INSERT INTO g (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE x = 7"
+            )
+            .await
+            .to_string(),
+            "The value specified for generated column 'x' in table 'g' is not allowed."
+        );
+        assert_eq!(rows(&e, &s, "SELECT * FROM g").await, ["1 6 12"]);
+    }
+
+    /// A new row fires AFTER INSERT; a row that collided fires the UPDATE
+    /// triggers, also when it is left as it was. It used to fire AFTER INSERT.
+    #[tokio::test]
+    async fn an_updated_row_fires_the_update_triggers() {
+        let (e, s) = engine().await;
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, ev VARCHAR(40))",
+            "CREATE TRIGGER ai AFTER INSERT ON t FOR EACH ROW \
+             INSERT INTO log (ev) VALUES (CONCAT('AI ', NEW.id, ' ', NEW.v))",
+            "CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW \
+             SET NEW.v = NEW.v + 1000 * (NEW.v <> OLD.v)",
+            "CREATE TRIGGER au AFTER UPDATE ON t FOR EACH ROW \
+             INSERT INTO log (ev) VALUES (CONCAT('AU ', OLD.id, ' ', OLD.v, '->', NEW.id, ' ', NEW.v))",
+            "INSERT INTO t VALUES (1, 1)",
+            "INSERT INTO t VALUES (1, 2) ON DUPLICATE KEY UPDATE v = VALUES(v)",
+            "INSERT INTO t VALUES (1, 2) ON DUPLICATE KEY UPDATE v = v",
+            "INSERT INTO t VALUES (5, 1), (5, 2), (6, 1) ON DUPLICATE KEY UPDATE v = VALUES(v)",
+        ] {
+            run(&e, &s, sql).await;
+        }
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM t ORDER BY id").await,
+            ["1 1002", "5 1002", "6 1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT ev FROM log ORDER BY n").await,
+            [
+                "AI 1 1",
+                "AU 1 1->1 1002",
+                "AU 1 1002->1 1002",
+                "AI 5 1",
+                "AU 5 1->5 1002",
+                "AI 6 1",
+            ]
+        );
+    }
+
+    /// Each row sees the rows before it as the statement left them: a key one
+    /// row gave up is free for the next, and a unique value one row took is
+    /// where the next collides.
+    #[tokio::test]
+    async fn each_row_sees_the_rows_before_it() {
+        let (e, s) = engine().await;
+        run(&e, &s, "CREATE TABLE m (id INT PRIMARY KEY, v INT)").await;
+        run(&e, &s, "INSERT INTO m VALUES (1, 1)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO m VALUES (1, 0), (1, 7) ON DUPLICATE KEY UPDATE id = id + 2, v = VALUES(v)",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM m ORDER BY id").await,
+            ["1 7", "3 0"]
+        );
+
+        run(
+            &e,
+            &s,
+            "CREATE TABLE u (id INT PRIMARY KEY, k INT UNIQUE, v INT)",
+        )
+        .await;
+        run(&e, &s, "INSERT INTO u VALUES (1, 10, 0), (2, 20, 0)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO u VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE k = 30",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO u VALUES (3, 30, 0) ON DUPLICATE KEY UPDATE v = v + 1",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO u VALUES (9, 10, 0) ON DUPLICATE KEY UPDATE k = k + 1",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM u ORDER BY id").await,
+            ["1 30 1", "2 20 0", "9 10 0"]
+        );
+
+        // Colliding with two rows, the primary key's is updated, else the
+        // first unique key's.
+        run(
+            &e,
+            &s,
+            "CREATE TABLE two (id INT PRIMARY KEY, a INT UNIQUE, b INT UNIQUE, c INT)",
+        )
+        .await;
+        run(&e, &s, "INSERT INTO two VALUES (1, 1, 1, 0), (2, 2, 2, 0)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO two VALUES (3, 1, 2, 0) ON DUPLICATE KEY UPDATE c = c + 1",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO two VALUES (2, 1, 9, 0) ON DUPLICATE KEY UPDATE c = c + 10",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM two ORDER BY id").await,
+            ["1 1 1 1", "2 2 2 10"]
+        );
+    }
+
+    /// A changed key applies the ON UPDATE actions of the foreign keys that
+    /// reference it.
+    #[tokio::test]
+    async fn a_changed_key_applies_on_update_actions() {
+        let (e, s) = engine().await;
+        for sql in [
+            "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE c (id INT PRIMARY KEY, pid INT, \
+             FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE)",
+            "CREATE TABLE c2 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id))",
+            "INSERT INTO p VALUES (1, 0), (2, 0)",
+            "INSERT INTO c VALUES (1, 1)",
+            "INSERT INTO c2 VALUES (1, 2)",
+            "INSERT INTO p VALUES (1, 0) ON DUPLICATE KEY UPDATE id = 5",
+        ] {
+            run(&e, &s, sql).await;
+        }
+        assert_eq!(rows(&e, &s, "SELECT * FROM c").await, ["1 5"]);
+        let restricted = "INSERT INTO p VALUES (2, 0) ON DUPLICATE KEY UPDATE id = 6";
+        assert_eq!(err(&e, &s, restricted).await.mysql_code(), 1451);
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM p ORDER BY id").await,
+            ["2 0", "5 0"]
+        );
+    }
+
+    /// LAST_INSERT_ID() is the first id given to a row that was inserted; a row
+    /// that updated another leaves it, and `LAST_INSERT_ID(expr)` sets it.
+    /// The OK reports the updated row's id. `id = LAST_INSERT_ID(id)` used to
+    /// set the id to 0.
+    #[tokio::test]
+    async fn last_insert_id_follows_mysql() {
+        let (e, s) = engine().await;
+        let (e, s) = (&e, &s);
+        run(
+            e,
+            s,
+            "CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE, n INT)",
+        )
+        .await;
+        assert_eq!(
+            insert_id(e, s, "INSERT INTO a (k, n) VALUES (1, 1), (2, 1)").await,
+            1
+        );
+        let upd = "INSERT INTO a (k, n) VALUES (2, 0) ON DUPLICATE KEY UPDATE n = n + 1";
+        assert_eq!(insert_id(e, s, upd).await, 2);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "1");
+        let upd = "INSERT INTO a (k, n) VALUES (2, 0) \
+                   ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), n = n + 1";
+        assert_eq!(insert_id(e, s, upd).await, 2);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "2");
+        let both = "INSERT INTO a (k, n) VALUES (9, 0), (1, 0) ON DUPLICATE KEY UPDATE n = n + 1";
+        assert_eq!(insert_id(e, s, both).await, 5);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "5");
+        let set =
+            "INSERT INTO a (k, n) VALUES (1, 0) ON DUPLICATE KEY UPDATE n = LAST_INSERT_ID(n + 40)";
+        assert_eq!(insert_id(e, s, set).await, 42);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "42");
+        assert_eq!(
+            rows(e, s, "SELECT * FROM a ORDER BY id").await,
+            ["1 1 42", "2 2 3", "5 9 0"]
+        );
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID(77)").await, ["77"]);
+    }
+}
