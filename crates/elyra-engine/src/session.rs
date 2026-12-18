@@ -588,6 +588,13 @@ impl Session {
 
     /// Record the first auto-generated id of an INSERT (0 = none this statement,
     /// which leaves the previous value visible, matching MySQL).
+    /// Set `LAST_INSERT_ID()` to `id`, zero included: what
+    /// `LAST_INSERT_ID(expr)` does.
+    pub fn assign_last_insert_id(&self, id: i64) {
+        self.last_insert_id
+            .store(id, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn set_last_insert_id(&self, id: i64) {
         if id != 0 {
             self.last_insert_id

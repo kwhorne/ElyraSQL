@@ -1602,6 +1602,14 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         "connection_id" => Value::Int(1),
         // Normally resolved from session state by the pre-pass before evaluation;
         // this fallback (0) only applies in positions the pre-pass doesn't reach.
+        // `LAST_INSERT_ID(expr)` is `expr` as an integer; the statements that
+        // honour its setting (`ON DUPLICATE KEY UPDATE`) read it themselves.
+        "last_insert_id" if !a.is_empty() => match &a[0] {
+            Value::Null => Value::Null,
+            Value::Int(i) => Value::Int(*i),
+            Value::UInt(u) => Value::UInt(*u),
+            _ => nnum(a, 0).map_or(Value::Null, |x| Value::Int(x.round() as i64)),
+        },
         "last_insert_id" | "row_count" | "found_rows" => Value::Int(0),
         "current_role" => Value::Text("NONE".into()),
         // ---- date parts / arithmetic ----

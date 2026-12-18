@@ -6268,6 +6268,19 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                     .iter()
                     .position(|c| predicate::identifier_eq(&c.name, &col))
                     .ok_or_else(|| Error::UnknownColumn(col.clone()))?;
+                // A generated column is computed, never assigned: MySQL 3105,
+                // though `g = DEFAULT` is allowed and changes nothing.
+                if def.has_col_meta() && def.meta(idx).generated.is_some() {
+                    if matches!(&a.value, Expr::Identifier(i)
+                        if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"))
+                    {
+                        continue;
+                    }
+                    return Err(Error::GeneratedColumnValue(
+                        def.schema.columns[idx].name.clone(),
+                        def.name.clone(),
+                    ));
+                }
                 v.push((idx, a.value.clone()));
             }
             v
@@ -6279,7 +6292,10 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         }
         None => Vec::new(),
     };
-    let on_dup = !dup_sets.is_empty();
+    let on_dup = matches!(
+        ins.on,
+        Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(_))
+    );
     let has_pk = def.has_pk();
     let pk_colls = def.pk_collations();
     let clustered_prefix = def.data_prefix();
@@ -6345,10 +6361,15 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
     let mut pos_of: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
 
+    // The value the last `LAST_INSERT_ID(expr)` of the assignments took.
+    let assigned_insert_id = std::sync::Mutex::new(None::<i64>);
     let apply_dup = |old: &[Value], insert: &[Value]| -> Result<Vec<Value>> {
         let mut merged = old.to_vec();
         for (idx, expr) in &dup_sets {
             let bound = bind_values(expr, insert, &def.schema);
+            if let Some(id) = last_insert_id_arg(&bound, &def.schema, &merged)? {
+                *assigned_insert_id.lock().expect("not poisoned") = Some(id);
+            }
             let v = predicate::eval_row(&bound, &def.schema, &merged)?;
             let col = &def.schema.columns[*idx];
             merged[*idx] = coerce_to_column(v, col, db.strict_sql_mode())?;
@@ -6364,6 +6385,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // value was generated it reports the last explicit nonzero value stored in
     // the AUTO_INCREMENT column.
     let mut first_generated_id: i64 = 0;
+    // Every id AUTO_INCREMENT gave a row, for an upsert to tell which of its
+    // new rows took one.
+    let mut generated_ids = std::collections::HashSet::new();
     let checks = parse_checks(&def)?;
     let leniency = if ignore {
         Some(Leniency::load(db, &def).await?)
@@ -6418,6 +6442,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                     // Coerce to the column type so a UInt (BIGINT UNSIGNED) PK
                     // stores/looks up with the same key encoding as the value.
                     row[ai] = coerce(Value::Int(id), &col.ty, &col.name)?;
+                    generated_ids.insert(id);
                     if first_generated_id == 0 {
                         first_generated_id = id;
                     }
@@ -6483,9 +6508,6 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         built.push((key, row));
     }
 
-    if on_dup && index::has_unique(&def) {
-        remap_unique_upsert_conflicts(db, &def, &mut built).await?;
-    }
     // INSERT IGNORE leaves out a row whose foreign key has no parent, before
     // keys are claimed: a row that is not written holds no unique value.
     if ignore && db.foreign_key_checks() && !def.foreign_keys.is_empty() {
@@ -6615,9 +6637,43 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         });
     }
 
+    // ON DUPLICATE KEY UPDATE runs row by row, each colliding row updated as
+    // an UPDATE would update it (see `resolve_upserts`).
+    let mut upsert = None;
+    if on_dup {
+        let plan = resolve_upserts(
+            db,
+            &def,
+            std::mem::take(&mut built),
+            &apply_dup,
+            ignore,
+            &trigs,
+        )
+        .await?;
+        deletes.extend(plan.deletes);
+        batch = plan.rows;
+        affected = plan.affected;
+        new_rows = plan.new_rows;
+        dup_changed = plan.dup_changed;
+        dup_unchanged = plan.dup_unchanged;
+        // LAST_INSERT_ID() is the first id given to a row that was inserted:
+        // a row that updated another one gave its id up, as in MySQL.
+        first_generated_id = plan
+            .after
+            .iter()
+            .find_map(|row| match row {
+                UpsertAfter::Inserted(row) => stored_auto_id(row)
+                    .and_then(|id| i64::try_from(id).ok())
+                    .filter(|id| generated_ids.contains(id)),
+                UpsertAfter::Updated(..) => None,
+            })
+            .unwrap_or(0);
+        upsert = Some((plan.parent_changes, plan.after));
+    }
+
     // One batched existence read for the whole statement (PK tables) instead of
     // a read per row — the bulk-insert hot path.
-    let clustered_conflicts = !replace && (has_pk || (on_dup && index::has_unique(&def)));
+    let clustered_conflicts = !replace && has_pk;
     let existing: Vec<Option<Vec<u8>>> = if clustered_conflicts {
         let keys: Vec<Vec<u8>> = built.iter().map(|(k, _)| k.clone()).collect();
         db.multi_get(keys).await?
@@ -6639,15 +6695,6 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             if replace {
                 let previous = std::mem::replace(&mut batch[pos].1, row);
                 affected += replaced_row_count(&previous, &batch[pos].1);
-            } else if on_dup {
-                let previous = batch[pos].1.clone();
-                batch[pos].1 = apply_dup(&previous, &row)?;
-                if previous == batch[pos].1 {
-                    dup_unchanged += 1;
-                } else {
-                    dup_changed += 1;
-                }
-                affected += updated_row_count(&previous, &batch[pos].1);
             } else if !ignore {
                 return Err(duplicate_entry(&def, &row, &key));
             }
@@ -6656,7 +6703,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
 
         // Coalesce with an existing row in storage.
         if let Some(old_enc) = existing.get(i).and_then(|o| o.as_ref()) {
-            if !replace && !on_dup {
+            if !replace {
                 if ignore {
                     continue;
                 }
@@ -6664,23 +6711,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             }
             let old_row: Vec<Value> = rowdec::decode_row(old_enc)?;
             deletes.extend(index::entry_keys_for_row(&def, &old_row, &key)?);
-            let new_row = if replace {
-                row
-            } else {
-                apply_dup(&old_row, &row)?
-            };
-            affected += if replace {
-                replaced_row_count(&old_row, &new_row)
-            } else {
-                if old_row == new_row {
-                    dup_unchanged += 1;
-                } else {
-                    dup_changed += 1;
-                }
-                updated_row_count(&old_row, &new_row)
-            };
+            affected += replaced_row_count(&old_row, &row);
             pos_of.insert(key.clone(), batch.len());
-            batch.push((key, new_row));
+            batch.push((key, row));
         } else {
             pos_of.insert(key.clone(), batch.len());
             batch.push((key, row));
@@ -6738,17 +6771,72 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         puts.push((autoinc_key(&name), high.to_le_bytes().to_vec()));
     }
     puts.push(bump_wcount(db, &name).await?);
+    // A key an update changed applies its ON UPDATE actions to the rows
+    // that reference it, as an UPDATE does.
+    let upsert_after = match upsert {
+        Some((parent_changes, after)) => {
+            if db.foreign_key_checks() && !parent_changes.is_empty() {
+                let mut wcounts = Vec::new();
+                cascade_parent_update(
+                    db,
+                    &def,
+                    &parent_changes,
+                    &mut puts,
+                    &mut deletes,
+                    &mut wcounts,
+                )
+                .await?;
+                wcounts.sort();
+                wcounts.dedup();
+                for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(&name)) {
+                    puts.push(bump_wcount(db, t).await?);
+                }
+            }
+            Some(after)
+        }
+        None => None,
+    };
 
     db.commit_write(puts, deletes).await?;
-    db.set_last_insert_id(first_generated_id);
-    if !after_ins.is_empty() {
-        for (_, row) in &batch {
-            queue_after(db, &after_ins, &def.schema, Some(row), None)?;
+    // `LAST_INSERT_ID(expr)` in the assignments sets it, and is the id the
+    // OK reports.
+    let assigned_insert_id = assigned_insert_id.into_inner().expect("not poisoned");
+    match assigned_insert_id {
+        Some(id) => db.assign_last_insert_id(id),
+        None => db.set_last_insert_id(first_generated_id),
+    }
+    match upsert_after {
+        // Each new row fires AFTER INSERT and each updated row, changed or
+        // not, AFTER UPDATE, in the statement's order.
+        Some(after) => {
+            let after_upd: Vec<catalog::TriggerDef> = trigs
+                .iter()
+                .filter(|t| !t.before && t.event == catalog::TrigEvent::Update)
+                .cloned()
+                .collect();
+            for row in &after {
+                match row {
+                    UpsertAfter::Inserted(new) => {
+                        queue_after(db, &after_ins, &def.schema, Some(new), None)?
+                    }
+                    UpsertAfter::Updated(old, new) => {
+                        queue_after(db, &after_upd, &def.schema, Some(new), Some(old))?
+                    }
+                }
+            }
         }
+        None if !after_ins.is_empty() => {
+            for (_, row) in &batch {
+                queue_after(db, &after_ins, &def.schema, Some(row), None)?;
+            }
+        }
+        None => {}
     }
     Ok(QueryResult::Insert {
         affected_rows: affected,
-        last_insert_id: if first_generated_id != 0 {
+        last_insert_id: if let Some(id) = assigned_insert_id {
+            id as u64
+        } else if first_generated_id != 0 {
             first_generated_id as u64
         } else {
             batch
@@ -6794,60 +6882,385 @@ fn replaced_row_count(old_row: &[Value], new_row: &[Value]) -> u64 {
     }
 }
 
-/// Point rows that collide with a unique secondary index at the owning
-/// clustered row. The normal duplicate-update pass can then merge them exactly
-/// like primary-key conflicts. The ownership map also covers collisions among
-/// rows in the same statement.
-async fn remap_unique_upsert_conflicts(
-    db: &Session,
-    def: &TableDef,
-    rows: &mut [(Vec<u8>, Vec<Value>)],
-) -> Result<()> {
-    let probes = rows
-        .iter()
-        .map(|(_, row)| index::unique_probe_keys(def, row))
-        .collect::<Result<Vec<_>>>()?;
-    let flat = probes.iter().flatten().cloned().collect::<Vec<Vec<u8>>>();
-    let stored = db.multi_get(flat.clone()).await?;
-    let mut owners = std::collections::HashMap::<Vec<u8>, Vec<u8>>::new();
-    for (probe, owner) in flat.into_iter().zip(stored) {
-        if let Some(owner) = owner {
-            owners.insert(probe, owner);
-        }
-    }
-
-    let clustered = if def.has_pk() {
-        db.multi_get(rows.iter().map(|(key, _)| key.clone()).collect())
-            .await?
-    } else {
-        vec![None; rows.len()]
-    };
-
-    for (((key, _), row_probes), stored_row) in rows.iter_mut().zip(probes).zip(clustered) {
-        let mut conflict = stored_row.map(|_| key.clone());
-        for probe in &row_probes {
-            let Some(owner) = owners.get(probe) else {
-                continue;
-            };
-            match &conflict {
-                Some(existing) if existing != owner => {
-                    return Err(Error::Duplicate(
-                        DuplicateError::Entry,
-                        "upsert conflicts with more than one unique row".into(),
-                    ));
+/// The value of the last `LAST_INSERT_ID(expr)` in `expr`, evaluated for
+/// `row`: the setter form, which `ON DUPLICATE KEY UPDATE id =
+/// LAST_INSERT_ID(id)` uses to report the id of the row it updated.
+fn last_insert_id_arg(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Option<i64>> {
+    let mut args = Vec::new();
+    let _ = sqlparser::ast::visit_expressions(expr, |e| {
+        if let Expr::Function(f) = e {
+            if f.name.0.len() == 1 && f.name.0[0].value.eq_ignore_ascii_case("last_insert_id") {
+                if let sqlparser::ast::FunctionArguments::List(list) = &f.args {
+                    if let [sqlparser::ast::FunctionArg::Unnamed(
+                        sqlparser::ast::FunctionArgExpr::Expr(arg),
+                    )] = list.args.as_slice()
+                    {
+                        args.push(arg.clone());
+                    }
                 }
-                None => conflict = Some(owner.clone()),
-                Some(_) => {}
             }
         }
-        if let Some(owner) = conflict {
-            *key = owner;
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let Some(arg) = args.last() else {
+        return Ok(None);
+    };
+    Ok(match predicate::eval_row(arg, schema, row)? {
+        Value::Int(i) => Some(i),
+        Value::UInt(u) => Some(u as i64),
+        Value::Null => None,
+        other => other.as_mysql_f64().map(|x| x.round() as i64),
+    })
+}
+
+/// What an `INSERT ... ON DUPLICATE KEY UPDATE` writes and reports.
+struct UpsertPlan {
+    /// The rows to write, new and updated, in the order the statement first
+    /// wrote them.
+    rows: Vec<(Vec<u8>, Vec<Value>)>,
+    /// The keys and index entries of the stored rows it updated.
+    deletes: Vec<Vec<u8>>,
+    /// Each stored row it updated, as it was and as it is written, for the
+    /// ON UPDATE actions of the foreign keys that reference it.
+    parent_changes: Vec<(Vec<Value>, Vec<Value>)>,
+    /// The AFTER triggers each row fires, in order.
+    after: Vec<UpsertAfter>,
+    affected: u64,
+    new_rows: u64,
+    dup_changed: u64,
+    dup_unchanged: u64,
+}
+
+/// An upsert's assignments: the row it collided with and the row it tried to
+/// insert, to the updated row.
+type ApplyDup<'a> = dyn Fn(&[Value], &[Value]) -> Result<Vec<Value>> + Sync + 'a;
+
+/// The AFTER triggers one row of an upsert fires.
+enum UpsertAfter {
+    /// A new row: AFTER INSERT.
+    Inserted(Vec<Value>),
+    /// A row that collided, as it was and as it is: AFTER UPDATE.
+    Updated(Vec<Value>, Vec<Value>),
+}
+
+/// The rows an upsert reads and writes as it goes: each key's current row,
+/// the statement's writes laid over storage.
+struct UpsertState {
+    /// Data key to its row now; `None` for a key no row holds.
+    rows: std::collections::HashMap<Vec<u8>, Option<Vec<Value>>>,
+    /// Unique index probe to the data key of the row holding it.
+    owners: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Keys the statement wrote or vacated, with the stored row (by index in
+    /// `originals`) that a key now holds, if it is one.
+    touched: std::collections::HashMap<Vec<u8>, Option<usize>>,
+    /// Stored rows the statement updated, as they were: key and row.
+    originals: Vec<(Vec<u8>, Vec<Value>)>,
+    /// Keys written, in the order they were first written.
+    order: Vec<Vec<u8>>,
+    /// The keys in `order`.
+    written: std::collections::HashSet<Vec<u8>>,
+}
+
+impl UpsertState {
+    /// Read the rows of `keys` the state does not know yet.
+    async fn load_rows(&mut self, db: &Session, keys: &[Vec<u8>]) -> Result<()> {
+        let mut missing: Vec<Vec<u8>> = keys
+            .iter()
+            .filter(|k| !self.rows.contains_key(*k))
+            .cloned()
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
         }
-        for probe in row_probes {
-            owners.entry(probe).or_insert_with(|| key.clone());
+        let found = db.multi_get(missing.clone()).await?;
+        for (key, enc) in missing.into_iter().zip(found) {
+            let row = enc.map(|enc| rowdec::decode_row(&enc)).transpose()?;
+            self.rows.insert(key, row);
+        }
+        Ok(())
+    }
+
+    /// Read the owners of `probes` the state does not know yet, and their rows.
+    async fn load_owners(&mut self, db: &Session, probes: &[Vec<u8>]) -> Result<()> {
+        let mut missing: Vec<Vec<u8>> = probes
+            .iter()
+            .filter(|p| !self.owners.contains_key(*p))
+            .cloned()
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        let found = db.multi_get(missing.clone()).await?;
+        for (probe, owner) in missing.into_iter().zip(found) {
+            if let Some(owner) = &owner {
+                keys.push(owner.clone());
+            }
+            self.owners.insert(probe, owner);
+        }
+        self.load_rows(db, &keys).await
+    }
+
+    fn row(&self, key: &[u8]) -> Option<&Vec<Value>> {
+        self.rows.get(key).and_then(Option::as_ref)
+    }
+
+    /// Whether a row holds `probe` (a data key, or a unique index probe).
+    fn held(&self, def: &TableDef, probe: &[u8]) -> bool {
+        if key_is_data(def, probe) {
+            return self.row(probe).is_some();
+        }
+        self.owners
+            .get(probe)
+            .and_then(Option::as_ref)
+            .is_some_and(|owner| self.row(owner).is_some())
+    }
+
+    fn note_written(&mut self, key: &[u8]) {
+        if self.written.insert(key.to_vec()) {
+            self.order.push(key.to_vec());
         }
     }
-    Ok(())
+}
+
+/// Whether `key` is one of the table's data keys rather than an index entry.
+fn key_is_data(def: &TableDef, key: &[u8]) -> bool {
+    matches!(index::key_owner(def, key), Some(None))
+}
+
+/// The keys a row holds: its data key when the table has a primary key, then
+/// its unique index entries, in the order MySQL checks them.
+fn upsert_probes(def: &TableDef, key: &[u8], row: &[Value]) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    if def.has_pk() {
+        out.push(key.to_vec());
+    }
+    out.extend(index::unique_probe_keys(def, row)?);
+    Ok(out)
+}
+
+/// Resolve an `INSERT ... ON DUPLICATE KEY UPDATE` the way MySQL runs it: row
+/// by row, in order, against the rows as they stand at that moment, the
+/// statement's earlier rows included.
+///
+/// A row that collides with no row, on its primary key or any unique key, is
+/// inserted. Otherwise the first row it collides with -- on the primary key,
+/// then the unique keys in order -- is updated as an UPDATE updates it: the
+/// assignments, then its generated columns, BEFORE UPDATE triggers, NOT NULL,
+/// CHECK constraints, and its new primary and unique keys, which no other row
+/// may hold (1062). A new primary key moves the row. With `ignore`, a row
+/// whose update breaks a CHECK or a key is left as it was.
+///
+/// Before, the updated row was written back under its old key whatever its
+/// new primary key, so `WHERE id = <new id>` did not find it; its unique keys
+/// were not checked, its generated columns not recomputed, and it fired
+/// AFTER INSERT rather than the UPDATE triggers.
+async fn resolve_upserts(
+    db: &Session,
+    def: &TableDef,
+    built: Vec<(Vec<u8>, Vec<Value>)>,
+    apply_dup: &ApplyDup<'_>,
+    ignore: bool,
+    trigs: &[catalog::TriggerDef],
+) -> Result<UpsertPlan> {
+    let generated: Vec<(usize, Expr)> = if def.has_col_meta() {
+        let mut v = Vec::new();
+        for i in 0..def.schema.columns.len() {
+            if let Some(g) = def.meta(i).generated {
+                v.push((i, parse_scalar_expr(&g)?));
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let checks = parse_checks(def)?;
+    let leniency = if ignore {
+        Some(Leniency::load(db, def).await?)
+    } else {
+        None
+    };
+    let before_upd: Vec<catalog::TriggerDef> = trigs
+        .iter()
+        .filter(|t| t.before && t.event == catalog::TrigEvent::Update)
+        .cloned()
+        .collect();
+
+    let mut state = UpsertState {
+        rows: Default::default(),
+        owners: Default::default(),
+        touched: Default::default(),
+        originals: Vec::new(),
+        order: Vec::new(),
+        written: Default::default(),
+    };
+    // Read up front what the rows as given collide with.
+    let mut keys = Vec::new();
+    let mut probes = Vec::new();
+    for (key, row) in &built {
+        if def.has_pk() {
+            keys.push(key.clone());
+        }
+        probes.extend(index::unique_probe_keys(def, row)?);
+    }
+    state.load_rows(db, &keys).await?;
+    state.load_owners(db, &probes).await?;
+
+    let mut plan = UpsertPlan {
+        rows: Vec::new(),
+        deletes: Vec::new(),
+        parent_changes: Vec::new(),
+        after: Vec::new(),
+        affected: 0,
+        new_rows: 0,
+        dup_changed: 0,
+        dup_unchanged: 0,
+    };
+    for (row_index, (key, row)) in built.into_iter().enumerate() {
+        let probes = upsert_probes(def, &key, &row)?;
+        state
+            .load_owners(db, &probes[usize::from(def.has_pk())..])
+            .await?;
+        state
+            .load_rows(db, &probes[..usize::from(def.has_pk())])
+            .await?;
+        let target = probes.iter().find_map(|probe| {
+            if key_is_data(def, probe) {
+                state.row(probe).map(|_| probe.clone())
+            } else {
+                state
+                    .owners
+                    .get(probe)
+                    .cloned()
+                    .flatten()
+                    .filter(|owner| state.row(owner).is_some())
+            }
+        });
+        let Some(target) = target else {
+            for probe in &probes {
+                if !key_is_data(def, probe) {
+                    state.owners.insert(probe.clone(), Some(key.clone()));
+                }
+            }
+            state.rows.insert(key.clone(), Some(row.clone()));
+            state.touched.insert(key.clone(), None);
+            state.note_written(&key);
+            plan.after.push(UpsertAfter::Inserted(row));
+            plan.affected += 1;
+            plan.new_rows += 1;
+            continue;
+        };
+
+        let old = state
+            .row(&target)
+            .cloned()
+            .expect("a collision is with a row that exists");
+        let mut new = apply_dup(&old, &row)?;
+        for (i, ge) in &generated {
+            let v = predicate::eval_row(ge, &def.schema, &new)?;
+            new[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore)?;
+        }
+        for t in &before_upd {
+            apply_before_trigger(db, t, &def.schema, &mut new, Some(&old))?;
+        }
+        if let Some(leniency) = &leniency {
+            leniency.fix(def, &mut new);
+        }
+        for (i, col) in def.schema.columns.iter().enumerate() {
+            if !col.nullable && new[i].is_null() {
+                return Err(Error::NotNull(col.name.clone()));
+            }
+        }
+        match check_row(&checks, def, &mut new, Some(&old), row_index + 1, ignore) {
+            Err(Error::CheckViolated(_)) if ignore => continue,
+            other => other?,
+        }
+        let new_key = if def.has_pk() {
+            let encoded = keyenc::encode_columns_coll(&new, &def.pk_cols, &def.pk_collations())?;
+            let mut k = def.data_prefix();
+            k.extend_from_slice(&encoded);
+            k
+        } else {
+            target.clone()
+        };
+
+        // The keys the new row takes must be free.
+        let old_probes = upsert_probes(def, &target, &old)?;
+        let new_probes = upsert_probes(def, &new_key, &new)?;
+        let taken: Vec<&Vec<u8>> = new_probes
+            .iter()
+            .filter(|p| !old_probes.contains(p))
+            .collect();
+        let (taken_keys, taken_probes): (Vec<Vec<u8>>, Vec<Vec<u8>>) = taken
+            .iter()
+            .map(|p| (*p).clone())
+            .partition(|p| key_is_data(def, p));
+        state.load_rows(db, &taken_keys).await?;
+        state.load_owners(db, &taken_probes).await?;
+        if let Some(probe) = taken.iter().find(|p| state.held(def, p)) {
+            if ignore {
+                continue;
+            }
+            return Err(duplicate_entry(def, &new, probe));
+        }
+
+        // Write it: the stored row it was is deleted once, at the end.
+        let origin = match state.touched.get(&target) {
+            Some(origin) => *origin,
+            None => {
+                state.originals.push((target.clone(), old.clone()));
+                Some(state.originals.len() - 1)
+            }
+        };
+        for probe in &old_probes {
+            if !key_is_data(def, probe) && !new_probes.contains(probe) {
+                state.owners.insert(probe.clone(), None);
+            }
+        }
+        for probe in &new_probes {
+            if !key_is_data(def, probe) {
+                state.owners.insert(probe.clone(), Some(new_key.clone()));
+            }
+        }
+        if new_key != target {
+            state.rows.insert(target.clone(), None);
+            state.touched.insert(target.clone(), None);
+        }
+        state.rows.insert(new_key.clone(), Some(new.clone()));
+        state.touched.insert(new_key.clone(), origin);
+        state.note_written(&new_key);
+
+        if old == new {
+            plan.dup_unchanged += 1;
+        } else {
+            plan.dup_changed += 1;
+        }
+        plan.affected += updated_row_count(&old, &new);
+        plan.after.push(UpsertAfter::Updated(old, new));
+    }
+
+    for (key, row) in &state.originals {
+        plan.deletes
+            .extend(index::entry_keys_for_row(def, row, key)?);
+        plan.deletes.push(key.clone());
+    }
+    for key in std::mem::take(&mut state.order) {
+        let Some(row) = state.row(&key).cloned() else {
+            continue;
+        };
+        if let Some(Some(origin)) = state.touched.get(&key) {
+            let (_, original) = &state.originals[*origin];
+            if *original != row {
+                plan.parent_changes.push((original.clone(), row.clone()));
+            }
+        }
+        plan.rows.push((key, row));
+    }
+    Ok(plan)
 }
 
 /// The rows of an `INSERT IGNORE` that are written: a row is skipped when its

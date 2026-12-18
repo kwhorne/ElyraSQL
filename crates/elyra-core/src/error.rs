@@ -298,6 +298,12 @@ pub enum Error {
     )]
     ColumnNameCount,
 
+    /// A value assigned to a generated column, such as `ON DUPLICATE KEY
+    /// UPDATE g = 7`: column, then table. MySQL 3105
+    /// (`ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN`), with its text.
+    #[error("The value specified for generated column '{0}' in table '{1}' is not allowed.")]
+    GeneratedColumnValue(String, String),
+
     /// An `INSERT` that leaves out a NOT NULL column with no default. MySQL
     /// 1364 (`ER_NO_DEFAULT_FOR_FIELD`), with its text.
     #[error("Field '{0}' doesn't have a default value")]
@@ -416,6 +422,7 @@ impl Error {
             Error::SubqueryRows => 1242,  // ER_SUBQUERY_NO_1_ROW
             Error::InvalidNull => 1138,   // ER_INVALID_USE_OF_NULL
             Error::NoDefault(_) => 1364,  // ER_NO_DEFAULT_FOR_FIELD
+            Error::GeneratedColumnValue(..) => 3105, // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             Error::IncorrectValue(_) => 1292, // ER_TRUNCATED_WRONG_VALUE
             Error::ParamCount(_) => 1582, // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
             Error::WrongValue(_) => 1525, // ER_WRONG_VALUE

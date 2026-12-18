@@ -405,6 +405,19 @@ gaps:
   converted values, so `SELECT 1 UNION SELECT '1'` is one row. Branches of
   different widths are 1222. Not yet: JSON mixed with another type is sent
   as `VAR_STRING` where MySQL sends `BLOB`, as a `TEXT` column is.
+- **`INSERT ... ON DUPLICATE KEY UPDATE`** runs row by row, each row against
+  the rows as the statement left them. A row that collides on its primary key,
+  or else on the first unique key it shares with another row, updates that row
+  as an UPDATE would. Its generated columns are recomputed, BEFORE and AFTER
+  UPDATE triggers fire, and NOT NULL, CHECK, its keys (1062) and foreign keys
+  hold, with ON UPDATE actions for keys it changes. A new primary key moves
+  the row. `LAST_INSERT_ID(expr)` in the assignments sets `LAST_INSERT_ID()`
+  and the OK's insert id. Not yet:
+  - an id AUTO_INCREMENT gave a row that then updated another is not reused
+    by the next new row of the statement, as MySQL reuses it, so later rows'
+    ids can be one or more higher;
+  - outside an upsert, `LAST_INSERT_ID(expr)` returns `expr` but does not
+    set `LAST_INSERT_ID()`.
 - **The row alias of an upsert** (since 1.13.19): `INSERT ... VALUES (...)
   AS new [(c1, ...)] ON DUPLICATE KEY UPDATE c = new.c`, as MySQL 8.0.19 has
   it, besides `VALUES(c)`. The row has the inserted columns, under the

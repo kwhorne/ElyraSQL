@@ -1922,6 +1922,8 @@ pub enum ErrorKind {
     ER_JSON_BAD_ONE_OR_ALL_ARG = 3154,
     /// JSON documents may not contain NULL member names.
     ER_JSON_DOCUMENT_NULL_KEY = 3158,
+    /// The value specified for generated column '%s' in table '%s' is not allowed.
+    ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN = 3105,
     /// A path expression is not a path to a cell in an array.
     ER_INVALID_JSON_PATH_ARRAY_CELL = 3165,
     /// Check constraint '%s' is violated.
@@ -2821,6 +2823,7 @@ impl From<u16> for ErrorKind {
             1883_u16 => ErrorKind::ER_PLUGIN_CANNOT_BE_UNINSTALLED,
             1884_u16 => ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP,
             1885_u16 => ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER,
+            3105_u16 => ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
             3141_u16 => ErrorKind::ER_INVALID_JSON_TEXT_IN_PARAM,
             3143_u16 => ErrorKind::ER_INVALID_JSON_PATH,
             3146_u16 => ErrorKind::ER_INVALID_TYPE_FOR_JSON,
@@ -3728,6 +3731,7 @@ impl ErrorKind {
             | ErrorKind::ER_PLUGIN_CANNOT_BE_UNINSTALLED
             | ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP
             | ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER
+            | ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED => b"HY000",
             ErrorKind::ER_XAER_NOTA => b"XAE04",
             ErrorKind::ER_XA_RBROLLBACK => b"XA100",
