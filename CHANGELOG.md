@@ -6,6 +6,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.29] - 2026-12-18
+
+`INSERT ... ON DUPLICATE KEY UPDATE` updates the row it collides with as an
+UPDATE does, and `LAST_INSERT_ID(expr)` works.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- An upsert whose update breaks a unique key, NOT NULL, a CHECK or a
+  foreign key is now refused with MySQL's error (1062, 1048, 3819, 1451),
+  where it was written. Assigning a generated column is 3105.
+- An upsert fires BEFORE and AFTER UPDATE triggers for the rows it updates,
+  where it fired AFTER INSERT.
+
 ### Fixed
 
 - **`INSERT ... ON DUPLICATE KEY UPDATE` now updates a row as an UPDATE
