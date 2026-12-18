@@ -77,6 +77,10 @@ pub struct ParamValue<'a> {
 impl<'a> Iterator for Params<'a> {
     type Item = io::Result<ParamValue<'a>>;
     fn next(&mut self) -> Option<Self::Item> {
+        // A statement without parameters has no bitmap and no flag.
+        if self.params == 0 {
+            return None;
+        }
         if self.nullmap.is_none() {
             let nullmap_len = (self.params as usize).div_ceil(8);
             let Some((nullmap, rest)) = self.input.split_at_checked(nullmap_len) else {
@@ -84,11 +88,21 @@ impl<'a> Iterator for Params<'a> {
                 return Some(Err(invalid_params("truncated parameter null bitmap")));
             };
             self.nullmap = Some(nullmap);
+            // The new-params-bound flag always follows the bitmap: 1 when the
+            // types come next, 0 when the client reuses the types it sent on
+            // an earlier execution (libmysqlclient, mysqlnd and Connector/J
+            // do). The flag byte is consumed either way; left in place, a 0
+            // was read as the first byte of the first value, and every value
+            // after it shifted.
+            let Some((&new_params_bound, rest)) = rest.split_first() else {
+                self.col = self.params;
+                return Some(Err(invalid_params("missing new-params-bound flag")));
+            };
             self.input = rest;
 
-            if !rest.is_empty() && rest[0] != 0x00 {
+            if new_params_bound != 0x00 {
                 let type_bytes = 2 * self.params as usize;
-                let Some((typmap, rest)) = rest[1..].split_at_checked(type_bytes) else {
+                let Some((typmap, rest)) = rest.split_at_checked(type_bytes) else {
                     self.col = self.params;
                     return Some(Err(invalid_params("truncated parameter type map")));
                 };
@@ -111,7 +125,12 @@ impl<'a> Iterator for Params<'a> {
         }
         let Some(pt) = self.bound_types.get(self.col as usize) else {
             self.col = self.params;
-            return Some(Err(invalid_params("parameter types were not supplied")));
+            // A first execution that says it reuses types it never sent:
+            // MySQL's 1210, not a malformed packet.
+            return Some(Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "parameter types were not supplied",
+            )));
         };
 
         // https://web.archive.org/web/20170404144156/https://dev.mysql.com/doc/internals/en/null-bitmap.html

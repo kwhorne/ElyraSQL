@@ -769,9 +769,22 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         for p in params {
             let p = match p {
                 Ok(p) => p,
-                Err(error) => {
+                // As MySQL answers them: no types ever sent is 1210, a packet
+                // too short or with an unknown type 1835.
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
                     return results
-                        .error(ErrorKind::ER_MALFORMED_PACKET, error.to_string().as_bytes())
+                        .error(
+                            ErrorKind::ER_WRONG_ARGUMENTS,
+                            b"Incorrect arguments to mysqld_stmt_execute",
+                        )
+                        .await
+                }
+                Err(_) => {
+                    return results
+                        .error(
+                            ErrorKind::ER_MALFORMED_PACKET,
+                            b"Malformed communication packet.",
+                        )
                         .await
                 }
             };

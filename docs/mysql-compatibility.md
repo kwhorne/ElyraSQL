@@ -8,7 +8,10 @@ drivers connect without modification.
 - **Text protocol** (`COM_QUERY`) — the common path for most clients and CLIs.
 - **Prepared statements** (`COM_STMT_PREPARE`/`EXECUTE`) — typed parameters
   (including `DATE`/`DATETIME`/`TIME` from the binary protocol), value escaping,
-  statement reuse; used by many ORMs and drivers.
+  statement reuse; used by many ORMs and drivers. A later execution that
+  reuses the parameter types sent before (new-params-bound flag 0, as
+  libmysqlclient, mysqlnd and Connector/J send it) reads its values as sent
+  (since 1.13.28); one that never sent types is MySQL's 1210.
 - **`COM_RESET_CONNECTION` and `COM_CHANGE_USER`** — a reset (what a
   connection pool sends before reusing a connection) starts the session
   afresh: the open transaction rolled back, user variables, `sql_mode`,

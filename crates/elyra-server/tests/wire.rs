@@ -20318,6 +20318,88 @@ async fn set_option_answers_eof_and_switches_multi_statements() {
 }
 
 #[tokio::test]
+async fn execute_reusing_bound_types_reads_the_values_as_sent() {
+    // COM_STMT_EXECUTE's new-params-bound flag was consumed only when it was
+    // 1. A client that sends 0 on a later execution, reusing the types it
+    // sent before -- libmysqlclient, mysqlnd and Connector/J do -- had the 0
+    // read as the first byte of its first value: 1 became 256 and 'abc' an
+    // empty string. Rows and errors as MySQL 8.4 sends them.
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+
+    let ok = c.reply(0x16, b"SELECT ?, ?").await;
+    assert_eq!(ok[0], 0x00, "prepare: {ok:?}");
+    let id = [ok[1], ok[2], ok[3], ok[4]];
+    let columns = u16::from_le_bytes([ok[5], ok[6]]);
+    let params = u16::from_le_bytes([ok[7], ok[8]]);
+    assert_eq!(params, 2);
+    for _ in 0..params + 1 {
+        c.read_packet().await;
+    }
+    if columns > 0 {
+        for _ in 0..columns + 1 {
+            c.read_packet().await;
+        }
+    }
+
+    // id, no cursor, one iteration, a one-byte null bitmap, then the flag.
+    let execute = |flag: u8, n: i64, s: &[u8]| {
+        let mut p = id.to_vec();
+        p.extend_from_slice(&[0, 1, 0, 0, 0, 0, flag]);
+        if flag == 1 {
+            p.extend_from_slice(&[0x08, 0, 0xfd, 0]); // LONGLONG, VAR_STRING
+        }
+        p.extend_from_slice(&n.to_le_bytes());
+        p.push(s.len() as u8);
+        p.extend_from_slice(s);
+        p
+    };
+    let row = |n: i64, s: &[u8]| {
+        let mut r = vec![0x00, 0x00];
+        r.extend_from_slice(&n.to_le_bytes());
+        r.push(s.len() as u8);
+        r.extend_from_slice(s);
+        r
+    };
+    for (flag, n, s) in [(1, 1, &b"abc"[..]), (0, 1, b"abc"), (0, 7, b"xyz")] {
+        assert_eq!(
+            c.reply(0x17, &execute(flag, n, s)).await,
+            [2],
+            "flag {flag}"
+        );
+        for _ in 0..3 {
+            c.read_packet().await; // two columns and their EOF
+        }
+        assert_eq!(c.read_packet().await, row(n, s), "flag {flag}");
+        assert_eq!(c.read_packet().await[0], 0xfe);
+    }
+
+    // A first execution that reuses types it never sent is 1210; a packet
+    // without the flag is malformed.
+    let ok = c.reply(0x16, b"SELECT ?").await;
+    let fresh = [ok[1], ok[2], ok[3], ok[4]];
+    for _ in 0..2 {
+        c.read_packet().await;
+    }
+    let mut p = fresh.to_vec();
+    p.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0]);
+    p.extend_from_slice(&5i64.to_le_bytes());
+    assert_eq!(
+        raw_error(&c.reply(0x17, &p).await),
+        (
+            1210,
+            "Incorrect arguments to mysqld_stmt_execute".to_string()
+        )
+    );
+    let mut p = id.to_vec();
+    p.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+    assert_eq!(
+        raw_error(&c.reply(0x17, &p).await),
+        (1835, "Malformed communication packet.".to_string())
+    );
+}
+
+#[tokio::test]
 async fn several_statements_need_client_multi_statements() {
     // A query of several statements ran for any client that set
     // CLIENT_MULTI_RESULTS -- and for one with neither flag, every statement
