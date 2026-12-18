@@ -6,6 +6,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.28] - 2026-12-18
+
+A security release. Prepared statements read their parameters as MySQL
+does, and several statements in one text no longer slip past the
+multi-statements check.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `USE db; ...`, and a text whose version comment holds a `;`, are 1064
+  without `CLIENT_MULTI_STATEMENTS`, as in MySQL, where they ran (in part).
+- SQL-level `PREPARE` of several statements is 1064, where it was accepted.
+- A `?` inside a version comment that runs is a parameter now; a statement
+  with one there takes one more value.
+
 ### Security
 
 - **A value bound to a prepared statement could run as SQL.** The scan
