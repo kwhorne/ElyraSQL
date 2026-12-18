@@ -6,8 +6,31 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Security
+
+- **A value bound to a prepared statement could run as SQL.** The scan
+  that finds `?` markers read the `/` of `/*/` as closing the comment it
+  opens. In `SELECT ... /*/ ? */` it counted a marker the parser does not
+  see; with no parsed parameter to put the value in, the statement ran with
+  the value pasted into its text -- inside the comment, where a `*/` in the
+  value ended the comment and the rest of the value ran as SQL. A comment is
+  now read as the parser reads it, and such a statement has no parameters,
+  as in MySQL. It took a statement text with `/*/` in it; ordinary
+  statements were not affected.
+- **Several statements could run without `CLIENT_MULTI_STATEMENTS`.** A `;`
+  inside a version comment that runs (`SELECT 1 /*! ; DROP TABLE t */`) was
+  not seen as ending a statement, so the check passed, and the engine, which
+  runs the comment's body, ran both. And `USE db; ...` was answered by the
+  wire layer, which set the database to the whole text and dropped what
+  followed without an error. Both are now MySQL's 1064 near the second
+  statement, and nothing runs.
+
 ### Fixed
 
+- **SQL-level `PREPARE` of several statements was accepted.** It is MySQL's
+  1064 near the second statement.
+- **A `?` inside a version comment that runs** (`/*! ... */`) was not a
+  parameter. It is, as in MySQL.
 - **A prepared statement executed again with the types it was first sent
   read wrong values.** `COM_STMT_EXECUTE`'s new-params-bound flag was
   consumed only when it was 1. A client that sends 0 on a later execution,

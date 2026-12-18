@@ -474,10 +474,24 @@ pub fn split_statements(sql: &str) -> Option<Vec<String>> {
     if !sql.contains(';') {
         return None;
     }
-    let statements: Vec<String> = split_top_level(sql, ';')
-        .into_iter()
-        .filter(|part| has_code(part))
-        .collect();
+    // A `;` inside a version comment that runs (`/*! ... */`) ends a
+    // statement as one outside it does: MySQL reads the comment's body as
+    // code. Read only as a comment, `SELECT 1 /*! ; DROP TABLE t */` passed
+    // as one statement, and the engine, which runs the body, ran both.
+    // Each statement is given as written. Where a version comment spans two,
+    // MySQL runs each half as it stands, and the second's dangling `*/` is a
+    // syntax error; so is it here.
+    let expanded = expand_version_comments(sql, mysql_version_id());
+    let code = expanded.as_deref().unwrap_or(sql);
+    let mut statements: Vec<String> = Vec::new();
+    let mut offset = 0usize;
+    for part in split_top_level(code, ';') {
+        let written = &sql[offset..offset + part.len()];
+        offset += part.len() + 1;
+        if has_code(&part) {
+            statements.push(written.to_string());
+        }
+    }
     if statements.len() < 2 || statements.iter().any(|s| defines_routine(s)) {
         return None;
     }
@@ -489,6 +503,10 @@ pub fn split_statements(sql: &str) -> Option<Vec<String>> {
 /// (see [`split_statements`]). MySQL, with multi-statements off, reports its
 /// syntax error there.
 pub fn second_statement_start(sql: &str) -> Option<usize> {
+    // Version comments that run are code, as in [`split_statements`]; their
+    // expansion keeps every offset.
+    let expanded = expand_version_comments(sql, mysql_version_id());
+    let sql = expanded.as_deref().unwrap_or(sql);
     let mut offset = 0usize;
     let mut seen_first = false;
     for part in split_top_level(sql, ';') {
@@ -504,6 +522,24 @@ pub fn second_statement_start(sql: &str) -> Option<usize> {
         offset += part.len() + 1;
     }
     None
+}
+
+/// MySQL's 1064 for a text of several statements where one is allowed: near
+/// the second statement, at its line, the near text cut at 80 characters as
+/// MySQL cuts it. MySQL reads the text without its leading white space, nor
+/// the white space and `;` at its end, so the line counts from the first
+/// code and the near text stops before a final `;`.
+pub fn second_statement_error(query: &str) -> String {
+    let query = query
+        .trim_start()
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let at = second_statement_start(query).unwrap_or(0);
+    let near: String = query[at..].chars().take(80).collect();
+    let line = 1 + query[..at].matches('\n').count();
+    format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to your \
+         MySQL server version for the right syntax to use near '{near}' at line {line}"
+    )
 }
 
 /// Whether `part` holds a statement: code that is not white space, or a
@@ -1005,6 +1041,27 @@ mod tests {
             split_top_level(r"n = 'O\'Brien, Jr.', age = 5", ','),
             vec![r"n = 'O\'Brien, Jr.'", " age = 5"]
         );
+    }
+
+    #[test]
+    fn a_semicolon_in_a_version_comment_that_runs_ends_a_statement() {
+        let sql = "SELECT 1 /*! ; DROP TABLE t */";
+        let parts = split_statements(sql).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1], " DROP TABLE t */");
+        assert_eq!(
+            &sql[second_statement_start(sql).unwrap()..],
+            "DROP TABLE t */"
+        );
+        let sql = "SELECT 1 /*!80000 ; SELECT 2 */";
+        assert_eq!(&sql[second_statement_start(sql).unwrap()..], "SELECT 2 */");
+        // A plain comment, a comment for a later version, and a `;` that
+        // ends the comment's code are not a second statement.
+        assert_eq!(split_statements("SELECT 1 /* ; SELECT 2 */"), None);
+        assert_eq!(split_statements("SELECT 1 /*!99999 ; SELECT 2 */"), None);
+        assert_eq!(split_statements("SELECT 1 /*! ; */"), None);
+        assert!(second_statement_error("SELECT 1 /*!; SELECT 2*/ ;")
+            .ends_with("near 'SELECT 2*/' at line 1"));
     }
 
     #[test]

@@ -25,6 +25,9 @@ drivers connect without modification.
   nested PREPARE). As in MySQL, statements are per connection and do not
   commit a transaction, and a SELECT, INSERT, REPLACE, UPDATE or DELETE is
   parsed at PREPARE; another statement's syntax is checked when it runs.
+  A `?` is a parameter where MySQL's parser reads one: not in a string, a
+  quoted name or a comment, but in a version comment that runs (since
+  1.13.28, for both kinds of prepared statement).
 - **Authentication** — `mysql_native_password` by **default** (widest driver
   compatibility), with `caching_sha2_password` available opt-in (see below).
 - **TLS** — clients may negotiate SSL.
@@ -417,8 +420,12 @@ gaps:
   For any other -- also one with only `CLIENT_MULTI_RESULTS` -- the query is
   MySQL's 1064 near the second statement, and none of it runs (since
   1.13.27); a trailing `;`, empty statement or comment is not a second
-  statement. `COM_STMT_PREPARE` of several statements is that 1064 too,
-  whatever the client asked for. Not yet: with multi-statements on, a
+  statement. `COM_STMT_PREPARE` and SQL-level `PREPARE` of several
+  statements are that 1064 too, whatever the client asked for (`PREPARE`
+  since 1.13.28). A `;` inside a version comment that runs (`/*! ... */`,
+  `/*!80000 ... */`) ends a statement as MySQL reads it, and `USE db` is a
+  statement like any other, so `USE db; DROP TABLE t` is refused as a whole
+  (both since 1.13.28). Not yet: with multi-statements on, a
   comment after the last `;` (`SELECT 1; -- c`) ends the results where MySQL
   sends one more, empty OK packet for it.
 - **Outer joins over the binary protocol** (since 1.13.18): a column on the
