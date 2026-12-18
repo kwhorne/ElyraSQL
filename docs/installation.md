@@ -17,6 +17,17 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.29"
+
+    No change to the database file; a 1.13.28 database opens in 1.13.29
+    unchanged, and no configuration changes. `INSERT ... ON DUPLICATE KEY
+    UPDATE` now updates a row as an UPDATE does: a changed primary key moves
+    the row, and unique keys, generated columns, NOT NULL, CHECK, foreign
+    keys and the UPDATE triggers apply. An upsert that broke one of these
+    and was accepted is now refused with MySQL's error.
+    `id = LAST_INSERT_ID(id)` reports the updated row's id instead of
+    setting the id to 0. See the changelog.
+
 !!! note "Upgrading to 1.13.28"
 
     No change to the database file; a 1.13.27 database opens in 1.13.28
@@ -1141,8 +1152,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.28   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.28
+docker pull ghcr.io/kwhorne/elyrasql:1.13.29   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.29
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
