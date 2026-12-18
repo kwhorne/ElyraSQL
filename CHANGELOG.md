@@ -6,6 +6,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A prepared statement executed again with the types it was first sent
+  read wrong values.** `COM_STMT_EXECUTE`'s new-params-bound flag was
+  consumed only when it was 1. A client that sends 0 on a later execution,
+  reusing the types it sent before -- libmysqlclient, PHP's mysqlnd and
+  Connector/J do -- had the 0 read as the first byte of its first value: an
+  integer 1 became 256, the string `'abc'` became `''`, and every value after
+  it shifted, without an error. The flag is always consumed now, as MySQL
+  reads it. A first execution that reuses types it never sent is MySQL's
+  1210 `Incorrect arguments to mysqld_stmt_execute`, and a malformed
+  parameter block its 1835 `Malformed communication packet.`
+
 ## [1.13.27] - 2026-12-18
 
 Several statements in one query only for a client that asked for them, as in
