@@ -421,6 +421,11 @@ impl Value {
             (Date(_), Text(_)) | (Text(_), Date(_)) => to_micros(self)
                 .zip(to_micros(other))
                 .map(|(a, b)| a.cmp(&b)),
+            // A date against a datetime compares as datetimes, as in MySQL:
+            // 2024-01-15 is 2024-01-15 00:00:00, not equal to 10:00 that day.
+            (Date(_), DateTime(_)) | (DateTime(_), Date(_)) => to_micros(self)
+                .zip(to_micros(other))
+                .map(|(a, b)| a.cmp(&b)),
             (Date(_), _) | (_, Date(_)) => {
                 to_days(self).zip(to_days(other)).map(|(a, b)| a.cmp(&b))
             }

@@ -331,7 +331,7 @@ pub fn entry_keys_for_row(def: &TableDef, row: &[Value], data_key: &[u8]) -> Res
 pub fn index_on(def: &TableDef, col: usize) -> Option<&IndexDef> {
     def.indexes
         .iter()
-        .find(|i| !i.vector && i.single_col() == Some(col))
+        .find(|i| !i.vector && i.single_col() == Some(col) && !def.has_json_col(&i.cols))
 }
 
 /// Equality lookup on the full set of indexed columns: data keys of rows whose

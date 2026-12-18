@@ -6,6 +6,29 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Joins between columns of different types return their rows.** The
+  streamed join hashed `int_col = varchar_col`, `decimal_col = double_col`,
+  `date_col = datetime_col` and `text_col = json_col` on keys of different
+  types that never met, and returned no rows. They are now compared per
+  pair with SQL's coercions, as MySQL does: `'2x' = 2` holds, a DATE is
+  midnight against a DATETIME.
+- **TEXT against JSON compares as JSON in joins and correlated
+  subqueries.** The string is a JSON string, compared exactly: `'x'` meets
+  `"x"` but not `"X"`, and `'1'` is not the number `1`. The per-pair join
+  check, the WHERE filter over a join and a correlated `EXISTS` compared the
+  document's text instead.
+- **A DATE against a DATETIME compares as datetimes.**
+  `DATE'2020-01-02' = TIMESTAMP'2020-01-02 10:00:00'` was 1; it is 0, as in
+  MySQL.
+- **A key on a JSON column is refused with 3152**, as in MySQL, in `CREATE
+  TABLE`, `CREATE INDEX`, `ALTER TABLE ... ADD INDEX/UNIQUE/PRIMARY KEY`,
+  `ADD COLUMN ... JSON UNIQUE` and `MODIFY`/`CHANGE` to JSON. An index on
+  JSON that an older release built is no longer read: it keyed documents by
+  their text, so `WHERE j = CAST('1.0' AS JSON)` missed `1`, and `ORDER BY j
+  LIMIT n` came back in text order.
+
 ## [1.13.29] - 2026-12-18
 
 `INSERT ... ON DUPLICATE KEY UPDATE` updates the row it collides with as an

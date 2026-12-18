@@ -12131,3 +12131,336 @@ mod upsert_tests {
         assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID(77)").await, ["77"]);
     }
 }
+
+#[cfg(test)]
+mod json_key_tests {
+    //! A SQL value against JSON compares as JSON, in every join path, and a
+    //! key on a JSON column is refused (3152). Every expected value is one
+    //! MySQL 8.4 returned for the same statements.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    async fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    /// The rows of `sql`, each as its values joined by spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn err(e: &Engine, s: &crate::Session, sql: &str) -> Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    async fn tables(e: &Engine, s: &crate::Session) {
+        for sql in [
+            "CREATE TABLE m1 (id INT PRIMARY KEY, s VARCHAR(10), d DECIMAL(6,2), dt DATE, j JSON)",
+            "CREATE TABLE m2 (id INT PRIMARY KEY, n INT, s VARCHAR(10), dtt DATETIME, f DOUBLE, j JSON)",
+            "INSERT INTO m1 VALUES (1,'1',1.00,'2020-01-01','\"x\"'),(2,'2x',2.50,'2020-01-02','1'),\
+             (3,' 3',3.00,'2020-01-03','\"X\"')",
+            "INSERT INTO m2 VALUES (1,1,'X','2020-01-01 00:00:00',1.0,'\"1\"'),\
+             (2,2,'1','2020-01-02 10:00:00',2.5,'1.0'),(3,3,'x','2020-01-03 00:00:00',3,'\"x\"')",
+        ] {
+            run(e, s, sql).await;
+        }
+    }
+
+    /// TEXT against JSON: the string is a JSON string, compared exactly, so
+    /// `'x'` meets `"x"` but not `"X"`, and `'1'` is not the number `1`. The
+    /// hash join keyed the two apart and returned no rows; the per-pair and
+    /// correlated paths compared the document's text instead.
+    #[tokio::test]
+    async fn text_against_json_joins_as_json_in_every_path() {
+        let (e, s) = engine().await;
+        tables(&e, &s).await;
+        let pairs = ["1 3", "3 1"];
+        for sql in [
+            "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.s ORDER BY 1, 2",
+            "SELECT m1.id, m2.id FROM m2 JOIN m1 ON m2.s = m1.j ORDER BY 1, 2",
+            "SELECT a.id, b.id FROM m1 a, m2 b WHERE a.j = b.s ORDER BY 1, 2",
+            "SELECT a.id, b.id FROM (SELECT id, j FROM m1) a \
+             JOIN (SELECT id, s FROM m2) b ON a.j = b.s ORDER BY 1, 2",
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, pairs, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 LEFT JOIN m2 ON m1.j = m2.s ORDER BY 1, 2"
+            )
+            .await,
+            ["1 3", "2 NULL", "3 1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT COUNT(*) FROM m1 JOIN m2 ON m1.j = m2.s").await,
+            ["2"]
+        );
+        for sql in [
+            "SELECT id FROM m1 WHERE EXISTS (SELECT 1 FROM m2 WHERE m2.s = m1.j) ORDER BY 1",
+            "SELECT id FROM m1 WHERE j IN (SELECT s FROM m2) ORDER BY 1",
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, ["1", "3"], "{sql}");
+        }
+        // A residual comparison after another key, and the reverse direction.
+        assert!(rows(
+            &e,
+            &s,
+            "SELECT a.id FROM m1 a JOIN m2 b ON a.id = b.id WHERE a.j = b.s"
+        )
+        .await
+        .is_empty());
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.s = m2.j ORDER BY 1, 2"
+            )
+            .await,
+            ["1 1"]
+        );
+        // JSON against JSON and against numbers compares values: 1 = 1.0.
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.j ORDER BY 1, 2"
+            )
+            .await,
+            ["1 3", "2 2"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.n ORDER BY 1, 2"
+            )
+            .await,
+            ["2 1"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.f ORDER BY 1, 2"
+            )
+            .await,
+            ["2 1"]
+        );
+    }
+
+    /// Columns of different types join with SQL's coercions. The streamed
+    /// join hashed them on keys that never meet, and returned no rows.
+    #[tokio::test]
+    async fn columns_of_different_types_join_with_sql_coercions() {
+        let (e, s) = engine().await;
+        tables(&e, &s).await;
+        for (sql, want) in [
+            // '2x' and ' 3' read as 2 and 3, as in MySQL.
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.s = m2.n ORDER BY 1, 2",
+                &["1 1", "2 2", "3 3"][..],
+            ),
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.d = m2.f ORDER BY 1, 2",
+                &["1 1", "2 2", "3 3"],
+            ),
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.d = m2.n ORDER BY 1, 2",
+                &["1 1", "3 3"],
+            ),
+            // A date is midnight: 2020-01-02 is not 2020-01-02 10:00:00.
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.dt = m2.dtt ORDER BY 1, 2",
+                &["1 1", "3 3"],
+            ),
+            (
+                "SELECT a.id, b.id FROM m1 a, m2 b WHERE a.s = b.n ORDER BY 1, 2",
+                &["1 1", "2 2", "3 3"],
+            ),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, want, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT DATE'2020-01-02' = TIMESTAMP'2020-01-02 10:00:00', \
+                 DATE'2020-01-02' = TIMESTAMP'2020-01-02 00:00:00', \
+                 DATE'2020-01-02' < TIMESTAMP'2020-01-02 10:00:00'"
+            )
+            .await,
+            ["0 1 1"]
+        );
+    }
+
+    /// A key on a JSON column is refused with 3152, however it is declared.
+    #[tokio::test]
+    async fn a_key_on_a_json_column_is_refused() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE base (id INT PRIMARY KEY, j JSON, v VARCHAR(10), INDEX (v))",
+        )
+        .await;
+        for (sql, column) in [
+            ("CREATE TABLE t1 (j JSON, INDEX (j))", "j"),
+            ("CREATE TABLE t2 (j JSON, UNIQUE (j))", "j"),
+            ("CREATE TABLE t3 (j JSON, PRIMARY KEY (j))", "j"),
+            ("CREATE TABLE t4 (j JSON PRIMARY KEY)", "j"),
+            ("CREATE TABLE t5 (id INT, j JSON UNIQUE)", "j"),
+            (
+                "CREATE TABLE t6 (id INT PRIMARY KEY, s VARCHAR(5), j JSON, KEY (s, j))",
+                "j",
+            ),
+            ("CREATE INDEX ix ON base (j)", "j"),
+            ("CREATE UNIQUE INDEX ix ON base (v, j)", "j"),
+            ("ALTER TABLE base ADD INDEX (j)", "j"),
+            ("ALTER TABLE base ADD UNIQUE (j)", "j"),
+            ("ALTER TABLE base ADD COLUMN k JSON UNIQUE", "k"),
+            ("ALTER TABLE base ADD COLUMN k JSON, ADD INDEX (k)", "k"),
+            ("ALTER TABLE base MODIFY v JSON", "v"),
+            ("ALTER TABLE base CHANGE v w JSON", "w"),
+        ] {
+            match err(&e, &s, sql).await {
+                Error::JsonKey(c) => assert_eq!(c, column, "{sql}"),
+                other => panic!("{sql}\n  -> {other}"),
+            }
+        }
+        for table in ["t1", "t2", "t3", "t4", "t5", "t6"] {
+            assert!(
+                e.execute(&format!("SELECT * FROM {table}"), Privilege::Admin, &s)
+                    .await
+                    .is_err(),
+                "{table} was created"
+            );
+        }
+        // Nothing of the refused ALTERs stayed behind.
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns \
+                          WHERE table_name = 'base' ORDER BY ORDINAL_POSITION"
+            )
+            .await,
+            ["id int", "j json", "v varchar"]
+        );
+        assert_eq!(
+            Error::JsonKey("j".into()).to_string(),
+            "JSON column 'j' supports indexing only via generated columns on a specified JSON path."
+        );
+        assert_eq!(Error::JsonKey("j".into()).mysql_code(), 3152);
+        assert_eq!(Error::JsonKey("j".into()).sqlstate(), b"42000");
+    }
+
+    /// An index on JSON that an older ElyraSQL built is not read: its keys
+    /// are the document's text, so `1.0` missed `1`. The table still answers,
+    /// takes writes and ALTERs, and the index can be dropped.
+    #[tokio::test]
+    async fn an_older_index_on_json_is_not_read() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE lj (id INT PRIMARY KEY, j JSON, s VARCHAR(10))",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO lj VALUES (1,'1','a'),(2,'1.0','b'),(3,'\"x\"','c'),(4,'\"X\"','d'),(5,'2','e')",
+        )
+        .await;
+        // The index as an older release stored it, with no entries at all:
+        // any answer read from it would be missing rows.
+        let mut def = crate::catalog::load(&s, "lj").await.unwrap();
+        for (name, cols, unique) in [("ij", vec![1], false), ("uj", vec![2, 1], true)] {
+            def.indexes.push(crate::catalog::IndexDef {
+                name: name.into(),
+                col_collations: vec![elyra_core::Collation::Ci; cols.len()],
+                indexes_nulls: cols.len() == 1,
+                cols,
+                unique,
+                vector: false,
+                fulltext: false,
+            });
+        }
+        s.raw_db()
+            .commit(
+                vec![(crate::catalog::catalog_key("lj"), def.encode().unwrap())],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        for (sql, want) in [
+            (
+                "SELECT id FROM lj WHERE j = CAST('1.0' AS JSON) ORDER BY id",
+                &["1", "2"][..],
+            ),
+            ("SELECT id FROM lj WHERE j = 1 ORDER BY id", &["1", "2"]),
+            ("SELECT COUNT(*) FROM lj WHERE j = 1", &["2"]),
+            (
+                "SELECT id FROM lj WHERE j > 1 ORDER BY id",
+                &["3", "4", "5"],
+            ),
+            (
+                "SELECT id FROM lj WHERE j IN (1, 2) ORDER BY id",
+                &["1", "2", "5"],
+            ),
+            ("SELECT id FROM lj WHERE s = 'b' AND j = 1", &["2"]),
+            ("SELECT id FROM lj WHERE s = 'b' AND j > 0", &["2"]),
+            (
+                "SELECT id FROM lj ORDER BY j DESC, id LIMIT 3",
+                &["3", "4", "5"],
+            ),
+            ("SELECT id FROM lj ORDER BY j, id LIMIT 3", &["1", "2", "5"]),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, want, "{sql}");
+        }
+        run(&e, &s, "UPDATE lj SET j = '3' WHERE id = 5").await;
+        run(&e, &s, "ALTER TABLE lj ADD COLUMN extra INT").await;
+        assert_eq!(rows(&e, &s, "SELECT id FROM lj WHERE j = 3").await, ["5"]);
+        assert!(matches!(
+            err(&e, &s, "CREATE INDEX ij2 ON lj (j)").await,
+            Error::JsonKey(_)
+        ));
+        run(&e, &s, "DROP INDEX ij ON lj").await;
+        run(&e, &s, "ALTER TABLE lj DROP INDEX uj").await;
+        assert!(crate::catalog::load(&s, "lj")
+            .await
+            .unwrap()
+            .indexes
+            .is_empty());
+    }
+}

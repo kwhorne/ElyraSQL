@@ -969,6 +969,7 @@ pub async fn create_table(
         foreign_keys,
         storage_generation: 0,
     };
+    refuse_json_keys(None, &def)?;
     let widths = catalog::ColumnWidths {
         bits: ct
             .columns
@@ -4391,7 +4392,9 @@ async fn alter_add_primary_key_shadow(
             }
             primary_columns.push(index);
         }
+        let before = definition.clone();
         definition.pk_cols = primary_columns;
+        refuse_json_keys(Some(&before), &definition)?;
         for &column in &definition.pk_cols {
             definition.schema.columns[column].nullable = false;
         }
@@ -4538,6 +4541,7 @@ async fn alter_table_inner(
     }
 
     let mut def = catalog::load(db, &tname).await?;
+    let before = def.clone();
     let mut persist_catalog = true;
 
     for op in ops {
@@ -4757,6 +4761,9 @@ async fn alter_table_inner(
         }
     }
 
+    // `MODIFY`/`CHANGE` to JSON, or `ADD COLUMN j JSON UNIQUE`, keys a JSON
+    // column too; the whole statement rolls back on the error.
+    refuse_json_keys(Some(&before), &def)?;
     if persist_catalog {
         db.commit_write(vec![(catalog_key(&def.name), def.encode()?)], vec![])
             .await?;
@@ -5457,6 +5464,14 @@ async fn alter_add_column(
             }
         )
     });
+    // `ADD COLUMN j JSON UNIQUE` (or PRIMARY KEY) keys a JSON column: 3152.
+    if matches!(ty, ColumnType::Json)
+        && options
+            .iter()
+            .any(|option| matches!(option, ColumnOption::Unique { .. }))
+    {
+        return Err(Error::JsonKey(col.name.value.clone()));
+    }
     if is_primary && def.has_pk() {
         return Err(Error::Query("multiple primary keys are not allowed".into()));
     }
@@ -5930,6 +5945,41 @@ pub async fn create_fulltext_index(
     Ok(QueryResult::Affected(0))
 }
 
+/// The keys of `def` that cover a JSON column, by name (`PRIMARY` for the
+/// primary key), each with its first JSON column.
+fn json_keys(def: &TableDef) -> Vec<(String, String)> {
+    let json_col = |cols: &[usize]| {
+        cols.iter()
+            .map(|&i| &def.schema.columns[i])
+            .find(|c| matches!(c.ty, ColumnType::Json))
+            .map(|c| c.name.clone())
+    };
+    let primary = json_col(&def.pk_cols).map(|col| ("PRIMARY".to_string(), col));
+    let secondary = def
+        .indexes
+        .iter()
+        .filter(|index| !index.vector && !index.fulltext)
+        .filter_map(|index| json_col(&index.cols).map(|col| (index.name.to_lowercase(), col)));
+    primary.into_iter().chain(secondary).collect()
+}
+
+/// Refuse a key on a JSON column, as MySQL does (3152). A key `before`
+/// already had on JSON -- built by an older ElyraSQL -- is left alone, so a
+/// table that has one can still be altered (and the key dropped); the planner
+/// does not read it (`TableDef::has_json_col`).
+fn refuse_json_keys(before: Option<&TableDef>, after: &TableDef) -> Result<()> {
+    let legacy: std::collections::HashSet<String> = before
+        .map(|def| json_keys(def).into_iter().map(|(key, _)| key).collect())
+        .unwrap_or_default();
+    match json_keys(after)
+        .into_iter()
+        .find(|(key, _)| !legacy.contains(key))
+    {
+        Some((_, column)) => Err(Error::JsonKey(column)),
+        None => Ok(()),
+    }
+}
+
 pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> {
     let table = stored_table_ident(db, &ci.table_name)?;
     let mut def = catalog::load(db, &table).await?;
@@ -5985,6 +6035,7 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
     // Single-column B-tree indexes maintain NULL-keyed entries so ordered
     // `ORDER BY <col> LIMIT` walks are complete without a NULL scan.
     let indexes_nulls = cols.len() == 1 && !is_vector;
+    let before = def.clone();
     def.indexes.push(IndexDef {
         name,
         cols,
@@ -5994,6 +6045,7 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
         col_collations,
         indexes_nulls,
     });
+    refuse_json_keys(Some(&before), &def)?;
 
     // Persist the new catalog and backfill index entries for existing rows. A
     // UNIQUE index over rows that already repeat a value is refused, as in
@@ -10648,7 +10700,11 @@ async fn build_join_chain(
         // it answers instead of being refused by the materialising row cap.
         let (keys, cond) = match &on {
             None => (None, None),
-            Some(on) => match equi_keys(on, &left_schema, &pschema) {
+            // A key is only hashed when its two sides key alike (see
+            // `hash_key_pairs_compatible`); `int_col = varchar_col` or
+            // `text_col = json_col` stays in the `ON` and is compared per pair,
+            // with SQL's coercions, instead of hashing to keys that never meet.
+            Some(on) => match hashable_equi_keys(on, &left_schema, &pschema) {
                 Some((lkey, rkey)) => {
                     let coll = join_key_collation(&lkey, &left_schema, &rkey, &pschema);
                     (Some((lkey, rkey, coll)), None)
@@ -10658,11 +10714,12 @@ async fn build_join_chain(
                     split_and(on, &mut parts);
                     let hashable = parts
                         .iter()
-                        .position(|p| equi_keys(p, &left_schema, &pschema).is_some());
+                        .position(|p| hashable_equi_keys(p, &left_schema, &pschema).is_some());
                     match hashable {
                         Some(i) => {
-                            let (lkey, rkey) = equi_keys(&parts[i], &left_schema, &pschema)
-                                .expect("position() just matched");
+                            let (lkey, rkey) =
+                                hashable_equi_keys(&parts[i], &left_schema, &pschema)
+                                    .expect("position() just matched");
                             let coll = join_key_collation(&lkey, &left_schema, &rkey, &pschema);
                             parts.remove(i);
                             let residual = parts.into_iter().reduce(|a, b| Expr::BinaryOp {
@@ -12874,7 +12931,7 @@ fn composite_range_bounds<'a>(
 ) -> Result<Option<CompositeRangeQuery<'a>>> {
     let (equalities, ranges) = predicate_constraints(def, filter)?;
     for index in &def.indexes {
-        if index.vector || index.fulltext || index.cols.len() < 2 {
+        if index.vector || index.fulltext || index.cols.len() < 2 || def.has_json_col(&index.cols) {
             continue;
         }
         let prefix_len = index
@@ -15002,7 +15059,7 @@ fn resolved_key_pairs_match(
         let right_value = predicate::eval_row(right, right_schema, right_row)?;
         let collation = join_key_collation(left, left_schema, right, right_schema);
         if !left_value
-            .compare_coll(&right_value, collation)
+            .compare_sql(&right_value, collation)
             .is_some_and(std::cmp::Ordering::is_eq)
         {
             return Ok(false);
@@ -15306,6 +15363,13 @@ fn equi_keys(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<(Expr, Exp
     }
 }
 
+/// [`equi_keys`], kept only when the pair can be hashed without losing an
+/// equality ([`hash_key_pairs_compatible`]).
+fn hashable_equi_keys(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<(Expr, Expr)> {
+    equi_keys(on, lschema, rschema)
+        .filter(|pair| hash_key_pairs_compatible(std::slice::from_ref(pair), lschema, rschema))
+}
+
 /// A pre-solved comparison between a column in the left schema and a column in
 /// the right schema. Recognising one (for a non-equi join like `a.v < b.v`) lets
 /// the nested-loop join compare two values directly per pair — neither cloning
@@ -15339,7 +15403,9 @@ impl CrossComparison {
         } else {
             elyra_core::Collation::Ci
         };
-        let ordering = lrow[self.left_col].compare_coll(&rrow[self.right_col], coll);
+        // `compare_sql`, as the predicate evaluator compares: a SQL value
+        // against JSON compares as JSON (`'x'` equals `"x"`, `'1'` is not `1`).
+        let ordering = lrow[self.left_col].compare_sql(&rrow[self.right_col], coll);
         match self.op {
             ComparisonOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
             ComparisonOp::NotEq => ordering.is_some_and(|o| o != std::cmp::Ordering::Equal),
@@ -15458,7 +15524,7 @@ impl SimpleConjunct {
         } else {
             elyra_core::Collation::Ci
         };
-        let ordering = row[self.left].compare_coll(&row[self.right], coll);
+        let ordering = row[self.left].compare_sql(&row[self.right], coll);
         match self.op {
             ComparisonOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
             ComparisonOp::NotEq => ordering.is_some_and(|o| o != std::cmp::Ordering::Equal),
@@ -15570,7 +15636,10 @@ fn hash_key_types_compatible(left: &ColumnType, right: &ColumnType) -> bool {
         | (Date, Date)
         | (DateTime, DateTime)
         | (Time, Time)
-        | (Text | Json, Text | Json) => true,
+        | (Text, Text)
+        // JSON keys on its parsed value; a SQL string compares to JSON as a JSON
+        // string, case-sensitively, so `Text` and `Json` never share keys.
+        | (Json, Json) => true,
         (Decimal(_, left_scale), Decimal(_, right_scale)) => left_scale == right_scale,
         _ => false,
     }
@@ -15817,7 +15886,8 @@ fn key_eq_values(
     key_cols: &[usize],
 ) -> Result<Option<Vec<Value>>> {
     use std::collections::HashMap;
-    if key_cols.is_empty() {
+    // No key lookup on a JSON column: see `TableDef::has_json_col`.
+    if key_cols.is_empty() || def.has_json_col(key_cols) {
         return Ok(None);
     }
     let Some(f) = filter else { return Ok(None) };
@@ -15933,7 +16003,9 @@ fn secondary_order_plan(def: &TableDef, order: &[(Expr, bool)]) -> Option<Second
         ocols.push(order_col_index(def, e)?);
     }
     for idx in &def.indexes {
-        if idx.vector || idx.fulltext {
+        // An older index on JSON is ordered by the document's text, not by
+        // JSON order (`TableDef::has_json_col`).
+        if idx.vector || idx.fulltext || def.has_json_col(&idx.cols) {
             continue;
         }
         // The walk visits rows ordered by the index columns, then (for a
@@ -25334,7 +25406,18 @@ fn value_to_expr(v: &Value) -> Expr {
         Value::Date(_) => return temporal(|_| DataType::Date),
         Value::DateTime(_) => return temporal(DataType::Datetime),
         Value::Time(_) => return temporal(|digits| DataType::Time(digits, TimezoneInfo::None)),
-        Value::Text(s) | Value::Json(s) => V::SingleQuotedString(s.clone()),
+        Value::Text(s) => V::SingleQuotedString(s.clone()),
+        // JSON stays JSON: as a bare string, a correlated `m2.s = m1.j`
+        // compared the document's text, so `'1'` matched the number `1` and
+        // `'x'` missed the string `"x"`.
+        Value::Json(s) => {
+            return Expr::Cast {
+                kind: sqlparser::ast::CastKind::Cast,
+                expr: Box::new(Expr::Value(V::SingleQuotedString(s.clone()))),
+                data_type: DataType::JSON,
+                format: None,
+            }
+        }
         Value::Bytes(_) | Value::Vector(_) => {
             V::SingleQuotedString(v.to_wire_string().unwrap_or_default())
         }

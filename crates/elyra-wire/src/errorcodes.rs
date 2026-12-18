@@ -1918,6 +1918,8 @@ pub enum ErrorKind {
     /// Invalid data type for JSON data in argument %u to function %s; a JSON
     /// string or JSON type is required.
     ER_INVALID_TYPE_FOR_JSON = 3146,
+    /// JSON column '%s' supports indexing only via generated columns on a specified JSON path.
+    ER_JSON_USED_AS_KEY = 3152,
     /// The oneOrAll argument to %s may take these values: 'one' or 'all'.
     ER_JSON_BAD_ONE_OR_ALL_ARG = 3154,
     /// JSON documents may not contain NULL member names.
@@ -2827,6 +2829,7 @@ impl From<u16> for ErrorKind {
             3141_u16 => ErrorKind::ER_INVALID_JSON_TEXT_IN_PARAM,
             3143_u16 => ErrorKind::ER_INVALID_JSON_PATH,
             3146_u16 => ErrorKind::ER_INVALID_TYPE_FOR_JSON,
+            3152_u16 => ErrorKind::ER_JSON_USED_AS_KEY,
             3154_u16 => ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG,
             3158_u16 => ErrorKind::ER_JSON_DOCUMENT_NULL_KEY,
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
@@ -3742,6 +3745,7 @@ impl ErrorKind {
             ErrorKind::ER_MISSING_JSON_VALUE => b"22035",
             ErrorKind::ER_INVALID_JSON_PATH
             | ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG
+            | ErrorKind::ER_JSON_USED_AS_KEY
             | ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL => b"42000",
             ErrorKind::ER_LOCK_DEADLOCK => b"40001",
             ErrorKind::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
