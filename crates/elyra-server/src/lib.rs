@@ -672,6 +672,15 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         query: &'a str,
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        // A statement is prepared one at a time: MySQL refuses a text of
+        // several with a syntax error at the second, whatever the client's
+        // multi-statements setting.
+        if elyra_engine::sqllex::split_statements(query).is_some() {
+            let message = second_statement_error(query);
+            return info
+                .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
+                .await;
+        }
         let param_count = prepared::count_placeholders(query);
         // Reserve a slot in the server-wide budget first: without this an
         // authenticated client could prepare without ever closing and grow
@@ -906,21 +915,23 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // MySQL, and the first error ends them. They used to go to the engine
         // as one text, whose first statement's result was all that was sent,
         // and whose text passes read only the first statement's head.
-        // With multi-statements turned off by `COM_SET_OPTION`, MySQL refuses
-        // the text with a syntax error at the second statement, and runs none.
+        // Only a client that asked for them may send several: one that set
+        // `CLIENT_MULTI_STATEMENTS` when it connected, or turned them on with
+        // `COM_SET_OPTION`. For any other, MySQL refuses the text with a
+        // syntax error at the second statement, and runs none of it.
+        // `CLIENT_MULTI_RESULTS` alone is not enough: it only lets a `CALL`
+        // answer with several results.
         let multi = self
             .multi_statements
-            .unwrap_or_else(|| results.client_multi_statements() || results.client_multi_results());
+            .unwrap_or_else(|| results.client_multi_statements());
         if let Some(statements) = elyra_engine::sqllex::split_statements(query) {
-            if multi {
-                return self.on_statements(&statements, results).await;
-            }
-            if self.multi_statements == Some(false) {
+            if !multi {
                 let message = second_statement_error(query);
                 return results
                     .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
                     .await;
             }
+            return self.on_statements(&statements, results).await;
         }
         if let Some((cols, rows)) = self.observ_result(query) {
             return write_string_rows(results, &cols, rows, session_status(&self.session)).await;
@@ -981,7 +992,14 @@ const STREAM_BATCH: usize = 1024;
 /// MySQL's 1064 for a text of several statements while multi-statements are
 /// off: near the second statement, at its line, the near text cut at 80
 /// characters as MySQL cuts it.
+///
+/// MySQL reads the text without its leading white space, nor the white space
+/// and `;` at its end, so the line counts from the first code and the near
+/// text stops before a final `;`.
 fn second_statement_error(query: &str) -> String {
+    let query = query
+        .trim_start()
+        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
     let at = elyra_engine::sqllex::second_statement_start(query).unwrap_or(0);
     let near: String = query[at..].chars().take(80).collect();
     let line = 1 + query[..at].matches('\n').count();

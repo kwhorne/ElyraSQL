@@ -715,6 +715,11 @@ where
             // only asks for what the server offers.
             | CapabilityFlags::CLIENT_MULTI_RESULTS
             | CapabilityFlags::CLIENT_PS_MULTI_RESULTS
+            // Several statements in one query, for a client that asks, as
+            // MySQL offers it. A client that masks its flags with the
+            // server's (mysql_async does) would otherwise never ask, and be
+            // refused every such query.
+            | CapabilityFlags::CLIENT_MULTI_STATEMENTS
             // An UPDATE counts the rows it matched rather than changed, for a
             // client that asks: Django, Rails' mysql2 and Connector/J do.
             // Clients that mask their flags with the server's would not ask

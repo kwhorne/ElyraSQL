@@ -6,6 +6,25 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Several statements in one query ran for a client that had not asked for
+  them.** A client that set `CLIENT_MULTI_RESULTS` had them all run, and one
+  with neither that nor `CLIENT_MULTI_STATEMENTS` had them all run and saw
+  only the first one's result. As in MySQL 8.4, they now run only for a
+  client that set `CLIENT_MULTI_STATEMENTS` or turned them on with
+  `COM_SET_OPTION`; for any other the query is 1064 near the second
+  statement, and none of it runs. A trailing `;`, empty statement or comment
+  is not a second statement.
+- **The server did not offer `CLIENT_MULTI_STATEMENTS`** in its greeting, so
+  a client that masks its flags with the server's -- `mysql_async` does --
+  could not ask for it. It is offered, as MySQL offers it.
+- **`COM_STMT_PREPARE` of several statements was prepared.** It is MySQL's
+  1064 near the second statement, whatever the client asked for.
+- **The 1064 for a second statement** read the text as sent. As in MySQL, it
+  is read without its leading white space and the `;` and white space at its
+  end: `SELECT 1;\nSELECT 2;\n` is near `'SELECT 2'`, not `'SELECT 2;'`.
+
 ## [1.13.26] - 2026-12-17
 
 Unknown commands as MySQL's 1047, and the statement, statistics and debug
