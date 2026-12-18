@@ -20047,6 +20047,8 @@ async fn smallint_mediumint_and_int_columns_are_sent_as_mysql_sends_them() {
 /// expose: the status flags of an OK packet.
 struct RawConn {
     stream: tokio::net::TcpStream,
+    /// The server's greeting packet, as it came.
+    greeting: Vec<u8>,
 }
 
 impl RawConn {
@@ -20060,8 +20062,11 @@ impl RawConn {
         let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let mut conn = RawConn { stream };
-        let _greeting = conn.read_packet().await;
+        let mut conn = RawConn {
+            stream,
+            greeting: Vec::new(),
+        };
+        conn.greeting = conn.read_packet().await;
         // CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
         let capabilities: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000 | extra;
         let mut response = Vec::new();
@@ -20310,6 +20315,104 @@ async fn set_option_answers_eof_and_switches_multi_statements() {
     assert_eq!(c.read_packet().await, [1, b'3']);
     assert_eq!(c.read_packet().await[0], 0xfe);
     c.query("DROP TABLE zz_setopt_t").await;
+}
+
+#[tokio::test]
+async fn several_statements_need_client_multi_statements() {
+    // A query of several statements ran for any client that set
+    // CLIENT_MULTI_RESULTS -- and for one with neither flag, every statement
+    // ran and only the first one's result was sent. MySQL 8.4 runs them only
+    // for a client that set CLIENT_MULTI_STATEMENTS or turned them on with
+    // COM_SET_OPTION, and refuses the text with 1064 at the second statement
+    // otherwise, running none. The server did not offer the flag either, so a
+    // client that masks its flags with the server's could not ask for it.
+    // Errors as MySQL 8.4 sends them.
+    const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+    const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+    const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+    let srv = TestServer::start().await;
+
+    // The greeting offers it: the capabilities' upper two bytes follow the
+    // version, the connection id, eight bytes of scramble, a filler, the
+    // lower two bytes, the character set and the status flags.
+    let c = RawConn::connect(srv.port).await;
+    let version_end = c.greeting.iter().position(|&b| b == 0).unwrap();
+    let lower = version_end + 1 + 4 + 8 + 1;
+    let capabilities = u32::from_le_bytes([
+        c.greeting[lower],
+        c.greeting[lower + 1],
+        c.greeting[lower + 2 + 1 + 2],
+        c.greeting[lower + 2 + 1 + 2 + 1],
+    ]);
+    assert_ne!(
+        capabilities & CLIENT_MULTI_STATEMENTS,
+        0,
+        "{capabilities:#x}"
+    );
+
+    let mut c = RawConn::connect_with(srv.port, CLIENT_MULTI_STATEMENTS).await;
+    c.command(0x02, b"elyra").await;
+    c.query("CREATE TABLE zz_multi_t (a INT)").await;
+
+    for extra in [0, CLIENT_MULTI_RESULTS, CLIENT_PS_MULTI_RESULTS] {
+        let mut c = RawConn::connect_with(srv.port, extra).await;
+        c.command(0x02, b"elyra").await;
+        let (code, message) = raw_error(
+            &c.reply(
+                0x03,
+                b"INSERT INTO zz_multi_t VALUES (1);\nINSERT INTO zz_multi_t VALUES (2);\n",
+            )
+            .await,
+        );
+        assert_eq!(code, 1064, "{extra:#x}");
+        // MySQL reads the text without the `;` and white space at its end.
+        assert!(
+            message.ends_with("near 'INSERT INTO zz_multi_t VALUES (2)' at line 2"),
+            "{extra:#x}: {message}"
+        );
+        // Without its leading white space either, so the line counts from
+        // the first code.
+        let (code, message) = raw_error(&c.reply(0x03, b"\n\n  SELECT 1; SELECT 2 ; ; ").await);
+        assert_eq!(code, 1064);
+        assert!(message.ends_with("near 'SELECT 2' at line 1"), "{message}");
+        // A trailing `;` or comment is not a second statement.
+        assert_eq!(
+            c.query("DELETE FROM zz_multi_t WHERE a = 9; -- c").await & 0x08,
+            0
+        );
+        // Turned on with COM_SET_OPTION, both run.
+        c.reply(0x1b, &[0, 0]).await;
+        assert_eq!(
+            c.query("INSERT INTO zz_multi_t VALUES (1); INSERT INTO zz_multi_t VALUES (2)")
+                .await
+                & 0x08,
+            0x08
+        );
+        assert_eq!(c.read_packet().await[0], 0x00);
+    }
+
+    // CLIENT_MULTI_STATEMENTS alone is enough.
+    assert_eq!(
+        c.query("INSERT INTO zz_multi_t VALUES (3); INSERT INTO zz_multi_t VALUES (4)")
+            .await
+            & 0x08,
+        0x08
+    );
+    assert_eq!(c.read_packet().await[0], 0x00);
+
+    // A statement is prepared one at a time, whatever the client asked for.
+    let (code, message) = raw_error(&c.reply(0x16, b"SELECT 1;\nSELECT 2;\n").await);
+    assert_eq!(code, 1064);
+    assert!(message.ends_with("near 'SELECT 2' at line 2"), "{message}");
+
+    // Three connections inserted 1 and 2, this one 3 and 4; the refused
+    // texts inserted nothing.
+    assert_eq!(c.reply(0x03, b"SELECT COUNT(*) FROM zz_multi_t").await, [1]);
+    let _column = c.read_packet().await;
+    let _eof = c.read_packet().await;
+    assert_eq!(c.read_packet().await, [1, b'8']);
+    assert_eq!(c.read_packet().await[0], 0xfe);
+    c.query("DROP TABLE zz_multi_t").await;
 }
 
 #[tokio::test]

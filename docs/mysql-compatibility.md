@@ -408,13 +408,16 @@ gaps:
   sending its own result flagged `SERVER_MORE_RESULTS_EXISTS`, as MySQL sends
   them; an error is the last result, and the statements after it do not run.
   A `CREATE PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT` keeps its body's
-  `;`. With multi-statements turned off by `COM_SET_OPTION` (since 1.13.25),
-  such a query is MySQL's 1064 near the second statement, and none of it
-  runs. Not yet: until a client sends `COM_SET_OPTION`, a query of several
-  statements is accepted when it set `CLIENT_MULTI_STATEMENTS` or
-  `CLIENT_MULTI_RESULTS`, where MySQL asks for the first; and a client with
-  neither has every statement run and only the first one's result sent,
-  where MySQL refuses the query with 1064.
+  `;`. As in MySQL, only a client that asked for them may send several: one
+  that set `CLIENT_MULTI_STATEMENTS` when it connected (the server offers it
+  since 1.13.27), or turned them on with `COM_SET_OPTION` (since 1.13.25).
+  For any other -- also one with only `CLIENT_MULTI_RESULTS` -- the query is
+  MySQL's 1064 near the second statement, and none of it runs (since
+  1.13.27); a trailing `;`, empty statement or comment is not a second
+  statement. `COM_STMT_PREPARE` of several statements is that 1064 too,
+  whatever the client asked for. Not yet: with multi-statements on, a
+  comment after the last `;` (`SELECT 1; -- c`) ends the results where MySQL
+  sends one more, empty OK packet for it.
 - **Outer joins over the binary protocol** (since 1.13.18): a column on the
   side of a LEFT, RIGHT or FULL JOIN that can be left without a row is
   described as nullable, as in MySQL. Not yet: key flags (`PRI_KEY`,
