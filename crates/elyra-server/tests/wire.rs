@@ -20400,6 +20400,93 @@ async fn execute_reusing_bound_types_reads_the_values_as_sent() {
 }
 
 #[tokio::test]
+async fn comments_and_use_do_not_smuggle_statements_or_values() {
+    // Three ways around one statement per text, as the 1.13.27 audit found
+    // them. A prepared `/*/ ? */` counted a marker the parser did not see,
+    // and the value went into the comment as text, where its `*/` ran the
+    // rest as SQL. A `;` inside a version comment that runs was not seen
+    // as ending a statement, so `SELECT 1 /*! ; DROP TABLE t */` ran both
+    // without CLIENT_MULTI_STATEMENTS. And `USE db; ...` was read by the
+    // wire layer, which set the database to the whole text and dropped the
+    // rest. Results and errors as MySQL 8.4 gives them.
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+    c.command(0x02, b"elyra").await;
+    c.query("CREATE TABLE zz_smuggle (id INT PRIMARY KEY, pw VARCHAR(20))")
+        .await;
+    c.query("INSERT INTO zz_smuggle VALUES (1, 'secret')").await;
+
+    // No marker in `/*/ ? */`: MySQL prepares no parameters.
+    let ok = c.reply(0x16, b"SELECT 1 /*/ ? */").await;
+    assert_eq!(ok[0], 0x00, "{ok:?}");
+    assert_eq!(u16::from_le_bytes([ok[7], ok[8]]), 0);
+    let columns = u16::from_le_bytes([ok[5], ok[6]]);
+    if columns > 0 {
+        for _ in 0..columns + 1 {
+            c.read_packet().await;
+        }
+    }
+    // A marker in a version comment that runs is one.
+    let ok = c.reply(0x16, b"SELECT ? /*! , ? */").await;
+    assert_eq!(u16::from_le_bytes([ok[7], ok[8]]), 2);
+    let columns = u16::from_le_bytes([ok[5], ok[6]]);
+    for _ in 0..3 + if columns > 0 { columns + 1 } else { 0 } {
+        c.read_packet().await;
+    }
+
+    // A `;` in a version comment ends a statement; without
+    // CLIENT_MULTI_STATEMENTS the text is refused and nothing runs.
+    let (code, message) = raw_error(
+        &c.reply(0x03, b"SELECT 1 /*! ; DROP TABLE zz_smuggle */")
+            .await,
+    );
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'DROP TABLE zz_smuggle */' at line 1"),
+        "{message}"
+    );
+    let (code, _) = raw_error(&c.reply(0x16, b"SELECT 1 /*! ; SELECT 2 */").await);
+    assert_eq!(code, 1064);
+    // `USE` is a statement like any other.
+    let (code, message) = raw_error(&c.reply(0x03, b"USE elyra; DROP TABLE zz_smuggle").await);
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'DROP TABLE zz_smuggle' at line 1"),
+        "{message}"
+    );
+    assert_eq!(c.query("use elyra;").await & 0x08, 0);
+    // SQL-level PREPARE takes one statement too.
+    let (code, message) = raw_error(
+        &c.reply(
+            0x03,
+            b"PREPARE s FROM 'CREATE TABLE zz_b (x INT); CREATE TABLE zz_c (x INT)'",
+        )
+        .await,
+    );
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'CREATE TABLE zz_c (x INT)' at line 1"),
+        "{message}"
+    );
+
+    // The table is there, in the database it was made in.
+    assert_eq!(
+        c.reply(0x03, b"SELECT DATABASE(), COUNT(*) FROM zz_smuggle")
+            .await,
+        [2]
+    );
+    for _ in 0..3 {
+        c.read_packet().await;
+    }
+    assert_eq!(
+        c.read_packet().await,
+        [5, b'e', b'l', b'y', b'r', b'a', 1, b'1']
+    );
+    assert_eq!(c.read_packet().await[0], 0xfe);
+    c.query("DROP TABLE zz_smuggle").await;
+}
+
+#[tokio::test]
 async fn several_statements_need_client_multi_statements() {
     // A query of several statements ran for any client that set
     // CLIENT_MULTI_RESULTS -- and for one with neither flag, every statement

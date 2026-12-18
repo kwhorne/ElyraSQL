@@ -8,7 +8,7 @@
 //! tree, or substituted into its text when it has no plan.
 
 use crate::dialect::MySqlDialect;
-use crate::{params, Engine, Error, PreparedPlan, Privilege, QueryResult, Result, Session};
+use crate::{params, sqllex, Engine, Error, PreparedPlan, Privilege, QueryResult, Result, Session};
 use elyra_core::Value;
 use sqlparser::tokenizer::{Token, Tokenizer};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -343,6 +343,11 @@ impl Engine {
         let body = text.trim().trim_end_matches(';').trim();
         if body.is_empty() {
             return Err(Error::EmptyQuery);
+        }
+        // One statement is prepared at a time: MySQL refuses a text of
+        // several with a syntax error at the second, whatever it starts with.
+        if sqllex::split_statements(&text).is_some() {
+            return Err(Error::Parse(sqllex::second_statement_error(&text)));
         }
         let head: String = body
             .chars()

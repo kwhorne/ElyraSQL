@@ -676,7 +676,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // several with a syntax error at the second, whatever the client's
         // multi-statements setting.
         if elyra_engine::sqllex::split_statements(query).is_some() {
-            let message = second_statement_error(query);
+            let message = elyra_engine::sqllex::second_statement_error(query);
             return info
                 .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
                 .await;
@@ -939,7 +939,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             .unwrap_or_else(|| results.client_multi_statements());
         if let Some(statements) = elyra_engine::sqllex::split_statements(query) {
             if !multi {
-                let message = second_statement_error(query);
+                let message = elyra_engine::sqllex::second_statement_error(query);
                 return results
                     .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
                     .await;
@@ -1001,26 +1001,6 @@ async fn write_string_rows<W: AsyncWrite + Send + Unpin>(
 /// Rows pulled from storage per batch while streaming a result set. Bounds
 /// per-connection memory regardless of table size.
 const STREAM_BATCH: usize = 1024;
-
-/// MySQL's 1064 for a text of several statements while multi-statements are
-/// off: near the second statement, at its line, the near text cut at 80
-/// characters as MySQL cuts it.
-///
-/// MySQL reads the text without its leading white space, nor the white space
-/// and `;` at its end, so the line counts from the first code and the near
-/// text stops before a final `;`.
-fn second_statement_error(query: &str) -> String {
-    let query = query
-        .trim_start()
-        .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    let at = elyra_engine::sqllex::second_statement_start(query).unwrap_or(0);
-    let near: String = query[at..].chars().take(80).collect();
-    let line = 1 + query[..at].matches('\n').count();
-    format!(
-        "You have an error in your SQL syntax; check the manual that corresponds to your \
-         MySQL server version for the right syntax to use near '{near}' at line {line}"
-    )
-}
 
 /// The status flags MySQL puts in every OK and EOF packet:
 /// `SERVER_STATUS_IN_TRANS` while a transaction is open (and
@@ -1869,7 +1849,13 @@ async fn handle_connection(
         audit,
         on_reserved_slot,
     );
-    let opts = IntermediaryOptions::default();
+    // `USE` goes to the query handler like any statement, so it is checked
+    // as one: read by the wire layer, `USE db; CREATE TABLE t (...)` set the
+    // database to the whole text and dropped the CREATE without an error.
+    let opts = IntermediaryOptions {
+        process_use_statement_on_query: true,
+        ..IntermediaryOptions::default()
+    };
 
     // Read the handshake first; the client tells us whether it wants TLS.
     let (is_ssl, init) =

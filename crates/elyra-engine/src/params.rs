@@ -63,7 +63,17 @@ pub fn number_placeholders(sql: &str) -> String {
 /// Walk `sql`, invoking `on_placeholder` for each executable `?` and `on_char`
 /// for every other character. Strings, quoted identifiers, and MySQL comments
 /// are copied verbatim and never interpreted as parameter markers.
-fn scan(sql: &str, mut emit: impl FnMut(Tok)) {
+///
+/// A version comment that runs (`/*! ... */`, `/*!80000 ... */`) is code to
+/// MySQL, its `?` a marker; the walk reads the text with such comments
+/// expanded, as the engine runs it (the expansion keeps every offset), so a
+/// marker is counted where the parser finds one, and only there.
+fn scan(sql: &str, emit: impl FnMut(Tok)) {
+    let expanded = crate::sqllex::expand_version_comments(sql, crate::sqllex::mysql_version_id());
+    scan_text(expanded.as_deref().unwrap_or(sql), emit);
+}
+
+fn scan_text(sql: &str, mut emit: impl FnMut(Tok)) {
     #[derive(PartialEq)]
     enum Q {
         None,
@@ -103,9 +113,17 @@ fn scan(sql: &str, mut emit: impl FnMut(Tok)) {
                     state = Q::LineComment;
                     emit(Tok::Char(c));
                 }
+                // Both bytes of the opener are taken: read from its `*`, the
+                // `/` of `/*/ ... */` closed the comment, so a `?` inside it
+                // was counted though the parser saw none, and the value bound
+                // for it went into the comment as text -- where a `*/` in the
+                // value ended the comment and ran the rest as SQL.
                 '/' if chars.get(i + 1) == Some(&'*') => {
                     state = Q::BlockComment;
-                    emit(Tok::Char(c));
+                    emit(Tok::Char('/'));
+                    emit(Tok::Char('*'));
+                    i += 2;
+                    continue;
                 }
                 '?' => emit(Tok::Placeholder),
                 _ => emit(Tok::Char(c)),
@@ -133,12 +151,47 @@ fn scan(sql: &str, mut emit: impl FnMut(Tok)) {
                 }
             }
             Q::BlockComment => {
-                emit(Tok::Char(c));
-                if c == '/' && i > 0 && chars[i - 1] == '*' {
+                // A `*/` inside the comment closes it; the opener's `*` is
+                // not part of the body.
+                if c == '*' && chars.get(i + 1) == Some(&'/') {
+                    emit(Tok::Char('*'));
+                    emit(Tok::Char('/'));
                     state = Q::None;
+                    i += 2;
+                    continue;
                 }
+                emit(Tok::Char(c));
             }
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers_in_comments_are_read_as_the_parser_reads_them() {
+        // `/*/` opens a comment and does not close it.
+        assert_eq!(count_placeholders("SELECT 1 /*/ ? */"), 0);
+        assert_eq!(count_placeholders("SELECT 1 /*/ ? */ + ?"), 1);
+        assert_eq!(count_placeholders("SELECT 1 /**/ + ?"), 1);
+        assert_eq!(count_placeholders("SELECT 1 /* ? */ + ? /* ? */"), 1);
+        // A version comment that runs is code; one for a later version is not.
+        assert_eq!(count_placeholders("SELECT ? /*! , ? */"), 2);
+        assert_eq!(count_placeholders("SELECT ? /*!80000 , ? */"), 2);
+        assert_eq!(count_placeholders("SELECT ? /*!99999 , ? */"), 1);
+        assert_eq!(count_placeholders("SELECT '?', \"?\", `?` -- ?\n, ?"), 1);
+        // The value goes where the parser reads the marker, never into a
+        // comment.
+        assert_eq!(
+            bind("SELECT 1 /*/ ? */ + ?", &["'*/ x'".to_string()]).unwrap(),
+            "SELECT 1 /*/ ? */ + '*/ x'"
+        );
+        assert_eq!(
+            number_placeholders("SELECT ? /*! , ? */"),
+            "SELECT ?1     , ?2   "
+        );
     }
 }
