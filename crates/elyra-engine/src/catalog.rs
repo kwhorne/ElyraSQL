@@ -121,6 +121,19 @@ impl TableDef {
         !self.pk_cols.is_empty()
     }
 
+    /// Whether any of `cols` is a JSON column. MySQL refuses a key on one
+    /// (3152); an index on JSON that an older ElyraSQL built keys documents
+    /// by their text, so `1` and `1.0` miss each other, and the planner must
+    /// not answer from it.
+    pub fn has_json_col(&self, cols: &[usize]) -> bool {
+        cols.iter().any(|&i| {
+            self.schema
+                .columns
+                .get(i)
+                .is_some_and(|c| matches!(c.ty, elyra_core::ColumnType::Json))
+        })
+    }
+
     /// Collation of column `i` (default `Ci`).
     pub fn collation_of(&self, i: usize) -> elyra_core::Collation {
         self.schema

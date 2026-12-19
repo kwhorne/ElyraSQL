@@ -228,7 +228,9 @@ gaps:
   string < object < array < boolean), which `ORDER BY`, `MIN`/`MAX`,
   `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in
   `=`, `<`, `<=>`, `IN` and the rest with that value converted to JSON
-  (`doc->'$.name' = 'abc'` matches `"abc"`). `BETWEEN`, `CASE`, `GREATEST`
+  (`doc->'$.name' = 'abc'` matches `"abc"`), joins and correlated
+  subqueries included (since 1.13.30: `text_col = json_col` in a join
+  returned no rows). `BETWEEN`, `CASE`, `GREATEST`
   and `LEAST` compare JSON as text, as MySQL does. The text `->>`,
   `JSON_UNQUOTE` and `JSON_TYPE` return is `utf8mb4_bin`, as in MySQL:
   `doc->>'$.name' = 'abc'` does not match `"ABC"`, and `ORDER BY`,
@@ -242,6 +244,15 @@ gaps:
   other JSON constructors, where MySQL has `1`/`0` (it compares with JSON
   as a number, as in MySQL). An invalid-JSON message does not give the
   position.
+- **No key on a JSON column** (since 1.13.30): `INDEX`, `UNIQUE` or
+  `PRIMARY KEY` on a JSON column -- in `CREATE TABLE`, `CREATE INDEX`,
+  `ALTER TABLE ... ADD`, `ADD COLUMN ... UNIQUE`, or `MODIFY`/`CHANGE` of an
+  indexed column to JSON -- is refused with 3152, as in MySQL. An index on
+  JSON an older ElyraSQL built is not used for lookups or ordering (its keys
+  were the document's text, so `j = 1.0` missed `1`); a table with one still
+  takes writes and ALTERs, and `DROP INDEX` removes it. Not yet: an index on
+  an expression (`INDEX ((CAST(j->'$.a' AS UNSIGNED)))`), which MySQL uses
+  for JSON paths, is refused with 1235.
 - Vector search and `VEC_DISTANCE(...)` are ElyraSQL extensions (they mirror
   MySQL 9's vector direction but are not identical).
 - **Integer storage is always 64-bit**, but the declared width and `UNSIGNED`

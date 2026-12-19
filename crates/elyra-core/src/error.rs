@@ -304,6 +304,13 @@ pub enum Error {
     #[error("The value specified for generated column '{0}' in table '{1}' is not allowed.")]
     GeneratedColumnValue(String, String),
 
+    /// A key (PRIMARY, UNIQUE or INDEX) on a JSON column. MySQL 3152
+    /// (`ER_JSON_USED_AS_KEY`), with its text.
+    #[error(
+        "JSON column '{0}' supports indexing only via generated columns on a specified JSON path."
+    )]
+    JsonKey(String),
+
     /// An `INSERT` that leaves out a NOT NULL column with no default. MySQL
     /// 1364 (`ER_NO_DEFAULT_FOR_FIELD`), with its text.
     #[error("Field '{0}' doesn't have a default value")]
@@ -423,6 +430,7 @@ impl Error {
             Error::InvalidNull => 1138,   // ER_INVALID_USE_OF_NULL
             Error::NoDefault(_) => 1364,  // ER_NO_DEFAULT_FOR_FIELD
             Error::GeneratedColumnValue(..) => 3105, // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+            Error::JsonKey(_) => 3152,    // ER_JSON_USED_AS_KEY
             Error::IncorrectValue(_) => 1292, // ER_TRUNCATED_WRONG_VALUE
             Error::ParamCount(_) => 1582, // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
             Error::WrongValue(_) => 1525, // ER_WRONG_VALUE
@@ -487,7 +495,7 @@ impl Error {
             Error::NotUniqueTable(_) => b"42000",
             Error::AmbiguousColumn(_) => b"23000",
             Error::CollationCharset(_) => b"42000",
-            Error::MaxPreparedStmts(_) | Error::EmptyQuery => b"42000",
+            Error::MaxPreparedStmts(_) | Error::EmptyQuery | Error::JsonKey(_) => b"42000",
             _ => b"HY000",
         }
     }
