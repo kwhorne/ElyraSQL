@@ -6,6 +6,39 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.32] - 2026-12-19
+
+The fixes for the remaining P1 and P2 points of the external audit:
+logins, replication and PITR, storage and Raft, SQL semantics and edge
+cases, wire details, roles, materialized views and `elyrasql mcp`.
+
+### Upgrading
+
+- No change to the database file. The Raft log (`.raftlog`) gains a
+  CRC32 record after each entry; 1.13.31 and earlier skip it, so a node
+  can be moved back. A log from before is read as it is and gets
+  checksums at its next write.
+- Refused logins are 1045 `Access denied for user ... (using password:
+  YES|NO)`, as in MySQL; they were 1698. With `caching_sha2_password`, a
+  password sent for an account without one is refused.
+- A replica or Raft follower no longer accepts writes from an account
+  whose grants (or roles) allow them: the node's read-only cap holds.
+- Roles granted to an account count in every privilege check, also for
+  BACKUP, GRANT, CREATE PROCEDURE/TRIGGER, RENAME TABLE, the reserved
+  admin connection and COM_DEBUG.
+- `elyrasql mcp`'s `query` tool runs one statement: SELECT and the other
+  reads, and INSERT/UPDATE/DELETE/REPLACE with `--allow-writes`. SET,
+  USE, transactions, LOCK TABLES, CALL, PREPARE and schema statements are
+  refused. Requests are capped at 4 MiB.
+- `serve --binlog` refuses to start on a binlog that a stopped `binlog
+  replay --until-lsn` came from, or on one with a gap after the
+  database's LSN. See docs/backup.md for the PITR steps.
+- `restore --force` refuses a data file in use by a running server.
+- Integer columns are range-checked in every `sql_mode` in `CREATE TABLE
+  ... AS SELECT` (1264), in defaults (1067) and in `ALTER`.
+- `elyrasql cluster` takes `--user`, `--password` and `--auth`, and
+  AppendEntries is capped by `ELYRASQL_RAFT_APPEND_MAX_BYTES` (1 MiB).
+
 ### Fixed
 
 - **A role's privileges count everywhere.** Statements the engine handles as
