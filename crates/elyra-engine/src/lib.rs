@@ -3228,6 +3228,16 @@ impl Engine {
                 // in this position is a query like any other: run it, and
                 // require the one row and one column MySQL requires.
                 Some(query) => self.set_value_from_query(sess, query).await?,
+                // `SET sql_mode = DEFAULT` is the server's default, as in
+                // MySQL. It set the mode to the word: no mode at all.
+                None if is_default_keyword(&expr) && name == "sql_mode" => {
+                    Value::Text(crate::session::DEFAULT_SQL_MODE.into())
+                }
+                None if is_default_keyword(&expr)
+                    && matches!(name.as_str(), "autocommit" | "foreign_key_checks") =>
+                {
+                    Value::Text("ON".into())
+                }
                 None => set_expression_value(&expr)?,
             };
             match name.as_str() {
@@ -3530,6 +3540,12 @@ fn session_variable_name(variable: &sqlparser::ast::ObjectName) -> String {
         parts.remove(0);
     }
     parts.join(".")
+}
+
+/// `DEFAULT` as the value of a `SET`, unquoted.
+fn is_default_keyword(expr: &sqlparser::ast::Expr) -> bool {
+    matches!(expr, sqlparser::ast::Expr::Identifier(identifier)
+        if identifier.quote_style.is_none() && identifier.value.eq_ignore_ascii_case("default"))
 }
 
 fn set_expression_value(expr: &sqlparser::ast::Expr) -> Result<Value> {
