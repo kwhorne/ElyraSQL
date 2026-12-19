@@ -51,13 +51,15 @@ fn create_table(sql: &str) -> Option<String> {
     let mut changed = false;
     let items = split_top_level(&sql[open + 1..close], ',')
         .into_iter()
-        .map(|item| match index_item(&item) {
-            Some(normal) => {
-                changed = true;
-                normal
-            }
-            None => item,
-        })
+        .map(
+            |item| match index_item(&item).or_else(|| column_item(&item)) {
+                Some(normal) => {
+                    changed = true;
+                    normal
+                }
+                None => item,
+            },
+        )
         .collect::<Vec<_>>();
     changed.then(|| format!("{}{}{}", &sql[..=open], items.join(","), &sql[close..]))
 }
@@ -94,7 +96,7 @@ fn alter_table(sql: &str) -> Option<String> {
             Some("add") => {
                 let trimmed = spec.trim_start();
                 let body = &trimmed[3..];
-                match index_item(body) {
+                match index_item(body).or_else(|| column_item(body)) {
                     Some(normal) => {
                         changed = true;
                         specs.push(format!(" ADD {}", normal.trim_start()));
@@ -102,6 +104,13 @@ fn alter_table(sql: &str) -> Option<String> {
                     None => specs.push(spec),
                 }
             }
+            Some("modify" | "change") => match column_item(&spec) {
+                Some(normal) => {
+                    changed = true;
+                    specs.push(normal);
+                }
+                None => specs.push(spec),
+            },
             _ => specs.push(spec),
         }
     }
@@ -192,6 +201,51 @@ fn index_item(item: &str) -> Option<String> {
     let (tail, tail_changed) = strip_options(&item[close + 1..]);
     let changed = head != item[..open] || parts != item[open + 1..close] || tail_changed;
     changed.then(|| format!("{head}({parts}){tail}"))
+}
+
+/// A column definition with `UNIQUE KEY` written `UNIQUE`, which is what it
+/// means; sqlparser takes only the short form. Index and constraint items
+/// are left alone, and so is everything quoted.
+fn column_item(item: &str) -> Option<String> {
+    let words = leading_words(item, 3);
+    let skip = match words.first().map(String::as_str) {
+        Some("modify" | "change" | "column") => {
+            usize::from(words.get(1).map(String::as_str) == Some("column")) + 1
+        }
+        _ => 0,
+    };
+    if matches!(
+        words.get(skip).map(String::as_str),
+        Some(
+            "constraint"
+                | "primary"
+                | "unique"
+                | "key"
+                | "index"
+                | "fulltext"
+                | "spatial"
+                | "foreign"
+                | "check"
+        )
+    ) {
+        return None;
+    }
+    let tokens = tokens(item);
+    let mut out = item.to_string();
+    let mut changed = false;
+    // Back to front, so earlier offsets stay valid.
+    for pair in tokens.windows(2).rev() {
+        if let [Tok::Word(unique), Tok::Word(key)] = pair {
+            if unique.text.eq_ignore_ascii_case("unique") && key.text.eq_ignore_ascii_case("key") {
+                out.replace_range(
+                    unique.start + unique.text.len()..key.start + key.text.len(),
+                    "",
+                );
+                changed = true;
+            }
+        }
+    }
+    changed.then_some(out)
 }
 
 /// `head` without a `USING <type>` index type.
@@ -454,6 +508,41 @@ mod tests {
             "CREATE TABLE t (a int, KEY k (a) FROBNICATE)",
         ] {
             assert_eq!(normalize(sql), None, "{sql}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod column_unique_key_tests {
+    use super::normalize;
+
+    /// `UNIQUE KEY` on a column is written `UNIQUE`; nothing else moves.
+    #[test]
+    fn unique_key_on_a_column_becomes_unique() {
+        for (sql, want) in [
+            (
+                "CREATE TABLE t (id INT PRIMARY KEY, b INT UNIQUE KEY, c VARCHAR(9) COMMENT 'unique key' UNIQUE KEY)",
+                Some("CREATE TABLE t (id INT PRIMARY KEY, b INT UNIQUE, c VARCHAR(9) COMMENT 'unique key' UNIQUE)"),
+            ),
+            (
+                "ALTER TABLE t ADD COLUMN v VARCHAR(10) unique key, ADD w INT UNIQUE",
+                Some("ALTER TABLE t ADD COLUMN v VARCHAR(10) unique, ADD w INT UNIQUE"),
+            ),
+            (
+                "ALTER TABLE t MODIFY COLUMN v INT UNIQUE KEY",
+                Some("ALTER TABLE t MODIFY COLUMN v INT UNIQUE"),
+            ),
+            (
+                "ALTER TABLE t CHANGE v w BIGINT UNIQUE KEY NOT NULL",
+                Some("ALTER TABLE t CHANGE v w BIGINT UNIQUE NOT NULL"),
+            ),
+            // A key definition, a quoted name and a comment are left alone.
+            ("CREATE TABLE t (a INT, UNIQUE KEY k (a))", None),
+            ("ALTER TABLE t ADD UNIQUE KEY k (a)", None),
+            ("CREATE TABLE t (`unique` INT, `key` INT)", None),
+            ("CREATE TABLE t (a INT COMMENT 'UNIQUE KEY')", None),
+        ] {
+            assert_eq!(normalize(sql).as_deref(), want, "{sql}");
         }
     }
 }

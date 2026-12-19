@@ -304,6 +304,10 @@ pub enum Error {
     #[error("The value specified for generated column '{0}' in table '{1}' is not allowed.")]
     GeneratedColumnValue(String, String),
 
+    /// A second primary key on a table. MySQL 1068 (`ER_MULTIPLE_PRI_KEY`).
+    #[error("Multiple primary key defined")]
+    MultiplePrimaryKey,
+
     /// A key (PRIMARY, UNIQUE or INDEX) on a JSON column. MySQL 3152
     /// (`ER_JSON_USED_AS_KEY`), with its text.
     #[error(
@@ -431,6 +435,7 @@ impl Error {
             Error::NoDefault(_) => 1364,  // ER_NO_DEFAULT_FOR_FIELD
             Error::GeneratedColumnValue(..) => 3105, // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             Error::JsonKey(_) => 3152,    // ER_JSON_USED_AS_KEY
+            Error::MultiplePrimaryKey => 1068, // ER_MULTIPLE_PRI_KEY
             Error::IncorrectValue(_) => 1292, // ER_TRUNCATED_WRONG_VALUE
             Error::ParamCount(_) => 1582, // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
             Error::WrongValue(_) => 1525, // ER_WRONG_VALUE
@@ -495,7 +500,10 @@ impl Error {
             Error::NotUniqueTable(_) => b"42000",
             Error::AmbiguousColumn(_) => b"23000",
             Error::CollationCharset(_) => b"42000",
-            Error::MaxPreparedStmts(_) | Error::EmptyQuery | Error::JsonKey(_) => b"42000",
+            Error::MaxPreparedStmts(_)
+            | Error::EmptyQuery
+            | Error::JsonKey(_)
+            | Error::MultiplePrimaryKey => b"42000",
             _ => b"HY000",
         }
     }

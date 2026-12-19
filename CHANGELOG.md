@@ -6,6 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`UNIQUE` on a column in `ALTER TABLE` builds the unique index.**
+  `ADD COLUMN u INT UNIQUE`, `MODIFY c INT UNIQUE` and `CHANGE c d INT
+  UNIQUE` dropped the UNIQUE without a word, and the column took
+  duplicates. The index is built over the existing rows, which must not
+  repeat a value (1062, and the ALTER is undone), as in MySQL.
+- **Two keys no longer share a name.** `CREATE TABLE t (a INT UNIQUE, ...,
+  UNIQUE (a))` named both keys `uniq_a`, and they wrote their entries over
+  each other. Keys declared without a name are now named as MySQL names
+  them -- after their first column, `a_2`, `a_3`, ... when that is taken --
+  in `CREATE TABLE` and `ALTER TABLE ... ADD`, and a name given twice is
+  1061. Existing tables keep their names.
+- **A second primary key is 1068**, as in MySQL. In `CREATE TABLE` two
+  inline `PRIMARY KEY`s made a composite key, and a table-level one
+  replaced an inline one; in `ALTER TABLE` it was 1105.
+- `UNIQUE KEY` on a column (`b INT UNIQUE KEY`) is accepted; it was 1064.
+
 ## [1.13.30] - 2026-12-19
 
 Joins between columns of different types return their rows, TEXT against

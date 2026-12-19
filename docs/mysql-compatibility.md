@@ -185,7 +185,13 @@ gaps:
   atomic table recluster), **`ADD FOREIGN KEY`** and **`ADD CHECK`**. In strict
   mode each change is checked against the existing rows, and refused with
   MySQL's error when one breaks it (1138 for NULL, 1264, 1265, 1406, 1292,
-  1062, 1452, 3819). `SHOW CREATE TABLE` echoes
+  1062, 1452, 3819). `UNIQUE` on a column in `ADD COLUMN`, `MODIFY` and
+  `CHANGE` builds its unique index (since 1.13.31; it was dropped), and
+  `UNIQUE KEY` on a column is accepted. A key declared without a name is
+  named as MySQL names it: after its first column, `a_2`, `a_3`, ... when
+  that is taken (tables created before 1.13.31 keep their `uniq_<col>` and
+  `<table>_<cols>_idx` names). A name given twice is 1061, and a second
+  primary key 1068. `SHOW CREATE TABLE` echoes
   `CHECK` and `FOREIGN KEY` constraints (with their referential actions) since
   1.8.0, so its output can be replayed without losing them.
 - Table options, in `CREATE TABLE` and as `ALTER TABLE` specifications:
