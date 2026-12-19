@@ -204,10 +204,11 @@ pub(crate) fn duplicate_entry_on(
 ) -> Error {
     let value = columns
         .iter()
-        .map(|&c| {
-            row.get(c)
+        .map(|&c| match row.get(c) {
+            Some(Value::Bytes(bytes)) => duplicate_bytes_text(bytes),
+            other => other
                 .and_then(Value::to_wire_string)
-                .unwrap_or_else(|| "NULL".into())
+                .unwrap_or_else(|| "NULL".into()),
         })
         .collect::<Vec<_>>()
         .join("-");
@@ -217,6 +218,25 @@ pub(crate) fn duplicate_entry_on(
         DuplicateError::Entry,
         format!("Duplicate entry '{value}' for key '{key}'"),
     )
+}
+
+/// A binary string as MySQL shows it in a 1062: printable ASCII as it is,
+/// any other byte as `\xHH`, and without the `0x00` bytes a `BINARY(n)` is
+/// padded with (`'a'`, not `'a\x00\x00'`). The bytes went out raw, and a
+/// client cut the message at the first `0x00`. A `VARBINARY` value ending in
+/// `0x00` loses those bytes here too; this has no column type to tell them
+/// apart.
+fn duplicate_bytes_text(bytes: &[u8]) -> String {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    let mut out = String::new();
+    for &b in &bytes[..end] {
+        if (0x20..0x7f).contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("\\x{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The MySQL name a collation is shown as.
@@ -557,18 +577,85 @@ fn optional_u64_value(value: Option<u64>) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The width a `BINARY(n)` column's values are padded to with `0x00` bytes,
+/// as MySQL stores them: `X'61'` in a `BINARY(4)` is `X'61000000'`, and it is
+/// that value a comparison, a key and a client see.
+fn binary_width(declaration: &catalog::ColumnDeclaration) -> Option<usize> {
+    (declaration.data_type == "binary")
+        .then_some(declaration.character_maximum_length)
+        .flatten()
+        .and_then(|width| usize::try_from(width).ok())
+}
+
+/// The `BINARY(n)` columns of a table, by position, with their widths. Empty
+/// for a table without one, read without a lookup when it has no binary
+/// column at all, and for a table from before declarations were stored.
+async fn binary_widths(db: &Session, def: &TableDef) -> Result<Vec<(usize, usize)>> {
+    if !def
+        .schema
+        .columns
+        .iter()
+        .any(|column| column.ty == ColumnType::Bytes)
+    {
+        return Ok(Vec::new());
+    }
+    let Some(declarations) = catalog::load_declarations(db, &def.name).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(declarations
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, declaration)| binary_width(declaration).map(|width| (i, width)))
+        .collect())
+}
+
+/// Pad a value for a `BINARY(n)` column to its width (see [`binary_width`]).
+/// A longer value is left alone, for the length check to refuse or the
+/// `IGNORE` leniency to cut.
+fn pad_binary(value: &mut Value, width: usize) {
+    if let Value::Bytes(bytes) = value {
+        if bytes.len() < width {
+            bytes.resize(width, 0);
+        }
+    }
+}
+
+fn pad_binary_row(row: &mut [Value], widths: &[(usize, usize)]) {
+    for &(i, width) in widths {
+        if let Some(value) = row.get_mut(i) {
+            pad_binary(value, width);
+        }
+    }
+}
+
 fn check_declared_character_length(
     declaration: &catalog::ColumnDeclaration,
     value: &Value,
     column: &str,
     row_number: usize,
 ) -> Result<()> {
-    if !matches!(declaration.data_type.as_str(), "char" | "varchar") {
-        return Ok(());
-    }
     let Some(maximum) = declaration.character_maximum_length else {
         return Ok(());
     };
+    // A binary string's limit is in bytes: MySQL refuses `'abcd '` for a
+    // `BINARY(4)` and a `VARBINARY(4)`, trailing space and all.
+    if matches!(declaration.data_type.as_str(), "binary" | "varbinary") {
+        let length = match value {
+            Value::Bytes(bytes) => bytes.len(),
+            Value::Text(text) => text.len(),
+            _ => return Ok(()),
+        };
+        if usize::try_from(maximum).map_or(true, |maximum| length > maximum) {
+            return Err(Error::DataTooLong(format!(
+                "Data too long for column '{column}' at row {row_number}"
+            )));
+        }
+        return Ok(());
+    }
+    if !matches!(declaration.data_type.as_str(), "char" | "varchar") {
+        return Ok(());
+    }
     let Some(value) = value.to_wire_string() else {
         return Ok(());
     };
@@ -4328,6 +4415,13 @@ async fn create_table_as(
                 }
             }
         }
+        if let Some(declarations) = declarations.as_ref() {
+            for (value, declaration) in r.iter_mut().zip(declarations) {
+                if let Some(width) = binary_width(declaration) {
+                    pad_binary(value, width);
+                }
+            }
+        }
         if db.strict_sql_mode() {
             if let Some(declarations) = declarations.as_ref() {
                 for (i, declaration) in declarations.iter().enumerate() {
@@ -5272,8 +5366,9 @@ async fn alter_change_column(
     def.schema.columns[i].nullable = nullable;
     def.schema.columns[i].ty = new_ty.clone();
     def.col_meta[i] = meta;
-    if new_ty != old_ty {
-        recoerce_column(db, def, i).await?;
+    let pad = binary_width(&declared_type);
+    if new_ty != old_ty || pad.is_some() {
+        recoerce_column(db, def, i, pad).await?;
     }
     if new_collation != old_collation {
         def.schema.columns[i].collation = new_collation;
@@ -5453,8 +5548,9 @@ async fn alter_column_op(
             )
             .await?;
             def.schema.columns[i].ty = new_ty.clone();
-            if new_ty != old_ty {
-                recoerce_column(db, def, i).await?;
+            let pad = binary_width(&declared_type);
+            if new_ty != old_ty || pad.is_some() {
+                recoerce_column(db, def, i, pad).await?;
             }
             adjust_widths(db, &def.name, i, WidthOp::Set(declared_int_bits(data_type))).await?;
             adjust_declarations(db, &def.name, i, DeclarationOp::Set(declared_type)).await?;
@@ -5604,23 +5700,49 @@ async fn validate_column_change(
     Ok(())
 }
 
-/// Re-coerce column `i` of every row to its (new) type, maintaining indexes.
-async fn recoerce_column(db: &Session, def: &TableDef, i: usize) -> Result<()> {
+/// Re-coerce column `i` of every row to its (new) type, maintaining indexes,
+/// and pad it to `pad` bytes when it is now a `BINARY(n)`: `MODIFY b
+/// BINARY(5)` pads a `BINARY(3)`'s `X'780000'` to `X'7800000000'`, as MySQL
+/// does. A padded primary-key column moves its row to the new key.
+async fn recoerce_column(db: &Session, def: &TableDef, i: usize, pad: Option<usize>) -> Result<()> {
     let all = collect_matches(db, def, None, None).await?;
     let col = &def.schema.columns[i];
+    let in_pk = def.has_pk() && def.pk_cols.contains(&i);
+    let mut keys: std::collections::HashSet<Vec<u8>> =
+        all.iter().map(|(key, _)| key.clone()).collect();
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
     for (key, old_row) in all {
-        let coerced = coerce(old_row[i].clone(), &col.ty, &col.name)?;
+        let mut coerced = coerce(old_row[i].clone(), &col.ty, &col.name)?;
+        if let Some(width) = pad {
+            pad_binary(&mut coerced, width);
+        }
         if coerced == old_row[i] {
             continue;
         }
         let mut new_row = old_row.clone();
         new_row[i] = coerced;
         deletes.extend(index::entry_keys_for_row(def, &old_row, &key)?);
-        let entries = index::entries_for_row(def, &new_row, &key)?;
+        let new_key = if in_pk {
+            let pk_vals: Vec<Value> = def.pk_cols.iter().map(|&c| new_row[c].clone()).collect();
+            data_key(
+                &def.storage_name(),
+                &keyenc::encode_key_coll(&pk_vals, &def.pk_collations())?,
+            )
+        } else {
+            key.clone()
+        };
+        if new_key != key {
+            // Two keys that differed only in what padding makes equal.
+            if !keys.insert(new_key.clone()) {
+                return Err(duplicate_entry(def, &new_row, &new_key));
+            }
+            keys.remove(&key);
+            deletes.push(key);
+        }
+        let entries = index::entries_for_row(def, &new_row, &new_key)?;
         let enc = bincode::serialize(&new_row).map_err(|e| Error::Storage(e.to_string()))?;
-        puts.push((key, enc));
+        puts.push((new_key, enc));
         puts.extend(entries);
     }
     if !puts.is_empty() {
@@ -5801,6 +5923,10 @@ async fn alter_add_column(
     };
     if db.strict_sql_mode() {
         check_declared_character_length(&declared_type, &default, &col.name.value, 1)?;
+    }
+    let mut default = default;
+    if let Some(width) = binary_width(&declared_type) {
+        pad_binary(&mut default, width);
     }
     ensure_col_meta(def);
     let new_column = def.schema.columns.len();
@@ -6733,6 +6859,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // new rows took one.
     let mut generated_ids = std::collections::HashSet::new();
     let checks = parse_checks(&def)?;
+    // `BINARY(n)` values are padded before keys are built from them, so
+    // `'a'` and `X'610000'` are one key, as they are one value.
+    let binary_widths = binary_widths(db, &def).await?;
     let leniency = if ignore {
         Some(Leniency::load(db, &def).await?)
     } else {
@@ -6817,6 +6946,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         if let Some(leniency) = &leniency {
             leniency.fix(&def, &mut row);
         }
+        pad_binary_row(&mut row, &binary_widths);
 
         for (i, col) in def.schema.columns.iter().enumerate() {
             if !col.nullable && row[i].is_null() {
@@ -7423,6 +7553,9 @@ async fn resolve_upserts(
         Vec::new()
     };
     let checks = parse_checks(def)?;
+    // `BINARY(n)` values are padded before keys are built from them, so
+    // `'a'` and `X'610000'` are one key, as they are one value.
+    let binary_widths = binary_widths(db, def).await?;
     let leniency = if ignore {
         Some(Leniency::load(db, def).await?)
     } else {
@@ -7514,6 +7647,7 @@ async fn resolve_upserts(
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new);
         }
+        pad_binary_row(&mut new, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
             if !col.nullable && new[i].is_null() {
                 return Err(Error::NotNull(col.name.clone()));
@@ -18104,6 +18238,9 @@ async fn stage_row_updates(
         Vec::new()
     };
     let checks = parse_checks(def)?;
+    // `BINARY(n)` values are padded before keys are built from them, so
+    // `'a'` and `X'610000'` are one key, as they are one value.
+    let binary_widths = binary_widths(db, def).await?;
     let leniency = if ignore {
         Some(Leniency::load(db, def).await?)
     } else {
@@ -18139,6 +18276,7 @@ async fn stage_row_updates(
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new_row);
         }
+        pad_binary_row(&mut new_row, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
             if !col.nullable && new_row[i].is_null() {
                 return Err(Error::NotNull(col.name.clone()));
@@ -18411,6 +18549,16 @@ impl Leniency {
                 .declarations
                 .as_ref()
                 .and_then(|declarations| declarations.columns.get(i));
+            if let (Some(declaration), Value::Bytes(bytes)) = (declaration, &mut *value) {
+                if matches!(declaration.data_type.as_str(), "binary" | "varbinary") {
+                    let maximum = declaration
+                        .character_maximum_length
+                        .and_then(|maximum| usize::try_from(maximum).ok());
+                    if let Some(maximum) = maximum {
+                        bytes.truncate(maximum);
+                    }
+                }
+            }
             if let (Some(declaration), Value::Text(text)) = (declaration, &mut *value) {
                 if matches!(declaration.data_type.as_str(), "char" | "varchar") {
                     let maximum = declaration

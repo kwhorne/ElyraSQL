@@ -2727,10 +2727,16 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
             });
         }
         D::Binary(_) | D::Varbinary(_) | D::Blob(_) | D::Bytea => {
-            return Ok(match v {
-                Value::Bytes(b) => Value::Bytes(b),
-                other => Value::Bytes(other.to_wire_string().unwrap_or_default().into_bytes()),
-            });
+            let mut bytes = match v {
+                Value::Bytes(b) => b,
+                other => other.to_wire_string().unwrap_or_default().into_bytes(),
+            };
+            // `CAST(x AS BINARY(n))` is n bytes, as in MySQL: cut to n, or
+            // padded with 0x00 to it. A plain `CAST(x AS BINARY)` keeps x.
+            if let D::Binary(Some(n)) = ty {
+                bytes.resize(usize::try_from(*n).unwrap_or(usize::MAX), 0);
+            }
+            return Ok(Value::Bytes(bytes));
         }
         _ => {}
     }

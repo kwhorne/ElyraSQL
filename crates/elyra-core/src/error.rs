@@ -183,7 +183,9 @@ pub enum Error {
     #[error("{0}")]
     ValueOutOfRange(String),
 
-    #[error("data too long: {0}")]
+    /// MySQL's whole text (`Data too long for column 'c' at row 1`), with no
+    /// prefix of ours.
+    #[error("{0}")]
     DataTooLong(String),
 
     #[error("vector error: {0}")]
