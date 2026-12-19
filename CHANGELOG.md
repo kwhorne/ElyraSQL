@@ -6,6 +6,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **`BINARY(n)` holds n bytes, padded with `0x00`.** A shorter value was
+  stored as given: `X'61'` in a `BINARY(4)` was `X'61'`, one byte long, not
+  equal to `X'61000000'`, and a second key with it. Values are now padded on
+  INSERT, UPDATE, `ON DUPLICATE KEY UPDATE`, a DEFAULT, `CREATE TABLE ... AS
+  SELECT` and `ALTER ... MODIFY`/`CHANGE` (which moves a padded primary key's
+  rows, and refuses with 1062 two keys padding makes equal), and `ALTER ...
+  ADD COLUMN` pads its default. `CAST(x AS BINARY(n))` is n bytes, cut or
+  padded; it was x.
+- **A `BINARY` or `VARBINARY` value longer than its column is 1406** in strict
+  mode, counted in bytes; it was stored whole. `INSERT IGNORE` cuts it.
+- The text of 1406 is MySQL's, without a `data too long:` prefix of ours.
+- **A binary value in a 1062 is shown as MySQL shows it**: `'\x00a'`, with
+  the `BINARY(n)` padding left out. The bytes went out raw, and a client cut
+  the message at the first `0x00`.
+
 ## [1.13.32] - 2026-12-19
 
 The fixes for the remaining P1 and P2 points of the external audit:

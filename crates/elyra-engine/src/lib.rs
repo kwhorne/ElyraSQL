@@ -14117,3 +14117,255 @@ mod granted_role_tests {
         admin(&e, &look, "ROLLBACK").await;
     }
 }
+
+#[cfg(test)]
+mod binary_padding_tests {
+    //! `BINARY(n)` holds n bytes, padded with `0x00`. Every expected value is
+    //! one MySQL 8.4 returned for the same statements.
+    use super::{Engine, Privilege, QueryResult};
+
+    fn engine() -> Engine {
+        Engine::new(elyra_storage::Db::in_memory().unwrap())
+    }
+
+    /// The rows of the last result `sql` gives, a row's values joined by
+    /// spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let results = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"));
+        let mut out = Vec::new();
+        for result in results {
+            let QueryResult::Rows(mut stream) = result else {
+                continue;
+            };
+            out.clear();
+            loop {
+                let batch = stream.next_batch(256).await.unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                out.extend(batch.into_iter().map(|row| {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }));
+            }
+        }
+        out
+    }
+
+    async fn error(e: &Engine, s: &crate::Session, sql: &str) -> (u16, String) {
+        let err = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should fail"));
+        (err.mysql_code(), err.to_string())
+    }
+
+    /// Values are padded on INSERT, UPDATE and upsert, and a comparison, a
+    /// key and a function see the padded value. They were stored as given.
+    #[tokio::test]
+    async fn a_binary_n_value_is_n_bytes() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tb (id INT PRIMARY KEY, b BINARY(4), vb VARBINARY(4), b1 BINARY)",
+        )
+        .await;
+        rows(
+            &e,
+            &s,
+            "INSERT INTO tb VALUES (1, X'61', X'61', 'a'), (2, 'ab', 'ab', NULL), (3, '', '', '')",
+        )
+        .await;
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT id, HEX(b), LENGTH(b), HEX(vb), HEX(b1) FROM tb ORDER BY id"
+            )
+            .await,
+            [
+                "1 61000000 4 61 61",
+                "2 61620000 4 6162 NULL",
+                "3 00000000 4  00"
+            ]
+        );
+        assert!(rows(&e, &s, "SELECT id FROM tb WHERE b = 'a'")
+            .await
+            .is_empty());
+        assert_eq!(
+            rows(&e, &s, "SELECT id FROM tb WHERE b = X'61000000'").await,
+            ["1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(CONCAT(b, 'x')) FROM tb WHERE id = 1").await,
+            ["6100000078"]
+        );
+        rows(&e, &s, "UPDATE tb SET b = 'q' WHERE id = 3").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tb WHERE id = 3").await,
+            ["71000000"]
+        );
+        rows(
+            &e,
+            &s,
+            "INSERT INTO tb VALUES (3, 'x', 'x', 'x') ON DUPLICATE KEY UPDATE b = 'r'",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tb WHERE id = 3").await,
+            ["72000000"]
+        );
+        // A default is padded too.
+        rows(&e, &s, "CREATE TABLE td (id INT, b BINARY(3) DEFAULT 'x')").await;
+        rows(&e, &s, "INSERT INTO td (id) VALUES (1)").await;
+        assert_eq!(rows(&e, &s, "SELECT HEX(b) FROM td").await, ["780000"]);
+    }
+
+    /// `'a'` and `X'610000'` are one key in a `BINARY(3)`, as they are one
+    /// value; a 1062 shows the value as MySQL does.
+    #[tokio::test]
+    async fn padded_values_are_one_key() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tk (b BINARY(4) PRIMARY KEY, v VARBINARY(4) UNIQUE)",
+        )
+        .await;
+        rows(
+            &e,
+            &s,
+            "INSERT INTO tk VALUES (X'00610000', X'00FF'), ('a', X'01')",
+        )
+        .await;
+        assert_eq!(
+            error(&e, &s, "INSERT INTO tk VALUES (X'0061', X'02')").await,
+            (1062, "Duplicate entry '\\x00a' for key 'tk.PRIMARY'".into())
+        );
+        assert_eq!(
+            error(&e, &s, "INSERT INTO tk VALUES (X'61000000', X'03')").await,
+            (1062, "Duplicate entry 'a' for key 'tk.PRIMARY'".into())
+        );
+        assert_eq!(
+            error(&e, &s, "INSERT INTO tk VALUES (X'02', X'00FF')").await,
+            (1062, "Duplicate entry '\\x00\\xFF' for key 'tk.v'".into())
+        );
+    }
+
+    /// A binary string longer than its column is 1406 in strict mode, trailing
+    /// space and all; `INSERT IGNORE` cuts it. Both were stored whole.
+    #[tokio::test]
+    async fn a_binary_string_holds_its_length() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tl (id INT PRIMARY KEY, b BINARY(4), v VARBINARY(4))",
+        )
+        .await;
+        for sql in [
+            "INSERT INTO tl (id, b) VALUES (1, 'abcde')",
+            "INSERT INTO tl (id, b) VALUES (1, 'abcd ')",
+            "INSERT INTO tl (id, v) VALUES (1, 'abcde')",
+        ] {
+            let column = if sql.contains("(id, b)") { 'b' } else { 'v' };
+            assert_eq!(
+                error(&e, &s, sql).await,
+                (
+                    1406,
+                    format!("Data too long for column '{column}' at row 1")
+                )
+            );
+        }
+        rows(
+            &e,
+            &s,
+            "INSERT IGNORE INTO tl VALUES (2, X'0102030405', X'0102030405')",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b), HEX(v) FROM tl").await,
+            ["01020304 01020304"]
+        );
+    }
+
+    /// `ALTER ... MODIFY` to a `BINARY(n)` pads what the column holds, and a
+    /// key that padding makes equal to another is 1062; `CAST(x AS
+    /// BINARY(n))` is n bytes.
+    #[tokio::test]
+    async fn alter_and_cast_give_n_bytes() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tm (id INT PRIMARY KEY, b VARBINARY(4))",
+        )
+        .await;
+        rows(&e, &s, "INSERT INTO tm VALUES (1, X'61'), (2, X'6162')").await;
+        rows(&e, &s, "ALTER TABLE tm MODIFY b BINARY(4)").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT id, HEX(b) FROM tm ORDER BY id").await,
+            ["1 61000000", "2 61620000"]
+        );
+        rows(&e, &s, "ALTER TABLE tm MODIFY b BINARY(5)").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tm WHERE id = 1").await,
+            ["6100000000"]
+        );
+        rows(
+            &e,
+            &s,
+            "ALTER TABLE tm ADD COLUMN c BINARY(2) DEFAULT X'01'",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(c) FROM tm WHERE id = 1").await,
+            ["0100"]
+        );
+
+        rows(&e, &s, "CREATE TABLE tp (b VARBINARY(3) PRIMARY KEY)").await;
+        rows(&e, &s, "INSERT INTO tp VALUES (X'61'), (X'610000')").await;
+        assert_eq!(
+            error(&e, &s, "ALTER TABLE tp MODIFY b BINARY(3)").await,
+            (1062, "Duplicate entry 'a' for key 'tp.PRIMARY'".into())
+        );
+        rows(&e, &s, "CREATE TABLE tq (b VARBINARY(3) PRIMARY KEY)").await;
+        rows(&e, &s, "INSERT INTO tq VALUES (X'61'), (X'62')").await;
+        rows(&e, &s, "ALTER TABLE tq MODIFY b BINARY(3)").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tq WHERE b = X'610000'").await,
+            ["610000"]
+        );
+
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT HEX(CAST('a' AS BINARY(4))), HEX(CAST('abcdef' AS BINARY(4))), HEX(CAST('a' AS BINARY))"
+            )
+            .await,
+            ["61000000 61626364 61"]
+        );
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tc AS SELECT CAST('a' AS BINARY(3)) AS b",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b), LENGTH(b) FROM tc").await,
+            ["610000 3"]
+        );
+    }
+}

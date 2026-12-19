@@ -501,6 +501,15 @@ gaps:
   and `MODIFY` to a narrower type refuses a row outside it with 1264 in any
   mode. Outside strict mode MySQL clamps the value instead (to 127 for a
   TINYINT) with a warning; ElyraSQL refuses it there, as it does on INSERT.
+- **`BINARY(n)` holds n bytes** (since 1.13.33): a shorter value is padded
+  with `0x00` bytes, as MySQL stores it, on INSERT, UPDATE, upsert, a
+  DEFAULT, `CREATE TABLE ... AS SELECT` and `ALTER ... MODIFY`, so `X'61'` in a
+  `BINARY(4)` is `X'61000000'`, equal to it, one key with it, and four bytes
+  long. `CAST(x AS BINARY(n))` is n bytes, cut or padded. A longer value is
+  1406 in strict mode, for `BINARY` and `VARBINARY` by bytes (trailing spaces
+  count); `INSERT IGNORE` cuts it. Not yet: outside strict mode a longer
+  value is stored whole, where MySQL cuts it with warning 1265, as for
+  `VARCHAR`; `information_schema.columns` has no `CHARACTER_OCTET_LENGTH`.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,
