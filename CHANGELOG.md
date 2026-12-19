@@ -21,6 +21,47 @@ All notable changes to ElyraSQL are documented here. The format is based on
   as in MySQL.
 - `DROP TABLE` of a missing table is 1051 (`Unknown table 'db.t'`), as in
   MySQL; it was 1146.
+- **A replica's acknowledgements of a catch-up from the binlog count.** The
+  primary did not note what it streamed to a reconnecting replica from its
+  binlog as sent, and dropped the replica's acknowledgements of it as
+  impossible. A commit waiting on them under `--sync-replicas` waited until a
+  later write was acknowledged -- with `--sync-strict` and no timeout, for
+  good if none came. They release it now.
+- **A point-in-time recovery stays at the point it stopped at.**
+  `binlog-replay` applied every record from the start of the binlog onto a
+  backup that already held them, and did not record how far it got. A server
+  started on the result with the same `--binlog` found the backup's LSN and
+  applied the rest of the binlog, the statement the recovery stopped short of
+  included. Replay now starts after the last record the database holds and
+  records where it stopped; a server started on the old binlog after a replay
+  that stopped short of its end refuses to start, and starts on an empty
+  binlog directory.
+- **A binlog with records missing after the database's is refused.** A server
+  started on a binlog whose segments were purged past the database (an older
+  backup), and `binlog-replay` onto it, applied the later records over the
+  gap. Both stop with an error now.
+- **`PURGE BINARY LOGS` never deletes the segment being written.** A name
+  past the newest segment deleted it too, and every later commit went into
+  the deleted file: lost to replicas catching up, to point-in-time recovery,
+  and to the next start.
+- **A replica that bootstrapped at LSN 0 resumes on reconnect.** A replica
+  bootstraps at LSN 0 from a primary whose binlog has no record yet. On
+  reconnect the primary took it for a new replica and sent it a full
+  snapshot, which it cannot apply over its data: it exited with 75 to
+  bootstrap again. It now catches up like any other, from the primary's
+  binlog. Replicas of this version still work with primaries of earlier ones.
+- **A replica stopped in the middle of its first copy starts it again.** A
+  primary that was once a replica sent the LSN it had applied as a replica
+  with its data, and a replica killed during the copy found it on its next
+  start and resumed its half-copied data from there. Only the end of the copy
+  records the LSN now.
+- **`elyrasql restore` neither writes to the backup nor overwrites a running
+  server's file.** It checked the backup by opening it in place, which writes
+  to it, so a read-only backup could not be restored, and with `--force` it
+  copied the backup over the target in place, truncating the file of a
+  server running on it. It now copies the backup next to the target, checks
+  the copy, and renames it into place, and refuses a target a server has
+  open.
 
 ## [1.13.31] - 2026-12-19
 
