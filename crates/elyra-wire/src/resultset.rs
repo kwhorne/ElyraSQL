@@ -331,9 +331,9 @@ where
 
         if self.result.as_mut().unwrap().is_bin {
             if self.col == 0 {
-                self.result.as_mut().unwrap().writer.write_u8(0x00)?;
-
-                // leave space for nullmap
+                // Leave space for the NULL bitmap. The row's header byte is
+                // written with the row in `end_row`, so a row that fails part
+                // way has written nothing yet (see `discard_row`).
                 self.data.resize(self.bitmap_len, 0);
             }
 
@@ -376,17 +376,29 @@ where
         }
 
         if self.result.as_mut().unwrap().is_bin {
-            self.result
-                .as_mut()
-                .unwrap()
-                .writer
-                .write_all(&self.data[..])?;
+            let writer = &mut self.result.as_mut().unwrap().writer;
+            writer.write_u8(0x00)?;
+            writer.write_all(&self.data[..])?;
             self.data.clear();
         }
         self.result.as_mut().unwrap().writer.end_packet().await?;
         self.col = 0;
 
         Ok(())
+    }
+
+    /// Drop the row being written, so an error can be sent in its place.
+    /// Possible over the binary protocol, which holds a row until it is
+    /// complete; a text row is written as it goes, and `false` says so. A
+    /// value a column could not be sent as used to end the connection
+    /// instead, part way through a row.
+    pub fn discard_row(&mut self) -> bool {
+        if self.columns.is_empty() || !self.result.as_ref().is_some_and(|r| r.is_bin) {
+            return false;
+        }
+        self.data.clear();
+        self.col = 0;
+        true
     }
 
     /// Write a single row as a part of this resultset.
