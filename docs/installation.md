@@ -17,6 +17,18 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.30"
+
+    No change to the database file; a 1.13.29 database opens in 1.13.30
+    unchanged, and no configuration changes. Joins between columns of
+    different types (`int_col = varchar_col`, `date_col = datetime_col`,
+    `text_col = json_col`) now return their rows; they returned none. A
+    DATE against a DATETIME compares as datetimes. A key on a JSON column
+    is refused with 3152, as in MySQL. An index on JSON that an older
+    release built is no longer used; drop it with `DROP INDEX` (a
+    generated column on the JSON path can be indexed instead). See the
+    changelog.
+
 !!! note "Upgrading to 1.13.29"
 
     No change to the database file; a 1.13.28 database opens in 1.13.29
@@ -1152,8 +1164,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.29   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.29
+docker pull ghcr.io/kwhorne/elyrasql:1.13.30   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.30
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

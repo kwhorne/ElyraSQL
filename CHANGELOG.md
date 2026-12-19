@@ -6,6 +6,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.30] - 2026-12-19
+
+Joins between columns of different types return their rows, TEXT against
+JSON compares as JSON everywhere, and a key on a JSON column is refused.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A join between columns of different types now returns the rows MySQL
+  does; it returned none.
+- `DATE'2020-01-02' = TIMESTAMP'2020-01-02 10:00:00'` is now 0, as in
+  MySQL (a DATE is midnight).
+- `INDEX`, `UNIQUE` or `PRIMARY KEY` on a JSON column is refused with
+  3152. An index on JSON an older release built is no longer used for
+  lookups or ordering; drop it with `DROP INDEX`.
+
 ### Fixed
 
 - **Joins between columns of different types return their rows.** The
