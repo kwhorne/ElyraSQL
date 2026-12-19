@@ -21,6 +21,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - The iteration limit is `@@cte_max_recursion_depth`, settable per session
   as in MySQL (default 1000), and exceeding it is 3636 with MySQL's text; it
   was a fixed 1000 and 1105.
+- **`CREATE TEMPORARY TABLE` makes a temporary table.** It made an
+  ordinary table: every connection saw it, it stayed after the connection
+  ended, and `CREATE TEMPORARY TABLE t` failed with 1050 when a table `t`
+  existed -- after which `DROP TABLE t` dropped the real table. Now it is the
+  connection's own, as in MySQL: other connections do not see it and can
+  have their own of the same name, it hides a table of the same name, `DROP
+  TABLE` drops it first, and it is dropped when the connection ends or is
+  reset. Listings do not show it, and `SHOW CREATE TABLE` shows `CREATE
+  TEMPORARY TABLE`. A start drops any a crash left behind. A view over one
+  is 1352, a trigger on one 1361, and a foreign key on or to one 1215/1824,
+  as in MySQL.
+- `DROP TABLE` of a missing table is 1051 (`Unknown table 'db.t'`), as in
+  MySQL; it was 1146.
 
 ## [1.13.31] - 2026-12-19
 

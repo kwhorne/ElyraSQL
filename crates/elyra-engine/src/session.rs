@@ -162,6 +162,31 @@ fn undo_entry_size(entry: &UndoEntry) -> usize {
 /// Guard from [`Session::internal_statements`].
 pub(crate) struct InternalStatements<'a>(&'a Session);
 
+/// A session's temporary tables go when it does, as in MySQL. The drop runs
+/// on a session of its own, after this one's transaction is gone: a table
+/// created in it and never committed has nothing to drop. Without a runtime
+/// (or if the drop fails) the tables stay until the next start, which drops
+/// every temporary table (`Engine::drop_orphan_temp_tables`).
+impl Drop for Session {
+    fn drop(&mut self) {
+        let stored = self.take_temp_tables();
+        if stored.is_empty() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let owner = Session::new(self.db.clone(), self.locks.clone());
+        handle.spawn(async move {
+            for name in stored {
+                if let Err(e) = crate::exec::drop_temp_table_storage(&owner, &name).await {
+                    tracing::warn!(table = %name, error = %e, "temporary table not dropped");
+                }
+            }
+        });
+    }
+}
+
 impl Drop for InternalStatements<'_> {
     fn drop(&mut self) {
         self.0
@@ -253,6 +278,78 @@ pub struct Session {
     /// The working relations of the `WITH RECURSIVE` statements running on
     /// this session, by name (see [`Session::local_relation`]).
     local_relations: Mutex<std::collections::HashMap<String, LocalRelation>>,
+    /// This session's temporary tables: the name the client gives each, and
+    /// the name it is stored under (see [`Session::temp_table`]).
+    temp_tables: Mutex<std::collections::HashMap<String, String>>,
+    /// The temporary tables created in the open transaction, as (name, stored
+    /// name): a rollback takes their storage with it, so it forgets them.
+    temp_created_in_txn: Mutex<Vec<(String, String)>>,
+    /// Stored names of temporary tables dropped in a transaction: a rollback
+    /// brings their storage back, though they stay dropped, as in MySQL. They
+    /// are dropped again when the session ends.
+    temp_dropped_in_txn: Mutex<Vec<String>>,
+}
+
+/// The stored names of temporary tables start with this. `$` keeps them plain
+/// identifiers, and a client cannot create a table whose name starts with it.
+pub const TEMP_TABLE_PREFIX: &str = "elyra$tmp$";
+
+/// Whether `stored` is a temporary table's stored name, of any session.
+pub fn is_temp_table_name(stored: &str) -> bool {
+    stored.starts_with(TEMP_TABLE_PREFIX)
+}
+
+/// The name a client gave the temporary table stored as `stored`
+/// (`elyra$tmp$<id>$<name>`); `stored` itself if it is not one.
+pub fn temp_table_client_name(stored: &str) -> &str {
+    stored
+        .strip_prefix(TEMP_TABLE_PREFIX)
+        .and_then(|rest| rest.split_once('$'))
+        .map_or(stored, |(_, name)| name)
+}
+
+/// Every stored temporary-table name in `text` written as the name the client
+/// gave it, so an error never shows the stored one.
+pub fn client_table_names(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(TEMP_TABLE_PREFIX) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(TEMP_TABLE_PREFIX) {
+        out.push_str(&rest[..at]);
+        let after = &rest[at + TEMP_TABLE_PREFIX.len()..];
+        match after.find('$') {
+            Some(end)
+                if after[..end]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() || b == b'_') =>
+            {
+                rest = &after[end + 1..];
+            }
+            _ => {
+                out.push_str(TEMP_TABLE_PREFIX);
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// A stored name for a new temporary table called `name`: unique to this
+/// process run and to this creation, so no two tables, of any session or of
+/// a crashed run, ever share one.
+fn new_temp_table_name(name: &str) -> String {
+    static RUN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let run = *RUN.get_or_init(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+    });
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{TEMP_TABLE_PREFIX}{run:x}_{n:x}${name}")
 }
 
 /// A relation that exists only while one statement runs: a recursive CTE's
@@ -330,7 +427,106 @@ impl Session {
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
             view_clauses: Mutex::new(None),
             local_relations: Mutex::new(std::collections::HashMap::new()),
+            temp_tables: Mutex::new(std::collections::HashMap::new()),
+            temp_created_in_txn: Mutex::new(Vec::new()),
+            temp_dropped_in_txn: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The stored name of this session's temporary table `name`, if it has
+    /// one. A temporary table hides a table of the same name, as in MySQL.
+    pub fn temp_table(&self, name: &str) -> Option<String> {
+        let tables = self.temp_tables.lock().unwrap();
+        if tables.is_empty() {
+            return None;
+        }
+        tables.get(name).cloned()
+    }
+
+    /// Whether this session has any temporary table.
+    pub fn has_temp_tables(&self) -> bool {
+        !self.temp_tables.lock().unwrap().is_empty()
+    }
+
+    /// A stored name for this session's new temporary table `name`; it is
+    /// this session's once [`Session::register_temp_table`] records it.
+    pub fn new_temp_table_name(&self, name: &str) -> String {
+        new_temp_table_name(name)
+    }
+
+    /// Record `stored` as this session's temporary table `name`.
+    pub fn register_temp_table(&self, name: &str, stored: &str) {
+        self.temp_tables
+            .lock()
+            .unwrap()
+            .insert(name.to_string(), stored.to_string());
+    }
+
+    /// Record `stored`, just created, as this session's temporary table
+    /// `name`; if a transaction is open, a rollback forgets it again.
+    pub fn register_new_temp_table(&self, name: &str, stored: &str) {
+        self.register_temp_table(name, stored);
+        if self.in_txn() {
+            self.temp_created_in_txn
+                .lock()
+                .unwrap()
+                .push((name.to_string(), stored.to_string()));
+        }
+    }
+
+    /// Forget this session's temporary table `name` (it was renamed).
+    pub fn forget_temp_table(&self, name: &str) -> Option<String> {
+        self.temp_tables.lock().unwrap().remove(name)
+    }
+
+    /// Forget this session's temporary table `name`, just dropped as
+    /// `stored`; if a transaction is open, its storage is dropped again when
+    /// the session ends, as a rollback brings it back.
+    pub fn forget_dropped_temp_table(&self, name: &str, stored: &str) {
+        self.forget_temp_table(name);
+        if self.in_txn() {
+            self.temp_dropped_in_txn
+                .lock()
+                .unwrap()
+                .push(stored.to_string());
+        }
+    }
+
+    /// The transaction ended: committed (`kept`) or not. Not kept, the
+    /// temporary tables created in it are gone with it.
+    fn end_txn_temp_tables(&self, kept: bool) {
+        let created = std::mem::take(&mut *self.temp_created_in_txn.lock().unwrap());
+        if kept {
+            return;
+        }
+        let mut tables = self.temp_tables.lock().unwrap();
+        for (name, stored) in created {
+            if tables.get(&name) == Some(&stored) {
+                tables.remove(&name);
+            }
+        }
+    }
+
+    /// This session's temporary tables, as (name, stored name).
+    pub fn temp_tables(&self) -> Vec<(String, String)> {
+        let mut out: Vec<_> = self
+            .temp_tables
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, stored)| (name.clone(), stored.clone()))
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Take this session's temporary tables, leaving it with none.
+    pub fn take_temp_tables(&self) -> Vec<String> {
+        let mut stored: Vec<String> = std::mem::take(&mut *self.temp_tables.lock().unwrap())
+            .into_values()
+            .collect();
+        stored.append(&mut self.temp_dropped_in_txn.lock().unwrap());
+        stored
     }
 
     /// The working relation called `name` (any case), if a statement on this
@@ -1189,6 +1385,12 @@ impl Session {
     }
 
     pub async fn commit(&self) -> Result<()> {
+        let result = self.commit_staged().await;
+        self.end_txn_temp_tables(result.is_ok());
+        result
+    }
+
+    async fn commit_staged(&self) -> Result<()> {
         // COMMIT ends the "next transaction" a SET TRANSACTION was aimed at,
         // even with none open (as MySQL does).
         self.next_read_only.lock().unwrap().take();
@@ -1327,6 +1529,7 @@ impl Session {
     pub fn rollback(&self) {
         self.next_read_only.lock().unwrap().take();
         *self.txn.lock().unwrap() = None;
+        self.end_txn_temp_tables(false);
     }
 
     // --- reads (snapshot + overlay when in a transaction) ---

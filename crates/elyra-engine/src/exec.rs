@@ -45,6 +45,13 @@ use sqlparser::ast::Expr;
 /// ElyraSQL has one physical catalog per session, so silently discarding a
 /// different schema qualifier would read the wrong relation.
 pub(crate) fn stored_table_ident(db: &Session, name: &ObjectName) -> Result<String> {
+    let table = object_ident(db, name)?;
+    Ok(db.temp_table(&table).unwrap_or(table))
+}
+
+/// [`stored_table_ident`] without this session's temporary tables: the name
+/// of a table in the database, or of a view, trigger or routine.
+pub(crate) fn object_ident(db: &Session, name: &ObjectName) -> Result<String> {
     match name.0.as_slice() {
         [table] => Ok(table.value.clone()),
         [schema, table] if schema.value == db.database() => Ok(table.value.clone()),
@@ -656,8 +663,36 @@ pub async fn create_table(
     vindex: &VectorRegistry,
     ct: CreateTable,
 ) -> Result<QueryResult> {
-    let name = stored_table_ident(db, &ct.name)?;
+    let client_name = object_ident(db, &ct.name)?;
+    if crate::session::is_temp_table_name(&client_name) {
+        return Err(Error::WrongTableName(client_name));
+    }
+    if !ct.temporary {
+        return create_table_named(db, vindex, client_name, ct).await;
+    }
+    // A temporary table is this session's, under a stored name of its own;
+    // it hides a table of the same name (see `stored_table_ident`).
+    if db.temp_table(&client_name).is_some() {
+        if ct.if_not_exists {
+            return Ok(QueryResult::Affected(0));
+        }
+        return Err(Error::Catalog(
+            CatalogError::Exists,
+            format!("table already exists: {client_name}"),
+        ));
+    }
+    let stored = db.new_temp_table_name(&client_name);
+    let result = create_table_named(db, vindex, stored.clone(), ct).await?;
+    db.register_new_temp_table(&client_name, &stored);
+    Ok(result)
+}
 
+async fn create_table_named(
+    db: &Session,
+    vindex: &VectorRegistry,
+    name: String,
+    ct: CreateTable,
+) -> Result<QueryResult> {
     if catalog::exists(db, &name).await? {
         if ct.if_not_exists {
             return Ok(QueryResult::Affected(0));
@@ -910,6 +945,7 @@ pub async fn create_table(
                 ..
             } => {
                 let ref_table = stored_table_ident(db, foreign_table)?;
+                refuse_temp_foreign_key(&name, &ref_table)?;
                 let mut fk_cols = Vec::new();
                 for ident in cols {
                     let i = columns
@@ -2611,6 +2647,8 @@ fn ref_action_sql(action: catalog::RefAction) -> Option<&'static str> {
 
 /// SHOW CREATE TABLE: reconstruct the DDL from the catalog definition.
 pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> {
+    // A temporary table is shown as the client named it, and as temporary.
+    let client_name = crate::session::temp_table_client_name(name);
     let def = catalog::load(db, name).await?;
     let declarations = catalog::load_declarations(db, name).await?;
     let mut lines: Vec<String> = Vec::new();
@@ -2702,8 +2740,13 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
         lines.push(line);
     }
     let mut ddl = format!(
-        "CREATE TABLE {} (\n{}\n)",
-        quoted_name(name),
+        "CREATE {}TABLE {} (\n{}\n)",
+        if crate::session::is_temp_table_name(name) {
+            "TEMPORARY "
+        } else {
+            ""
+        },
+        quoted_name(client_name),
         lines.join(",\n")
     );
     // The counter and the comment, as MySQL writes them: a dump that
@@ -2747,7 +2790,7 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
             result_metadata: Default::default(),
         },
     ]);
-    let rows = vec![vec![Value::Text(name.to_string()), Value::Text(ddl)]];
+    let rows = vec![vec![Value::Text(client_name.to_string()), Value::Text(ddl)]];
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
@@ -2822,7 +2865,7 @@ pub async fn show_index(db: &Session, name: &str) -> Result<QueryResult> {
     let mk = |non_unique: i64, key: &str, seq: usize, ci: usize, itype: &str| -> Vec<Value> {
         let c = &def.schema.columns[ci];
         vec![
-            Value::Text(name.to_string()),
+            Value::Text(crate::session::temp_table_client_name(name).to_string()),
             Value::Int(non_unique),
             Value::Text(key.to_string()),
             Value::Int(seq as i64),
@@ -4595,7 +4638,24 @@ async fn alter_table_inner(
                 def.schema.columns[i].name = new_column_name.value.clone();
             }
             AlterTableOperation::RenameTable { table_name } => {
-                let new = stored_table_ident(db, table_name)?;
+                let new = object_ident(db, table_name)?;
+                if crate::session::is_temp_table_name(&new) {
+                    return Err(Error::WrongTableName(new));
+                }
+                if crate::session::is_temp_table_name(&tname) {
+                    // A temporary table keeps its stored name; only the
+                    // name this session knows it by changes.
+                    let old = object_ident(db, name)?;
+                    if new != old && db.temp_table(&new).is_some() {
+                        return Err(Error::Catalog(
+                            CatalogError::Exists,
+                            format!("table already exists: {new}"),
+                        ));
+                    }
+                    db.forget_temp_table(&old);
+                    db.register_temp_table(&new, &tname);
+                    continue;
+                }
                 alter_rename_table(db, &mut def, &new).await?;
                 persist_catalog = false;
             }
@@ -4651,6 +4711,7 @@ async fn alter_table_inner(
                 } = tc
                 {
                     let ref_table = stored_table_ident(db, foreign_table)?;
+                    refuse_temp_foreign_key(&tname, &ref_table)?;
                     let mut fk_cols = Vec::new();
                     for ident in cols {
                         let i = def
@@ -22171,6 +22232,12 @@ async fn validated_query_relations(
             }
 
             let table = stored_table_ident(db, &relation)?;
+            if forbidden_view.is_some() && crate::session::is_temp_table_name(&table) {
+                // A view outlives the session; its temporary tables do not.
+                return Err(Error::ViewTempTable(
+                    crate::session::temp_table_client_name(&table).to_string(),
+                ));
+            }
             if forbidden_view.is_some_and(|target| table == target) {
                 return Err(Error::Query(format!(
                     "view {table} cannot reference itself"
@@ -23063,7 +23130,10 @@ pub async fn create_view(
     query: &SqlQuery,
     or_replace: bool,
 ) -> Result<QueryResult> {
-    let name = stored_table_ident(db, name)?;
+    let name = object_ident(db, name)?;
+    if crate::session::is_temp_table_name(&name) {
+        return Err(Error::WrongTableName(name));
+    }
     if catalog::exists(db, &name).await? {
         return Err(Error::Catalog(
             CatalogError::Exists,
@@ -28422,7 +28492,11 @@ pub async fn analyze_table(db: &Session, name: &str) -> Result<QueryResult> {
     ]);
     // MySQL names the table with its database: `app.orders`.
     let row = vec![
-        Value::Text(format!("{}.{name}", db.database())),
+        Value::Text(format!(
+            "{}.{}",
+            db.database(),
+            crate::session::temp_table_client_name(name)
+        )),
         Value::Text("analyze".into()),
         Value::Text("status".into()),
         Value::Text("OK".into()),
@@ -28458,6 +28532,50 @@ pub async fn purge_binary_logs(db: &Session, to: &str) -> Result<QueryResult> {
     handle.flush()?;
     let n = elyra_storage::binlog::purge(dir, to)?;
     Ok(QueryResult::Affected(n))
+}
+
+/// A foreign key from `child` to `parent` (stored names): neither may be a
+/// temporary table, as in MySQL -- the key would outlive one of them.
+fn refuse_temp_foreign_key(child: &str, parent: &str) -> Result<()> {
+    if crate::session::is_temp_table_name(child) {
+        return Err(Error::CannotAddForeign);
+    }
+    if crate::session::is_temp_table_name(parent) {
+        return Err(Error::ForeignParentMissing(
+            crate::session::temp_table_client_name(parent).to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Drop the temporary table stored as `stored`, with the keys a table's name
+/// keeps after an ordinary DROP: no table is ever stored under it again.
+pub(crate) async fn drop_temp_table_storage(db: &Session, stored: &str) -> Result<()> {
+    if catalog::exists(db, stored).await? {
+        let mut deletes = table_delete_keys(db, stored).await?;
+        deletes.push(catalog::generation_key(stored));
+        deletes.push(catalog::wcount_key(stored));
+        db.commit_write(vec![], deletes).await?;
+    }
+    Ok(())
+}
+
+/// Every temporary table in the database: at start, before any session, all
+/// of them are left from a run that ended without dropping them.
+pub(crate) async fn drop_orphan_temp_tables(db: &Session) -> Result<usize> {
+    let prefix = format!("catalog::{}", crate::session::TEMP_TABLE_PREFIX).into_bytes();
+    let mut dropped = 0;
+    loop {
+        let batch = db.scan_batch(prefix.clone(), None, 64).await?;
+        if batch.is_empty() {
+            return Ok(dropped);
+        }
+        for (key, _) in batch {
+            let stored = String::from_utf8_lossy(&key[b"catalog::".len()..]).into_owned();
+            drop_temp_table_storage(db, &stored).await?;
+            dropped += 1;
+        }
+    }
 }
 
 pub async fn drop_table(db: &Session, name: &str, if_exists: bool) -> Result<QueryResult> {

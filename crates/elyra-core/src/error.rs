@@ -317,6 +317,35 @@ pub enum Error {
     )]
     CteRecursionDepth(usize),
 
+    /// A table name a client may not use: one ElyraSQL keeps for the stored
+    /// names of temporary tables. MySQL 1103 (`ER_WRONG_TABLE_NAME`).
+    #[error("Incorrect table name '{0}'")]
+    WrongTableName(String),
+
+    /// A foreign key on a temporary table. MySQL 1215
+    /// (`ER_CANNOT_ADD_FOREIGN`).
+    #[error("Cannot add foreign key constraint")]
+    CannotAddForeign,
+
+    /// A foreign key that references a temporary table, named. MySQL 1824
+    /// (`ER_FK_CANNOT_OPEN_PARENT`).
+    #[error("Failed to open the referenced table '{0}'")]
+    ForeignParentMissing(String),
+
+    /// `DROP TABLE` of tables that do not exist, named `db.table` and joined
+    /// by commas. MySQL 1051 (`ER_BAD_TABLE_ERROR`).
+    #[error("Unknown table '{0}'")]
+    BadTable(String),
+
+    /// A view over a temporary table. MySQL 1352 (`ER_VIEW_SELECT_TMPTABLE`).
+    #[error("View's SELECT refers to a temporary table '{0}'")]
+    ViewTempTable(String),
+
+    /// A trigger on a temporary table, named by the table. MySQL 1361
+    /// (`ER_TRG_ON_VIEW_OR_TEMP_TABLE`).
+    #[error("Trigger's '{0}' is view or temporary table")]
+    TriggerTempTable(String),
+
     /// A key (PRIMARY, UNIQUE or INDEX) on a JSON column. MySQL 3152
     /// (`ER_JSON_USED_AS_KEY`), with its text.
     #[error(
@@ -446,6 +475,12 @@ impl Error {
             Error::JsonKey(_) => 3152,    // ER_JSON_USED_AS_KEY
             Error::MultiplePrimaryKey => 1068, // ER_MULTIPLE_PRI_KEY
             Error::CteRecursionDepth(_) => 3636, // ER_CTE_MAX_RECURSION_DEPTH
+            Error::WrongTableName(_) => 1103, // ER_WRONG_TABLE_NAME
+            Error::CannotAddForeign => 1215, // ER_CANNOT_ADD_FOREIGN
+            Error::ForeignParentMissing(_) => 1824, // ER_FK_CANNOT_OPEN_PARENT
+            Error::BadTable(_) => 1051,   // ER_BAD_TABLE_ERROR
+            Error::ViewTempTable(_) => 1352, // ER_VIEW_SELECT_TMPTABLE
+            Error::TriggerTempTable(_) => 1361, // ER_TRG_ON_VIEW_OR_TEMP_TABLE
             Error::IncorrectValue(_) => 1292, // ER_TRUNCATED_WRONG_VALUE
             Error::ParamCount(_) => 1582, // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
             Error::WrongValue(_) => 1525, // ER_WRONG_VALUE
@@ -487,7 +522,7 @@ impl Error {
                 CatalogError::Missing => b"42S02",
             },
             Error::UnknownDatabase(_) => b"42000",
-            Error::UnknownTable(_) => b"42S02",
+            Error::UnknownTable(_) | Error::BadTable(_) => b"42S02",
             Error::UnknownColumn(_) => b"42S22",
             Error::OutOfRange(_) | Error::ValueOutOfRange(_) => b"22003",
             Error::DataTooLong(_) => b"22001",
@@ -513,7 +548,8 @@ impl Error {
             Error::MaxPreparedStmts(_)
             | Error::EmptyQuery
             | Error::JsonKey(_)
-            | Error::MultiplePrimaryKey => b"42000",
+            | Error::MultiplePrimaryKey
+            | Error::WrongTableName(_) => b"42000",
             _ => b"HY000",
         }
     }

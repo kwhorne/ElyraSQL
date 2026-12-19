@@ -334,7 +334,11 @@ impl ElyraShim {
         for (i, statement) in statements.iter().enumerate() {
             let outcomes = match self.run_text(statement, found_rows).await {
                 Ok(outcomes) => outcomes,
-                Err(e) => return writer.error(elyra_kind(&e), e.to_string().as_bytes()).await,
+                Err(e) => {
+                    return writer
+                        .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                        .await
+                }
             };
             let status = session_status(&self.session);
             if i + 1 == statements.len() {
@@ -392,6 +396,12 @@ impl ElyraShim {
 
 /// Map an ElyraSQL error to the MySQL error code the wire should report
 /// (e.g. 1064 parse, 1146 no-such-table, 1213 serialization failure).
+/// An error's text as the client reads it: a temporary table is named as the
+/// client named it, never by its stored name.
+fn client_error_text(e: &elyra_core::Error) -> String {
+    elyra_engine::client_table_names(&e.to_string()).into_owned()
+}
+
 fn elyra_kind(e: &elyra_core::Error) -> ErrorKind {
     ErrorKind::from(e.mysql_code())
 }
@@ -840,7 +850,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             }
             Err(e) => {
                 results
-                    .error(elyra_kind(&e), e.to_string().as_bytes())
+                    .error(elyra_kind(&e), client_error_text(&e).as_bytes())
                     .await
             }
         }
@@ -962,7 +972,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             }
             Err(e) => {
                 results
-                    .error(elyra_kind(&e), e.to_string().as_bytes())
+                    .error(elyra_kind(&e), client_error_text(&e).as_bytes())
                     .await
             }
         }
@@ -1088,7 +1098,7 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
             let mut rw = results.start(&cols).await?;
             if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
                 // Mid-stream engine error: surface it and stop.
-                let msg = e.to_string().into_bytes();
+                let msg = client_error_text(&e).into_bytes();
                 return rw.finish_error(elyra_kind(&e), &msg).await;
             }
             rw.finish_with_status(status_flags).await
@@ -1169,7 +1179,7 @@ async fn write_more_outcomes<'a, W: AsyncWrite + Send + Unpin>(
             QueryResult::Rows(mut stream) => {
                 let mut rw = writer.start_owned(columns_of(&stream)).await?;
                 if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
-                    let msg = e.to_string().into_bytes();
+                    let msg = client_error_text(&e).into_bytes();
                     rw.finish_error(elyra_kind(&e), &msg).await?;
                     return Ok(None);
                 }
@@ -1243,7 +1253,7 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
             QueryResult::Rows(mut stream) => {
                 let mut rw = writer.start(cols).await?;
                 if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
-                    let msg = e.to_string().into_bytes();
+                    let msg = client_error_text(&e).into_bytes();
                     return rw.finish_error(elyra_kind(&e), &msg).await;
                 }
                 rw.finish_one_with_status(status_flags).await?
