@@ -116,6 +116,8 @@ pub struct AggSpec {
     /// keep scan order. The keys are collected per value and applied at `finish`,
     /// so the result is well-defined even when partial aggregates are merged.
     pub order: Vec<(usize, bool)>,
+    /// The collation of each `order` key: a `_bin` column's 'A' before 'a'.
+    pub order_collations: Vec<elyra_core::Collation>,
     /// `JSON_OBJECTAGG(k, v)`: the column of `v` (`arg_col` is `k`).
     pub value_col: Option<usize>,
 }
@@ -524,8 +526,21 @@ fn update(acc: &mut Acc, spec: &AggSpec, val: Option<Value>, row: &[Value]) {
         }
         AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor => {
             if let Some(v) = val {
-                if let Some(n) = num(&v) {
-                    let i = n as i64;
+                // The value's 64 bits: an integer's exactly, a BIGINT UNSIGNED
+                // from 2^63 up too. Through a DOUBLE those became
+                // 9223372036854775807, and low bits past 2^53 were lost.
+                let bits = match &v {
+                    Value::Int(i) => Some(*i),
+                    Value::UInt(u) => Some(*u as i64),
+                    other => num(other).map(|n| {
+                        if n >= 0.0 {
+                            n.round() as u64 as i64
+                        } else {
+                            n.round() as i64
+                        }
+                    }),
+                };
+                if let Some(i) = bits {
                     if !acc.bits_init {
                         acc.bits = i;
                         acc.bits_init = true;
@@ -655,8 +670,9 @@ fn finish(acc: &Acc, spec: &AggSpec) -> Value {
                         for (i, &(_, asc)) in spec.order.iter().enumerate() {
                             let a = acc.concat_keys[x].get(i);
                             let b = acc.concat_keys[y].get(i);
+                            let coll = spec.order_collations.get(i).copied().unwrap_or_default();
                             let ord = match (a, b) {
-                                (Some(a), Some(b)) => value_cmp(a, b),
+                                (Some(a), Some(b)) => a.total_cmp_coll(b, coll),
                                 _ => Ordering::Equal,
                             };
                             let ord = if asc { ord } else { ord.reverse() };

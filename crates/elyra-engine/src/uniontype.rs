@@ -82,6 +82,16 @@ pub(crate) fn set_operation_schema(branches: &[(&Schema, Vec<bool>)]) -> Schema 
                 .find(|c| c.ty == ty)
                 .map_or(elyra_core::Collation::Ci, |c| c.collation);
         }
+        // A `_bin` branch makes the column `_bin`, as MySQL aggregates a
+        // case-insensitive and a binary collation of one character set. It
+        // kept the first branch's.
+        if column.ty == ColumnType::Text
+            && typed
+                .iter()
+                .any(|c| c.ty == ColumnType::Text && c.collation.is_bin())
+        {
+            column.collation = elyra_core::Collation::Bin;
+        }
         column.ty = ty;
         column.result_metadata = metadata;
     }

@@ -246,26 +246,23 @@ pub fn rewrite(
         now_micros,
         tz_offset_minutes,
     };
-    match stmt {
-        Statement::Query(q) => ctx.query(q),
-        Statement::Insert(ins) => {
-            if let Some(src) = &mut ins.source {
-                ctx.query(src);
-            }
-        }
-        Statement::Update {
-            assignments,
-            selection,
-            ..
-        } => {
-            for a in assignments {
-                ctx.expr(&mut a.value);
-            }
-            if let Some(w) = selection {
-                ctx.expr(w);
-            }
-        }
-        _ => {}
+    // Every expression of the statement, wherever it is: a CTE, a derived
+    // table, each UNION branch, a JOIN's ON, HAVING, a DELETE's WHERE, an
+    // upsert's `ON DUPLICATE KEY UPDATE`. Only the SELECT list, WHERE and
+    // ORDER BY of the outer query were rewritten, so elsewhere the evaluator
+    // read NOW() in UTC whatever `time_zone` said, LAST_INSERT_ID() as 0, and
+    // DATABASE() as its default.
+    if matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+    ) {
+        let _ = sqlparser::ast::visit_expressions_mut(stmt, |e| {
+            ctx.node(e);
+            std::ops::ControlFlow::<()>::Continue(())
+        });
     }
 }
 
@@ -422,107 +419,18 @@ impl Ctx<'_> {
         Some(value)
     }
 
-    fn expr(&self, e: &mut Expr) {
+    /// Rewrite one expression whose own operands were rewritten already
+    /// (the visit is bottom-up): a session function becomes its value, and
+    /// with a session offset an interpreting temporal function reads its
+    /// argument or gives its result in the session's zone.
+    fn node(&self, e: &mut Expr) {
         if let Some(lit) = self.literal_for(e) {
             *e = lit;
             return;
         }
-        match e {
-            Expr::Function(f) => {
-                for x in crate::aiembed::fn_arg_exprs_mut(f) {
-                    self.expr(x);
-                }
-                // With a non-UTC session offset, the interpreting temporal
-                // functions read their argument (or produce their result) in
-                // the session zone. The stateless evaluator only knows UTC, so
-                // wrap them in CONVERT_TZ here where the offset is known. Args
-                // are resolved above first, so any nested session function is
-                // already a literal by now.
-                if self.tz_offset_minutes != 0 {
-                    if let Some(wrapped) = self.tz_wrap(e) {
-                        *e = wrapped;
-                    }
-                }
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                self.expr(left);
-                self.expr(right);
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::Nested(expr)
-            | Expr::Collate { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::IsNull(expr)
-            | Expr::IsNotNull(expr) => self.expr(expr),
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.expr(expr);
-                self.expr(low);
-                self.expr(high);
-            }
-            Expr::InList { expr, list, .. } => {
-                self.expr(expr);
-                for x in list {
-                    self.expr(x);
-                }
-            }
-            Expr::Subquery(query)
-            | Expr::Exists {
-                subquery: query, ..
-            } => self.query(query),
-            Expr::InSubquery { expr, subquery, .. } => {
-                self.expr(expr);
-                self.query(subquery);
-            }
-            Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-            } => {
-                if let Some(o) = operand {
-                    self.expr(o);
-                }
-                for c in conditions {
-                    self.expr(c);
-                }
-                for r in results {
-                    self.expr(r);
-                }
-                if let Some(er) = else_result {
-                    self.expr(er);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn query(&self, q: &mut Query) {
-        if let SetExpr::Select(sel) = q.body.as_mut() {
-            for item in &mut sel.projection {
-                use sqlparser::ast::SelectItem;
-                match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        self.expr(e)
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(w) = &mut sel.selection {
-                self.expr(w);
-            }
-        }
-        if let SetExpr::Values(v) = q.body.as_mut() {
-            for row in &mut v.rows {
-                for e in row {
-                    self.expr(e);
-                }
-            }
-        }
-        if let Some(ob) = &mut q.order_by {
-            for o in &mut ob.exprs {
-                self.expr(&mut o.expr);
+        if self.tz_offset_minutes != 0 {
+            if let Some(wrapped) = self.tz_wrap(e) {
+                *e = wrapped;
             }
         }
     }

@@ -13261,3 +13261,213 @@ mod recursive_cte_tests {
         assert_eq!(rows(&e, &s, &small).await, ["4095"]);
     }
 }
+
+#[cfg(test)]
+mod sql_semantics_tests {
+    //! HAVING after `*`, `_bin` in set operations and windows, session
+    //! functions everywhere in a statement, row aliases, binary values and
+    //! BIGINT UNSIGNED. Every expected value is one MySQL 8.4 returned for the
+    //! same statements.
+    use super::{Engine, Privilege, QueryResult};
+
+    async fn run(
+        e: &Engine,
+        s: &crate::Session,
+        sql: &str,
+    ) -> Result<Vec<String>, elyra_core::Error> {
+        let mut out = Vec::new();
+        let result = e.execute(sql, Privilege::Admin, s).await?.remove(0);
+        let QueryResult::Rows(mut stream) = result else {
+            return Ok(out);
+        };
+        loop {
+            let batch = stream.next_batch(256).await?;
+            if batch.is_empty() {
+                return Ok(out);
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn setup(sql: &[&str]) -> (Engine, crate::Session) {
+        let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let s = e.session();
+        for statement in sql {
+            run(&e, &s, statement).await.unwrap();
+        }
+        (e, s)
+    }
+
+    #[tokio::test]
+    async fn having_after_a_star_tests_its_own_expression() {
+        let (e, s) = setup(&[
+            "CREATE TABLE th (a INT, b INT)",
+            "INSERT INTO th VALUES (1,1),(1,1),(2,5),(2,6)",
+        ])
+        .await;
+        let rows = run(
+            &e,
+            &s,
+            "SELECT th.*, COUNT(*) FROM th GROUP BY a, b HAVING COUNT(*) > 1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, ["1 1 2"]);
+    }
+
+    #[tokio::test]
+    async fn a_bin_column_keeps_case_in_sets_windows_and_group_concat() {
+        let (e, s) = setup(&[
+            "CREATE TABLE cb (s VARCHAR(10) COLLATE utf8mb4_bin)",
+            "CREATE TABLE cc (s VARCHAR(10))",
+            "INSERT INTO cb VALUES ('a'), ('A'), ('b'), ('B')",
+            "INSERT INTO cc VALUES ('a')",
+        ])
+        .await;
+        let one = |sql: &'static str| {
+            let (e, s) = (&e, &s);
+            async move { run(e, s, sql).await.unwrap() }
+        };
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cb UNION SELECT s FROM cb) d").await,
+            ["4"]
+        );
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cc UNION SELECT s FROM cb) d").await,
+            ["4"]
+        );
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cb INTERSECT SELECT 'a') d").await,
+            ["1"]
+        );
+        assert_eq!(
+            one("SELECT s, COUNT(*) OVER (PARTITION BY s) FROM cb ORDER BY 1").await,
+            ["A 1", "B 1", "a 1", "b 1"]
+        );
+        assert_eq!(
+            one("SELECT GROUP_CONCAT(s ORDER BY s) FROM cb").await,
+            ["A,B,a,b"]
+        );
+        assert_eq!(
+            one("SELECT s, ROW_NUMBER() OVER (ORDER BY s) FROM cb ORDER BY 2").await,
+            ["A 1", "B 2", "a 3", "b 4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_functions_are_read_everywhere_in_a_statement() {
+        let (e, s) = setup(&["CREATE TABLE sf (id INT AUTO_INCREMENT PRIMARY KEY, v INT)"]).await;
+        run(&e, &s, "INSERT INTO sf (v) VALUES (1)").await.unwrap();
+        run(&e, &s, "INSERT INTO sf (v) VALUES (2)").await.unwrap();
+        run(&e, &s, "DELETE FROM sf WHERE id = LAST_INSERT_ID()")
+            .await
+            .unwrap();
+        assert_eq!(run(&e, &s, "SELECT id FROM sf").await.unwrap(), ["1"]);
+        let database = run(&e, &s, "SELECT DATABASE()").await.unwrap();
+        for sql in [
+            "WITH c AS (SELECT DATABASE() AS d) SELECT d FROM c",
+            "SELECT d FROM (SELECT DATABASE() AS d) x",
+            "SELECT 'x' UNION ALL SELECT DATABASE() LIMIT 1 OFFSET 1",
+        ] {
+            assert_eq!(run(&e, &s, sql).await.unwrap(), database, "{sql}");
+        }
+        // NOW() in a DELETE is the session's local time: two hours ahead of
+        // UTC here, so a row stamped an hour ago in local time is not older
+        // than ninety minutes.
+        run(&e, &s, "SET time_zone = '+02:00'").await.unwrap();
+        run(&e, &s, "CREATE TABLE st (at DATETIME)").await.unwrap();
+        run(&e, &s, "INSERT INTO st VALUES (NOW() - INTERVAL 1 HOUR)")
+            .await
+            .unwrap();
+        run(
+            &e,
+            &s,
+            "DELETE FROM st WHERE at < NOW() - INTERVAL 90 MINUTE",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT COUNT(*) FROM st").await.unwrap(), ["1"]);
+        run(
+            &e,
+            &s,
+            "DELETE FROM st WHERE at > NOW() - INTERVAL 61 MINUTE",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT COUNT(*) FROM st").await.unwrap(), ["0"]);
+    }
+
+    #[tokio::test]
+    async fn a_row_alias_is_ambiguous_only_where_mysql_says() {
+        let (e, s) = setup(&[
+            "CREATE TABLE ro (id INT PRIMARY KEY, a INT, b INT DEFAULT 0, v VARBINARY(4))",
+            "INSERT INTO ro (id, a) VALUES (1, 5)",
+        ])
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new ON DUPLICATE KEY UPDATE b = b + new.a",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT a, b FROM ro").await.unwrap(), ["5 7"]);
+        for sql in [
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new ON DUPLICATE KEY UPDATE b = a",
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new(x, b) ON DUPLICATE KEY UPDATE a = b",
+            "INSERT INTO ro (id, a) VALUES (1, 9) AS new(id, a) ON DUPLICATE KEY UPDATE b = a",
+        ] {
+            let err = run(&e, &s, sql).await.unwrap_err();
+            assert_eq!(err.mysql_code(), 1052, "{sql}");
+        }
+        run(
+            &e,
+            &s,
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new(x, y) ON DUPLICATE KEY UPDATE b = y + b",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT b FROM ro").await.unwrap(), ["14"]);
+        // Binary values stay whole through the row alias and VALUES().
+        run(&e, &s, "INSERT INTO ro (id, a, v) VALUES (1, 7, X'FF00FE01') AS new ON DUPLICATE KEY UPDATE v = new.v")
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&e, &s, "SELECT HEX(v) FROM ro").await.unwrap(),
+            ["FF00FE01"]
+        );
+        run(&e, &s, "INSERT INTO ro (id, a, v) VALUES (1, 7, X'C3FFC328') ON DUPLICATE KEY UPDATE v = VALUES(v)")
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&e, &s, "SELECT HEX(v) FROM ro").await.unwrap(),
+            ["C3FFC328"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bigint_unsigned_keeps_all_64_bits() {
+        let (e, s) = setup(&[
+            "CREATE TABLE rb (u BIGINT UNSIGNED)",
+            "INSERT INTO rb VALUES (18446744073709551615), (9223372036854775808)",
+        ])
+        .await;
+        assert_eq!(
+            run(&e, &s, "SELECT CAST('18446744073709551615' AS UNSIGNED), CAST('9223372036854775809' AS UNSIGNED) - 1, CAST('-1' AS UNSIGNED)")
+                .await
+                .unwrap(),
+            ["18446744073709551615 9223372036854775808 18446744073709551615"]
+        );
+        assert_eq!(
+            run(&e, &s, "SELECT BIT_OR(u), BIT_AND(u), BIT_XOR(u) FROM rb")
+                .await
+                .unwrap(),
+            ["18446744073709551615 9223372036854775808 9223372036854775807"]
+        );
+    }
+}
