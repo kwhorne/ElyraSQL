@@ -15,6 +15,62 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **`SHOW PROCESSLIST` and `SHOW STATUS` among several statements** answer as
   they do alone. They listed only the engine's own session, as process 1, and
   its counters.
+- **HAVING after `*` tests its own expression.** `SELECT *, COUNT(*) ... GROUP
+  BY a, b HAVING COUNT(*) > 1` paired the SELECT list with the output columns
+  one to one, so `COUNT(*)` was read from a column of the table. HAVING also
+  read expressions by output name, which two joined columns can share.
+- **A `utf8mb4_bin` column keeps case** in `UNION`, `INTERSECT`, `EXCEPT`, a
+  recursive CTE, `OVER (PARTITION BY ...)`, `OVER (ORDER BY ...)`, the ORDER
+  BY of a query with window functions, and `GROUP_CONCAT(... ORDER BY ...)`:
+  `'a'` and `'A'` were one row or partition, or sorted as equal. A `UNION`
+  with a `_bin` branch is `_bin`, as in MySQL.
+- `ORDER BY 2` in a query with window functions orders by the second column;
+  it did not order at all.
+- **Session functions are read everywhere in a statement.** `NOW()`,
+  `LAST_INSERT_ID()`, `DATABASE()` and the rest were resolved only in the
+  outer SELECT list, WHERE and ORDER BY, and in INSERT ... SELECT and UPDATE.
+  In a DELETE, a CTE, a derived table, a later UNION branch, a JOIN's ON,
+  HAVING or `ON DUPLICATE KEY UPDATE`, `NOW()` ignored `time_zone`,
+  `LAST_INSERT_ID()` was 0 and `DATABASE()` the default database.
+- **`INSERT ... AS new` follows MySQL's rules for bare names.** A column the
+  row does not have (`b = b + new.a`) was 1052; it is the table's. A column
+  alias that is also a table column (`AS new(x, b) ... a = b`) is 1052; it
+  was taken as the row's.
+- **Binary values stay whole in `new.col` and `VALUES(col)`**, and in a
+  correlated subquery's result; they went through a lossy UTF-8 conversion
+  (`FF` became `EF BF BD`). A VECTOR in a trigger's `NEW`/`OLD` is its value;
+  it was NULL.
+- **BIGINT UNSIGNED keeps all 64 bits** in `CAST('18446744073709551615' AS
+  UNSIGNED)` and `BIT_OR` / `BIT_AND` / `BIT_XOR`: every value from 2^63 up
+  became 9223372036854775807.
+- `JSON_QUOTE()` is a string, as in MySQL; it was described as JSON.
+- **`caching_sha2_password`: a password for an account without one is
+  refused.** With `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`, any password
+  opened an account created with an empty password. It is now refused with
+  1045, as in MySQL. A server without accounts still takes any password.
+- **A client that answers with another plugin is asked to switch.** The
+  server sent an Auth Switch Request only when the client's answer was empty,
+  so a client whose plugin differs from the account's -- most often in a
+  `COM_CHANGE_USER` -- had its answer checked as the wrong plugin's and was
+  refused. It is now asked whenever the plugins differ, as in MySQL.
+- A refused login is 1045 (`Access denied for user 'u' (using password:
+  YES)`), as in MySQL; it was 1698 with a text of ElyraSQL's own.
+- **An integer column holds only its range.** `CREATE TABLE t (c TINYINT)
+  AS SELECT 1000`, a `DEFAULT 1000` on a TINYINT, and `MODIFY` to a narrower
+  type outside strict mode each stored a value the column cannot hold, and a
+  prepared statement reading it lost its connection. They are now 1264, 1067
+  and 1264, as in MySQL (which clamps outside strict mode, where ElyraSQL
+  refuses, as it does on INSERT). A table made by `CREATE TABLE ... AS SELECT`
+  with declared columns now keeps their widths for later writes too.
+- **A YEAR in a `UNION` with another type is not a YEAR.** `SELECT y ... UNION
+  ALL SELECT 100000` was sent as a YEAR, and a prepared statement lost its
+  connection.
+- **A value a column cannot be sent as is an error, not a dropped
+  connection.** Over the binary protocol the row is dropped and an error
+  sent in its place.
+- `SET sql_mode = DEFAULT` sets the default mode; it set a mode named
+  `DEFAULT`, which turned strict mode off. The same for `autocommit` and
+  `foreign_key_checks`.
 - **Cluster: the commit quorum is over the members.** It was over the
   followers that had answered, so right after `AddPeer` a majority of the
   old members committed (two of five), and a removed member kept counting.
@@ -78,6 +134,113 @@ All notable changes to ElyraSQL are documented here. The format is based on
   as in MySQL.
 - `DROP TABLE` of a missing table is 1051 (`Unknown table 'db.t'`), as in
   MySQL; it was 1146.
+- A negated integer literal beyond BIGINT (`-9223372036854775809`,
+  `-(18446744073709551615)`) is a DECIMAL, as in MySQL; it was 1690. So
+  `SELECT * ... WHERE a > -9223372036854775809` answers as `SELECT COUNT(*)`
+  with the same `WHERE` already did. Negating such a column value is still
+  1690.
+- **A row in `IN` and `NOT IN` is three-valued.** `(1, 9) NOT IN ((1, NULL))`
+  is NULL, as in MySQL; it was 1, so `WHERE (a, b) NOT IN (...)` kept rows
+  MySQL drops. `(a, b) IN (SELECT x, y ...)` compares whole rows; it compared
+  only the first column and never matched. A row of another width is 1241.
+- A UNION's `ORDER BY` takes an expression of its columns (`ORDER BY -a`);
+  it was refused as an unknown column.
+- **An interval or count at the ends of BIGINT no longer panics.**
+  `DATE_ADD`/`DATE_SUB`, `+`/`- INTERVAL`, `ADDDATE` and `TIMESTAMPADD` with
+  an interval such as `9223372036854775807 SECOND` overflowed, and
+  `SUBSTRING_INDEX(s, d, -9223372036854775808)` too; the panic dropped the
+  connection, or with the release build's `panic = "abort"` the server. A
+  result outside years 0000-9999 is NULL, as in MySQL; it was a date such as
+  `10000-01-01` (MySQL also warns 1441, ElyraSQL does not yet).
+- **JSON paths and numbers follow the grammar.** An unclosed path (`'$."abc'`,
+  `'$[0'`) is 3143; it was read as if closed. A number JSON does not have
+  (`+1`, `.5`, `1.`, `01`, or `1e500`, beyond a double) is invalid JSON
+  (3141, `JSON_VALID` 0), as in MySQL; it was accepted.
+- **A stored procedure's body splits outside quotes and comments.** A `;` or
+  a keyword in a `\'`-escaped string, a `"..."` string, a `` `...` `` name or a
+  `--`, `#` or `/* */` comment split the statement or started a block, so the
+  procedure failed with a syntax error. Comments are now dropped and the
+  others kept whole, as MySQL reads them.
+- A read of up to 64 keys at once no longer holds up the other tasks of its
+  thread. While other reads were in progress it read straight on the async
+  worker, so from a cold disk a task queued behind it -- in a cluster, the
+  Raft heartbeat -- waited for every key. It now hands the worker on first,
+  as a lone read does; a read of one key is unchanged.
+- Closing a database waits for a periodic flush under way, and flushes. The
+  flush thread could still hold the file when the close reported it
+  released, so an immediate reopen failed as locked; and with
+  `ELYRASQL_SYNC=normal` or a binlog the last commits were on disk only if
+  the periodic flush had run after them. (`elyrasql` itself already flushed
+  on SIGINT/SIGTERM.)
+- A transaction refused in a group commit (a conflict, a duplicate key) no
+  longer counts as resetting the `AUTO_INCREMENT` or row-id counters it
+  deleted. It deleted nothing, but the table's id allocator was reloaded
+  from the stored counter, behind ids already handed out to inserts not yet
+  committed, which could then be handed out again.
+- A Raft follower that is behind is sent its entries about 1 MiB per
+  `AppendEntries` (`ELYRASQL_RAFT_APPEND_MAX_BYTES`, and at most 8192
+  entries), round after round without waiting for a heartbeat. It was sent
+  everything it lacked in one message -- up to 128 MiB after a restart --
+  which could not arrive within the 500 ms deadline, so it was sent again
+  each round and the follower did not catch up until the leader had
+  compacted past it and sent it the whole database.
+- Each record of a node's Raft log file is followed by a CRC32 of it. A
+  record damaged on disk, its framing intact, was read and applied; now the
+  log ends there, as at a write a crash cut short. The checksums are
+  records an earlier release skips, so a node can still be moved back; a log
+  from an earlier release opens as before and gets them at its next write.
+- In a cluster, a transaction that wrote nothing -- `SERIALIZABLE`, or with
+  rows locked by `FOR SHARE`/`FOR UPDATE` -- commits on a follower. Its
+  reads were checked through the Raft log, which a follower may not write
+  to, so its `COMMIT` failed ("not the leader"); they are checked on the
+  node, against what it has applied, and a leader no longer writes a log
+  entry for it.
+- `elyrasql cluster` takes `--user`/`--password` and `--auth
+  USER:PASS:ROLE`, as `serve` and `replica` do. It took none, so a node
+  accepted any login as `Admin` until an account was made with `CREATE
+  USER`, and one listening off loopback refused to start, naming options it
+  did not have.
+- **A replica's acknowledgements of a catch-up from the binlog count.** The
+  primary did not note what it streamed to a reconnecting replica from its
+  binlog as sent, and dropped the replica's acknowledgements of it as
+  impossible. A commit waiting on them under `--sync-replicas` waited until a
+  later write was acknowledged -- with `--sync-strict` and no timeout, for
+  good if none came. They release it now.
+- **A point-in-time recovery stays at the point it stopped at.**
+  `binlog-replay` applied every record from the start of the binlog onto a
+  backup that already held them, and did not record how far it got. A server
+  started on the result with the same `--binlog` found the backup's LSN and
+  applied the rest of the binlog, the statement the recovery stopped short of
+  included. Replay now starts after the last record the database holds and
+  records where it stopped; a server started on the old binlog after a replay
+  that stopped short of its end refuses to start, and starts on an empty
+  binlog directory.
+- **A binlog with records missing after the database's is refused.** A server
+  started on a binlog whose segments were purged past the database (an older
+  backup), and `binlog-replay` onto it, applied the later records over the
+  gap. Both stop with an error now.
+- **`PURGE BINARY LOGS` never deletes the segment being written.** A name
+  past the newest segment deleted it too, and every later commit went into
+  the deleted file: lost to replicas catching up, to point-in-time recovery,
+  and to the next start.
+- **A replica that bootstrapped at LSN 0 resumes on reconnect.** A replica
+  bootstraps at LSN 0 from a primary whose binlog has no record yet. On
+  reconnect the primary took it for a new replica and sent it a full
+  snapshot, which it cannot apply over its data: it exited with 75 to
+  bootstrap again. It now catches up like any other, from the primary's
+  binlog. Replicas of this version still work with primaries of earlier ones.
+- **A replica stopped in the middle of its first copy starts it again.** A
+  primary that was once a replica sent the LSN it had applied as a replica
+  with its data, and a replica killed during the copy found it on its next
+  start and resumed its half-copied data from there. Only the end of the copy
+  records the LSN now.
+- **`elyrasql restore` neither writes to the backup nor overwrites a running
+  server's file.** It checked the backup by opening it in place, which writes
+  to it, so a read-only backup could not be restored, and with `--force` it
+  copied the backup over the target in place, truncating the file of a
+  server running on it. It now copies the backup next to the target, checks
+  the copy, and renames it into place, and refuses a target a server has
+  open.
 
 ## [1.13.31] - 2026-12-19
 

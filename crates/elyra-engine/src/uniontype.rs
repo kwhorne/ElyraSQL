@@ -82,6 +82,16 @@ pub(crate) fn set_operation_schema(branches: &[(&Schema, Vec<bool>)]) -> Schema 
                 .find(|c| c.ty == ty)
                 .map_or(elyra_core::Collation::Ci, |c| c.collation);
         }
+        // A `_bin` branch makes the column `_bin`, as MySQL aggregates a
+        // case-insensitive and a binary collation of one character set. It
+        // kept the first branch's.
+        if column.ty == ColumnType::Text
+            && typed
+                .iter()
+                .any(|c| c.ty == ColumnType::Text && c.collation.is_bin())
+        {
+            column.collation = elyra_core::Collation::Bin;
+        }
         column.ty = ty;
         column.result_metadata = metadata;
     }
@@ -147,6 +157,11 @@ fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultCol
         metadata.unique_key &= other.unique_key;
         metadata.auto_increment &= other.auto_increment;
         metadata.hybrid |= other.hybrid;
+        // A YEAR (or ZEROFILL) column only when every branch's is: `SELECT y
+        // ... UNION SELECT 100000` was sent as a YEAR, which 100000 cannot be,
+        // and the binary protocol dropped the connection mid-result.
+        metadata.year &= other.year;
+        metadata.zerofill &= other.zerofill;
         // An INT and a SMALLINT are an INT, as MySQL widens them; with a
         // BIGINT, a BIGINT.
         metadata.declared_int = metadata

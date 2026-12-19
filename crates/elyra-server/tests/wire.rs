@@ -20886,3 +20886,63 @@ async fn show_processlist_among_several_statements_lists_the_connections() {
     let rest: Vec<i64> = result.collect().await.unwrap();
     assert_eq!(rest, [1]);
 }
+
+/// A YEAR united with an integer that no YEAR holds is not sent as a YEAR.
+/// It was, and the binary protocol, unable to send 100000 as one, dropped
+/// the connection part way through the result.
+#[tokio::test]
+async fn a_year_united_with_an_integer_is_not_a_year() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE uy (y YEAR)").await.unwrap();
+    c.query_drop("INSERT INTO uy VALUES (2024)").await.unwrap();
+    let rows: Vec<i64> = c
+        .exec("SELECT y FROM uy UNION ALL SELECT 100000", ())
+        .await
+        .unwrap();
+    assert_eq!(rows, [2024, 100000]);
+    c.query_drop("SELECT 1").await.unwrap();
+}
+
+/// A value outside a TINYINT's range is refused where it would be stored:
+/// in `CREATE TABLE ... AS SELECT`, as a DEFAULT (1067), and by an ALTER that
+/// narrows the column, in any mode. Each used to be stored, and the binary
+/// protocol then dropped the connection reading it.
+#[tokio::test]
+async fn a_tinyint_never_holds_what_it_cannot() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    let code = |e: mysql_async::Error| match e {
+        mysql_async::Error::Server(e) => e.code,
+        other => panic!("{other:?}"),
+    };
+    let e = c
+        .query_drop("CREATE TABLE ct (c TINYINT) AS SELECT 1000 AS c")
+        .await
+        .unwrap_err();
+    assert_eq!(code(e), 1264);
+    c.query_drop("CREATE TABLE dt (id INT)").await.unwrap();
+    for sql in [
+        "ALTER TABLE dt ADD COLUMN c TINYINT DEFAULT 1000",
+        "ALTER TABLE dt MODIFY id SMALLINT DEFAULT 70000",
+        "ALTER TABLE dt ALTER COLUMN id SET DEFAULT 99999999999",
+        "CREATE TABLE d2 (c TINYINT UNSIGNED DEFAULT -1)",
+    ] {
+        let e = c.query_drop(sql).await.unwrap_err();
+        assert_eq!(code(e), 1067, "{sql}");
+    }
+    c.query_drop("INSERT INTO dt VALUES (1000)").await.unwrap();
+    c.query_drop("SET SESSION sql_mode = ''").await.unwrap();
+    let e = c
+        .query_drop("ALTER TABLE dt MODIFY id TINYINT")
+        .await
+        .unwrap_err();
+    assert_eq!(code(e), 1264);
+    c.query_drop("SET SESSION sql_mode = DEFAULT")
+        .await
+        .unwrap();
+    let mode: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
+    assert!(mode.contains("STRICT_TRANS_TABLES"), "{mode}");
+    let ids: Vec<i64> = c.exec("SELECT id FROM dt", ()).await.unwrap();
+    assert_eq!(ids, [1000]);
+}

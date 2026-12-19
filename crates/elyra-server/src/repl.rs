@@ -142,13 +142,54 @@ fn io<E: std::fmt::Display>(e: E) -> Error {
 }
 
 async fn send_msg<W: AsyncWrite + Unpin>(w: &mut W, m: &ReplMsg) -> std::io::Result<()> {
-    let bytes = bincode::serialize(m).map_err(io)?;
-    w.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
-    w.write_all(&bytes).await?;
-    Ok(())
+    send_frame(w, &bincode::serialize(m).map_err(io)?).await
 }
 
 async fn recv_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<ReplMsg>> {
+    match recv_frame(r).await? {
+        Some(buf) => Ok(Some(bincode::deserialize(&buf).map_err(io)?)),
+        None => Ok(None),
+    }
+}
+
+/// Follows a replica's `Hello` in the same frame when the replica holds a
+/// completed bootstrap, so `last_lsn` 0 is a position to resume from and not
+/// a fresh replica. A replica bootstraps at LSN 0 from a primary whose binlog
+/// has no record yet (a new one, or one just enabled); its `Hello` said 0
+/// again on reconnect, the primary took it for a new replica and sent a full
+/// snapshot, and the replica -- which cannot apply one over its data -- exited
+/// to bootstrap again, though the binlog held all it was missing. It is a byte
+/// after the message, not a field of it, so a primary of an earlier version,
+/// which decodes the frame and ignores what follows the message, still reads
+/// the `Hello`.
+const RESUMING: u8 = 1;
+
+/// A replica's `Hello` frame (see [`RESUMING`]).
+fn hello_frame(last_lsn: u64, resuming: bool) -> std::io::Result<Vec<u8>> {
+    let mut bytes = bincode::serialize(&ReplMsg::Hello { last_lsn }).map_err(io)?;
+    if resuming {
+        bytes.push(RESUMING);
+    }
+    Ok(bytes)
+}
+
+/// The replica's position from its `Hello` frame, and whether it holds a
+/// completed bootstrap (see [`RESUMING`]); `None` for any other message.
+fn parse_hello(frame: &[u8]) -> Option<(u64, bool)> {
+    let mut rest = frame;
+    match bincode::deserialize_from(&mut rest) {
+        Ok(ReplMsg::Hello { last_lsn }) => Some((last_lsn, rest.first() == Some(&RESUMING))),
+        _ => None,
+    }
+}
+
+async fn send_frame<W: AsyncWrite + Unpin>(w: &mut W, bytes: &[u8]) -> std::io::Result<()> {
+    w.write_all(&(bytes.len() as u32).to_le_bytes()).await?;
+    w.write_all(bytes).await?;
+    Ok(())
+}
+
+async fn recv_frame<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Vec<u8>>> {
     let mut len = [0u8; 4];
     match r.read_exact(&mut len).await {
         Ok(_) => {}
@@ -164,7 +205,7 @@ async fn recv_msg<R: AsyncRead + Unpin>(r: &mut R) -> std::io::Result<Option<Rep
     }
     let mut buf = vec![0u8; n];
     r.read_exact(&mut buf).await?;
-    Ok(Some(bincode::deserialize(&buf).map_err(io)?))
+    Ok(Some(buf))
 }
 
 /// Serve the replication endpoint on the primary.
@@ -230,10 +271,10 @@ where
     let (mut rd, mut stream) = tokio::io::split(stream);
 
     // First message tells us how far the replica has already caught up.
-    let last_lsn = match recv_msg(&mut rd).await? {
-        Some(ReplMsg::Hello { last_lsn }) => last_lsn,
-        _ => 0,
-    };
+    let (last_lsn, resuming) = recv_frame(&mut rd)
+        .await?
+        .and_then(|frame| parse_hello(&frame))
+        .unwrap_or((0, false));
 
     // Register this replica for quorum accounting; deregister on disconnect.
     let replica_id = db.register_replica();
@@ -259,8 +300,8 @@ where
 
     // Incremental catch-up: if the replica already has state and the binlog
     // still covers everything since then, stream only the delta.
-    if last_lsn > 0 && last_lsn <= snap_lsn {
-        match incremental_catchup(&mut stream, &db, last_lsn, snap_lsn).await? {
+    if (resuming || last_lsn > 0) && last_lsn <= snap_lsn {
+        match incremental_catchup(&mut stream, &db, replica_id, last_lsn, snap_lsn).await? {
             true => {
                 info!(
                     last_lsn,
@@ -337,26 +378,41 @@ where
 /// Stream an incremental catch-up (binlog delta) to a reconnecting replica.
 /// Returns `false` if the primary cannot serve it (no binlog, or the needed
 /// segments were purged) so the caller can ask the replica to resync.
+///
+/// Everything sent is reported as sent to replica `replica_id`, as the live
+/// stream reports it: an acknowledgement is counted only up to what was sent,
+/// and the catch-up reported nothing, so the replica's acknowledgements of it
+/// were dropped as impossible. A commit waiting on them under
+/// `--sync-replicas` was not released until a later write was acknowledged --
+/// with `--sync-strict` and no timeout, never if no write came.
 async fn incremental_catchup<W: AsyncWrite + Unpin>(
     stream: &mut W,
     db: &Db,
+    replica_id: u64,
     last_lsn: u64,
     snap_lsn: u64,
 ) -> std::io::Result<bool> {
+    // Without a binlog the LSN is not a position in a history: it counts
+    // writes only while a replica is attached, and starts again at 0.
     let Some(dir) = db.binlog_dir().map(|p| p.to_path_buf()) else {
         return Ok(false);
     };
-    // The binlog must still contain the record right after the replica's point.
-    let earliest = tokio::task::spawn_blocking({
-        let dir = dir.clone();
-        move || elyra_storage::binlog::earliest_lsn(&dir)
-    })
-    .await
-    .map_err(io)?
-    .map_err(io)?;
-    match earliest {
-        Some(e) if e <= last_lsn + 1 => {}
-        _ => return Ok(false), // gap: segments purged
+    // The binlog must still contain the record right after the replica's
+    // point, unless the replica is missing nothing (the binlog may then hold
+    // no record at all: a new one, or every segment but the empty newest
+    // purged).
+    if last_lsn < snap_lsn {
+        let earliest = tokio::task::spawn_blocking({
+            let dir = dir.clone();
+            move || elyra_storage::binlog::earliest_lsn(&dir)
+        })
+        .await
+        .map_err(io)?
+        .map_err(io)?;
+        match earliest {
+            Some(e) if e <= last_lsn + 1 => {}
+            _ => return Ok(false), // gap: segments purged
+        }
     }
     let recs = tokio::task::spawn_blocking(move || {
         elyra_storage::binlog::read_since(&dir, last_lsn, snap_lsn)
@@ -365,6 +421,7 @@ async fn incremental_catchup<W: AsyncWrite + Unpin>(
     .map_err(io)?
     .map_err(io)?;
     for rec in recs {
+        db.report_sent(replica_id, rec.lsn);
         send_msg(
             stream,
             &ReplMsg::Write {
@@ -375,6 +432,7 @@ async fn incremental_catchup<W: AsyncWrite + Unpin>(
         )
         .await?;
     }
+    db.report_sent(replica_id, snap_lsn);
     send_msg(stream, &ReplMsg::SnapEnd { lsn: snap_lsn }).await?;
     Ok(true)
 }
@@ -455,7 +513,8 @@ pub async fn run_replica(primary: String, db: Db) -> std::io::Result<()> {
             }
         }
         let (mut rd, mut wr) = tokio::io::split(stream);
-        if let Err(e) = send_msg(&mut wr, &ReplMsg::Hello { last_lsn }).await {
+        let hello = hello_frame(last_lsn, applied.is_some())?;
+        if let Err(e) = send_frame(&mut wr, &hello).await {
             warn!(%primary, error = %e, "lost the primary before streaming; reconnecting");
             tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             continue;
@@ -506,11 +565,18 @@ pub async fn run_replica(primary: String, db: Db) -> std::io::Result<()> {
                          without a binlog?)",
                     ));
                 }
-                ReplMsg::Snap(pairs) => {
+                ReplMsg::Snap(mut pairs) => {
                     if !in_snapshot {
                         db.set_fence(Some(COPYING.into()));
                     }
                     in_snapshot = true;
+                    // A primary that was once a replica itself holds the LSN
+                    // it applied up to then, and its snapshot carries it. This
+                    // replica's own is written only at the end of the copy:
+                    // stored with a page, it made a replica stopped mid-copy
+                    // -- killed, where no marker is written -- resume its
+                    // half-copied data at that LSN on its next start.
+                    pairs.retain(|(k, _)| k.as_slice() != REPL_LSN_KEY);
                     snap_pairs += pairs.len() as u64;
                     db.commit(pairs, Vec::new()).await.map_err(io)?;
                 }
@@ -826,5 +892,189 @@ mod tests {
             replica_db.get(b"k2".to_vec()).await.unwrap(),
             Some(b"v2".to_vec())
         );
+    }
+
+    /// A fresh directory for one test's files.
+    fn scratch(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("elyra-repl-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn kv(k: &str) -> (Vec<u8>, Vec<u8>) {
+        (k.as_bytes().to_vec(), b"v".to_vec())
+    }
+
+    /// A primary with a binlog, `writes` commits into it.
+    async fn binlog_primary(dir: &std::path::Path, writes: usize) -> Db {
+        let db = Db::open_with_binlog(dir.join("d.edb"), Some(dir.join("log"))).unwrap();
+        for i in 1..=writes {
+            db.commit(vec![kv(&format!("k{i}"))], vec![]).await.unwrap();
+        }
+        db
+    }
+
+    /// A replica catching up from the binlog acknowledges what it is sent. The
+    /// catch-up did not report it as sent, so the acknowledgement was dropped
+    /// as impossible, and a commit waiting for it under strict quorum
+    /// replication without a timeout waited for good.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_catch_up_from_the_binlog_releases_a_waiting_commit() {
+        let _env = ENV_LOCK.lock().await;
+        set_env("ELYRASQL_CLUSTER_SECRET", None);
+        let dir = scratch("catch-up-ack");
+        let db = binlog_primary(&dir, 3).await;
+        db.set_sync_policy(1, 0, true);
+        let waiting = tokio::spawn({
+            let db = db.clone();
+            async move { db.commit(vec![kv("k4")], vec![]).await }
+        });
+        while db.current_lsn() < 4 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let (mut replica, primary) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(handle_replica(primary, db.clone()));
+        send_frame(&mut replica, &hello_frame(3, true).unwrap())
+            .await
+            .unwrap();
+        let write = recv_msg(&mut replica).await.unwrap();
+        assert!(matches!(write, Some(ReplMsg::Write { lsn: 4, .. })));
+        let end = recv_msg(&mut replica).await.unwrap();
+        assert!(matches!(end, Some(ReplMsg::SnapEnd { lsn: 4 })));
+        send_msg(&mut replica, &ReplMsg::Ack { lsn: 4 })
+            .await
+            .unwrap();
+        let released = tokio::time::timeout(std::time::Duration::from_secs(5), waiting).await;
+        served.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        released
+            .expect("the commit still waits for the acknowledged catch-up")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// A replica that bootstrapped at LSN 0 resumes from it: it used to be
+    /// sent a full snapshot, which it cannot apply over its data, so it exited
+    /// to bootstrap again although nothing, or only what the binlog holds, was
+    /// missing. A fresh replica still gets the snapshot.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_replica_bootstrapped_at_lsn_0_resumes() {
+        let _env = ENV_LOCK.lock().await;
+        set_env("ELYRASQL_CLUSTER_SECRET", None);
+        let dir = scratch("resume-at-0");
+        let db = binlog_primary(&dir, 0).await;
+
+        // Nothing written since: nothing to send.
+        let (mut replica, primary) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(handle_replica(primary, db.clone()));
+        send_frame(&mut replica, &hello_frame(0, true).unwrap())
+            .await
+            .unwrap();
+        let end = recv_msg(&mut replica).await.unwrap();
+        assert!(matches!(end, Some(ReplMsg::SnapEnd { lsn: 0 })));
+        served.abort();
+
+        // Written since: what was written, from the binlog.
+        db.commit(vec![kv("k1")], vec![]).await.unwrap();
+        db.commit(vec![kv("k2")], vec![]).await.unwrap();
+        let (mut replica, primary) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(handle_replica(primary, db.clone()));
+        send_frame(&mut replica, &hello_frame(0, true).unwrap())
+            .await
+            .unwrap();
+        let mut got = Vec::new();
+        loop {
+            match recv_msg(&mut replica).await.unwrap() {
+                Some(ReplMsg::Write { lsn, .. }) => got.push(lsn),
+                Some(ReplMsg::SnapEnd { lsn }) => {
+                    assert_eq!(lsn, 2);
+                    break;
+                }
+                _ => panic!("expected the binlog's records, then the end of the catch-up"),
+            }
+        }
+        assert_eq!(got, [1, 2]);
+        served.abort();
+
+        // A fresh replica: the snapshot.
+        let (mut replica, primary) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(handle_replica(primary, db.clone()));
+        send_frame(&mut replica, &hello_frame(0, false).unwrap())
+            .await
+            .unwrap();
+        let snap = recv_msg(&mut replica).await.unwrap();
+        assert!(matches!(snap, Some(ReplMsg::Snap(_))));
+        served.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A primary of an earlier version decodes the replica's `Hello` frame as
+    /// a whole message and must still read it, with the byte that follows.
+    #[test]
+    fn an_earlier_primary_reads_the_resuming_hello() {
+        let frame = hello_frame(7, true).unwrap();
+        let old: ReplMsg = bincode::deserialize(&frame).unwrap();
+        assert!(matches!(old, ReplMsg::Hello { last_lsn: 7 }));
+        assert_eq!(parse_hello(&frame), Some((7, true)));
+        assert_eq!(
+            parse_hello(&hello_frame(7, false).unwrap()),
+            Some((7, false))
+        );
+        let ack = bincode::serialize(&ReplMsg::Ack { lsn: 7 }).unwrap();
+        assert_eq!(parse_hello(&ack), None);
+    }
+
+    /// A primary that was once a replica holds the LSN it applied, and its
+    /// snapshot carries the key. Stored with a page, it made a replica killed
+    /// mid-copy resume its half-copied data on the next start; it is now
+    /// written only with the end of the copy.
+    #[tokio::test]
+    async fn a_snapshot_does_not_carry_the_primarys_own_applied_lsn() {
+        let _env = ENV_LOCK.lock().await;
+        set_env("ELYRASQL_CLUSTER_SECRET", Some("snap-lsn-secret"));
+        set_env("ELYRASQL_ALLOW_OPEN_AUTH", None);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (paged, page_seen) = tokio::sync::oneshot::channel::<()>();
+        let primary = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            crate::cluster::auth_accept(&mut s).await.unwrap();
+            crate::cluster::auth_respond_to_peer(&mut s).await.unwrap();
+            recv_msg(&mut s).await.unwrap();
+            let page = vec![kv("k1"), lsn_bytes(500)];
+            send_msg(&mut s, &ReplMsg::Snap(page)).await.unwrap();
+            // Hold the copy open until the test has looked.
+            page_seen.await.unwrap();
+            send_msg(&mut s, &ReplMsg::SnapEnd { lsn: 3 })
+                .await
+                .unwrap();
+            recv_msg(&mut s).await.unwrap()
+        });
+        let replica_db = Db::in_memory().unwrap();
+        let replica = tokio::spawn(run_replica(addr, replica_db.clone()));
+        let mut copied = false;
+        for _ in 0..200 {
+            if replica_db.get(b"k1".to_vec()).await.unwrap().is_some() {
+                copied = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let mid_copy = applied_lsn(&replica_db).await;
+        paged.send(()).unwrap();
+        let ack = tokio::time::timeout(std::time::Duration::from_secs(5), primary).await;
+        replica.abort();
+        set_env("ELYRASQL_CLUSTER_SECRET", None);
+        assert!(copied, "the page never arrived");
+        assert_eq!(
+            mid_copy, None,
+            "a half copy looked like a completed bootstrap"
+        );
+        assert!(matches!(
+            ack.unwrap().unwrap(),
+            Some(ReplMsg::Ack { lsn: 3 })
+        ));
+        assert_eq!(applied_lsn(&replica_db).await, Some(3));
     }
 }

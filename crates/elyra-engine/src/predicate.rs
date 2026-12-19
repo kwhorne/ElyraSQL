@@ -96,6 +96,23 @@ pub(crate) fn unary_value(op: &UnaryOperator, v: Value) -> Result<Value> {
     }
 }
 
+/// `-c` for a constant `c` whose negation does not fit a BIGINT, as MySQL
+/// reads it: a DECIMAL. `-9223372036854775809` is that number, and
+/// `WHERE a > -18446744073709551615` compares with it, where only a column's
+/// value is out of range (1690) when negated. The compiled predicate
+/// (`cpred`) already read such a literal exactly, so `SELECT COUNT(*)` answered
+/// where `SELECT *` refused. `None` for every other negation.
+pub(crate) fn negated_constant(op: &UnaryOperator, operand: &Expr, v: &Value) -> Option<Value> {
+    match (op, v) {
+        (UnaryOperator::Minus, Value::UInt(u))
+            if *u > (i64::MAX as u64) + 1 && is_constant(operand) =>
+        {
+            Some(Value::Decimal(-i128::from(*u), 0))
+        }
+        _ => None,
+    }
+}
+
 /// Evaluate `expr` against a row. Column identifiers resolve via `schema`.
 pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
     let expr_root = expr;
@@ -151,32 +168,48 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             list,
             negated,
         } => {
-            // Row/tuple form: `(a, b) IN ((x, y), (...))` -> element-wise equality.
+            // Row/tuple form: `(a, b) IN ((x, y), (...))` -> element-wise
+            // equality, three-valued as MySQL compares rows: a row whose
+            // elements are all equal matches; one where none differs but an
+            // element is NULL is unknown; and with no match, one unknown row
+            // makes the whole IN NULL. `(1, 9) NOT IN ((1, NULL))` is NULL --
+            // it was 1, so `WHERE (a, b) NOT IN (...)` kept rows MySQL drops.
             if let Expr::Tuple(le) = expr.as_ref() {
                 let lhs: Vec<Value> = le
                     .iter()
                     .map(|e| eval_row(e, schema, row))
                     .collect::<Result<_>>()?;
-                let mut found = false;
-                for item in list {
-                    if let Expr::Tuple(re) = item {
-                        if re.len() == lhs.len() {
-                            let mut all_eq = true;
-                            for (lv, re_e) in lhs.iter().zip(re) {
-                                let rv = eval_row(re_e, schema, row)?;
-                                if lv.compare(&rv) != Some(std::cmp::Ordering::Equal) {
-                                    all_eq = false;
-                                    break;
-                                }
-                            }
-                            if all_eq {
-                                found = true;
-                                break;
-                            }
+                // A row of another width is an error in MySQL (1241), not a
+                // row that never matches -- whether or not one before it does.
+                let rows = list
+                    .iter()
+                    .map(|item| match item {
+                        Expr::Tuple(re) if re.len() == lhs.len() => Ok(re),
+                        _ => Err(Error::OperandColumns(lhs.len())),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let mut unknown = false;
+                for re in rows {
+                    let (mut differs, mut has_null) = (false, false);
+                    for (lv, re_e) in lhs.iter().zip(re) {
+                        let rv = eval_row(re_e, schema, row)?;
+                        if lv.is_null() || rv.is_null() {
+                            has_null = true;
+                        } else if lv.compare(&rv) != Some(std::cmp::Ordering::Equal) {
+                            differs = true;
+                            break;
                         }
                     }
+                    if !differs && !has_null {
+                        return Ok(Value::Bool(!*negated));
+                    }
+                    unknown |= !differs;
                 }
-                return Ok(Value::Bool(found != *negated));
+                return Ok(if unknown {
+                    Value::Null
+                } else {
+                    Value::Bool(*negated)
+                });
             }
             let v = eval_row(expr, schema, row)?;
             if v.is_null() {
@@ -227,7 +260,13 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         }
         Expr::IsUnknown(e) => Ok(Value::Bool(eval_row(e, schema, row)?.is_null())),
         Expr::IsNotUnknown(e) => Ok(Value::Bool(!eval_row(e, schema, row)?.is_null())),
-        Expr::UnaryOp { op, expr } => unary_value(op, eval_row(expr, schema, row)?),
+        Expr::UnaryOp { op, expr } => {
+            let v = eval_row(expr, schema, row)?;
+            match negated_constant(op, expr, &v) {
+                Some(negated) => Ok(negated),
+                None => unary_value(op, v),
+            }
+        }
         Expr::Between {
             expr,
             negated,
@@ -295,7 +334,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     .as_ref()
                     .map(|u| u.to_string().to_ascii_uppercase())
                     .unwrap_or_else(|| "DAY".into());
-                Ok(apply_interval(base, sign * n, &unit))
+                Ok(apply_interval(base, sign * i128::from(n), &unit))
             }
             BinaryOperator::Plus if matches!(left.as_ref(), Expr::Interval(_)) => {
                 let Expr::Interval(iv) = left.as_ref() else {
@@ -310,7 +349,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     .as_ref()
                     .map(|u| u.to_string().to_ascii_uppercase())
                     .unwrap_or_else(|| "DAY".into());
-                Ok(apply_interval(base, n, &unit))
+                Ok(apply_interval(base, i128::from(n), &unit))
             }
             BinaryOperator::Eq
             | BinaryOperator::NotEq
@@ -862,7 +901,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                 .as_mysql_f64()
                 .unwrap_or(0.0) as i64;
             let base = eval_row(args_exprs[2], schema, row)?;
-            return Ok(apply_interval(base, n, &unit));
+            return Ok(apply_interval(base, i128::from(n), &unit));
         }
         "date_add" | "adddate" | "date_sub" | "subdate" if args_exprs.len() == 2 => {
             let base = eval_row(args_exprs[0], schema, row)?;
@@ -876,11 +915,13 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                     .as_ref()
                     .map(|u| u.to_string().to_ascii_uppercase())
                     .unwrap_or_else(|| "DAY".into());
+                let n = i128::from(n);
                 return Ok(apply_interval(base, if sub { -n } else { n }, &unit));
             }
             let n = eval_row(args_exprs[1], schema, row)?
                 .as_mysql_f64()
                 .unwrap_or(0.0) as i64;
+            let n = i128::from(n);
             return Ok(apply_interval(base, if sub { -n } else { n }, "DAY"));
         }
         _ => {}
@@ -2531,11 +2572,14 @@ fn substring_index(s: &str, delim: &str, count: i64) -> String {
         return String::new();
     }
     let parts: Vec<&str> = s.split(delim).collect();
+    // `unsigned_abs`, not `-count`: a count of -9223372036854775808 has no
+    // negation in `i64`, and the overflow panicked.
+    let n = usize::try_from(count.unsigned_abs())
+        .unwrap_or(usize::MAX)
+        .min(parts.len());
     if count > 0 {
-        let n = (count as usize).min(parts.len());
         parts[..n].join(delim)
     } else {
-        let n = ((-count) as usize).min(parts.len());
         parts[parts.len() - n..].join(delim)
     }
 }
@@ -2711,10 +2755,17 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
     } else if tn.contains("UNSIGNED") {
         // MySQL: CAST(x AS UNSIGNED) wraps into 64-bit unsigned (e.g. -1 ->
         // 18446744073709551615); floats round; non-numeric text -> 0.
+        // Text of an integer is read as one, to the full 64 bits: through a
+        // DOUBLE, every value from 2^63 up became 9223372036854775807, and
+        // those past 2^53 lost their low digits.
         match &v {
             Value::UInt(u) => Value::UInt(*u),
             Value::Int(i) => Value::UInt(*i as u64),
+            Value::Text(s) if integer_text_as_unsigned(s).is_some() => {
+                Value::UInt(integer_text_as_unsigned(s).unwrap_or_default())
+            }
             _ => match v.as_f64() {
+                Some(x) if x >= 0.0 => Value::UInt(x.round() as u64),
                 Some(x) => Value::UInt(x.round() as i64 as u64),
                 None => Value::UInt(str_to_int(&v) as u64),
             },
@@ -3328,15 +3379,21 @@ fn days_in_month(y: i64, m: u32) -> u32 {
     (elyra_core::datetime::days_from_civil(ny, nm, 1) - first) as u32
 }
 
-fn add_months(micros: i64, months: i64) -> i64 {
+/// `micros` moved by `months`, the day kept or clamped to the month's last.
+/// A year outside 0000-9999 is out of range before any date arithmetic is
+/// done on it: `i128::MAX`, which the caller makes NULL.
+fn add_months(micros: i64, months: i128) -> i128 {
     let day_micros = micros.rem_euclid(86_400_000_000);
     let days = micros.div_euclid(86_400_000_000);
     let (y, mo, d) = elyra_core::datetime::civil_from_days(days);
-    let total = y * 12 + (mo as i64 - 1) + months;
-    let ny = total.div_euclid(12);
+    let total = i128::from(y) * 12 + i128::from(mo - 1) + months;
+    let Ok(ny @ 0..=9999) = i64::try_from(total.div_euclid(12)) else {
+        return i128::MAX;
+    };
     let nm = (total.rem_euclid(12) + 1) as u32;
     let nd = d.min(days_in_month(ny, nm));
-    elyra_core::datetime::days_from_civil(ny, nm, nd) * 86_400_000_000 + day_micros
+    i128::from(elyra_core::datetime::days_from_civil(ny, nm, nd)) * 86_400_000_000
+        + i128::from(day_micros)
 }
 
 fn unit_name(e: &Expr) -> String {
@@ -3590,8 +3647,14 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<(i64, bool)> {
 }
 
 /// Add/subtract an interval to a date/datetime value.
-fn apply_interval(base: Value, n: i64, unit: &str) -> Value {
-    let (mut micros, was_date) = match &base {
+///
+/// `n` is an `i128` and the sum is worked in `i128`: an interval as large as
+/// `i64` overflowed the multiplication (`INTERVAL 9223372036854775807 SECOND`)
+/// and the panic took the connection, or the server in a release build. A
+/// result outside years 0000-9999 is NULL, as in MySQL (which warns 1441,
+/// "datetime field overflow"); it was a date like `10000-01-01`.
+fn apply_interval(base: Value, n: i128, unit: &str) -> Value {
+    let (micros, was_date) = match &base {
         Value::Date(d) => (*d as i64 * 86_400_000_000, true),
         Value::DateTime(m) => (*m, false),
         Value::Null => return Value::Null,
@@ -3603,19 +3666,29 @@ fn apply_interval(base: Value, n: i64, unit: &str) -> Value {
             None => return Value::Null,
         },
     };
+    const DAY: i128 = 86_400_000_000;
     let time_unit = matches!(unit, "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND");
-    match unit {
-        "MICROSECOND" => micros += n,
-        "SECOND" => micros += n * 1_000_000,
-        "MINUTE" => micros += n * 60_000_000,
-        "HOUR" => micros += n * 3_600_000_000,
-        "DAY" => micros += n * 86_400_000_000,
-        "WEEK" => micros += n * 7 * 86_400_000_000,
-        "MONTH" => micros = add_months(micros, n),
-        "QUARTER" => micros = add_months(micros, n * 3),
-        "YEAR" => micros = add_months(micros, n * 12),
+    let start = i128::from(micros);
+    let result = match unit {
+        "MICROSECOND" => start + n,
+        "SECOND" => start + n * 1_000_000,
+        "MINUTE" => start + n * 60_000_000,
+        "HOUR" => start + n * 3_600_000_000,
+        "DAY" => start + n * DAY,
+        "WEEK" => start + n * 7 * DAY,
+        "MONTH" => add_months(micros, n),
+        "QUARTER" => add_months(micros, n * 3),
+        "YEAR" => add_months(micros, n * 12),
         _ => return Value::Null,
-    }
+    };
+    // Years 0000 through 9999, checked on the `i128` sum before it is
+    // narrowed, so nothing wraps back into range.
+    let first = i128::from(elyra_core::datetime::days_from_civil(0, 1, 1)) * DAY;
+    let end = i128::from(elyra_core::datetime::days_from_civil(10_000, 1, 1)) * DAY;
+    let micros = match i64::try_from(result) {
+        Ok(m) if (first..end).contains(&result) => m,
+        _ => return Value::Null,
+    };
     if was_date && !time_unit {
         Value::Date(micros.div_euclid(86_400_000_000) as i32)
     } else {
@@ -5029,4 +5102,28 @@ mod utc_and_convert_tz_tests {
         // a sub-second gap between the two reads cannot separate them.
         assert_eq!(call("utc_date", &[]), call("curdate", &[]));
     }
+}
+
+/// Text that is an integer (leading spaces, a sign, digits, then nothing
+/// that makes it a fraction or exponent) as `CAST(... AS UNSIGNED)` reads it:
+/// a negative one wraps, as in MySQL, and one past 2^64 - 1 is that.
+/// `None` for anything else.
+fn integer_text_as_unsigned(text: &str) -> Option<u64> {
+    let t = text.trim_start();
+    let (negative, rest) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 || matches!(rest.as_bytes().get(end), Some(b'.' | b'e' | b'E')) {
+        return None;
+    }
+    let n = rest[..end].parse::<u128>().unwrap_or(u128::MAX);
+    Some(if negative {
+        let n = i128::try_from(n).unwrap_or(i128::MAX).min(1i128 << 63);
+        (-n) as i64 as u64
+    } else {
+        u64::try_from(n).unwrap_or(u64::MAX)
+    })
 }

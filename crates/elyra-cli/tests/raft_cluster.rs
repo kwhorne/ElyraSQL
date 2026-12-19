@@ -360,3 +360,77 @@ async fn every_node_runs_a_recursive_cte_in_a_transaction() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_node_commits_a_transaction_that_only_read_and_checked() {
+    // A transaction that wrote nothing but has reads to check -- SERIALIZABLE,
+    // or rows it locked with FOR SHARE / FOR UPDATE -- was proposed to the
+    // Raft log at COMMIT, and a follower refused it ("not the leader").
+    let mut c = Cluster::new("check-only", 3);
+    c.start_all();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        c.write(sql, Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("no leader accepted {sql}\n{}", c.logs()));
+    }
+    for id in 1..=3 {
+        c.until_count(id, "t", 1).await;
+    }
+    let ways = [
+        (
+            "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SELECT COUNT(*) FROM t",
+        ),
+        (
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            "SELECT COUNT(*) FROM t WHERE id = 1 FOR SHARE",
+        ),
+    ];
+    for id in 1..=3 {
+        for (level, read) in ways {
+            let mut conn = c.conn(id).await.expect("connect");
+            conn.query_drop(level).await.unwrap();
+            conn.query_drop("START TRANSACTION").await.unwrap();
+            let n: Option<i64> = conn
+                .query_first(read)
+                .await
+                .unwrap_or_else(|e| panic!("node {id}, {read}: {e}\n{}", c.logs()));
+            assert_eq!(n, Some(1), "node {id}, {read}");
+            conn.query_drop("COMMIT")
+                .await
+                .unwrap_or_else(|e| panic!("node {id}, {read}: COMMIT: {e}\n{}", c.logs()));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_node_takes_accounts() {
+    // `cluster` took no `--user`/`--password`/`--auth`, as `serve` does: it
+    // accepted any login as Admin.
+    let mut c = Cluster::new("accounts", 1)
+        .with_env("ELYRASQL_USER", "admin")
+        .with_env("ELYRASQL_PASSWORD", "s3cret");
+    c.start_all();
+    let login = |password: &str| {
+        mysql_async::OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(c.node(1).mysql)
+            .user(Some("admin"))
+            .pass(Some(password))
+            .prefer_socket(false)
+    };
+    let mut conn = mysql_async::Conn::new(login("s3cret"))
+        .await
+        .unwrap_or_else(|e| panic!("the account was refused: {e}\n{}", c.logs()));
+    let one: Option<i64> = conn.query_first("SELECT 1").await.unwrap();
+    assert_eq!(one, Some(1));
+    drop(conn);
+    assert!(
+        mysql_async::Conn::new(login("wrong")).await.is_err(),
+        "a wrong password was let in"
+    );
+    assert!(c.conn(1).await.is_none(), "any login was let in");
+}

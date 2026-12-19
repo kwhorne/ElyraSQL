@@ -338,15 +338,22 @@ pub fn list_segments(dir: impl AsRef<Path>) -> Result<Vec<(String, u64)>> {
     Ok(out)
 }
 
-/// Delete every segment strictly before `to` (e.g. `binlog.000004`). Returns the
-/// number of segments removed.
+/// Delete every segment strictly before `to` (e.g. `binlog.000004`), but
+/// never the newest. Returns the number of segments removed.
+///
+/// The newest segment is the one the server is appending to. A name past it
+/// used to delete it too: the server went on writing into the deleted file,
+/// so every later commit was missing from the binlog -- from replicas catching
+/// up and from point-in-time recovery -- and the next start found none of them.
 pub fn purge(dir: impl AsRef<Path>, to: &str) -> Result<u64> {
     let dir = dir.as_ref();
     let boundary =
         parse_seq(to).ok_or_else(|| Error::Query(format!("invalid binlog name: {to}")))?;
+    let seqs = list_seqs(dir)?;
+    let newest = seqs.last().copied();
     let mut removed = 0;
-    for seq in list_seqs(dir)? {
-        if seq < boundary {
+    for seq in seqs {
+        if seq < boundary && Some(seq) != newest {
             std::fs::remove_file(dir.join(segment_name(seq))).map_err(Error::Io)?;
             removed += 1;
         }
@@ -427,16 +434,40 @@ pub fn read_since(
 /// Records replayed per transaction.
 const REPLAY_BATCH: usize = 1000;
 
-/// Apply write-sets in order in one transaction, blocking on the async
-/// commit (used by the offline replay tool).
-fn apply_batch(db: &Db, batch: Vec<crate::WriteOp>) -> Result<()> {
-    let results =
-        tokio::runtime::Handle::current().block_on(db.apply_ordered(batch, Vec::new()))?;
+/// Apply write-sets in order in one transaction, with the LSN of the last
+/// one (see [`crate::BINLOG_LSN_KEY`]), blocking on the async commit (used by
+/// the offline replay tool).
+fn apply_batch(db: &Db, batch: Vec<crate::WriteOp>, last: Option<u64>) -> Result<()> {
+    let meta = last
+        .map(|lsn| (crate::BINLOG_LSN_KEY.to_vec(), lsn.to_le_bytes().to_vec()))
+        .into_iter()
+        .collect();
+    let results = tokio::runtime::Handle::current().block_on(db.apply_ordered(batch, meta))?;
     results.into_iter().collect()
 }
 
-/// Replay all segments in `dir` in order onto `db`, up to `until_lsn` and/or
+/// The LSN stored under `key` in `db`, if any.
+async fn stored_lsn(db: &Db, key: &[u8]) -> Result<Option<u64>> {
+    Ok(db
+        .get(key.to_vec())
+        .await?
+        .filter(|v| v.len() == 8)
+        .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())))
+}
+
+/// Replay the segments in `dir` in order onto `db`, up to `until_lsn` and/or
 /// `until_ts`. Returns the number of records applied.
+///
+/// Starts after the last record `db` holds (see [`crate::BINLOG_LSN_KEY`]),
+/// which a backup of a server with a binlog records, and records how far it
+/// got the same way. Every record used to be applied from the first one on,
+/// and nothing recorded: a backup was rolled over its own history again, and
+/// a server started on the result with `--binlog` found the database at the
+/// backup's LSN and applied the rest of the binlog -- past the point the
+/// recovery stopped at, the bad statement it was stopping short of included.
+/// When it stops short of the binlog's end it marks the database so (see
+/// [`crate::BINLOG_STOP_KEY`]), and such a server refuses to start on this
+/// binlog instead of applying what was left out.
 pub async fn replay(
     dir: impl AsRef<Path>,
     db: &Db,
@@ -444,15 +475,28 @@ pub async fn replay(
     until_ts: Option<u64>,
 ) -> Result<u64> {
     let dirp = dir.as_ref().to_path_buf();
-    let db = db.clone();
+    let held = stored_lsn(db, crate::BINLOG_LSN_KEY).await?;
+    if let (Some(held), Some(until)) = (held, until_lsn) {
+        if held > until {
+            return Err(Error::Storage(format!(
+                "the database already holds the binlog up to LSN {held}, past LSN {until}; \
+                 replay onto an older backup"
+            )));
+        }
+    }
+    let target = db.clone();
     // Run the blocking file IO + apply on a blocking thread.
     // A segment at a time, applied in batches: the whole binlog used to be
     // read into memory first, then applied one commit -- one sync -- per
     // record.
-    tokio::task::spawn_blocking(move || -> Result<u64> {
+    let (applied, last, stopped) = tokio::task::spawn_blocking(move || {
         let seqs = list_seqs(&dirp)?;
         let mut applied = 0u64;
         let mut batch = Vec::with_capacity(REPLAY_BATCH);
+        // The LSN the database holds once the batch is applied, recorded with
+        // it; the next record must follow it.
+        let mut last = held;
+        let mut stopped = false;
         'segments: for (i, seq) in seqs.iter().enumerate() {
             let path = dirp.join(segment_name(*seq));
             let read = read_segment(&path)?;
@@ -465,27 +509,52 @@ pub async fn replay(
                 }
             }
             for rec in read.records {
+                if last.is_some_and(|l| rec.lsn <= l) {
+                    continue;
+                }
                 if until_lsn.is_some_and(|l| rec.lsn > l) || until_ts.is_some_and(|t| rec.ts_ms > t)
                 {
+                    stopped = true;
                     break 'segments;
                 }
+                // A record missing in between (segments purged past the
+                // backup, or one deleted from the middle) cannot be skipped:
+                // what follows it builds on it.
+                if let Some(l) = last.filter(|&l| rec.lsn != l + 1) {
+                    return Err(Error::Storage(format!(
+                        "the binlog has no records {}..{} between the database's LSN {l} and \
+                         its next record; replay onto an older backup",
+                        l + 1,
+                        rec.lsn - 1
+                    )));
+                }
+                last = Some(rec.lsn);
                 batch.push(crate::WriteOp::Plain {
                     puts: rec.puts,
                     deletes: rec.deletes,
                 });
                 applied += 1;
                 if batch.len() == REPLAY_BATCH {
-                    apply_batch(&db, std::mem::take(&mut batch))?;
+                    apply_batch(&target, std::mem::take(&mut batch), last)?;
                 }
             }
         }
         if !batch.is_empty() {
-            apply_batch(&db, batch)?;
+            apply_batch(&target, batch, last)?;
         }
-        Ok(applied)
+        Ok::<_, Error>((applied, last, stopped))
     })
     .await
-    .map_err(|e| Error::Storage(format!("replay task failed: {e}")))?
+    .map_err(|e| Error::Storage(format!("replay task failed: {e}")))??;
+    let stop = crate::BINLOG_STOP_KEY.to_vec();
+    if stopped {
+        let at = last.unwrap_or(0).to_le_bytes().to_vec();
+        let held = (crate::BINLOG_LSN_KEY.to_vec(), at.clone());
+        db.commit(vec![held, (stop, at)], vec![]).await?;
+    } else {
+        db.commit(vec![], vec![stop]).await?;
+    }
+    Ok(applied)
 }
 
 #[cfg(test)]
@@ -888,5 +957,154 @@ mod tests {
             restored.get(b"k3".to_vec()).await.unwrap(),
             Some(b"v".to_vec())
         );
+    }
+
+    /// The newest segment is the one being written to: a purge past it used
+    /// to delete it, and every later commit went into the deleted file.
+    #[test]
+    fn a_purge_never_deletes_the_segment_being_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut w = BinlogWriter::open(tmp.path(), true).unwrap();
+        w.segment_max = 1; // every group starts a new segment
+        for lsn in 1..=3 {
+            let puts = vec![kv(&format!("k{lsn}"), "v")];
+            w.append_group(&[(lsn, puts.as_slice(), &[])]).unwrap();
+        }
+        assert_eq!(purge(tmp.path(), "binlog.999999").unwrap(), 2);
+        let puts = vec![kv("k4", "v")];
+        w.append_group(&[(4, puts.as_slice(), &[])]).unwrap();
+        let lsns: Vec<u64> = read_since(tmp.path(), 0, u64::MAX)
+            .unwrap()
+            .iter()
+            .map(|r| r.lsn)
+            .collect();
+        assert_eq!(lsns, [3, 4]);
+    }
+
+    fn counter(v: u64) -> (Vec<u8>, Vec<u8>) {
+        (b"meta::wcount::t".to_vec(), v.to_le_bytes().to_vec())
+    }
+
+    /// Commit `writes` to `db`, each with the table's write counter.
+    async fn write(db: &Db, writes: &[(&str, &str)]) {
+        for (k, v) in writes {
+            db.commit(vec![kv(k, v), counter(0)], vec![]).await.unwrap();
+        }
+    }
+
+    async fn close(db: Db) {
+        let closed = db.close_waiter();
+        drop(db);
+        assert!(closed.wait(std::time::Duration::from_secs(5)));
+    }
+
+    /// Point-in-time recovery: a backup rolled forward to just before a bad
+    /// write. Replay applied every record from the first one, rolling the
+    /// backup over its own history again (moving its write counters on once
+    /// more each), and recorded nothing, so a server started on the result
+    /// with the binlog applied the rest of it -- the bad write included.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recovery_to_a_point_stays_at_that_point() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, log) = (tmp.path().join("d.edb"), tmp.path().join("log"));
+        let backup = tmp.path().join("backup.edb");
+        let db = Db::open_with_binlog(&data, Some(log.clone())).unwrap();
+        write(&db, &[("data::a", "1"), ("data::b", "2")]).await;
+        db.backup_to(backup.clone()).await.unwrap();
+        write(&db, &[("data::c", "3"), ("data::d", "4")]).await;
+        let wanted = db.get(b"meta::wcount::t".to_vec()).await.unwrap();
+        // The bad write, at LSN 5.
+        db.commit(vec![], vec![b"data::c".to_vec()]).await.unwrap();
+        close(db).await;
+
+        let restored = Db::open(&backup).unwrap();
+        assert_eq!(replay(&log, &restored, Some(4), None).await.unwrap(), 2);
+        assert_eq!(
+            restored.get(b"meta::wcount::t".to_vec()).await.unwrap(),
+            wanted,
+            "the backup's own records were applied again"
+        );
+        assert!(restored.get(b"data::c".to_vec()).await.unwrap().is_some());
+        // Past where it is: refused, not a silent no-op.
+        assert!(replay(&log, &restored, Some(3), None).await.is_err());
+        close(restored).await;
+        assert_eq!(binlog_lsn(&backup), Some(4));
+
+        // On the binlog it was recovered from: refused, not rolled on.
+        let Err(err) = Db::open_with_binlog(&backup, Some(log.clone())) else {
+            panic!("the server applied what the recovery left out");
+        };
+        assert!(err.to_string().contains("recovered"), "{err}");
+
+        // On a new binlog: as recovered, logging from there.
+        let fresh = tmp.path().join("fresh");
+        let db = Db::open_with_binlog(&backup, Some(fresh.clone())).unwrap();
+        assert!(db.get(b"data::c".to_vec()).await.unwrap().is_some());
+        assert_eq!(db.current_lsn(), 4);
+        db.commit(vec![kv("data::e", "5")], vec![]).await.unwrap();
+        close(db).await;
+        assert_eq!(read_since(&fresh, 0, u64::MAX).unwrap()[0].lsn, 5);
+        // And after a crash between a binlog write and its commit, recovery
+        // applies the binlog again: the recovery's mark is gone.
+        let puts = vec![kv("data::f", "6")];
+        BinlogWriter::open(&fresh, true)
+            .unwrap()
+            .append_group(&[(6, puts.as_slice(), &[])])
+            .unwrap();
+        let db = Db::open_with_binlog(&backup, Some(fresh)).unwrap();
+        assert!(db.get(b"data::f".to_vec()).await.unwrap().is_some());
+        close(db).await;
+
+        // Replayed to the binlog's end, the database is the binlog's again.
+        let whole = tmp.path().join("whole.edb");
+        let db = Db::open(&whole).unwrap();
+        assert_eq!(replay(&log, &db, None, None).await.unwrap(), 5);
+        close(db).await;
+        let db = Db::open_with_binlog(&whole, Some(log)).unwrap();
+        assert!(db.get(b"data::c".to_vec()).await.unwrap().is_none());
+        assert_eq!(db.current_lsn(), 5);
+        close(db).await;
+    }
+
+    /// A binlog that no longer holds the records right after the database's
+    /// -- purged past an older backup -- had its later records applied over
+    /// the gap, at open and by replay. Both refuse now.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_binlog_with_a_gap_after_the_database_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (data, log) = (tmp.path().join("d.edb"), tmp.path().join("log"));
+        let backup = tmp.path().join("backup.edb");
+        let db = Db::open_with_binlog(&data, Some(log.clone())).unwrap();
+        write(&db, &[("data::a", "1")]).await;
+        db.backup_to(backup.clone()).await.unwrap();
+        close(db).await;
+        session(&data, &log, &[("data::b", "2")]).await;
+        session(&data, &log, &[("data::c", "3")]).await;
+        // The segment with LSN 2.
+        let seqs = list_seqs(&log).unwrap();
+        let with_2 = seqs
+            .iter()
+            .find(|&&seq| {
+                read_segment(&log.join(segment_name(seq)))
+                    .unwrap()
+                    .records
+                    .iter()
+                    .any(|r| r.lsn == 2)
+            })
+            .unwrap();
+        std::fs::remove_file(log.join(segment_name(*with_2))).unwrap();
+
+        let copy = tmp.path().join("copy.edb");
+        std::fs::copy(&backup, &copy).unwrap();
+        let restored = Db::open(&copy).unwrap();
+        let err = replay(&log, &restored, None, None).await.unwrap_err();
+        assert!(err.to_string().contains("no records 2..2"), "{err}");
+        assert!(restored.get(b"data::c".to_vec()).await.unwrap().is_none());
+        close(restored).await;
+
+        let Err(err) = Db::open_with_binlog(&backup, Some(log)) else {
+            panic!("records were applied over a gap");
+        };
+        assert!(err.to_string().contains("no record at LSN 2"), "{err}");
     }
 }
