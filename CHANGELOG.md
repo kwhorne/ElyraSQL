@@ -37,12 +37,29 @@ All notable changes to ElyraSQL are documented here. The format is based on
   deleted. It deleted nothing, but the table's id allocator was reloaded
   from the stored counter, behind ids already handed out to inserts not yet
   committed, which could then be handed out again.
+- A Raft follower that is behind is sent its entries about 1 MiB per
+  `AppendEntries` (`ELYRASQL_RAFT_APPEND_MAX_BYTES`, and at most 8192
+  entries), round after round without waiting for a heartbeat. It was sent
+  everything it lacked in one message -- up to 128 MiB after a restart --
+  which could not arrive within the 500 ms deadline, so it was sent again
+  each round and the follower did not catch up until the leader had
+  compacted past it and sent it the whole database.
+- Each record of a node's Raft log file is followed by a CRC32 of it. A
+  record damaged on disk, its framing intact, was read and applied; now the
+  log ends there, as at a write a crash cut short. The checksums are
+  records an earlier release skips, so a node can still be moved back; a log
+  from an earlier release opens as before and gets them at its next write.
 - In a cluster, a transaction that wrote nothing -- `SERIALIZABLE`, or with
   rows locked by `FOR SHARE`/`FOR UPDATE` -- commits on a follower. Its
   reads were checked through the Raft log, which a follower may not write
   to, so its `COMMIT` failed ("not the leader"); they are checked on the
   node, against what it has applied, and a leader no longer writes a log
   entry for it.
+- `elyrasql cluster` takes `--user`/`--password` and `--auth
+  USER:PASS:ROLE`, as `serve` and `replica` do. It took none, so a node
+  accepted any login as `Admin` until an account was made with `CREATE
+  USER`, and one listening off loopback refused to start, naming options it
+  did not have.
 
 ## [1.13.31] - 2026-12-19
 

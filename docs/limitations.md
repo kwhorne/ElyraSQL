@@ -540,7 +540,15 @@ judge fit before deploying.
   node discards applied entries beyond the last `ELYRASQL_RAFT_LOG_KEEP_ENTRIES`
   (or `ELYRASQL_RAFT_LOG_KEEP_BYTES`), keeping only the boundary term for the
   consistency check -- the applied database is the snapshot. A member that is
-  down does not hold compaction back: it is sent a snapshot when it returns. The older `primary`/`replica` mode remains asynchronous
+  down does not hold compaction back: it is sent a snapshot when it returns.
+  A follower that is behind is sent its entries at most about
+  `ELYRASQL_RAFT_APPEND_MAX_BYTES` (1 MiB) per `AppendEntries`, round after
+  round, so each arrives within the exchange's deadline. Each record of the
+  `<data>.raftlog` file is followed by a CRC32 of it: a record damaged on disk
+  ends the log there, as a write cut short by a crash does, and is not
+  applied. A log written by an earlier release opens as before and gets its
+  checksums at its next write; an earlier release reads a log with them,
+  skipping them. The older `primary`/`replica` mode remains asynchronous
   (semi-sync/quorum barrier).
 
 ## Wire protocol
