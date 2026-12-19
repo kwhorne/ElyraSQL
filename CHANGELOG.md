@@ -8,6 +8,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **The handshake carries the connection's id.** Every client was told it
+  was connection 8 (`mysql_thread_id()`), whatever `CONNECTION_ID()` said, so
+  a client that killed its own query by that id killed another connection's,
+  or none.
+- **`SHOW PROCESSLIST` and `SHOW STATUS` among several statements** answer as
+  they do alone. They listed only the engine's own session, as process 1, and
+  its counters.
 - **Cluster: the commit quorum is over the members.** It was over the
   followers that had answered, so right after `AddPeer` a majority of the
   old members committed (two of five), and a removed member kept counting.
