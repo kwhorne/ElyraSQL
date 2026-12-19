@@ -1,6 +1,7 @@
 //! Logins with `caching_sha2_password` (`ELYRASQL_AUTH_PLUGIN`). The plugin is
 //! read once per process, so these tests have a binary of their own.
 
+#[allow(dead_code)]
 mod common;
 
 use common::TestServer;
