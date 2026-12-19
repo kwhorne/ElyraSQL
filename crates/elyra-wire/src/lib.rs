@@ -313,7 +313,9 @@ pub trait AsyncMysqlShim<W: Send> {
     }
 
     /// `COM_DEBUG`: whether the user may ask for it -- MySQL's `SUPER`.
-    fn may_debug(&self) -> bool {
+    /// Asynchronous, so an implementor can look the account's privileges up
+    /// when the command arrives.
+    async fn may_debug(&self) -> bool {
         true
     }
 
@@ -1275,7 +1277,7 @@ where
                             self.writer.end_packet().await?;
                         }
                         Command::Debug => {
-                            if self.shim.may_debug() {
+                            if self.shim.may_debug().await {
                                 writers::write_eof_reply(
                                     &mut self.writer,
                                     self.client_capabilities,

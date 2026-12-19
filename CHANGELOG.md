@@ -8,6 +8,33 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **A role's privileges count everywhere.** Statements the engine handles as
+  text -- `CREATE PROCEDURE`/`TRIGGER`, `RENAME TABLE`, `GRANT`, `BACKUP`,
+  `LOCK TABLES`, table options, `DROP INDEX`, partitions, `LOAD DATA` and the
+  rest -- and the server's own checks for the administrator-reserved
+  connection slot, `COM_DEBUG` and the full process list read the account's
+  own tier alone, so a user who was an administrator through `GRANT role TO
+  user` could `CREATE TABLE` but not `CREATE PROCEDURE`. Roles are read fresh
+  on each check, so one revoked applies to the next statement.
+- **A replica or cluster follower accepts no writes from a stored account.**
+  The server caps every connection there at read, but the engine raised it
+  again by the account's grants: an account granted `INSERT` (its own, or a
+  role's) wrote to a replica rows its primary never had.
+- **A stale materialized view can be read by anyone allowed to read it.**
+  The auto-refresh ran with the reader's privilege, and its `DROP TABLE`
+  needs ADMIN: every `SELECT` on a stale view by anyone else -- a reader, a
+  writer, `elyrasql mcp`, any connection on a replica or follower -- failed.
+  It now runs with the server's own authority after the reader's right to
+  the view is checked; a replica, a follower and a read-only transaction read
+  the view as last refreshed.
+- **`elyrasql mcp`: one statement per call, and nothing that outlives it.**
+  `SELECT 1; DELETE FROM t` ran both statements and answered with the first
+  one's result; it is refused now and none of it runs. `query` runs only reads
+  and row changes: `SET`, `USE`, transactions, locks, `CALL` and every schema
+  statement are refused, so an agent can no longer turn off foreign key checks
+  for the session or, with `--allow-writes`, drop a partition. A request line
+  over 4 MiB is answered with a JSON-RPC error instead of being read into
+  memory without bound.
 - **Cluster: the commit quorum is over the members.** It was over the
   followers that had answered, so right after `AddPeer` a majority of the
   old members committed (two of five), and a removed member kept counting.

@@ -64,6 +64,32 @@ An agent that can be talked into deleting rows should not also be able to drop
 the table they were in, or grant itself more. Schema changes and user management
 require `Admin`, which this subcommand never takes.
 
+## One statement, and nothing that outlives it
+
+`query` runs exactly one statement, and only a read or a row change:
+
+| Runs | Refused |
+|------|---------|
+| `SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN` | `SET` (any variable), `USE` |
+| `INSERT`, `UPDATE`, `DELETE`, `REPLACE` (with `--allow-writes`) | `START TRANSACTION`, `BEGIN`, `COMMIT`, `ROLLBACK`, `LOCK TABLES` |
+| | `CALL`, `PREPARE` / `EXECUTE` |
+| | every `CREATE`, `ALTER`, `DROP`, `RENAME`, `TRUNCATE`, `GRANT` — `ALTER TABLE ... DROP PARTITION` and materialized views too |
+
+Every call the agent makes shares one session, so a `SET foreign_key_checks =
+0`, a `USE`, an open transaction or a table lock would quietly change what
+every later call does. And a few schema statements — dropping a partition, a
+materialized view — need only `Write`, which `--allow-writes` grants. Both are
+refused before anything runs:
+
+```
+refused: the query tool runs reads (SELECT, SHOW, DESCRIBE, EXPLAIN) and row
+changes (INSERT, UPDATE, DELETE, REPLACE) only; ...
+```
+
+Several statements in one call (`SELECT 1; DELETE FROM t`) are refused, and
+none of them runs; a trailing `;` is fine. The privilege check is still what
+refuses a write without `--allow-writes`.
+
 !!! warning "It is still a live database"
     `--allow-writes` gives a language model write access to real data. Point it
     at a copy, or take a backup first — `elyrasql backup --data app.edb --out
@@ -95,8 +121,11 @@ the engine's message, so the model can read what went wrong and try again:
 catalog error: no such table: authorz
 ```
 
-Only protocol-level mistakes — an unknown method, malformed JSON — return
-JSON-RPC errors, because those are the client's to fix rather than the model's.
+Only protocol-level mistakes — an unknown method, malformed JSON, a request
+line over 4 MiB — return JSON-RPC errors, because those are the client's to fix
+rather than the model's. An oversized line is read to its end and dropped
+(`-32600`, `request too large`), never held whole, and the next line is served
+as usual.
 
 ## Logging
 

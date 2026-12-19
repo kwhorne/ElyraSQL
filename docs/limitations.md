@@ -42,7 +42,10 @@ judge fit before deploying.
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base
   table has changed since the last refresh (detected via per-table write
-  counters); this is a full recompute, not incremental delta maintenance.
+  counters); this is a full recompute, not incremental delta maintenance. The
+  refresh runs with the server's own authority, whoever's query found the view
+  stale, so any account that may read the view reads it current. A read-only
+  transaction, a replica and a cluster follower read it as last refreshed.
 - **Named windows** are supported: `... OVER w ... WINDOW w AS (PARTITION BY ...
   ORDER BY ...)`, including `OVER (w ...)` inheriting a named window.
 - Numeric value-offset `RANGE` frames and peer-offset `GROUPS` frames are
@@ -420,7 +423,10 @@ judge fit before deploying.
   privileges.)
   **Roles** are supported: `CREATE ROLE` / `DROP ROLE`, `GRANT <role> TO <user>`
   / `REVOKE <role> FROM <user>`; a user inherits the global and per-table grants
-  of every role granted to them. `GRANT ... ON db.*` is accepted and maps to a
+  of every role granted to them, in every statement and for the
+  administrator-only connection slot and `COM_DEBUG`. Every granted role is
+  active at once, as with MySQL's `activate_all_roles_on_login = ON`: `SET
+  ROLE` and default roles are not supported. `GRANT ... ON db.*` is accepted and maps to a
   global grant (single default database).
   **Per-column** SELECT grants are
   enforced (`GRANT SELECT(col, ...) ON t TO u`): a column-restricted user may

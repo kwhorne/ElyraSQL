@@ -288,6 +288,20 @@ impl ElyraShim {
         self.user.lock().unwrap().clone()
     }
 
+    /// Whether the authenticated account is an administrator: its own tier
+    /// or one a role granted to it gives it (the tier stored at login is its
+    /// own alone). Asked fresh, so a role granted or revoked since login
+    /// counts. Not capped on a read-only node: this is who the account is,
+    /// not what it may write -- an operator must still get in to a replica.
+    async fn is_admin(&self) -> bool {
+        let own = *self.privilege.lock().unwrap_or_else(|e| e.into_inner());
+        let user = self.user();
+        self.engine
+            .account_privilege(own, &user, &self.session)
+            .await
+            .is_ok_and(|p| p == elyra_core::Privilege::Admin)
+    }
+
     fn privilege(&self) -> elyra_core::Privilege {
         if self.read_only.load(std::sync::atomic::Ordering::Relaxed) {
             return elyra_core::Privilege::Read;
@@ -354,7 +368,7 @@ impl ElyraShim {
 
     /// Intercept the observability queries (`SHOW STATUS` / `SHOW PROCESSLIST`)
     /// and return their column names and rows, if this is one.
-    fn observ_result(&self, query: &str) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
+    async fn observ_result(&self, query: &str) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
         let t = query.trim().trim_end_matches(';').trim();
         if t.len() > 96 {
             return None;
@@ -362,16 +376,12 @@ impl ElyraShim {
         let lower = t.to_ascii_lowercase();
         let l = lower.as_str();
         if l == "show processlist" || l == "show full processlist" {
-            let privilege = self.privilege();
+            let admin = self.is_admin().await;
             return Some((
                 vec![
                     "Id", "User", "Host", "db", "Command", "Time", "State", "Info",
                 ],
-                self.procs.rows_for(
-                    self.conn_id,
-                    &self.user(),
-                    privilege == elyra_core::Privilege::Admin,
-                ),
+                self.procs.rows_for(self.conn_id, &self.user(), admin),
             ));
         }
         if l.starts_with("show status")
@@ -643,8 +653,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         if !self.on_reserved_slot {
             return None;
         }
-        let privilege = *self.privilege.lock().unwrap_or_else(|e| e.into_inner());
-        if privilege == elyra_core::Privilege::Admin {
+        if self.is_admin().await {
             return None;
         }
         Some((
@@ -895,8 +904,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     }
 
     /// `COM_DEBUG` needs MySQL's `SUPER`: an administrator here.
-    fn may_debug(&self) -> bool {
-        *self.privilege.lock().unwrap() == elyra_core::Privilege::Admin
+    async fn may_debug(&self) -> bool {
+        self.is_admin().await
     }
 
     async fn on_init<'a>(
@@ -956,7 +965,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             }
             return self.on_statements(&statements, results).await;
         }
-        if let Some((cols, rows)) = self.observ_result(query) {
+        if let Some((cols, rows)) = self.observ_result(query).await {
             return write_string_rows(results, &cols, rows, session_status(&self.session)).await;
         }
         let res = self.run_text(query, results.client_found_rows()).await;
@@ -1686,7 +1695,10 @@ pub async fn serve_on(
         .unwrap_or_else(|_| config.listen.clone());
     info!(addr = %addr, tls = tls_enabled, "ElyraSQL accepting MySQL-protocol connections");
 
-    let engine = Arc::new(engine);
+    // The engine learns when this node serves reads only, so that no grant
+    // lifts a connection past the server's cap and no read refreshes a stale
+    // materialized view there.
+    let engine = Arc::new(engine.with_node_read_only(config.read_only.clone()));
     let auth = config.auth;
     let tls = config.tls;
     let metrics = Arc::new(Metrics::new(config.slow_query_ms));

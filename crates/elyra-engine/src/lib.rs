@@ -151,6 +151,9 @@ pub struct Engine {
     retry_gates: RetryGates,
     /// Text queries' plans, by shape (see `plancache`).
     plans: std::sync::Arc<plancache::PlanCache>,
+    /// Set while this node only serves reads -- a replica, or a cluster node
+    /// that is not the leader (see [`Engine::with_node_read_only`]).
+    node_read_only: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// One queue per table for autocommit statements re-run after losing a write
@@ -167,7 +170,67 @@ impl Engine {
             locks: std::sync::Arc::new(lockmgr::LockManager::new()),
             retry_gates: RetryGates::default(),
             plans: std::sync::Arc::new(plancache::PlanCache::new()),
+            node_read_only: None,
         }
+    }
+
+    /// Tell the engine when its node serves reads only: the flag a server
+    /// holds for a replica, or for a cluster node while it is not the leader.
+    /// The server already caps every connection at `Read` there; with the
+    /// flag, the engine also never raises a connection past that by its
+    /// account's grants or roles, and does not refresh a stale materialized
+    /// view (a write) but reads it as last refreshed.
+    pub fn with_node_read_only(
+        mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.node_read_only = Some(flag);
+        self
+    }
+
+    fn node_read_only(&self) -> bool {
+        self.node_read_only
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The privilege tier `user` holds now: `privilege` -- the connection's
+    /// own, its account's or the tier it was configured with at startup --
+    /// raised by every role granted to the account. Roles are read fresh, so
+    /// one granted or revoked applies to the next statement. (Every granted
+    /// role counts: there is no `SET ROLE`, so all of them are active, as with
+    /// MySQL's `activate_all_roles_on_login`.)
+    ///
+    /// This is who the account is. The server asks it for what only an
+    /// administrator may do outside any statement -- the reserved connection
+    /// slot, `COM_DEBUG`, every session in the process list -- and so does not
+    /// cap it on a read-only node: an operator must still get in to a replica.
+    pub async fn account_privilege(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        if privilege >= Privilege::Admin || user.is_empty() {
+            return Ok(privilege);
+        }
+        Ok(privilege.max(users::effective_global(sess, user).await?))
+    }
+
+    /// What a statement is checked against: [`Engine::account_privilege`],
+    /// except on a read-only node, where it stays what the server gave the
+    /// connection (`Read`). Raised there, an account granted writes -- its
+    /// own or through a role -- wrote to a replica what its primary never had.
+    async fn statement_privilege(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        if self.node_read_only() {
+            return Ok(privilege);
+        }
+        self.account_privilege(privilege, user, sess).await
     }
 
     /// Queue behind the other statements re-running on the tables `stmt` writes.
@@ -1445,7 +1508,10 @@ impl Engine {
         // rejects; see `tableopts`. The other specifications run as usual.
         if head.starts_with("alter table") {
             if let Some(alter) = tableopts::alter_table(trimmed) {
-                require_privilege(privilege, PrivilegedAction::AlterTable)?;
+                require_privilege(
+                    self.statement_privilege(privilege, user, sess).await?,
+                    PrivilegedAction::AlterTable,
+                )?;
                 let table =
                     exec::stored_table_ident(sess, &mysql_table_name_fragment(&alter.table)?)?;
                 // As for any ALTER, the table must exist (1146).
@@ -1528,7 +1594,10 @@ impl Engine {
         // ALTER TABLE ... RENAME INDEX as a malformed column rename. Handle
         // those narrow MySQL forms before the generic frontend.
         if let Some(rename) = parse_mysql_rename(trimmed) {
-            require_privilege(privilege, PrivilegedAction::Rename)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::Rename,
+            )?;
             let result = match rename {
                 MysqlRename::Table { old, new } => {
                     // RENAME TABLE names tables in the database, never a
@@ -1553,7 +1622,10 @@ impl Engine {
         // KEY forms. Parse these narrow DDL statements before the generic
         // frontend so schema tools can remove indexes and keys.
         if let Some(drop) = parse_mysql_drop(trimmed) {
-            require_privilege(privilege, PrivilegedAction::AlterTable)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::AlterTable,
+            )?;
             let table = exec::stored_table_ident(sess, &drop.table)?;
             let result = match drop.kind {
                 MysqlDropKind::Index => exec::drop_index(sess, &table, &drop.name).await?,
@@ -1568,7 +1640,10 @@ impl Engine {
         // BACKUP [DATABASE] TO '<path>' — hot, consistent copy of the whole
         // database to a new file. Not standard SQL, so handled here.
         if head.starts_with("backup") {
-            require_privilege(privilege, PrivilegedAction::Backup)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::Backup,
+            )?;
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
             let path = toks
                 .iter()
@@ -1586,7 +1661,10 @@ impl Engine {
 
         // CREATE FULLTEXT INDEX (not reliably parsed by the frontend).
         if head.starts_with("create fulltext index") {
-            require_privilege(privilege, PrivilegedAction::CreateFulltextIndex)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::CreateFulltextIndex,
+            )?;
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
             let name = toks
                 .iter()
@@ -1654,7 +1732,10 @@ impl Engine {
                 None
             };
             if let Some((kw, drop_meta)) = op {
-                require_privilege(privilege, PrivilegedAction::AlterPartition)?;
+                require_privilege(
+                    self.statement_privilege(privilege, user, sess).await?,
+                    PrivilegedAction::AlterPartition,
+                )?;
                 let (table, pname) = mysql_alter_partition_target(trimmed, kw)?;
                 let table = exec::stored_table_ident(sess, &table)?;
                 let spec = catalog::load_partspec(sess, &table).await?.ok_or_else(|| {
@@ -1687,14 +1768,20 @@ impl Engine {
             || head.starts_with("refresh materialized")
             || head.starts_with("drop materialized")
         {
-            require_privilege(privilege, PrivilegedAction::MaterializedViews)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::MaterializedViews,
+            )?;
             return self.materialized_view(trimmed, privilege, user, sess).await;
         }
 
         // LOAD DATA INFILE '<server-side path>' INTO TABLE t ... — reads a file on
         // the server and bulk-inserts it (requires ADMIN, like MySQL's FILE priv).
         if head.starts_with("load data") {
-            require_privilege(privilege, PrivilegedAction::LoadDataInfile)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::LoadDataInfile,
+            )?;
             let mut spec = exec::parse_load_data(trimmed)?;
             let table = mysql_load_data_table(trimmed)?;
             spec.table = exec::stored_table_ident(sess, &table)?;
@@ -1736,10 +1823,16 @@ impl Engine {
             if let Some(flush) = mysql_flush(trimmed) {
                 match flush? {
                     MysqlFlush::Tables => {
-                        require_privilege(privilege, PrivilegedAction::LockTables)?;
+                        require_privilege(
+                            self.statement_privilege(privilege, user, sess).await?,
+                            PrivilegedAction::LockTables,
+                        )?;
                     }
                     MysqlFlush::TablesWithReadLock => {
-                        require_privilege(privilege, PrivilegedAction::LockTables)?;
+                        require_privilege(
+                            self.statement_privilege(privilege, user, sess).await?,
+                            PrivilegedAction::LockTables,
+                        )?;
                         let tables = catalog::list_tables(sess)
                             .await?
                             .into_iter()
@@ -1749,7 +1842,7 @@ impl Engine {
                     }
                     MysqlFlush::Privileges => {
                         require_privilege(
-                            privilege,
+                            self.statement_privilege(privilege, user, sess).await?,
                             PrivilegedAction::Statement(Privilege::Admin),
                         )?;
                     }
@@ -1771,7 +1864,10 @@ impl Engine {
         // Pessimistic table locking (LOCK TABLES / UNLOCK TABLES) — not parsed by
         // the SQL frontend.
         if head.starts_with("lock tables") || head.starts_with("lock table ") {
-            require_privilege(privilege, PrivilegedAction::LockTables)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::LockTables,
+            )?;
             // Resolve every qualifier before taking the first lock. Otherwise a
             // later invalid database leaves the earlier locks held even though
             // the statement itself was rejected.
@@ -1810,7 +1906,10 @@ impl Engine {
 
         // Triggers (MySQL CREATE/DROP TRIGGER, not parsed by the frontend).
         if head.starts_with("create trigger") || head.starts_with("create or replace trigger") {
-            require_privilege(privilege, PrivilegedAction::CreateTrigger)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::CreateTrigger,
+            )?;
             let mut t = parse_create_trigger(trimmed)?;
             let trigger = mysql_named_object(trimmed, "trigger")?;
             t.name = exec::object_ident(sess, &trigger)?;
@@ -1837,7 +1936,10 @@ impl Engine {
             return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("drop trigger") {
-            require_privilege(privilege, PrivilegedAction::DropTrigger)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::DropTrigger,
+            )?;
             let trigger = mysql_named_object(trimmed, "trigger")?;
             let name = exec::object_ident(sess, &trigger)?;
             match catalog::find_trigger(sess, &name).await? {
@@ -1866,7 +1968,10 @@ impl Engine {
             return Ok(vec![exec::show_binary_logs(sess).await?]);
         }
         if head.starts_with("purge binary") || head.starts_with("purge master") {
-            require_privilege(privilege, PrivilegedAction::PurgeBinaryLogs)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::PurgeBinaryLogs,
+            )?;
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
             let to = toks
                 .iter()
@@ -1880,7 +1985,10 @@ impl Engine {
         // Stored procedures (CREATE/DROP PROCEDURE, CALL): the MySQL BEGIN..END
         // body is not parsed by the SQL frontend, so handle it here.
         if head.starts_with("create procedure") || head.starts_with("create or replace procedure") {
-            require_privilege(privilege, PrivilegedAction::CreateProcedure)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::CreateProcedure,
+            )?;
             let (_, def, definition) = parse_create_procedure(trimmed)?;
             // Parse the body now, not first at CALL. A body that cannot be
             // parsed should fail for the person who wrote it, with the statement
@@ -1907,7 +2015,10 @@ impl Engine {
             return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("drop procedure") {
-            require_privilege(privilege, PrivilegedAction::DropProcedure)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::DropProcedure,
+            )?;
             let procedure = mysql_named_object(trimmed, "procedure")?;
             let name = exec::object_ident(sess, &procedure)?;
             // A missing procedure is MySQL's 1305 unless `IF EXISTS`; it used to
@@ -1932,7 +2043,10 @@ impl Engine {
         // EXISTS`, which mysqldump writes before every function, has nothing to
         // do, and the plain form fails as MySQL's does for a missing one.
         if head.starts_with("drop function") {
-            require_privilege(privilege, PrivilegedAction::DropProcedure)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::DropProcedure,
+            )?;
             let function = mysql_named_object(trimmed, "function")?;
             let name = exec::object_ident(sess, &function)?;
             if drop_if_exists(trimmed) {
@@ -2023,12 +2137,14 @@ impl Engine {
         // User management (CREATE USER / GRANT / REVOKE / ...): parsed and
         // executed here, not by the SQL frontend.
         if users::is_user_stmt(trimmed) {
-            return Ok(vec![users::execute(sql, sess, privilege).await?]);
+            let granted = self.statement_privilege(privilege, user, sess).await?;
+            return Ok(vec![users::execute(sql, sess, granted).await?]);
         }
 
         // Embedding-index DDL: also parsed here, for the same reason.
         if embedix::is_embedding_stmt(trimmed) {
-            return Ok(vec![embedix::execute(sql, sess, privilege).await?]);
+            let granted = self.statement_privilege(privilege, user, sess).await?;
+            return Ok(vec![embedix::execute(sql, sess, granted).await?]);
         }
 
         if let Some(r) = self.intercept_session(sql, sess) {
@@ -2659,8 +2775,6 @@ impl Engine {
                 let outcome = Box::pin(self.run_statement_attempt(
                     stmt,
                     sess,
-                    privilege,
-                    user,
                     need,
                     update_modifiers.as_ref(),
                     dml_limit,
@@ -2703,8 +2817,6 @@ impl Engine {
         &self,
         stmt: Box<Statement>,
         sess: &Session,
-        privilege: Privilege,
-        user: &str,
         need: Privilege,
         update_modifiers: Option<&UpdateModifiers>,
         dml_limit: Option<usize>,
@@ -2718,8 +2830,12 @@ impl Engine {
         // Autocommit uses a temporary transaction; an explicit transaction
         // uses a private checkpoint outside the client's savepoint namespace.
         // Refreshing a stale materialized view is a write; a read-only
-        // transaction reads it as last refreshed.
-        let stale_matviews = if !sess.read_only_now() && catalog::matviews_exist(sess).await {
+        // transaction, and a read-only node (a replica, a cluster follower),
+        // read it as last refreshed.
+        let stale_matviews = if !sess.read_only_now()
+            && !self.node_read_only()
+            && catalog::matviews_exist(sess).await
+        {
             match self.stale_matviews(&stmt, sess).await {
                 Ok(views) => views,
                 Err(error) => {
@@ -2753,8 +2869,16 @@ impl Engine {
         let own_transaction = refresh_transaction || statement_transaction;
 
         let statement_result: Result<QueryResult> = async {
+            // The refresh is the server's upkeep, not the reader's statement:
+            // it runs with internal authority, whoever's query found the view
+            // stale. With the reader's own privilege its DROP TABLE and CREATE
+            // TABLE ... AS needed ADMIN, so every other reader's SELECT failed.
+            // It shows the reader nothing new: the view's rows are what its
+            // definition selects, refreshed or not, and the reader's right to
+            // read the view was checked before this statement got here.
             for table in &stale_matviews {
-                self.refresh_matview(table, privilege, user, sess).await?;
+                self.refresh_matview(table, Privilege::Admin, "", sess)
+                    .await?;
             }
 
             // Pessimistic locking, skipped entirely while no session holds
@@ -2822,12 +2946,13 @@ impl Engine {
         if global >= need {
             return Ok(global);
         }
+        // A read-only node grants nothing past what the server gave the
+        // connection (see `statement_privilege`), per table neither.
+        if self.node_read_only() {
+            return Ok(global);
+        }
         // Raise the connection's baseline by any roles granted to the user.
-        let global = if user.is_empty() {
-            global
-        } else {
-            global.max(users::effective_global(sess, user).await?)
-        };
+        let global = self.account_privilege(global, user, sess).await?;
         if need <= Privilege::Read {
             return Ok(global.max(Privilege::Read));
         }
@@ -13259,5 +13384,191 @@ mod recursive_cte_tests {
         // Within the budget, the same shape runs.
         let small = boom.replace("b.n < 31", "b.n < 12");
         assert_eq!(rows(&e, &s, &small).await, ["4095"]);
+    }
+}
+
+#[cfg(test)]
+mod granted_role_tests {
+    use super::*;
+
+    async fn admin(e: &Engine, s: &Session, sql: &str) {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}\n  -> {error}"));
+    }
+
+    /// The first column of every row, as text.
+    async fn column(e: &Engine, s: &Session, user: &str, sql: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for result in e
+            .execute_as(sql, Privilege::Read, user, s)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}\n  -> {error}"))
+        {
+            if let QueryResult::Rows(mut rows) = result {
+                loop {
+                    let batch = rows.next_batch(64).await.unwrap();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    out.extend(
+                        batch
+                            .iter()
+                            .map(|row| row[0].to_wire_string().unwrap_or_default()),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// `bob` has no privilege of his own and everything through the role
+    /// `adm`; `rd` may read every table.
+    async fn accounts() -> (Engine, Session) {
+        let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let s = e.session();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO t VALUES (1, 1)",
+            "CREATE USER bob IDENTIFIED BY 'bob-secret1'",
+            "CREATE ROLE adm",
+            "GRANT ALL PRIVILEGES ON *.* TO adm",
+            "GRANT adm TO bob",
+            "CREATE USER rd IDENTIFIED BY 'rd-secret1'",
+            "GRANT SELECT ON *.* TO rd",
+        ] {
+            admin(&e, &s, sql).await;
+        }
+        (e, s)
+    }
+
+    /// Statements the engine handles as text were checked against the
+    /// connection's own tier alone, so a user who is an administrator through
+    /// a role could CREATE TABLE (parsed, roles counted) but not CREATE
+    /// PROCEDURE, CREATE TRIGGER, RENAME TABLE, GRANT, table options or LOCK
+    /// TABLES. Revoking the role takes them away again.
+    #[tokio::test]
+    async fn text_statements_count_the_roles_granted() {
+        let (e, s) = accounts().await;
+        let bob = e.session();
+        let statements = [
+            "CREATE PROCEDURE p_role() BEGIN SELECT 1; END",
+            "CREATE TRIGGER t_role BEFORE INSERT ON t FOR EACH ROW SET NEW.v = NEW.v",
+            "CREATE TABLE r1 (id INT PRIMARY KEY)",
+            "RENAME TABLE r1 TO r2",
+            "ALTER TABLE r2 COMMENT = 'renamed'",
+            "GRANT SELECT ON r2 TO rd",
+            "LOCK TABLES r2 WRITE",
+            "UNLOCK TABLES",
+            "DROP TRIGGER t_role",
+            "DROP PROCEDURE p_role",
+        ];
+        for sql in statements {
+            e.execute_as(sql, Privilege::Read, "bob", &bob)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}\n  -> {error}"));
+        }
+
+        admin(&e, &s, "REVOKE adm FROM bob").await;
+        for sql in [
+            "CREATE PROCEDURE p_role() BEGIN SELECT 1; END",
+            "RENAME TABLE r2 TO r3",
+            "GRANT SELECT ON t TO rd",
+            "LOCK TABLES r2 WRITE",
+        ] {
+            let error = e
+                .execute_as(sql, Privilege::Read, "bob", &bob)
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                error.to_string().contains("access denied"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    /// A replica or a cluster follower caps every connection at `Read`, and
+    /// nothing the account was granted -- its own privileges or a role's --
+    /// lifts it past that: a stored account with INSERT wrote to a replica
+    /// what its primary never had.
+    #[tokio::test]
+    async fn a_read_only_node_raises_no_connection_past_read() {
+        let (e, s) = accounts().await;
+        admin(&e, &s, "CREATE USER wr IDENTIFIED BY 'wr-secret1'").await;
+        admin(&e, &s, "GRANT SELECT, INSERT ON *.* TO wr").await;
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let e = e.with_node_read_only(flag.clone());
+        let c = e.session();
+        for (user, sql) in [
+            ("wr", "INSERT INTO t VALUES (2, 2)"),
+            ("bob", "INSERT INTO t VALUES (2, 2)"),
+            ("bob", "CREATE TABLE r1 (id INT PRIMARY KEY)"),
+            ("bob", "CREATE PROCEDURE p_ro() BEGIN SELECT 1; END"),
+            ("bob", "GRANT SELECT ON t TO wr"),
+        ] {
+            let error = e
+                .execute_as(sql, Privilege::Read, user, &c)
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                error.to_string().contains("access denied"),
+                "{sql}: {error}"
+            );
+        }
+        assert_eq!(column(&e, &c, "wr", "SELECT COUNT(*) FROM t").await, ["1"]);
+
+        // The leader again: the same statement is allowed.
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        e.execute_as("INSERT INTO t VALUES (2, 2)", Privilege::Read, "wr", &c)
+            .await
+            .unwrap();
+    }
+
+    /// Reading a stale materialized view refreshed it with the reader's own
+    /// privilege, and its DROP TABLE needs ADMIN: every SELECT on it by anyone
+    /// else failed. The refresh is internal now; a read-only node, which may
+    /// not write, reads the view as last refreshed.
+    #[tokio::test]
+    async fn any_reader_of_a_stale_materialized_view_gets_rows() {
+        let (e, s) = accounts().await;
+        admin(
+            &e,
+            &s,
+            "CREATE MATERIALIZED VIEW mv AS SELECT COUNT(*) AS n FROM t",
+        )
+        .await;
+        admin(&e, &s, "INSERT INTO t VALUES (2, 2)").await;
+
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let e = e.with_node_read_only(flag.clone());
+        let reader = e.session();
+        // A read-only node: the last refresh, and the view stays stale.
+        assert_eq!(column(&e, &reader, "rd", "SELECT n FROM mv").await, ["1"]);
+        assert_eq!(column(&e, &reader, "rd", "SELECT n FROM mv").await, ["1"]);
+
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(column(&e, &reader, "rd", "SELECT n FROM mv").await, ["2"]);
+        // So does a session with no account (`elyrasql mcp`, read-only).
+        admin(&e, &s, "INSERT INTO t VALUES (3, 3)").await;
+        let anonymous = e.session();
+        assert_eq!(column(&e, &anonymous, "", "SELECT n FROM mv").await, ["3"]);
+
+        // The refresh reads nothing the reader may not: one who may not read
+        // the view is refused before it is refreshed.
+        admin(&e, &s, "CREATE USER nobody IDENTIFIED BY 'nobody-secret1'").await;
+        admin(&e, &s, "INSERT INTO t VALUES (4, 4)").await;
+        let error = e
+            .execute_as("SELECT n FROM mv", Privilege::Read, "nobody", &reader)
+            .await
+            .err()
+            .expect("no SELECT on mv");
+        assert!(error.to_string().contains("denied"), "{error}");
+        // A read-only transaction reads the view as it is stored.
+        let look = e.session();
+        admin(&e, &look, "START TRANSACTION READ ONLY").await;
+        assert_eq!(column(&e, &look, "", "SELECT n FROM mv").await, ["3"]);
+        admin(&e, &look, "ROLLBACK").await;
     }
 }

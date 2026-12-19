@@ -19,6 +19,9 @@ static COUNTER: AtomicU32 = AtomicU32::new(0);
 /// aborted when this is dropped.
 pub struct TestServer {
     pub port: u16,
+    /// The server's read-only flag, as a replica or a cluster follower holds
+    /// it: set it to make this server one.
+    pub read_only: Arc<std::sync::atomic::AtomicBool>,
     data_path: std::path::PathBuf,
     handle: tokio::task::JoinHandle<std::io::Result<()>>,
 }
@@ -92,6 +95,7 @@ impl TestServer {
         };
         let auth = Arc::new(auth.with_db(db.clone()));
         let engine = Engine::new(db);
+        let read_only = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let config = ServerConfig {
             listen: format!("127.0.0.1:{port}"),
@@ -101,12 +105,13 @@ impl TestServer {
             metrics_listen: None,
             audit_log: None,
             replication_listen: None,
-            read_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            read_only: read_only.clone(),
         };
 
         let handle = tokio::spawn(async move { serve_on(listener, config, engine).await });
         TestServer {
             port,
+            read_only,
             data_path,
             handle,
         }

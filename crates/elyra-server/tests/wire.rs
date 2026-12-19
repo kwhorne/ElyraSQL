@@ -20844,3 +20844,100 @@ async fn facet_orders_values_by_count() {
         .unwrap();
     assert_eq!(facet, r#"{"web": 3, "sys": 2, "db": 1}"#);
 }
+
+/// An administrator through a role is one everywhere: in the statements the
+/// engine handles as text (CREATE PROCEDURE, RENAME TABLE, GRANT, BACKUP), and
+/// in what the server itself grants an administrator -- every session in the
+/// process list. Each used to read the account's own tier alone.
+#[tokio::test]
+async fn an_administrator_through_a_role_is_one_everywhere() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE role_t (id INT PRIMARY KEY)",
+        "CREATE USER role_bob IDENTIFIED BY 'bob-passw0rd'",
+        "CREATE ROLE role_adm",
+        "GRANT ALL PRIVILEGES ON *.* TO role_adm",
+        "GRANT role_adm TO role_bob",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut bob = srv.conn_as("role_bob", "bob-passw0rd").await;
+    let backup = std::env::temp_dir().join(format!("elyra-role-backup-{}.edb", std::process::id()));
+    let _ = std::fs::remove_file(&backup);
+    for sql in [
+        "CREATE PROCEDURE role_p() BEGIN SELECT 1; END".to_string(),
+        "RENAME TABLE role_t TO role_t2".to_string(),
+        "GRANT SELECT ON role_t2 TO role_adm".to_string(),
+        format!("BACKUP TO '{}'", backup.display()),
+    ] {
+        bob.query_drop(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let _ = std::fs::remove_file(&backup);
+
+    // root's session is in bob's process list.
+    let users: Vec<(u64, String)> = bob
+        .query("SHOW PROCESSLIST")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row: mysql_async::Row| {
+            (
+                row.get::<String, _>(0).unwrap().parse().unwrap(),
+                row.get(1).unwrap(),
+            )
+        })
+        .collect();
+    assert!(users.iter().any(|(_, u)| u == "root"), "{users:?}");
+
+    // Without the role, none of it.
+    root.query_drop("REVOKE role_adm FROM role_bob")
+        .await
+        .unwrap();
+    let denied = bob
+        .query_drop("CREATE PROCEDURE role_q() BEGIN SELECT 1; END")
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("access denied"), "{denied}");
+    let users: Vec<mysql_async::Row> = bob.query("SHOW PROCESSLIST").await.unwrap();
+    assert_eq!(users.len(), 1);
+}
+
+/// A replica (or a cluster follower) serves reads only. A stale materialized
+/// view is read as last refreshed there -- the refresh is a write -- and no
+/// grant lifts a connection past `Read`: a stored account granted INSERT
+/// wrote to the replica. On a writable server, any reader of a stale view gets
+/// it refreshed; the refresh used to need the reader to be an administrator.
+#[tokio::test]
+async fn a_read_only_server_reads_stale_views_and_writes_nothing() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE ro_t (id INT PRIMARY KEY)",
+        "INSERT INTO ro_t VALUES (1)",
+        "CREATE MATERIALIZED VIEW ro_mv AS SELECT COUNT(*) AS n FROM ro_t",
+        "INSERT INTO ro_t VALUES (2)",
+        "CREATE USER ro_writer IDENTIFIED BY 'writer-passw0rd'",
+        "GRANT SELECT, INSERT ON *.* TO ro_writer",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut writer = srv.conn_as("ro_writer", "writer-passw0rd").await;
+
+    srv.read_only
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let n: Option<i64> = root.query_first("SELECT n FROM ro_mv").await.unwrap();
+    assert_eq!(n, Some(1), "read as last refreshed");
+    let denied = writer
+        .query_drop("INSERT INTO ro_t VALUES (3)")
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("access denied"), "{denied}");
+
+    srv.read_only
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let n: Option<i64> = writer.query_first("SELECT n FROM ro_mv").await.unwrap();
+    assert_eq!(n, Some(2), "refreshed for a reader who is no administrator");
+}
