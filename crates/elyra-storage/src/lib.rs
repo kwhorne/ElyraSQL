@@ -15,7 +15,9 @@
 
 pub mod binlog;
 mod db;
-pub use db::{read_in_place, CloseWaiter, Consensus, Db, Validation, WriteEvent, WriteOp};
+pub use db::{
+    read_batch_in_place, read_in_place, CloseWaiter, Consensus, Db, Validation, WriteEvent, WriteOp,
+};
 
 mod cache;
 pub use cache::{page_cache_bytes, CacheSource, PAGE_CACHE_ENV};
@@ -467,7 +469,7 @@ pub struct OrderedJob<'a> {
 /// Whether every `(key, value)` in `keys` and every range in `ranges` still
 /// holds what the transaction read: false means another write changed it.
 fn validation_holds(
-    t: &redb::Table<'_, &[u8], &[u8]>,
+    t: &impl ReadableTable<&'static [u8], &'static [u8]>,
     keys: &[(Vec<u8>, Option<Vec<u8>>)],
     ranges: &[RangeSnapshot],
 ) -> Result<bool> {
@@ -499,6 +501,20 @@ fn validation_holds(
         }
     }
     Ok(true)
+}
+
+/// The keys deleted by the jobs that were applied. A job refused (a conflict,
+/// a duplicate) deleted nothing: counting its deletes as resets restarted an
+/// id allocator from the stored counter, behind values already handed out.
+fn applied_deletes<'a, J>(
+    jobs: &'a [J],
+    results: &'a [Result<()>],
+    deletes: impl Fn(&'a J) -> &'a [Vec<u8>] + 'a,
+) -> impl Iterator<Item = &'a [u8]> + 'a {
+    jobs.iter()
+        .zip(results)
+        .filter(|(_, r)| r.is_ok())
+        .flat_map(move |(j, _)| deletes(j).iter().map(Vec::as_slice))
 }
 
 /// Whether an `INSERT` of `new` collides: a key present after the job's own
@@ -742,6 +758,24 @@ impl Storage {
         }
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    /// Whether `keys` and `ranges` still hold what a transaction read (see
+    /// [`Storage::apply_validated`]), in the current committed state. Writes
+    /// nothing.
+    pub fn validation_holds(
+        &self,
+        keys: &[(Vec<u8>, Option<Vec<u8>>)],
+        ranges: &[RangeSnapshot],
+    ) -> Result<bool> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let t = rtx
+            .open_table(KV)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        validation_holds(&t, keys, ranges)
     }
 
     /// Take an MVCC read snapshot of the current committed state.
@@ -1378,10 +1412,7 @@ impl Storage {
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        self.note_counter_deletes(
-            jobs.iter()
-                .flat_map(|j| j.deletes.iter().map(Vec::as_slice)),
-        );
+        self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
         if jobs.iter().any(|j| {
             touches_schema(j.puts.iter().map(|(k, _)| k.as_slice()))
                 || touches_schema(j.deletes.iter().map(Vec::as_slice))
@@ -1559,10 +1590,7 @@ impl Storage {
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        self.note_counter_deletes(
-            jobs.iter()
-                .flat_map(|j| j.deletes.iter().map(Vec::as_slice)),
-        );
+        self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
         if schema {
             bump_schema_generation();
         }
@@ -1632,10 +1660,7 @@ impl Storage {
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        self.note_counter_deletes(
-            jobs.iter()
-                .flat_map(|j| j.deletes.iter().map(Vec::as_slice)),
-        );
+        self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
         if schema {
             bump_schema_generation();
         }
@@ -1817,6 +1842,73 @@ mod tests {
         assert!(failed.is_err());
         assert_eq!(s.get(b"data::t::c").unwrap(), None);
         assert_eq!(s.get(b"meta::raft::applied").unwrap(), Some(b"3".to_vec()));
+    }
+
+    /// A job refused in a group deleted nothing, so the id counters among its
+    /// deletes were not reset. They used to be counted all the same, and the
+    /// engine's allocator for the table started again from the stored counter,
+    /// behind ids it had already handed out.
+    #[test]
+    fn a_refused_job_resets_no_counter() {
+        let s = Storage::in_memory().unwrap();
+        let counter = b"meta::autoinc::t".to_vec();
+        let other = b"meta::autoinc::u".to_vec();
+        s.put(&counter, &5i64.to_le_bytes()).unwrap();
+        s.put(b"data::t::1", b"a").unwrap();
+        let stale = [(b"data::t::1".to_vec(), Some(b"old".to_vec()))];
+        let held = [(b"data::t::1".to_vec(), Some(b"a".to_vec()))];
+        let gone = [counter.clone()];
+        let other_gone = [other.clone()];
+
+        // Validated commits in one group: the first conflicts.
+        let results = s
+            .apply_validated_batch(&[
+                ValidatedCommit {
+                    keys: &stale,
+                    ranges: &[],
+                    puts: &[],
+                    deletes: &gone,
+                },
+                ValidatedCommit {
+                    keys: &held,
+                    ranges: &[],
+                    puts: &[],
+                    deletes: &other_gone,
+                },
+            ])
+            .unwrap();
+        assert!(matches!(results[0], Err(Error::Conflict(_))));
+        assert!(results[1].is_ok());
+        assert_eq!(s.counter_resets(&counter), 0);
+        assert_eq!(s.counter_resets(&other), 1);
+
+        // Plain jobs: an INSERT of a key that is there is refused.
+        let dup = [text_kv("data::t::1", "b")];
+        s.apply_jobs(&[PlainJob {
+            new: Some(&dup),
+            puts: &[],
+            deletes: &gone,
+        }])
+        .unwrap();
+        assert_eq!(s.counter_resets(&counter), 0);
+
+        // Ordered jobs (a Raft batch): one that fails its validation.
+        let results = s
+            .apply_ordered_with(
+                &[OrderedJob {
+                    keys: &stale,
+                    ranges: &[],
+                    new: None,
+                    puts: &[],
+                    deletes: &gone,
+                }],
+                &[],
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+        assert!(results[0].is_err());
+        assert_eq!(s.counter_resets(&counter), 0);
+        assert!(s.get(&counter).unwrap().is_some());
     }
 
     /// Every write path that commits a schema key moves the generation on,

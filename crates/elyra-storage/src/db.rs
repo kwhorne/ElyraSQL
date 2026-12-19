@@ -556,23 +556,6 @@ impl Db {
             relaxed_gate,
         };
 
-        // Dedicated OS thread owns all writes. redb is single-writer, so
-        // serialising here (and group-committing) is the fast path, not a
-        // bottleneck.
-        let writer_storage = storage.clone();
-        let writer_exit = Arc::new(WriterExit::default());
-        let exit_signal = writer_exit.clone();
-        thread::Builder::new()
-            .name("elyra-writer".into())
-            .spawn(move || {
-                // `writer_storage` is moved in, so it is dropped as this returns
-                // -- before the signal. A waiter that sees the signal therefore
-                // sees a released file, not one about to be released.
-                writer_loop(writer_storage, rx, repl);
-                exit_signal.signal();
-            })
-            .map_err(Error::Io)?;
-
         // Relaxed (Eventual) durability: commits return before the fsync for
         // throughput, so a background thread periodically forces queued commits
         // to disk, bounding the crash-loss window (like MySQL's
@@ -580,25 +563,67 @@ impl Db {
         // = off). It never risks corruption -- redb stays consistent and rolls
         // back to the last durable commit on crash. With a binlog the same
         // thread bounds how far the data file lags the binlog, which is what
-        // recovery at open replays. The thread exits once the database is
-        // dropped (its weak handle can no longer upgrade).
-        if storage.is_relaxed_durability() {
+        // recovery at open replays. The writer stops it as it exits (see
+        // below).
+        let relaxed = storage.is_relaxed_durability();
+        let flusher = if relaxed {
             let weak = Arc::downgrade(&storage);
             let interval = flush_interval();
             let binlog_sync = binlog_sync.clone();
-            thread::Builder::new()
+            let (stop, stopped) = std::sync::mpsc::channel::<()>();
+            let thread = thread::Builder::new()
                 .name("elyra-flush".into())
-                .spawn(move || loop {
-                    std::thread::sleep(interval);
-                    match weak.upgrade() {
-                        Some(s) => {
-                            let _ = flush_durably(&s, binlog_sync.as_ref());
+                .spawn(move || {
+                    while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
+                        stopped.recv_timeout(interval)
+                    {
+                        match weak.upgrade() {
+                            Some(s) => {
+                                let _ = flush_durably(&s, binlog_sync.as_ref());
+                            }
+                            None => break,
                         }
-                        None => break,
                     }
                 })
                 .map_err(Error::Io)?;
-        }
+            Some((stop, thread))
+        } else {
+            None
+        };
+
+        // Dedicated OS thread owns all writes. redb is single-writer, so
+        // serialising here (and group-committing) is the fast path, not a
+        // bottleneck.
+        let writer_storage = storage.clone();
+        let writer_exit = Arc::new(WriterExit::default());
+        let exit_signal = writer_exit.clone();
+        let final_sync = binlog_sync.clone();
+        thread::Builder::new()
+            .name("elyra-writer".into())
+            .spawn(move || {
+                writer_loop(writer_storage.clone(), rx, repl);
+                // The flush thread holds the storage while it flushes. It used
+                // to be left running, so a waiter could be told the file was
+                // released while a flush still had it open, and a reopen
+                // failed. It is stopped, and waited for, first.
+                if let Some((stop, thread)) = flusher {
+                    drop(stop);
+                    let _ = thread.join();
+                }
+                // With relaxed durability the last commits were acknowledged
+                // before they were on disk, and the periodic flush may not
+                // have run since. A database that is closed has them on disk.
+                if relaxed {
+                    if let Err(e) = flush_durably(&writer_storage, final_sync.as_ref()) {
+                        tracing::error!(error = %e, "the flush at close failed");
+                    }
+                }
+                // Dropped before the signal: a waiter that sees the signal
+                // sees a released file, not one about to be released.
+                drop(writer_storage);
+                exit_signal.signal();
+            })
+            .map_err(Error::Io)?;
 
         Ok(Self {
             id,
@@ -893,12 +918,12 @@ impl Db {
     /// Fetch many values in a single read transaction (see
     /// [`Storage::multi_get`]).
     ///
-    /// A few keys are read in place, as [`Db::get`] reads one; more go to the
-    /// blocking pool.
+    /// A few keys are read in place (see [`read_batch_in_place`]); more go to
+    /// the blocking pool.
     pub async fn multi_get(&self, keys: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>> {
         const IN_PLACE: usize = 64;
         if keys.len() <= IN_PLACE {
-            return read_in_place(|| self.storage.multi_get(&keys));
+            return read_batch_in_place(|| self.storage.multi_get(&keys));
         }
         let storage = self.storage.clone();
         spawn_read(move || storage.multi_get(&keys)).await
@@ -1087,6 +1112,26 @@ impl Db {
         deletes: Vec<Vec<u8>>,
     ) -> Result<()> {
         if let Some(c) = self.consensus() {
+            // A transaction that wrote nothing -- SERIALIZABLE, or with rows
+            // it locked -- has only its reads to check, and changes nothing on
+            // any node. It went through the Raft log all the same: an entry
+            // and a quorum round to commit nothing, and on a follower, which
+            // may not propose, an error for a transaction that only read. It
+            // is checked here, against what this node has applied.
+            if puts.is_empty() && deletes.is_empty() {
+                let storage = self.storage.clone();
+                let holds = spawn_read(move || {
+                    storage.validation_holds(&validation.keys, &validation.ranges)
+                })
+                .await?;
+                return if holds {
+                    Ok(())
+                } else {
+                    Err(Error::Conflict(
+                        "row modified by another transaction since snapshot".into(),
+                    ))
+                };
+            }
             let Validation { keys, ranges } = validation;
             return c
                 .propose(WriteOp::Validated {
@@ -1180,7 +1225,27 @@ static READS_IN_PLACE: std::sync::atomic::AtomicUsize = std::sync::atomic::Atomi
 /// forwarding 10% slower -- where the extra wakeup appears to keep the VM's
 /// CPUs from going idle between queries. Kept for a lone read, one connection
 /// answers as before on every setup measured.
+///
+/// For a read of one key. A read of several goes through
+/// [`read_batch_in_place`].
 pub fn read_in_place<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    in_place(true, f)
+}
+
+/// Run a read of a few keys on this thread, as [`read_in_place`] runs one, but
+/// always through `block_in_place`.
+///
+/// A batch used to be read straight on the worker too while other reads were
+/// in progress. From a cold disk that is a file read per key, up to 64 in a
+/// row, and the worker's other tasks -- a Raft heartbeat among them -- waited
+/// for all of them: no other worker can take a task from one that does not
+/// yield. `block_in_place` hands the worker's core to another thread first,
+/// at the cost of one handoff for the whole batch.
+pub fn read_batch_in_place<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    in_place(false, f)
+}
+
+fn in_place<T>(straight_when_busy: bool, f: impl FnOnce() -> Result<T>) -> Result<T> {
     use std::sync::atomic::Ordering;
     struct InProgress;
     impl Drop for InProgress {
@@ -1192,7 +1257,7 @@ pub fn read_in_place<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
         Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
             let alone = READS_IN_PLACE.fetch_add(1, Ordering::Relaxed) == 0;
             let _in_progress = InProgress;
-            if alone {
+            if alone || !straight_when_busy {
                 tokio::task::block_in_place(f)
             } else {
                 f()
@@ -1672,5 +1737,176 @@ mod close_tests {
         drop(held);
         closed.wait(Duration::from_secs(5));
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A periodic flush under way holds the file open. The writer used to
+    /// report the file released while one still had it, and a reopen failed.
+    #[test]
+    fn a_flush_under_way_holds_the_close_back() {
+        let path = temp_path("flushing");
+        let binlog = temp_path("flushing_binlog");
+        // With a binlog the data file is flushed periodically, the binlog
+        // first: holding the binlog stops a flush halfway, storage in hand.
+        let db = Db::open_with_binlog(&path, Some(binlog.clone())).expect("open");
+        let sync = db.binlog_sync.clone().expect("a binlog");
+        let flushing = sync.hold();
+        std::thread::sleep(flush_interval() * 3);
+
+        let closed = db.close_waiter();
+        drop(db);
+        assert!(
+            !closed.wait(Duration::from_millis(300)),
+            "reported closed while a flush still held the file"
+        );
+        drop(flushing);
+        assert!(closed.wait(Duration::from_secs(5)));
+        let db = Db::open_with_binlog(&path, Some(binlog.clone())).expect("reopen");
+        let closed = db.close_waiter();
+        drop(db);
+        closed.wait(Duration::from_secs(5));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&binlog).ok();
+    }
+
+    /// Closing a database whose commits are not synced each (relaxed
+    /// durability, or a binlog) flushes it: the last commits used to be on
+    /// disk only if the periodic flush happened to run after them.
+    #[tokio::test]
+    async fn a_close_flushes_what_was_committed() {
+        let path = temp_path("final_flush");
+        let binlog = temp_path("final_flush_binlog");
+        let flushes = |db: &Db| {
+            db.storage
+                .get(b"meta::flush_seq")
+                .unwrap()
+                .map_or(0, |v| u64::from_le_bytes(v[..8].try_into().unwrap()))
+        };
+        let db = Db::open_with_binlog(&path, Some(binlog.clone())).expect("open");
+        let at_open = flushes(&db);
+        db.commit(vec![(b"data::t::1".to_vec(), b"x".to_vec())], vec![])
+            .await
+            .unwrap();
+        let closed = db.close_waiter();
+        drop(db);
+        assert!(closed.wait(Duration::from_secs(5)));
+
+        let db = Db::open_with_binlog(&path, Some(binlog.clone())).expect("reopen");
+        assert!(
+            flushes(&db) > at_open,
+            "nothing flushed the database as it closed"
+        );
+        let closed = db.close_waiter();
+        drop(db);
+        closed.wait(Duration::from_secs(5));
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_dir_all(&binlog).ok();
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    /// A read of several keys in place hands its worker's core on, even while
+    /// other reads are in progress. It used to read straight on the worker
+    /// then, and a task queued behind it -- a Raft heartbeat -- waited for
+    /// every key of a cold read.
+    #[test]
+    fn a_batch_read_lets_the_workers_other_tasks_run() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_time()
+            .build()
+            .unwrap();
+        // Another read in progress, on a thread of its own.
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let handle = rt.handle().clone();
+        let other = std::thread::spawn(move || {
+            let _rt = handle.enter();
+            read_in_place(|| {
+                started_tx.send(()).unwrap();
+                let _ = held.recv();
+                Ok(())
+            })
+        });
+        started.recv().unwrap();
+        let ran = rt
+            .block_on(async {
+                tokio::spawn(async {
+                    let queued_ran = Arc::new(AtomicBool::new(false));
+                    let flag = queued_ran.clone();
+                    // Queued on this worker, the only one, behind the read.
+                    tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+                    read_batch_in_place(|| {
+                        let deadline = Instant::now() + Duration::from_secs(2);
+                        while !queued_ran.load(Ordering::SeqCst) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Ok(queued_ran.load(Ordering::SeqCst))
+                    })
+                })
+                .await
+                .unwrap()
+            })
+            .unwrap();
+        release.send(()).unwrap();
+        other.join().unwrap().unwrap();
+        assert!(ran, "the task queued behind the read waited for all of it");
+    }
+}
+
+#[cfg(test)]
+mod consensus_tests {
+    use super::*;
+
+    /// A Raft follower's consensus layer: it may not propose.
+    struct Follower;
+
+    #[async_trait::async_trait]
+    impl Consensus for Follower {
+        async fn propose(&self, _op: WriteOp) -> Result<()> {
+            Err(Error::Storage(
+                "not the leader: writes must go to the current leader".into(),
+            ))
+        }
+    }
+
+    /// A transaction that wrote nothing has only its reads to check, and is
+    /// checked on the node it ran on. It was proposed to the Raft log, and on
+    /// a follower a SERIALIZABLE or `FOR SHARE` transaction that only read
+    /// failed at COMMIT.
+    #[tokio::test]
+    async fn a_commit_that_writes_nothing_needs_no_consensus() {
+        let db = Db::in_memory().unwrap();
+        let k = b"data::t::1".to_vec();
+        db.commit(vec![(k.clone(), b"a".to_vec())], vec![])
+            .await
+            .unwrap();
+        db.set_consensus(Arc::new(Follower));
+        let read = |v: &[u8]| Validation {
+            keys: vec![(k.clone(), Some(v.to_vec()))],
+            ranges: vec![RangeSnapshot {
+                start: b"data::t::".to_vec(),
+                end: Some(b"data::t:;".to_vec()),
+                content: vec![(k.clone(), v.to_vec())],
+            }],
+        };
+        db.commit_validated(read(b"a"), vec![], vec![])
+            .await
+            .expect("what it read still holds");
+        assert!(matches!(
+            db.commit_validated(read(b"old"), vec![], vec![]).await,
+            Err(Error::Conflict(_))
+        ));
+        // A transaction that writes still goes through consensus.
+        assert!(matches!(
+            db.commit_validated(read(b"a"), vec![(k.clone(), b"b".to_vec())], vec![])
+                .await,
+            Err(Error::Storage(_))
+        ));
+        assert_eq!(db.get(k).await.unwrap(), Some(b"a".to_vec()));
     }
 }

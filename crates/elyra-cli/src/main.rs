@@ -156,6 +156,19 @@ enum Command {
         /// Peer nodes as `id@host:port` (control addresses). Repeatable.
         #[arg(long = "peer", value_name = "ID@HOST:PORT")]
         peers: Vec<String>,
+
+        /// Require this username to connect (enables authentication).
+        #[arg(long, env = "ELYRASQL_USER")]
+        user: Option<String>,
+
+        /// Password for --user.
+        #[arg(long, env = "ELYRASQL_PASSWORD", default_value = "")]
+        password: String,
+
+        /// Additional user as `user:password:role` (role: admin|write|read).
+        /// Repeatable. Enables authentication.
+        #[arg(long = "auth", value_name = "USER:PASS:ROLE")]
+        auth: Vec<String>,
     },
     /// Run as a read-only replica of a primary. The --data file resumes from the
     /// last write it applied, catching up from the primary's binlog; it is
@@ -245,6 +258,31 @@ fn parse_auth_spec(spec: &str) -> anyhow::Result<(String, String, elyra_core::Pr
         other => anyhow::bail!("unknown role '{other}' (use admin|write|read)"),
     };
     Ok((parts[0].to_string(), parts[1].to_string(), role))
+}
+
+/// The accounts given with `--user`/`--password` and `--auth`.
+fn bootstrap_accounts(
+    user: Option<String>,
+    password: String,
+    auth: Vec<String>,
+) -> anyhow::Result<Vec<(String, String, elyra_core::Privilege)>> {
+    let mut entries = Vec::new();
+    if let Some(u) = user {
+        entries.push((u, password, elyra_core::Privilege::Admin));
+    }
+    for spec in auth {
+        entries.push(parse_auth_spec(&spec)?);
+    }
+    Ok(entries)
+}
+
+/// Authentication with `accounts`; open to any login when there are none.
+fn auth_for(accounts: Vec<(String, String, elyra_core::Privilege)>) -> elyra_server::Auth {
+    if accounts.is_empty() {
+        elyra_server::Auth::open()
+    } else {
+        elyra_server::Auth::with_users(accounts)
+    }
 }
 
 /// Resolves on SIGINT (Ctrl-C) or SIGTERM, the signal `docker stop`, systemd
@@ -505,21 +543,8 @@ async fn run() -> anyhow::Result<()> {
                 tracing::debug!(secs = embedding_sweep_secs, "embedding sweeper started");
             }
 
-            let mut entries: Vec<(String, String, elyra_core::Privilege)> = Vec::new();
-            if let Some(u) = user {
-                entries.push((u, password, elyra_core::Privilege::Admin));
-            }
-            for spec in auth {
-                entries.push(parse_auth_spec(&spec)?);
-            }
-            let auth = std::sync::Arc::new(
-                if entries.is_empty() {
-                    elyra_server::Auth::open()
-                } else {
-                    elyra_server::Auth::with_users(entries)
-                }
-                .with_db(db.clone()),
-            );
+            let entries = bootstrap_accounts(user, password, auth)?;
+            let auth = std::sync::Arc::new(auth_for(entries).with_db(db.clone()));
             let tls = match (tls_cert, tls_key) {
                 (Some(cert), Some(key)) => {
                     Some(std::sync::Arc::new(elyra_server::load_tls(&cert, &key)?))
@@ -570,7 +595,13 @@ async fn run() -> anyhow::Result<()> {
             control_listen,
             replication_listen,
             peers,
+            user,
+            password,
+            auth,
         } => {
+            // The accounts first: a mistake in one stops the node before it
+            // opens anything.
+            let accounts = bootstrap_accounts(user, password, auth)?;
             let db = Db::open(&data)?;
             let engine = Engine::new(db.clone());
             // The same migrations `serve` runs at open, before any connection
@@ -602,7 +633,11 @@ async fn run() -> anyhow::Result<()> {
                 node.clone(),
                 read_only.clone(),
             ));
-            let auth = std::sync::Arc::new(elyra_server::Auth::open().with_db(db.clone()));
+            // A cluster node took no accounts at start: until one was made
+            // with CREATE USER it accepted any login as Admin, and one
+            // listening off loopback refused to start, pointing at options it
+            // did not have.
+            let auth = std::sync::Arc::new(auth_for(accounts).with_db(db.clone()));
             let config = elyra_server::ServerConfig {
                 listen,
                 auth,
@@ -630,13 +665,7 @@ async fn run() -> anyhow::Result<()> {
             // A replica serves replicated (often production) data over its
             // MySQL port. Refuse the credential-less default: without this,
             // any process that can reach the port is Admin on that data.
-            let mut entries: Vec<(String, String, elyra_core::Privilege)> = Vec::new();
-            if let Some(u) = user {
-                entries.push((u, password, elyra_core::Privilege::Admin));
-            }
-            for spec in auth {
-                entries.push(parse_auth_spec(&spec)?);
-            }
+            let entries = bootstrap_accounts(user, password, auth)?;
             if entries.is_empty() && !elyra_server::env_flag("ELYRASQL_ALLOW_OPEN_AUTH") {
                 anyhow::bail!(
                     "refusing to start an unauthenticated replica listener. \
@@ -673,14 +702,7 @@ async fn run() -> anyhow::Result<()> {
                 std::process::exit(75);
             });
 
-            let auth = std::sync::Arc::new(
-                if entries.is_empty() {
-                    elyra_server::Auth::open()
-                } else {
-                    elyra_server::Auth::with_users(entries)
-                }
-                .with_db(db.clone()),
-            );
+            let auth = std::sync::Arc::new(auth_for(entries).with_db(db.clone()));
             let config = elyra_server::ServerConfig {
                 listen,
                 auth,
