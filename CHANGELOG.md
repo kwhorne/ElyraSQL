@@ -6,6 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.31] - 2026-12-19
+
+`UNIQUE` on a column in `ALTER TABLE` builds its index, keys without a
+name are named as in MySQL, and a second primary key is 1068.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `ALTER TABLE ... ADD COLUMN u INT UNIQUE` (and `MODIFY`/`CHANGE` with
+  `UNIQUE`) now builds the unique index. When existing rows repeat a
+  value the ALTER fails with 1062 and is undone, as in MySQL.
+- Keys declared without a name in new statements are named after their
+  first column (`a`, `a_2`, ...) instead of `uniq_a`. Existing tables
+  keep their index names; a script that drops `uniq_<col>` on a table
+  created by 1.13.31 must use the new name.
+- A second primary key in `CREATE TABLE` or `ALTER TABLE` is refused
+  with 1068.
+
 ### Fixed
 
 - **`UNIQUE` on a column in `ALTER TABLE` builds the unique index.**
