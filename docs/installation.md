@@ -17,6 +17,15 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.33"
+
+    No change to the database file; a 1.13.32 database opens in 1.13.33
+    unchanged, and no configuration changes. `BINARY(n)` values are now
+    padded with `0x00` to n bytes as they are written, as in MySQL; rows
+    written before keep their unpadded values until `ALTER TABLE t MODIFY
+    b BINARY(n)` pads them. A `BINARY` or `VARBINARY` value longer than
+    its column is refused with 1406 in strict mode. See the changelog.
+
 !!! note "Upgrading to 1.13.32"
 
     No change to the database file; a 1.13.31 database opens in 1.13.32
@@ -1189,8 +1198,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.32   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.32
+docker pull ghcr.io/kwhorne/elyrasql:1.13.33   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.33
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
