@@ -8,6 +8,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **The handshake carries the connection's id.** Every client was told it
+  was connection 8 (`mysql_thread_id()`), whatever `CONNECTION_ID()` said, so
+  a client that killed its own query by that id killed another connection's,
+  or none.
+- **`SHOW PROCESSLIST` and `SHOW STATUS` among several statements** answer as
+  they do alone. They listed only the engine's own session, as process 1, and
+  its counters.
 - **HAVING after `*` tests its own expression.** `SELECT *, COUNT(*) ... GROUP
   BY a, b HAVING COUNT(*) > 1` paired the SELECT list with the output columns
   one to one, so `COUNT(*)` was read from a column of the table. HAVING also

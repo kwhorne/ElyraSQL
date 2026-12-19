@@ -332,7 +332,29 @@ impl ElyraShim {
         let found_rows = results.client_found_rows();
         let mut writer = results;
         for (i, statement) in statements.iter().enumerate() {
-            let outcomes = match self.run_text(statement, found_rows).await {
+            // `SHOW PROCESSLIST` and `SHOW STATUS` are answered here, as they
+            // are alone. Among several statements they went to the engine,
+            // which knows only its own session: one process, id 1.
+            let observed = self.observ_result(statement).map(|(columns, rows)| {
+                let schema = elyra_core::Schema::new(
+                    columns
+                        .iter()
+                        .map(|c| elyra_core::ColumnDef::new(*c, elyra_core::ColumnType::Text, true))
+                        .collect(),
+                );
+                let rows = rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(elyra_core::Value::Text).collect())
+                    .collect();
+                vec![QueryResult::Rows(elyra_engine::RowStream::literal(
+                    schema, rows,
+                ))]
+            });
+            let outcomes = match observed {
+                Some(outcomes) => Ok(outcomes),
+                None => self.run_text(statement, found_rows).await,
+            };
+            let outcomes = match outcomes {
                 Ok(outcomes) => outcomes,
                 Err(e) => {
                     return writer
@@ -888,6 +910,13 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     /// is still open.
     fn status_flags(&self) -> StatusFlags {
         session_status(&self.session)
+    }
+
+    /// The id the handshake gives the client (`mysql_thread_id()`): this
+    /// connection's, the one `CONNECTION_ID()` and `KILL` use. It was 8 for
+    /// every connection.
+    fn connect_id(&self) -> u32 {
+        self.conn_id
     }
 
     async fn on_set_option(&mut self, multi_statements: bool) {

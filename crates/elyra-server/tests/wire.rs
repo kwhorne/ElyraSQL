@@ -20845,6 +20845,48 @@ async fn facet_orders_values_by_count() {
     assert_eq!(facet, r#"{"web": 3, "sys": 2, "db": 1}"#);
 }
 
+/// The handshake gives the client its connection's id (`mysql_thread_id()`),
+/// the one `CONNECTION_ID()` returns. It was 8 for every connection.
+#[tokio::test]
+async fn the_handshake_carries_the_connection_id() {
+    let srv = TestServer::start().await;
+    let mut a = srv.conn().await;
+    let mut b = srv.conn().await;
+    for c in [&mut a, &mut b] {
+        let id: u32 = c
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.id(), id);
+    }
+    assert_ne!(a.id(), b.id());
+}
+
+/// `SHOW PROCESSLIST` among several statements lists the server's
+/// connections, as it does alone. It listed only an engine session, id 1.
+#[tokio::test]
+async fn show_processlist_among_several_statements_lists_the_connections() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    let _other = srv.conn().await;
+    let me: u64 = c
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut result = c.query_iter("SHOW PROCESSLIST; SELECT 1").await.unwrap();
+    let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+    let ids: Vec<String> = rows
+        .into_iter()
+        .map(|row| row.get::<String, _>(0).unwrap())
+        .collect();
+    assert!(ids.contains(&me.to_string()), "{ids:?}");
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let rest: Vec<i64> = result.collect().await.unwrap();
+    assert_eq!(rest, [1]);
+}
+
 /// A YEAR united with an integer that no YEAR holds is not sent as a YEAR.
 /// It was, and the binary protocol, unable to send 100000 as one, dropped
 /// the connection part way through the result.
