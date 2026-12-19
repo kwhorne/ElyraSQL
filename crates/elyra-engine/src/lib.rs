@@ -49,7 +49,7 @@ mod viewtype;
 mod vindex;
 mod zonemap;
 
-pub use session::{Isolation, Session};
+pub use session::{client_table_names, Isolation, Session};
 pub use sort::cleanup_stale_tempfiles;
 
 use crate::dialect::MySqlDialect;
@@ -219,6 +219,25 @@ impl Engine {
 
     pub fn session(&self) -> Session {
         Session::new(self.db.clone(), self.locks.clone())
+    }
+
+    /// Drop every temporary table left in the database by a run that ended
+    /// without dropping them (a crash, a kill). Call it at start, before any
+    /// session: a temporary table belongs to a session, and none survives
+    /// its run. Returns how many were dropped.
+    pub async fn drop_orphan_temp_tables(&self) -> elyra_core::Result<usize> {
+        exec::drop_orphan_temp_tables(&self.session()).await
+    }
+
+    /// Drop `sess`'s temporary tables now, as its end does. For a caller
+    /// that ends a session outside a runtime (an embedded connection), where
+    /// the session's own drop cannot run them.
+    pub async fn drop_temp_tables(&self, sess: &Session) -> elyra_core::Result<()> {
+        sess.rollback();
+        for stored in sess.take_temp_tables() {
+            exec::drop_temp_table_storage(sess, &stored).await?;
+        }
+        Ok(())
     }
 
     /// Bring every declared embedding index up to date once, and wait for it.
@@ -1481,9 +1500,18 @@ impl Engine {
                 if let Some((name, if_not_exists, options)) =
                     tableopts::create_table(trimmed, column_list)
                 {
-                    let table = exec::stored_table_ident(sess, &mysql_table_name_fragment(&name)?)?;
-                    let existed = if_not_exists && catalog::exists(sess, &table).await?;
+                    let object = mysql_table_name_fragment(&name)?;
+                    // A temporary table exists for this purpose only as this
+                    // session's; its stored name is known once it is created.
+                    let existed = if_not_exists
+                        && if head.starts_with("create temporary") {
+                            sess.temp_table(&exec::object_ident(sess, &object)?)
+                                .is_some()
+                        } else {
+                            catalog::exists(sess, &exec::object_ident(sess, &object)?).await?
+                        };
                     let out = Box::pin(self.execute_as(&stripped, privilege, user, sess)).await?;
+                    let table = exec::stored_table_ident(sess, &object)?;
                     if !existed {
                         self.apply_table_options(&name, &table, &options, privilege, user, sess)
                             .await?;
@@ -1503,8 +1531,13 @@ impl Engine {
             require_privilege(privilege, PrivilegedAction::Rename)?;
             let result = match rename {
                 MysqlRename::Table { old, new } => {
-                    let old = exec::stored_table_ident(sess, &old)?;
-                    let new = exec::stored_table_ident(sess, &new)?;
+                    // RENAME TABLE names tables in the database, never a
+                    // session's temporary ones (1146 for those), as in MySQL.
+                    let old = exec::object_ident(sess, &old)?;
+                    let new = exec::object_ident(sess, &new)?;
+                    if session::is_temp_table_name(&new) {
+                        return Err(Error::WrongTableName(new));
+                    }
                     exec::rename_table(sess, &old, &new).await?
                 }
                 MysqlRename::Index { table, old, new } => {
@@ -1780,9 +1813,14 @@ impl Engine {
             require_privilege(privilege, PrivilegedAction::CreateTrigger)?;
             let mut t = parse_create_trigger(trimmed)?;
             let trigger = mysql_named_object(trimmed, "trigger")?;
-            t.name = exec::stored_table_ident(sess, &trigger)?;
+            t.name = exec::object_ident(sess, &trigger)?;
             let table = mysql_trigger_table(trimmed)?;
             t.table = exec::stored_table_ident(sess, &table)?;
+            if session::is_temp_table_name(&t.table) {
+                return Err(Error::TriggerTempTable(
+                    session::temp_table_client_name(&t.table).to_string(),
+                ));
+            }
             let _guard = self.lock_trigger_table(sess, &t.table).await?;
             sess.commit_write(
                 vec![
@@ -1801,7 +1839,7 @@ impl Engine {
         if head.starts_with("drop trigger") {
             require_privilege(privilege, PrivilegedAction::DropTrigger)?;
             let trigger = mysql_named_object(trimmed, "trigger")?;
-            let name = exec::stored_table_ident(sess, &trigger)?;
+            let name = exec::object_ident(sess, &trigger)?;
             match catalog::find_trigger(sess, &name).await? {
                 Some(t) => {
                     let _guard = self.lock_trigger_table(sess, &t.table).await?;
@@ -1850,7 +1888,7 @@ impl Engine {
             // after it has been stored and has survived a restart.
             proc::parse(&def.body)?;
             let procedure = mysql_named_object(trimmed, "procedure")?;
-            let name = exec::stored_table_ident(sess, &procedure)?;
+            let name = exec::object_ident(sess, &procedure)?;
             let enc = bincode::serialize(&def).map_err(|e| Error::Storage(e.to_string()))?;
             let source = catalog::ProcSource {
                 name: name.clone(),
@@ -1871,7 +1909,7 @@ impl Engine {
         if head.starts_with("drop procedure") {
             require_privilege(privilege, PrivilegedAction::DropProcedure)?;
             let procedure = mysql_named_object(trimmed, "procedure")?;
-            let name = exec::stored_table_ident(sess, &procedure)?;
+            let name = exec::object_ident(sess, &procedure)?;
             // A missing procedure is MySQL's 1305 unless `IF EXISTS`; it used to
             // be dropped silently either way.
             if sess.get(catalog::proc_key(&name)).await?.is_none() {
@@ -1896,7 +1934,7 @@ impl Engine {
         if head.starts_with("drop function") {
             require_privilege(privilege, PrivilegedAction::DropProcedure)?;
             let function = mysql_named_object(trimmed, "function")?;
-            let name = exec::stored_table_ident(sess, &function)?;
+            let name = exec::object_ident(sess, &function)?;
             if drop_if_exists(trimmed) {
                 return Ok(vec![QueryResult::empty_ok()]);
             }
@@ -1908,7 +1946,7 @@ impl Engine {
         if head.starts_with("call ") {
             let call = trimmed[4..].trim().trim_end_matches(';');
             let procedure = mysql_named_object(trimmed, "call")?;
-            let name = exec::stored_table_ident(sess, &procedure)?;
+            let name = exec::object_ident(sess, &procedure)?;
             let def: proc::ProcDef = match sess.get(catalog::proc_key(&name)).await? {
                 Some(b) => bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
                 None => {
@@ -2926,24 +2964,41 @@ impl Engine {
                 object_type: sqlparser::ast::ObjectType::Table,
                 names,
                 if_exists,
+                temporary,
                 ..
             } => {
-                let table_names = names
-                    .iter()
-                    .map(|name| exec::stored_table_ident(sess, name))
-                    .collect::<Result<Vec<_>>>()?;
-                if !if_exists {
-                    for name in &table_names {
-                        if !catalog::exists(sess, name).await? {
-                            return Err(Error::Catalog(
-                                CatalogError::Missing,
-                                format!("no such table: {name}"),
-                            ));
-                        }
+                // Each name drops the session's temporary table of that name
+                // if it has one, the table in the database if not; `DROP
+                // TEMPORARY TABLE` drops only temporary tables, as in MySQL.
+                // A missing table drops nothing: 1051 names every one.
+                let mut targets = Vec::with_capacity(names.len());
+                let mut missing = Vec::new();
+                for name in names {
+                    let client = exec::object_ident(sess, &name)?;
+                    match sess.temp_table(&client) {
+                        Some(stored) => targets.push((client, stored, true)),
+                        None if temporary => missing.push(client),
+                        None if !catalog::exists(sess, &client).await? => missing.push(client),
+                        None => targets.push((client.clone(), client, false)),
                     }
                 }
-                for name in table_names {
-                    exec::drop_table(sess, &name, true).await?;
+                if !if_exists && !missing.is_empty() {
+                    let database = sess.database();
+                    return Err(Error::BadTable(
+                        missing
+                            .iter()
+                            .map(|table| format!("{database}.{table}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ));
+                }
+                for (client, stored, temp) in targets {
+                    if temp {
+                        exec::drop_temp_table_storage(sess, &stored).await?;
+                        sess.forget_dropped_temp_table(&client, &stored);
+                    } else {
+                        exec::drop_table(sess, &stored, true).await?;
+                    }
                 }
                 Ok(QueryResult::Affected(0))
             }
@@ -3296,8 +3351,12 @@ impl ColumnsChecked {
     /// now: the current one, through the caches (`schema_cache_ok`: not a
     /// transaction that wrote schema, or began before a schema change), in
     /// the same database.
+    ///
+    /// Never with temporary tables: a name the query uses may be one of
+    /// them, with columns of its own (and the plan is the server's).
     fn holds(&self, sess: &Session) -> bool {
         sess.schema_cache_ok()
+            && !sess.has_temp_tables()
             && self
                 .0
                 .lock()
@@ -3312,7 +3371,7 @@ impl ColumnsChecked {
     /// before it): a schema change committed since moved the tag on, so a
     /// later `holds` checks again.
     fn record(&self, tag: catalog::CacheTag, sess: &Session) {
-        if sess.schema_cache_ok() {
+        if sess.schema_cache_ok() && !sess.has_temp_tables() {
             *self.0.lock().unwrap() = Some((tag, sess.database()));
         }
     }
@@ -12718,5 +12777,323 @@ mod inline_key_tests {
             assert_eq!(error.to_string(), "Multiple primary key defined");
             assert_eq!(error.sqlstate(), b"42000");
         }
+    }
+}
+
+#[cfg(test)]
+mod temp_table_tests {
+    //! `CREATE TEMPORARY TABLE`: a table of one session, hiding a table of the
+    //! same name, gone with the session. Every expected value is one MySQL
+    //! 8.4 returned for the same statements, unless a test says otherwise.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    fn engine() -> Engine {
+        Engine::new(elyra_storage::Db::in_memory().unwrap())
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn code(e: &Engine, s: &crate::Session, sql: &str) -> u16 {
+        let error: Error = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"));
+        error.mysql_code()
+    }
+
+    /// The stored names of every temporary table in the database.
+    async fn stored_temp_tables(s: &crate::Session) -> Vec<String> {
+        let prefix = format!("catalog::{}", crate::session::TEMP_TABLE_PREFIX);
+        s.scan_batch(prefix.clone().into_bytes(), None, 1024)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| String::from_utf8_lossy(&key).into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_is_its_sessions_only() {
+        let e = engine();
+        let (a, b) = (e.session(), e.session());
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        run(&e, &a, "INSERT INTO t VALUES (1), (2)").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["2"]);
+        assert_eq!(code(&e, &b, "SELECT * FROM t").await, 1146);
+        // The other session has one of its own under the same name.
+        run(&e, &b, "CREATE TEMPORARY TABLE t (x VARCHAR(5), y INT)").await;
+        run(&e, &b, "INSERT INTO t VALUES ('b', 9)").await;
+        assert_eq!(rows(&e, &b, "SELECT x, y FROM t").await, ["b 9"]);
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["2"]);
+        // No listing shows one.
+        assert!(rows(&e, &a, "SHOW TABLES").await.is_empty());
+        assert_eq!(
+            rows(
+                &e,
+                &a,
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 't'"
+            )
+            .await,
+            ["0"]
+        );
+        assert_eq!(
+            code(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await,
+            1050
+        );
+        run(&e, &a, "CREATE TEMPORARY TABLE IF NOT EXISTS t (id INT)").await;
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_hides_a_table_of_the_same_name() {
+        let e = engine();
+        let (a, b) = (e.session(), e.session());
+        run(&e, &a, "CREATE TABLE p (id INT PRIMARY KEY, v VARCHAR(10))").await;
+        run(&e, &a, "INSERT INTO p VALUES (1, 'perm')").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE p (id INT, v VARCHAR(10))").await;
+        assert!(rows(&e, &a, "SELECT v FROM p").await.is_empty());
+        run(&e, &a, "INSERT INTO p VALUES (9, 'tmp')").await;
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["tmp"]);
+        assert_eq!(rows(&e, &b, "SELECT v FROM p").await, ["perm"]);
+        let create = rows(&e, &a, "SHOW CREATE TABLE p").await;
+        assert!(
+            create[0].starts_with("p CREATE TEMPORARY TABLE `p` ("),
+            "{create:?}"
+        );
+        // DROP TABLE drops the temporary one; the table is there again.
+        run(&e, &a, "DROP TABLE p").await;
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["perm"]);
+        // DROP TEMPORARY TABLE drops only temporary tables.
+        assert_eq!(code(&e, &a, "DROP TEMPORARY TABLE p").await, 1051);
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["perm"]);
+        run(&e, &a, "DROP TEMPORARY TABLE IF EXISTS p").await;
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["perm"]);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_goes_with_its_session() {
+        let e = engine();
+        let a = e.session();
+        run(
+            &e,
+            &a,
+            "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY, k INT, KEY (k))",
+        )
+        .await;
+        run(&e, &a, "INSERT INTO t VALUES (1, 1), (2, 2)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE u (id INT)").await;
+        let watcher = e.session();
+        assert_eq!(stored_temp_tables(&watcher).await.len(), 2);
+        drop(a);
+        for _ in 0..200 {
+            if stored_temp_tables(&watcher).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stored_temp_tables(&watcher).await.is_empty());
+        // Nor any of its rows or index entries.
+        let left = watcher
+            .scan_batch(Vec::new(), None, 4096)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(key, _)| {
+                String::from_utf8_lossy(key).contains(crate::session::TEMP_TABLE_PREFIX)
+            })
+            .count();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_drops_the_temporary_tables_a_crash_left() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE keep (id INT)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        // A session that never ends, as one of a run that crashed.
+        std::mem::forget(a);
+        assert_eq!(e.drop_orphan_temp_tables().await.unwrap(), 1);
+        let s = e.session();
+        assert!(stored_temp_tables(&s).await.is_empty());
+        assert_eq!(rows(&e, &s, "SHOW TABLES").await, ["keep"]);
+        assert_eq!(e.drop_orphan_temp_tables().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_does_not_commit_and_a_rollback_takes_its_creation() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE p (id INT)").await;
+        run(&e, &a, "START TRANSACTION").await;
+        run(&e, &a, "INSERT INTO p VALUES (1)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        run(&e, &a, "ROLLBACK").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM p").await, ["0"]);
+        // MySQL keeps the (empty) table; here the rollback took it, and the
+        // name is free again.
+        assert_eq!(code(&e, &a, "SELECT * FROM t").await, 1146);
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        // Rows written to a temporary table in a transaction roll back.
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        run(&e, &a, "START TRANSACTION").await;
+        run(&e, &a, "INSERT INTO t VALUES (2)").await;
+        run(&e, &a, "ROLLBACK").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["1"]);
+    }
+
+    #[tokio::test]
+    async fn what_a_temporary_table_cannot_be_part_of() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE p (id INT PRIMARY KEY)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY)").await;
+        assert_eq!(code(&e, &a, "CREATE VIEW v AS SELECT * FROM t").await, 1352);
+        assert_eq!(
+            code(
+                &e,
+                &a,
+                "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET NEW.id = 1"
+            )
+            .await,
+            1361
+        );
+        assert_eq!(
+            code(
+                &e,
+                &a,
+                "CREATE TEMPORARY TABLE c (id INT, p INT, FOREIGN KEY (p) REFERENCES p (id))"
+            )
+            .await,
+            1215
+        );
+        assert_eq!(
+            code(
+                &e,
+                &a,
+                "CREATE TABLE c (id INT, p INT, FOREIGN KEY (p) REFERENCES t (id))"
+            )
+            .await,
+            1824
+        );
+        // RENAME TABLE names tables in the database only; ALTER renames.
+        assert_eq!(code(&e, &a, "RENAME TABLE t TO t2").await, 1146);
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        run(&e, &a, "ALTER TABLE t RENAME TO t2").await;
+        assert_eq!(rows(&e, &a, "SELECT id FROM t2").await, ["1"]);
+        assert_eq!(code(&e, &a, "SELECT * FROM t").await, 1146);
+        // The stored names are ElyraSQL's own (MySQL would create this one).
+        assert_eq!(
+            code(&e, &a, "CREATE TABLE `elyra$tmp$x` (a INT)").await,
+            1103
+        );
+    }
+
+    #[tokio::test]
+    async fn statements_on_a_temporary_table() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE p (id INT PRIMARY KEY, v VARCHAR(10))").await;
+        run(
+            &e,
+            &a,
+            "INSERT INTO p VALUES (1, 'p1'), (2, 'p2'), (3, 'p3')",
+        )
+        .await;
+        run(
+            &e,
+            &a,
+            "CREATE TEMPORARY TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, k INT, \
+             v VARCHAR(10), UNIQUE KEY uk (k)) AUTO_INCREMENT = 100",
+        )
+        .await;
+        run(
+            &e,
+            &a,
+            "INSERT INTO t (k, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        )
+        .await;
+        assert_eq!(rows(&e, &a, "SELECT MAX(id) FROM t").await, ["102"]);
+        run(
+            &e,
+            &a,
+            "INSERT INTO t (k, v) VALUES (1, 'dup') ON DUPLICATE KEY UPDATE v = 'upd'",
+        )
+        .await;
+        run(&e, &a, "REPLACE INTO t (id, k, v) VALUES (101, 2, 'rep')").await;
+        run(&e, &a, "UPDATE t SET v = CONCAT(v, '!') WHERE k >= 2").await;
+        run(&e, &a, "DELETE FROM t WHERE k = 3").await;
+        assert_eq!(
+            rows(&e, &a, "SELECT id, k, v FROM t ORDER BY id").await,
+            ["100 1 upd", "101 2 rep!"]
+        );
+        run(&e, &a, "UPDATE t JOIN p ON p.id = t.k SET t.v = p.v").await;
+        run(
+            &e,
+            &a,
+            "DELETE t FROM t JOIN p ON p.id = t.k WHERE p.v = 'p2'",
+        )
+        .await;
+        assert_eq!(rows(&e, &a, "SELECT k, v FROM t").await, ["1 p1"]);
+        run(&e, &a, "INSERT INTO p SELECT 10 + k, v FROM t").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM p").await, ["4"]);
+        run(&e, &a, "CREATE INDEX ix_v ON t (v)").await;
+        assert_eq!(
+            rows(&e, &a, "SHOW INDEX FROM t").await[0].split(' ').next(),
+            Some("t")
+        );
+        run(&e, &a, "ALTER TABLE t ADD COLUMN w INT DEFAULT 5").await;
+        assert_eq!(rows(&e, &a, "SELECT k, w FROM t").await, ["1 5"]);
+        run(&e, &a, "CREATE TEMPORARY TABLE c AS SELECT k, v FROM t").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE l LIKE t").await;
+        assert_eq!(rows(&e, &a, "SELECT k, v FROM c").await, ["1 p1"]);
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM l").await, ["0"]);
+        run(&e, &a, "TRUNCATE TABLE t").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["0"]);
+        assert_eq!(rows(&e, &a, "SHOW TABLES").await, ["p"]);
+    }
+
+    #[test]
+    fn an_error_names_a_temporary_table_as_the_client_does() {
+        let text = "Duplicate entry '1' for key 'elyra$tmp$18f2_a$t.PRIMARY'";
+        assert_eq!(
+            crate::session::client_table_names(text),
+            "Duplicate entry '1' for key 't.PRIMARY'"
+        );
+        assert_eq!(
+            crate::session::temp_table_client_name("elyra$tmp$18f2_a$my$table"),
+            "my$table"
+        );
+        assert_eq!(
+            crate::session::client_table_names("no such table: t"),
+            "no such table: t"
+        );
     }
 }

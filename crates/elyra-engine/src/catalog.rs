@@ -960,7 +960,8 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
     Ok(def)
 }
 
-/// List all user table names (excluding internal temp relations), sorted.
+/// List all user table names, sorted: not the internal relations, nor any
+/// session's temporary tables, which no listing shows, as in MySQL.
 pub async fn list_tables(db: &Session) -> Result<Vec<String>> {
     // UPDATE and DELETE call this to find the foreign keys that point at their
     // table; it used to scan every table definition each time.
@@ -969,7 +970,7 @@ pub async fn list_tables(db: &Session) -> Result<Vec<String>> {
         .await?
         .iter()
         .map(|k| String::from_utf8_lossy(&k[prefix.len()..]).into_owned())
-        .filter(|name| !name.starts_with("__cte_"))
+        .filter(|name| !name.starts_with("__cte_") && !crate::session::is_temp_table_name(name))
         .collect();
     names.sort();
     Ok(names)

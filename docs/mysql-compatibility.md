@@ -523,6 +523,29 @@ gaps:
   the writes made before the DDL. Temporary tables do not commit, and neither
   does `REFRESH MATERIALIZED VIEW`, ElyraSQL's own statement, which rewrites a
   table's rows inside the transaction like the DML it amounts to.
+- **Temporary tables, as in MySQL.** `CREATE TEMPORARY TABLE` (also `... AS
+  SELECT` and `... LIKE`) makes a table only its connection sees. Another
+  connection can have its own under the same name. It hides a table of the
+  same name for that connection, and `DROP TABLE` drops the temporary one
+  first. `DROP TEMPORARY TABLE` drops only temporary tables. It is dropped
+  when the connection ends or is reset (`COM_RESET_CONNECTION`,
+  `COM_CHANGE_USER`), and a start after a crash drops any that were left.
+  `SHOW TABLES` and `information_schema` do not list it, `SHOW CREATE TABLE`
+  shows `CREATE TEMPORARY TABLE`, and its rows roll back with the
+  transaction. As in MySQL:
+  - a view over one is 1352, a trigger on one 1361, a foreign key on one 1215
+    and to one 1824;
+  - `RENAME TABLE` does not see it (1146), but `ALTER TABLE ... RENAME TO`
+    renames it.
+
+  Two differences:
+  - A temporary table created in a transaction that is rolled back is gone
+    afterwards; MySQL keeps it, empty.
+  - A table name starting with `elyra$tmp$` is refused with 1103: ElyraSQL
+    stores temporary tables under such names.
+- `DROP TABLE` of a table that does not exist is 1051 (*Unknown table
+  'db.t'*, naming every missing one), as in MySQL, and drops none of the
+  others. It was 1146.
 - `SHOW` and `information_schema` cover what GUI tools and drivers need to
   connect and browse (`tables`, `columns`, `engines`, `schemata`, `views`,
   `routines`, `triggers`, `events`, `statistics`, `partitions`), and what
