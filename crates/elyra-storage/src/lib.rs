@@ -150,6 +150,11 @@ impl Snapshot {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it. redb panics on an
+        // inverted one, and a panic aborts the server.
+        if end.is_some_and(|end| start >= end) {
+            return Ok(Vec::new());
+        }
         let t = self
             .rtx
             .open_table(KV)
@@ -219,6 +224,11 @@ impl Snapshot {
         F: FnMut(&[u8], &[u8]) -> Result<()>,
     {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it (redb panics on an
+        // inverted one).
+        if start >= end {
+            return Ok(());
+        }
         let t = self
             .rtx
             .open_table(KV)
@@ -1210,6 +1220,11 @@ impl Storage {
         F: FnMut(&[u8], &[u8]) -> Result<()>,
     {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it (redb panics on an
+        // inverted one).
+        if start >= end {
+            return Ok(());
+        }
         let rtx = self
             .db
             .begin_read()
@@ -1281,6 +1296,11 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it. redb panics on an
+        // inverted one, and a panic aborts the server.
+        if end.is_some_and(|end| start >= end) {
+            return Ok(Vec::new());
+        }
         let rtx = self
             .db
             .begin_read()
@@ -1692,6 +1712,41 @@ mod tests {
             puts,
             deletes,
         }
+    }
+
+    /// An inverted range holds nothing. redb panics on one, and a panic
+    /// aborts the server: a snapshot part from a peer could make one.
+    #[test]
+    fn an_inverted_range_is_empty_not_a_panic() {
+        let s = Storage::in_memory().unwrap();
+        s.put(b"data::a", b"1").unwrap();
+        s.put(b"data::b", b"2").unwrap();
+        assert!(s
+            .scan_range(b"data::b", Some(b"data::a"), 10)
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .scan_range(b"data::a", Some(b"data::a"), 10)
+            .unwrap()
+            .is_empty());
+        let mut seen = 0;
+        s.scan_range_each(b"data::b", b"data::a", |_, _| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 0);
+        let snap = s.snapshot().unwrap();
+        assert!(snap
+            .scan_range(b"data::b", Some(b"data::a"), 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            snap.scan_range(b"data::a", Some(b"data::c"), 10)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     /// Raft entries are applied this way: in order, a refusal per entry, the

@@ -491,7 +491,9 @@ judge fit before deploying.
   across restarts. **Cluster membership is dynamic**: `elyrasql cluster-ctl
   --action add|remove` changes membership at runtime (send it to the leader,
   which propagates it to followers via heartbeats; a follower refuses it); add
-  one node at a time and start a new node before adding it. A node that needs
+  one node at a time and start a new node before adding it: it counts toward
+  the commit quorum from the moment it is added, holding nothing until it
+  answers. A node that needs
   entries the leader has compacted -- one added to a running cluster, or one
   down for long -- is sent a **snapshot** of the leader's database instead,
   a part at a time, and continues with entries from there. While it installs
