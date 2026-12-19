@@ -24,6 +24,43 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `SET sql_mode = DEFAULT` sets the default mode; it set a mode named
   `DEFAULT`, which turned strict mode off. The same for `autocommit` and
   `foreign_key_checks`.
+- **Cluster: the commit quorum is over the members.** It was over the
+  followers that had answered, so right after `AddPeer` a majority of the
+  old members committed (two of five), and a removed member kept counting.
+  A member that has not answered now counts as holding nothing, and
+  `RemovePeer` forgets its progress.
+- **Cluster: a write is never answered with another write's result.** A
+  leader deposed between its check and its append could leave a client
+  waiting on an index that a later leadership filled with another entry, and
+  answer it `OK`. A proposal now looks at the leadership again after it
+  waits, a new leadership fails the waiters of an earlier one, and an entry
+  of an earlier term is never appended after one of a later term.
+- **Cluster: no entry is applied while a snapshot is installed**, so one
+  applied late can no longer put older data and an older applied index over
+  the snapshot.
+- **Cluster: crash safety with `ELYRASQL_SYNC=normal`.** The log was
+  compacted, and a snapshot recorded as installed, before the database had
+  the data on disk; a power loss could leave a node behind its log's start,
+  with entries gone from both. The database is flushed first now, and a node
+  that starts behind its log's start starts over as a new member and is sent
+  the leader's database.
+- **Cluster: a snapshot part with keys out of order is refused.** It made an
+  inverted range, on which the storage panicked and the server aborted. An
+  inverted range is now empty everywhere in the storage.
+- **C API: `elyra_last_error()` stays valid until the next failing call**, as
+  documented. Every call freed it, also a successful one, so a host that
+  read the message, ran a cleanup call and then logged it read freed memory.
+- **C API: a failing call sets its out-pointer to `NULL`.** It left it
+  untouched, so a cleanup path freeing an uninitialised handle freed a wild
+  pointer.
+- **C API: binary values come back whole.** A value holding a NUL byte (any
+  `BINARY(n)`, most binary strings) was an error, and a binary string's
+  non-UTF-8 bytes were replaced. A value's bytes are now returned as stored,
+  with the new `elyra_rows_value_len` for their length.
+- **Embedded: a `Connection` may outlive its `Database`.** Dropping the
+  `Database` first waited 5 seconds and then deleted a temporary database's
+  file under the live connection. The file now closes, and a temporary one is
+  deleted, when the last handle is dropped.
 - **A recursive CTE's `LIMIT` / `OFFSET` applies to the CTE.** It was copied
   into the anchor and into every iteration: `LIMIT 5 OFFSET 1` returned no
   rows, and `LIMIT 4` without a `WHERE` ran until the iteration limit. Now it
