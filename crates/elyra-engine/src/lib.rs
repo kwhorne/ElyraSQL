@@ -12464,3 +12464,259 @@ mod json_key_tests {
             .is_empty());
     }
 }
+
+#[cfg(test)]
+mod inline_key_tests {
+    //! `UNIQUE` on a column in `ALTER TABLE`, the names of keys declared
+    //! without one, and a second primary key. Every expected value is one
+    //! MySQL 8.4 returned for the same statements.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    async fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn err(e: &Engine, s: &crate::Session, sql: &str) -> Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    /// `name columns non_unique` per key of `table`, by name.
+    async fn keys(e: &Engine, s: &crate::Session, table: &str) -> Vec<String> {
+        rows(
+            e,
+            s,
+            &format!(
+                "SELECT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index), non_unique \
+                 FROM information_schema.statistics WHERE table_name = '{table}' \
+                 GROUP BY index_name, non_unique ORDER BY index_name"
+            ),
+        )
+        .await
+    }
+
+    fn duplicate(error: Error, key: &str) {
+        let text = error.to_string();
+        assert_eq!(error.mysql_code(), 1062, "{text}");
+        assert!(text.contains(&format!("for key '{key}'")), "{text}");
+    }
+
+    /// `ADD COLUMN u INT UNIQUE` builds the unique index; the UNIQUE was
+    /// dropped without a word and the column took duplicates.
+    #[tokio::test]
+    async fn unique_on_an_added_or_changed_column_builds_the_index() {
+        let (e, s) = engine().await;
+        run(&e, &s, "CREATE TABLE acu (id INT PRIMARY KEY, c INT)").await;
+        run(&e, &s, "INSERT INTO acu VALUES (1, 1), (2, 2)").await;
+        run(&e, &s, "ALTER TABLE acu ADD COLUMN u INT UNIQUE").await;
+        assert_eq!(keys(&e, &s, "acu").await, ["PRIMARY id 0", "u u 0"]);
+        duplicate(err(&e, &s, "UPDATE acu SET u = 5").await, "acu.u");
+
+        // Existing rows that would repeat a value refuse the whole ALTER.
+        duplicate(
+            err(
+                &e,
+                &s,
+                "ALTER TABLE acu ADD COLUMN z INT NOT NULL DEFAULT 0 UNIQUE",
+            )
+            .await,
+            "acu.z",
+        );
+        run(
+            &e,
+            &s,
+            "ALTER TABLE acu ADD COLUMN v VARCHAR(10) UNIQUE KEY, ADD COLUMN w INT UNIQUE",
+        )
+        .await;
+        run(&e, &s, "ALTER TABLE acu ADD INDEX c (c)").await;
+        run(&e, &s, "ALTER TABLE acu ADD COLUMN c2 INT UNIQUE").await;
+        run(&e, &s, "ALTER TABLE acu ADD UNIQUE c3 (c)").await;
+        run(&e, &s, "ALTER TABLE acu ADD COLUMN c3 INT UNIQUE").await;
+        run(&e, &s, "ALTER TABLE acu MODIFY c INT UNIQUE").await;
+        assert_eq!(
+            keys(&e, &s, "acu").await,
+            [
+                "c c 1",
+                "c2 c2 0",
+                "c3 c 0",
+                "c3_2 c3 0",
+                "c_2 c 0",
+                "PRIMARY id 0",
+                "u u 0",
+                "v v 0",
+                "w w 0",
+            ]
+        );
+        assert!(rows(&e, &s, "SHOW COLUMNS FROM acu")
+            .await
+            .iter()
+            .all(|column| !column.starts_with("z ")));
+        run(
+            &e,
+            &s,
+            "INSERT INTO acu (id, c, u, v, w) VALUES (3, 3, 7, 'a', 1)",
+        )
+        .await;
+        duplicate(
+            err(
+                &e,
+                &s,
+                "INSERT INTO acu (id, c, u, v, w) VALUES (4, 4, 7, 'b', 2)",
+            )
+            .await,
+            "acu.u",
+        );
+        // The default collation is case-insensitive, as in MySQL.
+        duplicate(
+            err(
+                &e,
+                &s,
+                "INSERT INTO acu (id, c, u, v, w) VALUES (5, 5, 8, 'A', 3)",
+            )
+            .await,
+            "acu.v",
+        );
+
+        run(&e, &s, "CREATE TABLE ct4 (id INT PRIMARY KEY, v INT)").await;
+        run(&e, &s, "INSERT INTO ct4 VALUES (1, 5), (2, 5)").await;
+        duplicate(
+            err(&e, &s, "ALTER TABLE ct4 MODIFY v INT UNIQUE").await,
+            "ct4.v",
+        );
+        duplicate(
+            err(&e, &s, "ALTER TABLE ct4 CHANGE v w BIGINT UNIQUE KEY").await,
+            "ct4.w",
+        );
+        // Nothing of either refused ALTER stayed.
+        assert_eq!(keys(&e, &s, "ct4").await, ["PRIMARY id 0"]);
+        assert_eq!(
+            rows(&e, &s, "SELECT id, v FROM ct4 ORDER BY id").await,
+            ["1 5", "2 5"]
+        );
+        run(&e, &s, "UPDATE ct4 SET v = id").await;
+        run(&e, &s, "ALTER TABLE ct4 CHANGE v w BIGINT UNIQUE KEY").await;
+        assert_eq!(keys(&e, &s, "ct4").await, ["PRIMARY id 0", "w w 0"]);
+        duplicate(err(&e, &s, "INSERT INTO ct4 VALUES (3, 1)").await, "ct4.w");
+    }
+
+    /// Keys declared without a name are named as MySQL names them. Two used
+    /// to share a generated name (`a INT UNIQUE, UNIQUE (a)`).
+    #[tokio::test]
+    async fn keys_without_a_name_are_named_as_mysql_names_them() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE nm (id INT PRIMARY KEY, a INT UNIQUE, b INT, c INT, d INT, \
+             UNIQUE (a), UNIQUE (b, c), KEY (c), KEY (c, d), INDEX (a))",
+        )
+        .await;
+        assert_eq!(
+            keys(&e, &s, "nm").await,
+            [
+                "a a 0",
+                "a_2 a 0",
+                "a_3 a 1",
+                "b b,c 0",
+                "c c 1",
+                "c_2 c,d 1",
+                "PRIMARY id 0",
+            ]
+        );
+        run(&e, &s, "INSERT INTO nm VALUES (1, 1, 1, 1, 1)").await;
+        duplicate(
+            err(&e, &s, "INSERT INTO nm VALUES (2, 1, 2, 2, 2)").await,
+            "nm.a",
+        );
+        duplicate(
+            err(&e, &s, "INSERT INTO nm VALUES (3, 3, 1, 1, 3)").await,
+            "nm.b",
+        );
+        assert_eq!(rows(&e, &s, "SELECT id FROM nm WHERE a = 1").await, ["1"]);
+
+        for sql in [
+            "CREATE TABLE nm2 (a INT UNIQUE, c INT, UNIQUE KEY a (c))",
+            "CREATE TABLE nm2 (a INT, KEY k (a), UNIQUE k (a))",
+        ] {
+            assert_eq!(err(&e, &s, sql).await.mysql_code(), 1061, "{sql}");
+        }
+
+        run(
+            &e,
+            &s,
+            "CREATE TABLE nm3 (id INT PRIMARY KEY, a INT, b INT)",
+        )
+        .await;
+        run(&e, &s, "ALTER TABLE nm3 ADD UNIQUE (a)").await;
+        run(&e, &s, "ALTER TABLE nm3 ADD INDEX (a, b)").await;
+        run(&e, &s, "ALTER TABLE nm3 ADD KEY (b)").await;
+        run(&e, &s, "ALTER TABLE nm3 ADD COLUMN a_2 INT UNIQUE").await;
+        assert_eq!(
+            keys(&e, &s, "nm3").await,
+            ["a a 0", "a_2 a,b 1", "a_2_2 a_2 0", "b b 1", "PRIMARY id 0"]
+        );
+        run(&e, &s, "ALTER TABLE nm3 DROP INDEX a").await;
+        assert_eq!(
+            keys(&e, &s, "nm3").await,
+            ["a_2 a,b 1", "a_2_2 a_2 0", "b b 1", "PRIMARY id 0"]
+        );
+    }
+
+    /// A second primary key is 1068. In CREATE TABLE two inline ones made a
+    /// composite key and a table-level one replaced an inline one.
+    #[tokio::test]
+    async fn a_second_primary_key_is_refused() {
+        let (e, s) = engine().await;
+        for sql in [
+            "CREATE TABLE mp (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))",
+            "CREATE TABLE mp (a INT PRIMARY KEY, b INT PRIMARY KEY)",
+            "CREATE TABLE mp (a INT, PRIMARY KEY (a), PRIMARY KEY (a))",
+        ] {
+            assert!(
+                matches!(err(&e, &s, sql).await, Error::MultiplePrimaryKey),
+                "{sql}"
+            );
+        }
+        run(&e, &s, "CREATE TABLE mp (id INT PRIMARY KEY, k INT)").await;
+        for sql in [
+            "ALTER TABLE mp ADD COLUMN j INT PRIMARY KEY",
+            "ALTER TABLE mp ADD PRIMARY KEY (k)",
+        ] {
+            let error = err(&e, &s, sql).await;
+            assert_eq!(error.mysql_code(), 1068, "{sql}");
+            assert_eq!(error.to_string(), "Multiple primary key defined");
+            assert_eq!(error.sqlstate(), b"42000");
+        }
+    }
+}

@@ -709,6 +709,10 @@ pub async fn create_table(
     let mut declarations = Vec::with_capacity(ct.columns.len());
     let mut col_meta: Vec<ColMeta> = Vec::with_capacity(ct.columns.len());
     let mut pk_cols: Vec<usize> = Vec::new();
+    // Each `PRIMARY KEY` declared, inline or table-level: a second is 1068,
+    // as in MySQL. Two inline ones made a composite key, and a table-level
+    // one replaced an inline one.
+    let mut primary_keys = 0usize;
     let mut indexes: Vec<IndexDef> = Vec::new();
     let mut checks: Vec<String> = Vec::new();
     let mut foreign_keys: Vec<ForeignKey> = Vec::new();
@@ -752,11 +756,16 @@ pub async fn create_table(
                 ColumnOption::NotNull => nullable = false,
                 ColumnOption::Unique { is_primary, .. } => {
                     if *is_primary {
+                        primary_keys += 1;
+                        if primary_keys > 1 {
+                            return Err(Error::MultiplePrimaryKey);
+                        }
                         pk_cols.push(idx);
                         nullable = false;
                     } else {
                         indexes.push(IndexDef {
-                            name: format!("uniq_{}", col.name.value),
+                            // Named after the column once all keys are in.
+                            name: String::new(),
                             cols: vec![idx],
                             unique: true,
                             vector: false,
@@ -798,6 +807,10 @@ pub async fn create_table(
     for c in &ct.constraints {
         match c {
             TableConstraint::PrimaryKey { columns: cols, .. } => {
+                primary_keys += 1;
+                if primary_keys > 1 {
+                    return Err(Error::MultiplePrimaryKey);
+                }
                 pk_cols.clear();
                 for ident in cols {
                     let i = columns
@@ -836,15 +849,7 @@ pub async fn create_table(
                     .as_ref()
                     .or(constraint_name.as_ref())
                     .map(|name| name.value.clone())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "uniq_{}",
-                            idxs.iter()
-                                .map(|&i| columns[i].name.clone())
-                                .collect::<Vec<_>>()
-                                .join("_")
-                        )
-                    });
+                    .unwrap_or_default();
                 let ucolls: Vec<elyra_core::Collation> =
                     idxs.iter().map(|&i| columns[i].collation).collect();
                 let single = idxs.len() == 1;
@@ -879,15 +884,7 @@ pub async fn create_table(
                 let name = index_name
                     .as_ref()
                     .map(|name| name.value.clone())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{name}_{}_idx",
-                            idxs.iter()
-                                .map(|&i| columns[i].name.clone())
-                                .collect::<Vec<_>>()
-                                .join("_")
-                        )
-                    });
+                    .unwrap_or_default();
                 let col_collations = idxs
                     .iter()
                     .map(|&i| columns[i].collation)
@@ -957,6 +954,28 @@ pub async fn create_table(
             }
             _ => {}
         }
+    }
+
+    // Name the keys declared without one as MySQL does, in declaration
+    // order: after their first column, `a_2`, `a_3`, ... when that is taken.
+    // A name given twice is 1061. Two keys used to share a generated name --
+    // `a INT UNIQUE, UNIQUE (a)` -- and wrote their entries over each other.
+    let mut named: Vec<String> = Vec::with_capacity(indexes.len());
+    for index in &mut indexes {
+        let taken = |name: &str, named: &[String]| {
+            name.eq_ignore_ascii_case("PRIMARY")
+                || named.iter().any(|other| other.eq_ignore_ascii_case(name))
+        };
+        if index.name.is_empty() {
+            let first = &columns[index.cols[0]].name;
+            index.name = implicit_index_name(first, |name| taken(name, &named));
+        } else if taken(&index.name, &named) {
+            return Err(Error::Catalog(
+                CatalogError::IndexExists,
+                format!("Duplicate key name '{}'", index.name),
+            ));
+        }
+        named.push(index.name.clone());
     }
 
     let def = TableDef {
@@ -4364,7 +4383,7 @@ async fn alter_add_primary_key_shadow(
         let old_definition = definition.clone();
 
         if definition.has_pk() {
-            return Err(Error::Query("multiple primary keys are not allowed".into()));
+            return Err(Error::MultiplePrimaryKey);
         }
         if columns.is_empty() {
             return Err(Error::Query(
@@ -4547,7 +4566,11 @@ async fn alter_table_inner(
     for op in ops {
         match op {
             AlterTableOperation::AddColumn { column_def, .. } => {
-                alter_add_column(db, &mut def, column_def).await?
+                alter_add_column(db, &mut def, column_def).await?;
+                let options = column_def.options.iter().map(|option| &option.option);
+                if inline_unique(options) {
+                    add_inline_unique(db, name, &tname, &mut def, &column_def.name.value).await?;
+                }
             }
             AlterTableOperation::DropColumn { column_name, .. } => {
                 alter_drop_column(db, &mut def, &column_name.value).await?
@@ -4590,6 +4613,9 @@ async fn alter_table_inner(
                     options,
                 )
                 .await?;
+                if inline_unique(options.iter()) {
+                    add_inline_unique(db, name, &tname, &mut def, &new_name.value).await?;
+                }
             }
             AlterTableOperation::ModifyColumn {
                 col_name,
@@ -4599,6 +4625,9 @@ async fn alter_table_inner(
             } => {
                 alter_change_column(db, &mut def, &col_name.value, None, data_type, options)
                     .await?;
+                if inline_unique(options.iter()) {
+                    add_inline_unique(db, name, &tname, &mut def, &col_name.value).await?;
+                }
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
                 alter_column_op(db, &mut def, &column_name.value, op).await?;
@@ -4729,6 +4758,15 @@ async fn alter_table_inner(
                         )))
                     }
                 };
+                // Unnamed, it is named as MySQL names it (see
+                // `implicit_index_name`), not `<table>_<cols>_idx`.
+                let idx_name = idx_name.or_else(|| {
+                    columns.first().map(|first| {
+                        Ident::new(implicit_index_name(&first.value, |n| {
+                            index_name_taken(&def, n)
+                        }))
+                    })
+                });
                 let ci = CreateIndex {
                     name: idx_name.map(|i| ObjectName(vec![i])),
                     table_name: name.clone(),
@@ -4771,11 +4809,83 @@ async fn alter_table_inner(
     Ok(QueryResult::Affected(0))
 }
 
+/// The name MySQL gives a key declared without one: its first column's,
+/// or `col_2`, `col_3`, ... when that is taken.
+fn implicit_index_name(column: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut name = column.to_string();
+    let mut suffix = 2;
+    while taken(&name) {
+        name = format!("{column}_{suffix}");
+        suffix += 1;
+    }
+    name
+}
+
+fn index_name_taken(def: &TableDef, name: &str) -> bool {
+    name.eq_ignore_ascii_case("PRIMARY")
+        || def
+            .indexes
+            .iter()
+            .any(|index| index.name.eq_ignore_ascii_case(name))
+}
+
+/// Whether a column definition says `UNIQUE` (not `PRIMARY KEY`).
+fn inline_unique<'a>(mut options: impl Iterator<Item = &'a ColumnOption>) -> bool {
+    options.any(|option| {
+        matches!(
+            option,
+            ColumnOption::Unique {
+                is_primary: false,
+                ..
+            }
+        )
+    })
+}
+
+/// The unique index an `ALTER TABLE ... ADD|MODIFY|CHANGE COLUMN c ... UNIQUE`
+/// declares, built as `ADD UNIQUE` builds one: over the existing rows, which
+/// must not repeat a value (1062). MySQL names it after the column, `c_2`,
+/// `c_3`, ... when that name is taken. The UNIQUE used to be dropped without
+/// a word, and the column took duplicates.
+async fn add_inline_unique(
+    db: &Session,
+    table: &ObjectName,
+    tname: &str,
+    def: &mut TableDef,
+    column: &str,
+) -> Result<()> {
+    // `create_index` reads the catalog: give it the column as altered so far.
+    db.commit_write(vec![(catalog_key(&def.name), def.encode()?)], vec![])
+        .await?;
+    let index_name = implicit_index_name(column, |name| index_name_taken(def, name));
+    let ci = CreateIndex {
+        name: Some(ObjectName(vec![Ident::new(index_name)])),
+        table_name: table.clone(),
+        using: None,
+        columns: vec![sqlparser::ast::OrderByExpr {
+            expr: Expr::Identifier(Ident::new(column)),
+            asc: None,
+            nulls_first: None,
+            with_fill: None,
+        }],
+        unique: true,
+        concurrently: false,
+        if_not_exists: false,
+        include: Vec::new(),
+        nulls_distinct: None,
+        with: Vec::new(),
+        predicate: None,
+    };
+    create_index(db, ci).await?;
+    *def = catalog::load(db, tname).await?;
+    Ok(())
+}
+
 /// Add a clustered primary key to a rowid table, re-keying every stored row and
 /// rebuilding secondary-index entries against the new clustered keys.
 async fn alter_add_primary_key(db: &Session, def: &mut TableDef, columns: &[Ident]) -> Result<()> {
     if def.has_pk() {
-        return Err(Error::Query("multiple primary keys are not allowed".into()));
+        return Err(Error::MultiplePrimaryKey);
     }
     if columns.is_empty() {
         return Err(Error::Query(
@@ -5473,7 +5583,7 @@ async fn alter_add_column(
         return Err(Error::JsonKey(col.name.value.clone()));
     }
     if is_primary && def.has_pk() {
-        return Err(Error::Query("multiple primary keys are not allowed".into()));
+        return Err(Error::MultiplePrimaryKey);
     }
     if meta.auto_increment && !is_primary {
         return Err(Error::Unsupported(
