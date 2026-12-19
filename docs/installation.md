@@ -17,6 +17,19 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.32"
+
+    No change to the database file; a 1.13.31 database opens in 1.13.32
+    unchanged. Things to check: refused logins are 1045 (was 1698);
+    accounts with write grants can no longer write on a replica or Raft
+    follower; `elyrasql mcp` takes one read or row change per call and
+    refuses SET, USE, transactions and schema changes; `serve --binlog`
+    refuses a binlog that a stopped `binlog replay --until-lsn` came from,
+    or one with a gap; the Raft log gains a CRC32 per entry, readable by
+    older releases. Integer columns are range-checked in `CREATE TABLE ...
+    AS SELECT`, defaults and `ALTER` in every `sql_mode`. See the
+    changelog.
+
 !!! note "Upgrading to 1.13.31"
 
     No change to the database file; a 1.13.30 database opens in 1.13.31
@@ -1176,8 +1189,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.31   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.31
+docker pull ghcr.io/kwhorne/elyrasql:1.13.32   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.32
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
