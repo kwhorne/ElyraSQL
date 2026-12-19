@@ -229,6 +229,17 @@ impl Engine {
         exec::drop_orphan_temp_tables(&self.session()).await
     }
 
+    /// Drop `sess`'s temporary tables now, as its end does. For a caller
+    /// that ends a session outside a runtime (an embedded connection), where
+    /// the session's own drop cannot run them.
+    pub async fn drop_temp_tables(&self, sess: &Session) -> elyra_core::Result<()> {
+        sess.rollback();
+        for stored in sess.take_temp_tables() {
+            exec::drop_temp_table_storage(sess, &stored).await?;
+        }
+        Ok(())
+    }
+
     /// Bring every declared embedding index up to date once, and wait for it.
     ///
     /// `Ok(None)` when no embeddings provider is configured. This is the

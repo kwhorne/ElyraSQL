@@ -345,6 +345,23 @@ pub struct Connection {
     user: String,
 }
 
+/// A connection's temporary tables go with it, as a server connection's do.
+/// The session's own drop runs that on the runtime it is dropped in; an
+/// embedded connection is dropped outside one, so it runs it here.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        if tokio::runtime::Handle::try_current().is_ok() || !self.session.has_temp_tables() {
+            return;
+        }
+        if let Err(e) = self
+            .rt
+            .block_on(self.engine.drop_temp_tables(&self.session))
+        {
+            tracing::warn!(error = %e, "temporary tables not dropped; the next open drops them");
+        }
+    }
+}
+
 impl Connection {
     /// Run one or more `;`-separated statements, returning one [`Outcome`] each.
     pub fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
@@ -539,4 +556,28 @@ fn temp_path() -> PathBuf {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     path
+}
+
+#[cfg(test)]
+mod temp_table_tests {
+    use super::Database;
+
+    /// An embedded connection is dropped outside the runtime, where the
+    /// session's own drop cannot drop its temporary tables; the connection
+    /// drops them itself.
+    #[test]
+    fn a_connections_temporary_tables_go_with_it() {
+        let db = Database::temporary().unwrap();
+        let conn = db.connect();
+        conn.execute("CREATE TEMPORARY TABLE t (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1), (2)").unwrap();
+        drop(conn);
+        let watcher = db.engine().session();
+        let left = db
+            .rt
+            .block_on(watcher.scan_batch(b"catalog::elyra$tmp$".to_vec(), None, 16))
+            .unwrap();
+        assert!(left.is_empty(), "{} temporary tables left", left.len());
+    }
 }
