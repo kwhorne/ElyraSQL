@@ -31,6 +31,46 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **Cluster: a snapshot part with keys out of order is refused.** It made an
   inverted range, on which the storage panicked and the server aborted. An
   inverted range is now empty everywhere in the storage.
+- **C API: `elyra_last_error()` stays valid until the next failing call**, as
+  documented. Every call freed it, also a successful one, so a host that
+  read the message, ran a cleanup call and then logged it read freed memory.
+- **C API: a failing call sets its out-pointer to `NULL`.** It left it
+  untouched, so a cleanup path freeing an uninitialised handle freed a wild
+  pointer.
+- **C API: binary values come back whole.** A value holding a NUL byte (any
+  `BINARY(n)`, most binary strings) was an error, and a binary string's
+  non-UTF-8 bytes were replaced. A value's bytes are now returned as stored,
+  with the new `elyra_rows_value_len` for their length.
+- **Embedded: a `Connection` may outlive its `Database`.** Dropping the
+  `Database` first waited 5 seconds and then deleted a temporary database's
+  file under the live connection. The file now closes, and a temporary one is
+  deleted, when the last handle is dropped.
+- **A recursive CTE's `LIMIT` / `OFFSET` applies to the CTE.** It was copied
+  into the anchor and into every iteration: `LIMIT 5 OFFSET 1` returned no
+  rows, and `LIMIT 4` without a `WHERE` ran until the iteration limit. Now it
+  applies once to all rows and ends the recursion when it is reached, as in
+  MySQL. An `ORDER BY` there is 1235, as in MySQL; it was 1054.
+- **A recursive CTE can no longer take the server's memory.** Its rows are
+  held in memory, and a recursive term that multiplies them (a cross join
+  with two rows doubles them each iteration) ran the server out of memory
+  well within the iteration limit. It is now refused past
+  `ELYRASQL_CTE_MAX_BYTES` (default 1 GiB).
+- The iteration limit is `@@cte_max_recursion_depth`, settable per session
+  as in MySQL (default 1000), and exceeding it is 3636 with MySQL's text; it
+  was a fixed 1000 and 1105.
+- **`CREATE TEMPORARY TABLE` makes a temporary table.** It made an
+  ordinary table: every connection saw it, it stayed after the connection
+  ended, and `CREATE TEMPORARY TABLE t` failed with 1050 when a table `t`
+  existed -- after which `DROP TABLE t` dropped the real table. Now it is the
+  connection's own, as in MySQL: other connections do not see it and can
+  have their own of the same name, it hides a table of the same name, `DROP
+  TABLE` drops it first, and it is dropped when the connection ends or is
+  reset. Listings do not show it, and `SHOW CREATE TABLE` shows `CREATE
+  TEMPORARY TABLE`. A start drops any a crash left behind. A view over one
+  is 1352, a trigger on one 1361, and a foreign key on or to one 1215/1824,
+  as in MySQL.
+- `DROP TABLE` of a missing table is 1051 (`Unknown table 'db.t'`), as in
+  MySQL; it was 1146.
 
 ## [1.13.31] - 2026-12-19
 
