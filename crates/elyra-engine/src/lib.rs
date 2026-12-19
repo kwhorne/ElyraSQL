@@ -13262,7 +13262,6 @@ mod recursive_cte_tests {
     }
 }
 
-
 #[cfg(test)]
 mod sql_edge_case_tests {
     //! Edge cases of an external audit (P2-3). Every expected value is one
