@@ -8,6 +8,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **A recursive CTE's `LIMIT` / `OFFSET` applies to the CTE.** It was copied
+  into the anchor and into every iteration: `LIMIT 5 OFFSET 1` returned no
+  rows, and `LIMIT 4` without a `WHERE` ran until the iteration limit. Now it
+  applies once to all rows and ends the recursion when it is reached, as in
+  MySQL. An `ORDER BY` there is 1235, as in MySQL; it was 1054.
+- **A recursive CTE can no longer take the server's memory.** Its rows are
+  held in memory, and a recursive term that multiplies them (a cross join
+  with two rows doubles them each iteration) ran the server out of memory
+  well within the iteration limit. It is now refused past
+  `ELYRASQL_CTE_MAX_BYTES` (default 1 GiB).
+- The iteration limit is `@@cte_max_recursion_depth`, settable per session
+  as in MySQL (default 1000), and exceeding it is 3636 with MySQL's text; it
+  was a fixed 1000 and 1105.
 - **`CREATE TEMPORARY TABLE` makes a temporary table.** It made an
   ordinary table: every connection saw it, it stayed after the connection
   ended, and `CREATE TEMPORARY TABLE t` failed with 1050 when a table `t`
