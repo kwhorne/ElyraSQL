@@ -3242,6 +3242,10 @@ impl Engine {
                 "group_concat_max_len" => {
                     sess.set_group_concat_max_len(session_usize(&value, "group_concat_max_len")?)
                 }
+                // MySQL's range, 0 to 2^32 - 1; a larger value is clamped.
+                "cte_max_recursion_depth" => sess.set_cte_max_recursion_depth(
+                    session_usize(&value, "cte_max_recursion_depth")?.min(u32::MAX as usize),
+                ),
                 "transaction_isolation" | "tx_isolation" => {
                     sess.set_transaction_isolation(&session_text(value, "transaction_isolation")?)?
                 }
@@ -13095,5 +13099,165 @@ mod temp_table_tests {
             crate::session::client_table_names("no such table: t"),
             "no such table: t"
         );
+    }
+}
+
+#[cfg(test)]
+mod recursive_cte_tests {
+    //! A recursive CTE's `LIMIT` / `OFFSET`, `ORDER BY`, depth and memory.
+    //! Every expected value is one MySQL 8.4 returned for the same statement,
+    //! unless a test says otherwise.
+    use super::{Engine, Privilege, QueryResult};
+
+    fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let result = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0);
+        let QueryResult::Rows(mut stream) = result else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn error(e: &Engine, s: &crate::Session, sql: &str) -> elyra_core::Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    #[tokio::test]
+    async fn limit_and_offset_apply_to_the_whole_cte_and_end_the_recursion() {
+        let (e, s) = engine();
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 5 OFFSET 1",
+                &["2", "3", "4", "5", "6"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 4",
+                &["1", "2", "3", "4"],
+            ),
+            (
+                "SELECT 1 UNION SELECT n + 1 FROM c LIMIT 3",
+                &["1", "2", "3"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 2, 3",
+                &["3", "4", "5"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT n + 2 FROM c LIMIT 5",
+                &["1", "2", "3", "4", "5"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 LIMIT 10 OFFSET 1",
+                &["2", "3"],
+            ),
+            ("SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 0", &[]),
+        ];
+        for (body, want) in cases {
+            let sql = format!("WITH RECURSIVE c(n) AS ({body}) SELECT n FROM c");
+            assert_eq!(rows(&e, &s, &sql).await, *want, "{sql}");
+        }
+        // The outer query's own LIMIT is the outer query's.
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) \
+                 SELECT n FROM c ORDER BY n DESC LIMIT 2"
+            )
+            .await,
+            ["3", "2"]
+        );
+        let order = error(
+            &e,
+            &s,
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10 \
+             ORDER BY n DESC LIMIT 3) SELECT * FROM c",
+        )
+        .await;
+        assert_eq!(order.mysql_code(), 1235, "{order}");
+    }
+
+    #[tokio::test]
+    async fn the_recursion_depth_is_cte_max_recursion_depth() {
+        let (e, s) = engine();
+        let deep = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) \
+                    SELECT COUNT(*) FROM c";
+        assert_eq!(rows(&e, &s, deep).await, ["10"]);
+        e.execute(
+            "SET SESSION cte_max_recursion_depth = 5",
+            Privilege::Admin,
+            &s,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&e, &s, "SELECT @@cte_max_recursion_depth").await,
+            ["5"]
+        );
+        let too_deep = error(&e, &s, deep).await;
+        assert_eq!(too_deep.mysql_code(), 3636);
+        assert_eq!(
+            too_deep.to_string(),
+            "Recursive query aborted after 6 iterations. Try increasing \
+             @@cte_max_recursion_depth to a larger value."
+        );
+        // The default, 1000: a CTE that needs 1001 iterations is refused.
+        let (e, s) = engine();
+        let error = error(
+            &e,
+            &s,
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1001) \
+             SELECT COUNT(*) FROM c",
+        )
+        .await;
+        assert_eq!(error.mysql_code(), 3636);
+        assert!(
+            error.to_string().contains("after 1001 iterations"),
+            "{error}"
+        );
+    }
+
+    /// Not MySQL's: it spills to disk. Here the rows are held in memory, and
+    /// a CTE that would hold more than its budget is refused instead of
+    /// taking the server's memory.
+    #[tokio::test]
+    async fn a_cte_that_outgrows_its_memory_is_refused() {
+        let (e, s) = engine();
+        crate::exec::CTE_MAX_BYTES_FOR_TEST.with(|bytes| bytes.set(Some(1 << 20)));
+        let boom = "WITH RECURSIVE boom(n) AS (SELECT 1 UNION ALL SELECT b.n + 1 FROM boom b, \
+                    (SELECT 1 UNION ALL SELECT 2) t WHERE b.n < 31) SELECT COUNT(*) FROM boom";
+        let error = error(&e, &s, boom).await;
+        crate::exec::CTE_MAX_BYTES_FOR_TEST.with(|bytes| bytes.set(None));
+        assert!(
+            error.to_string().contains("ELYRASQL_CTE_MAX_BYTES"),
+            "{error}"
+        );
+        // Within the budget, the same shape runs.
+        let small = boom.replace("b.n < 31", "b.n < 12");
+        assert_eq!(rows(&e, &s, &small).await, ["4095"]);
     }
 }

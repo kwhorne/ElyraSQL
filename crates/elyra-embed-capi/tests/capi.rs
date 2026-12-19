@@ -209,8 +209,21 @@ fn a_connection_may_outlive_the_database_handle() {
 
         // The session holds its own handle on the engine, so this must not
         // invalidate it — a host language freeing in the wrong order is a
-        // realistic accident, and it should not be a use-after-free.
+        // realistic accident, and it should not be a use-after-free. Nor may it
+        // wait for the connection (it waited 5 s) or delete the temporary file
+        // under it: the file goes with the last handle.
+        let path = read(elyra_db_path(db)).expect("a path");
+        let started = std::time::Instant::now();
         elyra_db_free(db);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "freeing the database waited {:?} for its connection",
+            started.elapsed()
+        );
+        assert!(
+            std::path::Path::new(&path).exists(),
+            "the file was deleted under a live connection"
+        );
 
         let mut rows = ptr::null_mut();
         assert_eq!(
@@ -221,6 +234,114 @@ fn a_connection_may_outlive_the_database_handle() {
 
         elyra_rows_free(rows);
         elyra_conn_free(conn);
+        assert!(
+            !std::path::Path::new(&path).exists(),
+            "the temporary file outlived its last handle"
+        );
+    }
+}
+
+/// The message stays readable until the next *failing* call: a host reads the
+/// pointer, runs a cleanup call that succeeds, then logs it.
+#[test]
+fn an_error_message_outlives_a_successful_call() {
+    unsafe {
+        let mut db = ptr::null_mut();
+        assert_eq!(elyra_db_open_temporary(&mut db), ELYRA_OK);
+        let mut conn = ptr::null_mut();
+        assert_eq!(elyra_db_connect(db, &mut conn), ELYRA_OK);
+        assert_eq!(
+            elyra_conn_execute(
+                conn,
+                cstr("SELECT * FROM missing").as_ptr(),
+                ptr::null_mut()
+            ),
+            ELYRA_ERR
+        );
+        let message = elyra_last_error();
+        let text = read(message).expect("a message");
+        assert_eq!(
+            elyra_conn_execute(conn, cstr("ROLLBACK").as_ptr(), ptr::null_mut()),
+            ELYRA_OK
+        );
+        assert!(elyra_last_error().is_null());
+        assert_eq!(read(message).as_deref(), Some(text.as_str()));
+        elyra_conn_free(conn);
+        elyra_db_free(db);
+    }
+}
+
+/// A failing call sets its out-pointer to null, so a cleanup path that frees
+/// it unconditionally frees null instead of whatever was there.
+#[test]
+fn a_failing_call_nulls_its_out_pointer() {
+    unsafe {
+        let mut db = ptr::null_mut();
+        assert_eq!(elyra_db_open_temporary(&mut db), ELYRA_OK);
+        let mut conn = ptr::null_mut();
+        assert_eq!(elyra_db_connect(db, &mut conn), ELYRA_OK);
+
+        let mut rows = std::ptr::NonNull::<ElyraRows>::dangling().as_ptr();
+        assert_eq!(
+            elyra_conn_query(conn, cstr("SELECT * FROM missing").as_ptr(), &mut rows),
+            ELYRA_ERR
+        );
+        assert!(rows.is_null());
+        elyra_rows_free(rows);
+
+        let mut other = std::ptr::NonNull::<ElyraDb>::dangling().as_ptr();
+        assert_eq!(elyra_db_open(ptr::null(), &mut other), ELYRA_ERR);
+        assert!(other.is_null());
+
+        elyra_conn_free(conn);
+        elyra_db_free(db);
+    }
+}
+
+/// A binary value holds NUL bytes (`BINARY(n)` pads with them): it is
+/// returned with its length, byte for byte. It used to be an error.
+#[test]
+fn a_binary_value_comes_back_whole() {
+    unsafe {
+        let mut db = ptr::null_mut();
+        assert_eq!(elyra_db_open_temporary(&mut db), ELYRA_OK);
+        let mut conn = ptr::null_mut();
+        assert_eq!(elyra_db_connect(db, &mut conn), ELYRA_OK);
+        assert_eq!(
+            elyra_conn_execute(
+                conn,
+                cstr("CREATE TABLE b (k BINARY(4), v VARBINARY(8))").as_ptr(),
+                ptr::null_mut()
+            ),
+            ELYRA_OK
+        );
+        assert_eq!(
+            elyra_conn_execute(
+                conn,
+                cstr("INSERT INTO b VALUES (X'61000000', X'00FF6200')").as_ptr(),
+                ptr::null_mut()
+            ),
+            ELYRA_OK
+        );
+        let mut rows = ptr::null_mut();
+        assert_eq!(
+            elyra_conn_query(conn, cstr("SELECT k, v, 'text' FROM b").as_ptr(), &mut rows),
+            ELYRA_OK,
+            "{:?}",
+            read(elyra_last_error())
+        );
+        let bytes = |col: usize| {
+            let len = elyra_rows_value_len(rows, 0, col);
+            std::slice::from_raw_parts(elyra_rows_value(rows, 0, col) as *const u8, len).to_vec()
+        };
+        assert_eq!(bytes(0), [0x61, 0, 0, 0]);
+        assert_eq!(bytes(1), [0, 0xFF, 0x62, 0]);
+        assert_eq!(bytes(2), b"text");
+        assert_eq!(read(elyra_rows_value(rows, 0, 2)).as_deref(), Some("text"));
+        assert_eq!(elyra_rows_value_len(rows, 9, 9), 0);
+        elyra_rows_free(rows);
+        elyra_conn_free(conn);
+        elyra_db_free(db);
     }
 }
 
