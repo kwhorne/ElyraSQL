@@ -176,6 +176,15 @@ gaps:
   `GROUP BY ... WITH ROLLUP`, set operations, numeric value-offset `RANGE`
   frames, and peer-offset `GROUPS` frames are supported. Temporal `RANGE`
   offsets are not yet supported.
+- A recursive CTE works as in MySQL:
+  - A `LIMIT` / `OFFSET` on its body applies to all its rows and ends the
+    recursion once that many exist, and an `ORDER BY` there is 1235.
+  - It may run `@@cte_max_recursion_depth` iterations (default 1000,
+    settable per session); one more is 3636.
+
+  Unlike MySQL, which spills to disk, its rows are held in memory. A CTE that
+  would hold more than `ELYRASQL_CTE_MAX_BYTES` (default 1 GiB) is refused
+  with an error naming that setting.
 - Views, **materialized views**, row-level triggers, and stored procedures
   (parameters, local and session variables, `IF`/`WHILE`/`LOOP`/`REPEAT`,
   cursors, condition handlers) are supported; user-defined functions and
