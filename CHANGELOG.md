@@ -6,6 +6,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.33] - 2026-12-19
+
+`BINARY(n)` holds n bytes, padded with `0x00`, as in MySQL.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `BINARY(n)` values are padded to n bytes as they are written. Rows
+  written before keep their unpadded values, which no longer equal a
+  padded value (`X'61'` is not `X'61000000'`); `ALTER TABLE t MODIFY b
+  BINARY(n)` pads them, and refuses with 1062 if two primary keys become
+  one.
+- A `BINARY` or `VARBINARY` value longer than its column is 1406 in strict
+  mode, counted in bytes; it was stored whole.
+- The text of 1406 no longer starts with `data too long:`.
+
 ### Fixed
 
 - **`BINARY(n)` holds n bytes, padded with `0x00`.** A shorter value was
