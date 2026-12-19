@@ -6,6 +6,32 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Cluster: the commit quorum is over the members.** It was over the
+  followers that had answered, so right after `AddPeer` a majority of the
+  old members committed (two of five), and a removed member kept counting.
+  A member that has not answered now counts as holding nothing, and
+  `RemovePeer` forgets its progress.
+- **Cluster: a write is never answered with another write's result.** A
+  leader deposed between its check and its append could leave a client
+  waiting on an index that a later leadership filled with another entry, and
+  answer it `OK`. A proposal now looks at the leadership again after it
+  waits, a new leadership fails the waiters of an earlier one, and an entry
+  of an earlier term is never appended after one of a later term.
+- **Cluster: no entry is applied while a snapshot is installed**, so one
+  applied late can no longer put older data and an older applied index over
+  the snapshot.
+- **Cluster: crash safety with `ELYRASQL_SYNC=normal`.** The log was
+  compacted, and a snapshot recorded as installed, before the database had
+  the data on disk; a power loss could leave a node behind its log's start,
+  with entries gone from both. The database is flushed first now, and a node
+  that starts behind its log's start starts over as a new member and is sent
+  the leader's database.
+- **Cluster: a snapshot part with keys out of order is refused.** It made an
+  inverted range, on which the storage panicked and the server aborted. An
+  inverted range is now empty everywhere in the storage.
+
 ## [1.13.31] - 2026-12-19
 
 `UNIQUE` on a column in `ALTER TABLE` builds its index, keys without a
