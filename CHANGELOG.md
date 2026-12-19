@@ -8,6 +8,17 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`caching_sha2_password`: a password for an account without one is
+  refused.** With `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`, any password
+  opened an account created with an empty password. It is now refused with
+  1045, as in MySQL. A server without accounts still takes any password.
+- **A client that answers with another plugin is asked to switch.** The
+  server sent an Auth Switch Request only when the client's answer was empty,
+  so a client whose plugin differs from the account's -- most often in a
+  `COM_CHANGE_USER` -- had its answer checked as the wrong plugin's and was
+  refused. It is now asked whenever the plugins differ, as in MySQL.
+- A refused login is 1045 (`Access denied for user 'u' (using password:
+  YES)`), as in MySQL; it was 1698 with a text of ElyraSQL's own.
 - **An integer column holds only its range.** `CREATE TABLE t (c TINYINT)
   AS SELECT 1000`, a `DEFAULT 1000` on a TINYINT, and `MODIFY` to a narrower
   type outside strict mode each stored a value the column cannot hold, and a
