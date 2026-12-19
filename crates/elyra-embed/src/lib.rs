@@ -44,11 +44,12 @@
 //! the same rule SQLite's single-writer model follows. Opening a file another
 //! live handle holds fails with [`Error::StorageLocked`].
 //!
-//! Closing is deterministic: dropping a [`Database`] waits for the storage
-//! writer to release the file, so reopening the same path immediately afterwards
-//! is safe rather than a race. A [`Connection`] that outlives its `Database`
-//! keeps the file, and the drop reports that rather than hanging — see
-//! [`CLOSE_WAIT`].
+//! Closing is deterministic: the file is closed when the [`Database`] and every
+//! [`Connection`] from it are dropped, and the last of them to go waits for the
+//! storage writer to release it, so reopening the same path immediately
+//! afterwards is safe rather than a race. A `Connection` may outlive its
+//! `Database`; the file (and a [`Database::temporary`] one's deletion) waits
+//! for it.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -71,11 +72,13 @@ pub use elyra_core::{Collation, ColumnDef, ColumnType, Error, Privilege, Result,
 /// duration still fails, just after this long.
 pub const DEFAULT_LOCK_WAIT: Duration = Duration::from_secs(2);
 
-/// How long dropping a [`Database`] waits for the file to be released.
+/// How long closing a database waits for the file to be released.
 ///
-/// Exceeding it means a [`Connection`] outlived the `Database` it came from --
-/// the writer cannot exit while any handle survives. That is a caller bug rather
-/// than a slow disk, so it is logged and the drop returns instead of hanging.
+/// The close runs when the last [`Database`] or [`Connection`] handle on the file
+/// is dropped, so nothing of this crate's still holds it; exceeding the wait
+/// means a handle obtained some other way (an [`Engine`] clone) did. That is a
+/// caller bug rather than a slow disk, so it is logged and the drop returns
+/// instead of hanging.
 pub const CLOSE_WAIT: Duration = Duration::from_secs(5);
 
 /// Rows pulled from a stream per step while materialising a result set. Matches
@@ -188,10 +191,19 @@ pub struct Config {
 /// call [`Database::connect`] per unit of work that needs its own session state
 /// (current database, transaction, user variables).
 pub struct Database {
+    shared: Arc<Shared>,
+}
+
+/// What a [`Database`] and its [`Connection`]s share: the file is closed (and a
+/// temporary one deleted) when the last of them is dropped. A connection used
+/// to hold only the engine, so a `Database` dropped before it waited
+/// [`CLOSE_WAIT`] for a writer that could not exit, then deleted a temporary
+/// database's file under the live connection.
+struct Shared {
     /// `Option` only so [`Drop`] can release the engine before waiting for the
     /// file: the writer cannot exit while a handle on it survives.
     engine: Option<Engine>,
-    rt: Arc<Runtime>,
+    rt: Runtime,
     closed: elyra_storage::CloseWaiter,
     path: PathBuf,
     /// Paths to delete on drop, for [`Database::temporary`].
@@ -206,6 +218,15 @@ impl Database {
 
     /// Open (or create) a database file with explicit configuration.
     pub fn open_with(path: impl AsRef<Path>, config: Config) -> Result<Self> {
+        Self::open_inner(path, config, None)
+    }
+
+    /// Open `path`; `cleanup` is what to delete when the file is closed.
+    fn open_inner(
+        path: impl AsRef<Path>,
+        config: Config,
+        cleanup: Option<Vec<PathBuf>>,
+    ) -> Result<Self> {
         reject_ambient_runtime("Database::open")?;
         let path = path.as_ref().to_path_buf();
         let rt = build_runtime(&config)?;
@@ -223,11 +244,13 @@ impl Database {
 
         let closed = engine.db().close_waiter();
         Ok(Self {
-            engine: Some(engine),
-            rt: Arc::new(rt),
-            closed,
-            path,
-            cleanup: None,
+            shared: Arc::new(Shared {
+                engine: Some(engine),
+                rt,
+                closed,
+                path,
+                cleanup,
+            }),
         })
     }
 
@@ -243,14 +266,13 @@ impl Database {
     /// [`Database::temporary`] with explicit configuration.
     pub fn temporary_with(config: Config) -> Result<Self> {
         let path = temp_path();
-        let mut db = Self::open_with(&path, config)?;
         // The vector index cache is written to a sibling directory rather than
         // into the database file, so removing the file alone would leak it.
-        db.cleanup = Some(vec![
+        let cleanup = vec![
             path.clone(),
             PathBuf::from(format!("{}.vidx", path.display())),
-        ]);
-        Ok(db)
+        ];
+        Self::open_inner(&path, config, Some(cleanup))
     }
 
     /// A new session over the shared database, with full privileges.
@@ -266,22 +288,22 @@ impl Database {
     /// grants resolve. Useful for testing an application's own grant model.
     pub fn connect_as(&self, privilege: Privilege, user: &str) -> Connection {
         Connection {
-            engine: self.engine().clone(),
-            rt: self.rt.clone(),
             session: self.engine().session(),
+            engine: self.engine().clone(),
             privilege,
             user: user.to_string(),
+            shared: self.shared.clone(),
         }
     }
 
     /// The engine, which is always present until [`Drop`] takes it.
     fn engine(&self) -> &Engine {
-        self.engine.as_ref().expect("engine is taken only in Drop")
+        self.shared.engine()
     }
 
     /// Path of the database file.
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.shared.path
     }
 
     /// Copy a consistent snapshot to a new file, without blocking writers.
@@ -289,20 +311,27 @@ impl Database {
     pub fn backup_to(&self, dest: impl AsRef<Path>) -> Result<u64> {
         reject_ambient_runtime("Database::backup_to")?;
         let dest = dest.as_ref().to_path_buf();
-        self.rt.block_on(self.engine().db().backup_to(dest))
+        self.shared.rt.block_on(self.engine().db().backup_to(dest))
     }
 }
 
 impl std::fmt::Debug for Database {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Database")
-            .field("path", &self.path)
-            .field("temporary", &self.cleanup.is_some())
+            .field("path", &self.shared.path)
+            .field("temporary", &self.shared.cleanup.is_some())
             .finish_non_exhaustive()
     }
 }
 
-impl Drop for Database {
+impl Shared {
+    /// The engine, which is always present until [`Drop`] takes it.
+    fn engine(&self) -> &Engine {
+        self.engine.as_ref().expect("engine is taken only in Drop")
+    }
+}
+
+impl Drop for Shared {
     fn drop(&mut self) {
         // Release the engine first, then wait for the storage writer to finish
         // and let go of the file. Without the wait, the lock outlives this
@@ -314,7 +343,7 @@ impl Drop for Database {
         if !self.closed.wait(CLOSE_WAIT) {
             tracing::warn!(
                 path = %self.path.display(),
-                "database file still held after close; a Connection outlived its Database"
+                "database file still held after close; an Engine handle outlived the Database"
             );
         }
 
@@ -336,18 +365,20 @@ impl Drop for Database {
 /// One session over an embedded database: its own current database, transaction
 /// and user variables, exactly like one server connection.
 pub struct Connection {
-    engine: Engine,
-    rt: Arc<Runtime>,
+    // Dropped in this order: the session and the engine handle before the
+    // shared state, whose drop waits for every handle on the file to go.
     session: Session,
+    engine: Engine,
     privilege: Privilege,
     user: String,
+    shared: Arc<Shared>,
 }
 
 impl Connection {
     /// Run one or more `;`-separated statements, returning one [`Outcome`] each.
     pub fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
         reject_ambient_runtime("Connection::execute")?;
-        self.rt.block_on(async {
+        self.shared.rt.block_on(async {
             let results = self
                 .engine
                 .execute_as(sql, self.privilege, &self.user, &self.session)
@@ -402,6 +433,7 @@ impl Connection {
     pub fn describe(&self, sql: &str) -> Result<Option<Schema>> {
         reject_ambient_runtime("Connection::describe")?;
         Ok(self
+            .shared
             .rt
             .block_on(self.engine.describe_query(sql, &self.session)))
     }

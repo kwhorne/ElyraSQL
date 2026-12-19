@@ -6,6 +6,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **C API: `elyra_last_error()` stays valid until the next failing call**, as
+  documented. Every call freed it, also a successful one, so a host that
+  read the message, ran a cleanup call and then logged it read freed memory.
+- **C API: a failing call sets its out-pointer to `NULL`.** It left it
+  untouched, so a cleanup path freeing an uninitialised handle freed a wild
+  pointer.
+- **C API: binary values come back whole.** A value holding a NUL byte (any
+  `BINARY(n)`, most binary strings) was an error, and a binary string's
+  non-UTF-8 bytes were replaced. A value's bytes are now returned as stored,
+  with the new `elyra_rows_value_len` for their length.
+- **Embedded: a `Connection` may outlive its `Database`.** Dropping the
+  `Database` first waited 5 seconds and then deleted a temporary database's
+  file under the live connection. The file now closes, and a temporary one is
+  deleted, when the last handle is dropped.
+
 ## [1.13.31] - 2026-12-19
 
 `UNIQUE` on a column in `ALTER TABLE` builds its index, keys without a
