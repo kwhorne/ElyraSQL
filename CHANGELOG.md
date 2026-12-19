@@ -21,6 +21,33 @@ All notable changes to ElyraSQL are documented here. The format is based on
   as in MySQL.
 - `DROP TABLE` of a missing table is 1051 (`Unknown table 'db.t'`), as in
   MySQL; it was 1146.
+- A negated integer literal beyond BIGINT (`-9223372036854775809`,
+  `-(18446744073709551615)`) is a DECIMAL, as in MySQL; it was 1690. So
+  `SELECT * ... WHERE a > -9223372036854775809` answers as `SELECT COUNT(*)`
+  with the same `WHERE` already did. Negating such a column value is still
+  1690.
+- **A row in `IN` and `NOT IN` is three-valued.** `(1, 9) NOT IN ((1, NULL))`
+  is NULL, as in MySQL; it was 1, so `WHERE (a, b) NOT IN (...)` kept rows
+  MySQL drops. `(a, b) IN (SELECT x, y ...)` compares whole rows; it compared
+  only the first column and never matched. A row of another width is 1241.
+- A UNION's `ORDER BY` takes an expression of its columns (`ORDER BY -a`);
+  it was refused as an unknown column.
+- **An interval or count at the ends of BIGINT no longer panics.**
+  `DATE_ADD`/`DATE_SUB`, `+`/`- INTERVAL`, `ADDDATE` and `TIMESTAMPADD` with
+  an interval such as `9223372036854775807 SECOND` overflowed, and
+  `SUBSTRING_INDEX(s, d, -9223372036854775808)` too; the panic dropped the
+  connection, or with the release build's `panic = "abort"` the server. A
+  result outside years 0000-9999 is NULL, as in MySQL; it was a date such as
+  `10000-01-01` (MySQL also warns 1441, ElyraSQL does not yet).
+- **JSON paths and numbers follow the grammar.** An unclosed path (`'$."abc'`,
+  `'$[0'`) is 3143; it was read as if closed. A number JSON does not have
+  (`+1`, `.5`, `1.`, `01`, or `1e500`, beyond a double) is invalid JSON
+  (3141, `JSON_VALID` 0), as in MySQL; it was accepted.
+- **A stored procedure's body splits outside quotes and comments.** A `;` or
+  a keyword in a `\'`-escaped string, a `"..."` string, a `` `...` `` name or a
+  `--`, `#` or `/* */` comment split the statement or started a block, so the
+  procedure failed with a syntax error. Comments are now dropped and the
+  others kept whole, as MySQL reads them.
 
 ## [1.13.31] - 2026-12-19
 

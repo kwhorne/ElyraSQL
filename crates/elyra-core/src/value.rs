@@ -995,16 +995,15 @@ fn parse_json_string(b: &[u8], p: &mut usize) -> bool {
     false
 }
 
+/// A JSON number as `json::parse` reads one (see `json::number_end`).
 fn parse_json_number(b: &[u8], p: &mut usize) -> bool {
-    let start = *p;
-    while *p < b.len() && matches!(b[*p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-        *p += 1;
+    match crate::json::number_end(b, *p) {
+        Some(end) => {
+            *p = end;
+            true
+        }
+        None => false,
     }
-    *p > start && s_from(b, start, *p).parse::<f64>().is_ok()
-}
-
-fn s_from(b: &[u8], a: usize, z: usize) -> std::borrow::Cow<'_, str> {
-    String::from_utf8_lossy(&b[a..z])
 }
 
 fn parse_json_array(b: &[u8], p: &mut usize, depth: u32) -> bool {
