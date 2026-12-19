@@ -1928,6 +1928,9 @@ pub enum ErrorKind {
     ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN = 3105,
     /// A path expression is not a path to a cell in an array.
     ER_INVALID_JSON_PATH_ARRAY_CELL = 3165,
+    /// Recursive query aborted after %u iterations. Try increasing
+    /// @@cte_max_recursion_depth to a larger value.
+    ER_CTE_MAX_RECURSION_DEPTH = 3636,
     /// Check constraint '%s' is violated.
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
     /// No value was found by '%s' on the specified path.
@@ -2833,6 +2836,7 @@ impl From<u16> for ErrorKind {
             3154_u16 => ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG,
             3158_u16 => ErrorKind::ER_JSON_DOCUMENT_NULL_KEY,
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
+            3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
             3966_u16 => ErrorKind::ER_MISSING_JSON_VALUE,
             // A code missing from this table is a server bug, but one that
@@ -3735,6 +3739,7 @@ impl ErrorKind {
             | ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP
             | ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER
             | ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+            | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
             | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED => b"HY000",
             ErrorKind::ER_XAER_NOTA => b"XAE04",
             ErrorKind::ER_XA_RBROLLBACK => b"XA100",
