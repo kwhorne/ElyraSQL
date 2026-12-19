@@ -25826,11 +25826,19 @@ fn resolve_subqueries<'a>(
             } => {
                 let inner = resolve_subqueries(db, vindex, *expr).await?;
                 let rows = run_subquery_capped(db, vindex, &subquery, in_subquery_max()).await?;
-                let list = rows
-                    .iter()
-                    .filter_map(|r| r.first())
-                    .map(value_to_expr)
-                    .collect();
+                let list = if matches!(inner, Expr::Tuple(_)) {
+                    // `(a, b) IN (SELECT x, y ...)` compares whole rows. Kept
+                    // to its first column, a row was never a tuple and never
+                    // matched: `(1, 9) IN (SELECT 1, 9)` was 0.
+                    rows.iter()
+                        .map(|r| Expr::Tuple(r.iter().map(value_to_expr).collect()))
+                        .collect()
+                } else {
+                    rows.iter()
+                        .filter_map(|r| r.first())
+                        .map(value_to_expr)
+                        .collect()
+                };
                 Expr::InList {
                     expr: Box::new(inner),
                     list,
@@ -28418,13 +28426,18 @@ fn order_output_rows(
     if order.is_empty() {
         return Ok(());
     }
-    // Resolve each order expr to an output column index.
+    // Resolve each order expr to an output column index, or to an expression
+    // over the output columns.
+    enum Key<'a> {
+        Column(usize),
+        Expr(&'a Expr),
+    }
     let mut cols = Vec::with_capacity(order.len());
     for (e, _) in order {
         // Positional ORDER BY (e.g. `ORDER BY 2`) -> the Nth output column.
         if let Some(n) = order_ordinal(e) {
             if n >= 1 && n <= schema.columns.len() {
-                cols.push(n - 1);
+                cols.push(Key::Column(n - 1));
                 continue;
             }
             return Err(Error::Query(format!(
@@ -28435,23 +28448,43 @@ fn order_output_rows(
         let name = ident_name(e)
             .map(|s| s.to_string())
             .unwrap_or_else(|| e.to_string());
-        let idx = schema
+        match schema
             .columns
             .iter()
             .position(|c| predicate::identifier_eq(&c.name, &name))
-            .ok_or_else(|| {
-                Error::Query(format!("ORDER BY references unknown output column: {name}"))
-            })?;
-        cols.push(idx);
+        {
+            Some(idx) => cols.push(Key::Column(idx)),
+            // An expression of the output columns, as MySQL sorts a UNION by:
+            // `SELECT 1 AS a UNION SELECT 2 ORDER BY -a`. It was refused as an
+            // unknown column named `-a`.
+            None if ident_name(e).is_none() => cols.push(Key::Expr(e)),
+            None => {
+                return Err(Error::Query(format!(
+                    "ORDER BY references unknown output column: {name}"
+                )))
+            }
+        }
     }
-    // Collation per key: the resolved output column's collation.
-    let colls: Vec<elyra_core::Collation> =
-        cols.iter().map(|&c| schema.columns[c].collation).collect();
-    let mut keyed: Vec<(Vec<Value>, usize)> = rows
+    // Collation per key: the resolved output column's collation, or the one
+    // the expression compares under.
+    let colls: Vec<elyra_core::Collation> = cols
         .iter()
-        .enumerate()
-        .map(|(i, row)| (cols.iter().map(|&c| row[c].clone()).collect(), i))
+        .map(|key| match key {
+            Key::Column(c) => schema.columns[*c].collation,
+            Key::Expr(e) => predicate::cmp_collation(e, e, schema),
+        })
         .collect();
+    let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let key = cols
+            .iter()
+            .map(|key| match key {
+                Key::Column(c) => Ok(row[*c].clone()),
+                Key::Expr(e) => predicate::eval_row(e, schema, row),
+            })
+            .collect::<Result<Vec<Value>>>()?;
+        keyed.push((key, i));
+    }
     sort_keyed_coll(&mut keyed, order, &colls);
     reorder(rows, &keyed);
     Ok(())

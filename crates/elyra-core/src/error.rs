@@ -389,6 +389,11 @@ pub enum Error {
     #[error("Subquery returns more than 1 row")]
     SubqueryRows,
 
+    /// A row compared with one of a different width: `(1, 2) IN ((1, 2, 3))`.
+    /// MySQL 1241 (`ER_OPERAND_COLUMNS`), with its text; the width wanted.
+    #[error("Operand should contain {0} column(s)")]
+    OperandColumns(usize),
+
     /// An `UPDATE`, `DELETE` or `INSERT ... VALUES` whose subquery reads the
     /// table it writes. MySQL 1093 (`ER_UPDATE_TABLE_USED`), with its text.
     #[error("You can't specify target table '{0}' for update in FROM clause")]
@@ -474,6 +479,7 @@ impl Error {
             Error::IntoColumnCount => 1222, // ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT
             Error::TooManyRows => 1172,   // ER_TOO_MANY_ROWS
             Error::SubqueryRows => 1242,  // ER_SUBQUERY_NO_1_ROW
+            Error::OperandColumns(_) => 1241, // ER_OPERAND_COLUMNS
             Error::InvalidNull => 1138,   // ER_INVALID_USE_OF_NULL
             Error::NoDefault(_) => 1364,  // ER_NO_DEFAULT_FOR_FIELD
             Error::GeneratedColumnValue(..) => 3105, // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
@@ -544,7 +550,7 @@ impl Error {
             Error::ParamCount(_) => b"42000",
             Error::ReadOnlyTransaction => b"25006",
             Error::TransactionInProgress => b"25001",
-            Error::IntoColumnCount | Error::SubqueryRows => b"21000",
+            Error::IntoColumnCount | Error::SubqueryRows | Error::OperandColumns(_) => b"21000",
             Error::TooManyRows => b"42000",
             Error::UndeclaredVariable(_) => b"42000",
             Error::RoutineMissing(..) => b"42000",

@@ -13277,3 +13277,322 @@ mod recursive_cte_tests {
         assert_eq!(rows(&e, &s, &small).await, ["4095"]);
     }
 }
+
+#[cfg(test)]
+mod sql_edge_case_tests {
+    //! Edge cases of an external audit (P2-3). Every expected value is one
+    //! MySQL 8.4 returned for the same statement.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    fn engine() -> Engine {
+        Engine::new(elyra_storage::Db::in_memory().unwrap())
+    }
+
+    /// Every row of every result `sql` gives, a row's values joined by spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let results = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"));
+        let mut out = Vec::new();
+        for result in results {
+            let QueryResult::Rows(mut stream) = result else {
+                continue;
+            };
+            loop {
+                let batch = stream.next_batch(256).await.unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                out.extend(batch.into_iter().map(|row| {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }));
+            }
+        }
+        out
+    }
+
+    async fn code(e: &Engine, s: &crate::Session, sql: &str) -> u16 {
+        let error: Error = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"));
+        error.mysql_code()
+    }
+
+    /// A negated literal beyond BIGINT is a DECIMAL, so the interpreter
+    /// (`SELECT *`) answers as the compiled predicate (`SELECT COUNT(*)`)
+    /// does; it refused with 1690.
+    #[tokio::test]
+    async fn a_negated_literal_beyond_bigint_is_a_decimal() {
+        let e = engine();
+        let s = e.session();
+        rows(&e, &s, "CREATE TABLE t (a BIGINT, b INT)").await;
+        rows(&e, &s, "INSERT INTO t VALUES (1, 1), (2, 2)").await;
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT -9223372036854775809, -(18446744073709551615)"
+            )
+            .await,
+            ["-9223372036854775809 -18446744073709551615"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT -9223372036854775808, -(-9223372036854775809)"
+            )
+            .await,
+            ["-9223372036854775808 9223372036854775809"]
+        );
+        for sql in [
+            "SELECT a FROM t WHERE a > -18446744073709551615",
+            "SELECT a FROM t WHERE b > -9223372036854775809",
+            "SELECT a FROM t WHERE -a > -9223372036854775809",
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, ["1", "2"], "{sql}");
+            let count = sql.replacen("SELECT a", "SELECT COUNT(*)", 1);
+            assert_eq!(rows(&e, &s, &count).await, ["2"], "{count}");
+        }
+        // A column's value negated is still out of range.
+        rows(&e, &s, "CREATE TABLE u (x BIGINT UNSIGNED)").await;
+        rows(&e, &s, "INSERT INTO u VALUES (9223372036854775809)").await;
+        assert_eq!(code(&e, &s, "SELECT -x FROM u").await, 1690);
+    }
+
+    /// Rows compare three-valued in IN and NOT IN, and a subquery's rows are
+    /// whole rows.
+    #[tokio::test]
+    async fn a_row_in_a_list_is_three_valued() {
+        let e = engine();
+        let s = e.session();
+        for (sql, want) in [
+            ("SELECT (1, 9) NOT IN ((1, NULL))", "NULL"),
+            ("SELECT (1, 9) IN ((1, NULL))", "NULL"),
+            ("SELECT (1, 9) IN ((2, NULL))", "0"),
+            ("SELECT (1, 9) NOT IN ((2, NULL))", "1"),
+            ("SELECT (1, 9) IN ((1, NULL), (1, 9))", "1"),
+            ("SELECT (1, 9) NOT IN ((1, NULL), (2, 3))", "NULL"),
+            ("SELECT (1, NULL) IN ((1, 9))", "NULL"),
+            ("SELECT (NULL, NULL) IN ((1, 9))", "NULL"),
+            ("SELECT (1, 9) IN (SELECT 1, 9)", "1"),
+            ("SELECT (1, 9) IN (SELECT 1, NULL)", "NULL"),
+            ("SELECT (1, 9) NOT IN (SELECT 2, NULL)", "1"),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, [want], "{sql}");
+        }
+        rows(&e, &s, "CREATE TABLE t (a INT, b INT, c VARCHAR(5))").await;
+        rows(&e, &s, "INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y')").await;
+        for (sql, want) in [
+            ("SELECT a FROM t WHERE (a, b) NOT IN ((1, NULL))", vec!["2"]),
+            (
+                "SELECT COUNT(*) FROM t WHERE (a, b) NOT IN ((1, NULL))",
+                vec!["1"],
+            ),
+            (
+                "SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t)",
+                vec!["1", "2"],
+            ),
+            ("SELECT a FROM t WHERE (a, c) IN (SELECT 2, 'y')", vec!["2"]),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, want, "{sql}");
+        }
+        assert_eq!(code(&e, &s, "SELECT (1, 9) IN ((1, 9, 3))").await, 1241);
+        assert_eq!(code(&e, &s, "SELECT (1, 9) IN ((1, 9), 3)").await, 1241);
+    }
+
+    /// A UNION sorts by an expression of its output columns.
+    #[tokio::test]
+    async fn a_union_orders_by_an_expression() {
+        let e = engine();
+        let s = e.session();
+        assert_eq!(
+            rows(&e, &s, "SELECT 1 AS a UNION SELECT 2 AS a ORDER BY -a").await,
+            ["2", "1"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT 1 AS a UNION ALL SELECT 2 ORDER BY a DESC, -a"
+            )
+            .await,
+            ["2", "1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT 3 AS a UNION SELECT 2 ORDER BY ABS(a - 2.6)").await,
+            ["3", "2"]
+        );
+        assert_eq!(
+            code(&e, &s, "SELECT 1 AS a UNION SELECT 2 ORDER BY -b").await,
+            1054
+        );
+    }
+
+    /// Intervals and counts at the ends of `i64` overflowed and panicked;
+    /// MySQL answers NULL (warning 1441) for a date past year 9999 or before
+    /// year 0, and SUBSTRING_INDEX takes any count.
+    #[tokio::test]
+    async fn huge_intervals_and_counts_do_not_overflow() {
+        let e = engine();
+        let s = e.session();
+        for unit in [
+            "MICROSECOND",
+            "SECOND",
+            "MINUTE",
+            "HOUR",
+            "DAY",
+            "WEEK",
+            "MONTH",
+            "QUARTER",
+            "YEAR",
+        ] {
+            for n in ["9223372036854775807", "-9223372036854775808"] {
+                for sql in [
+                    format!("SELECT DATE_ADD('2020-01-01', INTERVAL {n} {unit})"),
+                    format!("SELECT DATE_SUB('2020-01-01', INTERVAL {n} {unit})"),
+                    format!("SELECT '2020-01-01' - INTERVAL {n} {unit}"),
+                    format!("SELECT TIMESTAMPADD({unit}, {n}, '2020-01-01')"),
+                ] {
+                    assert_eq!(rows(&e, &s, &sql).await, ["NULL"], "{sql}");
+                }
+            }
+        }
+        for (sql, want) in [
+            ("SELECT ADDDATE('2020-01-01', 9223372036854775807)", "NULL"),
+            ("SELECT DATE_ADD('9999-12-31', INTERVAL 1 DAY)", "NULL"),
+            (
+                "SELECT DATE_ADD('9999-12-31 23:59:59', INTERVAL 1 SECOND)",
+                "NULL",
+            ),
+            ("SELECT DATE_ADD('9999-12-01', INTERVAL 1 MONTH)", "NULL"),
+            (
+                "SELECT DATE_ADD('2020-01-01', INTERVAL 3000000 DAY)",
+                "NULL",
+            ),
+            ("SELECT DATE_SUB('2020-01-01', INTERVAL 2021 YEAR)", "NULL"),
+            (
+                "SELECT DATE_SUB('2020-01-01', INTERVAL 2020 YEAR)",
+                "0000-01-01",
+            ),
+            (
+                "SELECT DATE_ADD('9999-12-31 23:59:59', INTERVAL 0 SECOND)",
+                "9999-12-31 23:59:59",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', -9223372036854775808)",
+                "a,b",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', -9223372036854775807)",
+                "a,b",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b,c', ',', -9223372036854775809)",
+                "a,b,c",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', 18446744073709551615)",
+                "a,b",
+            ),
+            ("SELECT SUBSTRING_INDEX('a,b,c', ',', -2)", "b,c"),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, [want], "{sql}");
+        }
+    }
+
+    /// An unclosed path is no path (3143), and a number JSON's grammar does
+    /// not have is no JSON (3141, or 0 from JSON_VALID).
+    #[tokio::test]
+    async fn json_paths_and_numbers_follow_the_grammar() {
+        let e = engine();
+        let s = e.session();
+        for sql in [
+            r#"SELECT JSON_EXTRACT('{"abc":1}', '$."abc')"#,
+            r#"SELECT JSON_EXTRACT('{"a":1}', '$."')"#,
+            "SELECT JSON_EXTRACT('[1,2]', '$[0')",
+            "SELECT JSON_SET('[1,2]', '$[0', 5)",
+            r#"SELECT JSON_CONTAINS_PATH('{"abc":1}', 'one', '$."abc')"#,
+        ] {
+            assert_eq!(code(&e, &s, sql).await, 3143, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                r#"SELECT JSON_EXTRACT('{"abc":1}', '$."abc"'), JSON_EXTRACT('[1,2]', '$[1]')"#
+            )
+            .await,
+            ["1 2"]
+        );
+        for bad in [
+            "1e500",
+            "-1e500",
+            "1e309",
+            "+1",
+            ".5",
+            "01",
+            "-01",
+            "1.",
+            "1.e5",
+            "[01]",
+            r#"{"a":+1}"#,
+        ] {
+            let sql = format!("SELECT JSON_VALID('{bad}')");
+            assert_eq!(rows(&e, &s, &sql).await, ["0"], "{sql}");
+        }
+        for good in [
+            "1E+5",
+            "-0",
+            "0.0e-0",
+            "1e-500",
+            "1.7976931348623157e308",
+            "[0, -1.5e3]",
+        ] {
+            let sql = format!("SELECT JSON_VALID('{good}')");
+            assert_eq!(rows(&e, &s, &sql).await, ["1"], "{sql}");
+        }
+        for sql in [
+            "SELECT CAST('1e500' AS JSON)",
+            "SELECT CAST('+1' AS JSON)",
+            "SELECT CAST('.5' AS JSON)",
+            "SELECT CAST('01' AS JSON)",
+            "SELECT JSON_TYPE('01')",
+        ] {
+            assert_eq!(code(&e, &s, sql).await, 3141, "{sql}");
+        }
+    }
+
+    /// A `;` in a `\'`-escaped string, a double-quoted string, a quoted name
+    /// or a comment does not end a procedure's statement, and a keyword in
+    /// one does not start a block.
+    #[tokio::test]
+    async fn a_procedure_body_splits_outside_quotes_and_comments() {
+        let e = engine();
+        let s = e.session();
+        for (body, want) in [
+            (r"SELECT 'a\';b' AS x; SELECT 2;", vec!["a';b", "2"]),
+            (r#"SELECT "a;b" AS x; SELECT 2;"#, vec!["a;b", "2"]),
+            ("SELECT 1 AS `a;b`; SELECT 2;", vec!["1", "2"]),
+            ("SELECT 1; -- c;d\nSELECT 2;", vec!["1", "2"]),
+            ("SELECT 1 /* x;y */; SELECT 2;", vec!["1", "2"]),
+            ("SELECT 1; # e;f\nSELECT 2;", vec!["1", "2"]),
+            (
+                "DECLARE x INT DEFAULT 1; -- end if; then\n\
+                 IF x = 1 THEN SELECT \"then; end\"; /* end loop; */ ELSE SELECT 'no'; END IF;",
+                vec!["then; end"],
+            ),
+        ] {
+            rows(&e, &s, "DROP PROCEDURE IF EXISTS p").await;
+            rows(&e, &s, &format!("CREATE PROCEDURE p() BEGIN {body} END")).await;
+            assert_eq!(rows(&e, &s, "CALL p()").await, want, "{body}");
+        }
+    }
+}
