@@ -34,9 +34,20 @@ pub const ELYRA_OK: c_int = 0;
 /// Call failed; see [`elyra_last_error`].
 pub const ELYRA_ERR: c_int = -1;
 
+/// This thread's last error message, and whether the last call failed.
+///
+/// The message is kept until the next *failing* call replaces it, as the
+/// conventions promise: a successful call only clears `failed`. It used to
+/// free the message, so a host that read the pointer, ran a cleanup call
+/// (a `ROLLBACK`, a `*_free`) and then logged the message read freed memory.
+struct LastError {
+    message: Option<CString>,
+    failed: bool,
+}
+
 thread_local! {
-    static LAST_ERROR: std::cell::RefCell<Option<CString>> =
-        const { std::cell::RefCell::new(None) };
+    static LAST_ERROR: std::cell::RefCell<LastError> =
+        const { std::cell::RefCell::new(LastError { message: None, failed: false }) };
 }
 
 fn set_error(msg: impl std::fmt::Display) -> c_int {
@@ -45,23 +56,42 @@ fn set_error(msg: impl std::fmt::Display) -> c_int {
     // lose the error entirely.
     let cstring = CString::new(text)
         .unwrap_or_else(|_| CString::new("error message contained a NUL byte").expect("no NUL"));
-    LAST_ERROR.with(|e| *e.borrow_mut() = Some(cstring));
+    LAST_ERROR.with(|e| {
+        let mut e = e.borrow_mut();
+        e.message = Some(cstring);
+        e.failed = true;
+    });
     ELYRA_ERR
 }
 
 fn clear_error() {
-    LAST_ERROR.with(|e| *e.borrow_mut() = None);
+    LAST_ERROR.with(|e| e.borrow_mut().failed = false);
 }
 
 /// The last error on this thread, or null if the last call succeeded.
 ///
-/// Valid until the next failing call on the same thread.
+/// A message is valid until the next failing call on the same thread; a
+/// successful call in between does not free it.
 #[no_mangle]
 pub extern "C" fn elyra_last_error() -> *const c_char {
-    LAST_ERROR.with(|e| match &*e.borrow() {
-        Some(s) => s.as_ptr(),
-        None => ptr::null(),
+    LAST_ERROR.with(|e| {
+        let e = e.borrow();
+        match (&e.message, e.failed) {
+            (Some(s), true) => s.as_ptr(),
+            _ => ptr::null(),
+        }
     })
+}
+
+/// Set `*out` to null, so a failing call never leaves the caller's handle
+/// uninitialised: a cleanup path that frees it frees null, a no-op.
+///
+/// # Safety
+/// `out` must be null or a valid pointer.
+unsafe fn null_out<T>(out: *mut *mut T) {
+    if !out.is_null() {
+        *out = ptr::null_mut();
+    }
 }
 
 /// The ElyraSQL version this library was built from, as a static string.
@@ -107,6 +137,7 @@ fn wrap_db(inner: Database) -> Result<*mut ElyraDb, c_int> {
 #[no_mangle]
 pub unsafe extern "C" fn elyra_db_open(path: *const c_char, out: *mut *mut ElyraDb) -> c_int {
     clear_error();
+    null_out(out);
     if out.is_null() {
         return set_error("out must not be null");
     }
@@ -130,6 +161,7 @@ pub unsafe extern "C" fn elyra_db_open(path: *const c_char, out: *mut *mut Elyra
 #[no_mangle]
 pub unsafe extern "C" fn elyra_db_open_temporary(out: *mut *mut ElyraDb) -> c_int {
     clear_error();
+    null_out(out);
     if out.is_null() {
         return set_error("out must not be null");
     }
@@ -155,6 +187,7 @@ pub unsafe extern "C" fn elyra_db_open_with_threads(
     out: *mut *mut ElyraDb,
 ) -> c_int {
     clear_error();
+    null_out(out);
     if out.is_null() {
         return set_error("out must not be null");
     }
@@ -215,6 +248,7 @@ pub struct ElyraConn {
 #[no_mangle]
 pub unsafe extern "C" fn elyra_db_connect(db: *const ElyraDb, out: *mut *mut ElyraConn) -> c_int {
     clear_error();
+    null_out(out);
     if out.is_null() {
         return set_error("out must not be null");
     }
@@ -281,6 +315,7 @@ pub unsafe extern "C" fn elyra_conn_query(
     out: *mut *mut ElyraRows,
 ) -> c_int {
     clear_error();
+    null_out(out);
     if out.is_null() {
         return set_error("out must not be null");
     }
@@ -318,10 +353,24 @@ pub unsafe extern "C" fn elyra_conn_last_insert_id(conn: *const ElyraConn) -> i6
 ///
 /// Values are converted to their MySQL text form once, at construction, so a
 /// pointer handed out by [`elyra_rows_value`] borrows from this handle and needs
-/// no separate free. `None` is SQL NULL.
+/// no separate free. Each value's bytes are followed by a NUL, so one without a
+/// NUL inside reads as a C string; [`elyra_rows_value_len`] gives the length of
+/// one that has them (`BINARY(n)` pads with NULs). `None` is SQL NULL.
 pub struct ElyraRows {
     columns: Vec<CString>,
-    cells: Vec<Vec<Option<CString>>>,
+    cells: Vec<Vec<Option<Box<[u8]>>>>,
+}
+
+/// A value's bytes in its MySQL text form, NUL-terminated. A binary string's
+/// own bytes, not a UTF-8 rendering of them (which replaced every byte that
+/// is not UTF-8).
+fn value_bytes(value: &elyra_embed::Value) -> Option<Box<[u8]>> {
+    let mut bytes = match value {
+        elyra_embed::Value::Bytes(b) => b.clone(),
+        other => other.to_wire_string()?.into_bytes(),
+    };
+    bytes.push(0);
+    Some(bytes.into_boxed_slice())
 }
 
 impl ElyraRows {
@@ -337,15 +386,7 @@ impl ElyraRows {
         for row in &rows.rows {
             let mut out = Vec::with_capacity(row.len());
             for value in row {
-                out.push(match value.to_wire_string() {
-                    // A TEXT or BLOB column can legitimately hold a NUL byte,
-                    // which no C string can carry. Reporting it is better than
-                    // silently truncating at the NUL.
-                    Some(s) => Some(CString::new(s).map_err(|_| {
-                        set_error("value contained a NUL byte and cannot cross the C ABI")
-                    })?),
-                    None => None,
-                });
+                out.push(value_bytes(value));
             }
             cells.push(out);
         }
@@ -386,7 +427,9 @@ pub unsafe extern "C" fn elyra_rows_column_name(
     }
 }
 
-/// One value in its MySQL text form, borrowed from `rows`.
+/// One value in its MySQL text form, borrowed from `rows`, NUL-terminated.
+/// A value can hold NUL bytes of its own (a `BINARY`); read
+/// [`elyra_rows_value_len`] bytes of it then.
 ///
 /// Returns null both for SQL NULL and for an out-of-range index; call
 /// [`elyra_rows_is_null`] to tell those apart.
@@ -404,8 +447,30 @@ pub unsafe extern "C" fn elyra_rows_value(
         .and_then(|r| r.cells.get(row))
         .and_then(|r| r.get(col))
     {
-        Some(Some(value)) => value.as_ptr(),
+        Some(Some(value)) => value.as_ptr() as *const c_char,
         _ => ptr::null(),
+    }
+}
+
+/// The length in bytes of one value, without its terminating NUL: what to
+/// read from [`elyra_rows_value`] when the value may hold NUL bytes (a
+/// `BINARY`, `VARBINARY` or `BLOB`). 0 for SQL NULL and out of range.
+///
+/// # Safety
+/// `rows` must be live or null.
+#[no_mangle]
+pub unsafe extern "C" fn elyra_rows_value_len(
+    rows: *const ElyraRows,
+    row: usize,
+    col: usize,
+) -> usize {
+    match rows
+        .as_ref()
+        .and_then(|r| r.cells.get(row))
+        .and_then(|r| r.get(col))
+    {
+        Some(Some(value)) => value.len() - 1,
+        _ => 0,
     }
 }
 

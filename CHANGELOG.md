@@ -8,6 +8,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **C API: `elyra_last_error()` stays valid until the next failing call**, as
+  documented. Every call freed it, also a successful one, so a host that
+  read the message, ran a cleanup call and then logged it read freed memory.
+- **C API: a failing call sets its out-pointer to `NULL`.** It left it
+  untouched, so a cleanup path freeing an uninitialised handle freed a wild
+  pointer.
+- **C API: binary values come back whole.** A value holding a NUL byte (any
+  `BINARY(n)`, most binary strings) was an error, and a binary string's
+  non-UTF-8 bytes were replaced. A value's bytes are now returned as stored,
+  with the new `elyra_rows_value_len` for their length.
+- **Embedded: a `Connection` may outlive its `Database`.** Dropping the
+  `Database` first waited 5 seconds and then deleted a temporary database's
+  file under the live connection. The file now closes, and a temporary one is
+  deleted, when the last handle is dropped.
 - **A recursive CTE's `LIMIT` / `OFFSET` applies to the CTE.** It was copied
   into the anchor and into every iteration: `LIMIT 5 OFFSET 1` returned no
   rows, and `LIMIT 4` without a `WHERE` ran until the iteration limit. Now it
