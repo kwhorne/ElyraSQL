@@ -220,6 +220,8 @@ impl Database {
         // having to know the rule exists. A database whose indexed text is pure
         // ASCII is untouched.
         rt.block_on(engine.migrate_collation())?;
+        // Temporary tables a crash left behind (see `Session`'s drop).
+        rt.block_on(engine.drop_orphan_temp_tables())?;
 
         let closed = engine.db().close_waiter();
         Ok(Self {

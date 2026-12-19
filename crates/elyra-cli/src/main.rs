@@ -426,6 +426,12 @@ async fn run() -> anyhow::Result<()> {
             // Before any connection is accepted, so no query sees a half-migrated
             // keyspace. A database whose indexed text is pure ASCII is untouched.
             engine.migrate_collation().await?;
+            // Temporary tables a crash left behind; every one belongs to a
+            // session of an earlier run.
+            let orphans = engine.drop_orphan_temp_tables().await?;
+            if orphans > 0 {
+                tracing::info!(orphans, "dropped temporary tables left by an earlier run");
+            }
 
             // Embedding indexes are kept in step by a periodic sweep. It reads
             // its work from the data rather than from a write hook, so it also
