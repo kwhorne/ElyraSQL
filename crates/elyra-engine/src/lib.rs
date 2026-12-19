@@ -3353,6 +3353,16 @@ impl Engine {
                 // in this position is a query like any other: run it, and
                 // require the one row and one column MySQL requires.
                 Some(query) => self.set_value_from_query(sess, query).await?,
+                // `SET sql_mode = DEFAULT` is the server's default, as in
+                // MySQL. It set the mode to the word: no mode at all.
+                None if is_default_keyword(&expr) && name == "sql_mode" => {
+                    Value::Text(crate::session::DEFAULT_SQL_MODE.into())
+                }
+                None if is_default_keyword(&expr)
+                    && matches!(name.as_str(), "autocommit" | "foreign_key_checks") =>
+                {
+                    Value::Text("ON".into())
+                }
                 None => set_expression_value(&expr)?,
             };
             match name.as_str() {
@@ -3655,6 +3665,12 @@ fn session_variable_name(variable: &sqlparser::ast::ObjectName) -> String {
         parts.remove(0);
     }
     parts.join(".")
+}
+
+/// `DEFAULT` as the value of a `SET`, unquoted.
+fn is_default_keyword(expr: &sqlparser::ast::Expr) -> bool {
+    matches!(expr, sqlparser::ast::Expr::Identifier(identifier)
+        if identifier.quote_style.is_none() && identifier.value.eq_ignore_ascii_case("default"))
 }
 
 fn set_expression_value(expr: &sqlparser::ast::Expr) -> Result<Value> {
@@ -13384,6 +13400,535 @@ mod recursive_cte_tests {
         // Within the budget, the same shape runs.
         let small = boom.replace("b.n < 31", "b.n < 12");
         assert_eq!(rows(&e, &s, &small).await, ["4095"]);
+    }
+}
+
+#[cfg(test)]
+mod sql_semantics_tests {
+    //! HAVING after `*`, `_bin` in set operations and windows, session
+    //! functions everywhere in a statement, row aliases, binary values and
+    //! BIGINT UNSIGNED. Every expected value is one MySQL 8.4 returned for the
+    //! same statements.
+    use super::{Engine, Privilege, QueryResult};
+
+    async fn run(
+        e: &Engine,
+        s: &crate::Session,
+        sql: &str,
+    ) -> Result<Vec<String>, elyra_core::Error> {
+        let mut out = Vec::new();
+        let result = e.execute(sql, Privilege::Admin, s).await?.remove(0);
+        let QueryResult::Rows(mut stream) = result else {
+            return Ok(out);
+        };
+        loop {
+            let batch = stream.next_batch(256).await?;
+            if batch.is_empty() {
+                return Ok(out);
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn setup(sql: &[&str]) -> (Engine, crate::Session) {
+        let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let s = e.session();
+        for statement in sql {
+            run(&e, &s, statement).await.unwrap();
+        }
+        (e, s)
+    }
+
+    #[tokio::test]
+    async fn having_after_a_star_tests_its_own_expression() {
+        let (e, s) = setup(&[
+            "CREATE TABLE th (a INT, b INT)",
+            "INSERT INTO th VALUES (1,1),(1,1),(2,5),(2,6)",
+        ])
+        .await;
+        let rows = run(
+            &e,
+            &s,
+            "SELECT th.*, COUNT(*) FROM th GROUP BY a, b HAVING COUNT(*) > 1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, ["1 1 2"]);
+    }
+
+    #[tokio::test]
+    async fn a_bin_column_keeps_case_in_sets_windows_and_group_concat() {
+        let (e, s) = setup(&[
+            "CREATE TABLE cb (s VARCHAR(10) COLLATE utf8mb4_bin)",
+            "CREATE TABLE cc (s VARCHAR(10))",
+            "INSERT INTO cb VALUES ('a'), ('A'), ('b'), ('B')",
+            "INSERT INTO cc VALUES ('a')",
+        ])
+        .await;
+        let one = |sql: &'static str| {
+            let (e, s) = (&e, &s);
+            async move { run(e, s, sql).await.unwrap() }
+        };
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cb UNION SELECT s FROM cb) d").await,
+            ["4"]
+        );
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cc UNION SELECT s FROM cb) d").await,
+            ["4"]
+        );
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cb INTERSECT SELECT 'a') d").await,
+            ["1"]
+        );
+        assert_eq!(
+            one("SELECT s, COUNT(*) OVER (PARTITION BY s) FROM cb ORDER BY 1").await,
+            ["A 1", "B 1", "a 1", "b 1"]
+        );
+        assert_eq!(
+            one("SELECT GROUP_CONCAT(s ORDER BY s) FROM cb").await,
+            ["A,B,a,b"]
+        );
+        assert_eq!(
+            one("SELECT s, ROW_NUMBER() OVER (ORDER BY s) FROM cb ORDER BY 2").await,
+            ["A 1", "B 2", "a 3", "b 4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_functions_are_read_everywhere_in_a_statement() {
+        let (e, s) = setup(&["CREATE TABLE sf (id INT AUTO_INCREMENT PRIMARY KEY, v INT)"]).await;
+        run(&e, &s, "INSERT INTO sf (v) VALUES (1)").await.unwrap();
+        run(&e, &s, "INSERT INTO sf (v) VALUES (2)").await.unwrap();
+        run(&e, &s, "DELETE FROM sf WHERE id = LAST_INSERT_ID()")
+            .await
+            .unwrap();
+        assert_eq!(run(&e, &s, "SELECT id FROM sf").await.unwrap(), ["1"]);
+        let database = run(&e, &s, "SELECT DATABASE()").await.unwrap();
+        for sql in [
+            "WITH c AS (SELECT DATABASE() AS d) SELECT d FROM c",
+            "SELECT d FROM (SELECT DATABASE() AS d) x",
+            "SELECT 'x' UNION ALL SELECT DATABASE() LIMIT 1 OFFSET 1",
+        ] {
+            assert_eq!(run(&e, &s, sql).await.unwrap(), database, "{sql}");
+        }
+        // NOW() in a DELETE is the session's local time: two hours ahead of
+        // UTC here, so a row stamped an hour ago in local time is not older
+        // than ninety minutes.
+        run(&e, &s, "SET time_zone = '+02:00'").await.unwrap();
+        run(&e, &s, "CREATE TABLE st (at DATETIME)").await.unwrap();
+        run(&e, &s, "INSERT INTO st VALUES (NOW() - INTERVAL 1 HOUR)")
+            .await
+            .unwrap();
+        run(
+            &e,
+            &s,
+            "DELETE FROM st WHERE at < NOW() - INTERVAL 90 MINUTE",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT COUNT(*) FROM st").await.unwrap(), ["1"]);
+        run(
+            &e,
+            &s,
+            "DELETE FROM st WHERE at > NOW() - INTERVAL 61 MINUTE",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT COUNT(*) FROM st").await.unwrap(), ["0"]);
+    }
+
+    #[tokio::test]
+    async fn a_row_alias_is_ambiguous_only_where_mysql_says() {
+        let (e, s) = setup(&[
+            "CREATE TABLE ro (id INT PRIMARY KEY, a INT, b INT DEFAULT 0, v VARBINARY(4))",
+            "INSERT INTO ro (id, a) VALUES (1, 5)",
+        ])
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new ON DUPLICATE KEY UPDATE b = b + new.a",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT a, b FROM ro").await.unwrap(), ["5 7"]);
+        for sql in [
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new ON DUPLICATE KEY UPDATE b = a",
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new(x, b) ON DUPLICATE KEY UPDATE a = b",
+            "INSERT INTO ro (id, a) VALUES (1, 9) AS new(id, a) ON DUPLICATE KEY UPDATE b = a",
+        ] {
+            let err = run(&e, &s, sql).await.unwrap_err();
+            assert_eq!(err.mysql_code(), 1052, "{sql}");
+        }
+        run(
+            &e,
+            &s,
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new(x, y) ON DUPLICATE KEY UPDATE b = y + b",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT b FROM ro").await.unwrap(), ["14"]);
+        // Binary values stay whole through the row alias and VALUES().
+        run(&e, &s, "INSERT INTO ro (id, a, v) VALUES (1, 7, X'FF00FE01') AS new ON DUPLICATE KEY UPDATE v = new.v")
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&e, &s, "SELECT HEX(v) FROM ro").await.unwrap(),
+            ["FF00FE01"]
+        );
+        run(&e, &s, "INSERT INTO ro (id, a, v) VALUES (1, 7, X'C3FFC328') ON DUPLICATE KEY UPDATE v = VALUES(v)")
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&e, &s, "SELECT HEX(v) FROM ro").await.unwrap(),
+            ["C3FFC328"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bigint_unsigned_keeps_all_64_bits() {
+        let (e, s) = setup(&[
+            "CREATE TABLE rb (u BIGINT UNSIGNED)",
+            "INSERT INTO rb VALUES (18446744073709551615), (9223372036854775808)",
+        ])
+        .await;
+        assert_eq!(
+            run(&e, &s, "SELECT CAST('18446744073709551615' AS UNSIGNED), CAST('9223372036854775809' AS UNSIGNED) - 1, CAST('-1' AS UNSIGNED)")
+                .await
+                .unwrap(),
+            ["18446744073709551615 9223372036854775808 18446744073709551615"]
+        );
+        assert_eq!(
+            run(&e, &s, "SELECT BIT_OR(u), BIT_AND(u), BIT_XOR(u) FROM rb")
+                .await
+                .unwrap(),
+            ["18446744073709551615 9223372036854775808 9223372036854775807"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod sql_edge_case_tests {
+    //! Edge cases of an external audit (P2-3). Every expected value is one
+    //! MySQL 8.4 returned for the same statement.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    fn engine() -> Engine {
+        Engine::new(elyra_storage::Db::in_memory().unwrap())
+    }
+
+    /// Every row of every result `sql` gives, a row's values joined by spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let results = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"));
+        let mut out = Vec::new();
+        for result in results {
+            let QueryResult::Rows(mut stream) = result else {
+                continue;
+            };
+            loop {
+                let batch = stream.next_batch(256).await.unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                out.extend(batch.into_iter().map(|row| {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }));
+            }
+        }
+        out
+    }
+
+    async fn code(e: &Engine, s: &crate::Session, sql: &str) -> u16 {
+        let error: Error = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"));
+        error.mysql_code()
+    }
+
+    /// A negated literal beyond BIGINT is a DECIMAL, so the interpreter
+    /// (`SELECT *`) answers as the compiled predicate (`SELECT COUNT(*)`)
+    /// does; it refused with 1690.
+    #[tokio::test]
+    async fn a_negated_literal_beyond_bigint_is_a_decimal() {
+        let e = engine();
+        let s = e.session();
+        rows(&e, &s, "CREATE TABLE t (a BIGINT, b INT)").await;
+        rows(&e, &s, "INSERT INTO t VALUES (1, 1), (2, 2)").await;
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT -9223372036854775809, -(18446744073709551615)"
+            )
+            .await,
+            ["-9223372036854775809 -18446744073709551615"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT -9223372036854775808, -(-9223372036854775809)"
+            )
+            .await,
+            ["-9223372036854775808 9223372036854775809"]
+        );
+        for sql in [
+            "SELECT a FROM t WHERE a > -18446744073709551615",
+            "SELECT a FROM t WHERE b > -9223372036854775809",
+            "SELECT a FROM t WHERE -a > -9223372036854775809",
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, ["1", "2"], "{sql}");
+            let count = sql.replacen("SELECT a", "SELECT COUNT(*)", 1);
+            assert_eq!(rows(&e, &s, &count).await, ["2"], "{count}");
+        }
+        // A column's value negated is still out of range.
+        rows(&e, &s, "CREATE TABLE u (x BIGINT UNSIGNED)").await;
+        rows(&e, &s, "INSERT INTO u VALUES (9223372036854775809)").await;
+        assert_eq!(code(&e, &s, "SELECT -x FROM u").await, 1690);
+    }
+
+    /// Rows compare three-valued in IN and NOT IN, and a subquery's rows are
+    /// whole rows.
+    #[tokio::test]
+    async fn a_row_in_a_list_is_three_valued() {
+        let e = engine();
+        let s = e.session();
+        for (sql, want) in [
+            ("SELECT (1, 9) NOT IN ((1, NULL))", "NULL"),
+            ("SELECT (1, 9) IN ((1, NULL))", "NULL"),
+            ("SELECT (1, 9) IN ((2, NULL))", "0"),
+            ("SELECT (1, 9) NOT IN ((2, NULL))", "1"),
+            ("SELECT (1, 9) IN ((1, NULL), (1, 9))", "1"),
+            ("SELECT (1, 9) NOT IN ((1, NULL), (2, 3))", "NULL"),
+            ("SELECT (1, NULL) IN ((1, 9))", "NULL"),
+            ("SELECT (NULL, NULL) IN ((1, 9))", "NULL"),
+            ("SELECT (1, 9) IN (SELECT 1, 9)", "1"),
+            ("SELECT (1, 9) IN (SELECT 1, NULL)", "NULL"),
+            ("SELECT (1, 9) NOT IN (SELECT 2, NULL)", "1"),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, [want], "{sql}");
+        }
+        rows(&e, &s, "CREATE TABLE t (a INT, b INT, c VARCHAR(5))").await;
+        rows(&e, &s, "INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y')").await;
+        for (sql, want) in [
+            ("SELECT a FROM t WHERE (a, b) NOT IN ((1, NULL))", vec!["2"]),
+            (
+                "SELECT COUNT(*) FROM t WHERE (a, b) NOT IN ((1, NULL))",
+                vec!["1"],
+            ),
+            (
+                "SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t)",
+                vec!["1", "2"],
+            ),
+            ("SELECT a FROM t WHERE (a, c) IN (SELECT 2, 'y')", vec!["2"]),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, want, "{sql}");
+        }
+        assert_eq!(code(&e, &s, "SELECT (1, 9) IN ((1, 9, 3))").await, 1241);
+        assert_eq!(code(&e, &s, "SELECT (1, 9) IN ((1, 9), 3)").await, 1241);
+    }
+
+    /// A UNION sorts by an expression of its output columns.
+    #[tokio::test]
+    async fn a_union_orders_by_an_expression() {
+        let e = engine();
+        let s = e.session();
+        assert_eq!(
+            rows(&e, &s, "SELECT 1 AS a UNION SELECT 2 AS a ORDER BY -a").await,
+            ["2", "1"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT 1 AS a UNION ALL SELECT 2 ORDER BY a DESC, -a"
+            )
+            .await,
+            ["2", "1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT 3 AS a UNION SELECT 2 ORDER BY ABS(a - 2.6)").await,
+            ["3", "2"]
+        );
+        assert_eq!(
+            code(&e, &s, "SELECT 1 AS a UNION SELECT 2 ORDER BY -b").await,
+            1054
+        );
+    }
+
+    /// Intervals and counts at the ends of `i64` overflowed and panicked;
+    /// MySQL answers NULL (warning 1441) for a date past year 9999 or before
+    /// year 0, and SUBSTRING_INDEX takes any count.
+    #[tokio::test]
+    async fn huge_intervals_and_counts_do_not_overflow() {
+        let e = engine();
+        let s = e.session();
+        for unit in [
+            "MICROSECOND",
+            "SECOND",
+            "MINUTE",
+            "HOUR",
+            "DAY",
+            "WEEK",
+            "MONTH",
+            "QUARTER",
+            "YEAR",
+        ] {
+            for n in ["9223372036854775807", "-9223372036854775808"] {
+                for sql in [
+                    format!("SELECT DATE_ADD('2020-01-01', INTERVAL {n} {unit})"),
+                    format!("SELECT DATE_SUB('2020-01-01', INTERVAL {n} {unit})"),
+                    format!("SELECT '2020-01-01' - INTERVAL {n} {unit}"),
+                    format!("SELECT TIMESTAMPADD({unit}, {n}, '2020-01-01')"),
+                ] {
+                    assert_eq!(rows(&e, &s, &sql).await, ["NULL"], "{sql}");
+                }
+            }
+        }
+        for (sql, want) in [
+            ("SELECT ADDDATE('2020-01-01', 9223372036854775807)", "NULL"),
+            ("SELECT DATE_ADD('9999-12-31', INTERVAL 1 DAY)", "NULL"),
+            (
+                "SELECT DATE_ADD('9999-12-31 23:59:59', INTERVAL 1 SECOND)",
+                "NULL",
+            ),
+            ("SELECT DATE_ADD('9999-12-01', INTERVAL 1 MONTH)", "NULL"),
+            (
+                "SELECT DATE_ADD('2020-01-01', INTERVAL 3000000 DAY)",
+                "NULL",
+            ),
+            ("SELECT DATE_SUB('2020-01-01', INTERVAL 2021 YEAR)", "NULL"),
+            (
+                "SELECT DATE_SUB('2020-01-01', INTERVAL 2020 YEAR)",
+                "0000-01-01",
+            ),
+            (
+                "SELECT DATE_ADD('9999-12-31 23:59:59', INTERVAL 0 SECOND)",
+                "9999-12-31 23:59:59",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', -9223372036854775808)",
+                "a,b",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', -9223372036854775807)",
+                "a,b",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b,c', ',', -9223372036854775809)",
+                "a,b,c",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', 18446744073709551615)",
+                "a,b",
+            ),
+            ("SELECT SUBSTRING_INDEX('a,b,c', ',', -2)", "b,c"),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, [want], "{sql}");
+        }
+    }
+
+    /// An unclosed path is no path (3143), and a number JSON's grammar does
+    /// not have is no JSON (3141, or 0 from JSON_VALID).
+    #[tokio::test]
+    async fn json_paths_and_numbers_follow_the_grammar() {
+        let e = engine();
+        let s = e.session();
+        for sql in [
+            r#"SELECT JSON_EXTRACT('{"abc":1}', '$."abc')"#,
+            r#"SELECT JSON_EXTRACT('{"a":1}', '$."')"#,
+            "SELECT JSON_EXTRACT('[1,2]', '$[0')",
+            "SELECT JSON_SET('[1,2]', '$[0', 5)",
+            r#"SELECT JSON_CONTAINS_PATH('{"abc":1}', 'one', '$."abc')"#,
+        ] {
+            assert_eq!(code(&e, &s, sql).await, 3143, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                r#"SELECT JSON_EXTRACT('{"abc":1}', '$."abc"'), JSON_EXTRACT('[1,2]', '$[1]')"#
+            )
+            .await,
+            ["1 2"]
+        );
+        for bad in [
+            "1e500",
+            "-1e500",
+            "1e309",
+            "+1",
+            ".5",
+            "01",
+            "-01",
+            "1.",
+            "1.e5",
+            "[01]",
+            r#"{"a":+1}"#,
+        ] {
+            let sql = format!("SELECT JSON_VALID('{bad}')");
+            assert_eq!(rows(&e, &s, &sql).await, ["0"], "{sql}");
+        }
+        for good in [
+            "1E+5",
+            "-0",
+            "0.0e-0",
+            "1e-500",
+            "1.7976931348623157e308",
+            "[0, -1.5e3]",
+        ] {
+            let sql = format!("SELECT JSON_VALID('{good}')");
+            assert_eq!(rows(&e, &s, &sql).await, ["1"], "{sql}");
+        }
+        for sql in [
+            "SELECT CAST('1e500' AS JSON)",
+            "SELECT CAST('+1' AS JSON)",
+            "SELECT CAST('.5' AS JSON)",
+            "SELECT CAST('01' AS JSON)",
+            "SELECT JSON_TYPE('01')",
+        ] {
+            assert_eq!(code(&e, &s, sql).await, 3141, "{sql}");
+        }
+    }
+
+    /// A `;` in a `\'`-escaped string, a double-quoted string, a quoted name
+    /// or a comment does not end a procedure's statement, and a keyword in
+    /// one does not start a block.
+    #[tokio::test]
+    async fn a_procedure_body_splits_outside_quotes_and_comments() {
+        let e = engine();
+        let s = e.session();
+        for (body, want) in [
+            (r"SELECT 'a\';b' AS x; SELECT 2;", vec!["a';b", "2"]),
+            (r#"SELECT "a;b" AS x; SELECT 2;"#, vec!["a;b", "2"]),
+            ("SELECT 1 AS `a;b`; SELECT 2;", vec!["1", "2"]),
+            ("SELECT 1; -- c;d\nSELECT 2;", vec!["1", "2"]),
+            ("SELECT 1 /* x;y */; SELECT 2;", vec!["1", "2"]),
+            ("SELECT 1; # e;f\nSELECT 2;", vec!["1", "2"]),
+            (
+                "DECLARE x INT DEFAULT 1; -- end if; then\n\
+                 IF x = 1 THEN SELECT \"then; end\"; /* end loop; */ ELSE SELECT 'no'; END IF;",
+                vec!["then; end"],
+            ),
+        ] {
+            rows(&e, &s, "DROP PROCEDURE IF EXISTS p").await;
+            rows(&e, &s, &format!("CREATE PROCEDURE p() BEGIN {body} END")).await;
+            assert_eq!(rows(&e, &s, "CALL p()").await, want, "{body}");
+        }
     }
 }
 

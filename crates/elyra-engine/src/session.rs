@@ -1601,7 +1601,7 @@ impl Session {
                 // blocking pool. Every read here went to the pool, even when
                 // the transaction's own writes answered all of it.
                 let fetched = if miss_keys.len() <= 64 {
-                    elyra_storage::read_in_place(|| snap.multi_get(&miss_keys))?
+                    elyra_storage::read_batch_in_place(|| snap.multi_get(&miss_keys))?
                 } else {
                     spawn(move || snap.multi_get(&miss_keys)).await?
                 };

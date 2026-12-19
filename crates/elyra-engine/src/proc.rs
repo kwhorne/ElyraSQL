@@ -146,43 +146,86 @@ pub enum ProcStmt {
     Sql(String),
 }
 
-/// Split `body` into `;`-separated parts, respecting single-quoted strings.
+/// Split `body` into `;`-separated parts, outside strings, quoted
+/// identifiers and kept comments (see [`quoted_or_comment`]).
 fn split_parts(body: &str) -> Vec<String> {
+    let cs: Vec<char> = body.chars().collect();
     let mut parts = Vec::new();
     let mut cur = String::new();
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\'' {
-            cur.push(c);
-            while let Some(&n) = chars.peek() {
-                cur.push(n);
-                chars.next();
-                if n == '\'' {
-                    if chars.peek() == Some(&'\'') {
-                        cur.push('\'');
-                        chars.next();
-                        continue;
-                    }
-                    break;
-                }
-            }
+    let mut i = 0;
+    while i < cs.len() {
+        if let Some((end, _)) = quoted_or_comment(&cs, i) {
+            cur.extend(&cs[i..end]);
+            i = end;
             continue;
         }
-        if c == ';' {
+        if cs[i] == ';' {
             let t = cur.trim().to_string();
             if !t.is_empty() {
                 parts.push(t);
             }
             cur.clear();
         } else {
-            cur.push(c);
+            cur.push(cs[i]);
         }
+        i += 1;
     }
     let t = cur.trim().to_string();
     if !t.is_empty() {
         parts.push(t);
     }
     parts
+}
+
+/// The end (one past) of the string, quoted identifier or comment that starts
+/// at `i`, and whether it is a comment to drop; `None` when none starts there.
+///
+/// As MySQL lexes them: a string in `'` or `"` takes a backslash escape
+/// (`'a\';b'` is one string) and a doubled quote, a `` ` `` identifier only
+/// the doubled quote; a comment is `#` or `-- ` to the end of the line, or
+/// `/* ... */`. A `/*! ... */` is SQL MySQL runs and `/*+ ... */` a hint, so
+/// those are kept, whole. Only `'...'` was skipped, so a `;` or a keyword in
+/// any of the others split the body: `SELECT "a;b"` ran as `SELECT "a`.
+fn quoted_or_comment(cs: &[char], i: usize) -> Option<(usize, bool)> {
+    let line_end = || {
+        cs[i..]
+            .iter()
+            .position(|&c| c == '\n')
+            .map_or(cs.len(), |n| i + n)
+    };
+    match cs[i] {
+        q @ ('\'' | '"' | '`') => {
+            let mut j = i + 1;
+            while j < cs.len() {
+                let escaped = cs[j] == '\\' && q != '`';
+                if escaped || (cs[j] == q && cs.get(j + 1) == Some(&q)) {
+                    j += 2;
+                } else if cs[j] == q {
+                    return Some((j + 1, false));
+                } else {
+                    j += 1;
+                }
+            }
+            Some((cs.len(), false))
+        }
+        '#' => Some((line_end(), true)),
+        '-' if cs.get(i + 1) == Some(&'-')
+            && cs
+                .get(i + 2)
+                .is_none_or(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            Some((line_end(), true))
+        }
+        '/' if cs.get(i + 1) == Some(&'*') => {
+            let end = cs[i + 2..]
+                .windows(2)
+                .position(|w| w == ['*', '/'])
+                .map_or(cs.len(), |n| i + 2 + n + 2);
+            let kept = matches!(cs.get(i + 2), Some('!' | '+'));
+            Some((end, !kept))
+        }
+        _ => None,
+    }
 }
 
 fn kw_at(s: &str, kw: &str) -> bool {
@@ -280,7 +323,8 @@ fn parse_handler(part: &str) -> Result<ProcStmt> {
 }
 
 /// Insert `;` boundaries around control-flow keywords so that block headers and
-/// their first inner statement are separate parts (outside string literals).
+/// their first inner statement are separate parts (outside strings, quoted
+/// names and comments; comments are dropped).
 fn normalize(body: &str) -> String {
     // Keyword lists (lowercase, whole-word).
     const AFTER: &[&str] = &["then", "do", "begin", "loop", "else"];
@@ -298,22 +342,16 @@ fn normalize(body: &str) -> String {
     let mut prev = String::new();
     while i < cs.len() {
         let c = cs[i];
-        if c == '\'' {
-            out.push(c);
-            i += 1;
-            while i < cs.len() {
-                out.push(cs[i]);
-                if cs[i] == '\'' {
-                    if i + 1 < cs.len() && cs[i + 1] == '\'' {
-                        out.push('\'');
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
+        // A keyword in a string, a quoted name or a comment is no keyword: a
+        // comment goes (a space in its place), the others are copied whole.
+        if let Some((end, comment)) = quoted_or_comment(&cs, i) {
+            if comment {
+                out.push(' ');
+            } else {
+                out.extend(&cs[i..end]);
+                prev.clear();
             }
+            i = end;
             continue;
         }
         if c.is_ascii_alphabetic() {

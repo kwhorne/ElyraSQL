@@ -40,8 +40,10 @@ elyrasql backup --data /var/lib/elyrasql/elyra.edb --out /var/backups/elyra.edb
 elyrasql restore --input /var/backups/elyra.edb --data /var/lib/elyrasql/elyra.edb --force
 ```
 
-`restore` validates that the backup opens as a valid ElyraSQL database before
-copying it over the target.
+`restore` copies the backup next to the target, checks that the copy opens as
+an ElyraSQL database, and then renames it over the target. The backup file is
+only read, so a read-only backup restores too. A target that a running server
+has open is refused: stop the server first.
 
 ## Restoring a hot backup
 
@@ -79,7 +81,8 @@ SHOW BINARY LOGS;                       -- Log_name, File_size
 PURGE BINARY LOGS TO 'binlog.000010';   -- delete segments before this one
 ```
 
-Prune segments that predate your most recent full backup.
+Prune segments that predate your most recent full backup. The segment the
+server is writing to is never deleted, even when the name given is past it.
 
 ### Durability
 
@@ -120,9 +123,27 @@ elyrasql binlog-replay --data recovered.edb --binlog /var/lib/elyrasql/binlog --
 # or --until-lsn 421   (omit both to replay everything)
 ```
 
+A backup of a server with a binlog records the last LSN it holds, and replay
+starts after it; it records how far it got the same way, so a second replay
+carries on from there. A binlog that no longer holds the records right after
+the database's (its segments purged past the backup) is refused rather than
+applied over the gap.
+
 Replaying the whole binlog onto an empty file also reconstructs the full state
 from genesis. Combine periodic full backups with a continuous binlog for
 recovery to any moment.
+
+After a replay that stopped before the end of the binlog, start the recovered
+database with a new, empty binlog directory, and keep the old one elsewhere:
+
+```bash
+mv /var/lib/elyrasql/binlog /var/lib/elyrasql/binlog-before-recovery
+elyrasql serve --data recovered.edb --binlog /var/lib/elyrasql/binlog
+```
+
+Started on the old binlog, the server refuses to start, as it would apply the
+records the recovery left out. It refuses too when its binlog has no records
+right after the ones the database holds.
 
 !!! note "Not yet available"
     There is no incremental (block-level) backup. See

@@ -492,7 +492,15 @@ gaps:
   MySQL. Not yet: a YEAR column compared with a two-digit number or text
   (`y = 24`, `y = '24'`) compares with 24 itself, where MySQL reads it as
   2024; a YEAR of 0 as text (`CONCAT(y, '')`) is `0`, not `0000`; and
-  `COALESCE` and `CASE` over a YEAR are integers, not YEARs.
+  `COALESCE` and `CASE` over a YEAR are integers, not YEARs. A `UNION` of a
+  YEAR with something else is not a YEAR (since 1.13.32).
+- **Integer columns hold only their range** (since 1.13.32): a `TINYINT`,
+  `SMALLINT`, `MEDIUMINT` or `INT` declared in `CREATE TABLE ... AS SELECT`
+  refuses a value outside it with 1264, a DEFAULT outside it is 1067 (in
+  `CREATE TABLE`, `ADD COLUMN`, `MODIFY` and `ALTER COLUMN ... SET DEFAULT`),
+  and `MODIFY` to a narrower type refuses a row outside it with 1264 in any
+  mode. Outside strict mode MySQL clamps the value instead (to 127 for a
+  TINYINT) with a warning; ElyraSQL refuses it there, as it does on INSERT.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,

@@ -965,7 +965,13 @@ fn register_agg(
         }),
     };
     let mut order = Vec::new();
+    let mut order_collations = Vec::new();
     for (e, asc) in agg_order(f) {
+        order_collations.push(
+            crate::predicate::explicit_collation(&e)
+                .or_else(|| ident_index(&e, schema).map(|ci| schema.columns[ci].collation))
+                .unwrap_or_default(),
+        );
         let idx = match ident_index(&e, schema) {
             Some(i) => i,
             None => {
@@ -1016,6 +1022,7 @@ fn register_agg(
         facet_top: facet_top_of(f),
         percentile: percentile_of(f),
         order,
+        order_collations,
         value_col,
     });
     agg_types.push(ty);
@@ -1726,8 +1733,8 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 | "json_array_append"
                 | "json_array_insert"
                 | "json_keys"
-                | "json_search"
-                | "json_quote" => ColumnType::Json,
+                | "json_search" => ColumnType::Json,
+                // A string, as in MySQL: the quoted text, not a JSON value.
                 _ => ColumnType::Text,
             }
         }

@@ -599,6 +599,7 @@ version = "1.13.31"
 dependencies = [
  "async-trait",
  "bincode",
+ "crc32fast",
  "elyra-core",
  "elyra-engine",
  "elyra-storage",

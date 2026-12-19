@@ -856,6 +856,10 @@ fn parse_path(path: &str) -> Option<Vec<Step>> {
                     while p < b.len() && b[p] != b'"' {
                         p += 1;
                     }
+                    // An unclosed `$."abc` is no path (3143), as in MySQL.
+                    if p == b.len() {
+                        return None;
+                    }
                     steps.push(Step::Key(
                         String::from_utf8_lossy(&b[start..p]).into_owned(),
                     ));
@@ -880,6 +884,10 @@ fn parse_path(path: &str) -> Option<Vec<Step>> {
                 let start = p;
                 while p < b.len() && b[p] != b']' {
                     p += 1;
+                }
+                // Nor is an unclosed `$[0`.
+                if p == b.len() {
+                    return None;
                 }
                 let idx: usize = String::from_utf8_lossy(&b[start..p]).trim().parse().ok()?;
                 steps.push(Step::Index(idx));
@@ -992,14 +1000,48 @@ fn hex4(b: &[u8], at: usize) -> Option<u32> {
 
 fn parse_number(b: &[u8], p: &mut usize) -> Option<Json> {
     let start = *p;
-    while *p < b.len() && matches!(b[*p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-        *p += 1;
-    }
+    *p = number_end(b, start)?;
     let s = std::str::from_utf8(&b[start..*p]).ok()?;
-    if s.is_empty() || s.parse::<f64>().is_err() {
-        return None;
-    }
     Some(Json::Num(s.to_string()))
+}
+
+/// Where the JSON number starting at `start` ends, or `None` if none does.
+///
+/// JSON's grammar, as MySQL reads it: `-? (0 | [1-9][0-9]*) (.[0-9]+)?
+/// ([eE][+-]?[0-9]+)?`, and the value must fit a double. Rust's `f64` parse
+/// took `+1`, `.5`, `1.` and `1e500` (as infinity), and a run of digits took
+/// `01`; MySQL refuses all of them (3141, or 0 from JSON_VALID). After a
+/// leading zero the number ends, so `01` is a document with text after it.
+pub(crate) fn number_end(b: &[u8], start: usize) -> Option<usize> {
+    let digits = |p: usize| {
+        let mut end = p;
+        while b.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        (end > p).then_some(end)
+    };
+    let mut p = start;
+    if b.get(p) == Some(&b'-') {
+        p += 1;
+    }
+    p = match b.get(p)? {
+        b'0' => p + 1,
+        b'1'..=b'9' => digits(p)?,
+        _ => return None,
+    };
+    if b.get(p) == Some(&b'.') {
+        p = digits(p + 1)?;
+    }
+    if matches!(b.get(p), Some(b'e' | b'E')) {
+        p += 1;
+        if matches!(b.get(p), Some(b'+' | b'-')) {
+            p += 1;
+        }
+        p = digits(p)?;
+    }
+    // ASCII by construction; only its magnitude is left to check.
+    let text = std::str::from_utf8(&b[start..p]).ok()?;
+    text.parse::<f64>().ok()?.is_finite().then_some(p)
 }
 
 fn parse_array(b: &[u8], p: &mut usize, depth: usize) -> Option<Json> {

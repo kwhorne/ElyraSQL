@@ -227,6 +227,13 @@ pub trait AsyncMysqlShim<W: Send> {
         true
     }
 
+    /// `caching_sha2_password`: whether any password is accepted (a server
+    /// without accounts). Otherwise a password sent for an account that has
+    /// none is refused, as in MySQL.
+    fn caching_sha2_open(&self) -> bool {
+        false
+    }
+
     /// `caching_sha2_password`: verify a cleartext password (obtained over TLS,
     /// or decrypted from the RSA exchange on a plaintext connection).
     async fn caching_sha2_verify(&self, _username: &[u8], _password: &[u8]) -> bool {
@@ -430,6 +437,27 @@ pub struct AsyncMysqlIntermediary<B, S: AsyncRead + Unpin, W> {
     writer: packet_writer::PacketWriter<W>,
 }
 
+/// Whether to ask the client to answer again with the account's plugin (an
+/// Auth Switch Request). MySQL asks whenever the client answered with another
+/// plugin. It was asked only when the client sent no answer, so a client
+/// whose own plugin differs -- most often in a `COM_CHANGE_USER` -- had its
+/// answer checked as the wrong plugin's, and was refused. A client that names
+/// no plugin answered with `mysql_native_password`'s and cannot be asked.
+fn needs_auth_switch(expected: &str, client_plugin: &[u8], no_answer: bool) -> bool {
+    !expected.is_empty()
+        && client_plugin != expected.as_bytes()
+        && (no_answer || !client_plugin.is_empty())
+}
+
+/// MySQL's text for a refused login (1045).
+fn access_denied(username: &[u8], with_password: bool) -> String {
+    format!(
+        "Access denied for user '{}' (using password: {})",
+        String::from_utf8_lossy(username),
+        if with_password { "YES" } else { "NO" }
+    )
+}
+
 impl<B, R, W> AsyncMysqlIntermediary<B, R, W>
 where
     W: AsyncWrite + Send + Unpin,
@@ -463,10 +491,7 @@ where
             )
             .await?;
         if !authenticated {
-            let msg = format!(
-                "Access denied for user '{}'",
-                String::from_utf8_lossy(&change.username)
-            );
+            let msg = access_denied(&change.username, true);
             writers::write_err(
                 ErrorKind::ER_ACCESS_DENIED_ERROR,
                 msg.as_bytes(),
@@ -525,10 +550,7 @@ where
             .to_string();
 
         // auth switch
-        if !auth_plugin_expect.is_empty()
-            && auth_response.is_empty()
-            && client_plugin != auth_plugin_expect.as_bytes()
-        {
+        if needs_auth_switch(&auth_plugin_expect, client_plugin, auth_response.is_empty()) {
             self.writer.set_seq(*seq + 1);
             self.writer.write_all(&[0xfe])?;
             self.writer.write_all(auth_plugin_expect.as_bytes())?;
@@ -585,12 +607,19 @@ where
             )
         };
 
+        // An empty password is sent as nothing, or as one NUL (as MySQL reads it).
+        let no_password = initial.is_empty() || initial == [0];
+        let requires = self.shim.caching_sha2_requires_password(username).await;
         // No password required (open mode / empty-password account).
-        if initial.is_empty() || !self.shim.caching_sha2_requires_password(username).await {
+        if no_password || !requires {
+            // A password sent for an account that has none is wrong, as in
+            // MySQL. It used to be let in: any password opened such an account.
+            if !no_password && !self.shim.caching_sha2_open() {
+                return Ok(false);
+            }
             // No password: skip fast_auth_success and let the caller send OK
             // directly (the writer is already positioned at seq+1).
-            let ok = self.shim.caching_sha2_verify(username, b"").await
-                || !self.shim.caching_sha2_requires_password(username).await;
+            let ok = self.shim.caching_sha2_verify(username, b"").await || !requires;
             return Ok(ok);
         }
 
@@ -894,18 +923,12 @@ where
                     )
                     .await?;
                 if !authenticated {
-                    let auth_plugin_expect = self
-                        .shim
-                        .auth_plugin_for_username(username)
-                        .await
-                        .to_string();
-                    let err_msg = format!(
-                        "Authenticate failed, user: {:?}, auth_plugin: {:?}",
-                        String::from_utf8_lossy(username),
-                        auth_plugin_expect,
-                    );
+                    // MySQL's 1045. It was 1698, MySQL's error for an
+                    // account that logs in without a password (`auth_socket`),
+                    // which clients do not take for a wrong password.
+                    let err_msg = access_denied(username, !handshake.auth_response.is_empty());
                     writers::write_err(
-                        ErrorKind::ER_ACCESS_DENIED_NO_PASSWORD_ERROR,
+                        ErrorKind::ER_ACCESS_DENIED_ERROR,
                         err_msg.as_bytes(),
                         &mut self.writer,
                     )
@@ -1399,5 +1422,27 @@ mod long_data_tests {
         assert!(s.long_data_overflow);
         assert!(s.long_data.is_empty());
         assert_eq!(s.long_data_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod auth_switch_tests {
+    use super::needs_auth_switch;
+
+    /// A client that answered with another plugin is asked to answer again
+    /// with the account's, whether or not it sent an answer, as in MySQL.
+    #[test]
+    fn a_client_with_another_plugin_is_switched() {
+        let native = "mysql_native_password";
+        let sha2 = "caching_sha2_password";
+        assert!(needs_auth_switch(native, sha2.as_bytes(), false));
+        assert!(needs_auth_switch(native, sha2.as_bytes(), true));
+        assert!(needs_auth_switch(sha2, native.as_bytes(), false));
+        assert!(!needs_auth_switch(sha2, sha2.as_bytes(), false));
+        assert!(!needs_auth_switch(sha2, sha2.as_bytes(), true));
+        // A client naming no plugin answered with mysql_native_password's.
+        assert!(!needs_auth_switch(native, b"", false));
+        assert!(needs_auth_switch(sha2, b"", true));
+        assert!(!needs_auth_switch("", sha2.as_bytes(), true));
     }
 }

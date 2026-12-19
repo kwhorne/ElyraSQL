@@ -346,7 +346,29 @@ impl ElyraShim {
         let found_rows = results.client_found_rows();
         let mut writer = results;
         for (i, statement) in statements.iter().enumerate() {
-            let outcomes = match self.run_text(statement, found_rows).await {
+            // `SHOW PROCESSLIST` and `SHOW STATUS` are answered here, as they
+            // are alone. Among several statements they went to the engine,
+            // which knows only its own session: one process, id 1.
+            let observed = self.observ_result(statement).await.map(|(columns, rows)| {
+                let schema = elyra_core::Schema::new(
+                    columns
+                        .iter()
+                        .map(|c| elyra_core::ColumnDef::new(*c, elyra_core::ColumnType::Text, true))
+                        .collect(),
+                );
+                let rows = rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(elyra_core::Value::Text).collect())
+                    .collect();
+                vec![QueryResult::Rows(elyra_engine::RowStream::literal(
+                    schema, rows,
+                ))]
+            });
+            let outcomes = match observed {
+                Some(outcomes) => Ok(outcomes),
+                None => self.run_text(statement, found_rows).await,
+            };
+            let outcomes = match outcomes {
                 Ok(outcomes) => outcomes,
                 Err(e) => {
                     return writer
@@ -670,6 +692,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         self.auth.requires_password(username)
     }
 
+    fn caching_sha2_open(&self) -> bool {
+        self.auth.is_open()
+    }
+
     async fn caching_sha2_verify(&self, username: &[u8], password: &[u8]) -> bool {
         let ok = self.auth.verify_cleartext(username, password);
         if ok {
@@ -895,6 +921,13 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         session_status(&self.session)
     }
 
+    /// The id the handshake gives the client (`mysql_thread_id()`): this
+    /// connection's, the one `CONNECTION_ID()` and `KILL` use. It was 8 for
+    /// every connection.
+    fn connect_id(&self) -> u32 {
+        self.conn_id
+    }
+
     async fn on_set_option(&mut self, multi_statements: bool) {
         self.multi_statements = Some(multi_statements);
     }
@@ -1074,7 +1107,15 @@ async fn stream_rows<W: AsyncWrite + Send + Unpin>(
             // Encode each cell as the type advertised in the result metadata.
             // This matters for binary prepared statements.
             for (v, column) in row.iter().zip(&stream.schema.columns) {
-                write_cell(rw, v, column)?;
+                if let Err(e) = write_cell(rw, v, column) {
+                    // A value its column cannot be sent as: an error for the
+                    // statement, in place of the row, not a dropped
+                    // connection.
+                    if e.kind() == std::io::ErrorKind::InvalidData && rw.discard_row() {
+                        return Ok(Some(elyra_core::Error::Query(e.to_string())));
+                    }
+                    return Err(e);
+                }
             }
             rw.end_row().await?;
         }
