@@ -308,6 +308,15 @@ pub enum Error {
     #[error("Multiple primary key defined")]
     MultiplePrimaryKey,
 
+    /// A recursive CTE that ran more iterations than
+    /// `@@cte_max_recursion_depth`; the count it stopped at. MySQL 3636
+    /// (`ER_CTE_MAX_RECURSION_DEPTH`), with its text.
+    #[error(
+        "Recursive query aborted after {0} iterations. Try increasing \
+         @@cte_max_recursion_depth to a larger value."
+    )]
+    CteRecursionDepth(usize),
+
     /// A key (PRIMARY, UNIQUE or INDEX) on a JSON column. MySQL 3152
     /// (`ER_JSON_USED_AS_KEY`), with its text.
     #[error(
@@ -436,6 +445,7 @@ impl Error {
             Error::GeneratedColumnValue(..) => 3105, // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             Error::JsonKey(_) => 3152,    // ER_JSON_USED_AS_KEY
             Error::MultiplePrimaryKey => 1068, // ER_MULTIPLE_PRI_KEY
+            Error::CteRecursionDepth(_) => 3636, // ER_CTE_MAX_RECURSION_DEPTH
             Error::IncorrectValue(_) => 1292, // ER_TRUNCATED_WRONG_VALUE
             Error::ParamCount(_) => 1582, // ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
             Error::WrongValue(_) => 1525, // ER_WRONG_VALUE
