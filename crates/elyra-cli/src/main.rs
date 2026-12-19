@@ -293,6 +293,81 @@ async fn open_replica(data: &std::path::Path) -> anyhow::Result<Db> {
     Ok(db)
 }
 
+/// Put the backup `input` in place at `data` (`elyrasql restore`).
+///
+/// The backup is copied next to the target, checked there, and renamed over
+/// the target. It used to be checked by opening it where it was -- which
+/// writes to it, so a read-only backup could not be restored, and whose
+/// release nobody waited for before reading it -- and then copied straight
+/// over the target, which is truncated first: with `--force`, a server
+/// running on the target went on writing into a file that changed under it,
+/// and corrupted it. A target in use is refused now, and the target is held,
+/// so that no server opens it, until the backup has taken its place.
+fn restore(input: &std::path::Path, data: &std::path::Path, force: bool) -> anyhow::Result<()> {
+    if !input.exists() {
+        anyhow::bail!("backup file not found: {}", input.display());
+    }
+    if data.exists() && !force {
+        anyhow::bail!(
+            "target {} already exists (use --force to overwrite)",
+            data.display()
+        );
+    }
+    let mut copy = data.as_os_str().to_owned();
+    copy.push(".restoring");
+    let copy = PathBuf::from(copy);
+    let restored = (|| {
+        // A file of its own rather than `fs::copy`, which would give the copy
+        // a read-only backup's permissions.
+        let _ = std::fs::remove_file(&copy);
+        let mut to = std::fs::File::create_new(&copy)?;
+        std::io::copy(&mut std::fs::File::open(input)?, &mut to)?;
+        to.sync_all()?;
+        drop(to);
+        // The backup must open as an ElyraSQL database before it is put in
+        // place.
+        close_db(Db::open(&copy)?)?;
+        let held = if data.exists() {
+            match Db::open(data) {
+                Ok(db) => Some(db),
+                Err(elyra_core::Error::StorageLocked(_)) => anyhow::bail!(
+                    "target {} is in use (is a server running on it?); stop it before restoring",
+                    data.display()
+                ),
+                // A damaged target, which is what a restore is for: replaced
+                // without being held.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        std::fs::rename(&copy, data)?;
+        if let Some(dir) = data.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(dir) {
+                let _ = dir.sync_all();
+            }
+        }
+        if let Some(db) = held {
+            close_db(db)?;
+        }
+        Ok(())
+    })();
+    if restored.is_err() {
+        let _ = std::fs::remove_file(&copy);
+    }
+    restored
+}
+
+/// Drop `db` and wait until its file is released.
+fn close_db(db: Db) -> anyhow::Result<()> {
+    let closed = db.close_waiter();
+    drop(db);
+    if !closed.wait(std::time::Duration::from_secs(10)) {
+        anyhow::bail!("a database file is still in use after it was closed");
+    }
+    Ok(())
+}
+
 async fn shutdown_signal() -> &'static str {
     #[cfg(unix)]
     {
@@ -368,19 +443,7 @@ async fn run() -> anyhow::Result<()> {
             println!("backed up {n} rows to {}", out.display());
         }
         Command::Restore { input, data, force } => {
-            if !input.exists() {
-                anyhow::bail!("backup file not found: {}", input.display());
-            }
-            if data.exists() && !force {
-                anyhow::bail!(
-                    "target {} already exists (use --force to overwrite)",
-                    data.display()
-                );
-            }
-            // Validate that the backup opens as an ElyraSQL database before we
-            // put it in place.
-            Db::open(&input)?;
-            std::fs::copy(&input, &data)?;
+            restore(&input, &data, force)?;
             println!("restored {} -> {}", input.display(), data.display());
         }
         Command::Serve {
