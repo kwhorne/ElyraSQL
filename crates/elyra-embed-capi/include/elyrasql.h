@@ -10,7 +10,10 @@
  * -----------
  *   * Fallible calls return ELYRA_OK or ELYRA_ERR; on ELYRA_ERR, call
  *     elyra_last_error() for a message (thread-local, valid until the next
- *     failing call on that thread).
+ *     failing call on that thread; a successful call in between does not
+ *     free it).
+ *   * A call that hands out a handle through an out-pointer sets it to NULL
+ *     when it fails, so a cleanup path may free it unconditionally.
  *   * Handles are opaque and owned by the caller. Each has a matching *_free,
  *     and freeing NULL is a no-op.
  *   * Strings returned by this API borrow from the handle they came from and
@@ -100,11 +103,16 @@ size_t elyra_rows_columns(const ElyraRows *rows);
 const char *elyra_rows_column_name(const ElyraRows *rows, size_t col);
 
 /*
- * One value in its MySQL text form, borrowed from rows. NULL is returned both
- * for SQL NULL and for an out-of-range index; elyra_rows_is_null distinguishes
- * them.
+ * One value in its MySQL text form, borrowed from rows and NUL-terminated.
+ * NULL is returned both for SQL NULL and for an out-of-range index;
+ * elyra_rows_is_null distinguishes them. A binary value (BINARY, VARBINARY,
+ * BLOB) can hold NUL bytes of its own: read elyra_rows_value_len bytes of it.
  */
 const char *elyra_rows_value(const ElyraRows *rows, size_t row, size_t col);
+
+/* A value's length in bytes, without the terminating NUL; 0 for SQL NULL and
+ * out of range. */
+size_t elyra_rows_value_len(const ElyraRows *rows, size_t row, size_t col);
 
 /* 1 = SQL NULL, 0 = not NULL, -1 = out of range. */
 int elyra_rows_is_null(const ElyraRows *rows, size_t row, size_t col);

@@ -1451,6 +1451,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("collation_connection", "utf8mb4_0900_ai_ci".into()),
         ("collation_database", "utf8mb4_0900_ai_ci".into()),
         ("collation_server", "utf8mb4_0900_ai_ci".into()),
+        ("cte_max_recursion_depth", "1000".into()),
         ("default_storage_engine", "InnoDB".into()),
         ("event_scheduler", "OFF".into()),
         ("foreign_key_checks", "ON".into()),
@@ -1581,6 +1582,7 @@ pub fn show_variables(
                 "autocommit" => if db.autocommit() { "ON" } else { "OFF" }.into(),
                 "foreign_key_checks" => if db.foreign_key_checks() { "ON" } else { "OFF" }.into(),
                 "group_concat_max_len" => db.group_concat_max_len().to_string(),
+                "cte_max_recursion_depth" => db.cte_max_recursion_depth().to_string(),
                 "sql_mode" => db.sql_mode(),
                 "transaction_isolation" | "tx_isolation" => db.transaction_isolation(),
                 _ => val,
@@ -23535,7 +23537,41 @@ async fn execute_recursive_cte(
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
+/// Bytes a recursive CTE may hold in memory (`ELYRASQL_CTE_MAX_BYTES`,
+/// default 1 GiB, at least 1 MiB). Its rows are held until the statement
+/// ends, and a recursive term that multiplies them -- a cross join with two
+/// rows doubles them each iteration -- reaches any memory well within
+/// `@@cte_max_recursion_depth`: the process was killed instead.
+fn cte_max_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = CTE_MAX_BYTES_FOR_TEST.with(|bytes| bytes.get()) {
+        return bytes;
+    }
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<usize> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        std::env::var("ELYRASQL_CTE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1 << 20)
+            .unwrap_or(1 << 30)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own `cte_max_bytes`, for this thread.
+    pub(crate) static CTE_MAX_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Fixpoint materialisation of a recursive CTE into an owned temporary table.
+///
+/// A `LIMIT` / `OFFSET` on the CTE's body applies to all its rows, once, and
+/// ends the recursion as soon as that many exist (MySQL 8.0.19 and later); an
+/// `ORDER BY` on it is 1235, as in MySQL. They used to be copied into the
+/// anchor and the recursive term, so `LIMIT 5 OFFSET 1` skipped the anchor's
+/// one row and returned none, and a `LIMIT` without a `WHERE` never ended.
 async fn materialize_recursive(
     db: &Session,
     vindex: &VectorRegistry,
@@ -23544,7 +23580,20 @@ async fn materialize_recursive(
     alias_cols: &[String],
     created: &mut Vec<String>,
 ) -> Result<String> {
-    const MAX_ITERS: usize = 1000;
+    if body.order_by.is_some() {
+        return Err(Error::Unsupported(
+            "ORDER BY over UNION in recursive Common Table Expression".into(),
+        ));
+    }
+    let max_depth = db.cte_max_recursion_depth();
+    let limit = body.limit.as_ref().map(eval_usize).transpose()?;
+    let offset = match &body.offset {
+        Some(offset) => eval_usize(&offset.value)?,
+        None => 0,
+    };
+    // How many rows the CTE needs; it generates no more.
+    let wanted = limit.map(|limit| offset.saturating_add(limit));
+    let max_bytes = cte_max_bytes();
     let (distinct, anchor_q, rec_q) = split_recursive(body, cname)?;
 
     let (schema, anchor_rows) = run_subquery_schema(db, vindex, &anchor_q).await?;
@@ -23562,8 +23611,33 @@ async fn materialize_recursive(
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut all_rows: Vec<Vec<Value>> = Vec::new();
     let mut frontier: Vec<Vec<Value>> = Vec::new();
+    let mut held_bytes = 0usize;
+    // Keep `row` if it is new (UNION DISTINCT), counting what it holds.
+    let mut keep = |row: &[Value], seen: &mut std::collections::HashSet<Vec<u8>>| -> Result<bool> {
+        let mut bytes = estimated_row_bytes(row);
+        if distinct {
+            let key = row_key(row);
+            bytes += key.len() + 32;
+            if !seen.insert(key) {
+                return Ok(false);
+            }
+        }
+        held_bytes = held_bytes.saturating_add(bytes);
+        if held_bytes > max_bytes {
+            return Err(Error::Query(format!(
+                "recursive CTE '{cname}' would hold more than {} MiB \
+                 (ELYRASQL_CTE_MAX_BYTES); bound the recursion with a WHERE \
+                 or LIMIT, or raise the limit",
+                max_bytes >> 20
+            )));
+        }
+        Ok(true)
+    };
     for r in anchor_rows {
-        if !distinct || seen.insert(row_key(&r)) {
+        if wanted.is_some_and(|wanted| all_rows.len() >= wanted) {
+            break;
+        }
+        if keep(&r, &mut seen)? {
             all_rows.push(r.clone());
             frontier.push(r);
         }
@@ -23580,13 +23654,11 @@ async fn materialize_recursive(
         )));
     }
 
-    let mut iters = 0;
-    while !frontier.is_empty() {
+    let mut iters = 0usize;
+    while !frontier.is_empty() && !wanted.is_some_and(|wanted| all_rows.len() >= wanted) {
         iters += 1;
-        if iters > MAX_ITERS {
-            return Err(Error::Query(format!(
-                "recursive CTE '{cname}' exceeded {MAX_ITERS} iterations"
-            )));
+        if iters > max_depth {
+            return Err(Error::CteRecursionDepth(iters));
         }
         // The recursive term sees only the previous iteration's rows.
         set_working_rows(db, &temp, &schema, &frontier)?;
@@ -23594,7 +23666,10 @@ async fn materialize_recursive(
         let new_rows = run_subquery(db, vindex, &rec_q).await?;
         let mut fresh: Vec<Vec<Value>> = Vec::new();
         for r in new_rows {
-            if !distinct || seen.insert(row_key(&r)) {
+            if wanted.is_some_and(|wanted| all_rows.len() + fresh.len() >= wanted) {
+                break;
+            }
+            if keep(&r, &mut seen)? {
                 fresh.push(r);
             }
         }
@@ -23605,8 +23680,9 @@ async fn materialize_recursive(
         frontier = fresh;
     }
 
-    // Final contents: the full accumulated set.
-    set_working_rows(db, &temp, &schema, &all_rows)?;
+    // Final contents: the accumulated rows, past the OFFSET.
+    let from = offset.min(all_rows.len());
+    set_working_rows(db, &temp, &schema, &all_rows[from..])?;
     Ok(temp)
 }
 
@@ -23674,10 +23750,17 @@ fn split_recursive(body: &SqlQuery, cname: &str) -> Result<(bool, SqlQuery, SqlQ
         SetQuantifier::All | SetQuantifier::AllByName
     );
 
+    // The body's ORDER BY / LIMIT / OFFSET are the whole CTE's, applied once
+    // by `materialize_recursive`, not each part's.
     let wrap = |b: &SetExpr| -> SqlQuery {
         let mut q = body.clone();
         q.body = Box::new(b.clone());
         q.with = None;
+        q.order_by = None;
+        q.limit = None;
+        q.offset = None;
+        q.fetch = None;
+        q.limit_by = Vec::new();
         q
     };
     let left_rec = setexpr_refs_table(left, cname);
