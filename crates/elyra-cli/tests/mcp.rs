@@ -55,6 +55,11 @@ fn session(
 
 /// A database with two tables, created through the engine so the file is real.
 fn seeded(tag: &str) -> std::path::PathBuf {
+    seeded_with(tag, &[])
+}
+
+/// [`seeded`], and `extra` statements run as an administrator after it.
+fn seeded_with(tag: &str, extra: &[&str]) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("elyra_mcp_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("m.edb");
@@ -69,7 +74,10 @@ fn seeded(tag: &str) -> std::path::PathBuf {
             "INSERT INTO authors (name) VALUES ('Ada'), ('Grace')",
             "CREATE TABLE books (id INT PRIMARY KEY, title TEXT, price DECIMAL(6,2))",
             "INSERT INTO books VALUES (1, 'Notes', 24.50)",
-        ] {
+        ]
+        .iter()
+        .chain(extra)
+        {
             engine
                 .execute(sql, elyra_core::Privilege::Admin, &session)
                 .await
@@ -233,7 +241,7 @@ fn allow_writes_permits_dml_but_not_ddl_or_grants() {
     for (index, what) in [(2usize, "DROP TABLE"), (3, "GRANT")] {
         let (is_error, message) = tool_result(&out[index]);
         assert!(is_error, "{what} should be refused");
-        assert!(message.contains("ADMIN"), "{what}: {message}");
+        assert!(message.contains("refused"), "{what}: {message}");
     }
 
     std::fs::remove_dir_all(data.parent().unwrap()).ok();
@@ -307,5 +315,123 @@ fn notifications_are_not_answered() {
     // initialize + ping only.
     assert_eq!(out.len(), 2, "got {out:#?}");
     assert!(out[1]["result"].is_object());
+    std::fs::remove_dir_all(data.parent().unwrap()).ok();
+}
+
+/// A text of several statements ran every one of them and answered with the
+/// first one's result: `SELECT 1; DELETE FROM authors` reported a row and
+/// emptied the table. Now none of it runs.
+#[test]
+fn several_statements_in_one_query_are_refused() {
+    let data = seeded("multi");
+    let out = session(
+        &data,
+        &["--allow-writes"],
+        &[
+            call("query", r#"{"sql":"SELECT 1; DELETE FROM authors"}"#),
+            call("query", r#"{"sql":"SELECT COUNT(*) AS n FROM authors;"}"#),
+        ],
+    );
+    let (is_error, message) = tool_result(&out[1]);
+    assert!(is_error, "{message}");
+    assert!(message.contains("one statement per call"), "{message}");
+    // A trailing `;` is still one statement, and the rows are all there.
+    let (is_error, rows) = tool_result(&out[2]);
+    assert!(!is_error, "{rows}");
+    assert!(rows.contains("\"n\":2"), "{rows}");
+    std::fs::remove_dir_all(data.parent().unwrap()).ok();
+}
+
+/// Every call shares one session, and `Write` lets a few schema statements
+/// through. With `--allow-writes` an agent turned foreign key checks off for
+/// every later call, and dropped a partition with its rows. Only reads and
+/// row changes run; the rest is refused before it does anything.
+#[test]
+fn session_settings_and_schema_changes_are_refused() {
+    let data = seeded_with(
+        "policy",
+        &[
+            "CREATE TABLE parts (id INT PRIMARY KEY) PARTITION BY RANGE (id) \
+           (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)",
+            "INSERT INTO parts VALUES (1), (20)",
+        ],
+    );
+    let refused = [
+        "SET foreign_key_checks = 0",
+        "/*!40101 SET foreign_key_checks = 0 */",
+        "/* a comment */ SET SESSION sql_mode = ''",
+        "USE information_schema",
+        "START TRANSACTION",
+        "LOCK TABLES authors WRITE",
+        "ALTER TABLE parts DROP PARTITION p0",
+        "CREATE MATERIALIZED VIEW names AS SELECT name FROM authors",
+        "CALL anything()",
+        "DROP TABLE books",
+    ];
+    let mut requests: Vec<String> = refused
+        .iter()
+        .map(|sql| call("query", &serde_json::json!({ "sql": sql }).to_string()))
+        .collect();
+    for sql in [
+        "SELECT @@foreign_key_checks AS fk",
+        "SELECT COUNT(*) AS n FROM parts",
+        "(SELECT COUNT(*) AS n FROM authors)",
+        "/* why */ SELECT DATABASE() AS db",
+        "UPDATE authors SET name = 'Ada L.' WHERE id = 1",
+    ] {
+        requests.push(call(
+            "query",
+            &serde_json::json!({ "sql": sql }).to_string(),
+        ));
+    }
+    let out = session(&data, &["--allow-writes"], &requests);
+
+    for (i, sql) in refused.iter().enumerate() {
+        let (is_error, message) = tool_result(&out[i + 1]);
+        assert!(is_error, "{sql} should be refused");
+        assert!(message.contains("refused"), "{sql}: {message}");
+    }
+    let answers: Vec<String> = (refused.len() + 1..out.len())
+        .map(|i| {
+            let (is_error, text) = tool_result(&out[i]);
+            assert!(!is_error, "{text}");
+            text
+        })
+        .collect();
+    assert!(answers[0].contains("\"fk\":1"), "{}", answers[0]);
+    assert!(answers[1].contains("\"n\":2"), "{}", answers[1]);
+    assert!(answers[2].contains("\"n\":2"), "{}", answers[2]);
+    assert!(!answers[3].contains("information_schema"), "{}", answers[3]);
+    assert!(answers[4].contains("\"affected_rows\":1"), "{}", answers[4]);
+    std::fs::remove_dir_all(data.parent().unwrap()).ok();
+}
+
+/// A request line was read whole, without a bound: a client that never sent
+/// a newline made the process allocate until it was killed. One over the
+/// bound is answered with a JSON-RPC error, and the next request is served.
+#[test]
+fn an_oversized_request_is_refused_and_the_next_one_served() {
+    let data = seeded("oversized");
+    let huge = format!(
+        r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"query","arguments":{{"sql":"SELECT '{}'"}}}}}}"#,
+        "x".repeat(5 * 1024 * 1024)
+    );
+    let out = session(
+        &data,
+        &[],
+        &[
+            huge,
+            r#"{"jsonrpc":"2.0","id":8,"method":"ping"}"#.to_string(),
+        ],
+    );
+    assert_eq!(out.len(), 3, "initialize, the refusal, ping");
+    assert_eq!(out[1]["error"]["code"], -32600, "{}", out[1]);
+    assert!(out[1]["id"].is_null());
+    assert!(out[1]["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("too large"));
+    assert_eq!(out[2]["id"], 8);
+    assert!(out[2]["result"].is_object());
     std::fs::remove_dir_all(data.parent().unwrap()).ok();
 }

@@ -151,7 +151,11 @@ impl Auth {
         self.bootstrap.is_empty() && !self.any_persistent()
     }
 
-    /// Privilege granted to `username` (Admin in open mode; Read if unknown).
+    /// Privilege granted to `username` (Admin in open mode; Read if unknown):
+    /// the account's own tier, the connection's baseline. Roles are left out
+    /// on purpose -- the engine adds them on every check
+    /// (`Engine::account_privilege`), read fresh, so revoking a role applies
+    /// to the next statement; folded in here, at login, it would not.
     pub fn privilege(&self, username: &[u8]) -> Privilege {
         if self.is_open() {
             return Privilege::Admin;

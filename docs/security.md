@@ -148,6 +148,12 @@ Notes and current limitations:
 - Passwords are stored only as `SHA1(SHA1(password))`.
 - A privilege change takes effect on the account's **next statement**, on every
   connection -- replicas included.
+- A user granted a role holds the role's privileges as their own -- in every
+  statement (`CREATE PROCEDURE`, `RENAME TABLE`, `GRANT`, `BACKUP` included),
+  for the connection slot reserved for administrators, and for `COM_DEBUG`.
+  Every granted role is active; there is no `SET ROLE`.
+- On a replica or a cluster follower every connection is capped at **read**,
+  and no grant -- the account's own or a role's -- lifts it past that.
 - Managing users requires the **admin** privilege. Creating the first account
   (in an otherwise open/dev server) turns authentication on for subsequent
   connections — keep a bootstrap `--auth` admin so you don't lock yourself out.
