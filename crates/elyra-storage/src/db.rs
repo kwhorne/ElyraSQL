@@ -204,12 +204,50 @@ fn flush_durably(storage: &Storage, binlog: Option<&crate::binlog::BinlogSync>) 
 /// [`crate::BINLOG_LSN_KEY`]) are applied now, before any connection. A
 /// database from before that key existed has nothing to compare against and
 /// is taken as is.
+///
+/// Records the database lacks are applied only when they follow on from it
+/// with none missing, and only when it did not stop short of them on purpose:
+///
+/// * A point-in-time recovery (`binlog-replay` stopping before the binlog's
+///   end, see [`crate::BINLOG_STOP_KEY`]) left the rest out deliberately. A
+///   server started on it with the same binlog used to apply the rest, the
+///   statement the recovery stopped short of included. It refuses to start
+///   now; with an empty binlog directory it starts and logs from there.
+/// * A binlog that no longer holds the records right after the database's
+///   (an older backup started on a binlog purged past it) used to have its
+///   later records applied over the gap, building on writes the database
+///   never had. That is refused too.
 fn recover_from_binlog(storage: &Storage, dir: &std::path::Path) -> Result<u64> {
     let logged = crate::binlog::max_lsn(dir)?;
-    let stored = storage
-        .get(crate::BINLOG_LSN_KEY)?
-        .filter(|v| v.len() == 8)
-        .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()));
+    let stored_lsn = |key: &[u8]| -> Result<Option<u64>> {
+        Ok(storage
+            .get(key)?
+            .filter(|v| v.len() == 8)
+            .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap())))
+    };
+    let stored = stored_lsn(crate::BINLOG_LSN_KEY)?;
+    if let Some(stop) = stored_lsn(crate::BINLOG_STOP_KEY)? {
+        let held = stored.unwrap_or(stop);
+        if logged > held {
+            return Err(Error::Storage(format!(
+                "this database was recovered to binlog LSN {held} with binlog-replay, and the \
+                 binlog in {} goes on to LSN {logged}: starting on it would apply what the \
+                 recovery left out. Start the server with an empty binlog directory (move this \
+                 one aside to keep it)",
+                dir.display()
+            )));
+        }
+        // A binlog that holds nothing past the recovery (a new one): it
+        // continues from the database, which, as any other, records how far
+        // it holds the binlog from its next commit on.
+        storage.apply(&[], &[crate::BINLOG_STOP_KEY.to_vec()])?;
+        record_binlog_lsn_durably(storage, held)?;
+        tracing::info!(
+            binlog_lsn = held,
+            "starting a database recovered to a point in time; the binlog continues from it"
+        );
+        return Ok(held);
+    }
     let held = match stored {
         Some(held) => Some(held),
         // A database that never recorded how far it holds the binlog: a new
@@ -230,6 +268,21 @@ fn recover_from_binlog(storage: &Storage, dir: &std::path::Path) -> Result<u64> 
     match held {
         Some(held) if logged > held => {
             let missing = crate::binlog::read_since(dir, held, logged)?;
+            if let Some((rec, expected)) = missing
+                .iter()
+                .zip(held + 1..)
+                .find(|(rec, expected)| rec.lsn != *expected)
+            {
+                return Err(Error::Storage(format!(
+                    "the binlog in {} has no record at LSN {expected} (it goes on at LSN {}), \
+                     which this database, at LSN {held}, needs next: it cannot be brought up \
+                     to date from this binlog (were its segments purged past this database?). \
+                     Start the server with an empty binlog directory to keep the database as \
+                     it is",
+                    dir.display(),
+                    rec.lsn
+                )));
+            }
             let jobs: Vec<crate::PlainJob<'_>> = missing
                 .iter()
                 .map(|rec| crate::PlainJob {

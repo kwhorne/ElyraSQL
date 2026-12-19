@@ -8,6 +8,33 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`caching_sha2_password`: a password for an account without one is
+  refused.** With `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`, any password
+  opened an account created with an empty password. It is now refused with
+  1045, as in MySQL. A server without accounts still takes any password.
+- **A client that answers with another plugin is asked to switch.** The
+  server sent an Auth Switch Request only when the client's answer was empty,
+  so a client whose plugin differs from the account's -- most often in a
+  `COM_CHANGE_USER` -- had its answer checked as the wrong plugin's and was
+  refused. It is now asked whenever the plugins differ, as in MySQL.
+- A refused login is 1045 (`Access denied for user 'u' (using password:
+  YES)`), as in MySQL; it was 1698 with a text of ElyraSQL's own.
+- **An integer column holds only its range.** `CREATE TABLE t (c TINYINT)
+  AS SELECT 1000`, a `DEFAULT 1000` on a TINYINT, and `MODIFY` to a narrower
+  type outside strict mode each stored a value the column cannot hold, and a
+  prepared statement reading it lost its connection. They are now 1264, 1067
+  and 1264, as in MySQL (which clamps outside strict mode, where ElyraSQL
+  refuses, as it does on INSERT). A table made by `CREATE TABLE ... AS SELECT`
+  with declared columns now keeps their widths for later writes too.
+- **A YEAR in a `UNION` with another type is not a YEAR.** `SELECT y ... UNION
+  ALL SELECT 100000` was sent as a YEAR, and a prepared statement lost its
+  connection.
+- **A value a column cannot be sent as is an error, not a dropped
+  connection.** Over the binary protocol the row is dropped and an error
+  sent in its place.
+- `SET sql_mode = DEFAULT` sets the default mode; it set a mode named
+  `DEFAULT`, which turned strict mode off. The same for `autocommit` and
+  `foreign_key_checks`.
 - **Cluster: the commit quorum is over the members.** It was over the
   followers that had answered, so right after `AddPeer` a majority of the
   old members committed (two of five), and a removed member kept counting.
@@ -110,6 +137,47 @@ All notable changes to ElyraSQL are documented here. The format is based on
   accepted any login as `Admin` until an account was made with `CREATE
   USER`, and one listening off loopback refused to start, naming options it
   did not have.
+- **A replica's acknowledgements of a catch-up from the binlog count.** The
+  primary did not note what it streamed to a reconnecting replica from its
+  binlog as sent, and dropped the replica's acknowledgements of it as
+  impossible. A commit waiting on them under `--sync-replicas` waited until a
+  later write was acknowledged -- with `--sync-strict` and no timeout, for
+  good if none came. They release it now.
+- **A point-in-time recovery stays at the point it stopped at.**
+  `binlog-replay` applied every record from the start of the binlog onto a
+  backup that already held them, and did not record how far it got. A server
+  started on the result with the same `--binlog` found the backup's LSN and
+  applied the rest of the binlog, the statement the recovery stopped short of
+  included. Replay now starts after the last record the database holds and
+  records where it stopped; a server started on the old binlog after a replay
+  that stopped short of its end refuses to start, and starts on an empty
+  binlog directory.
+- **A binlog with records missing after the database's is refused.** A server
+  started on a binlog whose segments were purged past the database (an older
+  backup), and `binlog-replay` onto it, applied the later records over the
+  gap. Both stop with an error now.
+- **`PURGE BINARY LOGS` never deletes the segment being written.** A name
+  past the newest segment deleted it too, and every later commit went into
+  the deleted file: lost to replicas catching up, to point-in-time recovery,
+  and to the next start.
+- **A replica that bootstrapped at LSN 0 resumes on reconnect.** A replica
+  bootstraps at LSN 0 from a primary whose binlog has no record yet. On
+  reconnect the primary took it for a new replica and sent it a full
+  snapshot, which it cannot apply over its data: it exited with 75 to
+  bootstrap again. It now catches up like any other, from the primary's
+  binlog. Replicas of this version still work with primaries of earlier ones.
+- **A replica stopped in the middle of its first copy starts it again.** A
+  primary that was once a replica sent the LSN it had applied as a replica
+  with its data, and a replica killed during the copy found it on its next
+  start and resumed its half-copied data from there. Only the end of the copy
+  records the LSN now.
+- **`elyrasql restore` neither writes to the backup nor overwrites a running
+  server's file.** It checked the backup by opening it in place, which writes
+  to it, so a read-only backup could not be restored, and with `--force` it
+  copied the backup over the target in place, truncating the file of a
+  server running on it. It now copies the backup next to the target, checks
+  the copy, and renames it into place, and refuses a target a server has
+  open.
 
 ## [1.13.31] - 2026-12-19
 

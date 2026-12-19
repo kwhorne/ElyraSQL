@@ -423,6 +423,11 @@ fn put_kv(
 /// past it are write-sets the binlog made durable but the database did not.
 pub const BINLOG_LSN_KEY: &[u8] = b"meta::binlog_lsn";
 
+/// Set by `binlog-replay` when it stops short of the binlog's end (a
+/// point-in-time recovery): the database deliberately lacks the records past
+/// [`BINLOG_LSN_KEY`], so they are not ones to bring it up to at open.
+pub const BINLOG_STOP_KEY: &[u8] = b"meta::binlog_stop";
+
 /// Runs inside a group's write transaction, after every job is applied and
 /// before the commit, with each job's outcome (`true` = applied). Returns the
 /// LSN to record under [`BINLOG_LSN_KEY`], if any. An error aborts the whole

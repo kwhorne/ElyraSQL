@@ -147,6 +147,11 @@ fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultCol
         metadata.unique_key &= other.unique_key;
         metadata.auto_increment &= other.auto_increment;
         metadata.hybrid |= other.hybrid;
+        // A YEAR (or ZEROFILL) column only when every branch's is: `SELECT y
+        // ... UNION SELECT 100000` was sent as a YEAR, which 100000 cannot be,
+        // and the binary protocol dropped the connection mid-result.
+        metadata.year &= other.year;
+        metadata.zerofill &= other.zerofill;
         // An INT and a SMALLINT are an INT, as MySQL widens them; with a
         // BIGINT, a BIGINT.
         metadata.declared_int = metadata
