@@ -19,6 +19,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
   refused. It is now asked whenever the plugins differ, as in MySQL.
 - A refused login is 1045 (`Access denied for user 'u' (using password:
   YES)`), as in MySQL; it was 1698 with a text of ElyraSQL's own.
+- **An integer column holds only its range.** `CREATE TABLE t (c TINYINT)
+  AS SELECT 1000`, a `DEFAULT 1000` on a TINYINT, and `MODIFY` to a narrower
+  type outside strict mode each stored a value the column cannot hold, and a
+  prepared statement reading it lost its connection. They are now 1264, 1067
+  and 1264, as in MySQL (which clamps outside strict mode, where ElyraSQL
+  refuses, as it does on INSERT). A table made by `CREATE TABLE ... AS SELECT`
+  with declared columns now keeps their widths for later writes too.
+- **A YEAR in a `UNION` with another type is not a YEAR.** `SELECT y ... UNION
+  ALL SELECT 100000` was sent as a YEAR, and a prepared statement lost its
+  connection.
+- **A value a column cannot be sent as is an error, not a dropped
+  connection.** Over the binary protocol the row is dropped and an error
+  sent in its place.
+- `SET sql_mode = DEFAULT` sets the default mode; it set a mode named
+  `DEFAULT`, which turned strict mode off. The same for `autocommit` and
+  `foreign_key_checks`.
 - **Cluster: the commit quorum is over the members.** It was over the
   followers that had answered, so right after `AddPeer` a majority of the
   old members committed (two of five), and a removed member kept counting.
