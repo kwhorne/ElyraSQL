@@ -120,6 +120,27 @@ fn snapshot_chunk_bytes() -> usize {
     usize::try_from(n.max(1)).unwrap_or(usize::MAX)
 }
 
+/// At most about this much entry data goes in one AppendEntries
+/// (`ELYRASQL_RAFT_APPEND_MAX_BYTES`, default 1 MiB), and at most
+/// [`APPEND_MAX_ENTRIES`] entries. A follower that lacks more is sent the rest
+/// in the rounds that follow, at once rather than a heartbeat later.
+///
+/// A follower used to be sent everything it lacked in one message: after a
+/// restart, up to twice `ELYRASQL_RAFT_LOG_KEEP_BYTES` (128 MiB by default).
+/// That does not cross a network within the exchange's deadline
+/// (`PEER_RPC_MS`), so the exchange was given up and the same message sent
+/// again the next round -- and the follower never caught up, until the leader
+/// compacted past it and sent it the whole database instead.
+fn append_max_bytes() -> usize {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| env_number("ELYRASQL_RAFT_APPEND_MAX_BYTES", 1 << 20));
+    usize::try_from(n.max(1)).unwrap_or(usize::MAX)
+}
+
+/// At most this many entries go in one AppendEntries (see
+/// [`append_max_bytes`]).
+const APPEND_MAX_ENTRIES: usize = 8192;
+
 /// The smallest key after `k`.
 fn successor(k: &[u8]) -> Vec<u8> {
     let mut s = k.to_vec();
@@ -1478,7 +1499,9 @@ impl Node {
             let (prev_term, entries) = {
                 let log = self.log.lock().unwrap();
                 let prev_term = log.term_at(prev_index).unwrap_or(0);
-                (prev_term, log.entries_after(prev_index))
+                let entries =
+                    log.entries_after_at_most(prev_index, APPEND_MAX_ENTRIES, append_max_bytes());
+                (prev_term, entries)
             };
             let m = Msg::AppendEntries {
                 term,
@@ -1520,24 +1543,38 @@ impl Node {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(PEER_RPC_MS);
         let mut acks = 1usize; // this leader counts itself
         let mut answered = 0usize;
+        // A follower that took what it was sent and lacks more: it was sent
+        // only part (see `append_max_bytes`).
+        let mut more = false;
         while acks < self.majority() && answered < launched {
             let Ok(Some(reply)) = tokio::time::timeout_at(deadline, repl.replies.recv()).await
             else {
                 break;
             };
             let this_round = reply.round == round;
+            let peer = reply.peer;
             match self.take_reply(repl, term, reply) {
                 ReplyOutcome::SteppedDown => return,
-                ReplyOutcome::Acked if this_round => acks += 1,
+                ReplyOutcome::Acked => {
+                    acks += usize::from(this_round);
+                    more |= self.lacks_entries(peer);
+                }
                 _ => {}
             }
             answered += usize::from(this_round);
         }
         // Whatever else has arrived only moves followers' progress on.
         while let Ok(reply) = repl.replies.try_recv() {
-            if let ReplyOutcome::SteppedDown = self.take_reply(repl, term, reply) {
-                return;
+            let peer = reply.peer;
+            match self.take_reply(repl, term, reply) {
+                ReplyOutcome::SteppedDown => return,
+                ReplyOutcome::Acked => more |= self.lacks_entries(peer),
+                _ => {}
             }
+        }
+        if more {
+            // The next round at once, not a heartbeat later.
+            self.replicate.notify_one();
         }
 
         // Renew the leader lease if a quorum acknowledged this round.
@@ -1546,6 +1583,16 @@ impl Node {
         }
         self.advance_commit_and_apply(term).await;
         self.compact_log();
+    }
+
+    /// Whether `peer` lacks entries this log holds.
+    fn lacks_entries(&self, peer: u64) -> bool {
+        let last = self.log.lock().unwrap().last_index();
+        self.progress
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|p| p.next <= last)
     }
 
     /// Record one follower's answer: keep its connection, move its progress on,
@@ -3058,5 +3105,107 @@ mod tests {
             recv(&mut b).await.unwrap(),
             Some(Msg::RemovePeer { id: 7 })
         ));
+    }
+
+    /// A follower that lacks more than fits in one AppendEntries is sent it a
+    /// part at a time, each round straight after the last. It used to be sent
+    /// all of it at once -- up to 128 MiB after a restart -- which did not
+    /// arrive within the exchange's deadline and was sent again, and again.
+    #[tokio::test]
+    async fn a_follower_far_behind_is_sent_its_entries_a_part_at_a_time() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        crate::test_env::set_env("ELYRASQL_CLUSTER_SECRET", None);
+        // A follower that takes whatever it is sent, and notes its size.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let noted = sizes.clone();
+        let follower = tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let noted = noted.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(Msg::AppendEntries {
+                        term,
+                        prev_index,
+                        entries,
+                        ..
+                    })) = recv(&mut s).await
+                    {
+                        noted
+                            .lock()
+                            .unwrap()
+                            .push(entries.iter().map(|e| e.data.len()).sum());
+                        let match_index = prev_index + entries.len() as u64;
+                        let ack = Msg::AppendAck {
+                            term,
+                            success: true,
+                            match_index,
+                        };
+                        if send(&mut s, &ack).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let node = Node::new(
+            ClusterConfig {
+                id: 1,
+                control_listen: String::new(),
+                replication_addr: String::new(),
+                peers: vec![Peer {
+                    id: 2,
+                    control_addr: addr,
+                }],
+                state_path: None,
+                log_path: None,
+            },
+            Db::in_memory().unwrap(),
+        )
+        .unwrap();
+        {
+            let mut s = node.state.lock().unwrap();
+            s.term = 1;
+            s.role = Role::Leader;
+        }
+        let part = append_max_bytes();
+        let n = 10u64;
+        {
+            let mut log = node.log.lock().unwrap();
+            for i in 0..n {
+                let op = WriteOp::Plain {
+                    puts: vec![(format!("data::t::{i}").into_bytes(), vec![7; part / 3])],
+                    deletes: vec![],
+                };
+                log.leader_append(1, entry(&op));
+            }
+        }
+        let mut repl = Replication::new();
+        let matched = |node: &Node| {
+            node.progress
+                .lock()
+                .unwrap()
+                .get(&2)
+                .map_or(0, |p| p.match_)
+        };
+        node.replicate_round(&mut repl).await;
+        assert!(matched(&node) < n, "all of it was sent at once");
+        // The next round is due at once, not a heartbeat later.
+        tokio::time::timeout(Duration::from_millis(10), node.replicate.notified())
+            .await
+            .expect("no round was asked for straight after");
+        for _ in 0..n {
+            if matched(&node) == n {
+                break;
+            }
+            node.replicate_round(&mut repl).await;
+        }
+        assert_eq!(matched(&node), n);
+        assert_eq!(node.log.lock().unwrap().commit_index(), n);
+        let sizes = sizes.lock().unwrap().clone();
+        assert!(sizes.len() > 1);
+        assert!(sizes.iter().all(|&b| b <= part), "{sizes:?}");
+        follower.abort();
     }
 }

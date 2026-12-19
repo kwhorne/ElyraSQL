@@ -308,6 +308,11 @@ pub enum Error {
     #[error("Multiple primary key defined")]
     MultiplePrimaryKey,
 
+    /// A column's DEFAULT its type cannot hold, named by the column. MySQL
+    /// 1067 (`ER_INVALID_DEFAULT`).
+    #[error("Invalid default value for '{0}'")]
+    InvalidDefault(String),
+
     /// A recursive CTE that ran more iterations than
     /// `@@cte_max_recursion_depth`; the count it stopped at. MySQL 3636
     /// (`ER_CTE_MAX_RECURSION_DEPTH`), with its text.
@@ -480,6 +485,7 @@ impl Error {
             Error::GeneratedColumnValue(..) => 3105, // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             Error::JsonKey(_) => 3152,    // ER_JSON_USED_AS_KEY
             Error::MultiplePrimaryKey => 1068, // ER_MULTIPLE_PRI_KEY
+            Error::InvalidDefault(_) => 1067, // ER_INVALID_DEFAULT
             Error::CteRecursionDepth(_) => 3636, // ER_CTE_MAX_RECURSION_DEPTH
             Error::WrongTableName(_) => 1103, // ER_WRONG_TABLE_NAME
             Error::CannotAddForeign => 1215, // ER_CANNOT_ADD_FOREIGN
@@ -555,6 +561,7 @@ impl Error {
             | Error::EmptyQuery
             | Error::JsonKey(_)
             | Error::MultiplePrimaryKey
+            | Error::InvalidDefault(_)
             | Error::WrongTableName(_) => b"42000",
             _ => b"HY000",
         }

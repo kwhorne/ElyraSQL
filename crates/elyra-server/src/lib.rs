@@ -661,6 +661,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         self.auth.requires_password(username)
     }
 
+    fn caching_sha2_open(&self) -> bool {
+        self.auth.is_open()
+    }
+
     async fn caching_sha2_verify(&self, username: &[u8], password: &[u8]) -> bool {
         let ok = self.auth.verify_cleartext(username, password);
         if ok {
@@ -1065,7 +1069,15 @@ async fn stream_rows<W: AsyncWrite + Send + Unpin>(
             // Encode each cell as the type advertised in the result metadata.
             // This matters for binary prepared statements.
             for (v, column) in row.iter().zip(&stream.schema.columns) {
-                write_cell(rw, v, column)?;
+                if let Err(e) = write_cell(rw, v, column) {
+                    // A value its column cannot be sent as: an error for the
+                    // statement, in place of the row, not a dropped
+                    // connection.
+                    if e.kind() == std::io::ErrorKind::InvalidData && rw.discard_row() {
+                        return Ok(Some(elyra_core::Error::Query(e.to_string())));
+                    }
+                    return Err(e);
+                }
             }
             rw.end_row().await?;
         }
