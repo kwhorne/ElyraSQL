@@ -7786,8 +7786,8 @@ struct RowAlias {
 impl RowAlias {
     /// `expr` with each reference to the incoming row as `VALUES(col)`.
     /// As in MySQL, `alias.col` must name one of the row's columns (1054),
-    /// and without column aliases a bare column name is ambiguous between
-    /// the table and the row (1052).
+    /// and a bare name that is both a column of the row and of the table is
+    /// ambiguous (1052).
     fn as_values(&self, expr: &Expr, table: &Schema) -> Result<Expr> {
         let error = std::cell::RefCell::new(None);
         let values = |name: &str| -> Option<Expr> {
@@ -7816,17 +7816,32 @@ impl RowAlias {
                 }
                 found
             }
-            Expr::Identifier(name) if self.bare => values(&name.value),
-            Expr::Identifier(name)
-                if table
+            // A bare name is the row's when it names one of the row's
+            // columns: by itself with column aliases, ambiguous (1052) when
+            // the table has a column of that name too, as in MySQL. Without
+            // column aliases a row column always has the table's name, so it
+            // is ambiguous; a column the row does not have is the table's.
+            // It was ambiguous for every table column, and an alias that
+            // shadowed one was taken as the row's.
+            Expr::Identifier(name) => {
+                let in_row = self
                     .columns
                     .iter()
-                    .any(|c| predicate::identifier_eq(&c.name, &name.value)) =>
-            {
-                error
-                    .borrow_mut()
-                    .get_or_insert(Error::AmbiguousColumn(name.value.clone()));
-                None
+                    .any(|(alias, _)| predicate::identifier_eq(alias, &name.value));
+                let in_table = table
+                    .columns
+                    .iter()
+                    .any(|c| predicate::identifier_eq(&c.name, &name.value));
+                if in_row && (in_table || !self.bare) {
+                    error
+                        .borrow_mut()
+                        .get_or_insert(Error::AmbiguousColumn(name.value.clone()));
+                    None
+                } else if in_row {
+                    values(&name.value)
+                } else {
+                    None
+                }
             }
             _ => None,
         });
@@ -8212,7 +8227,11 @@ fn value_sql_literal_bare(v: &Value) -> String {
             "x'{}'",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
         ),
-        Value::Vector(_) => "NULL".into(),
+        // A vector as its text, which a VECTOR column reads back; it was NULL.
+        Value::Vector(_) => match v.to_wire_string() {
+            Some(s) => format!("'{}'", s.replace('\'', "''")),
+            None => "NULL".into(),
+        },
         // Numbers stay numbers: a DECIMAL (`SUM` of integers, `1.5`) or BIGINT
         // UNSIGNED in a user variable reads back as one, as in MySQL. Quoted,
         // they came back as text.
@@ -20143,25 +20162,70 @@ fn apply_having(
     use sqlparser::ast::SelectItem;
     let Some(h) = having else { return Ok(rows) };
 
-    // Map each SELECT-list expression's text to its output column name.
-    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for (item, col) in projection.iter().zip(&schema.columns) {
-        let expr = match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-            _ => continue,
-        };
-        map.insert(expr.to_string(), col.name.clone());
+    // Each SELECT-list expression's output column, by position. A `*` stands
+    // for any number of columns, so the items before the first one are
+    // counted from the start and those after the last from the end. They were
+    // paired one to one, so after a `*` an expression was matched with the
+    // wrong column (`SELECT *, COUNT(*) ... HAVING COUNT(*) > 1` tested a
+    // column of the table).
+    let expr_of = |item: &SelectItem| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
+        _ => None,
+    };
+    let width = schema.columns.len();
+    let mut positions: Vec<(usize, Expr)> = Vec::new();
+    for (i, item) in projection.iter().enumerate() {
+        match expr_of(item) {
+            Some(e) if i < width => positions.push((i, e)),
+            _ => break,
+        }
+    }
+    let from_start = positions.len();
+    if from_start < projection.len() {
+        for (k, item) in projection.iter().rev().enumerate() {
+            let (Some(e), Some(at)) = (expr_of(item), width.checked_sub(k + 1)) else {
+                break;
+            };
+            if at < from_start {
+                break;
+            }
+            positions.push((at, e));
+        }
     }
 
-    // Rewrite HAVING so aggregate/column expressions reference output columns.
+    // HAVING reads those expressions as their output columns, under names
+    // of their own. It used to read them by output name, which two columns
+    // can share (`t1.a`, `t2.a`): ambiguous, or the wrong one.
+    let name_of = |at: usize| format!("\u{1}having{at}");
+    let mut map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (at, e) in &positions {
+        map.entry(e.to_string()).or_insert(*at);
+    }
     let rewritten = map_expr(h, &|e| {
         map.get(&e.to_string())
-            .map(|n| Expr::Identifier(sqlparser::ast::Ident::new(n.clone())))
+            .map(|at| Expr::Identifier(sqlparser::ast::Ident::new(name_of(*at))))
     });
+    let mut used: Vec<usize> = map.values().copied().collect();
+    used.sort_unstable();
+    let mut columns = schema.columns.clone();
+    for &at in &used {
+        let mut column = schema.columns[at].clone();
+        column.name = name_of(at);
+        column.qualifier = Vec::new();
+        columns.push(column);
+    }
+    let extended = Schema::new(columns);
 
     let mut out = Vec::with_capacity(rows.len());
+    let mut probe: Vec<Value> = Vec::new();
     for row in rows {
-        if predicate::matches(&rewritten, schema, &row)? {
+        probe.clear();
+        probe.extend_from_slice(&row);
+        probe.extend(
+            used.iter()
+                .map(|&at| row.get(at).cloned().unwrap_or(Value::Null)),
+        );
+        if predicate::matches(&rewritten, &extended, &probe)? {
             out.push(row);
         }
     }
@@ -20778,15 +20842,51 @@ async fn window_select(
             for (e, _) in order_exprs {
                 // Prefer the output column (so an alias or a projected expression
                 // wins, as elsewhere), then fall back to the base row.
-                let v = match predicate::eval_row(e, &out_schema, orow) {
-                    Ok(v) => v,
-                    Err(_) => predicate::eval_row(e, schema, &rows[i])?,
+                // `ORDER BY 2` is the second output column, as everywhere
+                // else; here it was the number 2, the same for every row, so
+                // it did not order at all.
+                let position = match e {
+                    Expr::Value(sqlparser::ast::Value::Number(n, _)) => n
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .filter(|&at| at < orow.len()),
+                    _ => None,
+                };
+                let v = match position {
+                    Some(at) => orow[at].clone(),
+                    None => match predicate::eval_row(e, &out_schema, orow) {
+                        Ok(v) => v,
+                        Err(_) => predicate::eval_row(e, schema, &rows[i])?,
+                    },
                 };
                 k.push(v);
             }
             keys.push(k);
         }
-        perm.sort_by(|&a, &b| cmp_order_keys(&keys[a], &keys[b], order_exprs));
+        let collations: Vec<elyra_core::Collation> = order_exprs
+            .iter()
+            .map(|(e, _)| {
+                // `ORDER BY 2`: the second output column's.
+                if let Expr::Value(sqlparser::ast::Value::Number(n, _)) = e {
+                    if let Some(column) = n
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|n| n.checked_sub(1))
+                        .and_then(|i| out_schema.columns.get(i))
+                    {
+                        return column.collation;
+                    }
+                }
+                let out = expr_collation(e, &out_schema);
+                if out.is_bin() {
+                    out
+                } else {
+                    expr_collation(e, schema)
+                }
+            })
+            .collect();
+        perm.sort_by(|&a, &b| cmp_order_keys(&keys[a], &keys[b], order_exprs, &collations));
         let mut sorted = Vec::with_capacity(out_rows.len());
         for i in perm {
             sorted.push(std::mem::take(&mut out_rows[i]));
@@ -20919,10 +21019,17 @@ fn compute_window(rows: &[Vec<Value>], schema: &Schema, func: &Expr) -> Result<V
     } else {
         let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
         let mut key = Vec::new();
+        let partition_collations: Vec<elyra_core::Collation> = spec
+            .partition_by
+            .iter()
+            .map(|p| expr_collation(p, schema))
+            .collect();
         for (i, row) in rows.iter().enumerate() {
             key.clear();
-            for p in &spec.partition_by {
-                key.extend_from_slice(&predicate::eval_row(p, schema, row)?.collation_key());
+            for (p, coll) in spec.partition_by.iter().zip(&partition_collations) {
+                // Under the expression's collation: a `_bin` column's 'a' and
+                // 'A' are two partitions (they were one).
+                predicate::eval_row(p, schema, row)?.push_collation_key_coll(&mut key, *coll);
                 key.push(1);
             }
             match index.get(key.as_slice()) {
@@ -20956,7 +21063,11 @@ fn compute_window(rows: &[Vec<Value>], schema: &Schema, func: &Expr) -> Result<V
                 .iter()
                 .map(|&i| Ok((key_of(i)?, i)))
                 .collect::<Result<_>>()?;
-            keyed.sort_by(|a, b| cmp_order_keys(&a.0, &b.0, &order));
+            let collations: Vec<elyra_core::Collation> = order
+                .iter()
+                .map(|(e, _)| expr_collation(e, schema))
+                .collect();
+            keyed.sort_by(|a, b| cmp_order_keys(&a.0, &b.0, &order, &collations));
             idxs = keyed.iter().map(|(_, i)| *i).collect();
         }
 
@@ -20975,9 +21086,18 @@ fn compute_window(rows: &[Vec<Value>], schema: &Schema, func: &Expr) -> Result<V
     Ok(result)
 }
 
-fn cmp_order_keys(a: &[Value], b: &[Value], order: &[(Expr, bool)]) -> std::cmp::Ordering {
+/// Order two rows' keys, each key under its expression's collation: a
+/// `_bin` column's `'A'` before `'a'`. They were compared case-insensitively,
+/// so the window path's ORDER BY and `OVER (ORDER BY ...)` ignored `_bin`.
+fn cmp_order_keys(
+    a: &[Value],
+    b: &[Value],
+    order: &[(Expr, bool)],
+    collations: &[elyra_core::Collation],
+) -> std::cmp::Ordering {
     for (i, (_, asc)) in order.iter().enumerate() {
-        let o = a[i].total_cmp(&b[i]);
+        let coll = collations.get(i).copied().unwrap_or_default();
+        let o = a[i].total_cmp_coll(&b[i], coll);
         let o = if *asc { o } else { o.reverse() };
         if o != std::cmp::Ordering::Equal {
             return o;
@@ -23726,7 +23846,10 @@ async fn materialize_recursive(
     let temp = new_working_relation(db, cname, &schema);
     created.push(temp.clone());
 
-    let row_key = |r: &[Value]| -> Vec<u8> { Value::row_collation_key(r) };
+    // Distinct under each column's collation (see `execute_set_query`).
+    let collations: Vec<elyra_core::Collation> =
+        schema.columns.iter().map(|c| c.collation).collect();
+    let row_key = |r: &[Value]| -> Vec<u8> { Value::row_collation_key_coll(r, &collations) };
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut all_rows: Vec<Vec<Value>> = Vec::new();
     let mut frontier: Vec<Vec<Value>> = Vec::new();
@@ -25452,7 +25575,15 @@ async fn execute_set_query(
         set_quantifier,
         SetQuantifier::All | SetQuantifier::AllByName
     );
-    let key = |r: &[Value]| -> Vec<u8> { Value::row_collation_key(r) };
+    // Rows are the same under each result column's collation: a `_bin`
+    // column's 'a' and 'A' are two rows. They were always compared
+    // case-insensitively, and one was dropped.
+    let collations = |schema: &Schema| -> Vec<elyra_core::Collation> {
+        schema.columns.iter().map(|c| c.collation).collect()
+    };
+    let key_in = |colls: &[elyra_core::Collation], r: &[Value]| -> Vec<u8> {
+        Value::row_collation_key_coll(r, colls)
+    };
 
     let mut out: Vec<Vec<Value>> = Vec::new();
     let schema;
@@ -25480,10 +25611,11 @@ async fn execute_set_query(
             // the result's types: `1 UNION '1'` is one row. Equivalent to the
             // nested pairwise form: set union is associative, and every branch
             // here shares the same quantifier.
+            let colls = collations(&schema);
             let mut seen = std::collections::HashSet::new();
             for (_, rows) in results {
                 for r in rows {
-                    if seen.insert(key(&r)) {
+                    if seen.insert(key_in(&colls, &r)) {
                         out.push(r);
                     }
                 }
@@ -25500,6 +25632,8 @@ async fn execute_set_query(
         schema = set_operation_result(&[left.as_ref(), right.as_ref()], &mut results)?;
         let right_rows = results.pop().map(|(_, rows)| rows).unwrap_or_default();
         let mut left_rows = results.pop().map(|(_, rows)| rows).unwrap_or_default();
+        let colls = collations(&schema);
+        let key = |r: &[Value]| key_in(&colls, r);
         match op {
             SetOperator::Union => unreachable!("handled above"),
             SetOperator::Intersect => {
@@ -25800,9 +25934,13 @@ fn value_to_expr(v: &Value) -> Expr {
                 format: None,
             }
         }
-        Value::Bytes(_) | Value::Vector(_) => {
-            V::SingleQuotedString(v.to_wire_string().unwrap_or_default())
+        // Bytes stay bytes, as a hex literal. As text they went through a
+        // lossy UTF-8 conversion: a VARBINARY's `FF` in `new.v` or `VALUES(v)`
+        // came back as `EF BF BD`.
+        Value::Bytes(bytes) => {
+            V::HexStringLiteral(bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
         }
+        Value::Vector(_) => V::SingleQuotedString(v.to_wire_string().unwrap_or_default()),
     };
     Expr::Value(lit)
 }

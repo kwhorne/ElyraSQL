@@ -2755,10 +2755,17 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
     } else if tn.contains("UNSIGNED") {
         // MySQL: CAST(x AS UNSIGNED) wraps into 64-bit unsigned (e.g. -1 ->
         // 18446744073709551615); floats round; non-numeric text -> 0.
+        // Text of an integer is read as one, to the full 64 bits: through a
+        // DOUBLE, every value from 2^63 up became 9223372036854775807, and
+        // those past 2^53 lost their low digits.
         match &v {
             Value::UInt(u) => Value::UInt(*u),
             Value::Int(i) => Value::UInt(*i as u64),
+            Value::Text(s) if integer_text_as_unsigned(s).is_some() => {
+                Value::UInt(integer_text_as_unsigned(s).unwrap_or_default())
+            }
             _ => match v.as_f64() {
+                Some(x) if x >= 0.0 => Value::UInt(x.round() as u64),
                 Some(x) => Value::UInt(x.round() as i64 as u64),
                 None => Value::UInt(str_to_int(&v) as u64),
             },
@@ -5095,4 +5102,28 @@ mod utc_and_convert_tz_tests {
         // a sub-second gap between the two reads cannot separate them.
         assert_eq!(call("utc_date", &[]), call("curdate", &[]));
     }
+}
+
+/// Text that is an integer (leading spaces, a sign, digits, then nothing
+/// that makes it a fraction or exponent) as `CAST(... AS UNSIGNED)` reads it:
+/// a negative one wraps, as in MySQL, and one past 2^64 - 1 is that.
+/// `None` for anything else.
+fn integer_text_as_unsigned(text: &str) -> Option<u64> {
+    let t = text.trim_start();
+    let (negative, rest) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if end == 0 || matches!(rest.as_bytes().get(end), Some(b'.' | b'e' | b'E')) {
+        return None;
+    }
+    let n = rest[..end].parse::<u128>().unwrap_or(u128::MAX);
+    Some(if negative {
+        let n = i128::try_from(n).unwrap_or(i128::MAX).min(1i128 << 63);
+        (-n) as i64 as u64
+    } else {
+        u64::try_from(n).unwrap_or(u64::MAX)
+    })
 }

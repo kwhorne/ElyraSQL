@@ -8,6 +8,35 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **HAVING after `*` tests its own expression.** `SELECT *, COUNT(*) ... GROUP
+  BY a, b HAVING COUNT(*) > 1` paired the SELECT list with the output columns
+  one to one, so `COUNT(*)` was read from a column of the table. HAVING also
+  read expressions by output name, which two joined columns can share.
+- **A `utf8mb4_bin` column keeps case** in `UNION`, `INTERSECT`, `EXCEPT`, a
+  recursive CTE, `OVER (PARTITION BY ...)`, `OVER (ORDER BY ...)`, the ORDER
+  BY of a query with window functions, and `GROUP_CONCAT(... ORDER BY ...)`:
+  `'a'` and `'A'` were one row or partition, or sorted as equal. A `UNION`
+  with a `_bin` branch is `_bin`, as in MySQL.
+- `ORDER BY 2` in a query with window functions orders by the second column;
+  it did not order at all.
+- **Session functions are read everywhere in a statement.** `NOW()`,
+  `LAST_INSERT_ID()`, `DATABASE()` and the rest were resolved only in the
+  outer SELECT list, WHERE and ORDER BY, and in INSERT ... SELECT and UPDATE.
+  In a DELETE, a CTE, a derived table, a later UNION branch, a JOIN's ON,
+  HAVING or `ON DUPLICATE KEY UPDATE`, `NOW()` ignored `time_zone`,
+  `LAST_INSERT_ID()` was 0 and `DATABASE()` the default database.
+- **`INSERT ... AS new` follows MySQL's rules for bare names.** A column the
+  row does not have (`b = b + new.a`) was 1052; it is the table's. A column
+  alias that is also a table column (`AS new(x, b) ... a = b`) is 1052; it
+  was taken as the row's.
+- **Binary values stay whole in `new.col` and `VALUES(col)`**, and in a
+  correlated subquery's result; they went through a lossy UTF-8 conversion
+  (`FF` became `EF BF BD`). A VECTOR in a trigger's `NEW`/`OLD` is its value;
+  it was NULL.
+- **BIGINT UNSIGNED keeps all 64 bits** in `CAST('18446744073709551615' AS
+  UNSIGNED)` and `BIT_OR` / `BIT_AND` / `BIT_XOR`: every value from 2^63 up
+  became 9223372036854775807.
+- `JSON_QUOTE()` is a string, as in MySQL; it was described as JSON.
 - **`caching_sha2_password`: a password for an account without one is
   refused.** With `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`, any password
   opened an account created with an empty password. It is now refused with
