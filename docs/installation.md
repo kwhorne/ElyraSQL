@@ -17,6 +17,18 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.31"
+
+    No change to the database file; a 1.13.30 database opens in 1.13.31
+    unchanged, and no configuration changes. `UNIQUE` on a column in
+    `ALTER TABLE ... ADD/MODIFY/CHANGE` now builds the unique index, so
+    the ALTER fails with 1062 when existing rows repeat a value; it used
+    to drop the UNIQUE silently. Keys declared without a name in new
+    `CREATE TABLE` or `ALTER TABLE ... ADD` statements are named as MySQL
+    names them (`a`, `a_2`, ...) instead of `uniq_a`; existing tables keep
+    their names. A second primary key is refused with 1068. See the
+    changelog.
+
 !!! note "Upgrading to 1.13.30"
 
     No change to the database file; a 1.13.29 database opens in 1.13.30
@@ -1164,8 +1176,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.30   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.30
+docker pull ghcr.io/kwhorne/elyrasql:1.13.31   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.31
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
