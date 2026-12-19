@@ -237,6 +237,8 @@ pub struct Session {
     foreign_key_checks: std::sync::atomic::AtomicBool,
     no_auto_value_on_zero: std::sync::atomic::AtomicBool,
     group_concat_max_len: std::sync::atomic::AtomicUsize,
+    /// `@@cte_max_recursion_depth`: the iterations a recursive CTE may run.
+    cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
     /// Nested `CALL` depth (guards against runaway procedure recursion).
     call_depth: std::sync::atomic::AtomicUsize,
     /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine.
@@ -409,6 +411,7 @@ impl Session {
             foreign_key_checks: std::sync::atomic::AtomicBool::new(true),
             no_auto_value_on_zero: std::sync::atomic::AtomicBool::new(false),
             group_concat_max_len: std::sync::atomic::AtomicUsize::new(1024),
+            cte_max_recursion_depth: std::sync::atomic::AtomicUsize::new(1000),
             call_depth: std::sync::atomic::AtomicUsize::new(0),
             pending_triggers: Mutex::new(Vec::new()),
             user_vars: Mutex::new(std::collections::HashMap::new()),
@@ -766,6 +769,16 @@ impl Session {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn cte_max_recursion_depth(&self) -> usize {
+        self.cte_max_recursion_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_cte_max_recursion_depth(&self, depth: usize) {
+        self.cte_max_recursion_depth
+            .store(depth, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn group_concat_max_len(&self) -> usize {
         self.group_concat_max_len
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1042,6 +1055,7 @@ impl Session {
         if scope == Some("global") {
             return match name {
                 "group_concat_max_len" => Value::Int(1024),
+                "cte_max_recursion_depth" => Value::Int(1000),
                 _ => crate::predicate::system_var(name),
             };
         }
@@ -1051,6 +1065,9 @@ impl Session {
             "foreign_key_checks" => Value::Int(i64::from(self.foreign_key_checks())),
             "group_concat_max_len" => {
                 Value::Int(i64::try_from(self.group_concat_max_len()).unwrap_or(i64::MAX))
+            }
+            "cte_max_recursion_depth" => {
+                Value::Int(i64::try_from(self.cte_max_recursion_depth()).unwrap_or(i64::MAX))
             }
             "tx_isolation" | "transaction_isolation" => Value::Text(self.transaction_isolation()),
             // The session's mode -- neither a pending SET TRANSACTION one nor the

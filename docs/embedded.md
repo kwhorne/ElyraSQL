@@ -52,13 +52,14 @@ Opening a file another live handle holds fails immediately, with a distinct
 on it.
 
 **Closing is deterministic.** The storage writer runs on its own thread and holds
-the file until it observes its job queue close; dropping a `Database` waits for
-that, so reopening the same path immediately afterwards is safe rather than a
-race. This is what lets a test suite open and close the same file in a loop.
+the file until it observes its job queue close. The file is closed when the
+`Database` and every `Connection` from it are dropped, and the last of them to go
+waits for the writer, so reopening the same path immediately afterwards is safe
+rather than a race. This is what lets a test suite open and close the same file
+in a loop.
 
-A `Connection` that outlives the `Database` it came from keeps the file open —
-the writer cannot exit while any handle survives. The drop reports it and returns
-rather than hanging.
+A `Connection` may outlive the `Database` it came from: the file stays open (and a
+temporary database's file stays on disk) until the connection is dropped too.
 
 `Config::lock_wait` bounds a retry for the remaining case: a file held by
 *another process* that may be shutting down. `Some(Duration::ZERO)` disables it
@@ -127,9 +128,11 @@ elyra_db_free(db);
 ```
 
 Fallible calls return `ELYRA_OK` or `ELYRA_ERR`, and `elyra_last_error()` carries
-the message for the last failure on the calling thread. Handles are opaque and
-each has a matching `*_free`; freeing `NULL` is a no-op, so cleanup paths need no
-guard. Strings borrow from the handle they came from and are never freed
+the message for the last failure on the calling thread. The message stays valid
+until the next failing call on that thread, also across successful calls in
+between. A call that hands out a handle through an out-pointer sets it to `NULL`
+when it fails. Handles are opaque and each has a matching `*_free`; freeing
+`NULL` is a no-op, so cleanup paths need no guard. Strings borrow from the handle they came from and are never freed
 separately. A Rust panic cannot cross the boundary — the entry points abort
 rather than unwind into the host.
 
@@ -140,6 +143,11 @@ A complete, compilable walkthrough lives in
     `elyra_rows_value` returns `NULL` for a SQL NULL *and* for an index past the
     end of the result. Call `elyra_rows_is_null`, which answers 1, 0 or -1
     respectively, when the difference matters.
+
+!!! note "Binary values"
+    A value is NUL-terminated, but a binary one (`BINARY`, `VARBINARY`, `BLOB`)
+    can hold NUL bytes of its own. `elyra_rows_value_len` gives its length in
+    bytes; read that many from `elyra_rows_value`.
 
 ## What is not available in-process
 

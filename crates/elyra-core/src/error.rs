@@ -308,6 +308,15 @@ pub enum Error {
     #[error("Multiple primary key defined")]
     MultiplePrimaryKey,
 
+    /// A recursive CTE that ran more iterations than
+    /// `@@cte_max_recursion_depth`; the count it stopped at. MySQL 3636
+    /// (`ER_CTE_MAX_RECURSION_DEPTH`), with its text.
+    #[error(
+        "Recursive query aborted after {0} iterations. Try increasing \
+         @@cte_max_recursion_depth to a larger value."
+    )]
+    CteRecursionDepth(usize),
+
     /// A table name a client may not use: one ElyraSQL keeps for the stored
     /// names of temporary tables. MySQL 1103 (`ER_WRONG_TABLE_NAME`).
     #[error("Incorrect table name '{0}'")]
@@ -471,6 +480,7 @@ impl Error {
             Error::GeneratedColumnValue(..) => 3105, // ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             Error::JsonKey(_) => 3152,    // ER_JSON_USED_AS_KEY
             Error::MultiplePrimaryKey => 1068, // ER_MULTIPLE_PRI_KEY
+            Error::CteRecursionDepth(_) => 3636, // ER_CTE_MAX_RECURSION_DEPTH
             Error::WrongTableName(_) => 1103, // ER_WRONG_TABLE_NAME
             Error::CannotAddForeign => 1215, // ER_CANNOT_ADD_FOREIGN
             Error::ForeignParentMissing(_) => 1824, // ER_FK_CANNOT_OPEN_PARENT
