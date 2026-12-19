@@ -661,6 +661,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         self.auth.requires_password(username)
     }
 
+    fn caching_sha2_open(&self) -> bool {
+        self.auth.is_open()
+    }
+
     async fn caching_sha2_verify(&self, username: &[u8], password: &[u8]) -> bool {
         let ok = self.auth.verify_cleartext(username, password);
         if ok {
