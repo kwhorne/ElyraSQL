@@ -293,6 +293,9 @@ judge fit before deploying.
 - `SELECT ... FOR UPDATE` / `FOR SHARE` provide **optimistic** row locking: a
   locked row that another transaction changes aborts your commit. Row locking is
   applied to single-table locking selects.
+- In `cluster` mode a transaction that wrote nothing -- serializable, or with
+  rows it locked -- is checked on the node it ran on, against what that node
+  has applied, without a Raft round; it commits on a follower too.
 - **Pessimistic table locking** is also available, as in MySQL:
   `LOCK TABLES t READ|WRITE` / `UNLOCK TABLES` and `FLUSH TABLES WITH READ
   LOCK`. A `WRITE` lock blocks other sessions' reads and writes of the table; a

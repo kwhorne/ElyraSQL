@@ -21,6 +21,28 @@ All notable changes to ElyraSQL are documented here. The format is based on
   as in MySQL.
 - `DROP TABLE` of a missing table is 1051 (`Unknown table 'db.t'`), as in
   MySQL; it was 1146.
+- A read of up to 64 keys at once no longer holds up the other tasks of its
+  thread. While other reads were in progress it read straight on the async
+  worker, so from a cold disk a task queued behind it -- in a cluster, the
+  Raft heartbeat -- waited for every key. It now hands the worker on first,
+  as a lone read does; a read of one key is unchanged.
+- Closing a database waits for a periodic flush under way, and flushes. The
+  flush thread could still hold the file when the close reported it
+  released, so an immediate reopen failed as locked; and with
+  `ELYRASQL_SYNC=normal` or a binlog the last commits were on disk only if
+  the periodic flush had run after them. (`elyrasql` itself already flushed
+  on SIGINT/SIGTERM.)
+- A transaction refused in a group commit (a conflict, a duplicate key) no
+  longer counts as resetting the `AUTO_INCREMENT` or row-id counters it
+  deleted. It deleted nothing, but the table's id allocator was reloaded
+  from the stored counter, behind ids already handed out to inserts not yet
+  committed, which could then be handed out again.
+- In a cluster, a transaction that wrote nothing -- `SERIALIZABLE`, or with
+  rows locked by `FOR SHARE`/`FOR UPDATE` -- commits on a follower. Its
+  reads were checked through the Raft log, which a follower may not write
+  to, so its `COMMIT` failed ("not the leader"); they are checked on the
+  node, against what it has applied, and a leader no longer writes a log
+  entry for it.
 
 ## [1.13.31] - 2026-12-19
 
