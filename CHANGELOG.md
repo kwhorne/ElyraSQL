@@ -37,6 +37,29 @@ All notable changes to ElyraSQL are documented here. The format is based on
   UNSIGNED)` and `BIT_OR` / `BIT_AND` / `BIT_XOR`: every value from 2^63 up
   became 9223372036854775807.
 - `JSON_QUOTE()` is a string, as in MySQL; it was described as JSON.
+- **Cluster: the commit quorum is over the members.** It was over the
+  followers that had answered, so right after `AddPeer` a majority of the
+  old members committed (two of five), and a removed member kept counting.
+  A member that has not answered now counts as holding nothing, and
+  `RemovePeer` forgets its progress.
+- **Cluster: a write is never answered with another write's result.** A
+  leader deposed between its check and its append could leave a client
+  waiting on an index that a later leadership filled with another entry, and
+  answer it `OK`. A proposal now looks at the leadership again after it
+  waits, a new leadership fails the waiters of an earlier one, and an entry
+  of an earlier term is never appended after one of a later term.
+- **Cluster: no entry is applied while a snapshot is installed**, so one
+  applied late can no longer put older data and an older applied index over
+  the snapshot.
+- **Cluster: crash safety with `ELYRASQL_SYNC=normal`.** The log was
+  compacted, and a snapshot recorded as installed, before the database had
+  the data on disk; a power loss could leave a node behind its log's start,
+  with entries gone from both. The database is flushed first now, and a node
+  that starts behind its log's start starts over as a new member and is sent
+  the leader's database.
+- **Cluster: a snapshot part with keys out of order is refused.** It made an
+  inverted range, on which the storage panicked and the server aborted. An
+  inverted range is now empty everywhere in the storage.
 - **C API: `elyra_last_error()` stays valid until the next failing call**, as
   documented. Every call freed it, also a successful one, so a host that
   read the message, ran a cleanup call and then logged it read freed memory.
