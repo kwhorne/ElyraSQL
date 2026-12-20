@@ -43,6 +43,8 @@ mod roles;
 mod roles_tests;
 mod rowdec;
 mod schemacache;
+#[cfg(test)]
+mod select_position_tests;
 mod selectref;
 mod sessfn;
 mod temporal;
@@ -2491,7 +2493,7 @@ impl Engine {
                 plan?
             }
         };
-        self.execute_plan(&plan, &literals, privilege, user, sess)
+        self.run_plan(&plan, &literals, false, privilege, user, sess)
             .await
     }
 
@@ -2608,6 +2610,23 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Option<Result<Vec<QueryResult>>> {
+        self.run_plan(plan, literals, true, privilege, user, sess)
+            .await
+    }
+
+    /// [`Engine::execute_plan`], for parameters (`parameters`) or for the
+    /// values the plan cache took out of a query's text, which are the
+    /// query's own literals: `GROUP BY 1` in the text is a position, a
+    /// parameter bound to 1 is a value.
+    async fn run_plan(
+        &self,
+        plan: &PreparedPlan,
+        literals: &[impl AsRef<str>],
+        parameters: bool,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Option<Result<Vec<QueryResult>>> {
         if literals.len() != plan.params || sess.ansi_quotes() != plan.ansi_quotes {
             return None;
         }
@@ -2635,6 +2654,13 @@ impl Engine {
                         update_modifiers,
                         dml_limit,
                     } = plan.frontend.clone();
+                    let value_of = |placeholder: &str| {
+                        let k = placeholder.strip_prefix('?')?.parse::<usize>().ok()?;
+                        values.get(k.checked_sub(1)?).cloned()
+                    };
+                    if parameters {
+                        selectref::bind_position_parameters(&mut statements, &value_of);
+                    }
                     let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
                         if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) =
                             e

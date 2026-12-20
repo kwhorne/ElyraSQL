@@ -8,6 +8,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`GROUP BY 1` groups by the first select-list item**, as in MySQL. A
+  position was read as the constant 1, so `SELECT c, COUNT(*) FROM t GROUP
+  BY 1` gave one row, and `SELECT n % 2, COUNT(*) ... GROUP BY 1` one row
+  with NULL. It is now the item, with `WITH ROLLUP`, `HAVING`, in
+  subqueries, views, `UNION` branches, `INSERT ... SELECT` and `CREATE TABLE
+  ... SELECT`. A position past the list is 1054 (`Unknown column '3' in
+  'group statement'`), one on an aggregate 1056 (`Can't group on
+  'COUNT(*)'`). Also: `SELECT * ... ORDER BY 2` sorts by the second column
+  of the `*`; it did not sort at all. `ORDER BY 0` and a position past the
+  list are 1054; they were accepted or 1105. A window's `PARTITION BY 1` or
+  `ORDER BY 1` is 3592, as in MySQL; it was a constant. A prepared
+  statement's `GROUP BY ?` or `ORDER BY ?` is a value, not a position, as
+  in MySQL. `GROUP BY` a position at or after a `*` in the select list is
+  refused (1235) rather than read as a constant.
 - **Compound interval units work**: `SECOND_MICROSECOND`,
   `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`,
   `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`

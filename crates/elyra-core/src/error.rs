@@ -315,6 +315,25 @@ pub enum Error {
     #[error("Column '{0}' in {1} is ambiguous")]
     AmbiguousColumnIn(String, &'static str),
 
+    /// A select-list position past the list (`GROUP BY 3` for two items,
+    /// `ORDER BY 0`): the position as written and MySQL's name for the
+    /// clause. MySQL 1054 (`ER_BAD_FIELD_ERROR`), with its text.
+    #[error("Unknown column '{0}' in '{1}'")]
+    UnknownColumnIn(String, &'static str),
+
+    /// `GROUP BY <position>` of an aggregate or a window function, by the
+    /// item's name. MySQL 1056 (`ER_WRONG_GROUP_FIELD`), with its text.
+    #[error("Can't group on '{0}'")]
+    CantGroupOn(String),
+
+    /// A window's `PARTITION BY` or `ORDER BY` written as a position, by the
+    /// window's name (`<unnamed window>` for one written in `OVER`). MySQL
+    /// 3592 (`ER_WINDOW_ILLEGAL_ORDER_BY`), with its text.
+    #[error(
+        "Window '{0}': ORDER BY or PARTITION BY uses legacy position indication which is not supported, use expression."
+    )]
+    WindowPosition(String),
+
     /// A list of column names of another length than the columns it names,
     /// such as `INSERT ... AS new(a)` for two columns. MySQL 1353
     /// (`ER_VIEW_WRONG_LIST`), with its text.
@@ -543,6 +562,9 @@ impl Error {
             Error::ConflictingReadLock => 1223, // ER_CANT_UPDATE_WITH_READLOCK
             Error::NotUniqueTable(_) => 1066, // ER_NONUNIQ_TABLE
             Error::AmbiguousColumn(_) | Error::AmbiguousColumnIn(..) => 1052, // ER_NON_UNIQ_ERROR
+            Error::UnknownColumnIn(..) => 1054, // ER_BAD_FIELD_ERROR
+            Error::CantGroupOn(_) => 1056, // ER_WRONG_GROUP_FIELD
+            Error::WindowPosition(_) => 3592, // ER_WINDOW_ILLEGAL_ORDER_BY
             Error::ColumnNameCount => 1353, // ER_VIEW_WRONG_LIST
             Error::UnknownCollation(_) => 1273, // ER_UNKNOWN_COLLATION
             Error::CollationCharset(_) => 1253, // ER_COLLATION_CHARSET_MISMATCH
@@ -591,6 +613,8 @@ impl Error {
             Error::RoutineMissing(..) => b"42000",
             Error::NotUniqueTable(_) => b"42000",
             Error::AmbiguousColumn(_) | Error::AmbiguousColumnIn(..) => b"23000",
+            Error::UnknownColumnIn(..) => b"42S22",
+            Error::CantGroupOn(_) => b"42000",
             Error::CollationCharset(_) => b"42000",
             Error::MaxPreparedStmts(_)
             | Error::SpecificAccessDenied(_)

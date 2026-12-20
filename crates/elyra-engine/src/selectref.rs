@@ -33,14 +33,23 @@
 //! `GROUP BY`, the item's expression for `HAVING`. Every other reference is
 //! left as it was. A select list with a `*` is left alone: its names are not
 //! known before the tables are read.
+//!
+//! Positions too are read here, as MySQL reads them: an unsigned integer
+//! literal, in parentheses or not, alone as an item. `GROUP BY 1` was a
+//! constant to the executor -- one group; it is now the first item, 1054
+//! past the list and 1056 on an aggregate. `ORDER BY 0` or a position past
+//! the list is 1054. A window's `PARTITION BY 1` or `ORDER BY 1` is 3592. A
+//! parameter in those places is a value, not a position
+//! ([`bind_position_parameters`]).
 
 use std::ops::ControlFlow;
 
 use std::collections::HashMap;
 
 use sqlparser::ast::{
-    Expr, Function, GroupByExpr, Ident, OrderBy, Query, Select, SelectItem, SetExpr, Statement,
-    TableFactor, Value as SqlValue, VisitMut, VisitorMut,
+    Expr, Function, GroupByExpr, Ident, NamedWindowDefinition, NamedWindowExpr, OrderBy,
+    OrderByExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
+    Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
 use elyra_core::{Error, Result};
@@ -190,6 +199,20 @@ impl VisitorMut for Resolver<'_> {
                 ControlFlow::Break(())
             }
         }
+    }
+
+    fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if let Expr::Function(Function {
+            over: Some(WindowType::WindowSpec(spec)),
+            ..
+        }) = expr
+        {
+            if let Err(error) = check_window(spec, "<unnamed window>") {
+                self.error = Some(error);
+                return ControlFlow::Break(());
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -381,48 +404,27 @@ fn position(index: usize) -> Expr {
 
 fn resolve_query(query: &mut Query, sources: &Sources) -> Result<()> {
     match query.body.as_mut() {
-        SetExpr::Select(select) => {
-            let groups =
-                matches!(&select.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty());
-            if query.order_by.is_none() && !groups && select.having.is_none() {
-                return Ok(());
-            }
-            let Some(items) = items(&select.projection) else {
-                return Ok(());
-            };
-            let from = FromColumns::new(select, sources);
-            if let Some(order_by) = query.order_by.as_mut() {
-                for order in &mut order_by.exprs {
-                    let Some(name) = bare_name(&order.expr) else {
-                        // Inside an expression a name is the table's column
-                        // first, as in WHERE; the select list only after.
-                        qualify_columns(
-                            &mut order.expr,
-                            &select.projection,
-                            &items,
-                            &from,
-                            "order clause",
-                        )?;
-                        continue;
-                    };
-                    if !contested(&items, name) {
-                        continue;
-                    }
-                    match find(&items, name) {
-                        Found::Item(index) => order.expr = position(index),
-                        Found::Ambiguous => return Err(ambiguous(name, "order clause")),
-                        Found::Nothing => {}
-                    }
-                }
-            }
-            resolve_group_by(select, &items, &from)?;
-            resolve_having(select, &items)?;
-        }
+        SetExpr::Select(select) => resolve_select(select, query.order_by.as_mut(), sources)?,
         SetExpr::SetOperation { .. } => {
-            let Some(order_by) = query.order_by.as_ref() else {
+            // The branches written without parentheses are SELECTs of this
+            // query; a parenthesized one is a query of its own, walked on its
+            // own.
+            let mut failure = None;
+            for_each_branch(query.body.as_mut(), &mut |select| {
+                if failure.is_none() {
+                    failure = resolve_select(select, None, sources).err();
+                }
+            });
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            let Some(order_by) = query.order_by.as_mut() else {
                 return Ok(());
             };
-            let Some(items) = first_select(&query.body).and_then(|s| items(&s.projection)) else {
+            let first = first_select(&query.body);
+            let count = first.and_then(|s| known_items(&s.projection));
+            order_positions(&mut order_by.exprs, count)?;
+            let Some(items) = first.and_then(|s| items(&s.projection)) else {
                 return Ok(());
             };
             // The result's columns are all columns, each its own.
@@ -435,6 +437,222 @@ fn resolve_query(query: &mut Query, sources: &Sources) -> Result<()> {
             }
         }
         _ => {}
+    }
+    Ok(())
+}
+
+/// The SELECTs a set operation is made of, other than parenthesized ones.
+fn for_each_branch(body: &mut SetExpr, with: &mut dyn FnMut(&mut Select)) {
+    match body {
+        SetExpr::Select(select) => with(select),
+        SetExpr::SetOperation { left, right, .. } => {
+            for_each_branch(left, with);
+            for_each_branch(right, with);
+        }
+        _ => {}
+    }
+}
+
+/// One SELECT's positions and names, with the `ORDER BY` of its query when
+/// it is the query's only SELECT.
+fn resolve_select(
+    select: &mut Select,
+    order_by: Option<&mut OrderBy>,
+    sources: &Sources,
+) -> Result<()> {
+    check_named_windows(select)?;
+    let groups = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty());
+    if order_by.is_none() && !groups && select.having.is_none() {
+        return Ok(());
+    }
+    let count = known_items(&select.projection);
+    let mut order_by = order_by;
+    if let Some(order_by) = order_by.as_mut() {
+        order_positions(&mut order_by.exprs, count)?;
+    }
+    let from_position = group_positions(select)?;
+    let Some(items) = items(&select.projection) else {
+        return Ok(());
+    };
+    let from = FromColumns::new(select, sources);
+    if let Some(order_by) = order_by {
+        for order in &mut order_by.exprs {
+            let Some(name) = bare_name(&order.expr) else {
+                // Inside an expression a name is the table's column
+                // first, as in WHERE; the select list only after.
+                qualify_columns(
+                    &mut order.expr,
+                    &select.projection,
+                    &items,
+                    &from,
+                    "order clause",
+                )?;
+                continue;
+            };
+            if !contested(&items, name) {
+                continue;
+            }
+            match find(&items, name) {
+                Found::Item(index) => order.expr = position(index),
+                Found::Ambiguous => return Err(ambiguous(name, "order clause")),
+                Found::Nothing => {}
+            }
+        }
+    }
+    resolve_group_by(select, &items, &from, &from_position)?;
+    resolve_having(select, &items)?;
+    Ok(())
+}
+
+/// A select-list position as MySQL reads one in `ORDER BY` and `GROUP BY`:
+/// an integer literal that fits 64 bits unsigned (a longer one is a
+/// decimal), in parentheses or after a `+` or not. `GROUP BY -1`, `1.0`,
+/// `'1'` and `1+0` are constants. The literal as written, and its value.
+fn position_literal(expr: &Expr) -> Option<(&str, u64)> {
+    match expr {
+        Expr::Value(SqlValue::Number(text, false)) if text.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((text, text.parse().ok()?))
+        }
+        Expr::Nested(inner)
+        | Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: inner,
+        } => position_literal(inner),
+        _ => None,
+    }
+}
+
+/// How many items the select list has, or `None` when it has a `*`.
+fn known_items(projection: &[SelectItem]) -> Option<usize> {
+    projection
+        .iter()
+        .all(|item| {
+            matches!(
+                item,
+                SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+            )
+        })
+        .then_some(projection.len())
+}
+
+/// `ORDER BY <position>`: 1054 past the select list (`ORDER BY 0`, `ORDER BY
+/// 3` for two items) where its length is known, and the position as a plain
+/// number, which the executor reads (`ORDER BY (2)` was a constant).
+fn order_positions(exprs: &mut [OrderByExpr], count: Option<usize>) -> Result<()> {
+    for order in exprs {
+        let Some((text, value)) = position_literal(&order.expr) else {
+            continue;
+        };
+        if value == 0 || count.is_some_and(|count| value > count as u64) {
+            return Err(Error::UnknownColumnIn(text.to_string(), "order clause"));
+        }
+        if !matches!(order.expr, Expr::Value(_)) {
+            order.expr = Expr::Value(SqlValue::Number(value.to_string(), false));
+        }
+    }
+    Ok(())
+}
+
+/// `GROUP BY <position>`: the select list's item there, as MySQL groups by
+/// it. The executor read the number as a constant: one group. 1054 past the
+/// list, 1056 for an aggregate or a window function. The indices of the
+/// expressions put in, which are the items themselves, not names to look up.
+fn group_positions(select: &mut Select) -> Result<Vec<usize>> {
+    let GroupByExpr::Expressions(expressions, _) = &mut select.group_by else {
+        return Ok(Vec::new());
+    };
+    let mut from_position = Vec::new();
+    for (at, expression) in expressions.iter_mut().enumerate() {
+        let Some((text, value)) = position_literal(expression) else {
+            continue;
+        };
+        let index = usize::try_from(value)
+            .ok()
+            .and_then(|value| value.checked_sub(1));
+        let item = index.and_then(|index| select.projection.get(index));
+        let star = select.projection.iter().position(|item| {
+            matches!(
+                item,
+                SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+            )
+        });
+        let (expr, name) = match (item, star) {
+            (Some(_), Some(star)) if index.is_some_and(|index| index >= star) => {
+                return Err(Error::Unsupported(format!(
+                    "GROUP BY {text}: a position at or after a * in the select list"
+                )));
+            }
+            (None, Some(_)) if value > 0 => {
+                return Err(Error::Unsupported(format!(
+                    "GROUP BY {text}: a position at or after a * in the select list"
+                )));
+            }
+            (Some(SelectItem::UnnamedExpr(expr)), _) => (expr, written_name(expr)),
+            (Some(SelectItem::ExprWithAlias { expr, alias }), _) => (expr, alias.value.clone()),
+            _ => return Err(Error::UnknownColumnIn(text.to_string(), "group statement")),
+        };
+        if has_aggregate_or_window(expr) {
+            return Err(Error::CantGroupOn(name));
+        }
+        *expression = match position_literal(expr) {
+            // A constant item: grouping by any constant is one group, and a
+            // number here would be read as a position again.
+            Some((text, _)) => Expr::Value(SqlValue::SingleQuotedString(text.to_string())),
+            None => expr.clone(),
+        };
+        from_position.push(at);
+    }
+    Ok(from_position)
+}
+
+/// Whether `expr` is or has, outside its subqueries, an aggregate or a
+/// window function: what a group cannot be.
+fn has_aggregate_or_window(expr: &Expr) -> bool {
+    struct Find {
+        // Depth inside subqueries.
+        skip: usize,
+    }
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_subquery(expr) {
+                self.skip += 1;
+            } else if self.skip == 0 && is_aggregate_or_window(expr) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_subquery(expr) {
+                self.skip -= 1;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    Visit::visit(expr, &mut Find { skip: 0 }).is_break()
+}
+
+/// A window whose `PARTITION BY` or `ORDER BY` has a position: MySQL 3592.
+/// The executor read the number as a constant.
+fn check_window(spec: &WindowSpec, name: &str) -> Result<()> {
+    let positional = spec
+        .partition_by
+        .iter()
+        .chain(spec.order_by.iter().map(|order| &order.expr))
+        .any(|expr| position_literal(expr).is_some());
+    if positional {
+        return Err(Error::WindowPosition(name.to_string()));
+    }
+    Ok(())
+}
+
+fn check_named_windows(select: &Select) -> Result<()> {
+    for NamedWindowDefinition(name, window) in &select.named_window {
+        if let NamedWindowExpr::WindowSpec(spec) = window {
+            check_window(spec, &name.value)?;
+        }
     }
     Ok(())
 }
@@ -518,12 +736,34 @@ fn item_expr(projection: &[SelectItem], index: usize) -> Option<Expr> {
 
 /// `GROUP BY name`, where the select list has more than one item by the
 /// name: the table's column when one relation has a column by it (MySQL
-/// warns 1052 when that is not the item), else the item.
-fn resolve_group_by(select: &mut Select, items: &[Item], from: &FromColumns) -> Result<()> {
+/// warns 1052 when that is not the item), else the item. A position
+/// (`from_position`, already the item's expression) that is a column other
+/// items go by the name of is made the table's, so the executor does not
+/// look the name up in the select list.
+fn resolve_group_by(
+    select: &mut Select,
+    items: &[Item],
+    from: &FromColumns,
+    from_position: &[usize],
+) -> Result<()> {
     let GroupByExpr::Expressions(expressions, _) = &mut select.group_by else {
         return Ok(());
     };
-    for expression in expressions.iter_mut() {
+    for (at, expression) in expressions.iter_mut().enumerate() {
+        if from_position.contains(&at) {
+            if let Some(name) = bare_name(expression) {
+                if contested(items, name) {
+                    let column = match from.lookup(name) {
+                        InFrom::Column(parts) => Some(Expr::CompoundIdentifier(parts)),
+                        _ => table_column(items, name, from.qualifier.as_deref()),
+                    };
+                    if let Some(column) = column {
+                        *expression = column;
+                    }
+                }
+            }
+            continue;
+        }
         let Some(name) = bare_name(expression) else {
             qualify_columns(
                 expression,
@@ -544,9 +784,22 @@ fn resolve_group_by(select: &mut Select, items: &[Item], from: &FromColumns) -> 
         };
         let replacement = match from.lookup(name) {
             InFrom::Column(parts) => Some(Expr::CompoundIdentifier(parts)),
-            InFrom::Ambiguous | InFrom::Nothing => {
-                index.and_then(|index| item_expr(&select.projection, index))
-            }
+            InFrom::Ambiguous | InFrom::Nothing => match index {
+                Some(index) => {
+                    let Some(expr) = item_expr(&select.projection, index) else {
+                        continue;
+                    };
+                    if has_aggregate_or_window(&expr) {
+                        return Err(Error::CantGroupOn(name.to_string()));
+                    }
+                    Some(match position_literal(&expr) {
+                        // A number here would be read as a position.
+                        Some((text, _)) => Expr::Value(SqlValue::SingleQuotedString(text.into())),
+                        None => expr,
+                    })
+                }
+                None => None,
+            },
             InFrom::Unknown => table_column(items, name, from.qualifier.as_deref()),
         };
         if let Some(replacement) = replacement {
@@ -772,4 +1025,92 @@ fn is_subquery(expr: &Expr) -> bool {
 fn is_aggregate_or_window(expr: &Expr) -> bool {
     matches!(expr, Expr::Function(Function { over: Some(_), .. }))
         || crate::aggregate::is_aggregate_call(expr)
+}
+
+/// Put the values of the parameters that stand where a number is a
+/// select-list position -- a whole `ORDER BY` or `GROUP BY` item, or one of
+/// a window's `PARTITION BY` or `ORDER BY` -- into `statements`, as values.
+/// MySQL reads a parameter there as a value, not a position: `GROUP BY ?`
+/// bound to 1 is one group, as `GROUP BY 'x'` is. Put in as the number,
+/// the value would then be read as the position. `value` gives a
+/// placeholder's value. A query's own literals (the plan cache's `?k`) are
+/// positions, and are not put in here.
+pub(crate) fn bind_position_parameters(
+    statements: &mut [Statement],
+    value: &dyn Fn(&str) -> Option<Expr>,
+) {
+    struct Bind<'a>(&'a dyn Fn(&str) -> Option<Expr>);
+    impl Bind<'_> {
+        fn slot(&self, slot: &mut Expr) {
+            let mut inner = &*slot;
+            while let Expr::Nested(expr)
+            | Expr::UnaryOp {
+                op: UnaryOperator::Plus,
+                expr,
+            } = inner
+            {
+                inner = expr;
+            }
+            let Expr::Value(SqlValue::Placeholder(name)) = inner else {
+                return;
+            };
+            let Some(value) = (self.0)(name) else {
+                return;
+            };
+            *slot = match value {
+                Expr::Value(SqlValue::Number(text, _)) => {
+                    Expr::Value(SqlValue::SingleQuotedString(text))
+                }
+                other => other,
+            };
+        }
+
+        fn window(&self, spec: &mut WindowSpec) {
+            for expr in &mut spec.partition_by {
+                self.slot(expr);
+            }
+            for order in &mut spec.order_by {
+                self.slot(&mut order.expr);
+            }
+        }
+    }
+    impl VisitorMut for Bind<'_> {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            if let Some(order_by) = query.order_by.as_mut() {
+                for order in &mut order_by.exprs {
+                    self.slot(&mut order.expr);
+                }
+            }
+            for_each_branch(query.body.as_mut(), &mut |select| {
+                if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
+                    for expr in expressions {
+                        self.slot(expr);
+                    }
+                }
+                for NamedWindowDefinition(_, window) in &mut select.named_window {
+                    if let NamedWindowExpr::WindowSpec(spec) = window {
+                        self.window(spec);
+                    }
+                }
+            });
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            if let Expr::Function(Function {
+                over: Some(WindowType::WindowSpec(spec)),
+                ..
+            }) = expr
+            {
+                self.window(spec);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut bind = Bind(value);
+    for statement in statements {
+        let _ = statement.visit(&mut bind);
+    }
 }

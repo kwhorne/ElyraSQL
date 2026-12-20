@@ -575,6 +575,29 @@ gaps:
   item than the select list does is 1052, where MySQL takes the `GROUP BY`
   column (a `HAVING` cannot yet read a grouped column the select list does
   not have); MySQL's warning 1052 for these is not given.
+- **Select-list positions** (since 1.13.34): `GROUP BY 1` groups by the
+  first item (a column, an alias's expression or any other expression), as
+  MySQL does; it was read as the constant 1, so the query gave one group.
+  A position is an unsigned integer literal, in parentheses or not (`(1)`,
+  `01`); `GROUP BY -1`, `1.0`, `'1'` and `1+0` are constants, as in MySQL.
+  It works with names in the same list, `WITH ROLLUP`, `HAVING`, `DISTINCT`,
+  joins, subqueries, derived tables, CTEs, views (which store the item, as
+  MySQL's do), `UNION` branches, `INSERT ... SELECT` and `CREATE TABLE ...
+  SELECT`. A position past the list is 1054, `Unknown column '3' in 'group
+  statement'` (`'order clause'` for `ORDER BY 0` or `ORDER BY 3`, which was
+  accepted or 1105); one on an aggregate or a window function is 1056,
+  `Can't group on 'COUNT(*)'`; one in a window's `PARTITION BY` or `ORDER BY`
+  is 3592, which was a constant. `SELECT * ... ORDER BY 2` sorts by the
+  second column of the `*`; it did not sort. A parameter there (`GROUP BY ?`,
+  `ORDER BY ?`) is a value, not a position, as in MySQL. Not yet: `GROUP BY`
+  a position at or after a `*` in the select list is 1235 (MySQL groups by
+  that column); `ORDER BY` a position past a `*`'s columns is not 1054 (the
+  rows are not sorted); a `@` variable there is read as a position (its
+  value is put into the text), and so is a parameter of a prepared
+  statement that takes the text path, such as one with `@` variables, where
+  MySQL reads both as values; `GROUP BY` a position on a scalar subquery
+  item is 1235, as `GROUP BY (SELECT ...)` is; `ONLY_FULL_GROUP_BY`'s 1055
+  is not given.
 - **`--` starts a comment only before a space or a control character** (tab,
   newline, ...) or at the end (since 1.13.34), as in MySQL: `SELECT 1--1` is
   2 and `SELECT 1 -- 1` is 1. Every `--` was a comment, so `1--1` was `1`.

@@ -20018,6 +20018,57 @@ fn projected_order_expr(
     }
 }
 
+/// The expression of the `n`th (one-based) output column of `projection`
+/// over `schema`, counting a `*` as the columns it stands for. `SELECT *
+/// ... ORDER BY 2` read the second item of the list, which was not there,
+/// and sorted by the constant 2: not at all.
+fn projection_item_at(
+    projection: &[sqlparser::ast::SelectItem],
+    schema: &Schema,
+    n: usize,
+) -> Option<Expr> {
+    use sqlparser::ast::{Ident, SelectItem};
+    let column_expr = |index: usize| {
+        let column = &schema.columns[index];
+        let mut parts: Vec<Ident> = column.qualifier.iter().cloned().map(Ident::new).collect();
+        parts.push(Ident::new(column_name(column)));
+        match parts.len() {
+            1 => Expr::Identifier(parts.remove(0)),
+            _ => Expr::CompoundIdentifier(parts),
+        }
+    };
+    let mut seen = 0usize;
+    for item in projection {
+        let columns: Vec<usize> = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                seen += 1;
+                if seen == n {
+                    return Some(expr.clone());
+                }
+                continue;
+            }
+            SelectItem::Wildcard(_) => unqualified_wildcard_indices(schema),
+            SelectItem::QualifiedWildcard(object, _) => {
+                let unqualified_schema = schema
+                    .columns
+                    .iter()
+                    .all(|column| column.qualifier.is_empty());
+                (0..schema.columns.len())
+                    .filter(|&index| {
+                        wildcard_column_name(&schema.columns[index], object, unqualified_schema)
+                            .is_some()
+                    })
+                    .collect()
+            }
+        };
+        if seen + columns.len() >= n {
+            return Some(column_expr(columns[n - seen - 1]));
+        }
+        seen += columns.len();
+    }
+    None
+}
+
 fn resolve_order_aliases(
     order: &[(Expr, bool)],
     projection: &[sqlparser::ast::SelectItem],
@@ -20029,10 +20080,8 @@ fn resolve_order_aliases(
         .map(|(e, asc)| {
             // Positional ORDER BY -> the Nth projected expression.
             if let Some(n) = order_ordinal(e) {
-                if let Some(SelectItem::UnnamedExpr(expr))
-                | Some(SelectItem::ExprWithAlias { expr, .. }) = projection.get(n - 1)
-                {
-                    return (expr.clone(), *asc);
+                if let Some(expr) = projection_item_at(projection, schema, n) {
+                    return (expr, *asc);
                 }
             }
             if let Some(name) = ident_name(e) {
