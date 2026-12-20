@@ -384,6 +384,9 @@ impl Drop for Carry {
 /// its warning is raised once, not once a row; the engine reads it a row at
 /// a time and raises it the first time. `true` without an area.
 pub fn once(key: usize) -> bool {
+    if is_quiet() {
+        return true;
+    }
     with_current(|diagnostics| {
         diagnostics
             .once
@@ -397,7 +400,34 @@ pub fn once(key: usize) -> bool {
 /// Raise a condition in the current area; without one (an internal
 /// evaluation outside any statement) it is dropped.
 pub fn raise(level: Level, code: u16, message: impl FnOnce() -> String) {
+    if is_quiet() {
+        return;
+    }
     with_current(|diagnostics| diagnostics.push_with(level, code, message));
+}
+
+std::thread_local! {
+    static QUIET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn is_quiet() -> bool {
+    QUIET.with(std::cell::Cell::get) > 0
+}
+
+/// Run `work` raising nothing: no condition, and no warning a strict write
+/// makes an error. For what the engine evaluates on its own account and
+/// MySQL does not -- a constant read ahead of the rows to plan an index
+/// lookup -- whose conditions the rows raise when they are read.
+pub fn quiet<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUIET.with(|q| q.set(q.get() - 1));
+        }
+    }
+    QUIET.with(|q| q.set(q.get() + 1));
+    let _restore = Restore;
+    work()
 }
 
 /// Run `f` on the current area, if there is one, without taking a reference
@@ -457,6 +487,9 @@ impl Drop for StrictWrite {
 /// strict INSERT or UPDATE (`DATE_ADD` overflowing is 1441 there, NULL with
 /// a warning in a SELECT).
 pub fn warn_or_fail(code: u16, message: impl FnOnce() -> String) -> Result<()> {
+    if is_quiet() {
+        return Ok(());
+    }
     with_current(|diagnostics| {
         if diagnostics.strict_write.load(Ordering::Relaxed) {
             return Err(Error::Raised(code, message()));
@@ -471,6 +504,9 @@ pub fn warn_or_fail(code: u16, message: impl FnOnce() -> String) -> Result<()> {
 /// `ERROR_FOR_DIVISION_BY_ZERO`, and error 1365 in a strict INSERT or
 /// UPDATE then -- as MySQL answers it.
 pub fn division_by_zero() -> Result<()> {
+    if is_quiet() {
+        return Ok(());
+    }
     with_current(|diagnostics| {
         if !diagnostics.division_by_zero.load(Ordering::Relaxed) {
             return Ok(());

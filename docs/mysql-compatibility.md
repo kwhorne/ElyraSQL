@@ -141,7 +141,9 @@ MySQL 8.4.3:
   strict mode stores it with warning 1264; with `NO_ZERO_IN_DATE` the same
   for a zero month or day (`'2024-00-10'`). Without `NO_ZERO_DATE` the zero
   date is stored, and `CAST`, `DATE` and `STR_TO_DATE` give it, without a
-  warning. A `DEFAULT` that is no date, or a zero date these modes refuse,
+  warning. A zero date default created without them is stored by an INSERT
+  that leaves the column out (`INSERT INTO t VALUES ()`), under them too, as
+  in MySQL. A `DEFAULT` that is no date, or a zero date these modes refuse,
   is 1067 `Invalid default value` in strict mode (`CREATE TABLE`, `ALTER
   TABLE ... ADD|MODIFY|CHANGE`), a warning outside it. `SET sql_mode =
   'TRADITIONAL'` is listed as MySQL lists it.

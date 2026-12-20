@@ -51,6 +51,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
   and `%p` are read as MySQL reads them.
 - `SET sql_mode = 'TRADITIONAL'` lists the modes it stands for, as MySQL
   does.
+- A comparison stops at a NULL operand, as MySQL's does: the other operand
+  is not read, so `UPDATE t SET ... WHERE d = DATE('garbage')` over rows
+  whose `d` is NULL raises nothing and runs in strict mode. A DATE or
+  DATETIME column is read first wherever it stands. A constant the planner
+  reads ahead of the rows to look keys up raises no warning.
+- A string from COALESCE, IFNULL, GREATEST or LEAST read as a number raises
+  no warning, as in MySQL: `UPDATE t SET n = COALESCE('1x') + 1` runs in
+  strict mode.
+- `INSERT INTO t VALUES ()` and an INSERT that leaves out a DATE or DATETIME
+  column whose default is the zero date store it under `NO_ZERO_DATE`, as
+  MySQL does; a zero date written out is refused.
+- TRUE, FALSE and a comparison's result are written to a DECIMAL or DOUBLE
+  column as 1 and 0; they were refused with 1366.
 
 ## [1.13.34] - 2026-12-20
 

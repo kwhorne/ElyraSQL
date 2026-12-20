@@ -126,8 +126,11 @@ judge fit before deploying.
   everywhere MySQL raises one. Not yet: 1292 for a string read as a number
   by an aggregate (`SUM(varchar_col)`) or by `MAKEDATE`/`FROM_DAYS`; a
   warning of a function of constants (`d = DATE('garbage')`) is raised for
-  each row, where MySQL raises it once, and a strict UPDATE or DELETE fails
-  on it where MySQL does not; a date column compared with a constant
+  each row whose other operand is not NULL, where MySQL raises it once; a
+  constant MySQL converts before it reads a row is read here with the rows,
+  so over rows whose column is NULL a strict `UPDATE t SET ... WHERE
+  int_col = '1x'` runs here where MySQL refuses it; a date column compared
+  with a constant
   expression that is no date (`d = CONCAT('gar', 'bage')`) or with `BETWEEN
   'x' AND ...` warns without MySQL's 1525 or its per-row text; note 1265 for
   a datetime's time cut off by a DATE column; 1690 for `CAST(-1e20 AS

@@ -90,6 +90,17 @@ impl CExpr {
                 }
             }
             Expr::BinaryOp { left, op, right } if compilable_binary(op, left, right) => {
+                // A string COALESCE gives is read as a number quietly, which
+                // the interpreter decides (`predicate::quiet_number`); and a
+                // DATE column on the right is read first.
+                if predicate::is_quiet_string_function(left)
+                    || predicate::is_quiet_string_function(right)
+                    || (is_comparison(op)
+                        && !predicate::is_column_ref(left)
+                        && predicate::is_temporal_column(right, schema))
+                {
+                    return ast(expr);
+                }
                 let mut l = CExpr::compile(left, schema);
                 let mut r = CExpr::compile(right, schema);
                 // An integer column against a constant compares as integers
@@ -387,6 +398,18 @@ fn compile_in_list(
         collation,
         negated,
     }
+}
+
+fn is_comparison(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    )
 }
 
 fn ast(expr: &Expr) -> CExpr {

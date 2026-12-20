@@ -7266,7 +7266,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 if !provided[i] && generated_exprs[i].is_none() {
                     if let Some(de) = &default_exprs[i] {
                         let col = &def.schema.columns[i];
-                        row[i] = coerce_into(eval_expr(de)?, col)?;
+                        row[i] = coerce_default(eval_expr(de)?, col)?;
                     }
                 }
             }
@@ -14043,7 +14043,7 @@ fn as_range(
         coerce(v.clone(), &c.ty, &c.name).ok()
     };
     if let Some(col) = ident_name(left).and_then(col_of) {
-        if let Ok(v) = eval_expr(right) {
+        if let Ok(v) = plan_constant(right) {
             if let Some(cv) = coerce_col(col, &v) {
                 let op = adjust_bound_op(op, &v, &cv);
                 return Ok(Some((col, op, cv)));
@@ -14051,7 +14051,7 @@ fn as_range(
         }
     }
     if let Some(col) = ident_name(right).and_then(col_of) {
-        if let Ok(v) = eval_expr(left) {
+        if let Ok(v) = plan_constant(left) {
             if let Some(cv) = coerce_col(col, &v) {
                 let flipped = match op {
                     Gt => Lt,
@@ -14066,6 +14066,14 @@ fn as_range(
         }
     }
     Ok(None)
+}
+
+/// A constant the planner reads ahead of the rows, to look keys up: read
+/// quietly, as MySQL raises nothing there (`WHERE a = '1x' + 0` over rows
+/// whose `a` is NULL warns of nothing); the filter raises the conditions as
+/// it reads the rows.
+fn plan_constant(e: &Expr) -> Result<Value> {
+    diag::quiet(|| eval_expr(e))
 }
 
 fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value)>> {
@@ -14092,7 +14100,7 @@ fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value
         return Ok(None);
     }
     let c = &def.schema.columns[col];
-    match (eval_expr(low), eval_expr(high)) {
+    match (plan_constant(low), plan_constant(high)) {
         (Ok(lo), Ok(hi)) => match (
             coerce(lo.clone(), &c.ty, &c.name),
             coerce(hi.clone(), &c.ty, &c.name),
@@ -16707,7 +16715,7 @@ fn eq_col_literal(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
     // column and has no value without a row. It is no key lookup then; the
     // scan's filter evaluates it per row. Propagating the error refused every
     // such comparison with 1054.
-    let Ok(original) = eval_expr(lit_expr) else {
+    let Ok(original) = plan_constant(lit_expr) else {
         return Ok(None);
     };
     match coerce(original.clone(), &col.ty, &col.name) {
@@ -16736,7 +16744,9 @@ fn literal_value(e: &Expr) -> Option<Value> {
     }
     static EMPTY: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
     let schema = EMPTY.get_or_init(|| Schema::new(Vec::new()));
-    predicate::eval_row(e, schema, &[]).ok()
+    // Read ahead of the rows, to plan: quietly, as MySQL raises nothing
+    // there; the rows raise the warnings when the filter reads them.
+    diag::quiet(|| predicate::eval_row(e, schema, &[])).ok()
 }
 
 /// `col IN (literal, ...)` on a PK or indexed column, as (column index, values).
@@ -30614,6 +30624,26 @@ fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
     coerce_to_column(v, col, true)
 }
 
+/// A column's `DEFAULT` written to a row that does not name the column. A
+/// zero date default -- created where `sql_mode` allowed it -- is stored as
+/// it is, as MySQL stores it: `INSERT INTO t VALUES ()` is not refused
+/// under `NO_ZERO_DATE`, an explicit `'0000-00-00'` is.
+fn coerce_default(v: Value, col: &ColumnDef) -> Result<Value> {
+    match coerce_to_column(v.clone(), col, true) {
+        Err(Error::IncorrectValue(_))
+            if matches!(col.ty, ColumnType::Date | ColumnType::DateTime)
+                && matches!(
+                    stored_datetime_checked(&v),
+                    Err(elyra_core::datetime::NotADate::Zero
+                        | elyra_core::datetime::NotADate::ZeroInDate)
+                ) =>
+        {
+            coerce_to_column(v, col, false)
+        }
+        other => other,
+    }
+}
+
 /// `v` as written to `col`, in strict SQL mode or not: converted to its
 /// type, a YEAR by MySQL's YEAR rules, and a DATETIME or TIME rounded to the
 /// column's fractional-second digits.
@@ -30719,6 +30749,11 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
         (ColumnType::Decimal(_, sc), Value::Int(i)) => {
             Value::Decimal(i as i128 * 10i128.pow(*sc as u32), *sc)
         }
+        // TRUE and a comparison's result are 1 and 0, as in MySQL.
+        (ColumnType::Decimal(_, sc), Value::Bool(b)) => {
+            Value::Decimal(i128::from(b) * 10i128.pow(*sc as u32), *sc)
+        }
+        (ColumnType::Float, Value::Bool(b)) => Value::Float(f64::from(u8::from(b))),
         (ColumnType::Decimal(_, sc), Value::Float(f)) => {
             elyra_core::value::parse_decimal(&f.to_string(), *sc)
                 .map(|(u, s)| Value::Decimal(u, s))

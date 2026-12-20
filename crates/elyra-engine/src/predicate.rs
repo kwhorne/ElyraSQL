@@ -363,23 +363,11 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             | BinaryOperator::LtEq
             | BinaryOperator::Gt
             | BinaryOperator::GtEq
-            | BinaryOperator::Spaceship => {
-                let l = eval_row(left, schema, row)?;
-                let r = eval_row(right, schema, row)?;
-                temporal_against_constant(left, &l, right, &r)?;
-                temporal_against_constant(right, &r, left, &l)?;
-                let r = against_integer_column(left, &l, right, r);
-                let l = against_integer_column(right, &r, left, l);
-                let l = bool_column_as_number(left, l, &r);
-                let r = bool_column_as_number(right, r, &l);
-                if !compared_with_constant(left, &l, right, &r)? {
-                    return binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
-                }
-                // Checked: compared without reading the constant again.
-                COMPARISON_CHECKED.with(|checked| checked.set(true));
-                let answer = binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
-                COMPARISON_CHECKED.with(|checked| checked.set(false));
-                answer
+            | BinaryOperator::Spaceship => eval_comparison(left, op, right, schema, row),
+            _ if is_arithmetic(op)
+                && (is_quiet_string_function(left) || is_quiet_string_function(right)) =>
+            {
+                eval_quiet_arithmetic(left, op, right, schema, row)
             }
             _ => binary(
                 eval_row(left, schema, row)?,
@@ -4552,6 +4540,144 @@ fn literal(v: &SqlValue) -> Result<Value> {
 /// ('...')` -- where the general rule would compare them as `f64` and match
 /// the neighbouring integers above 2^53. Any other pair is left alone: two
 /// constants, or a column against another column, follow the general rule.
+/// A comparison, as `eval_row` evaluates one: out of line, so the
+/// interpreter's own frame -- one for each level of a deep expression --
+/// stays small.
+#[inline(never)]
+fn eval_comparison(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    // MySQL reads a comparison's operands in turn and stops at a NULL, so
+    // the other is not read -- nor raises a warning, or in a strict write
+    // fails, on its value. A DATE or DATETIME column is read first
+    // wherever it stands.
+    let null_stops = !matches!(op, BinaryOperator::Spaceship);
+    let (l, r) = if null_stops && comparison_reads_right_first(left, right, schema) {
+        let r = eval_row(right, schema, row)?;
+        if r.is_null() {
+            return Ok(Value::Null);
+        }
+        (eval_row(left, schema, row)?, r)
+    } else {
+        let l = eval_row(left, schema, row)?;
+        if null_stops && l.is_null() {
+            return Ok(Value::Null);
+        }
+        (l, eval_row(right, schema, row)?)
+    };
+    // COALESCE, IFNULL, GREATEST and LEAST give a string MySQL reads as a
+    // number without a warning.
+    let l = quiet_number(left, l, &r);
+    let r = quiet_number(right, r, &l);
+    temporal_against_constant(left, &l, right, &r)?;
+    temporal_against_constant(right, &r, left, &l)?;
+    let r = against_integer_column(left, &l, right, r);
+    let l = against_integer_column(right, &r, left, l);
+    let l = bool_column_as_number(left, l, &r);
+    let r = bool_column_as_number(right, r, &l);
+    if !compared_with_constant(left, &l, right, &r)? {
+        return binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
+    }
+    // Checked: compared without reading the constant again.
+    COMPARISON_CHECKED.with(|checked| checked.set(true));
+    let answer = binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
+    COMPARISON_CHECKED.with(|checked| checked.set(false));
+    answer
+}
+
+/// Arithmetic over a COALESCE, IFNULL, GREATEST or LEAST, whose string MySQL
+/// reads as a number without a warning (see [`quiet_number`]).
+#[inline(never)]
+fn eval_quiet_arithmetic(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    let number = Value::Int(0);
+    let l = quiet_number(left, eval_row(left, schema, row)?, &number);
+    let r = quiet_number(right, eval_row(right, schema, row)?, &number);
+    arith(l, op, r)
+}
+
+/// The arithmetic operators, which read their operands as numbers.
+pub(crate) fn is_arithmetic(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo
+            | BinaryOperator::MyIntegerDivide
+    )
+}
+
+/// A function MySQL computes as a "hybrid" of its arguments' types --
+/// COALESCE, IFNULL, GREATEST, LEAST -- whose string result it reads as a
+/// number without a warning: `COALESCE('1x') + 1` is 2 with none, where
+/// `CONCAT('1x') + 1` warns.
+pub(crate) fn is_quiet_string_function(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => is_quiet_string_function(inner),
+        Expr::Function(f) => {
+            let name = f.name.to_string();
+            ["coalesce", "ifnull", "greatest", "least", "any_value"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+        }
+        _ => false,
+    }
+}
+
+/// `value`, of `e`, read as the number MySQL reads it as without a
+/// warning, where `e` is such a function and `other` a number it is
+/// computed or compared with. Unchanged otherwise.
+pub(crate) fn quiet_number(e: &Expr, value: Value, other: &Value) -> Value {
+    let numeric = matches!(
+        other,
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(..) | Value::Bool(_)
+    );
+    match value {
+        Value::Text(_) if numeric && is_quiet_string_function(e) => {
+            value.as_mysql_f64().map_or(Value::Null, Value::Float)
+        }
+        value => value,
+    }
+}
+
+/// Whether a comparison reads its right operand first: a DATE or DATETIME
+/// column against anything but a column, which MySQL reads first (a NULL
+/// there and `DATE('garbage')` on the left is not read).
+fn comparison_reads_right_first(left: &Expr, right: &Expr, schema: &Schema) -> bool {
+    !is_column_ref(left) && is_temporal_column(right, schema)
+}
+
+pub(crate) fn is_temporal_column(e: &Expr, schema: &Schema) -> bool {
+    let index = match e {
+        Expr::Identifier(identifier) => {
+            resolve_index_parts(std::slice::from_ref(identifier), schema)
+        }
+        Expr::CompoundIdentifier(parts) => resolve_index_parts(parts, schema),
+        Expr::Nested(inner) => return is_temporal_column(inner, schema),
+        _ => return false,
+    };
+    index
+        .ok()
+        .and_then(|i| schema.columns.get(i))
+        .is_some_and(|c| {
+            matches!(
+                c.ty,
+                elyra_core::ColumnType::Date | elyra_core::ColumnType::DateTime
+            )
+        })
+}
+
 /// A DATE or DATETIME (`value`, of `expr`) compared with a constant string
 /// (`constant`): MySQL's 1292, and 1525 for one that is no date (see
 /// [`crate::convert::check_temporal_constant`]).
@@ -4765,6 +4891,11 @@ pub(crate) fn binary(
             }));
         }
         _ => {}
+    }
+    // A comparison stops at a NULL left operand: MySQL does not read the
+    // right one (nor raise its warnings).
+    if matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq) && l.is_null() {
+        return Ok(Value::Null);
     }
     let r = eval_right()?;
     // Three-valued logic: a comparison with a NULL operand is NULL (UNKNOWN).

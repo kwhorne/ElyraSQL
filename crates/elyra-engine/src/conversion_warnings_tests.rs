@@ -1104,3 +1104,172 @@ async fn a_date_compared_with_a_string_that_is_no_date_is_1525() {
         1292
     );
 }
+
+#[tokio::test]
+async fn a_comparison_stops_at_a_null_operand_as_mysqls_does() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE nn (id INT, a INT, d DATE, n DECIMAL(10,2), s VARCHAR(10))",
+    )
+    .await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO nn VALUES (1, NULL, NULL, NULL, NULL), (2, NULL, NULL, NULL, NULL)",
+    )
+    .await;
+    // The other operand is not read: no warning, and a strict UPDATE runs.
+    for sql in [
+        "UPDATE nn SET id = 5 WHERE d = DATE('garbage')",
+        "UPDATE nn SET id = 5 WHERE DATE('garbage') = d",
+        "UPDATE nn SET id = 5 WHERE d IN (DATE('garbage'))",
+        "UPDATE nn SET id = 5 WHERE a = '1x' + 0",
+        "UPDATE nn SET id = 5 WHERE a BETWEEN '1x' AND 2",
+        "UPDATE nn SET id = 5 WHERE a < CAST('1x' AS SIGNED)",
+        "UPDATE nn SET id = 5 WHERE a = 1 / 0",
+        "DELETE FROM nn WHERE d = DATE('garbage')",
+    ] {
+        assert!(answer(&e, &s, sql).await.1.is_empty(), "{sql}");
+    }
+    for sql in [
+        "SELECT id FROM nn WHERE d = DATE('garbage')",
+        "SELECT id FROM nn WHERE DATE('garbage') = d",
+        "SELECT id FROM nn WHERE a = '1x' + 0",
+    ] {
+        assert_eq!(answer(&e, &s, sql).await, (vec![], vec![]), "{sql}");
+    }
+    // `<=>` reads both; a constant on the left of a number is read first.
+    let (code, message, _) =
+        fails(&e, &s, "UPDATE nn SET id = 5 WHERE d <=> DATE('garbage')").await;
+    assert_eq!(
+        (code, message.as_str()),
+        (1292, "Incorrect datetime value: 'garbage'")
+    );
+    let (code, message, _) = fails(&e, &s, "UPDATE nn SET id = 5 WHERE '1x' + 0 = a").await;
+    assert_eq!(
+        (code, message.as_str()),
+        (1292, "Truncated incorrect DOUBLE value: '1x'")
+    );
+    assert_eq!(
+        run(&e, &s, "SELECT COUNT(*) FROM nn WHERE id = 5").await,
+        ["0"]
+    );
+}
+
+#[tokio::test]
+async fn coalesce_and_ifnull_give_a_string_read_as_a_number_quietly() {
+    let (e, s) = engine().await;
+    for (sql, value) in [
+        (
+            "SELECT COALESCE('1x') + 1, IFNULL('1x', 0) + 1, GREATEST('1x', '0') + 1, \
+             LEAST('1x', '2') + 1, COALESCE('1x', 2) + 1",
+            "2 2 2 2 2",
+        ),
+        (
+            "SELECT COALESCE(NULL, '2x') * 2, IFNULL(NULL, '3x') - 1, COALESCE('1x') = 1",
+            "4 2 1",
+        ),
+        (
+            "SELECT COALESCE('abc') * 1, COALESCE('') + 0, IFNULL(NULL, 'q') + 0",
+            "0 0 0",
+        ),
+    ] {
+        assert_eq!(
+            answer(&e, &s, sql).await,
+            (vec![value.to_string()], vec![]),
+            "{sql}"
+        );
+    }
+    // CONCAT and IF warn, and a CAST of COALESCE does.
+    assert_eq!(
+        answer(&e, &s, "SELECT CONCAT('1x') + 1, IF(0, 1, '1x') + 1").await,
+        (
+            vec!["2 2".to_string()],
+            vec![truncated("DOUBLE", "1x"), truncated("DOUBLE", "1x")]
+        )
+    );
+    assert_eq!(
+        answer(&e, &s, "SELECT CAST(COALESCE('1x') AS SIGNED)").await,
+        (vec!["1".to_string()], vec![truncated("INTEGER", "1x")])
+    );
+    // So a strict write takes it.
+    run(&e, &s, "CREATE TABLE cw (id INT, n DECIMAL(10,2))").await;
+    run(&e, &s, "INSERT INTO cw VALUES (1, 1.5)").await;
+    assert!(
+        answer(&e, &s, "UPDATE cw SET n = COALESCE('1x') + 1 WHERE id = 1")
+            .await
+            .1
+            .is_empty()
+    );
+    assert!(answer(
+        &e,
+        &s,
+        "INSERT INTO cw (id, n) VALUES (2, IFNULL('1x', 0) + 1)"
+    )
+    .await
+    .1
+    .is_empty());
+    assert_eq!(
+        run(&e, &s, "SELECT id, n FROM cw ORDER BY id").await,
+        ["1 2.00", "2 2.00"]
+    );
+    assert_eq!(
+        fails(&e, &s, "UPDATE cw SET n = CONCAT('3', 'x') + 1")
+            .await
+            .0,
+        1292
+    );
+}
+
+#[tokio::test]
+async fn a_zero_date_default_is_written_without_naming_the_column() {
+    let (e, s) = engine().await;
+    run(&e, &s, "SET sql_mode = 'STRICT_TRANS_TABLES'").await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE sz0 (id INT, d DATE DEFAULT '0000-00-00', \
+         dt DATETIME DEFAULT '0000-00-00 00:00:00')",
+    )
+    .await;
+    run(&e, &s, "SET sql_mode = DEFAULT").await;
+    for sql in [
+        "INSERT INTO sz0 VALUES ()",
+        "INSERT INTO sz0 (id) VALUES (2)",
+        "INSERT INTO sz0 SET id = 3",
+        "INSERT INTO sz0 (id) SELECT 4",
+    ] {
+        assert!(answer(&e, &s, sql).await.1.is_empty(), "{sql}");
+    }
+    assert_eq!(
+        run(&e, &s, "SELECT id, d, dt FROM sz0 ORDER BY id").await,
+        [
+            "NULL 0000-00-00 0000-00-00 00:00:00",
+            "2 0000-00-00 0000-00-00 00:00:00",
+            "3 0000-00-00 0000-00-00 00:00:00",
+            "4 0000-00-00 0000-00-00 00:00:00",
+        ]
+    );
+    // Written out, it is refused.
+    let (code, message, _) =
+        fails(&e, &s, "INSERT INTO sz0 (id, d) VALUES (5, '0000-00-00')").await;
+    assert_eq!(
+        (code, message.as_str()),
+        (
+            1292,
+            "Incorrect date value: '0000-00-00' for column 'd' at row 1"
+        )
+    );
+}
+
+#[tokio::test]
+async fn true_and_false_are_written_to_decimal_and_double_columns() {
+    let (e, s) = engine().await;
+    run(&e, &s, "CREATE TABLE nb (n DECIMAL(10,2), f DOUBLE, a INT)").await;
+    run(&e, &s, "INSERT INTO nb VALUES (1 > 0, 1 > 0, 1 > 0)").await;
+    assert_eq!(run(&e, &s, "SELECT n, f, a FROM nb").await, ["1.00 1 1"]);
+    run(&e, &s, "UPDATE nb SET n = TRUE, f = FALSE").await;
+    assert_eq!(run(&e, &s, "SELECT n, f, a FROM nb").await, ["1.00 0 1"]);
+}
