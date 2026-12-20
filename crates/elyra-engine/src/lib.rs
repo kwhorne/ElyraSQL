@@ -1029,8 +1029,14 @@ impl Engine {
                 Box::pin(self.execute_as(&view.ctas, Privilege::Admin, "", sess)).await?;
             }
             let dep = exec::matview_deps_put(sess, &name, &query).await?;
+            // Every refresh runs the query under the mode it was created in.
+            let sql_mode = session::canonical_sql_mode(&sess.sql_mode());
             sess.commit_write(
-                vec![(catalog::matview_key(&name), query.into_bytes()), dep],
+                vec![
+                    (catalog::matview_key(&name), query.into_bytes()),
+                    (catalog::matview_mode_key(&name), sql_mode.into_bytes()),
+                    dep,
+                ],
                 vec![],
             )
             .await?;
@@ -1080,7 +1086,11 @@ impl Engine {
         Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
         sess.commit_write(
             vec![],
-            vec![catalog::matview_key(&name), catalog::matdep_key(&name)],
+            vec![
+                catalog::matview_key(&name),
+                catalog::matview_mode_key(&name),
+                catalog::matdep_key(&name),
+            ],
         )
         .await?;
         Ok(vec![QueryResult::empty_ok()])
@@ -1169,6 +1179,11 @@ impl Engine {
             }
         };
         let view = self.matview_definition(name, &query, sess)?;
+        // Under the mode the view was created in, as a stored routine runs,
+        // whoever reads or refreshes it: one stored by 1.13.34 with a loose
+        // GROUP BY failed every read in a default session, refresh included.
+        let sql_mode = catalog::matview_sql_mode(sess, name).await?;
+        let _sql_mode = sess.switch_sql_mode(&sql_mode);
         let drop = format!("DROP TABLE {}", quote_ident(name));
         Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
         Box::pin(self.execute_as(&view.ctas, privilege, user, sess)).await?;

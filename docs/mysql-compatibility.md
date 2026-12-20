@@ -379,6 +379,9 @@ gaps:
   PROCEDURE|TRIGGER`, `SHOW TRIGGERS` and `information_schema.ROUTINES` /
   `TRIGGERS` show. One stored by ElyraSQL 1.13.34 or older has none and runs
   under that version's default, `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`.
+  A materialized view refreshes under the mode it was created with (one
+  from 1.13.34 or older under that default); an ordinary view is checked
+  where it is read, under the reader's mode, as in MySQL.
   A combination mode (`ANSI`, `TRADITIONAL`) is recorded by its name alone, where
   MySQL records the modes it stands for too.
 - **`ONLY_FULL_GROUP_BY`** (in the default `sql_mode`, as in MySQL 8.4) is
@@ -396,7 +399,9 @@ gaps:
   `ON`, and in an outer join's `ON` toward the inner side once the outer
   columns it reads are determined; `USING` / `NATURAL`; generated columns;
   through a view, derived table or CTE (not a set operation or recursive),
-  its keys, equalities and `GROUP BY`. `WITH ROLLUP` allows only the grouped
+  its keys, equalities and `GROUP BY` (a CTE's body seeing only the CTEs
+  before it); on the inner side of an outer join, a constant from inside
+  only once the join's outer columns are determined. `WITH ROLLUP` allows only the grouped
   columns. A correlated subquery's columns of the outer query are checked.
   The select list of an `IN` / `ANY` / `ALL` subquery without `HAVING`, the
   `ORDER BY` of an `IN` / `EXISTS` subquery and an `EXISTS` subquery without

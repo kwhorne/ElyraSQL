@@ -424,3 +424,59 @@ async fn one_stored_before_modes_were_recorded_keeps_the_old_default() {
     let old: ReadV1 = bincode::deserialize(&bytes).unwrap();
     assert_eq!((old.name, old.body), (current.name, current.body));
 }
+
+/// A materialized view refreshes -- explicitly, or when read stale -- under
+/// the sql_mode it was created with, whoever reads it; one stored by 1.13.34
+/// or older, under that version's default. Its loose `GROUP BY` failed every
+/// read and refresh from a default session after the upgrade. (MySQL has no
+/// materialized views; the rows are the ones MySQL's loose `GROUP BY` gives.)
+#[tokio::test]
+async fn a_materialized_view_refreshes_under_the_mode_it_was_created_with() {
+    let (e, s) = engine().await;
+    ok(&e, &s, "SET sql_mode = ''").await;
+    ok(
+        &e,
+        &s,
+        "CREATE MATERIALIZED VIEW mv_loose AS SELECT a, b, COUNT(*) AS n FROM t GROUP BY a",
+    )
+    .await;
+    ok(
+        &e,
+        &s,
+        "CREATE MATERIALIZED VIEW mv_old AS SELECT a, b FROM t GROUP BY a",
+    )
+    .await;
+    // As 1.13.34 stored it: no mode.
+    s.commit_write(vec![], vec![catalog::matview_mode_key("mv_old")])
+        .await
+        .unwrap();
+    ok(&e, &s, "SET sql_mode = DEFAULT").await;
+
+    ok(&e, &s, "INSERT INTO t VALUES (3,40)").await;
+    assert_eq!(
+        ok(&e, &s, "SELECT * FROM mv_loose ORDER BY a").await,
+        ["1|10|2", "2|30|1", "3|40|1"]
+    );
+    assert_eq!(
+        ok(&e, &s, "SELECT * FROM mv_old ORDER BY a").await,
+        ["1|10", "2|30", "3|40"]
+    );
+    ok(&e, &s, "REFRESH MATERIALIZED VIEW mv_loose").await;
+    ok(&e, &s, "REFRESH MATERIALIZED VIEW mv_old").await;
+    assert_eq!(mode(&e, &s).await, DEFAULT);
+
+    // Created in a default session, it is checked as the query is.
+    let err = run(
+        &e,
+        &s,
+        "CREATE MATERIALIZED VIEW mv_new AS SELECT a, b FROM t GROUP BY a",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.to_string(), NOT_GROUPED_B);
+    ok(&e, &s, "DROP MATERIALIZED VIEW mv_loose").await;
+    assert_eq!(
+        s.get(catalog::matview_mode_key("mv_loose")).await.unwrap(),
+        None
+    );
+}

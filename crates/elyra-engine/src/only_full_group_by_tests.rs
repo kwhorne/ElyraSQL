@@ -627,3 +627,238 @@ async fn the_mode_can_be_turned_off() {
     )
     .await;
 }
+
+/// The tables of the cases a review of the check found, as they were
+/// measured on MySQL 8.4.3.
+async fn review_engine() -> (Engine, Session) {
+    let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+    let s = e.session();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, a INT, b INT, c INT, x INT)",
+        "CREATE TABLE s (id INT PRIMARY KEY, t_id INT, x INT, y INT)",
+        "CREATE TABLE tu (u INT NULL UNIQUE, x INT)",
+        "CREATE TABLE su (u INT, z INT)",
+        "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(20))",
+        "CREATE TABLE orders (id INT PRIMARY KEY, user_id INT)",
+        "INSERT INTO t VALUES (1,1,10,1,5),(2,1,20,2,6),(3,2,30,3,7)",
+        "INSERT INTO s VALUES (1,1,5,10),(2,1,7,20),(3,3,9,30)",
+        "INSERT INTO tu VALUES (1,1),(NULL,2),(NULL,3)",
+        "INSERT INTO su VALUES (1,1)",
+        "INSERT INTO users VALUES (1,'ann'),(2,'bob')",
+        "INSERT INTO orders VALUES (1,1),(2,1),(3,2)",
+    ] {
+        e.execute(sql, Privilege::Admin, &s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    (e, s)
+}
+
+/// A CTE's body sees only the CTEs before it (a non-recursive `WITH`), a
+/// subquery that reads a table is not a constant, an outer join makes only
+/// its inner side's columns not NULL, and what a relation on the inner side
+/// of an outer join gives from nothing holds only once the join's outer
+/// columns are determined. An aggregated derived table without `GROUP BY`
+/// is one row, but nothing makes its columns constant by itself.
+#[tokio::test]
+async fn what_the_review_found_is_as_mysql_has_it() {
+    let (e, s) = review_engine().await;
+    check_rows(
+        &e,
+        &s,
+        &[
+            // The `users` inside is the table, whose key allows `u.name`.
+            (
+                "WITH users AS (SELECT id, name FROM users) SELECT u.id, u.name, COUNT(*) \
+                 FROM users u JOIN orders o ON o.user_id=u.id GROUP BY u.id ORDER BY u.id",
+                &["1 ann 2", "2 bob 1"],
+            ),
+            (
+                "WITH users(id, name) AS (SELECT id, name FROM users) SELECT u.id, u.name, \
+                 COUNT(*) FROM users u JOIN orders o ON o.user_id=u.id GROUP BY u.id \
+                 ORDER BY u.id",
+                &["1 ann 2", "2 bob 1"],
+            ),
+            (
+                "WITH b AS (SELECT id, name FROM users), users AS (SELECT * FROM b) \
+                 SELECT u.id, u.name FROM users u GROUP BY u.id ORDER BY 1",
+                &["1 ann", "2 bob"],
+            ),
+            (
+                "WITH a AS (SELECT id, name FROM users), users AS (SELECT a.id, a.name FROM a) \
+                 SELECT users.id, users.name FROM users GROUP BY users.id ORDER BY 1",
+                &["1 ann", "2 bob"],
+            ),
+            // A window function of a derived table is determined by its
+            // arguments, as MySQL has it: ROW_NUMBER() has none.
+            (
+                "SELECT d.a, d.rn FROM (SELECT a, ROW_NUMBER() OVER (ORDER BY id) rn FROM t) d \
+                 GROUP BY d.a ORDER BY 1",
+                &["1 1", "2 3"],
+            ),
+            (
+                "SELECT d.id, d.rn FROM (SELECT id, ROW_NUMBER() OVER (ORDER BY id) rn FROM t) d \
+                 GROUP BY d.id ORDER BY 1",
+                &["1 1", "2 2", "3 3"],
+            ),
+            ("SELECT a, b FROM t WHERE b = (SELECT 5) GROUP BY a", &[]),
+            (
+                "SELECT tu.u, tu.x FROM tu JOIN su USING (u) GROUP BY tu.u",
+                &["1 1"],
+            ),
+            (
+                "SELECT su.u, tu.x FROM su LEFT JOIN tu ON tu.u = su.u GROUP BY su.u",
+                &["1 1"],
+            ),
+            (
+                "SELECT su.z, tu.x FROM su LEFT JOIN tu ON tu.u = su.z GROUP BY su.z",
+                &["1 1"],
+            ),
+            (
+                "SELECT t.a, d.x FROM t LEFT JOIN (SELECT x FROM s WHERE x = 5) d ON TRUE \
+                 GROUP BY t.a ORDER BY 1",
+                &["1 5", "2 5"],
+            ),
+            (
+                "SELECT t.a, d.x FROM t LEFT JOIN (SELECT x FROM s WHERE x = 5) d ON d.x > 0 \
+                 GROUP BY t.a ORDER BY 1",
+                &["1 5", "2 5"],
+            ),
+            (
+                "SELECT t.a, d.x FROM t LEFT JOIN (SELECT s.x FROM s JOIN t t2 ON t2.id = s.id \
+                 AND s.x = 5) d ON TRUE GROUP BY t.a ORDER BY 1",
+                &["1 5", "2 5"],
+            ),
+            (
+                "SELECT d.total, d.n FROM (SELECT SUM(x) total, COUNT(*) n FROM s) d \
+                 GROUP BY d.n",
+                &["21 3"],
+            ),
+            (
+                "WITH d AS (SELECT SUM(x) total, MAX(y) m FROM s) SELECT d.total, d.m FROM d \
+                 GROUP BY d.m",
+                &["21 30"],
+            ),
+            (
+                "SELECT d.a, d.n FROM (SELECT a, COUNT(*) n FROM t GROUP BY a) d GROUP BY d.a \
+                 ORDER BY 1",
+                &["1 2", "2 1"],
+            ),
+        ],
+    )
+    .await;
+    // MySQL runs these too; ElyraSQL's values for some of them differ
+    // (an outer join to a filtered derived table), so only that they run.
+    for sql in [
+        "SELECT t.a, d.x FROM t LEFT JOIN (SELECT x FROM s WHERE x = 5) d ON d.x > t.a \
+         GROUP BY t.a",
+        "SELECT t.a, d.x FROM t LEFT JOIN (SELECT x FROM s WHERE x = 5) d ON d.x > t.b \
+         GROUP BY t.a, t.b",
+        "SELECT t.a, d.x FROM t LEFT JOIN (SELECT s.x FROM s JOIN t t2 ON t2.id = s.id \
+         AND s.x = 5) d ON d.x > t.a GROUP BY t.a",
+        "SELECT t.a, s.x FROM t LEFT JOIN (s JOIN t t2 ON t2.id = s.id AND s.x = 5) ON TRUE \
+         GROUP BY t.a",
+        "SELECT t.a, s.x FROM t LEFT JOIN (s JOIN t t2 ON t2.id = s.id AND s.x = 5) \
+         ON s.x > t.a GROUP BY t.a",
+        "SELECT t.a, d.x FROM t JOIN (SELECT x FROM s WHERE x = 5) d ON d.x > t.b GROUP BY t.a",
+    ] {
+        run(&e, &s, sql)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    check_refused(
+        &e,
+        &s,
+        &[
+            (
+                "SELECT d.a, d.sm FROM (SELECT a, SUM(b) OVER (PARTITION BY a) sm FROM t) d \
+                 GROUP BY d.a",
+                NotGrouped(2, "SELECT list", "d.sm"),
+            ),
+            (
+                "SELECT a, b FROM t WHERE b = (SELECT s.y FROM s WHERE s.id = t.c) GROUP BY a",
+                NotGrouped(2, "SELECT list", "elyra.t.b"),
+            ),
+            (
+                "SELECT a, b FROM t WHERE b = (SELECT MAX(s.y) FROM s) GROUP BY a",
+                NotGrouped(2, "SELECT list", "elyra.t.b"),
+            ),
+            (
+                "SELECT tu.u, tu.x FROM tu LEFT JOIN su USING (u) GROUP BY tu.u",
+                NotGrouped(2, "SELECT list", "elyra.tu.x"),
+            ),
+            (
+                "SELECT tu.u, tu.x FROM tu LEFT JOIN su ON su.u = tu.u GROUP BY tu.u",
+                NotGrouped(2, "SELECT list", "elyra.tu.x"),
+            ),
+            (
+                "SELECT tu.u, tu.x FROM su RIGHT JOIN tu USING (u) GROUP BY tu.u",
+                NotGrouped(2, "SELECT list", "elyra.tu.x"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t LEFT JOIN (SELECT SUM(x) total FROM s) d \
+                 ON d.total > t.b GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, d.x FROM t LEFT JOIN (SELECT x FROM s WHERE x = 5) d \
+                 ON d.x > t.b GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.x"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t LEFT JOIN (SELECT SUM(x) total FROM s) d ON TRUE \
+                 GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, d.x FROM t LEFT JOIN (SELECT s.x FROM s JOIN t t2 ON t2.id = s.id \
+                 AND s.x = 5) d ON d.x > t.b GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.x"),
+            ),
+            (
+                "SELECT t.a, s.x FROM t LEFT JOIN (s JOIN t t2 ON t2.id = s.id AND s.x = 5) \
+                 ON s.x > t.b GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "elyra.s.x"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t JOIN (SELECT SUM(x) total FROM s) d \
+                 ON d.total > t.b GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t, (SELECT SUM(x) total FROM s) d GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t JOIN (SELECT SUM(x) total FROM s) d ON TRUE \
+                 GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t JOIN (SELECT SUM(x) total FROM s) d \
+                 ON d.total > 0 GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t LEFT JOIN (SELECT SUM(x) total FROM s) d \
+                 ON d.total > 0 GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, d.total FROM t LEFT JOIN (SELECT SUM(x) total FROM s) d \
+                 ON d.total > t.a GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT d.total, COUNT(*) FROM (SELECT SUM(x) total FROM s) d, t GROUP BY t.a",
+                NotGrouped(1, "SELECT list", "d.total"),
+            ),
+            (
+                "SELECT t.a, v.total FROM t, (SELECT SUM(x) total FROM s HAVING SUM(x) > 0) v \
+                 GROUP BY t.a",
+                NotGrouped(2, "SELECT list", "v.total"),
+            ),
+        ],
+    )
+    .await;
+}

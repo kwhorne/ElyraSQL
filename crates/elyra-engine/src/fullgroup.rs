@@ -23,7 +23,13 @@
 //! * through a derived table, view or CTE that is not a set operation or
 //!   recursive: what its own query's keys and equalities give, and when it is
 //!   grouped, its grouped columns (an aggregated query without `GROUP BY` has
-//!   one row, so all of its columns).
+//!   one row, so any one of its columns). A CTE's body sees only the CTEs
+//!   before it, unless the `WITH` is `RECURSIVE`;
+//! * on the inner side of an outer join, what a relation gives from nothing
+//!   (a constant of a derived table's `WHERE`, of a nested inner join's
+//!   `ON`) only once that join's gate is determined; and the join's `ON` /
+//!   `USING` makes only inner-side columns not NULL;
+//! * a subquery is a constant only without a table (`(SELECT 5)`).
 //!
 //! `WITH ROLLUP` keeps only the grouped columns themselves, as in MySQL.
 //! `ANY_VALUE()` is never checked. A subquery's columns are its own; one of
@@ -302,6 +308,11 @@ struct Cte {
     query: Arc<Query>,
     columns: Vec<String>,
     recursive: bool,
+    /// How many CTEs of the list, from the start, its body sees: in a
+    /// `WITH` that is not `RECURSIVE` only those defined before it (and the
+    /// outer ones), so `WITH users AS (SELECT ... FROM users)` reads the
+    /// table; in a `WITH RECURSIVE`, all of that `WITH`'s.
+    visible: usize,
 }
 
 impl Env {
@@ -310,7 +321,9 @@ impl Env {
             return self.clone();
         };
         let mut ctes = (*self.0).clone();
+        let all = ctes.len() + with.cte_tables.len();
         for cte in &with.cte_tables {
+            let visible = if with.recursive { all } else { ctes.len() };
             let name = cte.alias.name.value.clone();
             let recursive = with.recursive
                 && relation_names(&*cte.query)
@@ -326,6 +339,7 @@ impl Env {
                     .map(|c| c.name.value.clone())
                     .collect(),
                 recursive,
+                visible,
             });
         }
         Env(Arc::new(ctes))
@@ -333,6 +347,11 @@ impl Env {
 
     fn find(&self, name: &str) -> Option<&Cte> {
         self.0.iter().rev().find(|cte| cte.name.eq_ident(name))
+    }
+
+    /// The CTEs the body of `cte`, one of these, sees.
+    fn for_body(&self, cte: &Cte) -> Env {
+        Env(Arc::new(self.0[..cte.visible.min(self.0.len())].to_vec()))
     }
 }
 
@@ -346,6 +365,12 @@ struct Rel {
     /// Its columns, when known.
     columns: Option<Vec<String>>,
     source: Source,
+    /// The gates (see [`CondKind::Outer`]) of the outer joins it is on the
+    /// inner side of. What it gives from nothing -- a constant of a derived
+    /// table's `WHERE`, of an inner join's `ON` nested there -- holds only
+    /// once they are open: a group may mix NULL-complemented rows with
+    /// matched ones otherwise.
+    gates: Vec<Arc<Vec<Col>>>,
 }
 
 enum Source {
@@ -380,6 +405,19 @@ enum CondKind {
         inner: Arc<HashSet<usize>>,
         gate: Arc<Vec<Col>>,
     },
+}
+
+impl CondKind {
+    /// Whether a comparison of `col` under this condition makes it not NULL
+    /// in the result. An outer join's `ON` / `USING` does so only for the
+    /// inner side: a preserved row it compares NULL is kept, NULL and all
+    /// (`t LEFT JOIN s USING (u)` keeps `t`'s rows whose `u` is NULL).
+    fn makes_not_null(&self, col: Col) -> bool {
+        match self {
+            CondKind::Both => true,
+            CondKind::Outer { inner, .. } => inner.contains(&col.0),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -443,6 +481,7 @@ impl Checker<'_> {
             ctx: HashMap::new(),
             dead: HashSet::new(),
             dead_depth: 0,
+            body_envs: HashMap::new(),
             error: None,
         };
         let _ = node.visit(&mut walk);
@@ -522,14 +561,23 @@ impl Checker<'_> {
                 }
                 _ => CondKind::Both,
             };
+            let on = match constraint {
+                Some(JoinConstraint::On(cond)) => Some(cond),
+                _ => None,
+            };
+            let kind = kind(on, scope);
+            if let (CondKind::Outer { gate, .. }, Some(inner)) = (&kind, inner) {
+                for &r in inner {
+                    scope.rels[r].gates.push(gate.clone());
+                }
+            }
             match constraint {
                 Some(JoinConstraint::On(cond)) => {
-                    let kind = kind(Some(cond), scope);
                     conds.push((cond.clone(), kind));
                 }
                 Some(JoinConstraint::Using(names)) => {
                     let names: Vec<String> = names.iter().map(|n| n.value.clone()).collect();
-                    self.merge(scope, &left, &right, &names, kind(None, scope));
+                    self.merge(scope, &left, &right, &names, kind);
                 }
                 Some(JoinConstraint::Natural) => {
                     let mut names = Vec::new();
@@ -547,7 +595,7 @@ impl Checker<'_> {
                             }
                         }
                     }
-                    self.merge(scope, &left, &right, &names, kind(None, scope));
+                    self.merge(scope, &left, &right, &names, kind);
                 }
                 _ => {}
             }
@@ -576,8 +624,11 @@ impl Checker<'_> {
         for name in names {
             scope.merged.insert(name.to_ascii_lowercase());
             if let (Some(l), Some(r)) = (find(left, scope, name), find(right, scope, name)) {
-                scope.not_null.insert(l);
-                scope.not_null.insert(r);
+                for col in [l, r] {
+                    if kind.makes_not_null(col) {
+                        scope.not_null.insert(col);
+                    }
+                }
                 scope.equalities.push(Equality {
                     left: l,
                     right: Some(r),
@@ -617,17 +668,18 @@ impl Checker<'_> {
                         } else if !cte.columns.is_empty() {
                             Some(cte.columns.clone())
                         } else {
-                            self.output_names(&cte.query, env)
+                            self.output_names(&cte.query, &env.for_body(cte))
                         };
                         let opaque =
                             cte.recursive || !matches!(*cte.query.body, SetExpr::Select(_));
                         scope.rels.push(Rel {
+                            gates: Vec::new(),
                             display: qualifier.clone(),
                             qualifier,
                             columns,
                             source: Source::Derived {
                                 query: cte.query.clone(),
-                                env: env.clone(),
+                                env: env.for_body(cte),
                                 opaque,
                             },
                         });
@@ -644,6 +696,7 @@ impl Checker<'_> {
                     };
                     let opaque = !matches!(*query.body, SetExpr::Select(_));
                     scope.rels.push(Rel {
+                        gates: Vec::new(),
                         qualifier,
                         display,
                         columns,
@@ -657,6 +710,7 @@ impl Checker<'_> {
                 }
                 if let Some(info) = key.as_ref().and_then(|k| self.catalog.tables.get(k)) {
                     scope.rels.push(Rel {
+                        gates: Vec::new(),
                         qualifier,
                         display,
                         columns: Some(info.columns.clone()),
@@ -665,6 +719,7 @@ impl Checker<'_> {
                     return;
                 }
                 scope.rels.push(Rel {
+                    gates: Vec::new(),
                     qualifier,
                     display,
                     columns: None,
@@ -689,6 +744,7 @@ impl Checker<'_> {
                 };
                 let opaque = !matches!(*subquery.body, SetExpr::Select(_));
                 scope.rels.push(Rel {
+                    gates: Vec::new(),
                     display: qualifier.clone(),
                     qualifier,
                     columns,
@@ -714,6 +770,7 @@ impl Checker<'_> {
                 }
                 .unwrap_or_default();
                 scope.rels.push(Rel {
+                    gates: Vec::new(),
                     display: qualifier.clone(),
                     qualifier,
                     columns: None,
@@ -771,7 +828,9 @@ impl Checker<'_> {
             };
             for side in compared {
                 if let Some(col) = self.column_of(side, scope) {
-                    scope.not_null.insert(col);
+                    if kind.makes_not_null(col) {
+                        scope.not_null.insert(col);
+                    }
                 }
             }
             if let Expr::BinaryOp {
@@ -868,6 +927,7 @@ impl Checker<'_> {
     fn is_constant(&self, expr: &Expr, scope: &Scope) -> bool {
         visit_own_exprs(expr, &mut |e| {
             let varies = self.column_of(e, scope).is_some()
+                || self.varying_subquery(e, scope)
                 || is_aggregate(e)
                 || matches!(e, Expr::Function(f) if f.over.is_some())
                 || function_name(e).is_some_and(|name| NOT_CONSTANT.contains(&name.as_str()));
@@ -878,6 +938,33 @@ impl Checker<'_> {
             }
         })
         .is_continue()
+    }
+
+    /// Whether `expr` is a subquery whose value MySQL does not take for a
+    /// constant: any that reads a table (`b = (SELECT MAX(y) FROM s)` is
+    /// 1055, correlated or not). One without a FROM over constants
+    /// (`(SELECT 5)`) is one. It used to count as one either way.
+    fn varying_subquery(&self, expr: &Expr, scope: &Scope) -> bool {
+        match expr {
+            Expr::Subquery(query) => match query.body.as_ref() {
+                SetExpr::Select(select) if reads_no_table(select) && query.with.is_none() => {
+                    !select
+                        .projection
+                        .iter()
+                        .all(|item| item_expr(item).is_some_and(|e| self.is_constant(e, scope)))
+                        || select
+                            .selection
+                            .as_ref()
+                            .is_some_and(|e| !self.is_constant(e, scope))
+                }
+                _ => true,
+            },
+            Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+            Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => {
+                matches!(right.as_ref(), Expr::Subquery(_))
+            }
+            _ => false,
+        }
     }
 
     /// The names of a query's result columns, when they can be known.
@@ -980,7 +1067,11 @@ impl Checker<'_> {
                 let mut add: Vec<Col> = Vec::new();
                 match &eq.kind {
                     CondKind::Both => match eq.right {
-                        None => add.push(eq.left),
+                        None => {
+                            if self.gates_open(scope, eq.left.0, det) {
+                                add.push(eq.left);
+                            }
+                        }
                         Some(right) => {
                             if known(&eq.left) {
                                 add.push(right);
@@ -994,7 +1085,10 @@ impl Checker<'_> {
                         let is_inner = |col: &Col| inner.contains(&col.0);
                         match eq.right {
                             None => {
-                                if is_inner(&eq.left) && gate.iter().all(known) {
+                                if is_inner(&eq.left)
+                                    && gate.iter().all(known)
+                                    && self.gates_open(scope, eq.left.0, det)
+                                {
                                     add.push(eq.left);
                                 }
                             }
@@ -1034,6 +1128,10 @@ impl Checker<'_> {
                 if have.len() == seen[r] {
                     continue;
                 }
+                if have.is_empty() && !self.gates_open(scope, r, det) {
+                    // Not yet: perhaps once the gates open.
+                    continue;
+                }
                 seen[r] = have.len();
                 let out = self.relation_closure(rel, r, &have, scope);
                 det.cols.extend(out.into_iter().map(|c| (r, c)));
@@ -1042,6 +1140,15 @@ impl Checker<'_> {
                 break;
             }
         }
+    }
+
+    /// Whether the outer joins relation `r` is on the inner side of let
+    /// what it gives from nothing hold: each one's gate is determined.
+    fn gates_open(&self, scope: &Scope, r: usize, det: &Det) -> bool {
+        scope.rels[r]
+            .gates
+            .iter()
+            .all(|gate| gate.iter().all(|col| det.cols.contains(col)))
     }
 
     /// The columns of `rel` that its columns `have` determine.
@@ -1140,8 +1247,12 @@ impl Checker<'_> {
             .any(|item| item_expr(item).is_some_and(has_aggregate))
             || select.having.as_ref().is_some_and(has_aggregate);
         self.closure(&scope, &mut det);
+        // Aggregated without `GROUP BY`, it is one row: one of its columns
+        // determines the rest (`GROUP BY d.n` allows `d.total`), but as in
+        // MySQL, nothing makes them constant by itself (`FROM t, (SELECT
+        // SUM(x) total FROM s) d GROUP BY t.a` refuses `d.total`).
         let one_per_key = if groups.is_empty() {
-            aggregated
+            aggregated && !have.is_empty()
         } else {
             !rollup
                 && groups.iter().all(|group| {
@@ -1433,6 +1544,8 @@ struct Walk<'c, 's> {
     /// The definitions of CTEs no query uses: MySQL does not read them.
     dead: HashSet<*const Query>,
     dead_depth: usize,
+    /// The CTEs a CTE's body sees (see [`Cte::visible`]), by its query.
+    body_envs: HashMap<*const Query, Env>,
     error: Option<Error>,
 }
 
@@ -1461,7 +1574,20 @@ impl Visitor for Walk<'_, '_> {
         if self.dead.contains(&(query as *const Query)) {
             self.dead_depth += 1;
         }
-        let env = self.envs.last().cloned().unwrap_or_default().with(query);
+        let base = match self.body_envs.remove(&(query as *const Query)) {
+            Some(env) => env,
+            None => self.envs.last().cloned().unwrap_or_default(),
+        };
+        let outer = base.0.len();
+        let env = base.with(query);
+        if let Some(with) = &query.with {
+            for (i, cte) in with.cte_tables.iter().enumerate() {
+                if let Some(entry) = env.0.get(outer + i) {
+                    self.body_envs
+                        .insert(&*cte.query as *const Query, env.for_body(entry));
+                }
+            }
+        }
         self.envs.push(env);
         if let Some(with) = &query.with {
             let live = live_ctes(query);
@@ -1805,6 +1931,19 @@ fn visit_own_exprs(expr: &Expr, each: &mut dyn FnMut(&Expr) -> ControlFlow<()>) 
         }
     }
     expr.visit(&mut Own { depth: 0, each })
+}
+
+/// A SELECT without a FROM, or `FROM DUAL`.
+fn reads_no_table(select: &Select) -> bool {
+    match select.from.as_slice() {
+        [] => true,
+        [only] => {
+            only.joins.is_empty()
+                && matches!(&only.relation, TableFactor::Table { name, alias: None, .. }
+                    if matches!(name.0.as_slice(), [n] if n.value.eq_ignore_ascii_case("dual")))
+        }
+        _ => false,
+    }
 }
 
 fn split_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {

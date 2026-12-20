@@ -774,6 +774,23 @@ pub fn matview_key(name: &str) -> Vec<u8> {
     format!("matview::{name}").into_bytes()
 }
 
+/// Storage key for the sql_mode a materialized view's query runs under on
+/// every refresh: the one of the session that created it. A view stored
+/// before it was recorded has none, and refreshes under the default of that
+/// time ([`crate::session::LEGACY_ROUTINE_SQL_MODE`]). Not under `matview::`,
+/// whose keys are the views.
+pub fn matview_mode_key(name: &str) -> Vec<u8> {
+    format!("matviewmode::{name}").into_bytes()
+}
+
+/// The sql_mode materialized view `name` refreshes under.
+pub async fn matview_sql_mode(db: &Session, name: &str) -> Result<String> {
+    Ok(match db.get(matview_mode_key(name)).await? {
+        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        None => crate::session::LEGACY_ROUTINE_SQL_MODE.to_string(),
+    })
+}
+
 /// Storage key for a materialized view's base-table dependencies + the write
 /// counters they had at the last refresh (used for auto-refresh on staleness).
 pub fn matdep_key(name: &str) -> Vec<u8> {

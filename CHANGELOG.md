@@ -27,7 +27,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `GROUP BY` in it keeps working after the upgrade. To move one to the new
   default, recreate it from a session with that mode.
 - The database file: a procedure's and a trigger's catalog record gains its
-  sql_mode at the end. Records already stored are read as before; a new
+  sql_mode at the end, and a materialized view's under a key of its own. Records already stored are read as before; a new
   record is still read by 1.13.34, which ignores the mode.
 
 ### Fixed
@@ -69,6 +69,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
   @@sql_mode` gave the default mode whatever the session's was). A
   parameter or local named like a variable (`sql_mode`) no longer replaces
   the name after `@@`.
+- **A materialized view refreshes under the `sql_mode` it was created
+  with**, on `REFRESH` and when read stale, whoever reads it; one stored
+  by 1.13.34 or older, under that version's default. Its query used to run
+  under the reading session's mode.
 - **`ANY_VALUE()`** is supported; it was 1235 `unknown function`.
 - **A grouped query's expression over a column the groups determine** has
   its value: `SELECT id, a + b FROM t GROUP BY id` gave NULL for `a + b`
