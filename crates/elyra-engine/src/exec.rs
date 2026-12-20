@@ -4,6 +4,7 @@
 //! Inserts are batched into one group-commit; scans stream.
 
 use crate::cexpr::CExpr;
+use crate::diag::{self, Level};
 use crate::session::Session;
 use crate::viewtype::ViewColumn;
 use elyra_core::{
@@ -694,8 +695,10 @@ fn pad_binary_row(row: &mut [Value], widths: &[(usize, usize)]) {
 /// How a column's declared length limits the strings stored in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StringLimit {
-    /// `CHAR(n)` / `VARCHAR(n)`: `n` characters.
+    /// `VARCHAR(n)`: `n` characters.
     Chars(usize),
+    /// `CHAR(n)`: `n` characters, its trailing spaces cut without a note.
+    PaddedChars(usize),
     /// `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`: bytes, cut at a character
     /// boundary.
     TextBytes(usize),
@@ -715,7 +718,8 @@ enum StringLimit {
 fn declared_string_limit(declaration: &catalog::ColumnDeclaration) -> Option<StringLimit> {
     let maximum = usize::try_from(declaration.character_maximum_length?).unwrap_or(usize::MAX);
     Some(match declaration.data_type.as_str() {
-        "char" | "varchar" => StringLimit::Chars(maximum),
+        "char" => StringLimit::PaddedChars(maximum),
+        "varchar" => StringLimit::Chars(maximum),
         "tinytext" | "mediumtext" | "longtext" => StringLimit::TextBytes(maximum),
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
             StringLimit::Bytes(maximum)
@@ -729,6 +733,10 @@ fn declared_string_limit(declaration: &catalog::ColumnDeclaration) -> Option<Str
 /// limit: 200 two-byte characters in a `TINYTEXT` keep 127 (254 bytes), as
 /// in MySQL.
 fn string_cut(limit: StringLimit, value: &Value) -> Option<usize> {
+    let limit = match limit {
+        StringLimit::PaddedChars(maximum) => StringLimit::Chars(maximum),
+        other => other,
+    };
     match (limit, value) {
         // No more bytes than the limit is no more characters, without
         // counting them: the common case of every write.
@@ -763,23 +771,49 @@ fn string_cut(limit: StringLimit, value: &Value) -> Option<usize> {
 /// 1265 -- and left whole otherwise, for the length check to refuse with
 /// 1406. A binary string's trailing spaces are data: `'abc '` is too long
 /// for a `BINARY(3)` in strict mode.
-fn fit_declared_string(limit: StringLimit, value: &mut Value, cut: bool) {
-    let Some(at) = string_cut(limit, value) else {
-        return;
-    };
+fn fit_declared_string(limit: StringLimit, value: &mut Value, cut: bool) -> Option<Level> {
+    let at = string_cut(limit, value)?;
     match value {
         Value::Text(text) if !matches!(limit, StringLimit::Bytes(_)) => {
-            if cut || text[at..].bytes().all(|byte| byte == b' ') {
+            let spaces = text[at..].bytes().all(|byte| byte == b' ');
+            if cut || spaces {
                 text.truncate(at);
+                return match (spaces, limit) {
+                    (true, StringLimit::PaddedChars(_)) => None,
+                    (true, _) => Some(Level::Note),
+                    (false, _) => Some(Level::Warning),
+                };
             }
+            None
         }
-        Value::Bytes(bytes) if cut => bytes.truncate(at),
+        Value::Bytes(bytes) if cut => {
+            bytes.truncate(at);
+            Some(Level::Warning)
+        }
         Value::Text(text) if cut => {
             let mut bytes = std::mem::take(text).into_bytes();
             bytes.truncate(at);
             *value = Value::Bytes(bytes);
+            Some(Level::Warning)
         }
-        _ => {}
+        _ => None,
+    }
+}
+
+/// [`fit_declared_string`] for a value bound for `column` in row
+/// `row_number` of a statement, raising what it cut as MySQL does: note
+/// 1265 for spaces, warning 1265 for anything else.
+fn fit_declared_string_noting(
+    limit: StringLimit,
+    value: &mut Value,
+    cut: bool,
+    column: &str,
+    row_number: usize,
+) {
+    if let Some(level) = fit_declared_string(limit, value, cut) {
+        diag::raise(level, 1265, || {
+            format!("Data truncated for column '{column}' at row {row_number}")
+        });
     }
 }
 
@@ -947,6 +981,7 @@ pub async fn create_table(
     // it hides a table of the same name (see `stored_table_ident`).
     if db.temp_table(&client_name).is_some() {
         if ct.if_not_exists {
+            diag::note(1050, || format!("Table '{client_name}' already exists"));
             return Ok(QueryResult::Affected(0));
         }
         return Err(Error::Catalog(
@@ -968,6 +1003,7 @@ async fn create_table_named(
 ) -> Result<QueryResult> {
     if catalog::exists(db, &name).await? {
         if ct.if_not_exists {
+            diag::note(1050, || format!("Table '{name}' already exists"));
             return Ok(QueryResult::Affected(0));
         }
         return Err(Error::Catalog(
@@ -1743,6 +1779,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("lower_case_table_names", "0".into()),
         ("max_allowed_packet", "67108864".into()),
         ("max_connections", "151".into()),
+        ("max_error_count", diag::DEFAULT_MAX_ERROR_COUNT.to_string()),
         ("net_buffer_length", "16384".into()),
         ("net_read_timeout", "30".into()),
         ("net_write_timeout", "60".into()),
@@ -1752,6 +1789,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
             "sql_mode",
             "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
         ),
+        ("sql_notes", "ON".into()),
         ("system_time_zone", "UTC".into()),
         ("time_zone", "SYSTEM".into()),
         ("transaction_isolation", "REPEATABLE-READ".into()),
@@ -1861,6 +1899,13 @@ pub fn show_variables(
                 "group_concat_max_len" => db.group_concat_max_len().to_string(),
                 "cte_max_recursion_depth" => db.cte_max_recursion_depth().to_string(),
                 "sql_mode" => db.sql_mode(),
+                "max_error_count" => db.diagnostics().max_error_count().to_string(),
+                "sql_notes" => if db.diagnostics().sql_notes() {
+                    "ON"
+                } else {
+                    "OFF"
+                }
+                .into(),
                 "transaction_isolation" | "tx_isolation" => db.transaction_isolation(),
                 _ => val,
             };
@@ -1979,14 +2024,6 @@ pub fn show_processlist(db: &Session) -> Result<QueryResult> {
             "Id", "User", "Host", "db", "Command", "Time", "State", "Info",
         ]),
         vec![row],
-    )))
-}
-
-/// `SHOW WARNINGS` / `SHOW ERRORS` — always empty (errors surface inline).
-pub fn show_warnings() -> Result<QueryResult> {
-    Ok(QueryResult::Rows(RowStream::literal(
-        text_schema(&["Level", "Code", "Message"]),
-        Vec::new(),
     )))
 }
 
@@ -4616,9 +4653,17 @@ async fn create_table_as(
             }
         }
         if let Some(declarations) = declarations.as_ref() {
-            for (value, declaration) in r.iter_mut().zip(declarations) {
+            for ((value, declaration), column) in
+                r.iter_mut().zip(declarations).zip(&def.schema.columns)
+            {
                 if let Some(limit) = declared_string_limit(declaration) {
-                    fit_declared_string(limit, value, !db.strict_sql_mode());
+                    fit_declared_string_noting(
+                        limit,
+                        value,
+                        !db.strict_sql_mode(),
+                        &column.name,
+                        row_number,
+                    );
                 }
                 if let Some(width) = binary_width(declaration) {
                     pad_binary(value, width);
@@ -5939,10 +5984,10 @@ async fn recoerce_column(
         .iter()
         .any(|index| index.unique && !index.vector && index.cols.contains(&i));
     let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
-    for (key, old_row) in all {
+    for (row_index, (key, old_row)) in all.into_iter().enumerate() {
         let mut coerced = coerce(old_row[i].clone(), &col.ty, &col.name)?;
         if let Some(limit) = limit {
-            fit_declared_string(limit, &mut coerced, cut);
+            fit_declared_string_noting(limit, &mut coerced, cut, &col.name, row_index + 1);
         }
         if let Some(width) = pad {
             pad_binary(&mut coerced, width);
@@ -6858,6 +6903,8 @@ pub async fn drop_foreign_key(db: &Session, table: &str, name: &str) -> Result<Q
 }
 
 pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Result<QueryResult> {
+    // In strict mode, without IGNORE, MySQL makes some warnings errors.
+    let _strict = diag::strict_write(db.strict_sql_mode() && !ins.ignore);
     let name = stored_table_ident(db, &ins.table_name)?;
     let def = catalog::load(db, &name).await?;
 
@@ -7132,7 +7179,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         let mut row = vec![Value::Null; def.schema.columns.len()];
         for (slot, v) in target.iter().zip(vals) {
             let col = &def.schema.columns[*slot];
-            row[*slot] = coerce_assigned(db, v, col, ignore)?;
+            row[*slot] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
         }
 
         if has_meta {
@@ -7186,7 +7233,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             apply_before_trigger(db, t, &def.schema, &mut row, None)?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(&def, &mut row, None);
+            leniency.fix(&def, &mut row, row_index + 1, &target_columns, None);
         }
         pad_binary_row(&mut row, &binary_widths);
 
@@ -7201,8 +7248,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             }
         }
         // INSERT IGNORE leaves out a row that breaks a CHECK constraint.
-        match check_row(&checks, &def, &mut row, None, row_index + 1, ignore) {
-            Err(Error::CheckViolated(_)) if ignore => continue,
+        let lenient = ignore || !db.strict_sql_mode();
+        match check_row(&checks, &def, &mut row, None, row_index + 1, lenient) {
+            Err(error @ Error::CheckViolated(_)) if ignore => {
+                ignored(&error);
+                continue;
+            }
             other => other?,
         }
 
@@ -7414,6 +7465,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 affected += replaced_row_count(&previous, &batch[pos].1);
             } else if !ignore {
                 return Err(duplicate_entry(&def, &row, &key));
+            } else {
+                ignored(&duplicate_entry(&def, &row, &key));
             }
             continue;
         }
@@ -7422,6 +7475,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         if let Some(old_enc) = existing.get(i).and_then(|o| o.as_ref()) {
             if !replace {
                 if ignore {
+                    ignored(&duplicate_entry(&def, &row, &key));
                     continue;
                 }
                 return Err(duplicate_entry(&def, &row, &key));
@@ -7883,13 +7937,13 @@ async fn resolve_upserts(
         let mut new = apply_dup(&old, &row)?;
         for (i, ge) in &generated {
             let v = predicate::eval_row(ge, &def.schema, &new)?;
-            new[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore)?;
+            new[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore, row_index + 1)?;
         }
         for t in &before_upd {
             apply_before_trigger(db, t, &def.schema, &mut new, Some(&old))?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(def, &mut new, Some(&old));
+            leniency.fix(def, &mut new, row_index + 1, &[], Some(&old));
         }
         pad_binary_row(&mut new, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
@@ -7897,8 +7951,12 @@ async fn resolve_upserts(
                 return Err(Error::NotNull(col.name.clone()));
             }
         }
-        match check_row(&checks, def, &mut new, Some(&old), row_index + 1, ignore) {
-            Err(Error::CheckViolated(_)) if ignore => continue,
+        let lenient = ignore || !db.strict_sql_mode();
+        match check_row(&checks, def, &mut new, Some(&old), row_index + 1, lenient) {
+            Err(error @ Error::CheckViolated(_)) if ignore => {
+                ignored(&error);
+                continue;
+            }
             other => other?,
         }
         let new_key = if def.has_pk() {
@@ -7925,6 +7983,7 @@ async fn resolve_upserts(
         state.load_owners(db, &taken_probes).await?;
         if let Some(probe) = taken.iter().find(|p| state.held(def, p)) {
             if ignore {
+                ignored(&duplicate_entry(def, &new, probe));
                 continue;
             }
             return Err(duplicate_entry(def, &new, probe));
@@ -8017,12 +8076,15 @@ async fn skip_unique_conflicts(
     let mut claimed = std::collections::HashSet::new();
     let mut kept = Vec::with_capacity(built.len());
     for (((key, row), row_probes), stored) in built.into_iter().zip(probes).zip(stored) {
-        let collides = stored.is_some()
-            || (def.has_pk() && keys.contains(&key))
-            || row_probes
+        let collision = if stored.is_some() || (def.has_pk() && keys.contains(&key)) {
+            Some(&key)
+        } else {
+            row_probes
                 .iter()
-                .any(|p| taken.contains(p) || claimed.contains(p));
-        if collides {
+                .find(|p| taken.contains(*p) || claimed.contains(*p))
+        };
+        if let Some(probe) = collision {
+            ignored(&duplicate_entry(def, &row, probe));
             continue;
         }
         if def.has_pk() {
@@ -8840,8 +8902,9 @@ fn check_fails(value: &Value) -> bool {
 ///
 /// `old` is the row an UPDATE replaces: MySQL validates an `ENUM` / `SET`
 /// value as it is assigned, so a column the statement leaves alone is not
-/// re-validated. `lenient` is an `IGNORE` statement, which stores `''` for a
-/// non-member instead of failing.
+/// re-validated. `lenient` is an `IGNORE` statement or one outside strict
+/// mode, which stores `''` for a non-member, with warning 1265, instead of
+/// failing.
 fn check_row(
     checks: &[RowCheck],
     def: &TableDef,
@@ -8860,7 +8923,15 @@ fn check_row(
             continue;
         }
         match &c.rule {
-            CheckRule::Member(i) if lenient => row[*i] = Value::Text(String::new()),
+            CheckRule::Member(i) if lenient => {
+                row[*i] = Value::Text(String::new());
+                diag::warning(1265, || {
+                    format!(
+                        "Data truncated for column '{}' at row {row_number}",
+                        def.schema.columns[*i].name
+                    )
+                });
+            }
             CheckRule::Member(i) => {
                 return Err(Error::DataTruncated(
                     def.schema.columns[*i].name.clone(),
@@ -16891,7 +16962,7 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
+    diag::spawn_blocking(work)
         .await
         .map_err(|error| Error::Storage(format!("DISTINCT {context} worker failed: {error}")))?
 }
@@ -18027,6 +18098,8 @@ pub async fn update(
     limit: Option<usize>,
     ignore: bool,
 ) -> Result<QueryResult> {
+    // In strict mode, without IGNORE, MySQL makes some warnings errors.
+    let _strict = diag::strict_write(db.strict_sql_mode() && !ignore);
     let hidden = hidden_source_qualifiers(std::slice::from_ref(table));
     let visible = validate_unique_relation_qualifiers(db, std::slice::from_ref(table))?;
     if let Some(selection) = selection {
@@ -18141,7 +18214,7 @@ pub async fn update(
         values.push((*idx, prepare_row_expr(db, vindex, expr, &quals).await?));
     }
     let mut changes = Vec::with_capacity(matches.len());
-    for (old_key, old_row) in matches {
+    for (row_index, (old_key, old_row)) in matches.into_iter().enumerate() {
         let mut new_row = old_row.clone();
         for (idx, value) in &values {
             // Assignment RHS may reference existing column values.
@@ -18157,7 +18230,7 @@ pub async fn update(
             };
             let v = predicate::eval_row(&expr, &def.schema, &old_row)?;
             let col = &def.schema.columns[*idx];
-            new_row[*idx] = coerce_assigned(db, v, col, ignore)?;
+            new_row[*idx] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
         }
         changes.push(RowUpdate {
             old_key,
@@ -18435,8 +18508,111 @@ async fn join_on_row_subqueries(
 /// Coerce an assigned value to its column. An `IGNORE` statement converts the
 /// way MySQL's non-strict mode does (an invalid date becomes the zero date,
 /// and so on) instead of failing.
-fn coerce_assigned(db: &Session, v: Value, col: &ColumnDef, ignore: bool) -> Result<Value> {
-    coerce_to_column(v, col, db.strict_sql_mode() && !ignore)
+fn coerce_assigned(
+    db: &Session,
+    v: Value,
+    col: &ColumnDef,
+    ignore: bool,
+    row_number: usize,
+) -> Result<Value> {
+    if db.strict_sql_mode() && !ignore {
+        return coerce_to_column(v, col, true);
+    }
+    // What strict mode refuses is stored as MySQL stores it without, with
+    // the error as a warning: `'abc'` in an INT is 0 with 1366.
+    match coerce_to_column(v.clone(), col, true) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            match error.mysql_code() {
+                // A date or time MySQL cannot read is cut to its zero value
+                // without strict mode: "Data truncated", not the 1292 strict
+                // mode refuses it with.
+                1292 if matches!(
+                    col.ty,
+                    ColumnType::Date | ColumnType::DateTime | ColumnType::Time
+                ) =>
+                {
+                    diag::warning(1265, || {
+                        format!(
+                            "Data truncated for column '{}' at row {row_number}",
+                            col.name
+                        )
+                    })
+                }
+                1366 if matches!(&v, Value::Text(_)) && is_numeric_column(&col.ty) => {
+                    if let Value::Text(text) = &v {
+                        numeric_text_warning(col, text, row_number);
+                    }
+                }
+                code @ (1264 | 1265 | 1292 | 1366) => {
+                    diag::warning(code, || column_condition_text(&error, row_number))
+                }
+                _ => {}
+            }
+            match (&v, &col.ty) {
+                // A string's leading number, as MySQL stores it: `'1.5y'` is 1.5.
+                (Value::Text(text), ColumnType::Float | ColumnType::Decimal(..)) => {
+                    coerce_to_column(v.clone(), col, false).or_else(|_| {
+                        let number = Value::Text(text.clone()).as_mysql_f64().unwrap_or(0.0);
+                        coerce_to_column(Value::Float(number), col, false)
+                    })
+                }
+                _ => coerce_to_column(v, col, false),
+            }
+        }
+    }
+}
+
+fn is_numeric_column(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::Int | ColumnType::UInt | ColumnType::Float | ColumnType::Decimal(..)
+    )
+}
+
+/// The warning MySQL raises for a string stored in a number column outside
+/// strict mode: 1265 when it starts with a number (`'12x'`), and for any
+/// string in a DOUBLE; 1366 when an integer or DECIMAL gets none (`'abc'`).
+fn numeric_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
+    let trimmed = text.trim_start();
+    let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    let unsigned = unsigned.strip_prefix('.').unwrap_or(unsigned);
+    let leading_number = unsigned.starts_with(|c: char| c.is_ascii_digit());
+    let kind = match col.ty {
+        ColumnType::Decimal(..) => "decimal",
+        _ => "integer",
+    };
+    if leading_number || matches!(col.ty, ColumnType::Float) {
+        diag::warning(1265, || {
+            format!(
+                "Data truncated for column '{}' at row {row_number}",
+                col.name
+            )
+        });
+    } else {
+        diag::warning(1366, || {
+            format!(
+                "Incorrect {kind} value: '{text}' for column '{}' at row {row_number}",
+                col.name
+            )
+        });
+    }
+}
+
+/// The text of a condition a value raised for a column, as MySQL words it:
+/// `Incorrect integer value: 'abc' for column 'a' at row 2`.
+fn column_condition_text(error: &Error, row_number: usize) -> String {
+    let mut text = match error {
+        Error::Type(text) | Error::OutOfRange(text) => text.clone(),
+        Error::DataTruncated(column, _) => {
+            format!("Data truncated for column '{column}' at row {row_number}")
+        }
+        other => crate::client_table_names(&other.to_string()).into_owned(),
+    };
+    if !text.contains(" at row ") {
+        text.push_str(&format!(" at row {row_number}"));
+    }
+    text
 }
 
 /// One row an UPDATE changes, with its assignments applied.
@@ -18537,13 +18713,13 @@ async fn stage_row_updates(
         for (i, ge) in &generated {
             let v = predicate::eval_row(ge, &def.schema, &new_row)?;
             let col = &def.schema.columns[*i];
-            new_row[*i] = coerce_assigned(db, v, col, ignore)?;
+            new_row[*i] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
         }
         for t in &before_upd {
             apply_before_trigger(db, t, &def.schema, &mut new_row, Some(&old_row))?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(def, &mut new_row, Some(&old_row));
+            leniency.fix(def, &mut new_row, row_index + 1, &[], Some(&old_row));
         }
         pad_binary_row(&mut new_row, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
@@ -18557,9 +18733,12 @@ async fn stage_row_updates(
             &mut new_row,
             Some(&old_row),
             row_index + 1,
-            ignore,
+            ignore || !db.strict_sql_mode(),
         ) {
-            Err(Error::CheckViolated(_)) if ignore => continue,
+            Err(error @ Error::CheckViolated(_)) if ignore => {
+                ignored(&error);
+                continue;
+            }
             other => other?,
         }
 
@@ -18750,6 +18929,7 @@ async fn unique_in_row_order(
             .find(|p| claimed.contains(*p) || (stored.contains(*p) && !released.contains(*p)));
         if let Some(probe) = collision {
             if skip {
+                ignored(&duplicate_entry(def, &row.new_row, probe));
                 written.push(false);
                 continue;
             }
@@ -18781,19 +18961,23 @@ struct Leniency {
 
 impl Leniency {
     /// The leniency of a write to `def`, or `None` when it has nothing to
-    /// do: not `IGNORE`, and no column has a declared string limit.
+    /// do: in strict mode, not `IGNORE`, and no column has a declared string
+    /// limit.
     async fn load(db: &Session, def: &TableDef, ignore: bool) -> Result<Option<Self>> {
         let strings = catalog::load_declarations(db, &def.name)
             .await?
             .map(|declarations| string_limits(&declarations))
             .unwrap_or_default();
-        if !ignore && strings.is_empty() {
+        let cut = ignore || !db.strict_sql_mode();
+        if !cut && strings.is_empty() {
             return Ok(None);
         }
         Ok(Some(Self {
             ignore,
-            cut: ignore || !db.strict_sql_mode(),
-            widths: if ignore {
+            cut,
+            // Outside strict mode too an integer out of its declared range is
+            // stored as its nearest bound, with warning 1264.
+            widths: if cut {
                 catalog::load_widths(db, &def.name).await?
             } else {
                 None
@@ -18802,33 +18986,43 @@ impl Leniency {
         }))
     }
 
-    /// Fit `row` to `def`. `old` is the stored row an UPDATE or upsert
-    /// changes: a value it left as it was is not touched, so a row stored
-    /// before its column's limit was enforced is not cut by a write to
-    /// another column.
-    fn fix(&self, def: &TableDef, row: &mut [Value], old: Option<&[Value]>) {
+    /// Fit row `row_number` of the statement to `def`, raising a condition
+    /// for each column it changes. MySQL raises them in the order the
+    /// statement names its columns (`order`, an INSERT's column list), then
+    /// the table's. `old` is the stored row an UPDATE or upsert changes: a
+    /// value it left as it was is not touched, so a row stored before its
+    /// column's limit was enforced is not cut by a write to another column.
+    fn fix(
+        &self,
+        def: &TableDef,
+        row: &mut [Value],
+        row_number: usize,
+        order: &[usize],
+        old: Option<&[Value]>,
+    ) {
         let kept = |i: usize, value: &Value| old.is_some_and(|old| old.get(i) == Some(value));
-        for &(i, limit) in &self.strings {
-            if let Some(value) = row.get_mut(i) {
-                if !kept(i, value) {
-                    fit_declared_string(limit, value, self.cut);
-                }
-            }
-        }
-        if !self.ignore {
-            return;
-        }
-        for (i, col) in def.schema.columns.iter().enumerate() {
+        let rest = (0..def.schema.columns.len()).filter(|i| !order.contains(i));
+        for i in order.iter().copied().chain(rest) {
+            let Some(col) = def.schema.columns.get(i) else {
+                continue;
+            };
             let Some(value) = row.get_mut(i) else {
                 continue;
             };
             if kept(i, value) {
                 continue;
             }
+            if let Some((_, limit)) = self.strings.iter().find(|(at, _)| *at == i) {
+                fit_declared_string_noting(*limit, value, self.cut, &col.name, row_number);
+            }
+            if !self.cut {
+                continue;
+            }
             if value.is_null() {
-                if !col.nullable {
+                if !col.nullable && self.ignore {
                     if let Some(implicit) = implicit_column_value(&col.ty) {
                         *value = implicit;
+                        diag::warning(1048, || format!("Column '{}' cannot be null", col.name));
                     }
                 }
                 continue;
@@ -18853,11 +19047,25 @@ impl Leniency {
                         } else {
                             Value::Int(clamped as i64)
                         };
+                        diag::warning(1264, || {
+                            format!(
+                                "Out of range value for column '{}' at row {row_number}",
+                                col.name
+                            )
+                        });
                     }
                 }
             }
         }
     }
+}
+
+/// An error `IGNORE` made a warning: the row it was raised for is left out
+/// (or as it was), and the statement goes on, as in MySQL.
+fn ignored(error: &Error) {
+    diag::warning(error.mysql_code(), || {
+        crate::client_table_names(&error.to_string()).into_owned()
+    });
 }
 
 /// The implicit default MySQL stores for NULL in a NOT NULL column when the
@@ -19539,7 +19747,7 @@ async fn multi_update(
                     };
                     let v = predicate::eval_row(&expr, &schema, &joined)?;
                     let col = &info.def.schema.columns[s.col];
-                    new_base[s.col] = coerce_assigned(db, v, col, ignore)?;
+                    new_base[s.col] = coerce_assigned(db, v, col, ignore, 1)?;
                 }
             }
             target.changes.push(RowUpdate {
@@ -27289,7 +27497,7 @@ async fn olap_aggregate(
                     // Each worker observes the deadline itself: aborting only the
                     // awaiting task would leave these threads burning a core each.
                     let mut check = db.cancel_check();
-                    handles.push(tokio::task::spawn_blocking(move || -> Result<u64> {
+                    handles.push(diag::spawn_blocking(move || -> Result<u64> {
                         // May start after the deadline (the pool queues workers):
                         // check before touching any data.
                         check.tick_now()?;
@@ -27519,7 +27727,7 @@ async fn scan_columnar_scalar(
                 let snap = snap.clone();
                 let specs = specs.to_vec();
                 let mut check = db.cancel_check();
-                handles.push(tokio::task::spawn_blocking(move || -> Result<_> {
+                handles.push(diag::spawn_blocking(move || -> Result<_> {
                     check.tick_now()?;
                     let mut st = ColAgg::new(&specs, ncols);
                     snap.scan_range_each(&start, &end, |_k, v| {
@@ -27797,7 +28005,7 @@ async fn scan_columnar_group(
                 let needed = needed.clone();
                 let cf = cfilter.clone();
                 let mut check = db.cancel_check();
-                handles.push(tokio::task::spawn_blocking(move || -> Result<_> {
+                handles.push(diag::spawn_blocking(move || -> Result<_> {
                     check.tick_now()?;
                     let mut st = ColGroup::new(group_col, &specs, ncols, needed, cf);
                     snap.scan_range_each(&start, &end, |_k, v| {
@@ -28168,7 +28376,7 @@ async fn scan_aggregate_fast(
                 );
                 let mut agg0 = plan.new_aggregator();
                 let mut check = db.cancel_check();
-                handles.push(tokio::task::spawn_blocking(move || -> Result<_> {
+                handles.push(diag::spawn_blocking(move || -> Result<_> {
                     check.tick_now()?;
                     snap.scan_range_each(&start, &end, |k, v| {
                         check.tick()?;
@@ -28510,7 +28718,7 @@ async fn pinned_scan_batch(
             };
             let end = prefix_successor(prefix);
             let s = s.clone();
-            tokio::task::spawn_blocking(move || s.scan_range(&start, Some(&end), limit))
+            diag::spawn_blocking(move || s.scan_range(&start, Some(&end), limit))
                 .await
                 .map_err(|e| Error::Analytics(format!("scan task failed: {e}")))?
         }
@@ -28980,36 +29188,32 @@ async fn parallel_aggregate(
         let arg_exprs = plan.arg_exprs().to_vec();
         let needed = needed.clone();
         let mut check = db.cancel_check();
-        handles.push(tokio::task::spawn_blocking(
-            move || -> Result<GroupAggregator> {
-                check.tick_now()?;
-                for b in &blobs {
-                    check.tick()?;
-                    let row: Vec<Value> = match &needed {
-                        Some(mask) => rowdec::decode_projected(b, ncols, mask)?,
-                        None => {
-                            bincode::deserialize(b).map_err(|e| Error::Storage(e.to_string()))?
+        handles.push(diag::spawn_blocking(move || -> Result<GroupAggregator> {
+            check.tick_now()?;
+            for b in &blobs {
+                check.tick()?;
+                let row: Vec<Value> = match &needed {
+                    Some(mask) => rowdec::decode_projected(b, ncols, mask)?,
+                    None => bincode::deserialize(b).map_err(|e| Error::Storage(e.to_string()))?,
+                };
+                let keep = match &f {
+                    Some(e) => predicate::matches(e, &sch, &row)?,
+                    None => true,
+                };
+                if keep {
+                    if arg_exprs.is_empty() {
+                        worker.feed(&row);
+                    } else {
+                        let mut r = row.clone();
+                        for e in &arg_exprs {
+                            r.push(predicate::eval_row(e, &sch, &row)?);
                         }
-                    };
-                    let keep = match &f {
-                        Some(e) => predicate::matches(e, &sch, &row)?,
-                        None => true,
-                    };
-                    if keep {
-                        if arg_exprs.is_empty() {
-                            worker.feed(&row);
-                        } else {
-                            let mut r = row.clone();
-                            for e in &arg_exprs {
-                                r.push(predicate::eval_row(e, &sch, &row)?);
-                            }
-                            worker.feed(&r);
-                        }
+                        worker.feed(&r);
                     }
                 }
-                Ok(worker)
-            },
-        ));
+            }
+            Ok(worker)
+        }));
 
         if handles.len() >= workers || last {
             for h in handles.drain(..) {

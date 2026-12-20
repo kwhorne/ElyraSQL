@@ -16866,7 +16866,7 @@ async fn ok_packets_carry_mysqls_info() {
         (
             "INSERT IGNORE INTO oi VALUES (1, 0, 1), (6, 0, 6), (7, 0, 2)",
             1,
-            "Records: 3  Duplicates: 2  Warnings: 0",
+            "Records: 3  Duplicates: 2  Warnings: 2",
         ),
         (
             "REPLACE INTO oi VALUES (6, 1, 6), (8, 1, 8), (9, 1, 3)",

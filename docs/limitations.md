@@ -116,15 +116,25 @@ judge fit before deploying.
   that breaks a key, a foreign key or a `CHECK` is skipped, and a value its
   column cannot hold is stored as the nearest one it can (the implicit default
   for NULL in a NOT NULL column, the bound of an integer range, a truncated
-  string, `''` for an unknown `ENUM` member). `SHOW WARNINGS` is always empty,
-  so the warnings MySQL lists for those rows are not reported, and the
-  `Warnings:` count in a statement's info text (`Records: 3  Duplicates: 2
-  Warnings: 0`) is always 0. The same holds outside strict mode, where a
-  string too long for its column is cut without MySQL's warning 1265, and
-  for a date function out of range (`DATE_ADD('9999-12-31', INTERVAL 1
-  DAY)`), which is NULL without MySQL's warning 1441; in strict mode MySQL
-  refuses such a value in an INSERT or UPDATE with 1441, and ElyraSQL stores
-  NULL.
+  string, `''` for an unknown `ENUM` member), each with MySQL's warning
+  (1062, 1264, 1048, 3819, 1265). A row a foreign key refuses is
+  skipped without MySQL's warning 1452, and the warnings of one row come in
+  the order ElyraSQL checks them (values, then widths and lengths, then
+  CHECKs), where MySQL raises them column by column.
+- Warnings (since 1.13.34; see [MySQL compatibility](mysql-compatibility.md#warnings))
+  are raised where ElyraSQL already did what MySQL warns about, but not
+  everywhere MySQL raises one. Not yet: 1292 for a string compared with a
+  number (`'abc' = 0`) or cast (`CAST('2024x' AS SIGNED)`), 1411 from
+  `STR_TO_DATE`, 1292 from `DATE('2024-13-01')`, note 1265 for a datetime's
+  time cut off by a DATE column, 1264 for a DATE or TIME out of range
+  outside strict mode (ElyraSQL raises 1265 there), 1048 for NULL in a NOT
+  NULL column of a multi-row INSERT outside strict mode (ElyraSQL refuses the
+  statement, as MySQL refuses a single row), the warnings of a DECIMAL value
+  rounded or clamped, 3135 when `sql_mode` is set to strict mode without
+  `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` and `ERROR_FOR_DIVISION_BY_ZERO`, and
+  1007/1305/1360 for `CREATE DATABASE IF NOT EXISTS` and `DROP
+  PROCEDURE|FUNCTION|TRIGGER IF EXISTS`. An UPDATE's warnings name the row
+  by its place among the rows it matched; MySQL counts the rows it read.
 - An ALTER TABLE that MySQL runs by copying the table (a column's type
   changed, such as `INT` to `BIGINT`) reports its rows there as affected and
   in `Records:`; ElyraSQL reports 0 for every ALTER TABLE.

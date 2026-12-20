@@ -5,8 +5,8 @@
 //! Outside strict mode (and with `IGNORE`) MySQL stores the leading part of
 //! a string too long, with warning 1265; in strict mode it refuses it with
 //! 1406, except that the part cut off a character string may be spaces,
-//! which is cut in every mode. ElyraSQL records no warnings, so only the
-//! values and errors are checked here.
+//! which is cut in every mode. The values and errors are checked here, the
+//! warnings in `warnings_tests`.
 
 use super::{Engine, Privilege, QueryResult};
 

@@ -104,13 +104,22 @@ impl<'a, W: AsyncWrite + Unpin + 'a> StatementMetaWriter<'a, W> {
 
 enum Finalizer {
     Ok(OkResponse),
-    Eof(StatusFlags),
+    /// The status flags and the warning count.
+    Eof(StatusFlags, u16),
 }
 
 fn add_status_flags(finalizer: &mut Finalizer, status_flags: StatusFlags) {
     match finalizer {
         Finalizer::Ok(response) => response.status_flags |= status_flags,
-        Finalizer::Eof(response_flags) => *response_flags |= status_flags,
+        Finalizer::Eof(response_flags, _) => *response_flags |= status_flags,
+    }
+}
+
+/// Put the statement's warning count in the packet that ends its result set.
+fn set_warnings(finalizer: &mut Finalizer, count: u16) {
+    match finalizer {
+        Finalizer::Ok(response) => response.warnings = count,
+        Finalizer::Eof(_, warnings) => *warnings = count,
     }
 }
 
@@ -162,9 +171,9 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
                 ok_packet.status_flags |= status;
                 writers::write_ok_packet(self.writer, self.client_capabilities, ok_packet).await
             }
-            Some(Finalizer::Eof(mut response_flags)) => {
+            Some(Finalizer::Eof(mut response_flags, warnings)) => {
                 response_flags |= status;
-                writers::write_eof_packet(self.writer, response_flags).await
+                writers::write_eof_packet(self.writer, response_flags, warnings).await
             }
         }
     }
@@ -454,7 +463,8 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
                 self.result.as_mut().unwrap().last_end = Some(Finalizer::Ok(resp));
             } else {
                 // we wrote out at least one row
-                self.result.as_mut().unwrap().last_end = Some(Finalizer::Eof(StatusFlags::empty()));
+                self.result.as_mut().unwrap().last_end =
+                    Some(Finalizer::Eof(StatusFlags::empty(), 0));
             }
         }
 
@@ -464,6 +474,36 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
     /// Indicate to the client that no more rows are coming.
     pub async fn finish(self) -> io::Result<()> {
         self.finish_with_info("").await
+    }
+
+    /// Finish the result set with connection status flags and the
+    /// statement's warning count on its terminating EOF/OK packet.
+    pub async fn finish_with_status_warnings(
+        mut self,
+        status_flags: StatusFlags,
+        warnings: u16,
+    ) -> io::Result<()> {
+        self.finish_inner("", true).await?;
+        if let Some(finalizer) = self.result.as_mut().unwrap().last_end.as_mut() {
+            add_status_flags(finalizer, status_flags);
+            set_warnings(finalizer, warnings);
+        }
+        self.result.take().unwrap().no_more_results().await
+    }
+
+    /// [`finish_with_status_warnings`](Self::finish_with_status_warnings),
+    /// leaving the writer open for another resultset.
+    pub async fn finish_one_with_status_warnings(
+        mut self,
+        status_flags: StatusFlags,
+        warnings: u16,
+    ) -> io::Result<QueryResultWriter<'a, W>> {
+        self.finish_inner("", true).await?;
+        if let Some(finalizer) = self.result.as_mut().unwrap().last_end.as_mut() {
+            add_status_flags(finalizer, status_flags);
+            set_warnings(finalizer, warnings);
+        }
+        Ok(self.result.take().unwrap())
     }
 
     /// Finish the result set with connection status flags on its terminating
@@ -534,15 +574,17 @@ mod status_tests {
     fn result_finalizers_preserve_connection_status() {
         let status = StatusFlags::SERVER_STATUS_IN_TRANS;
 
-        let mut eof = Finalizer::Eof(StatusFlags::empty());
+        let mut eof = Finalizer::Eof(StatusFlags::empty(), 0);
         add_status_flags(&mut eof, status);
         assert!(matches!(
             eof,
-            Finalizer::Eof(flags) if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
+            Finalizer::Eof(flags, _) if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
         ));
 
         let mut ok = Finalizer::Ok(OkResponse::default());
         add_status_flags(&mut ok, status);
+        set_warnings(&mut ok, 3);
+        assert!(matches!(&ok, Finalizer::Ok(response) if response.warnings == 3));
         assert!(matches!(
             ok,
             Finalizer::Ok(response)

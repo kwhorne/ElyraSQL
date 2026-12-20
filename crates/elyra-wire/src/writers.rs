@@ -25,8 +25,10 @@ use crate::{Column, ErrorKind, OkResponse};
 pub(crate) async fn write_eof_packet<W: AsyncWrite + Unpin>(
     w: &mut PacketWriter<W>,
     s: StatusFlags,
+    warnings: u16,
 ) -> io::Result<()> {
-    w.write_all(&[0xFE, 0x00, 0x00])?;
+    w.write_u8(0xFE)?;
+    w.write_u16::<LittleEndian>(warnings)?;
     w.write_u16::<LittleEndian>(s.bits())?;
     w.end_packet().await
 }
@@ -46,7 +48,7 @@ pub(crate) async fn write_eof_reply<W: AsyncWrite + Unpin>(
         w.write_all(&[0x00, 0x00])?; // no warnings
         w.end_packet().await
     } else {
-        write_eof_packet(w, s).await
+        write_eof_packet(w, s, 0).await
     }
 }
 
@@ -60,7 +62,7 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
     w.write_lenenc_int(ok_packet.last_insert_id)?;
     if client_capabilities.contains(CapabilityFlags::CLIENT_PROTOCOL_41) {
         w.write_u16::<LittleEndian>(ok_packet.status_flags.bits())?;
-        w.write_all(&[0x00, 0x00])?; // no warnings
+        w.write_u16::<LittleEndian>(ok_packet.warnings)?;
     } else if client_capabilities.contains(CapabilityFlags::CLIENT_TRANSACTIONS) {
         w.write_u16::<LittleEndian>(ok_packet.status_flags.bits())?;
     }
@@ -166,7 +168,7 @@ where
     }
 
     if !client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
-        write_eof_packet(w, StatusFlags::empty()).await
+        write_eof_packet(w, StatusFlags::empty(), 0).await
     } else {
         Ok(())
     }

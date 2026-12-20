@@ -15,6 +15,7 @@ mod colcache;
 pub mod collmig;
 mod cpred;
 mod definer;
+pub mod diag;
 mod dialect;
 pub mod embedix;
 mod eval;
@@ -424,8 +425,27 @@ impl Engine {
             }
         };
         for stmt in stmts {
+            // Each statement of the body starts the CALL's diagnostics area
+            // afresh, as in MySQL: the CALL ends with its last statement's
+            // conditions. Control flow and a diagnostic statement do not.
+            let clears = match stmt {
+                ProcStmt::Sql(sql) => !diag::is_diagnostic_statement(sql),
+                ProcStmt::Declare { .. }
+                | ProcStmt::Set { .. }
+                | ProcStmt::OpenCursor(_)
+                | ProcStmt::Fetch { .. } => true,
+                _ => false,
+            };
+            if clears {
+                if let Some(diagnostics) = diag::current() {
+                    diagnostics.clear();
+                }
+            }
             match stmt {
                 ProcStmt::Declare { name, default } => {
+                    // A local variable is stored as a column is: in strict
+                    // mode, what would be a warning is an error (1441, 1365).
+                    let _strict = diag::strict_write(sess.strict_sql_mode());
                     let v = match default {
                         Some(e) => exec::eval_scalar_as(sess, &subst_proc(e, env, sess))?,
                         None => Value::Null,
@@ -433,6 +453,8 @@ impl Engine {
                     env.insert(name.to_ascii_lowercase(), v);
                 }
                 ProcStmt::Set { name, expr } => {
+                    let local = !name.starts_with('@');
+                    let _strict = diag::strict_write(local && sess.strict_sql_mode());
                     let v = exec::eval_scalar_as(sess, &subst_proc(expr, env, sess))?;
                     // A `@user` variable belongs to the session and outlives the
                     // CALL (as in MySQL); a bare name is a procedure local. `@@`
@@ -1426,6 +1448,64 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
+        // Boxed: the statement's future is large, and nested statements
+        // (triggers, procedures) recurse through here.
+        self.statement(
+            sql,
+            sess,
+            Box::pin(self.execute_as_body(sql, privilege, user, sess)),
+        )
+        .await
+    }
+
+    /// Run `body`, the statement `sql`, as MySQL runs a statement against its
+    /// diagnostics area (see `crate::diag`): a statement from the client
+    /// clears it as it starts (unless it reads it: `SHOW WARNINGS`), raises
+    /// its conditions into it as it runs -- its result set's rows too, read
+    /// after it returns -- and ends it with its error if it fails. A
+    /// statement run from inside another (a trigger's, a procedure's) leaves
+    /// that to the outer one.
+    async fn statement<F>(&self, sql: &str, sess: &Session, body: F) -> Result<Vec<QueryResult>>
+    where
+        F: std::future::Future<Output = Result<Vec<QueryResult>>>,
+    {
+        if let Some(statement) = diag::parse_diagnostic_statement(sql) {
+            if !diag::in_scope() {
+                sess.diagnostics().begin(true);
+            }
+            return Ok(vec![show_diagnostics(sess.diagnostics(), statement)]);
+        }
+        if diag::in_scope() {
+            return body.await;
+        }
+        let diagnostics = sess.diagnostics().clone();
+        diagnostics.begin(false);
+        let mut result = diag::scope(diagnostics.clone(), body).await;
+        match &mut result {
+            Err(error) => diagnostics.push_error(error),
+            Ok(results) => {
+                for result in results.iter_mut() {
+                    match result {
+                        QueryResult::Rows(rows) => rows.set_diagnostics(diagnostics.clone()),
+                        QueryResult::Insert { info, .. }
+                        | QueryResult::AffectedInfo { info, .. } => {
+                            count_warnings(info, diagnostics.warning_count())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn execute_as_body(
+        &self,
+        sql: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Vec<QueryResult>> {
         // Apply the query timeout for the duration of this statement. Held as a
         // guard so every exit path clears it, and nesting-aware so a trigger or
         // procedure body inherits the outer deadline instead of resetting it.
@@ -2376,8 +2456,11 @@ impl Engine {
             }
             return Ok(out);
         }
-        if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
-            return res;
+        // `SHOW WARNINGS` reads the area a planned statement would clear.
+        if !diag::is_diagnostic_statement(sql) {
+            if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
+                return res;
+            }
         }
         self.execute_as(sql, privilege, user, sess).await
     }
@@ -2533,35 +2616,46 @@ impl Engine {
         for literal in literals {
             values.push(literal_expr(literal.as_ref())?);
         }
-        let _cancel = CancelGuard::new(sess);
-        if let Some(why) = self.db.fence() {
-            return Some(Err(Error::Storage(why)));
-        }
-        if plan.writes && sess.read_only_now() {
-            return Some(Err(Error::ReadOnlyTransaction));
-        }
-        let Frontend {
-            mut statements,
-            update_modifiers,
-            dml_limit,
-        } = plan.frontend.clone();
-        let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
-            if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) = e {
-                if let Some(k) = p.strip_prefix('?').and_then(|n| n.parse::<usize>().ok()) {
-                    *e = values[k - 1].clone();
-                }
-            }
-            std::ops::ControlFlow::<()>::Continue(())
-        });
         Some(
-            self.run_statements(
-                statements,
-                privilege,
-                user,
+            self.statement(
+                "",
                 sess,
-                update_modifiers,
-                dml_limit,
-                plan.columns_checked.as_deref(),
+                Box::pin(async {
+                    let _cancel = CancelGuard::new(sess);
+                    if let Some(why) = self.db.fence() {
+                        return Err(Error::Storage(why));
+                    }
+                    if plan.writes && sess.read_only_now() {
+                        return Err(Error::ReadOnlyTransaction);
+                    }
+                    let Frontend {
+                        mut statements,
+                        update_modifiers,
+                        dml_limit,
+                    } = plan.frontend.clone();
+                    let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
+                        if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) =
+                            e
+                        {
+                            if let Some(k) =
+                                p.strip_prefix('?').and_then(|n| n.parse::<usize>().ok())
+                            {
+                                *e = values[k - 1].clone();
+                            }
+                        }
+                        std::ops::ControlFlow::<()>::Continue(())
+                    });
+                    self.run_statements(
+                        statements,
+                        privilege,
+                        user,
+                        sess,
+                        update_modifiers,
+                        dml_limit,
+                        plan.columns_checked.as_deref(),
+                    )
+                    .await
+                }),
             )
             .await,
         )
@@ -3277,8 +3371,13 @@ impl Engine {
                         None => targets.push((client.clone(), client, false)),
                     }
                 }
-                if !if_exists && !missing.is_empty() {
-                    let database = sess.database();
+                let database = sess.database();
+                if if_exists {
+                    // A note for each, as MySQL raises them.
+                    for table in &missing {
+                        diag::note(1051, || format!("Unknown table '{database}.{table}'"));
+                    }
+                } else if !missing.is_empty() {
                     return Err(Error::BadTable(
                         missing
                             .iter()
@@ -3307,14 +3406,16 @@ impl Engine {
                     .iter()
                     .map(|name| exec::stored_table_ident(sess, name))
                     .collect::<Result<Vec<_>>>()?;
-                if !if_exists {
-                    for name in &view_names {
-                        if catalog::load_view(sess, name).await?.is_none() {
+                for name in &view_names {
+                    if catalog::load_view(sess, name).await?.is_none() {
+                        if !if_exists {
                             return Err(Error::Catalog(
                                 CatalogError::Missing,
                                 format!("no such view: {name}"),
                             ));
                         }
+                        let database = sess.database();
+                        diag::note(1051, || format!("Unknown table '{database}.{name}'"));
                     }
                 }
                 for name in view_names {
@@ -3484,7 +3585,15 @@ impl Engine {
                     .collect::<Vec<_>>()
                     .join(" ");
                 match kw.as_str() {
-                    "warnings" | "errors" => exec::show_warnings(),
+                    "warnings" | "errors" => Ok(show_diagnostics(
+                        sess.diagnostics(),
+                        diag::DiagnosticStatement {
+                            count: false,
+                            errors: kw == "errors",
+                            offset: 0,
+                            limit: None,
+                        },
+                    )),
                     _ if kw.starts_with("table status") => {
                         exec::show_table_status(sess, None).await
                     }
@@ -3529,9 +3638,15 @@ impl Engine {
                     Value::Text(crate::session::DEFAULT_SQL_MODE.into())
                 }
                 None if is_default_keyword(&expr)
-                    && matches!(name.as_str(), "autocommit" | "foreign_key_checks") =>
+                    && matches!(
+                        name.as_str(),
+                        "autocommit" | "foreign_key_checks" | "sql_notes"
+                    ) =>
                 {
                     Value::Text("ON".into())
+                }
+                None if is_default_keyword(&expr) && name == "max_error_count" => {
+                    Value::Int(crate::diag::DEFAULT_MAX_ERROR_COUNT as i64)
                 }
                 None => set_expression_value(&expr)?,
             };
@@ -3558,11 +3673,18 @@ impl Engine {
                     sess.set_session_read_only(session_bool(&value, "transaction_read_only")?)
                 }
                 "time_zone" => sess.set_time_zone(&session_text(value, "time_zone")?)?,
+                // MySQL's range, 0 to 65,535.
+                "max_error_count" => sess
+                    .diagnostics()
+                    .set_max_error_count(session_usize(&value, "max_error_count")?.min(65_535)),
+                "sql_notes" => sess
+                    .diagnostics()
+                    .set_sql_notes(session_bool(&value, "sql_notes")?),
                 // The connection's character sets, as `SET NAMES` sets them:
                 // accepted, and the server goes on speaking utf8mb4, which is
-                // what `@@character_set_client` and the rest report. `sql_notes`
-                // (there are no notes to suppress) and `unique_checks` (keys are
-                // always checked) are accepted the same way. mysqldump saves,
+                // what `@@character_set_client` and the rest report.
+                // `unique_checks` (keys are always checked) is accepted the
+                // same way. mysqldump saves,
                 // sets and restores all of them around every table and view.
                 // `information_schema_stats_expiry` is how long MySQL may serve
                 // cached table statistics; ElyraSQL computes them on every
@@ -3577,7 +3699,6 @@ impl Engine {
                 | "information_schema_stats_expiry"
                 | "net_read_timeout"
                 | "net_write_timeout"
-                | "sql_notes"
                 | "unique_checks" => {}
                 // `SHOW CREATE` always quotes names, which is what 1 asks for;
                 // mysqldump sets it before every table.
@@ -3626,6 +3747,52 @@ impl Engine {
             )),
             _ => None,
         }
+    }
+}
+
+/// The result of a diagnostic statement (see `crate::diag`): the conditions
+/// of the last statement, or their count, as MySQL lists them.
+fn show_diagnostics(
+    diagnostics: &diag::Diagnostics,
+    statement: diag::DiagnosticStatement,
+) -> QueryResult {
+    if statement.count {
+        let (name, count) = if statement.errors {
+            ("@@session.error_count", diagnostics.error_count())
+        } else {
+            ("@@session.warning_count", diagnostics.warning_count())
+        };
+        return QueryResult::scalar(name, ColumnType::UInt, Value::UInt(count));
+    }
+    let rows: Vec<Vec<Value>> = diagnostics
+        .conditions()
+        .into_iter()
+        .filter(|condition| !statement.errors || condition.level == diag::Level::Error)
+        .skip(statement.offset)
+        .take(statement.limit.unwrap_or(usize::MAX))
+        .map(|condition| {
+            vec![
+                Value::Text(condition.level.name().into()),
+                Value::UInt(u64::from(condition.code)),
+                Value::Text(condition.message),
+            ]
+        })
+        .collect();
+    let schema = Schema::new(vec![
+        elyra_core::ColumnDef::new("Level", ColumnType::Text, false),
+        elyra_core::ColumnDef::new("Code", ColumnType::UInt, false),
+        elyra_core::ColumnDef::new("Message", ColumnType::Text, false),
+    ]);
+    QueryResult::Rows(RowStream::literal(schema, rows))
+}
+
+/// Put the statement's warning count in its info text, which the statement
+/// wrote before its rows' warnings were all counted: `Records: 2
+/// Duplicates: 0  Warnings: 1`.
+fn count_warnings(info: &mut String, warnings: u64) {
+    if let Some(at) = info.rfind("Warnings: ") {
+        info.truncate(at + "Warnings: ".len());
+        info.push_str(&warnings.to_string());
     }
 }
 
@@ -12238,6 +12405,8 @@ mod prepared_plan_tests;
 
 #[cfg(test)]
 mod truncation_tests;
+#[cfg(test)]
+mod warnings_tests;
 
 #[cfg(test)]
 mod upsert_tests {

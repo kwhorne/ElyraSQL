@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use elyra_engine::diag::Diagnostics;
 use elyra_engine::sqlprepare::{max_prepared_stmts, StmtPermit};
 use elyra_engine::{Engine, QueryResult, Session};
 use elyra_wire::{
@@ -365,7 +366,10 @@ impl ElyraShim {
                 ))]
             });
             let outcomes = match observed {
-                Some(outcomes) => Ok(outcomes),
+                Some(outcomes) => {
+                    self.session.diagnostics().begin(false);
+                    Ok(outcomes)
+                }
                 None => self.run_text(statement, found_rows).await,
             };
             let outcomes = match outcomes {
@@ -377,10 +381,14 @@ impl ElyraShim {
                 }
             };
             let status = session_status(&self.session);
+            let diagnostics = self.session.diagnostics().clone();
             if i + 1 == statements.len() {
-                return write_outcomes(outcomes, writer, status, is_call(statement)).await;
+                return write_outcomes(outcomes, writer, status, &diagnostics, is_call(statement))
+                    .await;
             }
-            match write_more_outcomes(outcomes, writer, status, is_call(statement)).await? {
+            match write_more_outcomes(outcomes, writer, status, &diagnostics, is_call(statement))
+                .await?
+            {
                 Some(next) => writer = next,
                 None => return Ok(()),
             }
@@ -879,6 +887,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                     outcomes,
                     results,
                     session_status(&self.session),
+                    self.session.diagnostics(),
                     is_call(&sql),
                 )
                 .await
@@ -999,6 +1008,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             return self.on_statements(&statements, results).await;
         }
         if let Some((cols, rows)) = self.observ_result(query).await {
+            self.session.diagnostics().begin(false);
             return write_string_rows(results, &cols, rows, session_status(&self.session)).await;
         }
         let res = self.run_text(query, results.client_found_rows()).await;
@@ -1008,6 +1018,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                     outcomes,
                     results,
                     session_status(&self.session),
+                    self.session.diagnostics(),
                     is_call(query),
                 )
                 .await
@@ -1129,35 +1140,58 @@ fn is_call(sql: &str) -> bool {
         && sql[4..].starts_with(|c: char| c.is_whitespace() || c == '`')
 }
 
+/// The warning count of the packet that ends a statement's result: every
+/// condition it raised (see `elyra_engine::diag`), as MySQL counts them.
+fn warning_count(diagnostics: &Diagnostics) -> u16 {
+    diagnostics.packet_warning_count()
+}
+
+/// Drain `stream` onto `rw`; an engine error mid-stream is the statement's
+/// error, in its diagnostics area as on the wire.
+async fn stream_rows_noting<W: AsyncWrite + Send + Unpin>(
+    rw: &mut elyra_wire::RowWriter<'_, W>,
+    stream: &mut elyra_engine::RowStream,
+    diagnostics: &Diagnostics,
+) -> Result<Option<elyra_core::Error>, std::io::Error> {
+    let error = stream_rows(rw, stream).await?;
+    if let Some(e) = &error {
+        diagnostics.push_error(e);
+    }
+    Ok(error)
+}
+
 async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
     mut outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'_, W>,
     status: StatusFlags,
+    diagnostics: &Diagnostics,
     call: bool,
 ) -> Result<(), std::io::Error> {
     // Report an open transaction in the OK status flags so clients can track
     // transaction state correctly.
     let status_flags = status;
     if call && outcomes.len() > 1 {
-        return write_call_outcomes(outcomes, results, status_flags).await;
+        return write_call_outcomes(outcomes, results, status_flags, diagnostics).await;
     }
     // Any other statement returns a single result.
     match outcomes.drain(..).next() {
         Some(QueryResult::Rows(mut stream)) => {
             let cols = columns_of(&stream);
             let mut rw = results.start(&cols).await?;
-            if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
+            if let Some(e) = stream_rows_noting(&mut rw, &mut stream, diagnostics).await? {
                 // Mid-stream engine error: surface it and stop.
                 let msg = client_error_text(&e).into_bytes();
                 return rw.finish_error(elyra_kind(&e), &msg).await;
             }
-            rw.finish_with_status(status_flags).await
+            rw.finish_with_status_warnings(status_flags, warning_count(diagnostics))
+                .await
         }
         Some(QueryResult::Affected(n)) => {
             results
                 .completed(OkResponse {
                     affected_rows: n,
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     ..Default::default()
                 })
                 .await
@@ -1172,6 +1206,7 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
                     affected_rows,
                     last_insert_id,
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     info,
                     ..Default::default()
                 })
@@ -1185,6 +1220,7 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
                 .completed(OkResponse {
                     affected_rows,
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     info,
                     ..Default::default()
                 })
@@ -1194,6 +1230,7 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
             results
                 .completed(OkResponse {
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     ..Default::default()
                 })
                 .await
@@ -1209,6 +1246,7 @@ async fn write_more_outcomes<'a, W: AsyncWrite + Send + Unpin>(
     outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'a, W>,
     status: StatusFlags,
+    diagnostics: &Diagnostics,
     call: bool,
 ) -> Result<Option<QueryResultWriter<'a, W>>, std::io::Error> {
     let status_flags = status;
@@ -1221,23 +1259,26 @@ async fn write_more_outcomes<'a, W: AsyncWrite + Send + Unpin>(
     let mut writer = results;
     if outcomes.is_empty() {
         return Ok(Some(
-            writer.complete_one(ok_response(None, status_flags)).await?,
+            writer
+                .complete_one(ok_response(None, status_flags, diagnostics))
+                .await?,
         ));
     }
     for outcome in outcomes {
         writer = match outcome {
             QueryResult::Rows(mut stream) => {
                 let mut rw = writer.start_owned(columns_of(&stream)).await?;
-                if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
+                if let Some(e) = stream_rows_noting(&mut rw, &mut stream, diagnostics).await? {
                     let msg = client_error_text(&e).into_bytes();
                     rw.finish_error(elyra_kind(&e), &msg).await?;
                     return Ok(None);
                 }
-                rw.finish_one_with_status(status_flags).await?
+                rw.finish_one_with_status_warnings(status_flags, warning_count(diagnostics))
+                    .await?
             }
             other => {
                 writer
-                    .complete_one(ok_response(Some(other), status_flags))
+                    .complete_one(ok_response(Some(other), status_flags, diagnostics))
                     .await?
             }
         };
@@ -1246,7 +1287,11 @@ async fn write_more_outcomes<'a, W: AsyncWrite + Send + Unpin>(
 }
 
 /// The OK packet for a statement's outcome that is not a result set.
-fn ok_response(outcome: Option<QueryResult>, status_flags: StatusFlags) -> OkResponse {
+fn ok_response(
+    outcome: Option<QueryResult>,
+    status_flags: StatusFlags,
+    diagnostics: &Diagnostics,
+) -> OkResponse {
     let (affected_rows, last_insert_id, info) = match outcome {
         Some(QueryResult::Insert {
             affected_rows,
@@ -1264,6 +1309,7 @@ fn ok_response(outcome: Option<QueryResult>, status_flags: StatusFlags) -> OkRes
         affected_rows,
         last_insert_id,
         status_flags,
+        warnings: warning_count(diagnostics),
         info,
         ..Default::default()
     }
@@ -1277,6 +1323,7 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
     mut outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'_, W>,
     status_flags: StatusFlags,
+    diagnostics: &Diagnostics,
 ) -> Result<(), std::io::Error> {
     if !results.client_multi_results() {
         return results
@@ -1302,7 +1349,7 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
         writer = match outcome {
             QueryResult::Rows(mut stream) => {
                 let mut rw = writer.start(cols).await?;
-                if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
+                if let Some(e) = stream_rows_noting(&mut rw, &mut stream, diagnostics).await? {
                     let msg = client_error_text(&e).into_bytes();
                     return rw.finish_error(elyra_kind(&e), &msg).await;
                 }
@@ -1323,6 +1370,7 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
         .completed(OkResponse {
             affected_rows,
             status_flags,
+            warnings: warning_count(diagnostics),
             ..Default::default()
         })
         .await

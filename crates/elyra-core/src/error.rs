@@ -459,6 +459,12 @@ pub enum Error {
     #[error("Invalid display width. Use YEAR instead.")]
     InvalidYearWidth,
 
+    /// A warning MySQL makes an error in a strict INSERT or UPDATE: its code
+    /// and MySQL's whole text (`Datetime function: datetime field overflow`,
+    /// 1441; `Division by 0`, 1365).
+    #[error("{1}")]
+    Raised(u16, String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -547,6 +553,7 @@ impl Error {
             Error::UnsupportedPs => 1295, // ER_UNSUPPORTED_PS
             Error::EmptyQuery => 1065,    // ER_EMPTY_QUERY
             Error::InvalidYearWidth => 1818, // ER_INVALID_YEAR_COLUMN_LENGTH
+            Error::Raised(code, _) => *code,
             _ => 1105,
         }
     }
@@ -592,6 +599,14 @@ impl Error {
             | Error::MultiplePrimaryKey
             | Error::InvalidDefault(_)
             | Error::WrongTableName(_) => b"42000",
+            Error::Raised(code, _) => match code {
+                1441 => b"22008", // ER_DATETIME_FUNCTION_OVERFLOW
+                1365 => b"22012", // ER_DIVISION_BY_ZERO
+                1264 => b"22003",
+                1292 => b"22007",
+                1265 => b"01000",
+                _ => b"HY000",
+            },
             _ => b"HY000",
         }
     }

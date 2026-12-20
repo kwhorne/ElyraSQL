@@ -317,6 +317,8 @@ pub struct Session {
     /// brings their storage back, though they stay dropped, as in MySQL. They
     /// are dropped again when the session ends.
     temp_dropped_in_txn: Mutex<Vec<String>>,
+    /// The notes, warnings and error of the last statement (see `crate::diag`).
+    diagnostics: Arc<crate::diag::Diagnostics>,
 }
 
 /// The stored names of temporary tables start with this. `$` keeps them plain
@@ -461,7 +463,13 @@ impl Session {
             temp_tables: Mutex::new(std::collections::HashMap::new()),
             temp_created_in_txn: Mutex::new(Vec::new()),
             temp_dropped_in_txn: Mutex::new(Vec::new()),
+            diagnostics: Arc::default(),
         }
+    }
+
+    /// This session's diagnostics area (see `crate::diag`).
+    pub fn diagnostics(&self) -> &Arc<crate::diag::Diagnostics> {
+        &self.diagnostics
     }
 
     /// The stored name of this session's temporary table `name`, if it has
@@ -693,6 +701,8 @@ impl Session {
             has_mode("NO_AUTO_VALUE_ON_ZERO"),
             std::sync::atomic::Ordering::Relaxed,
         );
+        self.diagnostics
+            .set_division_by_zero(has_mode("ERROR_FOR_DIVISION_BY_ZERO"));
         *self.sql_mode.lock().unwrap() = kept.join(",");
     }
 
@@ -1171,6 +1181,17 @@ impl Session {
                 Value::Int(i64::from(self.session_read_only()))
             }
             "time_zone" => Value::Text(self.time_zone()),
+            // The last statement's: this one cleared them as it started.
+            "warning_count" => {
+                Value::Int(i64::try_from(self.diagnostics.previous_counts().0).unwrap_or(i64::MAX))
+            }
+            "error_count" => {
+                Value::Int(i64::try_from(self.diagnostics.previous_counts().1).unwrap_or(i64::MAX))
+            }
+            "max_error_count" => {
+                Value::Int(i64::try_from(self.diagnostics.max_error_count()).unwrap_or(i64::MAX))
+            }
+            "sql_notes" => Value::Int(i64::from(self.diagnostics.sql_notes())),
             _ => crate::predicate::system_var(raw),
         }
     }

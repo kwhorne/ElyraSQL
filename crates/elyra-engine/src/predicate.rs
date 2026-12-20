@@ -327,7 +327,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 };
                 let base = eval_row(left, schema, row)?;
                 Ok(match interval_step(iv, schema, row)? {
-                    Some((n, unit)) => apply_interval(base, sign * n, &unit),
+                    Some((n, unit)) => apply_interval(base, sign * n, &unit)?,
                     None => Value::Null,
                 })
             }
@@ -337,7 +337,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 };
                 let base = eval_row(right, schema, row)?;
                 Ok(match interval_step(iv, schema, row)? {
-                    Some((n, unit)) => apply_interval(base, n, &unit),
+                    Some((n, unit)) => apply_interval(base, n, &unit)?,
                     None => Value::Null,
                 })
             }
@@ -894,14 +894,14 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                 .as_mysql_f64()
                 .unwrap_or(0.0) as i64;
             let base = eval_row(args_exprs[2], schema, row)?;
-            return Ok(apply_interval(base, i128::from(n), &unit));
+            return apply_interval(base, i128::from(n), &unit);
         }
         "date_add" | "adddate" | "date_sub" | "subdate" if args_exprs.len() == 2 => {
             let base = eval_row(args_exprs[0], schema, row)?;
             let sub = matches!(name.as_str(), "date_sub" | "subdate");
             if let Expr::Interval(iv) = args_exprs[1] {
                 return Ok(match interval_step(iv, schema, row)? {
-                    Some((n, unit)) => apply_interval(base, if sub { -n } else { n }, &unit),
+                    Some((n, unit)) => apply_interval(base, if sub { -n } else { n }, &unit)?,
                     None => Value::Null,
                 });
             }
@@ -909,7 +909,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                 .as_mysql_f64()
                 .unwrap_or(0.0) as i64;
             let n = i128::from(n);
-            return Ok(apply_interval(base, if sub { -n } else { n }, "DAY"));
+            return apply_interval(base, if sub { -n } else { n }, "DAY");
         }
         _ => {}
     }
@@ -1656,12 +1656,12 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         },
         // TIMESTAMP(x) is x as a DATETIME; TIMESTAMP(x, t) adds the time t.
         "timestamp" => match a.get(1) {
-            Some(time) => add_time(&a[0], time, 1, true),
-            None => add_time(&a[0], &Value::Time(0), 1, true),
+            Some(time) => add_time(&a[0], time, 1, true)?,
+            None => add_time(&a[0], &Value::Time(0), 1, true)?,
         },
         "timediff" => time_diff(&a[0], &a[1]),
-        "addtime" => add_time(&a[0], &a[1], 1, false),
-        "subtime" => add_time(&a[0], &a[1], -1, false),
+        "addtime" => add_time(&a[0], &a[1], 1, false)?,
+        "subtime" => add_time(&a[0], &a[1], -1, false)?,
         "datediff" => match (to_micros(&a[0]), to_micros(&a[1])) {
             (Some(x), Some(y)) => {
                 Value::Int(x.div_euclid(86_400_000_000) - y.div_euclid(86_400_000_000))
@@ -1781,6 +1781,8 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             Some(m) => Value::Int(m.div_euclid(86_400_000_000) + 719_528),
             None => Value::Null,
         },
+        "from_days" => from_days(&a[0])?,
+        "makedate" => make_date(&a[0], &a[1]),
         // INSERT(str, pos, len, newstr): replace `len` chars at 1-based `pos`.
         "insert" => string_insert(a),
         // CONV(n, from_base, to_base): base conversion, returned as text.
@@ -2323,6 +2325,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         | "space"
         | "bit_count"
         | "to_days"
+        | "from_days"
         | "ascii"
         | "ord"
         | "bin"
@@ -2387,6 +2390,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "strcmp" | "ifnull" | "nvl" | "nullif" | "date_add" | "adddate" | "date_sub"
         | "subdate" => arity == 2,
         "if" | "timestampdiff" | "timestampadd" => arity == 3,
+        "makedate" => arity == 2,
         "vec_distance"
         | "vec_l2_distance"
         | "vec_distance_l2"
@@ -3102,13 +3106,45 @@ fn time_diff(a: &Value, b: &Value) -> Value {
 /// -- and so does ADDTIME a DATE or DATETIME, giving a DATETIME. ADDTIME
 /// gives a TIME for a TIME, and for anything else text: text or a number
 /// read as a TIME, or as a datetime when it is one (`'2024-01-15 10:30'`).
-/// A time sum is clipped to ±838:59:59, a datetime outside years 1-9999 is
-/// NULL, and so is `b` read as a datetime (`ADDTIME(t, '2024-01-15 10:30')`).
-fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Value {
+/// A time sum is clipped to ±838:59:59 (warning 1292, as in MySQL), a
+/// datetime outside years 1-9999 is NULL -- past 9999 with MySQL's warning
+/// 1441, `add_time field overflow`, or that error in a strict INSERT or
+/// UPDATE -- and so is `b` read as a datetime (`ADDTIME(t, '2024-01-15
+/// 10:30')`).
+fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Result<Value> {
+    Ok(match add_time_value(a, b, sign, datetime) {
+        AddTime::Value(value) => value,
+        AddTime::Clipped(value, sum) => {
+            crate::diag::warning(1292, || {
+                format!(
+                    "Truncated incorrect time value: '{}'",
+                    elyra_core::datetime::format_time(sum)
+                )
+            });
+            value
+        }
+        AddTime::Overflow => {
+            crate::diag::warn_or_fail(1441, || {
+                "Datetime function: add_time field overflow".into()
+            })?;
+            Value::Null
+        }
+    })
+}
+
+enum AddTime {
+    Value(Value),
+    /// A time sum clipped to ±838:59:59, and the sum.
+    Clipped(Value, i64),
+    /// A datetime past year 9999.
+    Overflow,
+}
+
+fn add_time_value(a: &Value, b: &Value, sign: i64, datetime: bool) -> AddTime {
     use elyra_core::datetime::{self as dt, TimeText};
     const DAY: i64 = 86_400_000_000;
     if a.is_null() || b.is_null() {
-        return Value::Null;
+        return AddTime::Value(Value::Null);
     }
     enum First {
         DateTime(i64),
@@ -3120,7 +3156,7 @@ fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Value {
             Value::Time(t) => First::DateTime(now_micros().div_euclid(DAY) * DAY + t),
             _ => match a.read_datetime() {
                 Some(r) => First::DateTime(r.micros),
-                None => return Value::Null,
+                None => return AddTime::Value(Value::Null),
             },
         }
     } else {
@@ -3139,7 +3175,7 @@ fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Value {
                     },
                     _,
                 )) => First::DateTime(d.micros),
-                _ => return Value::Null,
+                _ => return AddTime::Value(Value::Null),
             },
             _ => match a.temporal_parts() {
                 // A number of 11 digits or more is a datetime.
@@ -3149,16 +3185,16 @@ fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Value {
                         .and_then(|n| dt::number_to_datetime(n, nanos, true))
                     {
                         Some(r) => First::DateTime(r.micros),
-                        None => return Value::Null,
+                        None => return AddTime::Value(Value::Null),
                     }
                 }
                 Some((negative, whole, nanos)) => {
                     match dt::number_to_time(negative, whole, nanos) {
                         Some(t) => First::Time(t.micros),
-                        None => return Value::Null,
+                        None => return AddTime::Value(Value::Null),
                     }
                 }
-                None => return Value::Null,
+                None => return AddTime::Value(Value::Null),
             },
         }
     };
@@ -3168,9 +3204,9 @@ fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Value {
         Value::Time(t) => *t,
         Value::Date(d) => match first {
             First::Time(_) => i64::from(dt::civil_from_days(i64::from(*d)).2) * DAY,
-            First::DateTime(_) => return Value::Null,
+            First::DateTime(_) => return AddTime::Value(Value::Null),
         },
-        Value::DateTime(_) => return Value::Null,
+        Value::DateTime(_) => return AddTime::Value(Value::Null),
         _ => {
             let text = match b {
                 Value::Text(s) | Value::Json(s) => Some(s.as_str()),
@@ -3191,28 +3227,36 @@ fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Value {
             };
             match read {
                 Some(t) => t.micros,
-                None => return Value::Null,
+                None => return AddTime::Value(Value::Null),
             }
         }
     };
     match first {
         First::Time(t) => {
-            let sum = (t + sign * second).clamp(-dt::TIME_MAX_MICROS, dt::TIME_MAX_MICROS);
-            if matches!(a, Value::Time(_)) {
+            let unclipped = t + sign * second;
+            let sum = unclipped.clamp(-dt::TIME_MAX_MICROS, dt::TIME_MAX_MICROS);
+            let value = if matches!(a, Value::Time(_)) {
                 Value::Time(sum)
             } else {
                 Value::Text(dt::format_time(sum))
+            };
+            if sum == unclipped {
+                AddTime::Value(value)
+            } else {
+                AddTime::Clipped(value, unclipped)
             }
         }
         First::DateTime(m) => {
             let sum = m + sign * second;
             let (year, _, _) = dt::civil_from_days(sum.div_euclid(DAY));
-            if !(1..=9999).contains(&year) {
-                Value::Null
+            if year > 9999 {
+                AddTime::Overflow
+            } else if year < 1 {
+                AddTime::Value(Value::Null)
             } else if typed {
-                Value::DateTime(sum)
+                AddTime::Value(Value::DateTime(sum))
             } else {
-                Value::Text(dt::format_datetime(sum))
+                AddTime::Value(Value::Text(dt::format_datetime(sum)))
             }
         }
     }
@@ -3367,6 +3411,81 @@ fn format_number(n: f64, d: usize) -> String {
         out.push_str(&f);
     }
     out
+}
+
+/// A function's numeric argument rounded to an integer as MySQL rounds it
+/// (half away from zero), or `None` for NULL.
+fn rounded_integer(v: &Value) -> Option<i64> {
+    match v {
+        Value::Null => None,
+        Value::Int(i) => Some(*i),
+        Value::UInt(u) => Some(i64::try_from(*u).unwrap_or(i64::MAX)),
+        other => other.as_mysql_f64().map(|f| f.round() as i64),
+    }
+}
+
+/// MySQL's day number of a date (its `calc_daynr`): the proleptic
+/// Gregorian count from year 0, except that MySQL's year 0 has no leap day,
+/// so January and February of year 0 count one more.
+fn mysql_day_number(year: i64, month: u32, day: u32) -> i64 {
+    let (mut year, month, day) = (year, i64::from(month), i64::from(day));
+    let mut sum = 365 * year + 31 * (month - 1) + day;
+    if month <= 2 {
+        year -= 1;
+    } else {
+        sum -= (month * 4 + 23) / 10;
+    }
+    let centuries = ((year / 100 + 1) * 3) / 4;
+    sum + year / 4 - centuries
+}
+
+/// MySQL's day number of 1970-01-01 (`TO_DAYS`), from which `Value::Date`
+/// counts.
+const EPOCH_DAY_NUMBER: i64 = 719_528;
+
+/// `FROM_DAYS(n)`: the date of MySQL's day number `n`. A day before year 1
+/// (`n` up to 365), a negative one and one from 3,652,500 on are
+/// `0000-00-00`, as in MySQL; one in year 10000 is NULL with warning 1441
+/// (`from_days field overflow`), or that error in a strict INSERT or UPDATE.
+fn from_days(v: &Value) -> Result<Value> {
+    let Some(n) = rounded_integer(v) else {
+        return Ok(Value::Null);
+    };
+    const LAST: i64 = 3_652_424; // 9999-12-31
+    Ok(match n {
+        366..=LAST => Value::Date((n - EPOCH_DAY_NUMBER) as i32),
+        3_652_425..=3_652_499 => {
+            crate::diag::warn_or_fail(1441, || {
+                "Datetime function: from_days field overflow".into()
+            })?;
+            Value::Null
+        }
+        _ => Value::Text("0000-00-00".into()),
+    })
+}
+
+/// `MAKEDATE(year, day_of_year)`: day `day_of_year` of `year`, where a year
+/// of 0-69 is 2000-2069 and 70-99 is 1970-1999, both arguments rounded. A
+/// day before the first, a year outside 0-9999 and a result after
+/// 9999-12-31 are NULL, without a warning, as in MySQL.
+fn make_date(year: &Value, day: &Value) -> Value {
+    let (Some(year), Some(day)) = (rounded_integer(year), rounded_integer(day)) else {
+        return Value::Null;
+    };
+    let year = match year {
+        0..=69 => year + 2000,
+        70..=99 => year + 1900,
+        _ => year,
+    };
+    if day <= 0 || !(0..=9999).contains(&year) {
+        return Value::Null;
+    }
+    let first = elyra_core::datetime::days_from_civil(year, 1, 1);
+    let last = elyra_core::datetime::days_from_civil(10_000, 1, 1);
+    match first.checked_add(day - 1) {
+        Some(date) if date < last => Value::Date(date as i32),
+        _ => Value::Null,
+    }
 }
 
 fn days_in_month(y: i64, m: u32) -> u32 {
@@ -3679,35 +3798,78 @@ fn interval_step(
 /// `n` is an `i128` and the sum is worked in `i128`: an interval as large as
 /// `i64` overflowed the multiplication (`INTERVAL 9223372036854775807 SECOND`)
 /// and the panic took the connection, or the server in a release build. A
-/// result outside years 0000-9999 is NULL, as in MySQL (which warns 1441,
-/// "datetime field overflow"); it was a date like `10000-01-01`.
-fn apply_interval(base: Value, n: i128, unit: &str) -> Value {
+/// result outside years 0000-9999 is NULL, as in MySQL, with warning 1441
+/// ("Datetime function: datetime field overflow") -- or that error in a
+/// strict INSERT or UPDATE; it was a date like `10000-01-01`.
+fn apply_interval(base: Value, n: i128, unit: &str) -> Result<Value> {
+    let overflow = || -> Result<Value> {
+        crate::diag::warn_or_fail(1441, || "Datetime function: datetime field overflow".into())?;
+        Ok(Value::Null)
+    };
     let (micros, was_date) = match &base {
         Value::Date(d) => (*d as i64 * 86_400_000_000, true),
         Value::DateTime(m) => (*m, false),
-        Value::Null => return Value::Null,
+        Value::Null => return Ok(Value::Null),
         // A string operand behaves as a DATE when it has no time part and as a
         // DATETIME when it does (MySQL infers the result type this way, so
         // `DATE_ADD('2024-01-31', INTERVAL 1 MONTH)` returns a DATE).
         _ => match base.read_datetime() {
             Some(read) => (read.micros, !read.has_time),
-            None => return Value::Null,
+            None => return Ok(Value::Null),
         },
     };
     const DAY: i128 = 86_400_000_000;
     let time_unit = matches!(unit, "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND");
-    let start = i128::from(micros);
+    let step = match unit {
+        "MICROSECOND" => Some(n),
+        "SECOND" => Some(n * 1_000_000),
+        "MINUTE" => Some(n * 60_000_000),
+        "HOUR" => Some(n * 3_600_000_000),
+        "DAY" => Some(n * DAY),
+        "WEEK" => Some(n * 7 * DAY),
+        _ => None,
+    };
+    if let Some(step) = step {
+        // Counted in MySQL's day numbers, as MySQL counts it: a result
+        // before day 0 overflows, and one in year 0 is `0000-00-00`, its
+        // time kept.
+        let days = micros.div_euclid(86_400_000_000);
+        // From 0000-03-01 on, MySQL's day number is the proleptic count.
+        let day_number = if days >= 60 - EPOCH_DAY_NUMBER {
+            days + EPOCH_DAY_NUMBER
+        } else {
+            let (y, m, d) = elyra_core::datetime::civil_from_days(days);
+            mysql_day_number(y, m, d)
+        };
+        let start = i128::from(day_number) * DAY + i128::from(micros.rem_euclid(86_400_000_000));
+        let total = start + step;
+        // Day 0 through 9999-12-31, checked before narrowing to `i64`.
+        if !(0..3_652_425 * DAY).contains(&total) {
+            return overflow();
+        }
+        let total = total as i64;
+        let day_number = total / 86_400_000_000;
+        let time = total % 86_400_000_000;
+        let date = was_date && !time_unit;
+        if day_number <= 365 {
+            return Ok(Value::Text(if date {
+                "0000-00-00".into()
+            } else {
+                format!("0000-00-00 {}", elyra_core::datetime::format_time(time))
+            }));
+        }
+        let micros = (day_number as i64 - EPOCH_DAY_NUMBER) * 86_400_000_000 + time;
+        return Ok(if date {
+            Value::Date(micros.div_euclid(86_400_000_000) as i32)
+        } else {
+            Value::DateTime(micros)
+        });
+    }
     let result = match unit {
-        "MICROSECOND" => start + n,
-        "SECOND" => start + n * 1_000_000,
-        "MINUTE" => start + n * 60_000_000,
-        "HOUR" => start + n * 3_600_000_000,
-        "DAY" => start + n * DAY,
-        "WEEK" => start + n * 7 * DAY,
         "MONTH" => add_months(micros, n),
         "QUARTER" => add_months(micros, n * 3),
         "YEAR" => add_months(micros, n * 12),
-        _ => return Value::Null,
+        _ => return Ok(Value::Null),
     };
     // Years 0000 through 9999, checked on the `i128` sum before it is
     // narrowed, so nothing wraps back into range.
@@ -3715,13 +3877,13 @@ fn apply_interval(base: Value, n: i128, unit: &str) -> Value {
     let end = i128::from(elyra_core::datetime::days_from_civil(10_000, 1, 1)) * DAY;
     let micros = match i64::try_from(result) {
         Ok(m) if (first..end).contains(&result) => m,
-        _ => return Value::Null,
+        _ => return overflow(),
     };
-    if was_date && !time_unit {
+    Ok(if was_date && !time_unit {
         Value::Date(micros.div_euclid(86_400_000_000) as i32)
     } else {
         Value::DateTime(micros)
-    }
+    })
 }
 
 /// MySQL `DATE_FORMAT` for the common specifiers.
@@ -4258,6 +4420,17 @@ fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
     if l.is_null() || r.is_null() {
         return Ok(Value::Null);
     }
+    // A string read as a number up to where it stops being one raises 1292,
+    // as in MySQL: `'2024x' + 0` is 2024 with a warning.
+    for operand in [&l, &r] {
+        if let Value::Text(text) = operand {
+            if !is_whole_number_text(text) {
+                crate::diag::warning(1292, || {
+                    format!("Truncated incorrect DOUBLE value: '{text}'")
+                });
+            }
+        }
+    }
     // A boolean *is* an integer in MySQL, so it must reach the exact integer
     // path below rather than falling through to the float one: `TRUE + 1` and
     // `(1 = 1) + 1` are 2, not 2.0. Comparisons and `!`/`NOT` all produce
@@ -4272,6 +4445,20 @@ fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
         other => other,
     };
     let (l, r) = (as_int(l), as_int(r));
+    // Division by zero is NULL, with warning 1365 under
+    // `ERROR_FOR_DIVISION_BY_ZERO` (an error in a strict INSERT or UPDATE).
+    if matches!(op, Divide | Modulo | MyIntegerDivide)
+        && match &r {
+            Value::Int(i) => *i == 0,
+            Value::UInt(u) => *u == 0,
+            Value::Float(f) => *f == 0.0,
+            Value::Decimal(units, _) => *units == 0,
+            other => num(other) == Some(0.0),
+        }
+    {
+        crate::diag::division_by_zero()?;
+        return Ok(Value::Null);
+    }
     // `a DIV b`: integer division truncating toward zero; `/0` is NULL; overflow
     // (i64::MIN DIV -1) is out of range like MySQL.
     if matches!(op, MyIntegerDivide) {
@@ -4406,6 +4593,44 @@ fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
         return Ok(Value::Null);
     }
     Ok(Value::Float(res))
+}
+
+/// Whether MySQL reads all of `text` as a number, spaces around it aside:
+/// `' 12 '`, `'.5'`, `'1e3'` and `''` are, `'2024x'`, `'1e'`, `'-'` and
+/// `'0x10'` are not.
+fn is_whole_number_text(text: &str) -> bool {
+    let bytes = text
+        .trim_matches(|c: char| c.is_ascii_whitespace())
+        .as_bytes();
+    if bytes.is_empty() {
+        return true;
+    }
+    let mut at = usize::from(matches!(bytes[0], b'+' | b'-'));
+    let digits = |at: &mut usize| {
+        let start = *at;
+        while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
+            *at += 1;
+        }
+        *at - start
+    };
+    let mut mantissa = digits(&mut at);
+    if bytes.get(at) == Some(&b'.') {
+        at += 1;
+        mantissa += digits(&mut at);
+    }
+    if mantissa == 0 {
+        return false;
+    }
+    if matches!(bytes.get(at), Some(b'e' | b'E')) {
+        at += 1;
+        if matches!(bytes.get(at), Some(b'+' | b'-')) {
+            at += 1;
+        }
+        if digits(&mut at) == 0 {
+            return false;
+        }
+    }
+    at == bytes.len()
 }
 
 /// Both operands as i128 when the operation is unsigned: both are integers
