@@ -427,6 +427,84 @@ pub(crate) fn clamp_decimal(units: i128, precision: u8) -> (i128, bool) {
     }
 }
 
+/// The precision and scale `DECIMAL(...)` declares, as MySQL reads them:
+/// `DECIMAL` is (10,0), `DECIMAL(p)` (p,0), and a precision of 0 is 10.
+pub(crate) fn decimal_precision(info: &sqlparser::ast::ExactNumberInfo) -> (u64, u64) {
+    use sqlparser::ast::ExactNumberInfo;
+    let (precision, scale) = match info {
+        ExactNumberInfo::None => (10, 0),
+        ExactNumberInfo::Precision(p) => (*p, 0),
+        ExactNumberInfo::PrecisionAndScale(p, s) => (*p, *s),
+    };
+    (if precision == 0 { 10 } else { precision }, scale)
+}
+
+fn too_big_precision(precision: u64, name: &str) -> elyra_core::Error {
+    elyra_core::Error::Raised(
+        1426,
+        format!("Too-big precision {precision} specified for '{name}'. Maximum is 65."),
+    )
+}
+
+fn too_big_scale(scale: u64, name: &str) -> elyra_core::Error {
+    elyra_core::Error::Raised(
+        1425,
+        format!("Too big scale {scale} specified for column '{name}'. Maximum is 30."),
+    )
+}
+
+fn scale_over_precision(column: &str) -> elyra_core::Error {
+    elyra_core::Error::Raised(
+        1427,
+        format!("For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '{column}')."),
+    )
+}
+
+/// `CAST(x AS DECIMAL(...))`'s precision and scale, refused as MySQL refuses
+/// them: 1426 past 65 digits, then 1425 past 30 places, then 1427 for more
+/// places than digits. `name` is the expression cast, as the errors name it.
+pub(crate) fn check_cast_decimal(
+    ty: &sqlparser::ast::DataType,
+    name: &dyn Fn() -> String,
+) -> Result<()> {
+    use sqlparser::ast::DataType as D;
+    let (D::Decimal(info) | D::Numeric(info) | D::Dec(info)) = ty else {
+        return Ok(());
+    };
+    let (precision, scale) = decimal_precision(info);
+    if precision > 65 {
+        return Err(too_big_precision(precision, &name()));
+    }
+    if scale > 30 {
+        return Err(too_big_scale(scale, &name()));
+    }
+    if scale > precision {
+        return Err(scale_over_precision(""));
+    }
+    Ok(())
+}
+
+/// A DECIMAL column's declared type, refused as MySQL refuses it: 1425 past
+/// 30 places, then 1426 past 65 digits, then 1427 for more places than
+/// digits. Any other type passes.
+pub(crate) fn check_decimal_column(column: &str, ty: &sqlparser::ast::DataType) -> Result<()> {
+    use sqlparser::ast::DataType as D;
+    let (D::Decimal(info) | D::Numeric(info) | D::Dec(info)) = ty else {
+        return Ok(());
+    };
+    let (precision, scale) = decimal_precision(info);
+    if scale > 30 {
+        return Err(too_big_scale(scale, column));
+    }
+    if precision > 65 {
+        return Err(too_big_precision(precision, column));
+    }
+    if scale > precision {
+        return Err(scale_over_precision(column));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

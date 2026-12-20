@@ -64,6 +64,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
   MySQL does; a zero date written out is refused.
 - TRUE, FALSE and a comparison's result are written to a DECIMAL or DOUBLE
   column as 1 and 0; they were refused with 1366.
+- An ENUM or SET column compared with or computed with a number is its
+  index, as in MySQL: `WHERE e = 1` is the first member, `e + 0` its
+  position, a SET's bits; they were the text read as a number (0).
+- `STR_TO_DATE` reads a week and a day of it (`%U`, `%u`, `%V`, `%v`, `%X`,
+  `%x` with `%w`, `%W` or `%a`) as MySQL does:
+  `STR_TO_DATE('202401 Monday', '%X%V %W')` is 2024-01-08.
+- `YEAR`, `MONTH`, `DAY` and `QUARTER` of a number that is no date warn
+  `Incorrect datetime value` (an error in a strict write), as in MySQL;
+  `MONTH(20240015)` and `YEAR(0)` stay 0 without one.
+- `DECIMAL(0)` is `DECIMAL(10,0)` in a CAST and a column, as in MySQL; a
+  precision past 65 is 1426, a scale past 30 1425, and a scale past the
+  precision 1427, in a CAST and in CREATE/ALTER TABLE. `CAST(5 AS
+  DECIMAL(0))` was 0, `DECIMAL(256)` wrapped around.
+- A filter that storage evaluates on a thread of its own (an `ORDER BY ...
+  LIMIT` walk, a scan) reads the session's `sql_mode` and raises its
+  warnings in the statement's area; it read the default modes.
 
 ## [1.13.34] - 2026-12-20
 

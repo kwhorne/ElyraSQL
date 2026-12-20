@@ -181,6 +181,7 @@ type RetryGates = std::sync::Arc<
 
 impl Engine {
     pub fn new(db: Db) -> Self {
+        diag::carry_into_reads();
         Self {
             db,
             vindex: vindex::VectorRegistry::new(),
@@ -3212,6 +3213,8 @@ impl Engine {
                     _guards.push(lockmgr::transient(&self.locks, &t, mode).await?);
                 }
             }
+            // The constants this statement reads once are its own.
+            let _once = diag::once_scope();
             self.execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
                 .await
         }

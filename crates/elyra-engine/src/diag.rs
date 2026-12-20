@@ -88,7 +88,7 @@ pub struct Diagnostics {
     /// packet counts no warnings, as MySQL's does not.
     read: AtomicBool,
     /// The constants the statement has read once already (see [`once`]).
-    once: Mutex<std::collections::HashSet<usize>>,
+    once: Mutex<std::collections::HashSet<u64>>,
 }
 
 impl Default for Diagnostics {
@@ -336,54 +336,43 @@ where
     tokio::task::spawn_blocking(move || blocking(diagnostics, work))
 }
 
-/// The current area, carried into a closure that storage runs on a thread
-/// of its own (`scan_fold`): [`Carry::enter`] on each call makes it that
-/// thread's area from the first call on, and dropping the closure there
-/// restores the thread's own.
-pub struct Carry {
-    diagnostics: Option<Arc<Diagnostics>>,
-    previous: Option<Option<Arc<Diagnostics>>>,
-}
+/// The current area, carried by storage to the blocking thread a read runs
+/// on (see [`elyra_storage::ReadContext`]): a filter or aggregate a
+/// `scan_fold` evaluates there raises its conditions in the statement's
+/// area, and reads the session's `sql_mode` from it.
+struct ReadArea(Arc<Diagnostics>);
 
-impl Carry {
-    pub fn new() -> Self {
-        Carry {
-            diagnostics: current(),
-            previous: None,
-        }
-    }
+struct RestoreArea(Option<Arc<Diagnostics>>);
 
-    /// Make the area this thread's, once.
-    #[inline]
-    pub fn enter(&mut self) {
-        if self.previous.is_some() || self.diagnostics.is_none() {
-            return;
-        }
-        let diagnostics = self.diagnostics.clone();
-        self.previous = Some(BLOCKING.with(|blocking| blocking.replace(diagnostics)));
-    }
-}
-
-impl Default for Carry {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Drop for Carry {
+impl Drop for RestoreArea {
     fn drop(&mut self) {
-        if let Some(previous) = self.previous.take() {
-            BLOCKING.with(|blocking| *blocking.borrow_mut() = previous);
-        }
+        let previous = self.0.take();
+        BLOCKING.with(|blocking| *blocking.borrow_mut() = previous);
     }
 }
 
-/// Whether the statement running reads the constant `key` (an expression's
-/// address in the statement's tree) for the first time. MySQL converts a
-/// constant compared with a column once, when it plans the statement, so
-/// its warning is raised once, not once a row; the engine reads it a row at
-/// a time and raises it the first time. `true` without an area.
-pub fn once(key: usize) -> bool {
+impl elyra_storage::ReadContext for ReadArea {
+    fn enter(self: Box<Self>) -> Box<dyn std::any::Any> {
+        let previous = BLOCKING.with(|blocking| blocking.replace(Some(self.0)));
+        Box::new(RestoreArea(previous))
+    }
+}
+
+/// Have storage reads carry the current area to their threads.
+pub fn carry_into_reads() {
+    elyra_storage::set_read_context(|| {
+        current().map(|d| Box::new(ReadArea(d)) as Box<dyn elyra_storage::ReadContext>)
+    });
+}
+
+/// Whether the statement running reads the constant `key` (its node in the
+/// statement's tree and its value, hashed) for the first time. MySQL
+/// converts a constant compared with a column once, when it plans the
+/// statement, so its warning is raised once, not once a row; the engine
+/// reads it a row at a time and raises it the first time. Each statement
+/// has its own -- a procedure's, a trigger's too (see [`once_scope`]).
+/// `true` without an area.
+pub fn once(key: u64) -> bool {
     if is_quiet() {
         return true;
     }
@@ -395,6 +384,33 @@ pub fn once(key: usize) -> bool {
             .insert(key)
     })
     .unwrap_or(true)
+}
+
+/// The constants a statement has read once (see [`once`]) are its own: a
+/// statement run inside another -- a procedure's, a trigger's, each time it
+/// runs -- starts with none. When it ends the outer one's are back, with
+/// its own added: a query's rows may be read after it returns.
+pub struct OnceScope {
+    diagnostics: Option<Arc<Diagnostics>>,
+    outer: std::collections::HashSet<u64>,
+}
+
+pub fn once_scope() -> OnceScope {
+    let diagnostics = current();
+    let outer = diagnostics
+        .as_ref()
+        .map(|d| std::mem::take(&mut *d.once.lock().unwrap_or_else(|e| e.into_inner())))
+        .unwrap_or_default();
+    OnceScope { diagnostics, outer }
+}
+
+impl Drop for OnceScope {
+    fn drop(&mut self) {
+        if let Some(d) = &self.diagnostics {
+            let mut once = d.once.lock().unwrap_or_else(|e| e.into_inner());
+            once.extend(self.outer.drain());
+        }
+    }
 }
 
 /// Raise a condition in the current area; without one (an internal

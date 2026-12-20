@@ -95,6 +95,8 @@ impl CExpr {
                 // DATE column on the right is read first.
                 if predicate::is_quiet_string_function(left)
                     || predicate::is_quiet_string_function(right)
+                    || predicate::is_member_column(left, schema)
+                    || predicate::is_member_column(right, schema)
                     || (is_comparison(op)
                         && !predicate::is_column_ref(left)
                         && predicate::is_temporal_column(right, schema))
@@ -331,7 +333,8 @@ fn compile_in_list(
     negated: bool,
     schema: &Schema,
 ) -> CExpr {
-    if matches!(operand, Expr::Tuple(_)) {
+    // An ENUM or SET against numbers is its index: the interpreter decides.
+    if matches!(operand, Expr::Tuple(_)) || predicate::is_member_column(operand, schema) {
         return ast(whole);
     }
     // A date column against strings: the interpreter raises MySQL's

@@ -452,11 +452,7 @@ fn character_length(length: &Option<CharacterLength>) -> Option<u64> {
 }
 
 fn exact_number(precision: &ExactNumberInfo) -> (u64, u64) {
-    match precision {
-        ExactNumberInfo::None => (10, 0),
-        ExactNumberInfo::Precision(precision) => (*precision, 0),
-        ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
-    }
+    crate::convert::decimal_precision(precision)
 }
 
 fn declaration(
@@ -964,12 +960,10 @@ fn map_type(dt: &DataType) -> Result<ColumnType> {
         DataType::Time(_, _) => ColumnType::Time,
         DataType::JSON | DataType::JSONB => ColumnType::Json,
         DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
-            let (p, s) = match info {
-                sqlparser::ast::ExactNumberInfo::None => (10, 0),
-                sqlparser::ast::ExactNumberInfo::Precision(p) => (*p as u8, 0),
-                sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, s) => (*p as u8, *s as u8),
-            };
-            ColumnType::Decimal(p, s)
+            // DECIMAL(0) is DECIMAL(10,0), as in MySQL; a precision beyond
+            // 65 was refused before (see `convert::check_decimal_column`).
+            let (p, s) = crate::convert::decimal_precision(info);
+            ColumnType::Decimal(p.min(65) as u8, s.min(30) as u8)
         }
         DataType::Custom(name, args)
             if name
@@ -1137,6 +1131,7 @@ async fn create_table_named(
                 format!("Duplicate column name '{}'", col.name.value),
             ));
         }
+        crate::convert::check_decimal_column(&col.name.value, &col.data_type)?;
         let ty = map_type(&col.data_type)?;
         let declared_type = declaration_from_data_type(&col.data_type)?;
         let column_options: Vec<ColumnOption> =
@@ -5631,6 +5626,7 @@ async fn alter_change_column(
             )
         })?;
 
+    crate::convert::check_decimal_column(new_name.unwrap_or(old), data_type)?;
     let new_ty = map_type(data_type)?;
     let declared_type = declaration_from_data_type(data_type)?;
     let old_ty = def.schema.columns[i].ty.clone();
@@ -5844,6 +5840,7 @@ async fn alter_column_op(
         }
         AlterColumnOperation::DropNotNull => def.schema.columns[i].nullable = true,
         AlterColumnOperation::SetDataType { data_type, .. } => {
+            crate::convert::check_decimal_column(&def.schema.columns[i].name, data_type)?;
             let new_ty = map_type(data_type)?;
             let declared_type = declaration_from_data_type(data_type)?;
             let old_ty = def.schema.columns[i].ty.clone();
@@ -6217,6 +6214,7 @@ async fn alter_add_column(
             format!("Duplicate column name '{}'", col.name.value),
         ));
     }
+    crate::convert::check_decimal_column(&col.name.value, &col.data_type)?;
     let ty = map_type(&col.data_type)?;
     let declared_type = declaration_from_data_type(&col.data_type)?;
     let options = col
@@ -10633,20 +10631,16 @@ async fn select_inner(
                     let f = filter.clone();
                     rows = db
                         .raw_db()
-                        .scan_fold_until(prefix, rows, {
-                            let mut area = diag::Carry::new();
-                            move |rows, _k, v| {
-                                area.enter();
-                                let row: Vec<Value> = rowdec::decode_row(v)?;
-                                let keep = match &f {
-                                    Some(e) => predicate::matches(e, &sch, &row)?,
-                                    None => true,
-                                };
-                                if keep {
-                                    rows.push(row);
-                                }
-                                Ok(rows.len() < need)
+                        .scan_fold_until(prefix, rows, move |rows, _k, v| {
+                            let row: Vec<Value> = rowdec::decode_row(v)?;
+                            let keep = match &f {
+                                Some(e) => predicate::matches(e, &sch, &row)?,
+                                None => true,
+                            };
+                            if keep {
+                                rows.push(row);
                             }
+                            Ok(rows.len() < need)
                         })
                         .await?;
                 } else {
@@ -14040,6 +14034,9 @@ fn as_range(
     };
     let coerce_col = |col: usize, v: &Value| {
         let c = &def.schema.columns[col];
+        if not_a_member_key(c, v) {
+            return None;
+        }
         coerce(v.clone(), &c.ty, &c.name).ok()
     };
     if let Some(col) = ident_name(left).and_then(col_of) {
@@ -14066,6 +14063,12 @@ fn as_range(
         }
     }
     Ok(None)
+}
+
+/// Whether `v` is no key of the ENUM or SET column `col`: a number, which
+/// MySQL compares with the member's index (`WHERE e = 1`), not its text.
+fn not_a_member_key(col: &ColumnDef, v: &Value) -> bool {
+    col.result_metadata.members.is_some() && !matches!(v, Value::Text(_) | Value::Null)
 }
 
 /// A constant the planner reads ahead of the rows, to look keys up: read
@@ -14101,6 +14104,7 @@ fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value
     }
     let c = &def.schema.columns[col];
     match (plan_constant(low), plan_constant(high)) {
+        (Ok(lo), Ok(hi)) if not_a_member_key(c, &lo) || not_a_member_key(c, &hi) => Ok(None),
         (Ok(lo), Ok(hi)) => match (
             coerce(lo.clone(), &c.ty, &c.name),
             coerce(hi.clone(), &c.ty, &c.name),
@@ -16718,6 +16722,9 @@ fn eq_col_literal(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
     let Ok(original) = plan_constant(lit_expr) else {
         return Ok(None);
     };
+    if not_a_member_key(col, &original) {
+        return Ok(None);
+    }
     match coerce(original.clone(), &col.ty, &col.name) {
         // A literal the column cannot hold exactly (`k = 1024.5` on an INT key)
         // matches nothing; seeking the rounded key would match the wrong row, so
@@ -16804,6 +16811,12 @@ fn in_list_lookup(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
                 // of a non-match, which the residual filter re-applies -- so it can
                 // be skipped for lookup purposes.
                 Some(v) if v.is_null() => {}
+                // An ENUM or SET is compared with a number by its index,
+                // not by the text its key holds.
+                Some(v) if not_a_member_key(coldef, &v) => {
+                    usable = false;
+                    break;
+                }
                 Some(v) => match coerce(v.clone(), &coldef.ty, &coldef.name) {
                     // As for `=`: a rounded key would match a row the literal does
                     // not, so an inexact member sends the whole list to a scan.
@@ -17012,10 +17025,10 @@ async fn collect_null_rows(
     let f = filter.clone();
     let (rows, _examined, budget_hit) = db
         .raw_db()
-        .scan_fold_until(prefix, (Vec::<Vec<Value>>::new(), 0usize, false), {
-            let mut area = diag::Carry::new();
+        .scan_fold_until(
+            prefix,
+            (Vec::<Vec<Value>>::new(), 0usize, false),
             move |st, _k, v| {
-                area.enter();
                 let row: Vec<Value> = rowdec::decode_row(v)?;
                 st.1 += 1;
                 if row.get(col).map(|x| x.is_null()).unwrap_or(false) {
@@ -17035,8 +17048,8 @@ async fn collect_null_rows(
                     return Ok(false);
                 }
                 Ok(true)
-            }
-        })
+            },
+        )
         .await?;
     Ok((rows, budget_hit))
 }
@@ -28606,13 +28619,9 @@ async fn scan_columnar_scalar(
     // the deadline has to be observed from inside the scan itself.
     let mut check = db.cancel_check();
     let mut st = raw
-        .scan_fold(prefix, st, {
-            let mut area = diag::Carry::new();
-            move |st, _k, v| {
-                area.enter();
-                check.tick()?;
-                st.feed(v)
-            }
+        .scan_fold(prefix, st, move |st, _k, v| {
+            check.tick()?;
+            st.feed(v)
         })
         .await?;
     st.flush();
@@ -28885,13 +28894,9 @@ async fn scan_columnar_group(
         None => {
             let st = ColGroup::new(group_col, specs, ncols, needed.clone(), cfilter.clone());
             let mut check = db.cancel_check();
-            raw.scan_fold(prefix, st, {
-                let mut area = diag::Carry::new();
-                move |st, _k, v| {
-                    area.enter();
-                    check.tick()?;
-                    st.feed(v)
-                }
+            raw.scan_fold(prefix, st, move |st, _k, v| {
+                check.tick()?;
+                st.feed(v)
             })
             .await?
         }
@@ -29260,9 +29265,7 @@ async fn scan_aggregate_fast(
     // Fallback: single-pass full-prefix scan.
     let mut body = make_body(filter, cfilter, needed, schema, arg_exprs);
     let mut check = db.cancel_check();
-    let mut area = diag::Carry::new();
     raw.scan_fold(prefix, plan.new_aggregator(), move |acc, k, v| {
-        area.enter();
         check.tick()?;
         body(acc, k, v)
     })

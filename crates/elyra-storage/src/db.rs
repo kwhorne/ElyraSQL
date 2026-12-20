@@ -1269,14 +1269,37 @@ fn in_place<T>(straight_when_busy: bool, f: impl FnOnce() -> Result<T>) -> Resul
 
 /// Run a blocking storage closure on the blocking pool so the async reactor
 /// stays free for other connections.
+/// What the embedding engine carries from the task that starts a read to
+/// the blocking thread that runs it: the engine's per-statement state that a
+/// closure it passes (a filter, an aggregate) reads there.
+pub trait ReadContext: Send {
+    /// Make it the running thread's; dropping the result restores the
+    /// thread's own.
+    fn enter(self: Box<Self>) -> Box<dyn std::any::Any>;
+}
+
+/// How a read captures its [`ReadContext`].
+type CaptureReadContext = fn() -> Option<Box<dyn ReadContext>>;
+
+static READ_CONTEXT: std::sync::OnceLock<CaptureReadContext> = std::sync::OnceLock::new();
+
+/// Install how a read captures its [`ReadContext`] (once a process).
+pub fn set_read_context(capture: CaptureReadContext) {
+    let _ = READ_CONTEXT.set(capture);
+}
+
 async fn spawn_read<F, T>(f: F) -> Result<T>
 where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
-        .await
-        .map_err(|e| Error::Storage(format!("read task failed: {e}")))?
+    let context = READ_CONTEXT.get().and_then(|capture| capture());
+    tokio::task::spawn_blocking(move || {
+        let _entered = context.map(ReadContext::enter);
+        f()
+    })
+    .await
+    .map_err(|e| Error::Storage(format!("read task failed: {e}")))?
 }
 
 /// The writer thread: block for one job, then greedily drain the queue and

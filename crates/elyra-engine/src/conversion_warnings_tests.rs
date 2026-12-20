@@ -1273,3 +1273,340 @@ async fn true_and_false_are_written_to_decimal_and_double_columns() {
     run(&e, &s, "UPDATE nb SET n = TRUE, f = FALSE").await;
     assert_eq!(run(&e, &s, "SELECT n, f, a FROM nb").await, ["1.00 0 1"]);
 }
+
+#[tokio::test]
+async fn an_ordered_limit_walk_reads_the_sessions_sql_mode() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE r1 (id INT PRIMARY KEY, d DATE, k INT, KEY(k))",
+    )
+    .await;
+    run(&e, &s, "SET sql_mode = ''").await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO r1 VALUES (1, '0000-00-00', 1), (2, '2024-01-01', 2)",
+    )
+    .await;
+    for sql in [
+        "SELECT * FROM r1 WHERE d = '0000-00-00'",
+        "SELECT * FROM r1 WHERE d = '0000-00-00' ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM r1 WHERE d = '0000-00-00' ORDER BY k LIMIT 1",
+    ] {
+        assert_eq!(
+            answer(&e, &s, sql).await,
+            (vec!["1 0000-00-00 1".to_string()], vec![]),
+            "{sql}"
+        );
+    }
+    assert_eq!(
+        answer(
+            &e,
+            &s,
+            "SELECT * FROM r1 WHERE d = '2024-01-01x' ORDER BY id DESC LIMIT 1"
+        )
+        .await,
+        (
+            vec!["2 2024-01-01 2".to_string()],
+            vec![w(
+                1292,
+                "Incorrect date value: '2024-01-01x' for column 'd' at row 1"
+            )]
+        )
+    );
+}
+
+#[tokio::test]
+async fn each_run_of_a_procedures_statement_reads_its_constants_afresh() {
+    let (e, s) = engine().await;
+    run(&e, &s, "CREATE TABLE t2 (id INT, a INT, x INT)").await;
+    run(&e, &s, "INSERT INTO t2 VALUES (1, 1, 0), (2, 2, 0)").await;
+    run(&e, &s, "CREATE TABLE t2log (n INT)").await;
+    run(
+        &e,
+        &s,
+        "CREATE PROCEDURE p2() BEGIN DECLARE i INT DEFAULT 0; \
+         DECLARE CONTINUE HANDLER FOR SQLEXCEPTION INSERT INTO t2log VALUES (i); \
+         WHILE i < 3 DO SET i = i + 1; UPDATE t2 SET x = 1 WHERE a = '1x'; END WHILE; END",
+    )
+    .await;
+    run(&e, &s, "CALL p2()").await;
+    // Every run of the UPDATE fails, as in MySQL.
+    assert_eq!(
+        run(&e, &s, "SELECT n FROM t2log ORDER BY n").await,
+        ["1", "2", "3"]
+    );
+    assert_eq!(
+        run(&e, &s, "SELECT id, x FROM t2 ORDER BY id").await,
+        ["1 0", "2 0"]
+    );
+}
+
+#[tokio::test]
+async fn an_enum_or_set_meets_a_number_by_its_index() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE r3 (id INT, e ENUM('a','b'), st SET('x','y'))",
+    )
+    .await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO r3 VALUES (1, 'a', 'x'), (2, 'b', 'x,y')",
+    )
+    .await;
+    for (sql, rows) in [
+        ("SELECT id FROM r3 WHERE e = 1", vec!["1"]),
+        ("SELECT id FROM r3 WHERE e = 2", vec!["2"]),
+        ("SELECT id FROM r3 WHERE e = 'b'", vec!["2"]),
+        ("SELECT id FROM r3 WHERE st = 3", vec!["2"]),
+        ("SELECT id FROM r3 WHERE e IN (1, 5)", vec!["1"]),
+        ("SELECT id FROM r3 WHERE e > 1", vec!["2"]),
+        ("SELECT id FROM r3 WHERE e BETWEEN 2 AND 3", vec!["2"]),
+        ("SELECT id FROM r3 WHERE e = '1'", vec![]),
+        (
+            "SELECT e + 0, st + 0 FROM r3 ORDER BY id",
+            vec!["1 1", "2 3"],
+        ),
+    ] {
+        assert_eq!(
+            answer(&e, &s, sql).await,
+            (rows.into_iter().map(String::from).collect(), vec![]),
+            "{sql}"
+        );
+    }
+    // A strict DELETE by index runs.
+    assert!(answer(&e, &s, "DELETE FROM r3 WHERE e = 1")
+        .await
+        .1
+        .is_empty());
+    assert_eq!(run(&e, &s, "SELECT id FROM r3").await, ["2"]);
+}
+
+#[tokio::test]
+async fn year_month_and_day_of_a_number_that_is_no_date_warn() {
+    let (e, s) = engine().await;
+    let incorrect = |v: &str| w(1292, &format!("Incorrect datetime value: '{v}'"));
+    assert_eq!(
+        answer(
+            &e,
+            &s,
+            "SELECT MONTH(20241301), YEAR(123), DAY(20241301), QUARTER(20241301), YEAR(0), \
+             MONTH(20240015), DAY(20240100), YEAR(99999999)"
+        )
+        .await,
+        (
+            vec!["NULL 2000 NULL NULL 0 0 0 NULL".to_string()],
+            vec![
+                incorrect("20241301"),
+                incorrect("20241301"),
+                incorrect("20241301"),
+                incorrect("99999999")
+            ]
+        )
+    );
+    assert_eq!(
+        answer(&e, &s, "SELECT MONTH(-1), DAYOFMONTH(20241301)").await,
+        (
+            vec!["NULL NULL".to_string()],
+            vec![incorrect("-1"), incorrect("20241301")]
+        )
+    );
+    run(&e, &s, "CREATE TABLE r4 (a INT)").await;
+    let (code, message, _) = fails(&e, &s, "INSERT INTO r4 (a) VALUES (MONTH(20241301))").await;
+    assert_eq!(
+        (code, message.as_str()),
+        (1292, "Incorrect datetime value: '20241301'")
+    );
+    for sql in [
+        "INSERT INTO r4 (a) VALUES (YEAR(0))",
+        "INSERT INTO r4 (a) VALUES (MONTH(20240015))",
+    ] {
+        assert!(answer(&e, &s, sql).await.1.is_empty(), "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn str_to_date_reads_a_week_and_its_day() {
+    let (e, s) = engine().await;
+    for (sql, value) in [
+        (
+            "SELECT STR_TO_DATE('202401 Monday', '%X%V %W')",
+            "2024-01-08",
+        ),
+        (
+            "SELECT STR_TO_DATE('2024 01 Monday', '%x %v %W')",
+            "2024-01-01",
+        ),
+        (
+            "SELECT STR_TO_DATE('2024 00 Sunday', '%Y %U %W')",
+            "2023-12-31",
+        ),
+        ("SELECT STR_TO_DATE('2024 01 1', '%Y %u %w')", "2024-01-01"),
+        ("SELECT STR_TO_DATE('2024 10 3', '%Y %U %w')", "2024-03-13"),
+        (
+            "SELECT STR_TO_DATE('2024 53 Sunday', '%X %V %W')",
+            "2025-01-05",
+        ),
+        (
+            "SELECT STR_TO_DATE('2023 52 Sun', '%x %v %a')",
+            "2023-12-31",
+        ),
+        ("SELECT STR_TO_DATE('2024 5 Mon', '%Y %u %a')", "2024-01-29"),
+        ("SELECT STR_TO_DATE('2024 0 Mon', '%Y %u %a')", "2023-12-25"),
+        ("SELECT STR_TO_DATE('2024 1 Sun', '%Y %U %a')", "2024-01-07"),
+        ("SELECT STR_TO_DATE('2021 1 Mon', '%x %v %a')", "2021-01-04"),
+        (
+            "SELECT STR_TO_DATE('2024 53 Mon', '%Y %u %a')",
+            "2024-12-30",
+        ),
+        (
+            "SELECT STR_TO_DATE('2024 1 Mon 10:30', '%Y %u %a %H:%i')",
+            "2024-01-01 10:30:00",
+        ),
+    ] {
+        assert_eq!(
+            answer(&e, &s, sql).await,
+            (vec![value.to_string()], vec![]),
+            "{sql}"
+        );
+    }
+    // A week without its day, `%V` without `%X`, `%X` with `%u`, week 0 of
+    // `%v` or week 54: no date.
+    for (sql, input) in [
+        ("SELECT STR_TO_DATE('2024 05', '%X %V')", "2024 05"),
+        ("SELECT STR_TO_DATE('2024 1 Mon', '%Y %V %a')", "2024 1 Mon"),
+        ("SELECT STR_TO_DATE('2024 1 Mon', '%X %u %a')", "2024 1 Mon"),
+        ("SELECT STR_TO_DATE('2021 0 Mon', '%x %v %a')", "2021 0 Mon"),
+        (
+            "SELECT STR_TO_DATE('2024 54 Mon', '%Y %u %a')",
+            "2024 54 Mon",
+        ),
+        ("SELECT STR_TO_DATE('2024 7', '%Y %w')", "2024 7"),
+        ("SELECT STR_TO_DATE('Monday', '%W')", "Monday"),
+    ] {
+        assert_eq!(
+            answer(&e, &s, sql).await,
+            (
+                vec!["NULL".to_string()],
+                vec![w(
+                    1411,
+                    &format!("Incorrect datetime value: '{input}' for function str_to_date")
+                )]
+            ),
+            "{sql}"
+        );
+    }
+    run(&e, &s, "CREATE TABLE r5 (d DATE)").await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO r5 VALUES (STR_TO_DATE('202401 Monday', '%X%V %W'))",
+    )
+    .await;
+    assert_eq!(run(&e, &s, "SELECT d FROM r5").await, ["2024-01-08"]);
+}
+
+#[tokio::test]
+async fn decimal_precision_and_scale_are_read_and_refused_as_mysql_does() {
+    let (e, s) = engine().await;
+    assert_eq!(
+        answer(
+            &e,
+            &s,
+            "SELECT CAST(5 AS DECIMAL(0)), CAST(5.5 AS DECIMAL(0)), CAST(123 AS DECIMAL(0,0)), \
+             CAST(5 AS DECIMAL), CAST(5 AS DECIMAL(65,30))"
+        )
+        .await,
+        (
+            vec!["5 6 123 5 5.000000000000000000000000000000".to_string()],
+            vec![]
+        )
+    );
+    for (sql, code, text) in [
+        (
+            "SELECT CAST(5 AS DECIMAL(66))",
+            1426,
+            "Too-big precision 66 specified for '5'. Maximum is 65.",
+        ),
+        (
+            "SELECT CAST(5 AS DECIMAL(256))",
+            1426,
+            "Too-big precision 256 specified for '5'. Maximum is 65.",
+        ),
+        (
+            "SELECT CAST(5 AS DECIMAL(66,31))",
+            1426,
+            "Too-big precision 66 specified for '5'. Maximum is 65.",
+        ),
+        (
+            "SELECT CAST(5 AS DECIMAL(5,6))",
+            1427,
+            "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '').",
+        ),
+        (
+            "SELECT CAST(5 AS DECIMAL(65,31))",
+            1425,
+            "Too big scale 31 specified for column '5'. Maximum is 30.",
+        ),
+        (
+            "SELECT CONVERT(5, DECIMAL(66))",
+            1426,
+            "Too-big precision 66 specified for '5'. Maximum is 65.",
+        ),
+        (
+            "CREATE TABLE r6b (n DECIMAL(66))",
+            1426,
+            "Too-big precision 66 specified for 'n'. Maximum is 65.",
+        ),
+        (
+            "CREATE TABLE r6c (n DECIMAL(5,6))",
+            1427,
+            "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column 'n').",
+        ),
+        (
+            "CREATE TABLE r6d (n DECIMAL(65,31))",
+            1425,
+            "Too big scale 31 specified for column 'n'. Maximum is 30.",
+        ),
+        (
+            "CREATE TABLE r6f (n DECIMAL(66,31))",
+            1425,
+            "Too big scale 31 specified for column 'n'. Maximum is 30.",
+        ),
+    ] {
+        let (got, message, _) = fails(&e, &s, sql).await;
+        assert_eq!((got, message.as_str()), (code, text), "{sql}");
+    }
+    // A DECIMAL(0) column is DECIMAL(10,0).
+    run(&e, &s, "CREATE TABLE r6 (n DECIMAL(0), m NUMERIC(0,0))").await;
+    run(&e, &s, "INSERT INTO r6 VALUES (12345, 678)").await;
+    assert_eq!(run(&e, &s, "SELECT n, m FROM r6").await, ["12345 678"]);
+    assert_eq!(
+        run(
+            &e,
+            &s,
+            "SELECT COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_NAME = 'r6' \
+             ORDER BY ORDINAL_POSITION"
+        )
+        .await,
+        ["decimal(10,0)", "decimal(10,0)"]
+    );
+    run(&e, &s, "CREATE TABLE r7 (a INT)").await;
+    assert_eq!(
+        fails(&e, &s, "ALTER TABLE r7 ADD COLUMN n DECIMAL(70)")
+            .await
+            .0,
+        1426
+    );
+    assert_eq!(
+        fails(&e, &s, "ALTER TABLE r7 MODIFY a DECIMAL(5,6)")
+            .await
+            .0,
+        1427
+    );
+}

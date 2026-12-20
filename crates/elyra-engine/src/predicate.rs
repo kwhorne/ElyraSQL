@@ -235,6 +235,15 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     saw_null = true;
                     continue;
                 }
+                // An ENUM or SET against a number is its index.
+                if matches!(v, Value::Text(_)) && is_number(&rv) && is_member_column(expr, schema) {
+                    let n = member_number(expr, v.clone(), &rv, schema);
+                    if n.compare_sql(&rv, coll) == Some(std::cmp::Ordering::Equal) {
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
                 temporal_against_constant(expr, &v, item, &rv)?;
                 if !compared_with_constant(expr, &v, item, &rv)? {
                     crate::convert::check_comparison(&v, &rv)?;
@@ -283,6 +292,12 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_row(expr, schema, row)?;
             let lo = against_integer_column(expr, &v, low, eval_row(low, schema, row)?);
             let hi = against_integer_column(expr, &v, high, eval_row(high, schema, row)?);
+            // An ENUM or SET between numbers is its index.
+            let v = match (is_number(&lo), is_number(&hi)) {
+                (true, _) => member_number(expr, v, &lo, schema),
+                (false, true) => member_number(expr, v, &hi, schema),
+                _ => v,
+            };
             let coll = explicit_collation(low)
                 .or_else(|| explicit_collation(high))
                 .or_else(|| expr_collation(expr, schema))
@@ -365,7 +380,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             | BinaryOperator::GtEq
             | BinaryOperator::Spaceship => eval_comparison(left, op, right, schema, row),
             _ if is_arithmetic(op)
-                && (is_quiet_string_function(left) || is_quiet_string_function(right)) =>
+                && (is_quiet_string_function(left)
+                    || is_quiet_string_function(right)
+                    || is_member_column(left, schema)
+                    || is_member_column(right, schema)) =>
             {
                 eval_quiet_arithmetic(left, op, right, schema, row)
             }
@@ -549,6 +567,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             data_type,
             ..
         } => {
+            crate::convert::check_cast_decimal(data_type, &|| inner.to_string())?;
             let v = eval_row(inner, schema, row)?;
             cast_value(v, data_type, &|| expr.to_string())
         }
@@ -559,6 +578,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             data_type,
             ..
         } => {
+            if let Some(ty) = data_type {
+                crate::convert::check_cast_decimal(ty, &|| inner.to_string())?;
+            }
             let v = eval_row(inner, schema, row)?;
             match data_type {
                 Some(ty) => cast_value(v, ty, &|| expr.to_string()),
@@ -2705,7 +2727,7 @@ fn invalid_json_text(arg: usize, function: &str) -> Error {
 /// `CAST(v AS ty)`; `name` is the expression, as a 1264 names it.
 fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String) -> Result<Value> {
     use elyra_core::datetime as dt;
-    use sqlparser::ast::{DataType as D, ExactNumberInfo};
+    use sqlparser::ast::DataType as D;
     if v.is_null() {
         return Ok(Value::Null);
     }
@@ -2735,11 +2757,10 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
     match ty {
         D::Decimal(info) | D::Numeric(info) | D::Dec(info) => {
             // MySQL's DECIMAL is DECIMAL(10, 0), and DECIMAL(p) DECIMAL(p, 0).
-            let (precision, scale) = match info {
-                ExactNumberInfo::PrecisionAndScale(p, s) => (*p as u8, *s as u8),
-                ExactNumberInfo::Precision(p) => (*p as u8, 0),
-                ExactNumberInfo::None => (10, 0),
-            };
+            // DECIMAL(0) is DECIMAL(10,0) too (one past 65 digits or 30
+            // places was refused before: `convert::check_cast_decimal`).
+            let (precision, scale) = crate::convert::decimal_precision(info);
+            let (precision, scale) = (precision.min(65) as u8, scale.min(30) as u8);
             // A value beyond the type is its largest, with 1264, as in MySQL:
             // `CAST(1000 AS DECIMAL(5,2))` is 999.99. It was kept whole.
             let clamp = |units: Option<i128>| -> Result<Value> {
@@ -3396,7 +3417,14 @@ fn arg_datetime(v: &Value, fuzzy: bool) -> Result<Option<elyra_core::datetime::D
             }
             let zero = v.temporal_parts().is_some_and(|(_, whole, _)| whole == 0);
             let modes = crate::diag::modes();
-            if fuzzy || (zero && !modes.no_zero_date) {
+            // YEAR, MONTH and DAY (`fuzzy`) read a zero date or part quietly,
+            // as MySQL does (`MONTH(20240015)` is 0); a number that is no
+            // date at all warns there too (`MONTH(20241301)`).
+            let zero_parts = match v {
+                Value::Int(n) => elyra_core::datetime::number_fuzzy_date(*n).is_some(),
+                _ => false,
+            };
+            if (fuzzy && zero_parts) || (zero && !modes.no_zero_date) {
                 return Ok(None);
             }
             let text = sql_number_text(v);
@@ -3990,6 +4018,13 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<FormatParts> {
     let mut usa_time = false;
     let mut pm: Option<bool> = None;
     let mut yearday: Option<i64> = None;
+    // The week fields, as MySQL's `extract_date_time` keeps them.
+    let mut week_number: Option<i64> = None;
+    let mut weekday = 0i64;
+    let mut strict_week = false;
+    let mut sunday_first = false;
+    let mut week_year: Option<i64> = None;
+    let mut week_year_sunday = false;
     let skip_space = |si: &mut usize| {
         while *si < sb.len() && sb[*si].is_whitespace() {
             *si += 1;
@@ -4066,18 +4101,30 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<FormatParts> {
                 si += 2;
             }
             'M' | 'b' => parts.month = read_name(&mut si, &MON)? as u32 + 1,
-            'W' | 'a' => {
-                read_name(&mut si, &WEEKDAYS)?;
-            }
-            // Week numbers and the year of a week are read, not applied.
+            // Monday is 1, Sunday 7.
+            'W' | 'a' => weekday = read_name(&mut si, &WEEKDAYS)? as i64 + 1,
             'w' => {
-                read_num(&mut si, 1)?;
+                weekday = read_num(&mut si, 1)?.0;
+                if weekday >= 7 {
+                    return None;
+                }
+                if weekday == 0 {
+                    weekday = 7;
+                }
             }
             'U' | 'u' | 'V' | 'v' => {
-                read_num(&mut si, 2)?;
+                let week = read_num(&mut si, 2)?.0;
+                strict_week = matches!(spec, 'V' | 'v');
+                // Weeks run 0-53, and from 1 for `%V`/`%v`.
+                if week > 53 || (strict_week && week == 0) {
+                    return None;
+                }
+                week_number = Some(week);
+                sunday_first = matches!(spec, 'U' | 'V');
             }
             'X' | 'x' => {
-                read_num(&mut si, 4)?;
+                week_year = Some(read_num(&mut si, 4)?.0);
+                week_year_sunday = spec == 'X';
             }
             '%' => {
                 if sb[si] != '%' {
@@ -4107,6 +4154,32 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<FormatParts> {
         }
         let days = elyra_core::datetime::days_from_civil(parts.year, 1, 1) + yearday - 1;
         let (_, month, day) = elyra_core::datetime::civil_from_days(days);
+        parts.month = month;
+        parts.day = day;
+    }
+    // A week and a day of it give the date, as in MySQL: `%V`/`%v` need
+    // `%X`/`%x` (Sunday- and Monday-first alike), `%U`/`%u` go with `%Y`.
+    if let (Some(week), true) = (week_number, weekday != 0) {
+        if (strict_week && (week_year.is_none() || week_year_sunday != sunday_first))
+            || (!strict_week && week_year.is_some())
+        {
+            return None;
+        }
+        // Day numbers as MySQL's `calc_daynr` counts them, from year 0.
+        const EPOCH_DAYNR: i64 = 719_528;
+        let year = if strict_week { week_year? } else { parts.year };
+        let mut days = elyra_core::datetime::days_from_civil(year, 1, 1) + EPOCH_DAYNR;
+        let first = (days + 5 + i64::from(sunday_first)) % 7;
+        days += if sunday_first {
+            (if first == 0 { 0 } else { 7 }) - first + (week - 1) * 7 + weekday % 7
+        } else {
+            (if first <= 3 { 0 } else { 7 }) - first + (week - 1) * 7 + (weekday - 1)
+        };
+        if days <= 0 || days > 3_652_424 {
+            return None;
+        }
+        let (year, month, day) = elyra_core::datetime::civil_from_days(days - EPOCH_DAYNR);
+        parts.year = year;
         parts.month = month;
         parts.day = day;
     }
@@ -4569,6 +4642,8 @@ fn eval_comparison(
         }
         (l, eval_row(right, schema, row)?)
     };
+    let l = member_number(left, l, &r, schema);
+    let r = member_number(right, r, &l, schema);
     // COALESCE, IFNULL, GREATEST and LEAST give a string MySQL reads as a
     // number without a warning.
     let l = quiet_number(left, l, &r);
@@ -4590,7 +4665,8 @@ fn eval_comparison(
 }
 
 /// Arithmetic over a COALESCE, IFNULL, GREATEST or LEAST, whose string MySQL
-/// reads as a number without a warning (see [`quiet_number`]).
+/// reads as a number without a warning (see [`quiet_number`]), or over an
+/// ENUM or SET column, which is its index (see [`member_number`]).
 #[inline(never)]
 fn eval_quiet_arithmetic(
     left: &Expr,
@@ -4600,8 +4676,10 @@ fn eval_quiet_arithmetic(
     row: &[Value],
 ) -> Result<Value> {
     let number = Value::Int(0);
-    let l = quiet_number(left, eval_row(left, schema, row)?, &number);
-    let r = quiet_number(right, eval_row(right, schema, row)?, &number);
+    let l = member_number(left, eval_row(left, schema, row)?, &number, schema);
+    let r = member_number(right, eval_row(right, schema, row)?, &number, schema);
+    let l = quiet_number(left, l, &number);
+    let r = quiet_number(right, r, &number);
     arith(l, op, r)
 }
 
@@ -4658,24 +4736,57 @@ fn comparison_reads_right_first(left: &Expr, right: &Expr, schema: &Schema) -> b
     !is_column_ref(left) && is_temporal_column(right, schema)
 }
 
-pub(crate) fn is_temporal_column(e: &Expr, schema: &Schema) -> bool {
+/// The column `e` names, if it is a column reference.
+fn column_of<'a>(e: &Expr, schema: &'a Schema) -> Option<&'a elyra_core::ColumnDef> {
     let index = match e {
         Expr::Identifier(identifier) => {
             resolve_index_parts(std::slice::from_ref(identifier), schema)
         }
         Expr::CompoundIdentifier(parts) => resolve_index_parts(parts, schema),
-        Expr::Nested(inner) => return is_temporal_column(inner, schema),
-        _ => return false,
+        Expr::Nested(inner) => return column_of(inner, schema),
+        _ => return None,
     };
-    index
-        .ok()
-        .and_then(|i| schema.columns.get(i))
-        .is_some_and(|c| {
-            matches!(
-                c.ty,
-                elyra_core::ColumnType::Date | elyra_core::ColumnType::DateTime
-            )
-        })
+    index.ok().and_then(|i| schema.columns.get(i))
+}
+
+pub(crate) fn is_temporal_column(e: &Expr, schema: &Schema) -> bool {
+    column_of(e, schema).is_some_and(|c| {
+        matches!(
+            c.ty,
+            elyra_core::ColumnType::Date | elyra_core::ColumnType::DateTime
+        )
+    })
+}
+
+/// Whether `e` is an ENUM or SET column.
+pub(crate) fn is_member_column(e: &Expr, schema: &Schema) -> bool {
+    is_column_ref(e) && column_of(e, schema).is_some_and(|c| c.result_metadata.members.is_some())
+}
+
+fn is_number(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(..) | Value::Bool(_)
+    )
+}
+
+/// An ENUM or SET column's value (`v`, of `e`) where it meets a number
+/// (`other`): the number MySQL computes with -- an ENUM's position, a SET's
+/// bits -- not its text read as one. `WHERE e = 1` is the first member.
+fn member_number(e: &Expr, v: Value, other: &Value, schema: &Schema) -> Value {
+    let Value::Text(text) = &v else {
+        return v;
+    };
+    if !is_number(other) || !is_column_ref(e) {
+        return v;
+    }
+    match column_of(e, schema)
+        .and_then(|c| c.result_metadata.members)
+        .and_then(|members| members.number(text))
+    {
+        Some(n) => Value::UInt(n),
+        None => v,
+    }
 }
 
 /// A DATE or DATETIME (`value`, of `expr`) compared with a constant string
@@ -4704,7 +4815,7 @@ fn temporal_against_constant(
     }
     .filter(|name| !name.starts_with('\u{1}'));
     // Read once a statement, as MySQL reads a constant when it plans one.
-    let first = || crate::diag::once(std::ptr::from_ref(constant_expr) as usize);
+    let first = || first_read(constant_expr, constant);
     match constant {
         Value::Text(text) => {
             use crate::convert::TemporalConstant;
@@ -5219,10 +5330,23 @@ fn compared_with_constant(a: &Expr, av: &Value, b: &Expr, bv: &Value) -> Result<
     } else {
         return Ok(false);
     };
-    if crate::diag::once(std::ptr::from_ref(constant) as usize) {
+    let value = if std::ptr::eq(constant, a) { av } else { bv };
+    if first_read(constant, value) {
         crate::convert::check_comparison(av, bv)?;
     }
     Ok(true)
+}
+
+/// Whether the statement reads the constant `e`, of value `v`, for the
+/// first time (see [`crate::diag::once`]): keyed by the node and its value,
+/// so a node freed and another made at its address is a different one
+/// unless it is the same constant.
+fn first_read(e: &Expr, v: &Value) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (std::ptr::from_ref(e) as usize).hash(&mut hasher);
+    format!("{v:?}").hash(&mut hasher);
+    crate::diag::once(hasher.finish())
 }
 
 /// Collation of a bare/qualified column reference, or of an explicit
