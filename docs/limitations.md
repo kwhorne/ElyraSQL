@@ -123,15 +123,19 @@ judge fit before deploying.
   CHECKs), where MySQL raises them column by column.
 - Warnings (since 1.13.34; see [MySQL compatibility](mysql-compatibility.md#warnings))
   are raised where ElyraSQL already did what MySQL warns about, but not
-  everywhere MySQL raises one. Not yet: 1292 for a string compared with a
-  number (`'abc' = 0`) or cast (`CAST('2024x' AS SIGNED)`), 1411 from
-  `STR_TO_DATE`, 1292 from `DATE('2024-13-01')`, note 1265 for a datetime's
-  time cut off by a DATE column, 1264 for a DATE or TIME out of range
-  outside strict mode (ElyraSQL raises 1265 there), 1048 for NULL in a NOT
-  NULL column of a multi-row INSERT outside strict mode (ElyraSQL refuses the
-  statement, as MySQL refuses a single row), the warnings of a DECIMAL value
-  rounded or clamped, 3135 when `sql_mode` is set to strict mode without
-  `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` and `ERROR_FOR_DIVISION_BY_ZERO`, and
+  everywhere MySQL raises one. Not yet: 1292 for a string read as a number
+  by an aggregate (`SUM(varchar_col)`) or by `MAKEDATE`/`FROM_DAYS`; a
+  warning of a function of constants (`d = DATE('garbage')`) is raised for
+  each row, where MySQL raises it once, and a strict UPDATE or DELETE fails
+  on it where MySQL does not; a date column compared with a constant
+  expression that is no date (`d = CONCAT('gar', 'bage')`) or with `BETWEEN
+  'x' AND ...` warns without MySQL's 1525 or its per-row text; note 1265 for
+  a datetime's time cut off by a DATE column; 1690 for `CAST(-1e20 AS
+  SIGNED)`; a date with a zero month or day kept as it is without
+  `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265); 1048 for
+  NULL in a NOT NULL column of a multi-row INSERT outside strict mode
+  (ElyraSQL refuses the statement, as MySQL refuses a single row), the
+  warnings of a DECIMAL value rounded or clamped in a column, and
   1007/1305/1360 for `CREATE DATABASE IF NOT EXISTS` and `DROP
   PROCEDURE|FUNCTION|TRIGGER IF EXISTS`. An UPDATE's warnings name the row
   by its place among the rows it matched; MySQL counts the rows it read.

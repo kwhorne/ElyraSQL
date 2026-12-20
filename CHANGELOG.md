@@ -6,6 +6,52 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- The default `sql_mode` is MySQL 8.4's but `ONLY_FULL_GROUP_BY`:
+  `STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION`
+  (it was `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`). A strict INSERT or
+  UPDATE now refuses a division by zero (1365) and a zero date or a date with
+  a zero month or day (1292); `SELECT 1/0` is NULL with warning 1365. A client
+  that sets `sql_mode` itself is unaffected. Rows already stored keep their
+  values.
+- In strict mode an INSERT, UPDATE, DELETE, `INSERT ... SELECT` or `CREATE
+  TABLE ... SELECT` fails with 1292 where MySQL's does: a string that is not
+  all a number read as one (`CAST('12abc' AS SIGNED)`, `'1x' + 0`), its
+  `WHERE` included (`DELETE FROM t WHERE varchar_col = 5` over a value that
+  is no number), and a string that is no date read as one. `IGNORE` keeps
+  the warning.
+- A DATE or DATETIME column compared with a constant string that is no date
+  (`WHERE d = 'garbage'`) is error 1525, in a SELECT too, as in MySQL; it
+  matched no row.
+- A `DEFAULT` for a DATE or DATETIME that is no date, or a zero date the
+  `sql_mode` refuses, is 1067 in strict mode.
+
+### Fixed
+
+- Warnings MySQL raises and ElyraSQL did not, measured against MySQL 8.4.3:
+  1292 for `CAST`/`CONVERT` of a string to SIGNED, UNSIGNED, DECIMAL, DOUBLE
+  or FLOAT, for a string compared with a number (`'12abc' = 12`, `IN`,
+  `BETWEEN`, `CASE`), read as a truth value or by a math function; 1105 when
+  a CAST to SIGNED or UNSIGNED wraps around; 1264 with the value clamped for
+  a CAST to a DECIMAL(M,D) too small (it was not clamped); 1292 `Incorrect
+  datetime value` and `Truncated incorrect date value` from `CAST(... AS
+  DATE)`, `DATE`, `YEAR`, `DATE_ADD` and the other date functions; 1292
+  and 1525 for a date column compared with a string that is no date; 1411
+  from `STR_TO_DATE`; 1264 (not 1265) for a date out of range outside strict
+  mode; 3135 for a strict `sql_mode` without the three date modes. A
+  constant compared with a column warns once a statement, as in MySQL.
+- `CAST` reads a string as MySQL does: `CAST('1e3' AS SIGNED)` is 1, a
+  number past the range saturates, `CAST('-12abc' AS UNSIGNED)` is
+  18446744073709551604.
+- `STR_TO_DATE` matches MySQL on formats it got wrong: a time-only format
+  gives a TIME (`STR_TO_DATE('10:30', '%H:%i')` is `10:30:00`), a date-only
+  one a DATE, a date that does not exist or text that does not match the
+  format is NULL, spaces are skipped as MySQL skips them, `%r`, `%T`, `%j`
+  and `%p` are read as MySQL reads them.
+- `SET sql_mode = 'TRADITIONAL'` lists the modes it stands for, as MySQL
+  does.
+
 ## [1.13.34] - 2026-12-20
 
 MySQL warnings; roles (`SET ROLE`, `CURRENT_ROLE()`); compound interval

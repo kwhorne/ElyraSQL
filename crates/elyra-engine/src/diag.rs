@@ -80,9 +80,15 @@ pub struct Diagnostics {
     strict_write: AtomicBool,
     /// `ERROR_FOR_DIVISION_BY_ZERO` is in the session's `sql_mode`.
     division_by_zero: AtomicBool,
+    /// `NO_ZERO_DATE` is in the session's `sql_mode`.
+    no_zero_date: AtomicBool,
+    /// `NO_ZERO_IN_DATE` is in the session's `sql_mode`.
+    no_zero_in_date: AtomicBool,
     /// The last statement read the area (`SHOW WARNINGS`): its own OK or EOF
     /// packet counts no warnings, as MySQL's does not.
     read: AtomicBool,
+    /// The constants the statement has read once already (see [`once`]).
+    once: Mutex<std::collections::HashSet<usize>>,
 }
 
 impl Default for Diagnostics {
@@ -97,8 +103,12 @@ impl Default for Diagnostics {
             max_error_count: AtomicUsize::new(DEFAULT_MAX_ERROR_COUNT),
             sql_notes: AtomicBool::new(true),
             strict_write: AtomicBool::new(false),
-            division_by_zero: AtomicBool::new(false),
+            // MySQL's default `sql_mode` has all three.
+            division_by_zero: AtomicBool::new(true),
+            no_zero_date: AtomicBool::new(true),
+            no_zero_in_date: AtomicBool::new(true),
             read: AtomicBool::new(false),
+            once: Mutex::default(),
         }
     }
 }
@@ -127,6 +137,7 @@ impl Diagnostics {
     pub fn clear(&self) {
         let mut kept = self.kept();
         kept.clear();
+        self.once.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.warnings.store(0, Ordering::Relaxed);
         self.errors.store(0, Ordering::Relaxed);
         self.full.store(
@@ -227,9 +238,47 @@ impl Diagnostics {
         self.sql_notes.store(on, Ordering::Relaxed);
     }
 
-    pub fn set_division_by_zero(&self, on: bool) {
-        self.division_by_zero.store(on, Ordering::Relaxed);
+    /// The `sql_mode` flags conditions depend on.
+    pub fn set_modes(&self, modes: ModeFlags) {
+        self.division_by_zero
+            .store(modes.error_for_division_by_zero, Ordering::Relaxed);
+        self.no_zero_date
+            .store(modes.no_zero_date, Ordering::Relaxed);
+        self.no_zero_in_date
+            .store(modes.no_zero_in_date, Ordering::Relaxed);
     }
+
+    pub fn modes(&self) -> ModeFlags {
+        ModeFlags {
+            error_for_division_by_zero: self.division_by_zero.load(Ordering::Relaxed),
+            no_zero_date: self.no_zero_date.load(Ordering::Relaxed),
+            no_zero_in_date: self.no_zero_in_date.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The `sql_mode` flags that decide which conditions a value raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeFlags {
+    pub error_for_division_by_zero: bool,
+    pub no_zero_date: bool,
+    pub no_zero_in_date: bool,
+}
+
+impl Default for ModeFlags {
+    /// MySQL's default `sql_mode` has all three.
+    fn default() -> Self {
+        ModeFlags {
+            error_for_division_by_zero: true,
+            no_zero_date: true,
+            no_zero_in_date: true,
+        }
+    }
+}
+
+/// The current statement's `sql_mode` flags; MySQL's default outside one.
+pub fn modes() -> ModeFlags {
+    with_current(Diagnostics::modes).unwrap_or_default()
 }
 
 tokio::task_local! {
@@ -287,6 +336,64 @@ where
     tokio::task::spawn_blocking(move || blocking(diagnostics, work))
 }
 
+/// The current area, carried into a closure that storage runs on a thread
+/// of its own (`scan_fold`): [`Carry::enter`] on each call makes it that
+/// thread's area from the first call on, and dropping the closure there
+/// restores the thread's own.
+pub struct Carry {
+    diagnostics: Option<Arc<Diagnostics>>,
+    previous: Option<Option<Arc<Diagnostics>>>,
+}
+
+impl Carry {
+    pub fn new() -> Self {
+        Carry {
+            diagnostics: current(),
+            previous: None,
+        }
+    }
+
+    /// Make the area this thread's, once.
+    #[inline]
+    pub fn enter(&mut self) {
+        if self.previous.is_some() || self.diagnostics.is_none() {
+            return;
+        }
+        let diagnostics = self.diagnostics.clone();
+        self.previous = Some(BLOCKING.with(|blocking| blocking.replace(diagnostics)));
+    }
+}
+
+impl Default for Carry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Carry {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            BLOCKING.with(|blocking| *blocking.borrow_mut() = previous);
+        }
+    }
+}
+
+/// Whether the statement running reads the constant `key` (an expression's
+/// address in the statement's tree) for the first time. MySQL converts a
+/// constant compared with a column once, when it plans the statement, so
+/// its warning is raised once, not once a row; the engine reads it a row at
+/// a time and raises it the first time. `true` without an area.
+pub fn once(key: usize) -> bool {
+    with_current(|diagnostics| {
+        diagnostics
+            .once
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+    })
+    .unwrap_or(true)
+}
+
 /// Raise a condition in the current area; without one (an internal
 /// evaluation outside any statement) it is dropped.
 pub fn raise(level: Level, code: u16, message: impl FnOnce() -> String) {
@@ -325,6 +432,12 @@ pub fn strict_write(on: bool) -> StrictWrite {
         diagnostics,
         previous,
     }
+}
+
+/// Whether the statement running is a strict write, where a conversion's
+/// warning is an error (see [`strict_write`]).
+pub fn in_strict_write() -> bool {
+    with_current(|diagnostics| diagnostics.strict_write.load(Ordering::Relaxed)).unwrap_or(false)
 }
 
 pub struct StrictWrite {

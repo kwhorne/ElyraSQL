@@ -229,8 +229,10 @@ pub enum RoleSelection {
     Only(Vec<String>),
 }
 
-/// The sql_mode a session starts with, and `@@GLOBAL.sql_mode`.
-pub const DEFAULT_SQL_MODE: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+/// The sql_mode a session starts with, and `@@GLOBAL.sql_mode`: MySQL
+/// 8.4's default, in its order, but for `ONLY_FULL_GROUP_BY`.
+pub const DEFAULT_SQL_MODE: &str = "STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,\
+                                    ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
 
 pub struct Session {
     db: Db,
@@ -682,6 +684,9 @@ impl Session {
         // items (a leading comma on an empty mode) dropped. The client's order is
         // kept; MySQL canonicalises to its own internal order, which is a
         // cosmetic difference this does not try to close.
+        //
+        // `TRADITIONAL` is MySQL's name for a set of modes, which it lists
+        // when read (`SELECT @@sql_mode`), and which it sets.
         let mut seen: Vec<String> = Vec::new();
         let mut kept: Vec<&str> = Vec::new();
         for item in sql_mode.split(',') {
@@ -689,20 +694,53 @@ impl Session {
             if item.is_empty() {
                 continue;
             }
-            let key = item.to_ascii_uppercase();
-            if !seen.contains(&key) {
-                seen.push(key);
-                kept.push(item);
+            let items: &[&str] = if item.eq_ignore_ascii_case("TRADITIONAL") {
+                &[
+                    "STRICT_TRANS_TABLES",
+                    "STRICT_ALL_TABLES",
+                    "NO_ZERO_IN_DATE",
+                    "NO_ZERO_DATE",
+                    "ERROR_FOR_DIVISION_BY_ZERO",
+                    "TRADITIONAL",
+                    "NO_ENGINE_SUBSTITUTION",
+                ]
+            } else {
+                std::slice::from_ref(&item)
+            };
+            for &item in items {
+                let key = item.to_ascii_uppercase();
+                if !seen.contains(&key) {
+                    seen.push(key);
+                    kept.push(item);
+                }
             }
         }
         let has_mode = |mode: &str| seen.iter().any(|item| item == mode);
-        self.set_strict_sql_mode(has_mode("STRICT_TRANS_TABLES") || has_mode("STRICT_ALL_TABLES"));
+        let strict = has_mode("STRICT_TRANS_TABLES") || has_mode("STRICT_ALL_TABLES");
+        self.set_strict_sql_mode(strict);
         self.no_auto_value_on_zero.store(
             has_mode("NO_AUTO_VALUE_ON_ZERO"),
             std::sync::atomic::Ordering::Relaxed,
         );
-        self.diagnostics
-            .set_division_by_zero(has_mode("ERROR_FOR_DIVISION_BY_ZERO"));
+        let modes = crate::diag::ModeFlags {
+            error_for_division_by_zero: has_mode("ERROR_FOR_DIVISION_BY_ZERO"),
+            no_zero_date: has_mode("NO_ZERO_DATE"),
+            no_zero_in_date: has_mode("NO_ZERO_IN_DATE"),
+        };
+        self.diagnostics.set_modes(modes);
+        // MySQL 8.4 warns when strict mode and these three are not set
+        // together: a strict mode without all of them, or one of them
+        // without a strict mode.
+        let all = modes.error_for_division_by_zero && modes.no_zero_date && modes.no_zero_in_date;
+        let any = modes.error_for_division_by_zero || modes.no_zero_date || modes.no_zero_in_date;
+        if (strict && !all) || (!strict && any) {
+            crate::diag::warning(3135, || {
+                "'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes \
+                 should be used with strict mode. They will be merged with strict mode in a \
+                 future release."
+                    .into()
+            });
+        }
         *self.sql_mode.lock().unwrap() = kept.join(",");
     }
 
@@ -1982,7 +2020,9 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(f)
+    // The statement's diagnostics area goes along: a filter a read
+    // evaluates there raises its warnings in it.
+    crate::diag::spawn_blocking(f)
         .await
         .map_err(|e| Error::Storage(format!("snapshot read failed: {e}")))?
 }

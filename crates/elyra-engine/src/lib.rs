@@ -13,6 +13,7 @@ mod catalog;
 mod cexpr;
 mod colcache;
 pub mod collmig;
+mod convert;
 mod cpred;
 mod definer;
 pub mod diag;
@@ -9545,7 +9546,7 @@ mod sqlx_session_setup_tests {
         // And the variable is untouched by any of them.
         assert_eq!(
             text(&row(&engine, &session, "SELECT @@sql_mode").await[0]),
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+            crate::session::DEFAULT_SQL_MODE
         );
     }
 
@@ -12467,6 +12468,8 @@ mod schema_cache_race_tests {
 #[cfg(test)]
 mod prepared_plan_tests;
 
+#[cfg(test)]
+mod conversion_warnings_tests;
 #[cfg(test)]
 mod truncation_tests;
 #[cfg(test)]
