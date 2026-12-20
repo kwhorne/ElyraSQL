@@ -265,7 +265,8 @@ gaps:
   `CURRENT_ROLE()`, `SHOW GRANTS`, `mysql.user`, `mysql.role_edges`,
   `mysql.default_roles` and the errors. Differences: ElyraSQL holds one
   account per name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist
-  (1396), and a user (not a role) matches any host;
+  (1396, `CREATE ROLE 'r'@'localhost', 'r'@'%'` included), and a user (not
+  a role) matches any host;
   `information_schema.applicable_roles` / `enabled_roles` do not exist;
   `mandatory_roles` is not supported.
 - Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
@@ -273,7 +274,9 @@ gaps:
   text. The host in 1142/1143 is `USER()`'s, `127.0.0.1` for a loopback client
   where MySQL (without `skip_name_resolve`) says `localhost`. Still ElyraSQL's
   own 1105: `UPDATE ... WHERE` without SELECT (1142 for the table where MySQL
-  gives 1143 for the column), stored routines, triggers, `LOCK TABLES`,
+  gives 1143 for the column; so is an `ON DUPLICATE KEY UPDATE` that reads
+  the row), a multi-table `UPDATE`/`DELETE` by an account with only table
+  grants (refused: it takes the global privilege), stored routines, triggers, `LOCK TABLES`,
   `LOAD DATA`, `BACKUP`, `FLUSH`, and every refusal on a read-only node.
   MySQL refuses a prepared statement over a table it may not read at
   `PREPARE`; ElyraSQL at `EXECUTE`.

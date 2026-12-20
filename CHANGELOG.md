@@ -8,6 +8,32 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **Security: an account with only INSERT could REPLACE and update rows**
+  (since 1.3.0). `REPLACE` deletes the row it replaces and `INSERT ... ON
+  DUPLICATE KEY UPDATE` updates the row it collides with, yet INSERT alone
+  let REPLACE run, and INSERT with SELECT let ON DUPLICATE KEY UPDATE run --
+  rewriting rows the account had no DELETE or UPDATE for. As in MySQL,
+  REPLACE (`... SELECT` too) now takes INSERT and DELETE, and ON DUPLICATE
+  KEY UPDATE takes INSERT and UPDATE, refused before any row is written
+  whether or not a row collides: 1142 naming what is missing (`DELETE`,
+  `UPDATE`, `INSERT`, or both). The target's write privileges are checked
+  before the tables a statement reads, as in MySQL (`REPLACE INTO t SELECT
+  ... FROM s` names DELETE on `t` first). `ON DUPLICATE KEY UPDATE c =
+  <literal>` no longer takes SELECT on the table; MySQL asks none for it.
+- **`CREATE USER a ..., b ...` created only `a`** and answered OK. Every
+  account named is created, each with its own password; the `IDENTIFIED`
+  clause of one no longer runs on into the next. An account named twice in
+  one `CREATE USER`/`CREATE ROLE`/`DROP USER`/`DROP ROLE` is MySQL's 1396,
+  and the statement changes nothing; `CREATE ROLE 'r'@'localhost', 'r'@'%'`
+  used to answer OK and keep only `'r'@'%'` (MySQL creates both; ElyraSQL
+  holds one account per name, so it is 1396). `IF NOT EXISTS` / `IF EXISTS`
+  raise MySQL's notes 3163 / 3162 for the accounts they pass over.
+- **Account statements with comments, a newline or a trailing `;`**: `SHOW
+  GRANTS;` on a read-only node (a replica or follower) was refused with
+  "user management requires ADMIN privilege"; `/* c */ CREATE USER ...` and
+  `GRANT\nSELECT ...` were syntax errors, and `SHOW /* c */ GRANTS` 1235.
+  They run as the plain statement, as in MySQL. The query log's credential
+  redaction recognises them the same way.
 - **A role granted to a connected account is no longer active at once.**
   As in MySQL, a session's active roles are fixed when they are activated:
   at login (every role granted then, as with `activate_all_roles_on_login=ON`)

@@ -6,6 +6,8 @@
 //! never fully materialised. This is what lets ElyraSQL handle large data
 //! under high traffic.
 
+#[cfg(test)]
+mod account_statement_tests;
 mod aggregate;
 mod aggspill;
 mod aiembed;
@@ -57,6 +59,8 @@ mod temporal;
 mod uniontype;
 #[cfg(test)]
 mod window_group_tests;
+#[cfg(test)]
+mod write_privilege_tests;
 pub use sessfn::Identity;
 mod session;
 mod sort;
@@ -1568,6 +1572,21 @@ impl Engine {
         // Cheap keyword dispatch on a short prefix — statements can be huge
         // (bulk INSERT), so never lowercase the whole thing here.
         let trimmed = sql.trim_start();
+        // An account statement with comments, a tab or a newline between its
+        // words, or a trailing `;` runs as its plain form: the checks below
+        // that read the statement's first bytes (implicit commit, read-only
+        // transaction) know it only in that form. `/* c */ CREATE USER ...`
+        // was a syntax error, and `SHOW GRANTS;` on a read-only node refused.
+        if users::is_user_stmt(trimmed) {
+            let statement = trimmed.trim_end().trim_end_matches(';');
+            let plain = sqllex::plain_code(statement);
+            let plain = plain.as_deref().unwrap_or(statement);
+            // Never longer, and the same once plain: this recurses at most a
+            // few times.
+            if plain != trimmed {
+                return Box::pin(self.execute_as(plain, privilege, user, sess)).await;
+            }
+        }
         let head: String = trimmed
             .chars()
             .take(24)
@@ -3067,29 +3086,9 @@ impl Engine {
                     _ => error,
                 }
             })?;
-            // Every table the statement reads, column grants included.
-            if !user.is_empty() {
-                self.authorize_reads(user, &stmt, sess).await?;
-            }
-            // A statement after the first in one query string: the same implicit
-            // commit as above, per statement.
-            if sess.in_txn() && sess.implicit_commit_allowed() && commits_implicitly(&stmt) {
-                sess.commit().await?;
-            }
-            // A read-only transaction (or session) refuses every write before it
-            // runs. It used to accept START TRANSACTION READ ONLY and then let
-            // writes through, so only a ROLLBACK undid them.
-            if sess.read_only_now() && statement_writes(&stmt) {
-                return Err(Error::ReadOnlyTransaction);
-            }
-            // An autocommit statement that touches a table is its own
-            // transaction: it uses up a pending `SET TRANSACTION` access mode.
-            // One that touches none (`SELECT 1`, `SELECT @@var`) does not, as
-            // in MySQL.
-            if statement_writes(&stmt) || !read_relations(&stmt).is_empty() {
-                sess.consume_next_access_unless_implicit();
-            }
-            // Fine-grained write enforcement: within the write tier, require the
+            // Fine-grained write enforcement, before the reads as in MySQL
+            // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
+            // SELECT on `s`): within the write tier, require the
             // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
             // not merely "some write". Skipped for Admin/open-auth connections
             // (full access) and for reads/DDL (handled by the tier/Admin gates).
@@ -3121,6 +3120,28 @@ impl Engine {
                         return Err(users::table_denied(sess, user, &missing, &t));
                     }
                 }
+            }
+            // Every table the statement reads, column grants included.
+            if !user.is_empty() {
+                self.authorize_reads(user, &stmt, sess).await?;
+            }
+            // A statement after the first in one query string: the same implicit
+            // commit as above, per statement.
+            if sess.in_txn() && sess.implicit_commit_allowed() && commits_implicitly(&stmt) {
+                sess.commit().await?;
+            }
+            // A read-only transaction (or session) refuses every write before it
+            // runs. It used to accept START TRANSACTION READ ONLY and then let
+            // writes through, so only a ROLLBACK undid them.
+            if sess.read_only_now() && statement_writes(&stmt) {
+                return Err(Error::ReadOnlyTransaction);
+            }
+            // An autocommit statement that touches a table is its own
+            // transaction: it uses up a pending `SET TRANSACTION` access mode.
+            // One that touches none (`SELECT 1`, `SELECT @@var`) does not, as
+            // in MySQL.
+            if statement_writes(&stmt) || !read_relations(&stmt).is_empty() {
+                sess.consume_next_access_unless_implicit();
             }
             // Outbound embedding calls are side effects and resource consumers;
             // resolve them only after every statement-level authorization gate.
@@ -5240,7 +5261,19 @@ fn read_relations(stmt: &Statement) -> Vec<String> {
             let mut v = ins.source.as_ref().map(relations).unwrap_or_default();
             if let Some(on) = &ins.on {
                 v.extend(relations(on));
-                v.push(ins.table_name.clone());
+                // `ON DUPLICATE KEY UPDATE c = <literal>` reads nothing of the
+                // row it updates, and MySQL asks no SELECT for it; any other
+                // expression may (`c = c + 1`, `VALUES(c)`), and takes SELECT
+                // on the table.
+                let reads_row = match on {
+                    sqlparser::ast::OnInsert::DuplicateKeyUpdate(assignments) => assignments
+                        .iter()
+                        .any(|a| !matches!(a.value, Expr::Value(_))),
+                    _ => true,
+                };
+                if reads_row {
+                    v.push(ins.table_name.clone());
+                }
             }
             v
         }
@@ -5973,6 +6006,8 @@ fn statement_denial(stmt: &Statement) -> Option<(&'static str, String)> {
         Statement::Insert(ins) => (
             if ins.replace_into {
                 "INSERT, DELETE"
+            } else if insert_updates(ins) {
+                "INSERT, UPDATE"
             } else {
                 "INSERT"
             },
@@ -5996,6 +6031,19 @@ fn statement_denial(stmt: &Statement) -> Option<(&'static str, String)> {
         _ => return None,
     };
     name.map(|name| (privileges, name))
+}
+
+/// Whether an INSERT updates the row it collides with: `ON DUPLICATE KEY
+/// UPDATE`, or an `ON CONFLICT ... DO UPDATE`.
+fn insert_updates(ins: &sqlparser::ast::Insert) -> bool {
+    use sqlparser::ast::{OnConflictAction, OnInsert};
+    match &ins.on {
+        Some(OnInsert::DuplicateKeyUpdate(_)) => true,
+        Some(OnInsert::OnConflict(conflict)) => {
+            matches!(conflict.action, OnConflictAction::DoUpdate(_))
+        }
+        _ => false,
+    }
 }
 
 /// [`require_privilege`] for an action on `table`, refused as MySQL refuses
@@ -6072,6 +6120,13 @@ fn required_privilege(stmt: &Statement) -> Privilege {
 fn required_privset(stmt: &Statement) -> u32 {
     use elyra_core::users::priv_bits::*;
     match stmt {
+        // REPLACE deletes the row it replaces, and ON DUPLICATE KEY UPDATE
+        // updates it: MySQL takes DELETE and UPDATE for them as well, before
+        // any row is written (1142 naming the one missing, INSERT first).
+        // INSERT alone used to be enough, so an account with only INSERT
+        // rewrote rows it had no right to delete or update.
+        Statement::Insert(ins) if ins.replace_into => INSERT | DELETE,
+        Statement::Insert(ins) if insert_updates(ins) => INSERT | UPDATE,
         Statement::Insert(_) => INSERT,
         Statement::Update { .. } => UPDATE,
         Statement::Delete(_) => DELETE,

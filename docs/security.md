@@ -149,6 +149,11 @@ Notes and current limitations:
   as in MySQL; before this release any account could read `mysql.user` and
   `mysql.db` -- names and privileges, never a password hash, which
   `authentication_string` has never held).
+- `REPLACE` takes `INSERT` and `DELETE`, and `INSERT ... ON DUPLICATE KEY
+  UPDATE` takes `INSERT` and `UPDATE` on the table, as in MySQL, checked
+  before any row is written (from 1.3.0 to 1.13.34, `INSERT` alone let both
+  rewrite existing rows). An `ON DUPLICATE KEY UPDATE` that reads the row
+  (`c = c + 1`, `VALUES(c)`) also takes `SELECT`.
 - A refused privilege is MySQL's error: 1142 for a table, 1143 for a column,
   1227 for the account statements, 1044 / 1045 for `GRANT` on a database /
   globally, with MySQL's text.

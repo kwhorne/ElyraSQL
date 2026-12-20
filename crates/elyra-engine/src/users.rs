@@ -270,33 +270,29 @@ pub fn check_password_policy(pw: &str) -> Result<()> {
     Ok(())
 }
 
-/// Whether `head` is `SHOW GRANTS ...`.
-pub(crate) fn is_show_grants(head: &str) -> bool {
-    let words: Vec<&str> = head.split_whitespace().take(2).collect();
-    matches!(words.as_slice(), [a, b] if a.eq_ignore_ascii_case("show") && b.eq_ignore_ascii_case("grants"))
+/// Whether `sql` is `SHOW GRANTS ...`: by its first two words, so `SHOW
+/// GRANTS;`, `SHOW GRANTS FOR u;` and comments are, and `SHOW GRANTSX` is not.
+pub(crate) fn is_show_grants(sql: &str) -> bool {
+    let words = crate::sqllex::leading_words(sql, 2);
+    matches!(words.as_slice(), [a, b] if a == "show" && b == "grants")
 }
 
-/// True if `sql` (already trimmed) begins a user-management statement we handle.
-pub fn is_user_stmt(head: &str) -> bool {
-    let h = head.trim_start();
-    // Compare bytes, not a string slice: `h[..kw.len()]` panics when that offset lands
-    // inside a multi-byte character, which any statement containing non-ASCII text can
-    // do -- `SELECT 'æ'='ae'` has a character spanning bytes 8..10, and "drop user" is
-    // 9 bytes long.
-    let starts = |kw: &str| {
-        let (hb, kb) = (h.as_bytes(), kw.as_bytes());
-        hb.len() >= kb.len() && hb[..kb.len()].eq_ignore_ascii_case(kb)
-    };
-    starts("create user")
-        || starts("drop user")
-        || starts("alter user")
-        || starts("create role")
-        || starts("drop role")
-        || starts("set password")
-        || starts("grant ")
-        || starts("revoke ")
-        || starts("show grants")
-        || h.eq_ignore_ascii_case("show grants")
+/// True if `sql` begins a user-management statement we handle, by its first
+/// words: comments, a tab or a newline between them, and a `;` after them
+/// change nothing.
+pub fn is_user_stmt(sql: &str) -> bool {
+    let words = crate::sqllex::leading_words(sql, 2);
+    let first = words.first().map(String::as_str).unwrap_or("");
+    let second = words.get(1).map(String::as_str).unwrap_or("");
+    match (first, second) {
+        ("create" | "drop", "user" | "role")
+        | ("alter", "user")
+        | ("set", "password")
+        | ("show", "grants") => true,
+        // `GRANT 'r' TO u`: the literal is no word, `TO` is the second.
+        ("grant" | "revoke", second) => !second.is_empty(),
+        _ => false,
+    }
 }
 
 // Enforcement reads go through `schemacache`: every `SELECT ... FROM` checks
@@ -588,6 +584,8 @@ pub async fn execute(
         }
         let mut puts = Vec::new();
         let mut deletes = Vec::new();
+        let mut queued: Vec<String> = Vec::new();
+        let mut skipped = Vec::new();
         let mut named = false;
         while let Some((name, host, j)) = parse_account(&toks, i) {
             named = true;
@@ -596,36 +594,37 @@ pub async fn execute(
             // that used to replace a user's password and make them a role. All
             // or nothing, as in MySQL: an error writes none of the names.
             // ElyraSQL holds one account per name, so `'r'@'localhost'` is
-            // refused while `'r'@'%'` exists, which MySQL would allow.
-            if sess.get(user_key(&name)).await?.is_some() {
+            // refused while `'r'@'%'` exists, which MySQL would allow -- and
+            // so is a name already created by this statement: `CREATE ROLE
+            // r, r` is MySQL's 1396 too, and `'r'@'localhost', 'r'@'%'` used
+            // to answer OK and keep one of them.
+            if queued.contains(&name) || sess.get(user_key(&name)).await?.is_some() {
                 if !if_not_exists {
                     return Err(Error::AccountOperation("CREATE ROLE", name, host));
                 }
-                if matches!(toks.get(i), Some(Tok::Sym(','))) {
-                    i += 1;
-                    continue;
-                }
-                break;
+                skipped.push((name, host));
+            } else {
+                // A role is a principal (empty password) plus a role marker.
+                let rec = UserRecord {
+                    digest: password_digest(b""),
+                    privilege: Privilege::Read,
+                };
+                // Like a new user, a new role grants nothing until granted some.
+                let role_puts = vec![
+                    (user_key(&name), encode_user(&rec)),
+                    (
+                        role_flag_key(&name),
+                        elyra_core::users::encode_role_host(&host),
+                    ),
+                    (
+                        elyra_core::users::ugrant_key(&name),
+                        elyra_core::users::encode_privset(0),
+                    ),
+                ];
+                deletes.extend(stale_account_keys(sess, &name, &role_puts).await?);
+                puts.extend(role_puts);
+                queued.push(name);
             }
-            // A role is a principal (empty password) plus a role marker.
-            let rec = UserRecord {
-                digest: password_digest(b""),
-                privilege: Privilege::Read,
-            };
-            // Like a new user, a new role grants nothing until granted some.
-            let role_puts = vec![
-                (user_key(&name), encode_user(&rec)),
-                (
-                    role_flag_key(&name),
-                    elyra_core::users::encode_role_host(&host),
-                ),
-                (
-                    elyra_core::users::ugrant_key(&name),
-                    elyra_core::users::encode_privset(0),
-                ),
-            ];
-            deletes.extend(stale_account_keys(sess, &name, &role_puts).await?);
-            puts.extend(role_puts);
             if matches!(toks.get(i), Some(Tok::Sym(','))) {
                 i += 1;
             } else {
@@ -636,6 +635,7 @@ pub async fn execute(
             return Err(Error::Parse("CREATE ROLE: expected a role name".into()));
         }
         sess.commit_write(puts, deletes).await?;
+        skipped_notes(3163, "already exists", &skipped);
         return Ok(QueryResult::Affected(0));
     }
 
@@ -643,39 +643,7 @@ pub async fn execute(
     if toks.first().map(|t| t.is_word("drop")).unwrap_or(false)
         && toks.get(1).map(|t| t.is_word("role")).unwrap_or(false)
     {
-        let mut i = 2;
-        let if_exists = toks.get(i).map(|t| t.is_word("if")).unwrap_or(false);
-        if if_exists {
-            i += 2;
-        }
-        let mut deletes = Vec::new();
-        let mut named = false;
-        while let Some((name, host, j)) = parse_account(&toks, i) {
-            named = true;
-            if !account_named(sess, &name, &host).await? {
-                if !if_exists {
-                    return Err(Error::AccountOperation("DROP ROLE", name, host));
-                }
-                i = j;
-                if matches!(toks.get(i), Some(Tok::Sym(','))) {
-                    i += 1;
-                    continue;
-                }
-                break;
-            }
-            deletes.extend(account_keys(sess, &name).await?);
-            i = j;
-            if matches!(toks.get(i), Some(Tok::Sym(','))) {
-                i += 1;
-            } else {
-                break;
-            }
-        }
-        if !named {
-            return Err(Error::Parse("DROP ROLE: expected a role name".into()));
-        }
-        sess.commit_write(vec![], deletes).await?;
-        return Ok(QueryResult::Affected(0));
+        return drop_accounts(&toks, sess, "DROP ROLE").await;
     }
 
     // Role membership: GRANT <role...> TO <user...>  /  REVOKE <role...> FROM
@@ -690,93 +658,83 @@ pub async fn execute(
         }
     }
 
-    // CREATE USER [IF NOT EXISTS] spec IDENTIFIED BY 'pw'
+    // CREATE USER [IF NOT EXISTS] spec [IDENTIFIED ...] [, spec ...]
     if toks.first().map(|t| t.is_word("create")).unwrap_or(false) {
         let mut i = 2; // after CREATE USER
         let if_not_exists = toks.get(i).map(|t| t.is_word("if")).unwrap_or(false);
         if if_not_exists {
             i += 3; // IF NOT EXISTS
         }
-        let (name, host, mut j) = parse_account(&toks, i)
-            .ok_or_else(|| Error::Parse("CREATE USER: expected a user name".into()))?;
-        if sess.get(user_key(&name)).await?.is_some() {
-            // An existing account is left as it is, password included.
-            if if_not_exists {
-                return Ok(QueryResult::Affected(0));
-            }
-            return Err(Error::AccountOperation("CREATE USER", name, host));
-        }
-        // IDENTIFIED BY 'pw' (optional → empty password)
-        let mut password = String::new();
-        if toks
-            .get(j)
-            .map(|t| t.is_word("identified"))
-            .unwrap_or(false)
-        {
-            // skip IDENTIFIED [WITH auth_plugin] BY
-            while j < toks.len() && !toks[j].is_word("by") {
-                j += 1;
-            }
-            if toks.get(j).map(|t| t.is_word("by")).unwrap_or(false) {
-                password = w(j + 1);
-            }
-        }
-        check_password_policy(&password)?;
-        let rec = UserRecord {
-            digest: password_digest(password.as_bytes()),
-            privilege: Privilege::Read,
-        };
-        // A new account has no privileges until granted some (MySQL's USAGE):
-        // an explicit empty set. An account created before this has none
-        // stored and keeps the global SELECT that used to be the default.
-        let puts = vec![
-            (user_key(&name), encode_user(&rec)),
-            (
-                elyra_core::users::ugrant_key(&name),
-                elyra_core::users::encode_privset(0),
-            ),
-        ];
-        let deletes = stale_account_keys(sess, &name, &puts).await?;
-        sess.commit_write(puts, deletes).await?;
-        return Ok(QueryResult::Affected(0));
-    }
-
-    // DROP USER [IF EXISTS] spec [, spec ...]
-    if toks.first().map(|t| t.is_word("drop")).unwrap_or(false) {
-        let mut i = 2;
-        let if_exists = toks.get(i).map(|t| t.is_word("if")).unwrap_or(false);
-        if if_exists {
-            i += 2; // IF EXISTS
-        }
+        let mut puts = Vec::new();
         let mut deletes = Vec::new();
-        let mut named = false;
-        while let Some((name, host, j)) = parse_account(&toks, i) {
-            named = true;
-            // All or nothing, as in MySQL: an error drops none of the names.
-            if !account_named(sess, &name, &host).await? {
-                if !if_exists {
-                    return Err(Error::AccountOperation("DROP USER", name, host));
+        let mut queued: Vec<String> = Vec::new();
+        let mut skipped = Vec::new();
+        // Every account named, each with its own password. Only the first
+        // used to be read: `CREATE USER a ..., b ...` answered OK without
+        // creating `b`.
+        loop {
+            let (name, host, mut j) = parse_account(&toks, i)
+                .ok_or_else(|| Error::Parse("CREATE USER: expected a user name".into()))?;
+            // IDENTIFIED [WITH plugin] [BY 'pw' | AS 'hash'] (none → empty
+            // password), read up to this account's end: the scan for BY used
+            // to run on into the next account's.
+            let mut password = String::new();
+            if toks.get(j).is_some_and(|t| t.is_word("identified")) {
+                j += 1;
+                if toks.get(j).is_some_and(|t| t.is_word("with")) {
+                    j += 2; // the plugin
                 }
-                i = j;
-                if matches!(toks.get(i), Some(Tok::Sym(','))) {
-                    i += 1;
-                    continue;
+                if toks.get(j).is_some_and(|t| t.is_word("by")) {
+                    password = w(j + 1);
+                    j += 2;
+                } else if toks.get(j).is_some_and(|t| t.is_word("as")) {
+                    j += 2;
                 }
-                break;
             }
-            deletes.extend(account_keys(sess, &name).await?);
             i = j;
+            // All or nothing, as in MySQL: an existing account, or one this
+            // statement already names (`CREATE USER u, u`: 1396), writes none.
+            if queued.contains(&name) || sess.get(user_key(&name)).await?.is_some() {
+                // An existing account is left as it is, password included.
+                if !if_not_exists {
+                    return Err(Error::AccountOperation("CREATE USER", name, host));
+                }
+                skipped.push((name, host));
+            } else {
+                check_password_policy(&password)?;
+                let rec = UserRecord {
+                    digest: password_digest(password.as_bytes()),
+                    privilege: Privilege::Read,
+                };
+                // A new account has no privileges until granted some (MySQL's
+                // USAGE): an explicit empty set. An account created before
+                // this has none stored and keeps the global SELECT that used
+                // to be the default.
+                let account_puts = vec![
+                    (user_key(&name), encode_user(&rec)),
+                    (
+                        elyra_core::users::ugrant_key(&name),
+                        elyra_core::users::encode_privset(0),
+                    ),
+                ];
+                deletes.extend(stale_account_keys(sess, &name, &account_puts).await?);
+                puts.extend(account_puts);
+                queued.push(name);
+            }
             if matches!(toks.get(i), Some(Tok::Sym(','))) {
                 i += 1;
             } else {
                 break;
             }
         }
-        if !named {
-            return Err(Error::Parse("DROP USER: expected a user name".into()));
-        }
-        sess.commit_write(vec![], deletes).await?;
+        sess.commit_write(puts, deletes).await?;
+        skipped_notes(3163, "already exists", &skipped);
         return Ok(QueryResult::Affected(0));
+    }
+
+    // DROP USER [IF EXISTS] spec [, spec ...]
+    if toks.first().map(|t| t.is_word("drop")).unwrap_or(false) {
+        return drop_accounts(&toks, sess, "DROP USER").await;
     }
 
     // ALTER USER spec IDENTIFIED BY 'pw'  |  SET PASSWORD [FOR spec] = 'pw'
@@ -795,6 +753,57 @@ pub async fn execute(
     }
 
     Err(Error::Parse("unsupported user-management statement".into()))
+}
+
+/// MySQL's notes for the accounts an `IF [NOT] EXISTS` passed over: 3163
+/// "already exists", 3162 "does not exist".
+fn skipped_notes(code: u16, what: &str, accounts: &[(String, String)]) {
+    for (name, host) in accounts {
+        crate::diag::note(code, || {
+            format!("Authorization ID '{name}'@'{host}' {what}.")
+        });
+    }
+}
+
+/// `DROP ROLE|USER [IF EXISTS] name [, name ...]`: all or nothing, as in
+/// MySQL -- an error drops none of the names. A name dropped earlier in the
+/// statement no longer exists: `DROP USER u, u` is MySQL's 1396, where it
+/// used to answer OK.
+async fn drop_accounts(toks: &[Tok], sess: &Session, op: &'static str) -> Result<QueryResult> {
+    let mut i = 2;
+    let if_exists = toks.get(i).map(|t| t.is_word("if")).unwrap_or(false);
+    if if_exists {
+        i += 2; // IF EXISTS
+    }
+    let mut deletes = Vec::new();
+    let mut dropped: Vec<String> = Vec::new();
+    let mut skipped = Vec::new();
+    let mut named = false;
+    while let Some((name, host, j)) = parse_account(toks, i) {
+        named = true;
+        i = j;
+        if dropped.contains(&name) || !account_named(sess, &name, &host).await? {
+            if !if_exists {
+                return Err(Error::AccountOperation(op, name, host));
+            }
+            skipped.push((name, host));
+        } else {
+            deletes.extend(account_keys(sess, &name).await?);
+            dropped.push(name);
+        }
+        if matches!(toks.get(i), Some(Tok::Sym(','))) {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    if !named {
+        let what = if op == "DROP ROLE" { "role" } else { "user" };
+        return Err(Error::Parse(format!("{op}: expected a {what} name")));
+    }
+    sess.commit_write(vec![], deletes).await?;
+    skipped_notes(3162, "does not exist", &skipped);
+    Ok(QueryResult::Affected(0))
 }
 
 async fn set_password(
