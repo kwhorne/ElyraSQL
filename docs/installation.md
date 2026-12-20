@@ -17,6 +17,22 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.35"
+
+    A 1.13.34 database opens in 1.13.35 without conversion, and no
+    configuration changes are needed. New column declarations, procedures,
+    triggers and materialized views carry a little more in the file
+    (TEXT limit flags, the creating `sql_mode`); 1.13.34 still reads them.
+    The default `sql_mode` is now MySQL 8.4's, `ONLY_FULL_GROUP_BY` and the
+    date and division modes included: a loose `GROUP BY` fails with 1055,
+    and a strict INSERT or UPDATE refuses zero dates (1292) and division by
+    zero (1365). Procedures, triggers and materialized views stored by
+    older versions keep running under the old default. `REPLACE` now needs
+    DELETE and `ON DUPLICATE KEY UPDATE` needs UPDATE, as in MySQL, and a
+    refused privilege is 1142/1143/1227/1044/1045, not 1105. A plain TEXT
+    holds 65,535 bytes in new tables. `LIMIT @v` is 1064, and `INTERVAL 1.5
+    DAY` rounds to two days. See the changelog.
+
 !!! note "Upgrading to 1.13.34"
 
     No change to the database file; a 1.13.33 database opens in 1.13.34
@@ -1213,8 +1229,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.34   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.34
+docker pull ghcr.io/kwhorne/elyrasql:1.13.35   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.35
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

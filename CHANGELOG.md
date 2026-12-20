@@ -6,8 +6,38 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.35] - 2026-12-20
+
+MySQL 8.4's default `sql_mode`, `ONLY_FULL_GROUP_BY` enforced, MySQL's
+conversion warnings, roles with hosts, MySQL's privilege errors, the TEXT
+byte limit, interval rounding and TIME arithmetic, outer aggregates in
+subqueries and LIMIT operands as in MySQL. Security: `REPLACE` and `ON
+DUPLICATE KEY UPDATE` no longer bypass DELETE and UPDATE privileges, and
+the `mysql` grant tables are no longer readable by every account.
+
 ### Upgrading
 
+- A plain `TEXT` column in a new or altered table holds 65,535 bytes: 1406
+  in strict mode, cut with warning 1265 otherwise. Columns of existing
+  tables keep no limit, and `SHOW CREATE TABLE` shows them as `LONGTEXT`,
+  so a dump restores them without one. New spatial columns show as
+  `point`, `geometry` and so on, and `CREATE TABLE ... SELECT` keeps a
+  copied column's type.
+- `REPLACE` needs INSERT and DELETE, and `INSERT ... ON DUPLICATE KEY
+  UPDATE` needs INSERT and UPDATE, as in MySQL; INSERT alone used to be
+  enough. A refused privilege is MySQL's 1142, 1143, 1227, 1044 or 1045
+  with its text, not 1105. `mysql.user`, `mysql.db`, `mysql.role_edges` and
+  `mysql.default_roles`, and another account's `SHOW GRANTS`, need global
+  SELECT.
+- A role granted to an account that is connected counts on that
+  connection after `SET ROLE` or a new login, as in MySQL, and
+  `COM_RESET_CONNECTION` keeps the active roles. Roles carry a host
+  (`'r'@'%'`), which `SHOW GRANTS` and `CURRENT_ROLE()` show.
+- Interval values are rounded as in MySQL (`INTERVAL 1.5 DAY` is two
+  days, `INTERVAL 1.5 SECOND` keeps the half second), TIME arithmetic
+  returns a TIME instead of NULL, a TIME read as a date is on the
+  statement's date in the session time zone, and interval results carry
+  MySQL's fixed digits.
 - `ONLY_FULL_GROUP_BY` is now in the default `sql_mode`, as in MySQL 8.4,
   and enforced. A query that reads, outside an aggregate, a column that is
   neither grouped nor determined by the grouped columns now fails with 1055
