@@ -1571,6 +1571,7 @@ pub async fn explain(db: &Session, stmt: &sqlparser::ast::Statement) -> Result<Q
 /// behave (character sets, timeouts, case sensitivity, packet size, ...).
 fn system_variables() -> Vec<(&'static str, String)> {
     vec![
+        ("activate_all_roles_on_login", "ON".into()),
         ("auto_increment_increment", "1".into()),
         ("autocommit", "ON".into()),
         ("character_set_client", "utf8mb4".into()),
@@ -8078,8 +8079,21 @@ fn map_ref_action(a: &Option<sqlparser::ast::ReferentialAction>) -> RefAction {
 /// `USER()`, `CURRENT_USER()` and `CONNECTION_ID()` answer for the connection
 /// (or, inside a procedure, its definer).
 pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
+    eval_scalar_with_role(sess, sql, None)
+}
+
+/// [`eval_scalar_as`], with `CURRENT_ROLE()` answering `current_role` (read
+/// by the caller, see `roles::current_role`).
+pub(crate) fn eval_scalar_with_role(
+    sess: &Session,
+    sql: &str,
+    current_role: Option<&str>,
+) -> Result<Value> {
     let mut e = parse_scalar_expr(sql)?;
     crate::sessfn::rewrite_identity(&mut e, &sess.identity(), sess.definer());
+    if let Some(roles) = current_role {
+        crate::sessfn::rewrite_current_role(&mut e, roles);
+    }
     predicate::eval_row(&e, &Schema::new(vec![]), &[])
 }
 

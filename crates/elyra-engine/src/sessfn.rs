@@ -85,6 +85,33 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     });
 }
 
+/// Whether `node` calls `CURRENT_ROLE()`, which [`rewrite_current_role`]
+/// resolves: the active roles are read from storage, so only a statement
+/// that asks for them pays for that.
+pub fn mentions_current_role<V: sqlparser::ast::Visit>(node: &V) -> bool {
+    use std::ops::ControlFlow;
+    sqlparser::ast::visit_expressions(node, |e| {
+        if niladic_name(e).as_deref() == Some("current_role") {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .is_break()
+}
+
+/// Replace every `CURRENT_ROLE()` in `node` with `roles`, what it answers for
+/// the session (see `roles::current_role`).
+pub fn rewrite_current_role<V: sqlparser::ast::VisitMut>(node: &mut V, roles: &str) {
+    use std::ops::ControlFlow;
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if niladic_name(e).as_deref() == Some("current_role") {
+            *e = str_lit(roles);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+}
+
 /// Statements whose expressions run now, so identity functions in them are
 /// resolved. DDL is left alone: a view, routine, trigger or column default
 /// stores its expressions and evaluates them later, as whoever runs them then.

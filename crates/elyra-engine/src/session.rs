@@ -207,6 +207,21 @@ impl Drop for DefinerGuard<'_> {
     }
 }
 
+/// The roles active on a session (`SET ROLE`), out of those granted to its
+/// account. A role granted or revoked later is read fresh, so revoking one
+/// takes its privileges away from the next statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoleSelection {
+    /// Every granted role: the state at login, and after `SET ROLE ALL`.
+    All,
+    /// Every granted role but these (`SET ROLE ALL EXCEPT ...`).
+    AllExcept(Vec<String>),
+    /// These roles, as far as they are still granted (`SET ROLE r1, r2`,
+    /// `SET ROLE NONE`, `SET ROLE DEFAULT`). `CURRENT_ROLE()` lists them
+    /// even after one is revoked, as MySQL does.
+    Only(Vec<String>),
+}
+
 /// The sql_mode a session starts with, and `@@GLOBAL.sql_mode`.
 pub const DEFAULT_SQL_MODE: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
 
@@ -269,6 +284,10 @@ pub struct Session {
     cancel: Arc<elyra_core::cancel::QueryCancel>,
     /// Who is connected, for `USER()`, `CURRENT_USER()` and `CONNECTION_ID()`.
     identity: Mutex<crate::sessfn::Identity>,
+    /// The roles `SET ROLE` made active, with the account it was run for.
+    /// `None` until then: every role granted to the account is active, as
+    /// with MySQL's `activate_all_roles_on_login`.
+    role_selection: Mutex<Option<(String, RoleSelection)>>,
     /// How many procedure or trigger bodies are running: inside one,
     /// `CURRENT_USER()` is the definer's account, as in MySQL.
     definer_depth: std::sync::atomic::AtomicUsize,
@@ -424,6 +443,7 @@ impl Session {
             client_found_rows: std::sync::atomic::AtomicBool::new(false),
             cancel: Arc::new(elyra_core::cancel::QueryCancel::new()),
             identity: Mutex::new(crate::sessfn::Identity::default()),
+            role_selection: Mutex::new(None),
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
             view_clauses: Mutex::new(None),
             local_relations: Mutex::new(std::collections::HashMap::new()),
@@ -899,6 +919,32 @@ impl Session {
     /// authenticated.
     pub fn set_identity(&self, identity: crate::sessfn::Identity) {
         *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = identity;
+        // A new login starts with every granted role active.
+        *self
+            .role_selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Record `SET ROLE` for `user`.
+    pub fn set_role_selection(&self, user: &str, selection: RoleSelection) {
+        *self
+            .role_selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((user.to_string(), selection));
+    }
+
+    /// Which of `user`'s granted roles count on this session: what `SET ROLE`
+    /// chose for that account, or all of them.
+    pub fn role_selection(&self, user: &str) -> RoleSelection {
+        match &*self
+            .role_selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+        {
+            Some((who, selection)) if who == user => selection.clone(),
+            _ => RoleSelection::All,
+        }
     }
 
     pub fn identity(&self) -> crate::sessfn::Identity {

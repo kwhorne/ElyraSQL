@@ -26,12 +26,17 @@ mod indexddl;
 mod jsonvalue;
 mod keyenc;
 pub mod lockmgr;
+#[cfg(test)]
+mod matview_privilege_tests;
 mod nestjoin;
 mod opprec;
 pub mod params;
 mod plancache;
 mod predicate;
 mod proc;
+mod roles;
+#[cfg(test)]
+mod roles_tests;
 mod rowdec;
 mod schemacache;
 mod sessfn;
@@ -197,9 +202,9 @@ impl Engine {
     /// The privilege tier `user` holds now: `privilege` -- the connection's
     /// own, its account's or the tier it was configured with at startup --
     /// raised by every role granted to the account. Roles are read fresh, so
-    /// one granted or revoked applies to the next statement. (Every granted
-    /// role counts: there is no `SET ROLE`, so all of them are active, as with
-    /// MySQL's `activate_all_roles_on_login`.)
+    /// one granted or revoked applies to the next statement. (The roles that
+    /// count are those active on `sess`: every granted one, as with MySQL's
+    /// `activate_all_roles_on_login`, until `SET ROLE` narrows them.)
     ///
     /// This is who the account is. The server asks it for what only an
     /// administrator may do outside any statement -- the reserved connection
@@ -908,10 +913,19 @@ impl Engine {
 
     /// Handle CREATE / REFRESH / DROP MATERIALIZED VIEW by driving ordinary
     /// CTAS / DROP / catalog writes.
+    ///
+    /// `granted` is what the caller holds for this statement (at least WRITE).
+    /// CREATE and REFRESH need no more: the DROP TABLE and CREATE TABLE ... AS
+    /// they run inside are the server's upkeep of the view and run with its
+    /// own authority, as the refresh of a stale view on read does. What the
+    /// view's query reads is checked against the caller first, so a view
+    /// never shows anyone what they could not read themselves. DROP is the
+    /// DROP TABLE it amounts to, checked as the caller's.
     async fn materialized_view(
         &self,
         sql: &str,
         privilege: Privilege,
+        granted: Privilege,
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
@@ -935,7 +949,13 @@ impl Engine {
             let name = mysql_table_name_fragment(raw_name)?;
             let name = exec::stored_table_ident(sess, &name)?;
             let ctas = format!("CREATE TABLE `{name}` AS {query}");
-            Box::pin(self.execute_as(&ctas, privilege, user, sess)).await?;
+            if granted >= Privilege::Admin {
+                Box::pin(self.execute_as(&ctas, privilege, user, sess)).await?;
+            } else {
+                self.authorize_matview_create(&name, user, sess).await?;
+                self.authorize_matview_query(&query, user, sess).await?;
+                Box::pin(self.execute_as(&ctas, Privilege::Admin, "", sess)).await?;
+            }
             let dep = exec::matview_deps_put(sess, &name, &query).await?;
             sess.commit_write(
                 vec![(catalog::matview_key(&name), query.into_bytes()), dep],
@@ -949,8 +969,21 @@ impl Engine {
             let raw_name = rest.trim().trim_end_matches(';');
             let name = mysql_table_name_fragment(raw_name)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            self.refresh_matview_atomic(&name, privilege, user, sess)
-                .await?;
+            if granted >= Privilege::Admin {
+                self.refresh_matview_atomic(&name, privilege, user, sess)
+                    .await?;
+            } else {
+                let Some(query) = sess.get(catalog::matview_key(&name)).await? else {
+                    return Err(Error::Catalog(
+                        CatalogError::Missing,
+                        format!("no such materialized view: {name}"),
+                    ));
+                };
+                self.authorize_matview_query(&String::from_utf8_lossy(&query), user, sess)
+                    .await?;
+                self.refresh_matview_atomic(&name, Privilege::Admin, "", sess)
+                    .await?;
+            }
             return Ok(vec![QueryResult::empty_ok()]);
         }
 
@@ -975,6 +1008,35 @@ impl Engine {
         )
         .await?;
         Ok(vec![QueryResult::empty_ok()])
+    }
+
+    /// Whether `user` may read everything a materialized view's `query`
+    /// reads: the check its SELECT would get run directly, column grants and
+    /// views' definers included.
+    async fn authorize_matview_query(&self, query: &str, user: &str, sess: &Session) -> Result<()> {
+        if user.is_empty() {
+            return Ok(());
+        }
+        let stmt = Statement::Query(Box::new(exec::parse_query(query)?));
+        self.authorize_reads(user, &stmt, sess).await
+    }
+
+    /// Whether `user` -- holding WRITE, short of ADMIN -- may create the
+    /// materialized view `name`: an account created with CREATE USER needs the
+    /// CREATE privilege, on every table or on that one, as for `CREATE TABLE
+    /// ... AS SELECT` in MySQL. An account configured at startup with `write`
+    /// has it.
+    async fn authorize_matview_create(&self, name: &str, user: &str, sess: &Session) -> Result<()> {
+        if user.is_empty() || !users::is_stored_account(sess, user).await? {
+            return Ok(());
+        }
+        let have = users::effective_table_privset(sess, user, name).await?;
+        if have & elyra_core::users::priv_bits::CREATE == 0 {
+            return Err(Error::Query(format!(
+                "access denied: CREATE command denied to user '{user}' for table '{name}'"
+            )));
+        }
+        Ok(())
     }
 
     /// Recompute a materialized view (DROP + CTAS) and refresh its dependency
@@ -1351,6 +1413,30 @@ impl Engine {
             sess.commit().await?;
         }
 
+        // SET ROLE (this session's active roles) and SET DEFAULT ROLE (an
+        // account's): parsed here, as the other account statements are.
+        if head.starts_with("set") {
+            if let Some(kind) = roles::role_statement(trimmed) {
+                match kind {
+                    // Boxed, as every branch here: inlined, each grew the
+                    // future of every statement this function runs.
+                    roles::RoleStatement::SetRole => {
+                        Box::pin(roles::set_role(trimmed, sess, user)).await?
+                    }
+                    roles::RoleStatement::SetDefaultRole => {
+                        let granted =
+                            Box::pin(self.statement_privilege(privilege, user, sess)).await?;
+                        let writable = !self.node_read_only();
+                        Box::pin(roles::set_default_role(
+                            trimmed, sess, user, granted, writable,
+                        ))
+                        .await?
+                    }
+                }
+                return Ok(vec![QueryResult::empty_ok()]);
+            }
+        }
+
         // Writes handled as text below never reach the per-statement check in
         // `run_statements`, so a read-only transaction refuses them here.
         if text_statement_writes(&head) && sess.read_only_now() {
@@ -1444,7 +1530,12 @@ impl Engine {
                     let name = rest[..eq].trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
                     let subst = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
-                    let v = exec::eval_scalar_as(sess, &subst)?;
+                    let current_role = if contains_ci(&subst, "current_role") {
+                        Some(Box::pin(roles::current_role(sess, user)).await?)
+                    } else {
+                        None
+                    };
+                    let v = exec::eval_scalar_with_role(sess, &subst, current_role.as_deref())?;
                     sess.set_user_var(&name, v);
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
@@ -1768,11 +1859,9 @@ impl Engine {
             || head.starts_with("refresh materialized")
             || head.starts_with("drop materialized")
         {
-            require_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::MaterializedViews,
-            )?;
-            return self.materialized_view(trimmed, privilege, user, sess).await;
+            let granted = self.statement_privilege(privilege, user, sess).await?;
+            require_privilege(granted, PrivilegedAction::MaterializedViews)?;
+            return Box::pin(self.materialized_view(trimmed, privilege, granted, user, sess)).await;
         }
 
         // LOAD DATA INFILE '<server-side path>' INTO TABLE t ... — reads a file on
@@ -2642,6 +2731,14 @@ impl Engine {
             // `execute_stmt` -- about half of the 18 KB the attempt's future
             // allocated and copied for every statement.
             let mut stmt = Box::new(stmt);
+            // CURRENT_ROLE() reads the account's roles, so it is resolved
+            // here, where that can wait, and only when asked for.
+            let current_role =
+                if sessfn::resolves_identity(&stmt) && sessfn::mentions_current_role(&*stmt) {
+                    Some(Box::pin(roles::current_role(sess, user)).await?)
+                } else {
+                    None
+                };
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
@@ -2659,6 +2756,9 @@ impl Engine {
                 );
                 if sessfn::resolves_identity(stmt) {
                     sessfn::rewrite_identity(stmt, &sess.identity(), sess.definer());
+                    if let Some(roles) = &current_role {
+                        sessfn::rewrite_current_role(stmt, roles);
+                    }
                 }
                 // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
                 nestjoin::flatten(stmt);
@@ -3922,6 +4022,7 @@ fn text_commits_implicitly(head: &str) -> bool {
         "grant ",
         "revoke ",
         "set password",
+        "set default role",
         "lock table",
         "flush ",
         "analyze ",
