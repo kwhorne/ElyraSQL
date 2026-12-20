@@ -175,6 +175,64 @@ pub struct ResultColumnMetadata {
     /// or `LONG` and sends it that wide over the binary protocol. `None` for
     /// a BIGINT and for an expression.
     pub declared_int: Option<DeclaredInt>,
+    /// An ENUM or SET column's members. Its value is stored as text, but
+    /// MySQL computes with and compares against a number by its index (an
+    /// ENUM's 1-based position, a SET's bits): `WHERE e = 1`, `e + 0`.
+    pub members: Option<Members>,
+}
+
+/// The members of an ENUM or SET column, interned: a column's metadata is
+/// copied freely, and the distinct member lists are as few as the tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Members {
+    pub set: bool,
+    pub names: &'static [&'static str],
+}
+
+impl Members {
+    /// The members `names` of an ENUM, or of a SET (`set`), interned.
+    pub fn intern(set: bool, names: Vec<String>) -> Members {
+        type Interned = std::collections::HashMap<(bool, Vec<String>), &'static [&'static str]>;
+        static INTERNED: std::sync::OnceLock<std::sync::Mutex<Interned>> =
+            std::sync::OnceLock::new();
+        let mut interned = INTERNED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let names = *interned.entry((set, names.clone())).or_insert_with(|| {
+            let leaked: Vec<&'static str> = names
+                .into_iter()
+                .map(|n| &*Box::leak(n.into_boxed_str()))
+                .collect();
+            Box::leak(leaked.into_boxed_slice())
+        });
+        Members { set, names }
+    }
+
+    /// The number MySQL computes with for the stored `text`: an ENUM's
+    /// 1-based position (0 for `''`), a SET's bits. `None` for text that is
+    /// no member (it was refused when stored).
+    pub fn number(&self, text: &str) -> Option<u64> {
+        let position = |part: &str| {
+            self.names
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(part.trim_end_matches(' ')))
+        };
+        if !self.set {
+            if text.is_empty() {
+                return Some(0);
+            }
+            return position(text).map(|i| i as u64 + 1);
+        }
+        if text.is_empty() {
+            return Some(0);
+        }
+        let mut bits = 0u64;
+        for part in text.split(',') {
+            bits |= 1u64.checked_shl(u32::try_from(position(part)?).ok()?)?;
+        }
+        Some(bits)
+    }
 }
 
 /// The integer type a column was declared with, narrower than the BIGINT it
@@ -329,6 +387,7 @@ mod schema_metadata_tests {
                     zerofill: false,
                     hybrid: false,
                     declared_int: None,
+                    members: None,
                 };
                 column
             })

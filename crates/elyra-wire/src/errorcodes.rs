@@ -1939,6 +1939,10 @@ pub enum ErrorKind {
     /// Expression #%u of ORDER BY contains aggregate function and applies to
     /// the result of a non-aggregated query
     ER_AGGREGATE_ORDER_NON_AGG_QUERY = 3029,
+    /// Expression #%u of ORDER BY clause is not in SELECT list, references
+    /// column '%s' which is not in SELECT list; this is incompatible with
+    /// DISTINCT
+    ER_FIELD_IN_ORDER_NOT_SELECT = 3065,
     /// Window '%s': ORDER BY or PARTITION BY uses legacy position indication
     /// which is not supported, use expression.
     ER_WINDOW_ILLEGAL_ORDER_BY = 3592,
@@ -2850,6 +2854,7 @@ impl From<u16> for ErrorKind {
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
             3523_u16 => ErrorKind::ER_UNKNOWN_AUTHID,
             3530_u16 => ErrorKind::ER_ROLE_NOT_GRANTED,
+            3065_u16 => ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT,
             3592_u16 => ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY,
             3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
@@ -3755,6 +3760,7 @@ impl ErrorKind {
             | ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER
             | ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             | ErrorKind::ER_AGGREGATE_ORDER_NON_AGG_QUERY
+            | ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT
             | ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY
             | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
             | ErrorKind::ER_UNKNOWN_AUTHID

@@ -593,14 +593,14 @@ async fn to_days_and_to_seconds_count_mysqls_days() {
 fn interval_values_read_as_mysql_reads_them() {
     use crate::interval::{interval_int, single_step, Step, UnitKind};
     use elyra_core::Value;
-    assert_eq!(interval_int(&Value::Decimal(15, 1)), Some(2));
-    assert_eq!(interval_int(&Value::Decimal(-15, 1)), Some(-2));
-    assert_eq!(interval_int(&Value::Decimal(14, 1)), Some(1));
-    assert_eq!(interval_int(&Value::Float(2.5)), Some(2));
-    assert_eq!(interval_int(&Value::Float(-3.5)), Some(-4));
-    assert_eq!(interval_int(&Value::Text("  7 ".into())), Some(7));
-    assert_eq!(interval_int(&Value::UInt(u64::MAX)), Some(-1));
-    assert_eq!(interval_int(&Value::Null), None);
+    assert_eq!(interval_int(&Value::Decimal(15, 1)).unwrap(), Some(2));
+    assert_eq!(interval_int(&Value::Decimal(-15, 1)).unwrap(), Some(-2));
+    assert_eq!(interval_int(&Value::Decimal(14, 1)).unwrap(), Some(1));
+    assert_eq!(interval_int(&Value::Float(2.5)).unwrap(), Some(2));
+    assert_eq!(interval_int(&Value::Float(-3.5)).unwrap(), Some(-4));
+    assert_eq!(interval_int(&Value::Text("  7 ".into())).unwrap(), Some(7));
+    assert_eq!(interval_int(&Value::UInt(u64::MAX)).unwrap(), Some(-1));
+    assert_eq!(interval_int(&Value::Null).unwrap(), None);
     assert_eq!(
         single_step("second", &Value::Decimal(-25, 1)).unwrap(),
         Some(Step {

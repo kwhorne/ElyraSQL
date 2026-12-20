@@ -15,6 +15,7 @@ mod catalog;
 mod cexpr;
 mod colcache;
 pub mod collmig;
+mod convert;
 mod cpred;
 mod definer;
 pub mod diag;
@@ -23,6 +24,7 @@ pub mod embedix;
 mod eval;
 mod exec;
 mod ft;
+mod fullgroup;
 #[cfg(test)]
 mod group_subquery_tests;
 mod idalloc;
@@ -41,6 +43,8 @@ mod matview_privilege_tests;
 #[cfg(test)]
 mod mysql_syntax_tests;
 mod nestjoin;
+#[cfg(test)]
+mod only_full_group_by_tests;
 mod opprec;
 pub mod params;
 #[cfg(test)]
@@ -55,6 +59,8 @@ mod role_host_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(test)]
+mod routine_sql_mode_tests;
 mod rowdec;
 mod schemacache;
 #[cfg(test)]
@@ -194,6 +200,7 @@ type RetryGates = std::sync::Arc<
 
 impl Engine {
     pub fn new(db: Db) -> Self {
+        diag::carry_into_reads();
         Self {
             db,
             vindex: vindex::VectorRegistry::new(),
@@ -471,6 +478,14 @@ impl Engine {
                         None => Value::Null,
                     };
                     env.insert(name.to_ascii_lowercase(), v);
+                }
+                ProcStmt::Set { name, expr } if sets_session_sql_mode(name, env) => {
+                    // The session's sql_mode, which the CALL puts back when it
+                    // ends. It used to become a local variable named
+                    // `sql_mode`, which `@@sql_mode` later in the body was then
+                    // rewritten to read -- a syntax error.
+                    let sql = format!("SET SESSION sql_mode = {}", subst_proc(expr, env, sess));
+                    Box::pin(self.execute_as(&sql, privilege, user, sess)).await?;
                 }
                 ProcStmt::Set { name, expr } => {
                     let local = !name.starts_with('@');
@@ -1047,8 +1062,14 @@ impl Engine {
                 Box::pin(self.execute_as(&view.ctas, Privilege::Admin, "", sess)).await?;
             }
             let dep = exec::matview_deps_put(sess, &name, &query).await?;
+            // Every refresh runs the query under the mode it was created in.
+            let sql_mode = session::canonical_sql_mode(&sess.sql_mode());
             sess.commit_write(
-                vec![(catalog::matview_key(&name), query.into_bytes()), dep],
+                vec![
+                    (catalog::matview_key(&name), query.into_bytes()),
+                    (catalog::matview_mode_key(&name), sql_mode.into_bytes()),
+                    dep,
+                ],
                 vec![],
             )
             .await?;
@@ -1098,7 +1119,11 @@ impl Engine {
         Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
         sess.commit_write(
             vec![],
-            vec![catalog::matview_key(&name), catalog::matdep_key(&name)],
+            vec![
+                catalog::matview_key(&name),
+                catalog::matview_mode_key(&name),
+                catalog::matdep_key(&name),
+            ],
         )
         .await?;
         Ok(vec![QueryResult::empty_ok()])
@@ -1185,6 +1210,11 @@ impl Engine {
             }
         };
         let view = self.matview_definition(name, &query, sess)?;
+        // Under the mode the view was created in, as a stored routine runs,
+        // whoever reads or refreshes it: one stored by 1.13.34 with a loose
+        // GROUP BY failed every read in a default session, refresh included.
+        let sql_mode = catalog::matview_sql_mode(sess, name).await?;
+        let _sql_mode = sess.switch_sql_mode(&sql_mode);
         let drop = format!("DROP TABLE {}", quote_ident(name));
         Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
         Box::pin(self.execute_as(&view.ctas, privilege, user, sess)).await?;
@@ -1282,7 +1312,9 @@ impl Engine {
         sess.enter_call()?;
         let _definer = sess.as_definer();
         let mut result = Ok(());
-        for sql in pending {
+        for (sql, sql_mode) in pending {
+            // Under the trigger's own sql_mode; the statement's comes back after.
+            let _sql_mode = sess.switch_sql_mode(&sql_mode);
             if let Err(e) = Box::pin(self.execute_as(&sql, Privilege::Admin, "", sess)).await {
                 result = Err(e);
                 break;
@@ -2228,6 +2260,8 @@ impl Engine {
             t.name = exec::object_ident(sess, &trigger)?;
             let table = mysql_trigger_table(trimmed)?;
             t.table = exec::stored_table_ident(sess, &table)?;
+            // Its body runs under the mode it is created under, as in MySQL.
+            t.sql_mode = Some(session::canonical_sql_mode(&sess.sql_mode()));
             if session::is_temp_table_name(&t.table) {
                 return Err(Error::TriggerTempTable(
                     session::temp_table_client_name(&t.table).to_string(),
@@ -2315,6 +2349,8 @@ impl Engine {
                 name: name.clone(),
                 definition,
                 created: predicate::wall_micros() / 1_000_000 * 1_000_000,
+                // Its body runs under the mode it is created under, as in MySQL.
+                sql_mode: Some(session::canonical_sql_mode(&sess.sql_mode())),
             };
             let source = bincode::serialize(&source).map_err(|e| Error::Storage(e.to_string()))?;
             sess.commit_write(
@@ -2423,6 +2459,16 @@ impl Engine {
                     }
                 }
             }
+            // The body runs under the sql_mode the procedure was created with,
+            // and the caller's comes back when it ends, however it ends -- as
+            // in MySQL. One from before modes were recorded runs under the
+            // default it always ran under.
+            let sql_mode = catalog::load_proc_source(sess, &name)
+                .await?
+                .map_or(session::LEGACY_ROUTINE_SQL_MODE.to_string(), |source| {
+                    source.sql_mode().to_string()
+                });
+            let _sql_mode = sess.switch_sql_mode(&sql_mode);
             let stmts = proc::parse(&def.body)?;
             let mut ctx = proc::ProcCtx::default();
             sess.enter_call()?;
@@ -3171,6 +3217,12 @@ impl Engine {
             if !user.is_empty() {
                 self.authorize_reads(user, &stmt, sess).await?;
             }
+            // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
+            // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
+            if sess.only_full_group_by() {
+                Box::pin(fullgroup::check(sess, &stmt)).await?;
+            }
+            fullgroup::strip_any_value_in(&mut stmt);
             // A statement after the first in one query string: the same implicit
             // commit as above, per statement.
             if sess.in_txn() && sess.implicit_commit_allowed() && commits_implicitly(&stmt) {
@@ -3338,6 +3390,8 @@ impl Engine {
                     _guards.push(lockmgr::transient(&self.locks, &t, mode).await?);
                 }
             }
+            // The constants this statement reads once are its own.
+            let _once = diag::once_scope();
             self.execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
                 .await
         }
@@ -4862,10 +4916,18 @@ fn truthy(v: &Value) -> bool {
 /// SET/DECLARE right-hand sides evaluate directly (not via `execute_as`, which
 /// resolves `@vars` itself), so they need this pre-pass.
 fn subst_proc(sql: &str, env: &std::collections::HashMap<String, Value>, sess: &Session) -> String {
-    exec::substitute_vars(
-        &exec::substitute_uvars(sql, &sess.user_vars_snapshot()),
-        env,
-    )
+    let sql = exec::substitute_uvars(sql, &sess.user_vars_snapshot());
+    // `@@name` reads the session's variable, as it does outside a body -- the
+    // routine's sql_mode for `@@sql_mode` -- and before the body's variables
+    // are put in, so that a parameter or local named `sql_mode` is not.
+    // An expression the body evaluates itself (`SET x = @@sql_mode`) used to
+    // read the server default.
+    let sql = if sql.contains("@@") {
+        exec::substitute_system_vars(&sql, |name| sess.system_var(name))
+    } else {
+        sql
+    };
+    exec::substitute_vars(&sql, env)
 }
 
 fn object_name_last(name: &sqlparser::ast::ObjectName) -> Option<String> {
@@ -5928,7 +5990,31 @@ fn parse_create_trigger(sql: &str) -> Result<catalog::TriggerDef> {
         before,
         event,
         body,
+        sql_mode: None,
     })
+}
+
+/// Whether `SET <name> = ...` in a procedure body sets the session's sql_mode:
+/// `@@sql_mode`, `@@session.sql_mode`, `SESSION sql_mode`, or a bare
+/// `sql_mode` that no parameter or local variable of that name hides -- as
+/// MySQL resolves the name.
+fn sets_session_sql_mode(name: &str, env: &std::collections::HashMap<String, Value>) -> bool {
+    let name = name.trim().to_ascii_lowercase();
+    let (scoped, var) = if let Some(rest) = name.strip_prefix("@@") {
+        let var = ["session.", "local."]
+            .iter()
+            .find_map(|scope| rest.strip_prefix(scope))
+            .unwrap_or(rest);
+        (true, var)
+    } else if let Some(rest) = ["session ", "local "]
+        .iter()
+        .find_map(|scope| name.strip_prefix(scope))
+    {
+        (true, rest.trim())
+    } else {
+        (false, name.as_str())
+    };
+    var == "sql_mode" && (scoped || !env.contains_key("sql_mode"))
 }
 
 /// Parse `CREATE [OR REPLACE] PROCEDURE name(params) BEGIN <body> END` into the
@@ -9983,7 +10069,7 @@ mod sqlx_session_setup_tests {
         // And the variable is untouched by any of them.
         assert_eq!(
             text(&row(&engine, &session, "SELECT @@sql_mode").await[0]),
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+            crate::session::DEFAULT_SQL_MODE
         );
     }
 
@@ -12905,6 +12991,8 @@ mod schema_cache_race_tests {
 #[cfg(test)]
 mod prepared_plan_tests;
 
+#[cfg(test)]
+mod conversion_warnings_tests;
 #[cfg(test)]
 mod text_limit_tests;
 #[cfg(test)]

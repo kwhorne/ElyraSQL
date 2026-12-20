@@ -812,6 +812,40 @@ fn merged_plain_column(relation: &TableFactor, name: &str) -> bool {
     plain_column_in(item, &select.from)
 }
 
+/// Whether output column `at` (named `name`) of `query`, a derived table,
+/// view or CTE, is one MySQL merges and defines there as a plain column: to
+/// `GROUP BY name`, a select-list alias over it takes the name (see
+/// `alias_over_column`). For `ONLY_FULL_GROUP_BY`'s check, which reads the
+/// statement before views and CTEs are put in.
+pub(crate) fn merged_output_is_plain(query: &SqlQuery, at: usize, name: &str) -> bool {
+    if !merged_derived(query) {
+        return false;
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return false;
+    };
+    let wildcard = select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    });
+    if !wildcard {
+        return match select.projection.get(at) {
+            Some(SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) => {
+                plain_column_in(expr, &select.from)
+            }
+            _ => false,
+        };
+    }
+    let derived = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query.clone()),
+        alias: None,
+    };
+    merged_plain_column(&derived, name)
+}
+
 /// Whether `expr` is a plain column of a relation of `from`: a table's, or
 /// a merged derived table's plain one.
 fn plain_column_in(expr: &Expr, from: &[TableWithJoins]) -> bool {

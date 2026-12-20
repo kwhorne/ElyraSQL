@@ -90,7 +90,8 @@ impl AggPlan {
     /// aggregates -- so its value is just the matching row count, which a
     /// covering index can supply without fetching any rows.
     pub fn is_count_star_only(&self) -> bool {
-        self.group_cols.is_empty()
+        !self.reads_sample()
+            && self.group_cols.is_empty()
             && self.arg_exprs.is_empty()
             && self.aggs.len() == 1
             && matches!(self.aggs[0].func, elyra_olap::AggFunc::CountStar)
@@ -246,6 +247,47 @@ impl AggPlan {
                 OutCol::Agg(_) | OutCol::Computed(_) => None,
             })
             .collect()
+    }
+
+    /// The select-list expressions computed per group over its sample row
+    /// and the aggregate results, with the schema they read: the input
+    /// columns, then the results (`__agg_i`).
+    pub fn computed_exprs(&self) -> (impl Iterator<Item = &Expr>, &Schema) {
+        let exprs = self.plan.iter().filter_map(|column| match column {
+            OutCol::Computed(expr) => Some(&**expr),
+            OutCol::Column(_) | OutCol::Agg(_) => None,
+        });
+        (exprs, &self.eval_schema)
+    }
+
+    /// Whether the output reads a table column of a group's sample row,
+    /// directly or in a computed item (`SELECT a, COUNT(*)` without
+    /// ONLY_FULL_GROUP_BY, `ANY_VALUE(a)`): a path that keeps no row of the
+    /// table cannot answer it. An expression that cannot be resolved counts.
+    pub fn reads_sample(&self) -> bool {
+        let base = self.input_schema.columns.len();
+        self.plan.iter().any(|column| match column {
+            OutCol::Column(_) => true,
+            OutCol::Agg(_) => false,
+            OutCol::Computed(expr) => {
+                let mut reads = false;
+                let _ = sqlparser::ast::visit_expressions(&**expr, |e| {
+                    let parts = match e {
+                        Expr::Identifier(id) => std::slice::from_ref(id),
+                        Expr::CompoundIdentifier(parts) => parts.as_slice(),
+                        _ => return std::ops::ControlFlow::Continue(()),
+                    };
+                    match crate::predicate::resolve_index_parts(parts, &self.eval_schema) {
+                        Ok(i) if i >= base => std::ops::ControlFlow::Continue(()),
+                        _ => {
+                            reads = true;
+                            std::ops::ControlFlow::Break(())
+                        }
+                    }
+                });
+                reads
+            }
+        })
     }
 
     /// Append the evaluated argument expressions to a row (if any).

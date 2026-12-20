@@ -216,6 +216,9 @@ async fn engine_w() -> (Engine, Session) {
     let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
     let s = e.session();
     for sql in [
+        // Measured on MySQL with ONLY_FULL_GROUP_BY off: these group by a
+        // constant or read columns the groups do not determine (1055 with it).
+        "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'",
         "CREATE TABLE w (id INT, c INT, n INT)",
         "INSERT INTO w VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 2), (5, 3, 1)",
         "CREATE TABLE w2 (c INT, z INT)",

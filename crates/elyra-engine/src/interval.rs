@@ -214,23 +214,19 @@ fn interval_fields(text: &[u8], count: usize, microseconds: bool) -> Option<Vec<
 
 /// `EXTRACT(unit FROM v)` for a compound unit, as MySQL computes it: the
 /// fields side by side as decimal digits (`HOUR_MINUTE` of 12:34:56 is 1234).
-/// `YEAR_MONTH` reads `v` as a date, a TIME as today at that time; the others read it as a time, so a TIME
-/// gives its hours whole and its sign (`DAY_HOUR` of `-38:00:00` is -38), a
-/// DATETIME its time of day, and text or a number that holds a date and a
-/// time its day of the month too. `None` for NULL or what is no such value.
-pub(crate) fn extract(unit: Compound, v: &Value) -> Option<i64> {
+/// `YEAR_MONTH` reads `v` as a date (see
+/// [`crate::predicate::extract_year_month`]); the others read it as a time,
+/// so a TIME gives its hours whole and its sign (`DAY_HOUR` of `-38:00:00` is
+/// -38), a DATETIME its time of day, and text or a number that holds a date
+/// and a time its day of the month too. NULL for NULL or what is no such
+/// value, with MySQL's warning.
+pub(crate) fn extract(unit: Compound, v: &Value) -> elyra_core::Result<Value> {
     if unit == Compound::YearMonth {
-        let micros = match v {
-            // A TIME is today at that time, as MySQL reads it as a date.
-            Value::Time(t) => crate::predicate::today_micros() + t,
-            Value::Null => return None,
-            _ => v.read_datetime()?.micros,
-        };
-        let (year, month, _) =
-            elyra_core::datetime::civil_from_days(micros.div_euclid(86_400_000_000));
-        return Some(year * 100 + i64::from(month));
+        return crate::predicate::extract_year_month(v);
     }
-    let (negative, day, micros) = time_fields(v)?;
+    let Some((negative, day, micros)) = time_fields(v)? else {
+        return Ok(Value::Null);
+    };
     let micros = micros as i64;
     let (seconds, fraction) = (micros / 1_000_000, micros % 1_000_000);
     let (h, mi, s) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
@@ -249,31 +245,50 @@ pub(crate) fn extract(unit: Compound, v: &Value) -> Option<i64> {
         Compound::SecondMicrosecond => s * 1_000_000 + fraction,
         Compound::YearMonth => unreachable!("read as a date above"),
     };
-    Some(if negative { -value } else { value })
+    Ok(Value::Int(if negative { -value } else { value }))
 }
 
 /// `v` as MySQL's `get_time` reads it for `EXTRACT`: the sign, the day of the
 /// month (0 for a TIME or a DATETIME, whose time is read alone), and the
-/// magnitude of the time in microseconds.
-fn time_fields(v: &Value) -> Option<(bool, i64, u64)> {
+/// magnitude of the time in microseconds. Text that is no time, or has more
+/// after it, warns `Truncated incorrect time value` -- an error in a strict
+/// write -- as in MySQL.
+fn time_fields(v: &Value) -> elyra_core::Result<Option<(bool, i64, u64)>> {
     const DAY: i64 = 86_400_000_000;
-    match v {
+    let fields = match v {
         Value::Null => None,
         Value::Time(t) => Some((*t < 0, 0, t.unsigned_abs())),
         Value::DateTime(t) => Some((false, 0, t.rem_euclid(DAY) as u64)),
         Value::Date(_) => Some((false, 0, 0)),
-        _ => match v.read_datetime() {
-            Some(read) if read.has_time => {
-                let (_, _, day) =
-                    elyra_core::datetime::civil_from_days(read.micros.div_euclid(DAY));
-                Some((false, i64::from(day), read.micros.rem_euclid(DAY) as u64))
+        _ => {
+            let (fields, truncated) = match v.read_datetime() {
+                Some(read) if read.has_time => {
+                    let (_, _, day) =
+                        elyra_core::datetime::civil_from_days(read.micros.div_euclid(DAY));
+                    (
+                        Some((false, i64::from(day), read.micros.rem_euclid(DAY) as u64)),
+                        read.truncated,
+                    )
+                }
+                _ => match v.read_time() {
+                    Some(t) => (
+                        Some((t.micros < 0, 0, t.micros.unsigned_abs())),
+                        t.truncated,
+                    ),
+                    None => (None, true),
+                },
+            };
+            if let Value::Text(text) = v {
+                if truncated {
+                    crate::diag::warn_or_fail(1292, || {
+                        format!("Truncated incorrect time value: '{text}'")
+                    })?;
+                }
             }
-            _ => {
-                let t = v.read_time()?.micros;
-                Some((t < 0, 0, t.unsigned_abs()))
-            }
-        },
-    }
+            fields
+        }
+    };
+    Ok(fields)
 }
 
 /// The compound unit the parser is at, if it is at one: an unquoted word.
@@ -493,7 +508,7 @@ pub(crate) fn single_step(unit: &str, value: &Value) -> elyra_core::Result<Optio
         return Ok(None);
     }
     if unit == "SECOND" && has_fraction_digits(value) {
-        return Ok(match decimal_micros(value) {
+        return Ok(match decimal_micros(value)? {
             Some(n) => Some(Step {
                 n,
                 unit: "MICROSECOND",
@@ -505,7 +520,7 @@ pub(crate) fn single_step(unit: &str, value: &Value) -> elyra_core::Result<Optio
             }
         });
     }
-    match interval_int(value) {
+    match interval_int(value)? {
         Some(n) if n != i64::MIN => Ok(Some(Step {
             n: i128::from(n),
             unit,
@@ -541,15 +556,18 @@ fn has_fraction_digits(value: &Value) -> bool {
 }
 
 /// `value` as MySQL's `val_int` gives it for an interval. `None` for NULL.
-pub(crate) fn interval_int(value: &Value) -> Option<i64> {
-    match value {
+/// Text that is not all a number warns 1292 -- an error in a strict write.
+pub(crate) fn interval_int(value: &Value) -> elyra_core::Result<Option<i64>> {
+    Ok(match value {
         Value::Null => None,
         Value::Int(i) => Some(*i),
         // A BIGINT UNSIGNED is taken as signed, as MySQL takes it.
         Value::UInt(u) => Some(*u as i64),
         Value::Bool(b) => Some(i64::from(*b)),
         Value::Decimal(units, scale) => {
-            let unit = 10i128.checked_pow(u32::from(*scale))?;
+            let Some(unit) = 10i128.checked_pow(u32::from(*scale)) else {
+                return Ok(None);
+            };
             let (quotient, remainder) = (units / unit, units % unit);
             let rounded = if remainder.unsigned_abs() * 2 >= unit.unsigned_abs() {
                 quotient + units.signum()
@@ -559,12 +577,13 @@ pub(crate) fn interval_int(value: &Value) -> Option<i64> {
             Some(rounded.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
         }
         Value::Float(f) => Some(double_int(*f)),
-        Value::Text(s) | Value::Json(s) => Some(text_int(s)),
-        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
-            interval_int(&value.temporal_number()?)
-        }
+        Value::Text(s) | Value::Json(s) => Some(text_int(s)?),
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => match value.temporal_number() {
+            Some(number) => return interval_int(&number),
+            None => None,
+        },
         other => Some(double_int(other.as_mysql_f64().unwrap_or(0.0))),
-    }
+    })
 }
 
 /// A DOUBLE as `Item_float::val_int` makes it an integer: `rint`, so to the
@@ -586,7 +605,7 @@ fn double_int(f: f64) -> i64 {
 /// 1292, as is text with no digits (0). A positive number up to 2^64 - 1
 /// wraps to a signed one, as MySQL's does; beyond that it is 2^64 - 1, and a
 /// negative one beyond -2^63 is -2^63, both with the warning.
-fn text_int(s: &str) -> i64 {
+fn text_int(s: &str) -> elyra_core::Result<i64> {
     let bytes = s.as_bytes();
     let mut i = bytes
         .iter()
@@ -621,9 +640,9 @@ fn text_int(s: &str) -> i64 {
         (magnitude as u64 as i64, false)
     };
     if !clean || overflow {
-        crate::diag::warning(1292, || format!("Truncated incorrect INTEGER value: '{s}'"));
+        crate::diag::warn_or_fail(1292, || format!("Truncated incorrect INTEGER value: '{s}'"))?;
     }
-    value
+    Ok(value)
 }
 
 /// `value` as a decimal, in microseconds cut toward zero, as MySQL reads a
@@ -631,7 +650,7 @@ fn text_int(s: &str) -> i64 {
 /// it (with warning 1292 for what follows the number), a DOUBLE by its
 /// shortest digits. `None` when the whole seconds have more than 18 digits,
 /// with warning 1292, as in MySQL.
-fn decimal_micros(value: &Value) -> Option<i128> {
+fn decimal_micros(value: &Value) -> elyra_core::Result<Option<i128>> {
     let (negative, digits, point) = match value {
         Value::Decimal(units, scale) => {
             let text = units.unsigned_abs().to_string();
@@ -645,11 +664,16 @@ fn decimal_micros(value: &Value) -> Option<i128> {
         Value::Text(s) | Value::Json(s) => {
             let (negative, digits, point, clean) = read_decimal(s);
             if !clean {
-                crate::diag::warning(1292, || format!("Truncated incorrect DECIMAL value: '{s}'"));
+                crate::diag::warn_or_fail(1292, || {
+                    format!("Truncated incorrect DECIMAL value: '{s}'")
+                })?;
             }
             (negative, digits, point)
         }
-        Value::DateTime(_) | Value::Time(_) => return decimal_micros(&value.temporal_number()?),
+        Value::DateTime(_) | Value::Time(_) => match value.temporal_number() {
+            Some(number) => return decimal_micros(&number),
+            None => return Ok(None),
+        },
         other => {
             let (negative, digits, point, _) =
                 read_decimal(&format!("{}", other.as_mysql_f64().unwrap_or(0.0)));
@@ -659,19 +683,16 @@ fn decimal_micros(value: &Value) -> Option<i128> {
     // The digits up to six places after the point, as one number; those
     // before the first digit (a negative `point`) are zeros.
     if digits.is_empty() {
-        return Some(0);
+        return Ok(Some(0));
     }
-    let overflow = || {
-        let text = decimal_text(negative, &digits, point);
-        crate::diag::warning(1292, || {
-            format!("Truncated incorrect DECIMAL value: '{text}'")
-        });
-    };
     // MySQL's `decimal2lldiv_t` takes at most two nine-digit words of whole
     // seconds: 19 digits or more overflow, though 10^18 fits in 64 bits.
     if point > 18 {
-        overflow();
-        return None;
+        let text = decimal_text(negative, &digits, point);
+        crate::diag::warn_or_fail(1292, || {
+            format!("Truncated incorrect DECIMAL value: '{text}'")
+        })?;
+        return Ok(None);
     }
     let mut micros: i128 = 0;
     for index in 0..(point + 6).max(0) {
@@ -680,7 +701,7 @@ fn decimal_micros(value: &Value) -> Option<i128> {
             .map_or(0, |d| i128::from(d - b'0'));
         micros = micros * 10 + digit;
     }
-    Some(if negative { -micros } else { micros })
+    Ok(Some(if negative { -micros } else { micros }))
 }
 
 /// A decimal's digits and point as MySQL writes it in a warning.

@@ -80,9 +80,15 @@ pub struct Diagnostics {
     strict_write: AtomicBool,
     /// `ERROR_FOR_DIVISION_BY_ZERO` is in the session's `sql_mode`.
     division_by_zero: AtomicBool,
+    /// `NO_ZERO_DATE` is in the session's `sql_mode`.
+    no_zero_date: AtomicBool,
+    /// `NO_ZERO_IN_DATE` is in the session's `sql_mode`.
+    no_zero_in_date: AtomicBool,
     /// The last statement read the area (`SHOW WARNINGS`): its own OK or EOF
     /// packet counts no warnings, as MySQL's does not.
     read: AtomicBool,
+    /// The constants the statement has read once already (see [`once`]).
+    once: Mutex<std::collections::HashSet<u64>>,
     /// The start of the running statement's date in the session time zone,
     /// in microseconds, or `i64::MIN` before one is set: the date MySQL
     /// puts a TIME on (see [`today`]).
@@ -101,8 +107,12 @@ impl Default for Diagnostics {
             max_error_count: AtomicUsize::new(DEFAULT_MAX_ERROR_COUNT),
             sql_notes: AtomicBool::new(true),
             strict_write: AtomicBool::new(false),
-            division_by_zero: AtomicBool::new(false),
+            // MySQL's default `sql_mode` has all three.
+            division_by_zero: AtomicBool::new(true),
+            no_zero_date: AtomicBool::new(true),
+            no_zero_in_date: AtomicBool::new(true),
             read: AtomicBool::new(false),
+            once: Mutex::default(),
             today: AtomicI64::new(i64::MIN),
         }
     }
@@ -133,6 +143,7 @@ impl Diagnostics {
     pub fn clear(&self) {
         let mut kept = self.kept();
         kept.clear();
+        self.once.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.warnings.store(0, Ordering::Relaxed);
         self.errors.store(0, Ordering::Relaxed);
         self.full.store(
@@ -241,9 +252,47 @@ impl Diagnostics {
             .store(local_micros.div_euclid(DAY) * DAY, Ordering::Relaxed);
     }
 
-    pub fn set_division_by_zero(&self, on: bool) {
-        self.division_by_zero.store(on, Ordering::Relaxed);
+    /// The `sql_mode` flags conditions depend on.
+    pub fn set_modes(&self, modes: ModeFlags) {
+        self.division_by_zero
+            .store(modes.error_for_division_by_zero, Ordering::Relaxed);
+        self.no_zero_date
+            .store(modes.no_zero_date, Ordering::Relaxed);
+        self.no_zero_in_date
+            .store(modes.no_zero_in_date, Ordering::Relaxed);
     }
+
+    pub fn modes(&self) -> ModeFlags {
+        ModeFlags {
+            error_for_division_by_zero: self.division_by_zero.load(Ordering::Relaxed),
+            no_zero_date: self.no_zero_date.load(Ordering::Relaxed),
+            no_zero_in_date: self.no_zero_in_date.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The `sql_mode` flags that decide which conditions a value raises.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModeFlags {
+    pub error_for_division_by_zero: bool,
+    pub no_zero_date: bool,
+    pub no_zero_in_date: bool,
+}
+
+impl Default for ModeFlags {
+    /// MySQL's default `sql_mode` has all three.
+    fn default() -> Self {
+        ModeFlags {
+            error_for_division_by_zero: true,
+            no_zero_date: true,
+            no_zero_in_date: true,
+        }
+    }
+}
+
+/// The current statement's `sql_mode` flags; MySQL's default outside one.
+pub fn modes() -> ModeFlags {
+    with_current(Diagnostics::modes).unwrap_or_default()
 }
 
 tokio::task_local! {
@@ -301,6 +350,83 @@ where
     tokio::task::spawn_blocking(move || blocking(diagnostics, work))
 }
 
+/// The current area, carried by storage to the blocking thread a read runs
+/// on (see [`elyra_storage::ReadContext`]): a filter or aggregate a
+/// `scan_fold` evaluates there raises its conditions in the statement's
+/// area, and reads the session's `sql_mode` from it.
+struct ReadArea(Arc<Diagnostics>);
+
+struct RestoreArea(Option<Arc<Diagnostics>>);
+
+impl Drop for RestoreArea {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        BLOCKING.with(|blocking| *blocking.borrow_mut() = previous);
+    }
+}
+
+impl elyra_storage::ReadContext for ReadArea {
+    fn enter(self: Box<Self>) -> Box<dyn std::any::Any> {
+        let previous = BLOCKING.with(|blocking| blocking.replace(Some(self.0)));
+        Box::new(RestoreArea(previous))
+    }
+}
+
+/// Have storage reads carry the current area to their threads.
+pub fn carry_into_reads() {
+    elyra_storage::set_read_context(|| {
+        current().map(|d| Box::new(ReadArea(d)) as Box<dyn elyra_storage::ReadContext>)
+    });
+}
+
+/// Whether the statement running reads the constant `key` (its node in the
+/// statement's tree and its value, hashed) for the first time. MySQL
+/// converts a constant compared with a column once, when it plans the
+/// statement, so its warning is raised once, not once a row; the engine
+/// reads it a row at a time and raises it the first time. Each statement
+/// has its own -- a procedure's, a trigger's too (see [`once_scope`]).
+/// `true` without an area.
+pub fn once(key: u64) -> bool {
+    if is_quiet() {
+        return true;
+    }
+    with_current(|diagnostics| {
+        diagnostics
+            .once
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key)
+    })
+    .unwrap_or(true)
+}
+
+/// The constants a statement has read once (see [`once`]) are its own: a
+/// statement run inside another -- a procedure's, a trigger's, each time it
+/// runs -- starts with none. When it ends the outer one's are back, with
+/// its own added: a query's rows may be read after it returns.
+pub struct OnceScope {
+    diagnostics: Option<Arc<Diagnostics>>,
+    outer: std::collections::HashSet<u64>,
+}
+
+pub fn once_scope() -> OnceScope {
+    let diagnostics = current();
+    let outer = diagnostics
+        .as_ref()
+        .map(|d| std::mem::take(&mut *d.once.lock().unwrap_or_else(|e| e.into_inner())))
+        .unwrap_or_default();
+    OnceScope { diagnostics, outer }
+}
+
+impl Drop for OnceScope {
+    fn drop(&mut self) {
+        if let Some(d) = &self.diagnostics {
+            let mut once = d.once.lock().unwrap_or_else(|e| e.into_inner());
+            once.extend(self.outer.drain());
+        }
+    }
+}
+
 /// The start of the running statement's date in the session time zone, if
 /// a statement has set it.
 pub fn today() -> Option<i64> {
@@ -311,7 +437,34 @@ pub fn today() -> Option<i64> {
 /// Raise a condition in the current area; without one (an internal
 /// evaluation outside any statement) it is dropped.
 pub fn raise(level: Level, code: u16, message: impl FnOnce() -> String) {
+    if is_quiet() {
+        return;
+    }
     with_current(|diagnostics| diagnostics.push_with(level, code, message));
+}
+
+std::thread_local! {
+    static QUIET: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+fn is_quiet() -> bool {
+    QUIET.with(std::cell::Cell::get) > 0
+}
+
+/// Run `work` raising nothing: no condition, and no warning a strict write
+/// makes an error. For what the engine evaluates on its own account and
+/// MySQL does not -- a constant read ahead of the rows to plan an index
+/// lookup -- whose conditions the rows raise when they are read.
+pub fn quiet<R>(work: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            QUIET.with(|q| q.set(q.get() - 1));
+        }
+    }
+    QUIET.with(|q| q.set(q.get() + 1));
+    let _restore = Restore;
+    work()
 }
 
 /// Run `f` on the current area, if there is one, without taking a reference
@@ -348,6 +501,12 @@ pub fn strict_write(on: bool) -> StrictWrite {
     }
 }
 
+/// Whether the statement running is a strict write, where a conversion's
+/// warning is an error (see [`strict_write`]).
+pub fn in_strict_write() -> bool {
+    with_current(|diagnostics| diagnostics.strict_write.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
 pub struct StrictWrite {
     diagnostics: Option<Arc<Diagnostics>>,
     previous: bool,
@@ -365,6 +524,9 @@ impl Drop for StrictWrite {
 /// strict INSERT or UPDATE (`DATE_ADD` overflowing is 1441 there, NULL with
 /// a warning in a SELECT).
 pub fn warn_or_fail(code: u16, message: impl FnOnce() -> String) -> Result<()> {
+    if is_quiet() {
+        return Ok(());
+    }
     with_current(|diagnostics| {
         if diagnostics.strict_write.load(Ordering::Relaxed) {
             return Err(Error::Raised(code, message()));
@@ -379,6 +541,9 @@ pub fn warn_or_fail(code: u16, message: impl FnOnce() -> String) -> Result<()> {
 /// `ERROR_FOR_DIVISION_BY_ZERO`, and error 1365 in a strict INSERT or
 /// UPDATE then -- as MySQL answers it.
 pub fn division_by_zero() -> Result<()> {
+    if is_quiet() {
+        return Ok(());
+    }
     with_current(|diagnostics| {
         if !diagnostics.division_by_zero.load(Ordering::Relaxed) {
             return Ok(());

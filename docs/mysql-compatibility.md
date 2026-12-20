@@ -77,14 +77,55 @@ MySQL 8.4.3:
     MySQL. A result in year 0 is `0000-00-00`, with its time.
   - 1292 `Truncated incorrect time value` for `ADDTIME` clipped to
     ±838:59:59, and `Truncated incorrect DOUBLE value` for a string read as
-    a number in arithmetic (`'2024x' + 0`).
+    a number in arithmetic (`'2024x' + 0`), in a math function
+    (`ABS('3x')`), as a truth value (`IF('1x', ...)`, `NOT 'abc'`) and
+    compared with a number (`'12abc' = 12`, `IN`, `BETWEEN`, `CASE`). A
+    constant compared with a column warns once a statement, as in MySQL; a
+    string column once for each row whose value is no number.
+  - 1292 `Truncated incorrect INTEGER value` / `DECIMAL value` / `DOUBLE
+    value` for `CAST` and `CONVERT` of a string to SIGNED, UNSIGNED,
+    DECIMAL, DOUBLE or FLOAT that is not all a number, read as MySQL reads
+    it (`CAST('12abc' AS SIGNED)` is 12, `CAST('1e3' AS SIGNED)` 1, a value
+    past the range saturates); 1105 when SIGNED or UNSIGNED wraps around;
+    1264 `Out of range value for column 'CAST(...)'` with the value clamped
+    for a DECIMAL(M,D) too small (`CAST(1000 AS DECIMAL(5,2))` is 999.99).
+  - 1292 `Incorrect datetime value` (NULL) for a string or number that is no
+    date, read by `CAST(... AS DATE|DATETIME)`, `DATE`, `TIMESTAMP`, `YEAR`,
+    `MONTH`, `DAYOFWEEK`, `TO_DAYS`, `DATEDIFF`, `DATE_ADD`, `DATE_FORMAT`,
+    `TIMESTAMPDIFF` and the other date functions, and `Truncated incorrect
+    date value` for one with text after the date (`'2024-01-01x'`, read as
+    the date); `Truncated incorrect time value` for `TIME`, `HOUR`,
+    `CAST(... AS TIME)`. `YEAR`, `MONTH` and `DAY` read a zero part without
+    one, as MySQL does.
+  - A DATE or DATETIME column compared with a constant string that is no
+    date (`WHERE d = 'garbage'`, `d IN ('2024-02-30')`) fails with 1525
+    `Incorrect DATE value: 'garbage'` after warning 1292 `Incorrect date
+    value: 'garbage' for column 'd' at row 1`, in a SELECT too, as in MySQL;
+    one with text after the date is read as the date with that warning. A
+    number that is no date (`d = 20241301`) warns too.
+  - 1411 `Incorrect datetime value: '...' for function str_to_date` (NULL)
+    for a `STR_TO_DATE` whose string does not match its format, or gives no
+    date (`2024-02-30`, a zero date, a zero month or day), and 1292
+    `Truncated incorrect date value` for text left after the format. A
+    format with only time specifiers gives a TIME, one with only date
+    specifiers a DATE.
   - 1365 `Division by 0` for `/`, `DIV`, `%` and `MOD` under
-    `ERROR_FOR_DIVISION_BY_ZERO` (an error in a strict INSERT or UPDATE).
-    ElyraSQL's default `sql_mode` does not include it, so `SELECT 1/0` is
-    NULL without a warning until a client sets it (MySQL's default has it).
+    `ERROR_FOR_DIVISION_BY_ZERO`, which is in the default `sql_mode` (see
+    zero dates below): `SELECT 1/0` is NULL with the warning, and a strict INSERT,
+    UPDATE or DELETE fails with it.
+  - In strict mode an INSERT, UPDATE, DELETE, `INSERT ... SELECT` or
+    `CREATE TABLE ... SELECT` fails with the 1292 or 1411 instead, its
+    `WHERE` included (`DELETE FROM t WHERE varchar_col = 5` over a value
+    that is no number), as in MySQL; 1105 stays a warning. `IGNORE` keeps
+    the warning.
+  - 3135 when `sql_mode` is set to a strict mode without all of
+    `NO_ZERO_DATE`, `NO_ZERO_IN_DATE` and `ERROR_FOR_DIVISION_BY_ZERO`, or
+    to one of them without a strict mode.
   - 1265 for a string cut to its column (note 1265 when only spaces are cut
     off a `VARCHAR` or TEXT), for a non-member of an `ENUM`, for a date, time
-    or number string MySQL reads only in part (`'12x'` in an INT); 1366 for a
+    or number string MySQL reads only in part (`'12x'` in an INT); 1264 for
+    a DATE or DATETIME out of range outside strict mode (`'2024-02-30'`, and
+    the zero date or a zero month or day the modes below refuse); 1366 for a
     string with no number for an integer or DECIMAL column; 1264 for an
     integer clamped to its column; 1048 for NULL made the implicit default by
     `IGNORE`; 1062 and 3819 for a row `IGNORE` skips. Row numbers are the
@@ -92,6 +133,20 @@ MySQL 8.4.3:
   - Note 1051 `Unknown table 'db.t'` for `DROP TABLE|VIEW IF EXISTS` of a
     missing one, note 1050 `Table 't' already exists` for `CREATE TABLE IF
     NOT EXISTS`.
+- **Zero dates.** The default `sql_mode` is MySQL 8.4's:
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,
+  ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION` (up to 1.13.34 it was
+  `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`). With `NO_ZERO_DATE` a strict
+  INSERT or UPDATE refuses `'0000-00-00'` (and `0`) with 1292, and outside
+  strict mode stores it with warning 1264; with `NO_ZERO_IN_DATE` the same
+  for a zero month or day (`'2024-00-10'`). Without `NO_ZERO_DATE` the zero
+  date is stored, and `CAST`, `DATE` and `STR_TO_DATE` give it, without a
+  warning. A zero date default created without them is stored by an INSERT
+  that leaves the column out (`INSERT INTO t VALUES ()`), under them too, as
+  in MySQL. A `DEFAULT` that is no date, or a zero date these modes refuse,
+  is 1067 `Invalid default value` in strict mode (`CREATE TABLE`, `ALTER
+  TABLE ... ADD|MODIFY|CHANGE`), a warning outside it. `SET sql_mode =
+  'TRADITIONAL'` is listed as MySQL lists it.
 - **Not yet.** See [limitations](limitations.md) for the warnings MySQL
   raises that ElyraSQL does not.
 
@@ -388,7 +443,53 @@ gaps:
   `CREATE TABLE ... AS SELECT` the meaning is fixed by the mode the statement
   ran in, and a view stores it as `OR` or `CONCAT()` (since 1.13.17; a view
   stored before then reads its `||` in the querying session's mode). `@@sql_mode` keeps the client's flag order rather than
-  MySQL's canonical one.
+  MySQL's canonical one. The default `sql_mode` is MySQL 8.4's:
+  `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES`, `NO_ZERO_IN_DATE`,
+  `NO_ZERO_DATE`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`.
+  A stored procedure or trigger runs under the `sql_mode` it was created
+  with, as in MySQL, and the caller's mode comes back when it ends (after an
+  error too, and after a `SET sql_mode` in the body). The recorded mode is
+  in MySQL's spelling (upper case, MySQL's order) and is what `SHOW CREATE
+  PROCEDURE|TRIGGER`, `SHOW TRIGGERS` and `information_schema.ROUTINES` /
+  `TRIGGERS` show. One stored by ElyraSQL 1.13.34 or older has none and runs
+  under that version's default, `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`.
+  A materialized view refreshes under the mode it was created with (one
+  from 1.13.34 or older under that default); an ordinary view is checked
+  where it is read, under the reader's mode, as in MySQL.
+  `ANSI` is recorded by its name alone, where
+  MySQL records the modes it stands for too.
+- **`ONLY_FULL_GROUP_BY`** (in the default `sql_mode`, as in MySQL 8.4) is
+  enforced with MySQL's errors: 1055 (`Expression #N of SELECT list is not
+  in GROUP BY clause and contains nonaggregated column 'db.t.b' which is not
+  functionally dependent on columns in GROUP BY clause; ...`) for the select
+  list, `ORDER BY` and a window's `PARTITION BY` / `ORDER BY`; 1140 in an
+  aggregated query without `GROUP BY`; 3065 for `SELECT DISTINCT ... ORDER
+  BY` a column not selected. Allowed: grouped columns and expressions (as a
+  whole: `(a+1)*2` is refused for `GROUP BY a+1`, as in MySQL), aggregates,
+  `ANY_VALUE()`, select-list aliases, constants, and columns functionally
+  dependent on the grouped ones as MySQL finds them: a `PRIMARY KEY` or a
+  `UNIQUE` key (NOT NULL, or compared in `WHERE` / `ON`) whose columns are
+  determined; `x = y` and `x = <constant>` in `WHERE` and an inner join's
+  `ON`, and in an outer join's `ON` toward the inner side once the outer
+  columns it reads are determined; `USING` / `NATURAL`; generated columns;
+  through a view, derived table or CTE (not a set operation or recursive),
+  its keys, equalities and `GROUP BY` (a CTE's body seeing only the CTEs
+  before it); on the inner side of an outer join, a constant from inside
+  only once the join's outer columns are determined. `WITH ROLLUP` allows only the grouped
+  columns. A correlated subquery's columns of the outer query are checked.
+  The select list of an `IN` / `ANY` / `ALL` subquery without `HAVING`, the
+  `ORDER BY` of an `IN` / `EXISTS` subquery and an `EXISTS` subquery without
+  aggregates or `HAVING` are not checked, as in MySQL. A view is checked
+  where it is used (not at `CREATE VIEW`), and only a CTE that is used. The
+  checks run on every statement (`INSERT ... SELECT`, `CREATE TABLE ...
+  SELECT`, subqueries of `UPDATE` / `DELETE`, prepared statements). `SET
+  sql_mode` without the mode restores the loose behaviour. Differences: a
+  `@` variable, `NOW()` and the like are put into the statement as values
+  before the check, so `WHERE b = @v` / `WHERE b = NOW()` make `b` constant,
+  where MySQL refuses; a prepared statement is checked at `EXECUTE`, where
+  MySQL refuses it at `PREPARE`; where a
+  relation's columns cannot be known before the query runs (an
+  `information_schema` table) the query is taken.
 - **`NOW()` is frozen per statement.** `NOW()`, `CURRENT_TIMESTAMP`,
   `LOCALTIME`/`LOCALTIMESTAMP`, `CURDATE`, `CURTIME` and the `UTC_*` forms return
   one instant captured at statement start -- so two reads agree and an `INSERT`
@@ -615,17 +716,17 @@ gaps:
   plain column of it (`SELECT n AS c FROM (SELECT c, n FROM t) d GROUP BY
   c`), take the item, as MySQL does; over a derived table MySQL does not
   merge (`LIMIT`, `DISTINCT`), for an expression item and for a table's
-  own column they take the FROM's column. `HAVING c` reads a grouped
-  column the select list does not have. Not yet: `PERCENT_RANK`; a view
-  defined `ALGORITHM=TEMPTABLE` is read as merged; a non-aggregated column of a query grouped
-  only by its aggregates (`SELECT id, SUM(COUNT(*)) OVER () FROM t`) is
-  NULL, where MySQL gives the first row's;
+  own column they take the FROM's column; `ONLY_FULL_GROUP_BY` takes the
+  same item as grouped. `HAVING c` reads a grouped column the select list
+  does not have. Not yet: `PERCENT_RANK`; `GROUP BY c` where `c` is a
+  column of two relations of the FROM and a select-list alias is ambiguous
+  (1105), where MySQL takes the alias; a view
+  defined `ALGORITHM=TEMPTABLE` is read as merged;
   without `ORDER BY` the rows come in group order, where MySQL's follow the
   last window's sort; a window over the rows of a join or a derived table
   without grouping is still not supported (`unknown function`); the result
-  columns name no source table; a window over a non-aggregated column that
-  is not grouped reads one row of the group, where MySQL's default
-  `ONLY_FULL_GROUP_BY` gives 1055.
+  columns name no source table; without `ONLY_FULL_GROUP_BY`, a window over
+  a non-aggregated column that is not grouped reads one row of the group.
 - **An aggregate of the outer query inside a subquery** (since the next
   release) is computed over the outer query's groups, as in MySQL: `SELECT
   a, (SELECT COUNT(*) FROM u WHERE u.x < SUM(t.b)) FROM t GROUP BY a`, the
@@ -696,7 +797,7 @@ gaps:
   yet: `GROUP BY` a position whose item is a
   scalar subquery is 1235, as `GROUP BY (SELECT ...)` is; a position at or
   after a `*` over a relation whose columns cannot be read before the query
-  runs is 1235; `ONLY_FULL_GROUP_BY`'s 1055 is not given.
+  runs is 1235.
 - **`--` starts a comment only before a space or a control character** (tab,
   newline, ...) or at the end (since 1.13.34), as in MySQL: `SELECT 1--1` is
   2 and `SELECT 1 -- 1` is 1. Every `--` was a comment, so `1--1` was `1`.
