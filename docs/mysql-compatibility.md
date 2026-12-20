@@ -188,7 +188,29 @@ gaps:
 - Views, **materialized views**, row-level triggers, and stored procedures
   (parameters, local and session variables, `IF`/`WHILE`/`LOOP`/`REPEAT`,
   cursors, condition handlers) are supported; user-defined functions and
-  scheduled events are not.
+  scheduled events are not. A `WRITE` account may create and refresh a
+  materialized view (MySQL has none), reading through it only what it may
+  read itself. Its query must be a single `SELECT`.
+- **Roles work as MySQL's with `activate_all_roles_on_login = ON`**: every
+  granted role is active at login, and `@@activate_all_roles_on_login` is 1
+  (it cannot be set). `SET ROLE DEFAULT | NONE | ALL | ALL EXCEPT ... | r1, r2`
+  changes the roles that count on the session, `SET DEFAULT ROLE NONE | ALL |
+  r1, r2 TO u` (an account's own, or anyone's with `ADMIN`) sets what `SET ROLE
+  DEFAULT` activates, and `CURRENT_ROLE()` answers as MySQL does
+  (`` `r1`@`%`,`r2`@`%` ``, sorted, or `NONE`), the session's roles in a view
+  or column `DEFAULT` too. A procedure or trigger runs as its definer
+  `root@%`, who has no roles: there `CURRENT_ROLE()` is `NONE` and `SET ROLE`
+  lasts for the body alone, as MySQL treats a definer's roles (MySQL's
+  definer is the account that created it). `SET DEFAULT ROLE` is refused in
+  a read-only transaction (1792), as `GRANT` is. A role not granted is 3530
+  (`` `r`@`%` is not granted to `u`@`%` ``), `SET DEFAULT ROLE ALL TO` an
+  unknown account 3523, and another account's default roles without `ADMIN`
+  1227. A revoked role gives nothing from the next statement on. Differences:
+  roles have no host (every one is `@'%'`); a role granted while an account
+  is connected counts at once on a session that has not run `SET ROLE` (MySQL
+  waits for the next login or `SET ROLE ALL`), and `CURRENT_ROLE()` there
+  lists the roles granted now; refused privileges are 1105 with ElyraSQL's
+  text, not 1142.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an
   atomic table recluster), **`ADD FOREIGN KEY`** and **`ADD CHECK`**. In strict
@@ -550,9 +572,31 @@ gaps:
   `BINARY(4)` is `X'61000000'`, equal to it, one key with it, and four bytes
   long. `CAST(x AS BINARY(n))` is n bytes, cut or padded. A longer value is
   1406 in strict mode, for `BINARY` and `VARBINARY` by bytes (trailing spaces
-  count); `INSERT IGNORE` cuts it. Not yet: outside strict mode a longer
-  value is stored whole, where MySQL cuts it with warning 1265, as for
-  `VARCHAR`; `information_schema.columns` has no `CHARACTER_OCTET_LENGTH`.
+  count); `INSERT IGNORE` cuts it.
+- **A string too long for its column** (since 1.13.34) is 1406 in strict
+  mode and cut to the column outside it or with `IGNORE`, as MySQL stores
+  it: characters for `CHAR` and `VARCHAR`, bytes for `BINARY`, `VARBINARY`,
+  the BLOB family, `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT` (at a character
+  boundary, so 200 `é` in a `TINYTEXT` keep 127). Trailing spaces cut off a character string
+  are not an error in strict mode (`'abc  '` in a `VARCHAR(3)` is `'abc'`);
+  a binary string's are. It holds for every row of an INSERT, INSERT ...
+  SELECT, UPDATE (multi-table too), `ON DUPLICATE KEY UPDATE`, REPLACE,
+  `CREATE TABLE ... SELECT` and `ALTER ... MODIFY`. Not yet: MySQL's warning
+  1265 (and note 1265 for cut spaces) is not raised, as ElyraSQL records no
+  warnings (`SHOW WARNINGS` is empty, the warning count 0); a `CHAR` keeps
+  trailing spaces that fit (`'ab '` in a `CHAR(3)` reads back `'ab '`, where
+  MySQL strips them); a plain `TEXT` is not limited to 65,535 bytes, since
+  ElyraSQL declares spatial columns (stored as WKT) as one; and a BLOB
+  column from before 1.13.34, declared as plain `blob` whatever its size,
+  has no limit.
+- **`information_schema.columns`** has MySQL's 22 columns in MySQL's order
+  (since 1.13.34), `CHARACTER_OCTET_LENGTH` among them: four bytes a
+  character for `CHAR`, `VARCHAR`, `ENUM` and `SET` (every character column
+  is utf8mb4), the byte limit for binary strings and the TEXT and BLOB
+  families, NULL for other types. Not yet: a column declared with another
+  character set (`latin1`, `ascii`) is reported as utf8mb4, `BIT` as `bigint`,
+  `FLOAT` as `double`; `COLUMN_DEFAULT` is quoted (`'x'`), and
+  `GENERATION_EXPRESSION` is the parser's text.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,
@@ -586,7 +630,7 @@ gaps:
   an open transaction is refused with 1568, as MySQL does.
 - **Implicit commit, as in MySQL.** DDL (`CREATE`, `ALTER`, `DROP`, `RENAME`,
   `TRUNCATE`, indexes, views, triggers, procedures), account statements
-  (`CREATE USER`, `GRANT`, `REVOKE`, ...), `LOCK TABLES`, `FLUSH`, `ANALYZE TABLE` and a
+  (`CREATE USER`, `GRANT`, `REVOKE`, `SET DEFAULT ROLE`, ...; not `SET ROLE`), `LOCK TABLES`, `FLUSH`, `ANALYZE TABLE` and a
   new `BEGIN`/`START TRANSACTION` commit the open transaction before they run --
   also when the statement then fails. A `ROLLBACK` afterwards no longer undoes
   the writes made before the DDL. Temporary tables do not commit, and neither

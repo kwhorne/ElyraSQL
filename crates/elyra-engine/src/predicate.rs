@@ -1324,6 +1324,9 @@ pub fn system_var(raw: &str) -> Value {
         "sql_auto_is_null" => Value::Int(0),
         "foreign_key_checks" | "unique_checks" | "sql_notes" => Value::Int(1),
         "init_connect" => text(""),
+        // Every granted role is active at login; `SET ROLE` changes that per
+        // session. Not settable.
+        "activate_all_roles_on_login" => Value::Int(1),
         "information_schema_stats_expiry" => Value::Int(0),
         _ => Value::Null,
     }

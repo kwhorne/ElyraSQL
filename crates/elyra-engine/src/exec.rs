@@ -490,6 +490,59 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
             declaration("mediumtext", "mediumtext", Some(16_777_215), None, None)
         }
         DataType::LongText => declaration("longtext", "longtext", Some(4_294_967_295), None, None),
+        // ENUM and SET are stored as text, but described as MySQL describes
+        // them: `enum('a','bbb')` as long as its longest member, a SET as
+        // its members and the commas between them. They were `text`.
+        DataType::Enum(members, _) => {
+            let members: Vec<&str> = members
+                .iter()
+                .map(|member| match member {
+                    sqlparser::ast::EnumMember::Name(name)
+                    | sqlparser::ast::EnumMember::NamedValue(name, _) => name.as_str(),
+                })
+                .collect();
+            let longest = members.iter().map(|m| m.chars().count()).max();
+            declaration(
+                "enum",
+                format!("enum({})", quoted_members(&members)),
+                Some(longest.unwrap_or(0) as u64),
+                None,
+                None,
+            )
+        }
+        DataType::Set(members) => {
+            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let length = members.iter().map(|m| m.chars().count()).sum::<usize>()
+                + members.len().saturating_sub(1);
+            declaration(
+                "set",
+                format!("set({})", quoted_members(&members)),
+                Some(length as u64),
+                None,
+                None,
+            )
+        }
+        // The BLOB family keeps its own name and byte limit, as MySQL reports
+        // them: a `TINYBLOB` holds 255 bytes. `BLOB(n)` is the smallest of
+        // them that holds `n` bytes, as in MySQL. They were all `blob`
+        // without a limit.
+        DataType::TinyBlob => declaration("tinyblob", "tinyblob", Some(255), None, None),
+        DataType::Blob(length) => match length {
+            Some(length) if *length <= 255 => {
+                declaration("tinyblob", "tinyblob", Some(255), None, None)
+            }
+            Some(length) if *length > 16_777_215 => {
+                declaration("longblob", "longblob", Some(4_294_967_295), None, None)
+            }
+            Some(length) if *length > 65_535 => {
+                declaration("mediumblob", "mediumblob", Some(16_777_215), None, None)
+            }
+            _ => declaration("blob", "blob", Some(65_535), None, None),
+        },
+        DataType::MediumBlob => {
+            declaration("mediumblob", "mediumblob", Some(16_777_215), None, None)
+        }
+        DataType::LongBlob => declaration("longblob", "longblob", Some(4_294_967_295), None, None),
         DataType::Datetime(precision) => {
             let column_type = precision
                 .map(|precision| format!("datetime({precision})"))
@@ -526,6 +579,15 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
         }
         _ => declaration_from_storage_type(&map_type(dt)?),
     })
+}
+
+/// ENUM or SET members as MySQL lists them in a column type: `'a','it''s'`.
+fn quoted_members(members: &[&str]) -> String {
+    members
+        .iter()
+        .map(|member| format!("'{}'", member.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// `YEAR` as a column type or a CAST target.
@@ -629,38 +691,121 @@ fn pad_binary_row(row: &mut [Value], widths: &[(usize, usize)]) {
     }
 }
 
+/// How a column's declared length limits the strings stored in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringLimit {
+    /// `CHAR(n)` / `VARCHAR(n)`: `n` characters.
+    Chars(usize),
+    /// `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`: bytes, cut at a character
+    /// boundary.
+    TextBytes(usize),
+    /// `BINARY(n)` / `VARBINARY(n)` and the BLOB family: bytes.
+    Bytes(usize),
+}
+
+/// The limit a column's declaration puts on its strings, or `None` for a
+/// column without one (or a table from before declarations were stored, and
+/// a BLOB declared before its own limit was).
+///
+/// A plain `text` has none: it is also what a spatial column (stored as WKT,
+/// which can be longer), an ENUM or SET from before they were declared as
+/// such, and a column `CREATE TABLE ... SELECT` could not type are declared
+/// as, and they cannot be told from a TEXT. A TEXT longer than 65,535 bytes
+/// is stored whole, as it was.
+fn declared_string_limit(declaration: &catalog::ColumnDeclaration) -> Option<StringLimit> {
+    let maximum = usize::try_from(declaration.character_maximum_length?).unwrap_or(usize::MAX);
+    Some(match declaration.data_type.as_str() {
+        "char" | "varchar" => StringLimit::Chars(maximum),
+        "tinytext" | "mediumtext" | "longtext" => StringLimit::TextBytes(maximum),
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+            StringLimit::Bytes(maximum)
+        }
+        _ => return None,
+    })
+}
+
+/// Where a string too long for `limit` is cut, in bytes, or `None` when it
+/// fits. A TEXT value is cut at the last character boundary within its
+/// limit: 200 two-byte characters in a `TINYTEXT` keep 127 (254 bytes), as
+/// in MySQL.
+fn string_cut(limit: StringLimit, value: &Value) -> Option<usize> {
+    match (limit, value) {
+        // No more bytes than the limit is no more characters, without
+        // counting them: the common case of every write.
+        (StringLimit::Chars(maximum), Value::Text(text)) if text.len() <= maximum => None,
+        (StringLimit::Chars(maximum), Value::Text(text)) => {
+            text.char_indices().nth(maximum).map(|(cut, _)| cut)
+        }
+        (StringLimit::TextBytes(maximum), Value::Text(text)) => (text.len() > maximum).then(|| {
+            let mut cut = maximum;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cut
+        }),
+        (StringLimit::Bytes(maximum), Value::Bytes(bytes)) => {
+            (bytes.len() > maximum).then_some(maximum)
+        }
+        (StringLimit::Bytes(maximum), Value::Text(text)) => {
+            (text.len() > maximum).then_some(maximum)
+        }
+        _ => None,
+    }
+}
+
+/// Fit a string to its column's declared length, as MySQL stores it.
+///
+/// What is cut off a character string that is nothing but spaces is cut in
+/// every mode: MySQL stores `'abc  '` in a `VARCHAR(3)` as `'abc'` with note
+/// 1265, even in strict mode, and in a `CHAR(3)` without one. Anything else
+/// is cut only when `cut` is set -- an `IGNORE` statement, or any statement
+/// outside strict mode, where MySQL stores the leading part with warning
+/// 1265 -- and left whole otherwise, for the length check to refuse with
+/// 1406. A binary string's trailing spaces are data: `'abc '` is too long
+/// for a `BINARY(3)` in strict mode.
+fn fit_declared_string(limit: StringLimit, value: &mut Value, cut: bool) {
+    let Some(at) = string_cut(limit, value) else {
+        return;
+    };
+    match value {
+        Value::Text(text) if !matches!(limit, StringLimit::Bytes(_)) => {
+            if cut || text[at..].bytes().all(|byte| byte == b' ') {
+                text.truncate(at);
+            }
+        }
+        Value::Bytes(bytes) if cut => bytes.truncate(at),
+        Value::Text(text) if cut => {
+            let mut bytes = std::mem::take(text).into_bytes();
+            bytes.truncate(at);
+            *value = Value::Bytes(bytes);
+        }
+        _ => {}
+    }
+}
+
+/// The columns of a table whose strings have a declared limit, by position.
+fn string_limits(declarations: &catalog::ColumnDeclarations) -> Vec<(usize, StringLimit)> {
+    declarations
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, declaration)| declared_string_limit(declaration).map(|limit| (i, limit)))
+        .collect()
+}
+
 fn check_declared_character_length(
     declaration: &catalog::ColumnDeclaration,
     value: &Value,
     column: &str,
     row_number: usize,
 ) -> Result<()> {
-    let Some(maximum) = declaration.character_maximum_length else {
-        return Ok(());
-    };
     // A binary string's limit is in bytes: MySQL refuses `'abcd '` for a
-    // `BINARY(4)` and a `VARBINARY(4)`, trailing space and all.
-    if matches!(declaration.data_type.as_str(), "binary" | "varbinary") {
-        let length = match value {
-            Value::Bytes(bytes) => bytes.len(),
-            Value::Text(text) => text.len(),
-            _ => return Ok(()),
-        };
-        if usize::try_from(maximum).map_or(true, |maximum| length > maximum) {
-            return Err(Error::DataTooLong(format!(
-                "Data too long for column '{column}' at row {row_number}"
-            )));
-        }
-        return Ok(());
-    }
-    if !matches!(declaration.data_type.as_str(), "char" | "varchar") {
-        return Ok(());
-    }
-    let Some(value) = value.to_wire_string() else {
+    // `BINARY(4)` and a `VARBINARY(4)`, trailing space and all. A
+    // `TINYTEXT`'s is in bytes too: 300 bytes are too long for it.
+    let Some(limit) = declared_string_limit(declaration) else {
         return Ok(());
     };
-    let too_long = usize::try_from(maximum).map_or(true, |maximum| value.chars().count() > maximum);
-    if too_long {
+    if string_cut(limit, value).is_some() {
         return Err(Error::DataTooLong(format!(
             "Data too long for column '{column}' at row {row_number}"
         )));
@@ -1571,6 +1716,7 @@ pub async fn explain(db: &Session, stmt: &sqlparser::ast::Statement) -> Result<Q
 /// behave (character sets, timeouts, case sensitivity, packet size, ...).
 fn system_variables() -> Vec<(&'static str, String)> {
     vec![
+        ("activate_all_roles_on_login", "ON".into()),
         ("auto_increment_increment", "1".into()),
         ("autocommit", "ON".into()),
         ("character_set_client", "utf8mb4".into()),
@@ -2777,6 +2923,21 @@ fn ref_action_sql(action: catalog::RefAction) -> Option<&'static str> {
 }
 
 /// SHOW CREATE TABLE: reconstruct the DDL from the catalog definition.
+/// A column's type as `SHOW CREATE TABLE` writes it: the keyword in capitals,
+/// as ElyraSQL writes every type, and an ENUM's or SET's members verbatim --
+/// `ENUM('small','Large')`, which a dump restores as it was.
+fn shown_column_type(declaration: &catalog::ColumnDeclaration) -> String {
+    let column_type = &declaration.column_type;
+    match declaration.data_type.as_str() {
+        keyword @ ("enum" | "set") if column_type.len() > keyword.len() => format!(
+            "{}{}",
+            keyword.to_ascii_uppercase(),
+            &column_type[keyword.len()..]
+        ),
+        _ => column_type.to_ascii_uppercase(),
+    }
+}
+
 pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> {
     // A temporary table is shown as the client named it, and as temporary.
     let client_name = crate::session::temp_table_client_name(name);
@@ -2789,7 +2950,7 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
         let mut s = format!(
             "  {} {}",
             quoted_name(&c.name),
-            declaration.column_type.to_ascii_uppercase()
+            shown_column_type(&declaration)
         );
         // A text column's collation when it is not the default, as MySQL
         // writes it; a dump left it out, and the column came back
@@ -2840,7 +3001,15 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
     // here, so a dump taken through SHOW CREATE TABLE silently dropped them and
     // schema-diff tools saw a table that did not match the one they had.
     for chk in &def.checks {
-        lines.push(format!("  CHECK ({chk})"));
+        // An ENUM's or SET's membership CHECK is the type itself, shown as
+        // the type: printed as well, a dump restored added it once more.
+        let member_of_typed_column = member_check_column(&def, chk).is_some_and(|i| {
+            let declaration = column_declaration(declarations.as_ref(), &def.schema.columns[i], i);
+            matches!(declaration.data_type.as_str(), "enum" | "set")
+        });
+        if !member_of_typed_column {
+            lines.push(format!("  CHECK ({chk})"));
+        }
     }
     for fk in &def.foreign_keys {
         let cols = fk
@@ -3085,6 +3254,78 @@ const INFORMATION_SCHEMA_VIEWS: &[&str] = &[
 
 const COLUMN_PRIVILEGES: &str = "select,insert,update,references";
 
+/// One row of `information_schema.COLUMNS`.
+struct InformationSchemaColumn<'a> {
+    schema: String,
+    table: String,
+    name: String,
+    ordinal: usize,
+    default: Option<String>,
+    nullable: bool,
+    declaration: &'a catalog::ColumnDeclaration,
+    /// The collation of a character column; `None` for any other, which
+    /// has neither collation nor character set.
+    character: Option<elyra_core::Collation>,
+    key: &'a str,
+    extra: &'a str,
+    generation_expression: String,
+}
+
+impl InformationSchemaColumn<'_> {
+    /// The row, in the order of [`information_schema_schema`]'s `columns`.
+    fn into_row(self) -> Vec<Value> {
+        let (charset, collation) = match self.character {
+            None => (Value::Null, Value::Null),
+            Some(elyra_core::Collation::Bin) => (
+                Value::Text("utf8mb4".into()),
+                Value::Text("utf8mb4_bin".into()),
+            ),
+            Some(_) => (
+                Value::Text("utf8mb4".into()),
+                Value::Text("utf8mb4_0900_ai_ci".into()),
+            ),
+        };
+        vec![
+            Value::Text("def".into()),
+            Value::Text(self.schema),
+            Value::Text(self.table),
+            Value::Text(self.name),
+            Value::Int(i64::try_from(self.ordinal).unwrap_or(i64::MAX)),
+            self.default.map(Value::Text).unwrap_or(Value::Null),
+            Value::Text(if self.nullable { "YES" } else { "NO" }.into()),
+            Value::Text(self.declaration.data_type.clone()),
+            optional_u64_value(self.declaration.character_maximum_length),
+            optional_u64_value(character_octet_length(self.declaration)),
+            optional_u64_value(self.declaration.numeric_precision),
+            optional_u64_value(self.declaration.numeric_scale),
+            optional_u64_value(self.declaration.fractional_digits(true).map(u64::from)),
+            charset,
+            collation,
+            Value::Text(self.declaration.column_type.clone()),
+            Value::Text(self.key.into()),
+            Value::Text(self.extra.into()),
+            Value::Text(COLUMN_PRIVILEGES.into()),
+            Value::Text(String::new()),
+            Value::Text(self.generation_expression),
+            Value::Null,
+        ]
+    }
+}
+
+/// `CHARACTER_OCTET_LENGTH`, as MySQL reports it: the most bytes a value
+/// takes. A character column's characters are utf8mb4, four bytes each at
+/// most (`VARCHAR(10)` is 40); a TEXT's and a binary string's limit is in
+/// bytes already. `NULL` for a column that is not a string.
+fn character_octet_length(declaration: &catalog::ColumnDeclaration) -> Option<u64> {
+    let maximum = declaration.character_maximum_length?;
+    match declaration.data_type.as_str() {
+        "char" | "varchar" | "enum" | "set" => Some(maximum.saturating_mul(4)),
+        "tinytext" | "text" | "mediumtext" | "longtext" | "binary" | "varbinary" | "tinyblob"
+        | "blob" | "mediumblob" | "longblob" => Some(maximum),
+        _ => None,
+    }
+}
+
 /// Whether a table factor names a persisted ElyraSQL table rather than one of
 /// the virtual information_schema/mysql relations. Streaming join plans need a
 /// real [`TableDef`]; virtual relations must use the materialising path, which
@@ -3263,7 +3504,10 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             int("AUTO_INCREMENT"),
             text("CREATE_OPTIONS"),
         ]),
+        // MySQL's columns, in MySQL's order: `SELECT *` (Adminer's fields
+        // query) reads them by position.
         "columns" => Schema::new(vec![
+            text("TABLE_CATALOG"),
             text("TABLE_SCHEMA"),
             text("TABLE_NAME"),
             text("COLUMN_NAME"),
@@ -3272,16 +3516,19 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             text("IS_NULLABLE"),
             text("DATA_TYPE"),
             int("CHARACTER_MAXIMUM_LENGTH"),
+            int("CHARACTER_OCTET_LENGTH"),
             int("NUMERIC_PRECISION"),
             int("NUMERIC_SCALE"),
+            int("DATETIME_PRECISION"),
+            text("CHARACTER_SET_NAME"),
+            text("COLLATION_NAME"),
             text("COLUMN_TYPE"),
             text("COLUMN_KEY"),
             text("EXTRA"),
-            text("COLLATION_NAME"),
+            text("PRIVILEGES"),
             text("COLUMN_COMMENT"),
             text("GENERATION_EXPRESSION"),
-            text("CHARACTER_SET_NAME"),
-            text("PRIVILEGES"),
+            int("SRS_ID"),
         ]),
         "statistics" => Schema::new(vec![
             text("TABLE_SCHEMA"),
@@ -3630,42 +3877,22 @@ async fn information_schema(
                     // A JSON column has neither collation nor character set
                     // in MySQL.
                     let is_text = c.ty == ColumnType::Text;
-                    let collation = match (is_text, c.collation) {
-                        (true, elyra_core::Collation::Bin) => Value::Text("utf8mb4_bin".into()),
-                        (true, _) => Value::Text("utf8mb4_0900_ai_ci".into()),
-                        (false, _) => Value::Null,
-                    };
-                    let charset = if is_text {
-                        Value::Text("utf8mb4".into())
-                    } else {
-                        Value::Null
-                    };
-                    rows.push(vec![
-                        Value::Text(database.clone()),
-                        Value::Text(tname.clone()),
-                        Value::Text(c.name.clone()),
-                        Value::Int(i as i64 + 1),
-                        match &meta.default {
-                            Some(d) => Value::Text(d.clone()),
-                            None => Value::Null,
-                        },
-                        Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                        Value::Text(declaration.data_type.clone()),
-                        optional_u64_value(declaration.character_maximum_length),
-                        optional_u64_value(declaration.numeric_precision),
-                        optional_u64_value(declaration.numeric_scale),
-                        Value::Text(declaration.column_type.clone()),
-                        Value::Text(column_key(&def, i).into()),
-                        Value::Text(column_extra(&meta).into()),
-                        collation,
-                        Value::Text(String::new()),
-                        match &meta.generated {
-                            Some(g) => Value::Text(g.clone()),
-                            None => Value::Text(String::new()),
-                        },
-                        charset,
-                        Value::Text(COLUMN_PRIVILEGES.into()),
-                    ]);
+                    rows.push(
+                        InformationSchemaColumn {
+                            schema: database.clone(),
+                            table: tname.clone(),
+                            name: c.name.clone(),
+                            ordinal: i + 1,
+                            default: meta.default.clone(),
+                            nullable: c.nullable,
+                            declaration: &declaration,
+                            character: is_text.then_some(c.collation),
+                            key: column_key(&def, i),
+                            extra: column_extra(&meta),
+                            generation_expression: meta.generated.clone().unwrap_or_default(),
+                        }
+                        .into_row(),
+                    );
                 }
             }
             // A view's columns, as MySQL lists them: no key, nothing extra. A
@@ -3690,72 +3917,45 @@ async fn information_schema(
                             | "set"
                             | "json"
                     );
-                    let (collation, charset) = match (is_text, c.collation) {
-                        (false, _) => (Value::Null, Value::Null),
-                        (true, elyra_core::Collation::Bin) => (
-                            Value::Text("utf8mb4_bin".into()),
-                            Value::Text("utf8mb4".into()),
-                        ),
-                        (true, _) => (
-                            Value::Text("utf8mb4_0900_ai_ci".into()),
-                            Value::Text("utf8mb4".into()),
-                        ),
-                    };
-                    rows.push(vec![
-                        Value::Text(database.clone()),
-                        Value::Text(view.clone()),
-                        Value::Text(c.name),
-                        Value::Int(i as i64 + 1),
-                        c.default.map(Value::Text).unwrap_or(Value::Null),
-                        Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                        Value::Text(c.declaration.data_type),
-                        optional_u64_value(c.declaration.character_maximum_length),
-                        optional_u64_value(c.declaration.numeric_precision),
-                        optional_u64_value(c.declaration.numeric_scale),
-                        Value::Text(c.declaration.column_type),
-                        Value::Text(String::new()),
-                        Value::Text(String::new()),
-                        collation,
-                        Value::Text(String::new()),
-                        Value::Text(String::new()),
-                        charset,
-                        Value::Text(COLUMN_PRIVILEGES.into()),
-                    ]);
+                    rows.push(
+                        InformationSchemaColumn {
+                            schema: database.clone(),
+                            table: view.clone(),
+                            name: c.name,
+                            ordinal: i + 1,
+                            default: c.default,
+                            nullable: c.nullable,
+                            declaration: &c.declaration,
+                            character: is_text.then_some(c.collation),
+                            key: "",
+                            extra: "",
+                            generation_expression: String::new(),
+                        }
+                        .into_row(),
+                    );
                 }
             }
             if include_catalog_rows {
                 for view in INFORMATION_SCHEMA_VIEWS {
                     let virtual_schema = information_schema_schema(view)?;
                     for (ordinal, column) in virtual_schema.columns.iter().enumerate() {
-                        let ty = column.ty.display_name();
                         let is_text = matches!(column.ty, ColumnType::Text | ColumnType::Json);
-                        let collation = match (is_text, column.collation) {
-                            (true, elyra_core::Collation::Bin) => Value::Text("utf8mb4_bin".into()),
-                            (true, _) => Value::Text("utf8mb4_0900_ai_ci".into()),
-                            (false, _) => Value::Null,
-                        };
-                        let charset = if is_text {
-                            Value::Text("utf8mb4".into())
-                        } else {
-                            Value::Null
-                        };
-                        rows.push(vec![
-                            Value::Text("information_schema".into()),
-                            Value::Text(view.to_ascii_uppercase()),
-                            Value::Text(column.name.clone()),
-                            Value::Int(ordinal as i64 + 1),
-                            Value::Null,
-                            Value::Text(if column.nullable { "YES" } else { "NO" }.into()),
-                            Value::Text(ty.clone()),
-                            Value::Text(ty),
-                            Value::Text(String::new()),
-                            Value::Text(String::new()),
-                            collation,
-                            Value::Text(String::new()),
-                            Value::Text(String::new()),
-                            charset,
-                            Value::Text(COLUMN_PRIVILEGES.into()),
-                        ]);
+                        rows.push(
+                            InformationSchemaColumn {
+                                schema: "information_schema".into(),
+                                table: view.to_ascii_uppercase(),
+                                name: column.name.clone(),
+                                ordinal: ordinal + 1,
+                                default: None,
+                                nullable: column.nullable,
+                                declaration: &declaration_from_storage_type(&column.ty),
+                                character: is_text.then_some(column.collation),
+                                key: "",
+                                extra: "",
+                                generation_expression: String::new(),
+                            }
+                            .into_row(),
+                        );
                     }
                 }
             }
@@ -4417,6 +4617,9 @@ async fn create_table_as(
         }
         if let Some(declarations) = declarations.as_ref() {
             for (value, declaration) in r.iter_mut().zip(declarations) {
+                if let Some(limit) = declared_string_limit(declaration) {
+                    fit_declared_string(limit, value, !db.strict_sql_mode());
+                }
                 if let Some(width) = binary_width(declaration) {
                     pad_binary(value, width);
                 }
@@ -5366,9 +5569,8 @@ async fn alter_change_column(
     def.schema.columns[i].nullable = nullable;
     def.schema.columns[i].ty = new_ty.clone();
     def.col_meta[i] = meta;
-    let pad = binary_width(&declared_type);
-    if new_ty != old_ty || pad.is_some() {
-        recoerce_column(db, def, i, pad).await?;
+    if new_ty != old_ty || needs_refit(&declared_type) {
+        recoerce_column(db, def, i, &declared_type).await?;
     }
     if new_collation != old_collation {
         def.schema.columns[i].collation = new_collation;
@@ -5548,9 +5750,8 @@ async fn alter_column_op(
             )
             .await?;
             def.schema.columns[i].ty = new_ty.clone();
-            let pad = binary_width(&declared_type);
-            if new_ty != old_ty || pad.is_some() {
-                recoerce_column(db, def, i, pad).await?;
+            if new_ty != old_ty || needs_refit(&declared_type) {
+                recoerce_column(db, def, i, &declared_type).await?;
             }
             adjust_widths(db, &def.name, i, WidthOp::Set(declared_int_bits(data_type))).await?;
             adjust_declarations(db, &def.name, i, DeclarationOp::Set(declared_type)).await?;
@@ -5700,11 +5901,29 @@ async fn validate_column_change(
     Ok(())
 }
 
-/// Re-coerce column `i` of every row to its (new) type, maintaining indexes,
-/// and pad it to `pad` bytes when it is now a `BINARY(n)`: `MODIFY b
-/// BINARY(5)` pads a `BINARY(3)`'s `X'780000'` to `X'7800000000'`, as MySQL
-/// does. A padded primary-key column moves its row to the new key.
-async fn recoerce_column(db: &Session, def: &TableDef, i: usize, pad: Option<usize>) -> Result<()> {
+/// Whether a column changed to `declared` needs its values refitted even
+/// when its storage type stays: a `BINARY(n)` is padded, and a string with a
+/// declared length cut to it.
+fn needs_refit(declared: &catalog::ColumnDeclaration) -> bool {
+    binary_width(declared).is_some() || declared_string_limit(declared).is_some()
+}
+
+/// Re-coerce column `i` of every row to its (new) type, maintaining indexes;
+/// fit a string to its declared length as an INSERT would (outside strict
+/// mode `MODIFY t TINYTEXT` keeps a TEXT's first 255 bytes, as MySQL does;
+/// in strict mode [`validate_column_change`] has refused it); and pad it when
+/// it is now a `BINARY(n)`: `MODIFY b BINARY(5)` pads a `BINARY(3)`'s
+/// `X'780000'` to `X'7800000000'`, as MySQL does. A padded or cut
+/// primary-key column moves its row to the new key.
+async fn recoerce_column(
+    db: &Session,
+    def: &TableDef,
+    i: usize,
+    declared: &catalog::ColumnDeclaration,
+) -> Result<()> {
+    let pad = binary_width(declared);
+    let limit = declared_string_limit(declared);
+    let cut = !db.strict_sql_mode();
     let all = collect_matches(db, def, None, None).await?;
     let col = &def.schema.columns[i];
     let in_pk = def.has_pk() && def.pk_cols.contains(&i);
@@ -5712,10 +5931,30 @@ async fn recoerce_column(db: &Session, def: &TableDef, i: usize, pad: Option<usi
         all.iter().map(|(key, _)| key.clone()).collect();
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
+    // A unique index on the column must still hold: two values cut or
+    // padded to one are 1062, as MySQL refuses the ALTER. Every row's
+    // entries are claimed, changed or not, before anything is written.
+    let unique = def
+        .indexes
+        .iter()
+        .any(|index| index.unique && !index.vector && index.cols.contains(&i));
+    let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
     for (key, old_row) in all {
         let mut coerced = coerce(old_row[i].clone(), &col.ty, &col.name)?;
+        if let Some(limit) = limit {
+            fit_declared_string(limit, &mut coerced, cut);
+        }
         if let Some(width) = pad {
             pad_binary(&mut coerced, width);
+        }
+        if unique {
+            let mut row = old_row.clone();
+            row[i] = coerced.clone();
+            for probe in index::unique_probe_keys(def, &row)? {
+                if !claimed.insert(probe.clone()) {
+                    return Err(duplicate_entry(def, &row, &probe));
+                }
+            }
         }
         if coerced == old_row[i] {
             continue;
@@ -6794,7 +7033,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 // A default is evaluated for the row being inserted, as whoever
                 // inserts it: `DEFAULT (CURRENT_USER())` records them.
                 let mut e = parse_scalar_expr(d)?;
-                crate::sessfn::rewrite_identity(&mut e, &db.identity(), db.definer());
+                crate::sessfn::rewrite_identity(
+                    &mut e,
+                    &db.identity(),
+                    db.definer(),
+                    &db.current_role(),
+                );
                 default_exprs[i] = Some(e);
             }
             if let Some(g) = &m.generated {
@@ -6829,6 +7073,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // PK rows coalesce by clustered key so within-statement duplicates merge;
     // rowid rows are always fresh inserts.
     let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+    // The stored row each of `batch` updates (`ON DUPLICATE KEY UPDATE`).
+    let mut batch_originals: Vec<Option<Vec<Value>>> = Vec::new();
     let mut pos_of: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
 
     // The value the last `LAST_INSERT_ID(expr)` of the assignments took.
@@ -6862,11 +7108,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // `BINARY(n)` values are padded before keys are built from them, so
     // `'a'` and `X'610000'` are one key, as they are one value.
     let binary_widths = binary_widths(db, &def).await?;
-    let leniency = if ignore {
-        Some(Leniency::load(db, &def).await?)
-    } else {
-        None
-    };
+    let leniency = Leniency::load(db, &def, ignore).await?;
     let trigs = catalog::load_triggers(db, &name).await?;
     let before_ins: Vec<catalog::TriggerDef> = trigs
         .iter()
@@ -6944,7 +7186,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             apply_before_trigger(db, t, &def.schema, &mut row, None)?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(&def, &mut row);
+            leniency.fix(&def, &mut row, None);
         }
         pad_binary_row(&mut row, &binary_widths);
 
@@ -7042,7 +7284,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // transaction itself (redb returns the previous value), avoiding any
     // existence read. This is the bulk-load hot path.
     if !replace && !on_dup && !ignore && has_pk && !db.in_txn() {
-        check_widths_batch(db, &def, &built).await?;
+        check_widths_batch(db, &def, &built, &[]).await?;
         if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
             check_fk_batch(db, &def, &built).await?;
         }
@@ -7126,6 +7368,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         .await?;
         deletes.extend(plan.deletes);
         batch = plan.rows;
+        batch_originals = plan.originals;
         affected = plan.affected;
         new_rows = plan.new_rows;
         dup_changed = plan.dup_changed;
@@ -7219,7 +7462,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     if !replace && !on_dup && !ignore && index::has_unique(&def) {
         check_unique_batch(db, &def, &batch).await?;
     }
-    check_widths_batch(db, &def, &batch).await?;
+    check_widths_batch(db, &def, &batch, &batch_originals).await?;
     if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
         check_fk_batch(db, &def, &batch).await?;
     }
@@ -7392,6 +7635,10 @@ struct UpsertPlan {
     /// The rows to write, new and updated, in the order the statement first
     /// wrote them.
     rows: Vec<(Vec<u8>, Vec<Value>)>,
+    /// Parallel to `rows`: the stored row each one updates, or `None` for a
+    /// new one. Only what the statement changed is checked against its
+    /// column (see [`check_widths_batch`]).
+    originals: Vec<Option<Vec<Value>>>,
     /// The keys and index entries of the stored rows it updated.
     deletes: Vec<Vec<u8>>,
     /// Each stored row it updated, as it was and as it is written, for the
@@ -7556,11 +7803,7 @@ async fn resolve_upserts(
     // `BINARY(n)` values are padded before keys are built from them, so
     // `'a'` and `X'610000'` are one key, as they are one value.
     let binary_widths = binary_widths(db, def).await?;
-    let leniency = if ignore {
-        Some(Leniency::load(db, def).await?)
-    } else {
-        None
-    };
+    let leniency = Leniency::load(db, def, ignore).await?;
     let before_upd: Vec<catalog::TriggerDef> = trigs
         .iter()
         .filter(|t| t.before && t.event == catalog::TrigEvent::Update)
@@ -7589,6 +7832,7 @@ async fn resolve_upserts(
 
     let mut plan = UpsertPlan {
         rows: Vec::new(),
+        originals: Vec::new(),
         deletes: Vec::new(),
         parent_changes: Vec::new(),
         after: Vec::new(),
@@ -7645,7 +7889,7 @@ async fn resolve_upserts(
             apply_before_trigger(db, t, &def.schema, &mut new, Some(&old))?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(def, &mut new);
+            leniency.fix(def, &mut new, Some(&old));
         }
         pad_binary_row(&mut new, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
@@ -7730,13 +7974,16 @@ async fn resolve_upserts(
         let Some(row) = state.row(&key).cloned() else {
             continue;
         };
+        let mut stored = None;
         if let Some(Some(origin)) = state.touched.get(&key) {
             let (_, original) = &state.originals[*origin];
             if *original != row {
                 plan.parent_changes.push((original.clone(), row.clone()));
             }
+            stored = Some(original.clone());
         }
         plan.rows.push((key, row));
+        plan.originals.push(stored);
     }
     Ok(plan)
 }
@@ -8079,7 +8326,12 @@ fn map_ref_action(a: &Option<sqlparser::ast::ReferentialAction>) -> RefAction {
 /// (or, inside a procedure, its definer).
 pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
     let mut e = parse_scalar_expr(sql)?;
-    crate::sessfn::rewrite_identity(&mut e, &sess.identity(), sess.definer());
+    crate::sessfn::rewrite_identity(
+        &mut e,
+        &sess.identity(),
+        sess.definer(),
+        &sess.current_role(),
+    );
     predicate::eval_row(&e, &Schema::new(vec![]), &[])
 }
 
@@ -8509,10 +8761,13 @@ fn apply_before_trigger(
             let sub = substitute_newold(assignment[eq + 1..].trim(), schema, Some(row), old)?;
             let mut expr = parse_scalar_expr(&sub)?;
             // A trigger runs as its definer.
+            // Its definer, root, has no roles: CURRENT_ROLE() is NONE, as
+            // MySQL answers a definer's default roles.
             crate::sessfn::rewrite_identity(
                 &mut expr,
                 &db.identity(),
                 Some(crate::sessfn::DEFINER),
+                "NONE",
             );
             let val = predicate::eval_row(&expr, &empty, &[])?;
             row[ci] = coerce_into(val, &schema.columns[ci])?;
@@ -8669,19 +8924,34 @@ fn fk_probe_key(parent: &TableDef, ref_cols: &[String], vals: &[Value]) -> Resul
 /// Storage is 64-bit for every integer type, so this is the only thing standing
 /// between `TINYINT` and a value MySQL would reject with 1264. Tables written
 /// before widths were recorded have no entry and keep the old behaviour.
+///
+/// `originals` is parallel to `batch` (shorter for rows that are new): the
+/// stored row an UPDATE or upsert changes. A value it left as it was is not
+/// checked: a row stored before its column's limit was enforced (a long
+/// `TINYTEXT` before 1.13.34) is not refused for a write to another column.
 async fn check_widths_batch(
     db: &Session,
     def: &TableDef,
     batch: &[(Vec<u8>, Vec<Value>)],
+    originals: &[Option<Vec<Value>>],
 ) -> Result<()> {
+    let kept = |row: usize, i: usize, value: &Value| {
+        originals
+            .get(row)
+            .and_then(Option::as_ref)
+            .is_some_and(|original| original.get(i) == Some(value))
+    };
     if let Some(widths) = catalog::load_widths(db, &def.name).await? {
-        for (_, row) in batch {
+        for (row_index, (_, row)) in batch.iter().enumerate() {
             for (i, bits) in widths.bits.iter().enumerate() {
                 let (Some(bits), Some(value), Some(column)) =
                     (*bits, row.get(i), def.schema.columns.get(i))
                 else {
                     continue;
                 };
+                if kept(row_index, i, value) {
+                    continue;
+                }
                 let unsigned = matches!(column.ty, ColumnType::UInt);
                 let n: i128 = match value {
                     Value::Int(v) => *v as i128,
@@ -8713,6 +8983,9 @@ async fn check_widths_batch(
             let (Some(value), Some(column)) = (row.get(i), def.schema.columns.get(i)) else {
                 continue;
             };
+            if kept(row_number, i, value) {
+                continue;
+            }
             check_declared_character_length(declaration, value, &column.name, row_number + 1)?;
         }
     }
@@ -18241,11 +18514,7 @@ async fn stage_row_updates(
     // `BINARY(n)` values are padded before keys are built from them, so
     // `'a'` and `X'610000'` are one key, as they are one value.
     let binary_widths = binary_widths(db, def).await?;
-    let leniency = if ignore {
-        Some(Leniency::load(db, def).await?)
-    } else {
-        None
-    };
+    let leniency = Leniency::load(db, def, ignore).await?;
     let utrigs = catalog::load_triggers(db, &def.name).await?;
     let before_upd: Vec<catalog::TriggerDef> = utrigs
         .iter()
@@ -18274,7 +18543,7 @@ async fn stage_row_updates(
             apply_before_trigger(db, t, &def.schema, &mut new_row, Some(&old_row))?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(def, &mut new_row);
+            leniency.fix(def, &mut new_row, Some(&old_row));
         }
         pad_binary_row(&mut new_row, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
@@ -18359,7 +18628,9 @@ async fn stage_row_updates(
         .iter()
         .map(|row| (row.new_key.clone(), row.new_row.clone()))
         .collect();
-    check_widths_batch(db, def, &batch).await?;
+    let originals: Vec<Option<Vec<Value>>> =
+        staged.iter().map(|row| Some(row.old_row.clone())).collect();
+    check_widths_batch(db, def, &batch, &originals).await?;
     if check_fk && !ignore {
         check_fk_batch(db, def, &batch).await?;
     }
@@ -18491,29 +18762,69 @@ async fn unique_in_row_order(
     Ok(written)
 }
 
-/// The value an `IGNORE` statement stores when its column cannot hold the one
-/// given: MySQL downgrades the error to a warning and stores the implicit
-/// default for NULL in a NOT NULL column, the nearest bound for an integer out
-/// of its declared range, and the leading characters of a string longer than
-/// its declared length.
+/// The value a write stores when its column cannot hold the one given.
+///
+/// An `IGNORE` statement downgrades the error to a warning, as MySQL does,
+/// and stores the implicit default for NULL in a NOT NULL column and the
+/// nearest bound for an integer out of its declared range. Every statement
+/// fits its strings to their declared length with [`fit_declared_string`]:
+/// an `IGNORE` one, and any outside strict mode, store the leading part of a
+/// string too long (MySQL's warning 1265); in strict mode only trailing
+/// spaces are cut, and anything else is left for the length check to refuse.
 struct Leniency {
+    ignore: bool,
+    /// Cut every string too long, not only trailing spaces.
+    cut: bool,
     widths: Option<catalog::ColumnWidths>,
-    declarations: Option<catalog::ColumnDeclarations>,
+    strings: Vec<(usize, StringLimit)>,
 }
 
 impl Leniency {
-    async fn load(db: &Session, def: &TableDef) -> Result<Self> {
-        Ok(Self {
-            widths: catalog::load_widths(db, &def.name).await?,
-            declarations: catalog::load_declarations(db, &def.name).await?,
-        })
+    /// The leniency of a write to `def`, or `None` when it has nothing to
+    /// do: not `IGNORE`, and no column has a declared string limit.
+    async fn load(db: &Session, def: &TableDef, ignore: bool) -> Result<Option<Self>> {
+        let strings = catalog::load_declarations(db, &def.name)
+            .await?
+            .map(|declarations| string_limits(&declarations))
+            .unwrap_or_default();
+        if !ignore && strings.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            ignore,
+            cut: ignore || !db.strict_sql_mode(),
+            widths: if ignore {
+                catalog::load_widths(db, &def.name).await?
+            } else {
+                None
+            },
+            strings,
+        }))
     }
 
-    fn fix(&self, def: &TableDef, row: &mut [Value]) {
+    /// Fit `row` to `def`. `old` is the stored row an UPDATE or upsert
+    /// changes: a value it left as it was is not touched, so a row stored
+    /// before its column's limit was enforced is not cut by a write to
+    /// another column.
+    fn fix(&self, def: &TableDef, row: &mut [Value], old: Option<&[Value]>) {
+        let kept = |i: usize, value: &Value| old.is_some_and(|old| old.get(i) == Some(value));
+        for &(i, limit) in &self.strings {
+            if let Some(value) = row.get_mut(i) {
+                if !kept(i, value) {
+                    fit_declared_string(limit, value, self.cut);
+                }
+            }
+        }
+        if !self.ignore {
+            return;
+        }
         for (i, col) in def.schema.columns.iter().enumerate() {
             let Some(value) = row.get_mut(i) else {
                 continue;
             };
+            if kept(i, value) {
+                continue;
+            }
             if value.is_null() {
                 if !col.nullable {
                     if let Some(implicit) = implicit_column_value(&col.ty) {
@@ -18542,30 +18853,6 @@ impl Leniency {
                         } else {
                             Value::Int(clamped as i64)
                         };
-                    }
-                }
-            }
-            let declaration = self
-                .declarations
-                .as_ref()
-                .and_then(|declarations| declarations.columns.get(i));
-            if let (Some(declaration), Value::Bytes(bytes)) = (declaration, &mut *value) {
-                if matches!(declaration.data_type.as_str(), "binary" | "varbinary") {
-                    let maximum = declaration
-                        .character_maximum_length
-                        .and_then(|maximum| usize::try_from(maximum).ok());
-                    if let Some(maximum) = maximum {
-                        bytes.truncate(maximum);
-                    }
-                }
-            }
-            if let (Some(declaration), Value::Text(text)) = (declaration, &mut *value) {
-                if matches!(declaration.data_type.as_str(), "char" | "varchar") {
-                    let maximum = declaration
-                        .character_maximum_length
-                        .and_then(|maximum| usize::try_from(maximum).ok());
-                    if let Some((cut, _)) = maximum.and_then(|m| text.char_indices().nth(m)) {
-                        text.truncate(cut);
                     }
                 }
             }
@@ -23877,7 +24164,12 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
                 Some(security.definer)
             };
             crate::sessfn::keeping_column_names(&mut vq, |vq| {
-                crate::sessfn::rewrite_identity(vq, &db.identity(), definer.as_deref())
+                crate::sessfn::rewrite_identity(
+                    vq,
+                    &db.identity(),
+                    definer.as_deref(),
+                    &db.current_role(),
+                )
             });
             let al = alias.clone().unwrap_or_else(|| sqlparser::ast::TableAlias {
                 name: sqlparser::ast::Ident::new(table),

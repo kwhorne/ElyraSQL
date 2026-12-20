@@ -59,6 +59,19 @@ pub fn role_member_key(user: &str, role: &str) -> Vec<u8> {
     k
 }
 
+/// Key prefix for one user's default roles (`SET DEFAULT ROLE`): the roles
+/// `SET ROLE DEFAULT` activates.
+pub fn default_role_prefix(user: &str) -> Vec<u8> {
+    format!("sys::defaultrole::{user}::").into_bytes()
+}
+
+/// Storage key for "`role` is one of `user`'s default roles".
+pub fn default_role_key(user: &str, role: &str) -> Vec<u8> {
+    let mut k = default_role_prefix(user);
+    k.extend_from_slice(role.as_bytes());
+    k
+}
+
 /// Marker key prefix distinguishing a principal that is a role (vs a login user).
 pub fn role_flag_key(role: &str) -> Vec<u8> {
     format!("sys::role::{role}").into_bytes()

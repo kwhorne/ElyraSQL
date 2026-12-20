@@ -46,6 +46,10 @@ judge fit before deploying.
   refresh runs with the server's own authority, whoever's query found the view
   stale, so any account that may read the view reads it current. A read-only
   transaction, a replica and a cluster follower read it as last refreshed.
+  Creating and refreshing one takes `WRITE` (an account created with `CREATE
+  USER` also needs the `CREATE` privilege to create one), and the caller must
+  be allowed to read everything the view's query reads, column grants and
+  views included; dropping one is the `DROP TABLE` it amounts to (`ADMIN`).
 - **Named windows** are supported: `... OVER w ... WINDOW w AS (PARTITION BY ...
   ORDER BY ...)`, including `OVER (w ...)` inheriting a named window.
 - Numeric value-offset `RANGE` frames and peer-offset `GROUPS` frames are
@@ -115,7 +119,12 @@ judge fit before deploying.
   string, `''` for an unknown `ENUM` member). `SHOW WARNINGS` is always empty,
   so the warnings MySQL lists for those rows are not reported, and the
   `Warnings:` count in a statement's info text (`Records: 3  Duplicates: 2
-  Warnings: 0`) is always 0.
+  Warnings: 0`) is always 0. The same holds outside strict mode, where a
+  string too long for its column is cut without MySQL's warning 1265, and
+  for a date function out of range (`DATE_ADD('9999-12-31', INTERVAL 1
+  DAY)`), which is NULL without MySQL's warning 1441; in strict mode MySQL
+  refuses such a value in an INSERT or UPDATE with 1441, and ElyraSQL stores
+  NULL.
 - An ALTER TABLE that MySQL runs by copying the table (a column's type
   changed, such as `INT` to `BIGINT`) reports its rows there as affected and
   in `Records:`; ElyraSQL reports 0 for every ALTER TABLE.
@@ -428,8 +437,17 @@ judge fit before deploying.
   / `REVOKE <role> FROM <user>`; a user inherits the global and per-table grants
   of every role granted to them, in every statement and for the
   administrator-only connection slot and `COM_DEBUG`. Every granted role is
-  active at once, as with MySQL's `activate_all_roles_on_login = ON`: `SET
-  ROLE` and default roles are not supported. `GRANT ... ON db.*` is accepted and maps to a
+  active at login, as with MySQL's `activate_all_roles_on_login = ON` (which
+  `@@activate_all_roles_on_login` reports, and which cannot be turned off).
+  `SET ROLE {DEFAULT | NONE | ALL | ALL EXCEPT ... | role, ...}` changes which
+  of them count on the session, `SET DEFAULT ROLE {NONE | ALL | role, ...} TO
+  user` sets what `SET ROLE DEFAULT` activates, and `CURRENT_ROLE()` lists the
+  active ones (`` `r1`@`%`,`r2`@`%` `` or `NONE`); in a procedure or trigger,
+  which run as `root@%`, it is `NONE`, and `SET ROLE` there lasts for the body
+  alone. Unlike MySQL, a role granted
+  to an account while it is connected counts at once on a session that has not
+  narrowed its roles with `SET ROLE` (MySQL activates it at the next login or
+  `SET ROLE ALL`). `GRANT ... ON db.*` is accepted and maps to a
   global grant (single default database).
   **Per-column** SELECT grants are
   enforced (`GRANT SELECT(col, ...) ON t TO u`): a column-restricted user may

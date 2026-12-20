@@ -34,6 +34,76 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `SELECT 'c', c + 1 AS c, COUNT(*) FROM t GROUP BY c` groups by `t.c`, in a
   join too when one table has `c`; when two tables have it, `GROUP BY c`
   takes the select list's item and `ORDER BY c + 0` is 1052.
+- **Outside strict mode a string too long for its column is cut to it**, as
+  MySQL stores it: `'abcdef'` in a `VARCHAR(3)` is `'abc'`. It was stored
+  whole. Characters for `CHAR` and `VARCHAR`, bytes for `BINARY`,
+  `VARBINARY`, the BLOB family, `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT` (at
+  a character boundary), on INSERT (every row), INSERT ... SELECT, UPDATE, a multi-table
+  UPDATE, `ON DUPLICATE KEY UPDATE`, REPLACE, `CREATE TABLE ... SELECT` and
+  `ALTER ... MODIFY`. MySQL's warning 1265 is not raised: ElyraSQL records
+  no warnings yet.
+- **Trailing spaces cut off a character string are not 1406 in strict
+  mode**: `'abc  '` in a `VARCHAR(3)` or a `CHAR(3)` is stored as `'abc'`,
+  as in MySQL. A binary string's trailing spaces still count.
+- **A BLOB, `TINYTEXT`, `MEDIUMTEXT` or `LONGTEXT` value longer than its
+  type is 1406 in strict mode** (`TINYTEXT` and `TINYBLOB` hold 255 bytes);
+  it was stored whole. `INSERT IGNORE` cuts it. A plain `TEXT` is not
+  limited yet: spatial columns are declared as one.
+- **`information_schema.columns` has `CHARACTER_OCTET_LENGTH`**, and MySQL's
+  22 columns in MySQL's order for `SELECT *`: `TABLE_CATALOG`,
+  `DATETIME_PRECISION` and `SRS_ID` were missing, and `CHARACTER_SET_NAME`,
+  `COLLATION_NAME` and `PRIVILEGES` were elsewhere. Selecting the rows of
+  information_schema's own views dropped the connection.
+- **`TINYBLOB`, `MEDIUMBLOB`, `LONGBLOB`, `BLOB(n)`, `ENUM` and `SET`
+  columns are described as MySQL describes them** in `SHOW COLUMNS` and
+  `information_schema.columns`, with their lengths; they were `blob` without
+  one and `text`. `SHOW CREATE TABLE` writes an ENUM's and a SET's
+  members as declared (`ENUM('small','Large')`) and not the CHECK their
+  membership is stored as, so a dump (`mysqldump` included) restores the
+  table as it was. A table created before keeps its `TEXT` and its CHECK,
+  as before.
+- **An UPDATE or `ON DUPLICATE KEY UPDATE` checks only what it changes**:
+  a stored value longer than its column (a `TINYTEXT` from before its limit,
+  a `VARCHAR` written outside strict mode by an earlier version), or an
+  integer outside its width, is neither cut nor refused with 1406 or 1264
+  when the statement writes another column. A strict-mode UPDATE of another
+  column was refused with 1406 before too.
+- **`ALTER ... MODIFY` that makes two values of a unique index one is
+  1062**, as in MySQL, and leaves the table as it was: cutting
+  `'abcdef'` and `'abcxyz'` to a `VARCHAR(3)` outside strict mode, or padding
+  `'a'` and `X'6100'` to a `BINARY(3)`, wrote both rows under one index
+  entry.
+- **`SET ROLE`, `SET DEFAULT ROLE` and `CURRENT_ROLE()`.** Every granted
+  role is still active at login, as with MySQL's
+  `activate_all_roles_on_login=ON`, which `@@activate_all_roles_on_login`
+  now reports (it was NULL). `SET ROLE DEFAULT | NONE | ALL | ALL EXCEPT
+  ... | r1, r2` was refused as unsupported; it now changes which roles
+  count in every privilege check on the session, and `SET ROLE NONE` leaves
+  the account its own privileges. `SET DEFAULT ROLE NONE | ALL | r1, r2 TO
+  u` was a syntax error; an account may set its own, anyone's with ADMIN
+  (1227 without), and it commits the open transaction, as in MySQL. A role
+  not granted is 3530, `ALL TO` an unknown account 3523. `CURRENT_ROLE()`
+  was always `NONE`; it lists the active roles as MySQL does:
+  `` `r1`@`%`,`r2`@`%` ``, in a statement, a view and a column `DEFAULT`
+  alike. A procedure or trigger runs as its definer, `root@%`, who has no
+  roles, so there `CURRENT_ROLE()` is `NONE` and `SET ROLE` applies to the
+  body alone (a role named is 3530), as MySQL treats a definer's roles; it
+  never changes the caller's. `SET DEFAULT ROLE` is refused in a read-only
+  session or transaction (1792), as `GRANT` is. `REVOKE` of a role also
+  takes it out of the account's default roles, and `DROP USER`/`DROP ROLE`
+  delete the default roles naming the account.
+- **A WRITE account can create and refresh a materialized view.** Both are
+  gated at WRITE, but the `DROP TABLE` and `CREATE TABLE ... AS` they run
+  inside needed ADMIN, so a WRITE account got past the gate and was refused
+  halfway. Those steps now run with the server's own authority, after the
+  view's query is checked against the caller's own privileges -- column
+  grants and views' definers included -- so a view shows no one what they
+  could not read directly. An account made with `CREATE USER` also needs
+  `CREATE` to create one. `DROP MATERIALIZED VIEW` is still `DROP TABLE`,
+  ADMIN's. The view's query must be one `SELECT` (1064 otherwise), checked
+  before it is stored and again at every refresh, which also covers views
+  stored by earlier versions; the view's name is quoted in the statements
+  run for it, so a backtick in it no longer ends the name.
 
 ## [1.13.33] - 2026-12-19
 
