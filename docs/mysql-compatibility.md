@@ -488,15 +488,20 @@ gaps:
   other expression, aliased or not) wins as soon as it is met; two different
   columns by the name (`SELECT a AS c, c ... ORDER BY c`) are 1052, `Column
   'c' in order clause is ambiguous` (`group statement`, `having clause`), and
-  the same column twice is one. Inside an expression (`ORDER BY c + 0`) the
-  name is the table's column, `GROUP BY c` takes the table's column, and a
-  `UNION` sorted by a name two of its columns share is 1052. Not yet: a
-  select list with `*` keeps the old lookup (an error where two items share
-  the name); in a join, `GROUP BY` and `ORDER BY c + 0` by such a name are
-  1052 where MySQL takes the item when two tables have the column; `HAVING c`
-  where `GROUP BY c` names a different item than the select list does is
-  1052, where MySQL takes the `GROUP BY` column; MySQL's warning 1052 for
-  these is not given.
+  the same column twice is one. `GROUP BY c` takes the FROM's column `c`
+  when one relation has it (a table, a view, a CTE or a derived table, in a
+  join too), even when no select-list item is that column (`SELECT 'c', c +
+  1 AS c ... GROUP BY c`), and the select list's item when two relations or
+  none have it. Inside an expression (`ORDER BY c + 0`, `GROUP BY c + 0`)
+  the name is the FROM's column, 1052 when two relations have it, and the
+  select list's item when none has. A `UNION` sorted by a name two of its
+  columns share is 1052. Not yet: a select list with `*` keeps the old
+  lookup (an error where two items share the name); where the FROM's columns
+  cannot be known before the query runs, only a column the select list names
+  is taken for the table's; `HAVING c` where `GROUP BY c` names a different
+  item than the select list does is 1052, where MySQL takes the `GROUP BY`
+  column (a `HAVING` cannot yet read a grouped column the select list does
+  not have); MySQL's warning 1052 for these is not given.
 - **`--` starts a comment only before a space or a control character** (tab,
   newline, ...) or at the end (since 1.13.34), as in MySQL: `SELECT 1--1` is
   2 and `SELECT 1 -- 1` is 1. Every `--` was a comment, so `1--1` was `1`.

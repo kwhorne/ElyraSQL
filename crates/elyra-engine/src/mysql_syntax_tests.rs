@@ -503,6 +503,106 @@ async fn two_different_columns_by_one_name_are_1052() {
     );
 }
 
+/// `GROUP BY name` (and a name inside a `GROUP BY` or `ORDER BY`
+/// expression), where the select list has more than one item by the name,
+/// read against the FROM's columns as MySQL reads it: the one relation's
+/// column with the name even when no item is that column, the select list's
+/// item when no relation or two have one. MySQL warns 1052 where the column
+/// wins over the item; the results are its, measured against MySQL 8.4.3.
+#[tokio::test]
+async fn group_by_a_name_reads_the_from_columns() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE v (a INT, d INT)",
+        "INSERT INTO v VALUES (1, 7), (2, 7), (3, 8)",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    for (sql, want) in [
+        (
+            "SELECT 'c', c + 1 AS c, COUNT(*) FROM g GROUP BY c ORDER BY 2",
+            vec!["c 2 2", "c 3 1"],
+        ),
+        (
+            "SELECT 'c', c + 1 AS c, COUNT(*) FROM g AS x GROUP BY c ORDER BY 2",
+            vec!["c 2 2", "c 3 1"],
+        ),
+        (
+            "WITH w AS (SELECT a, c FROM g) \
+             SELECT 'c', c + 1 AS c, COUNT(*) FROM w GROUP BY c ORDER BY 2",
+            vec!["c 2 2", "c 3 1"],
+        ),
+        (
+            "SELECT 'c', c + 1 AS c, COUNT(*) FROM (SELECT a, c FROM g) d GROUP BY c ORDER BY 2",
+            vec!["c 2 2", "c 3 1"],
+        ),
+        (
+            "SELECT 'c', c + 1 AS c, COUNT(*) FROM g GROUP BY c + 0 ORDER BY 2",
+            vec!["c 2 2", "c 3 1"],
+        ),
+        // In a join, the one table with the column.
+        (
+            "SELECT 'x' AS d, d + 1 AS d, COUNT(*) FROM t JOIN v ON t.a = v.a \
+             GROUP BY d ORDER BY 2",
+            vec!["x 8 2", "x 9 1"],
+        ),
+        // Two tables have it: the item, here a constant -- one group.
+        (
+            "SELECT 'c', t.c, COUNT(*) FROM t JOIN u ON t.a = u.a GROUP BY c",
+            vec!["c 3 3"],
+        ),
+        (
+            "SELECT 'c', t.c + 1 AS c, COUNT(*) FROM t JOIN u ON t.a = u.a GROUP BY c",
+            vec!["c 4 3"],
+        ),
+        // No table has it: the first item that is not a column.
+        (
+            "SELECT 'k' AS k, a AS k, COUNT(*) FROM g GROUP BY k",
+            vec!["k 1 3"],
+        ),
+        (
+            "SELECT a + 1 AS k, 'k' AS k, COUNT(*) FROM g GROUP BY k ORDER BY 1",
+            vec!["2 k 2", "3 k 1"],
+        ),
+        // Inside an ORDER BY expression: the table's column, else the item.
+        (
+            "SELECT 'c', c + 1 AS c FROM t ORDER BY c + 0",
+            vec!["c 2", "c 3", "c 4"],
+        ),
+        (
+            "SELECT 'c', t.c + 1 AS c FROM t JOIN v ON t.a = v.a ORDER BY c + 0",
+            vec!["c 2", "c 3", "c 4"],
+        ),
+        (
+            "SELECT 'k', b + 1 AS k FROM t ORDER BY k + 0",
+            vec!["k 31", "k 21", "k 11"],
+        ),
+    ] {
+        let got = rows(&e, &s, sql)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(got, want, "{sql}");
+    }
+    for (sql, message) in [
+        (
+            "SELECT 'c', t.c + 1 AS c FROM t JOIN u ON t.a = u.a ORDER BY c + 0",
+            "Column 'c' in order clause is ambiguous",
+        ),
+        (
+            "SELECT 'c', t.c + 1 AS c, COUNT(*) FROM t JOIN u ON t.a = u.a GROUP BY c + 0",
+            "Column 'c' in group statement is ambiguous",
+        ),
+        (
+            "SELECT t.c, u.c, COUNT(*) FROM t JOIN u ON t.a = u.a GROUP BY c",
+            "Column 'c' in group statement is ambiguous",
+        ),
+    ] {
+        let err = rows(&e, &s, sql).await.unwrap_err();
+        assert_eq!(err.mysql_code(), 1052, "{sql}: {err}");
+        assert_eq!(err.to_string(), message, "{sql}");
+    }
+}
+
 #[tokio::test]
 async fn a_prepared_plan_resolves_names_and_keeps_double_minus() {
     let (e, s) = engine().await;

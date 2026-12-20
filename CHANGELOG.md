@@ -29,7 +29,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
   MySQL refuses it -- two different columns by the name, `SELECT a AS c, c
   ... ORDER BY c`, or a `UNION` with two columns by it -- the error is now
   MySQL's 1052, `Column 'c' in order clause is ambiguous` (`group
-  statement`, `having clause`), not 1105.
+  statement`, `having clause`), not 1105. `GROUP BY c`, and `c` inside a
+  `GROUP BY` or `ORDER BY` expression, read the FROM's columns as MySQL does:
+  `SELECT 'c', c + 1 AS c, COUNT(*) FROM t GROUP BY c` groups by `t.c`, in a
+  join too when one table has `c`; when two tables have it, `GROUP BY c`
+  takes the select list's item and `ORDER BY c + 0` is 1052.
 
 ## [1.13.33] - 2026-12-19
 

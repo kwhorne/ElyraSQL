@@ -2695,7 +2695,7 @@ impl Engine {
             }
             // `ORDER BY c` where the select list has `'c'` and `c`: the item
             // MySQL means, or its 1052.
-            selectref::resolve(&mut stmt)?;
+            selectref_resolve(sess, &mut stmt).await?;
             predicate::check_collations(&stmt)?;
             let need = required_privilege(&stmt);
             let effective = self
@@ -5596,6 +5596,27 @@ fn depth_limits() -> DepthLimits {
         total: configured,
         configured,
     }
+}
+
+/// [`selectref::resolve`] on `stmt`, with the FROM columns it needs read
+/// from the catalog first.
+///
+/// The future is built and boxed here, in a frame of its own: built in the
+/// caller's, it took a slot of the caller's frame that stayed on the stack
+/// down to execution, which a deep expression on a small stack needs.
+#[inline(never)]
+fn selectref_resolve<'a>(
+    sess: &'a Session,
+    stmt: &'a mut Statement,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let sources = if selectref::wants_sources(stmt) {
+            exec::select_sources(sess, stmt, selectref::needs_sources).await
+        } else {
+            selectref::Sources::new()
+        };
+        selectref::resolve(stmt, &sources)
+    })
 }
 
 /// The depth ceilings in force for one statement (see [`depth_limits`]).

@@ -17,7 +17,13 @@
 //!
 //! `GROUP BY` then prefers the table's column when the answer is not that
 //! column, and `HAVING` prefers a column `GROUP BY` names; MySQL warns 1052
-//! for both. A `UNION`'s `ORDER BY` reads the result's columns, all of them
+//! for both. The table's column is the one column of the FROM by the name;
+//! when two relations of a join have one, or none has, `GROUP BY` takes the
+//! item. Inside an expression of `GROUP BY` or `ORDER BY` a name is read
+//! against the FROM first -- two relations with it are 1052 -- and against
+//! the select list only when no relation has it. The FROM's columns come
+//! from the catalog before the query runs ([`Sources`]); where they cannot
+//! be known, only a column the select list names is taken for the table's. A `UNION`'s `ORDER BY` reads the result's columns, all of them
 //! columns: two by the name are ambiguous.
 //!
 //! [`resolve`] applies these rules where the select list has more than one
@@ -30,16 +36,119 @@
 
 use std::ops::ControlFlow;
 
+use std::collections::HashMap;
+
 use sqlparser::ast::{
-    Expr, Function, GroupByExpr, Ident, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
-    Value as SqlValue, VisitMut, VisitorMut,
+    Expr, Function, GroupByExpr, Ident, OrderBy, Query, Select, SelectItem, SetExpr, Statement,
+    TableFactor, Value as SqlValue, VisitMut, VisitorMut,
 };
 
 use elyra_core::{Error, Result};
 
+/// The columns of the FROM of a SELECT, by [`from_key`]: each column's
+/// relation qualifier and name, or `None` when they could not be known before
+/// the query runs. A SELECT that is not here is read without them.
+pub(crate) type Sources = HashMap<String, Option<Vec<(Vec<String>, String)>>>;
+
+/// The key [`Sources`] knows a SELECT by: its FROM as written.
+pub(crate) fn from_key(select: &Select) -> String {
+    select
+        .from
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Whether some SELECT of `stmt` needs its FROM's columns: see
+/// [`needs_sources`]. The walk is [`resolve`]'s (mutable, though it changes
+/// nothing), so it is no deeper on the stack than that one.
+pub(crate) fn wants_sources(stmt: &mut Statement) -> bool {
+    struct Wants(bool);
+    impl VisitorMut for Wants {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            let needs = match query.body.as_ref() {
+                SetExpr::Select(select) => needs_sources(select, query.order_by.as_ref()),
+                SetExpr::SetOperation { .. } => {
+                    let mut needs = false;
+                    for_each_select(&query.body, &mut |select| {
+                        needs |= needs_sources(select, None);
+                    });
+                    needs
+                }
+                _ => false,
+            };
+            if needs {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    if let Statement::Insert(insert) = stmt {
+        if insert
+            .source
+            .as_ref()
+            .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_)))
+        {
+            return false;
+        }
+    }
+    let mut wants = Wants(false);
+    let _ = VisitMut::visit(stmt, &mut wants);
+    wants.0
+}
+
+fn for_each_select(body: &SetExpr, each: &mut dyn FnMut(&Select)) {
+    match body {
+        SetExpr::Select(select) => each(select),
+        SetExpr::SetOperation { left, right, .. } => {
+            for_each_select(left, each);
+            for_each_select(right, each);
+        }
+        _ => {}
+    }
+}
+
+/// Whether the table's columns decide something in `select`: a name the
+/// select list has more than one item by, alone in `GROUP BY`, or inside an
+/// expression of `GROUP BY` or `ORDER BY` (`order_by`, the query's when the
+/// query is this SELECT).
+pub(crate) fn needs_sources(select: &Select, order_by: Option<&OrderBy>) -> bool {
+    let groups = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty());
+    if !groups && order_by.is_none() {
+        return false;
+    }
+    let Some(items) = items(&select.projection) else {
+        return false;
+    };
+    let mut needs = false;
+    let mut check = |expr: &Expr| {
+        let mut expr = expr.clone();
+        replace_names(&mut expr, &mut |name| {
+            needs |= contested(&items, name);
+            None
+        });
+    };
+    if let GroupByExpr::Expressions(expressions, _) = &select.group_by {
+        expressions.iter().for_each(&mut check);
+    }
+    if let Some(order_by) = order_by {
+        for order in &order_by.exprs {
+            if bare_name(&order.expr).is_none() {
+                check(&order.expr);
+            }
+        }
+    }
+    needs
+}
+
 /// Apply MySQL's select-list lookup to every query of `stmt` (see the module
-/// documentation). Fails with 1052 where MySQL does.
-pub(crate) fn resolve(stmt: &mut Statement) -> Result<()> {
+/// documentation), with the FROM columns `sources` knows. Fails with 1052
+/// where MySQL does.
+pub(crate) fn resolve(stmt: &mut Statement, sources: &Sources) -> Result<()> {
     // A bulk `INSERT ... VALUES` is not walked row by row for a select list
     // it does not have.
     if let Statement::Insert(insert) = stmt {
@@ -51,9 +160,12 @@ pub(crate) fn resolve(stmt: &mut Statement) -> Result<()> {
             return Ok(());
         }
     }
-    let mut resolver = Resolver(None);
-    let _ = stmt.visit(&mut resolver);
-    match resolver.0 {
+    let mut resolver = Resolver {
+        sources,
+        error: None,
+    };
+    let _ = VisitMut::visit(stmt, &mut resolver);
+    match resolver.error {
         Some(error) => Err(error),
         None => Ok(()),
     }
@@ -62,16 +174,19 @@ pub(crate) fn resolve(stmt: &mut Statement) -> Result<()> {
 /// The walk over a statement's queries. The error is kept here rather than
 /// returned through every level of the walk, which keeps its frames small:
 /// the walk is as deep as the statement's expressions.
-struct Resolver(Option<Error>);
+struct Resolver<'a> {
+    sources: &'a Sources,
+    error: Option<Error>,
+}
 
-impl VisitorMut for Resolver {
+impl VisitorMut for Resolver<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        match resolve_query(query) {
+        match resolve_query(query, self.sources) {
             Ok(()) => ControlFlow::Continue(()),
             Err(error) => {
-                self.0 = Some(error);
+                self.error = Some(error);
                 ControlFlow::Break(())
             }
         }
@@ -264,7 +379,7 @@ fn position(index: usize) -> Expr {
     Expr::Value(SqlValue::Number((index + 1).to_string(), false))
 }
 
-fn resolve_query(query: &mut Query) -> Result<()> {
+fn resolve_query(query: &mut Query, sources: &Sources) -> Result<()> {
     match query.body.as_mut() {
         SetExpr::Select(select) => {
             let groups =
@@ -275,13 +390,19 @@ fn resolve_query(query: &mut Query) -> Result<()> {
             let Some(items) = items(&select.projection) else {
                 return Ok(());
             };
-            let qualifier = single_relation(select);
+            let from = FromColumns::new(select, sources);
             if let Some(order_by) = query.order_by.as_mut() {
                 for order in &mut order_by.exprs {
                     let Some(name) = bare_name(&order.expr) else {
                         // Inside an expression a name is the table's column
                         // first, as in WHERE; the select list only after.
-                        qualify_columns(&mut order.expr, &items, qualifier.as_deref());
+                        qualify_columns(
+                            &mut order.expr,
+                            &select.projection,
+                            &items,
+                            &from,
+                            "order clause",
+                        )?;
                         continue;
                     };
                     if !contested(&items, name) {
@@ -294,7 +415,7 @@ fn resolve_query(query: &mut Query) -> Result<()> {
                     }
                 }
             }
-            resolve_group_by(select, &items)?;
+            resolve_group_by(select, &items, &from)?;
             resolve_having(select, &items)?;
         }
         SetExpr::SetOperation { .. } => {
@@ -328,36 +449,117 @@ fn first_select(body: &SetExpr) -> Option<&Select> {
     }
 }
 
-/// `GROUP BY name`: the table's column when the select list names something
-/// else by it, else the item.
-fn resolve_group_by(select: &mut Select, items: &[Item]) -> Result<()> {
-    let qualifier = single_relation(select);
+/// What a SELECT's FROM is known to have, for reading a name against it.
+struct FromColumns<'a> {
+    /// The FROM's columns, when they are known.
+    columns: Option<&'a [(Vec<String>, String)]>,
+    /// The name of the FROM's one relation, when it has one: the fallback
+    /// when its columns are not known.
+    qualifier: Option<Vec<Ident>>,
+}
+
+/// A name read against a FROM.
+enum InFrom {
+    /// One column has it: that column's qualified parts.
+    Column(Vec<Ident>),
+    /// Two relations have a column by it.
+    Ambiguous,
+    /// No column has it.
+    Nothing,
+    /// The FROM's columns are not known.
+    Unknown,
+}
+
+impl<'a> FromColumns<'a> {
+    fn new(select: &Select, sources: &'a Sources) -> Self {
+        let columns = sources
+            .get(&from_key(select))
+            .and_then(|columns| columns.as_deref());
+        FromColumns {
+            columns,
+            qualifier: single_relation(select),
+        }
+    }
+
+    fn lookup(&self, name: &str) -> InFrom {
+        let Some(columns) = self.columns else {
+            return InFrom::Unknown;
+        };
+        let mut matching = columns.iter().filter(|(_, column)| same_name(column, name));
+        let Some((qualifier, column)) = matching.next() else {
+            return InFrom::Nothing;
+        };
+        if matching.next().is_some() {
+            return InFrom::Ambiguous;
+        }
+        if qualifier.is_empty() {
+            return InFrom::Unknown;
+        }
+        InFrom::Column(
+            qualifier
+                .iter()
+                .chain(std::iter::once(column))
+                .map(|part| Ident::with_quote('`', part.as_str()))
+                .collect(),
+        )
+    }
+}
+
+/// The expression of the select list's item `index`, to put where a name
+/// refers to it.
+fn item_expr(projection: &[SelectItem], index: usize) -> Option<Expr> {
+    match &projection[index] {
+        SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            Some(expr.clone())
+        }
+        _ => None,
+    }
+}
+
+/// `GROUP BY name`, where the select list has more than one item by the
+/// name: the table's column when one relation has a column by it (MySQL
+/// warns 1052 when that is not the item), else the item.
+fn resolve_group_by(select: &mut Select, items: &[Item], from: &FromColumns) -> Result<()> {
     let GroupByExpr::Expressions(expressions, _) = &mut select.group_by else {
         return Ok(());
     };
-    for expression in expressions {
+    for expression in expressions.iter_mut() {
         let Some(name) = bare_name(expression) else {
-            qualify_columns(expression, items, qualifier.as_deref());
+            qualify_columns(
+                expression,
+                &select.projection,
+                items,
+                from,
+                "group statement",
+            )?;
             continue;
         };
         if !contested(items, name) {
             continue;
         }
-        if find(items, name) == Found::Ambiguous {
-            return Err(ambiguous(name, "group statement"));
-        }
-        if let Some(column) = table_column(items, name, qualifier.as_deref()) {
-            *expression = column;
+        let index = match find(items, name) {
+            Found::Ambiguous => return Err(ambiguous(name, "group statement")),
+            Found::Item(index) => Some(index),
+            Found::Nothing => None,
+        };
+        let replacement = match from.lookup(name) {
+            InFrom::Column(parts) => Some(Expr::CompoundIdentifier(parts)),
+            InFrom::Ambiguous | InFrom::Nothing => {
+                index.and_then(|index| item_expr(&select.projection, index))
+            }
+            InFrom::Unknown => table_column(items, name, from.qualifier.as_deref()),
+        };
+        if let Some(replacement) = replacement {
+            *expression = replacement;
         }
     }
     Ok(())
 }
 
 /// The table's column `name` is, when the select list has it, qualified so
-/// that the select list's other items by the name do not hide it. Only for a
-/// query of one table: in a join, the name may be a column of two tables,
-/// and then MySQL takes the select list's item instead -- which tables have
-/// it is not known here.
+/// that the select list's other items by the name do not hide it: the
+/// fallback when the FROM's columns are not known. Only for a query of one
+/// relation.
 fn table_column(items: &[Item], name: &str, qualifier: Option<&[Ident]>) -> Option<Expr> {
     let qualifier = qualifier?;
     let parts = items.iter().find_map(|item| match item {
@@ -379,17 +581,42 @@ fn table_column(items: &[Item], name: &str, qualifier: Option<&[Ident]>) -> Opti
 }
 
 /// The names in `expr` (outside aggregates and subqueries) that the select
-/// list has more than one item by, made the table's column: inside an
-/// expression, `ORDER BY` and `GROUP BY` read a name against the tables
-/// first.
-fn qualify_columns(expr: &mut Expr, items: &[Item], qualifier: Option<&[Ident]>) {
+/// list has more than one item by: inside an expression, `ORDER BY` and
+/// `GROUP BY` read a name against the tables first -- a column two of them
+/// have is 1052 -- and against the select list only when no table has it.
+fn qualify_columns(
+    expr: &mut Expr,
+    projection: &[SelectItem],
+    items: &[Item],
+    from: &FromColumns,
+    clause: &'static str,
+) -> Result<()> {
+    let mut failure = None;
     replace_names(expr, &mut |name| {
-        if contested(items, name) {
-            table_column(items, name, qualifier)
-        } else {
-            None
+        if failure.is_some() || !contested(items, name) {
+            return None;
+        }
+        match from.lookup(name) {
+            InFrom::Column(parts) => Some(Expr::CompoundIdentifier(parts)),
+            InFrom::Ambiguous => {
+                failure = Some(ambiguous(name, clause));
+                None
+            }
+            InFrom::Nothing => match find(items, name) {
+                Found::Item(index) => item_expr(projection, index),
+                Found::Ambiguous => {
+                    failure = Some(ambiguous(name, clause));
+                    None
+                }
+                Found::Nothing => None,
+            },
+            InFrom::Unknown => table_column(items, name, from.qualifier.as_deref()),
         }
     });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// The name a lone relation in FROM goes by, for qualifying its columns.
