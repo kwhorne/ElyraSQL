@@ -209,10 +209,11 @@ fn quoted_or_comment(cs: &[char], i: usize) -> Option<(usize, bool)> {
             Some((cs.len(), false))
         }
         '#' => Some((line_end(), true)),
+        // As MySQL reads it: before a space, a control character or the end.
         '-' if cs.get(i + 1) == Some(&'-')
             && cs
                 .get(i + 2)
-                .is_none_or(|c| c.is_whitespace() || c.is_control()) =>
+                .is_none_or(|&c| c == ' ' || c.is_ascii_control()) =>
         {
             Some((line_end(), true))
         }

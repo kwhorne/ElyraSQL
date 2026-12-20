@@ -309,6 +309,12 @@ pub enum Error {
     #[error("Column '{0}' in field list is ambiguous")]
     AmbiguousColumn(String),
 
+    /// A bare name two items of a select list go by, read where the select
+    /// list is (`ORDER BY`, `GROUP BY`, `HAVING`): the name and MySQL's name
+    /// for the clause. MySQL 1052 (`ER_NON_UNIQ_ERROR`), with its text.
+    #[error("Column '{0}' in {1} is ambiguous")]
+    AmbiguousColumnIn(String, &'static str),
+
     /// A list of column names of another length than the columns it names,
     /// such as `INSERT ... AS new(a)` for two columns. MySQL 1353
     /// (`ER_VIEW_WRONG_LIST`), with its text.
@@ -530,7 +536,7 @@ impl Error {
             Error::TableNotLocked(_) => 1100, // ER_TABLE_NOT_LOCKED
             Error::ConflictingReadLock => 1223, // ER_CANT_UPDATE_WITH_READLOCK
             Error::NotUniqueTable(_) => 1066, // ER_NONUNIQ_TABLE
-            Error::AmbiguousColumn(_) => 1052, // ER_NON_UNIQ_ERROR
+            Error::AmbiguousColumn(_) | Error::AmbiguousColumnIn(..) => 1052, // ER_NON_UNIQ_ERROR
             Error::ColumnNameCount => 1353, // ER_VIEW_WRONG_LIST
             Error::UnknownCollation(_) => 1273, // ER_UNKNOWN_COLLATION
             Error::CollationCharset(_) => 1253, // ER_COLLATION_CHARSET_MISMATCH
@@ -577,7 +583,7 @@ impl Error {
             Error::UndeclaredVariable(_) => b"42000",
             Error::RoutineMissing(..) => b"42000",
             Error::NotUniqueTable(_) => b"42000",
-            Error::AmbiguousColumn(_) => b"23000",
+            Error::AmbiguousColumn(_) | Error::AmbiguousColumnIn(..) => b"23000",
             Error::CollationCharset(_) => b"42000",
             Error::MaxPreparedStmts(_)
             | Error::SpecificAccessDenied(_)

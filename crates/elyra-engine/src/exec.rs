@@ -23568,7 +23568,8 @@ async fn static_select_schema(
                 ctes,
                 ROW_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("group statement"))?;
         }
     }
     if let Some(having) = &select.having {
@@ -23609,9 +23610,22 @@ async fn static_select_schema(
             ctes,
             AGGREGATE_FUNCTIONS,
         ))
-        .await?;
+        .await
+        .map_err(ambiguous_in("having clause"))?;
     }
     Ok((output, visible))
+}
+
+/// A name two columns in scope have, read in `clause`: MySQL's 1052, which
+/// says where. The resolver reports it as a query error without the clause.
+fn ambiguous_in(clause: &'static str) -> impl Fn(Error) -> Error {
+    move |error| match &error {
+        Error::Query(message) => match message.strip_prefix("ambiguous column: ") {
+            Some(name) => Error::AmbiguousColumnIn(name.to_string(), clause),
+            None => error,
+        },
+        _ => error,
+    }
 }
 
 async fn static_set_schema(
@@ -23763,7 +23777,8 @@ async fn static_query_schema_scoped_inner(
                 &ctes,
                 ORDER_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("order clause"))?;
         }
     }
     if let Some(limit) = &query.limit {
@@ -23789,6 +23804,154 @@ async fn static_query_schema_scoped_inner(
         .await?;
     }
     Ok(schema)
+}
+
+/// The columns of the FROM of each SELECT of `stmt` that `want` asks for,
+/// by [`crate::selectref::from_key`]: what `selectref` reads to tell a
+/// table's column from a select-list name in `GROUP BY` and `ORDER BY`. A
+/// FROM whose columns cannot be known before the query runs (or that fails)
+/// is left out; `selectref` then keeps to what it can tell without it.
+pub(crate) async fn select_sources(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+    want: fn(&Select, Option<&sqlparser::ast::OrderBy>) -> bool,
+) -> crate::selectref::Sources {
+    let mut sources = crate::selectref::Sources::new();
+    let ctes = std::collections::HashMap::new();
+    for query in child_queries(stmt) {
+        Box::pin(query_sources(db, &query, &ctes, want, &mut sources)).await;
+    }
+    sources
+}
+
+/// The queries directly inside `node`, not those inside them.
+fn child_queries<T: sqlparser::ast::Visit>(node: &T) -> Vec<SqlQuery> {
+    struct Children {
+        depth: usize,
+        found: Vec<SqlQuery>,
+    }
+    impl sqlparser::ast::Visitor for Children {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+            self.depth += 1;
+            if self.depth == 1 {
+                self.found.push(query.clone());
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &SqlQuery) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+    let mut children = Children {
+        depth: 0,
+        found: Vec::new(),
+    };
+    let _ = node.visit(&mut children);
+    children.found
+}
+
+async fn query_sources(
+    db: &Session,
+    query: &SqlQuery,
+    inherited: &std::collections::HashMap<String, Schema>,
+    want: fn(&Select, Option<&sqlparser::ast::OrderBy>) -> bool,
+    sources: &mut crate::selectref::Sources,
+) {
+    let mut ctes = inherited.clone();
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            Box::pin(query_sources(db, &cte.query, &ctes, want, sources)).await;
+            let name = cte.alias.name.value.clone();
+            if with.recursive && query_refs_table(&cte.query, &name) {
+                continue;
+            }
+            let alias_columns = cte
+                .alias
+                .columns
+                .iter()
+                .map(|column| column.name.value.clone())
+                .collect::<Vec<_>>();
+            if let Ok(schema) =
+                Box::pin(static_query_schema_scoped(db, &cte.query, None, &ctes)).await
+            {
+                if let Ok(schema) = apply_col_aliases(schema, &alias_columns) {
+                    ctes.insert(name.to_ascii_lowercase(), schema);
+                }
+            }
+        }
+    }
+    fn branches<'a>(
+        body: &'a SetExpr,
+        selects: &mut Vec<&'a Select>,
+        nested: &mut Vec<&'a SqlQuery>,
+    ) {
+        match body {
+            SetExpr::Select(select) => selects.push(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                branches(left, selects, nested);
+                branches(right, selects, nested);
+            }
+            SetExpr::Query(query) => nested.push(query),
+            _ => {}
+        }
+    }
+    let mut selects = Vec::new();
+    let mut nested = Vec::new();
+    branches(&query.body, &mut selects, &mut nested);
+    for inner in nested {
+        Box::pin(query_sources(db, inner, &ctes, want, sources)).await;
+    }
+    if let Some(order_by) = &query.order_by {
+        for order in &order_by.exprs {
+            for child in child_queries(&order.expr) {
+                Box::pin(query_sources(db, &child, &ctes, want, sources)).await;
+            }
+        }
+    }
+    // The query's ORDER BY is the SELECT's when the query is one.
+    let order_by = match query.body.as_ref() {
+        SetExpr::Select(_) => query.order_by.as_ref(),
+        _ => None,
+    };
+    for select in selects {
+        if want(select, order_by) {
+            let mut source = Schema::new(Vec::new());
+            let mut known = true;
+            for table in &select.from {
+                match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+                    Ok(schema) => source = combined_join_schema(&source, &schema),
+                    Err(_) => {
+                        known = false;
+                        break;
+                    }
+                }
+            }
+            let columns = known.then(|| {
+                source
+                    .columns
+                    .iter()
+                    .map(|column| (column.qualifier.clone(), column_name(column).to_owned()))
+                    .collect::<Vec<_>>()
+            });
+            // Two FROMs written alike in different scopes (a CTE's name
+            // shadowed) are known only when they agree.
+            match sources.entry(crate::selectref::from_key(select)) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(columns);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    if *entry.get() != columns {
+                        entry.insert(None);
+                    }
+                }
+            }
+        }
+        for child in child_queries(select) {
+            Box::pin(query_sources(db, &child, &ctes, want, sources)).await;
+        }
+    }
 }
 
 pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Result<()> {

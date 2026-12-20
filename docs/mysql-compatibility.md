@@ -503,6 +503,49 @@ gaps:
   rendering, not the query's own, so spacing and keyword case can differ
   (`NOW( )` is `NOW()`, `CONCAT('a','b')` is `CONCAT('a', 'b')`, `x'41'` is
   `X'41'`).
+- **A bare name in `ORDER BY`, `GROUP BY` and `HAVING`** is the select-list
+  item MySQL takes (since 1.13.34): `SELECT 'c', c FROM t ORDER BY c` sorts
+  by the literal named `c`, which leaves the rows as read, as MySQL does; it
+  was refused as ambiguous. An item that is not a column (a literal or any
+  other expression, aliased or not) wins as soon as it is met; two different
+  columns by the name (`SELECT a AS c, c ... ORDER BY c`) are 1052, `Column
+  'c' in order clause is ambiguous` (`group statement`, `having clause`), and
+  the same column twice is one. `GROUP BY c` takes the FROM's column `c`
+  when one relation has it (a table, a view, a CTE or a derived table, in a
+  join too), even when no select-list item is that column (`SELECT 'c', c +
+  1 AS c ... GROUP BY c`), and the select list's item when two relations or
+  none have it. Inside an expression (`ORDER BY c + 0`, `GROUP BY c + 0`)
+  the name is the FROM's column, 1052 when two relations have it, and the
+  select list's item when none has. A `UNION` sorted by a name two of its
+  columns share is 1052. Not yet: a select list with `*` keeps the old
+  lookup (an error where two items share the name); where the FROM's columns
+  cannot be known before the query runs, only a column the select list names
+  is taken for the table's; `HAVING c` where `GROUP BY c` names a different
+  item than the select list does is 1052, where MySQL takes the `GROUP BY`
+  column (a `HAVING` cannot yet read a grouped column the select list does
+  not have); MySQL's warning 1052 for these is not given.
+- **`--` starts a comment only before a space or a control character** (tab,
+  newline, ...) or at the end (since 1.13.34), as in MySQL: `SELECT 1--1` is
+  2 and `SELECT 1 -- 1` is 1. Every `--` was a comment, so `1--1` was `1`.
+  This holds for statements, `?` placeholders (`?--?` is two), statements
+  split from one query, procedure bodies and version comments; `--` in a
+  string or a quoted name is text.
+- **Compound interval units** (since 1.13.34): `SECOND_MICROSECOND`,
+  `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`,
+  `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR` and
+  `YEAR_MONTH`, in `DATE_ADD`, `DATE_SUB`, `d + INTERVAL ...`, `d - INTERVAL
+  ...` and `EXTRACT`. The value is read as MySQL reads it: a string or a
+  number's text, a leading `-` for a negative interval, any non-digit between
+  the numbers (`'1:30'`, `'1 30'`), missing leading numbers as 0 (`'5'
+  MINUTE_SECOND` is five seconds), a microsecond part scaled to six digits
+  (`'1.5' SECOND_MICROSECOND` is 1.5 s); too many numbers is NULL. A unit
+  MySQL does not have (`CENTURY`) is now 1064, and `INTERVAL NULL DAY` is
+  NULL. Not yet: MySQL's warning 1441 with such a NULL; a `TIME` operand
+  (`TIME '10:00' + INTERVAL ...`) is NULL for every unit, where MySQL gives a
+  TIME or a DATETIME; `EXTRACT(YEAR_MONTH FROM` a TIME`)` reads the TIME as
+  1970-01-01 where MySQL takes today's date, as `EXTRACT(YEAR ...)` does; a
+  single-unit value with a fraction is cut (`INTERVAL 1.6 DAY` is one day,
+  MySQL's two; `INTERVAL 1.6 SECOND` drops the .6).
 - **`YEAR` columns** work as in MySQL (since 1.13.16): a number 1-69 is
   2001-2069 and 70-99 1970-1999, `0` is 0000 but `'0'` and `'00'` are 2000, a
   fraction rounds (`'1999.5'` is 2000), a date gives its year; 1900, 2156 and

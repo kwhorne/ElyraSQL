@@ -29,8 +29,10 @@
 //! * `` `…` `` ends on an unescaped backtick. Backticks take **no** backslash
 //!   escape — `` `a\` `` is a complete identifier — but a doubled backtick is a
 //!   literal one.
-//! * `-- ` and `#` run to end of line; `--` needs whitespace or end of input
-//!   after it, so `a--b` is arithmetic, not a comment.
+//! * `-- ` and `#` run to end of line; `--` needs a space, a control
+//!   character (tab, newline, ...) or the end of input after it, as in MySQL,
+//!   so `a--b` is arithmetic, not a comment. sqlparser reads every `--` as a
+//!   comment, so [`separate_double_minus`] spaces the others before a parse.
 //! * `/* … */` runs to the closing delimiter. MySQL *executes* the body of a
 //!   `/*! … */` version comment; [`expand_version_comments`] turns the ones
 //!   this server runs into code before any rewriter sees the statement, so the
@@ -48,6 +50,44 @@ enum Quoting {
     Backtick,
     LineComment,
     BlockComment,
+}
+
+/// Whether a `--` comment starts at byte `i`. MySQL reads `--` as one only
+/// before a space, a control character (tab, newline, ...) or the end of the
+/// input: `SELECT 1--1` is 2, and `SELECT 1 -- 1` is 1.
+pub fn dash_comment_at(bytes: &[u8], i: usize) -> bool {
+    bytes.get(i) == Some(&b'-')
+        && bytes.get(i + 1) == Some(&b'-')
+        && bytes
+            .get(i + 2)
+            .is_none_or(|&c| c == b' ' || c.is_ascii_control())
+}
+
+/// `sql` with a space between the two `-` of every `--` that is not a
+/// comment, or `None` when it has none. sqlparser's tokenizer starts a comment
+/// at any `--`, so `SELECT 1--1` was `SELECT 1`; MySQL starts one only where
+/// [`dash_comment_at`] does, and reads `1--1` as `1 - -1`. Literals, quoted
+/// identifiers and comments are left as they are.
+pub fn separate_double_minus(sql: &str) -> Option<String> {
+    if !sql.contains("--") {
+        return None;
+    }
+    let b = sql.as_bytes();
+    let mut out: Option<String> = None;
+    let mut copied = 0usize;
+    for c in code_bytes(sql) {
+        // A code `-` before another `-` that the scanner did not take as a
+        // comment: split the pair.
+        if c.byte == b'-' && b.get(c.index + 1) == Some(&b'-') {
+            let o = out.get_or_insert_with(|| String::with_capacity(sql.len() + 4));
+            o.push_str(&sql[copied..=c.index]);
+            o.push(' ');
+            copied = c.index + 1;
+        }
+    }
+    let mut out = out?;
+    out.push_str(&sql[copied..]);
+    Some(out)
 }
 
 /// One byte of the statement that is code: not inside a literal, a quoted
@@ -102,14 +142,9 @@ impl Iterator for CodeBytes<'_> {
                         b'"' => self.state = Quoting::Double,
                         b'`' => self.state = Quoting::Backtick,
                         b'#' => self.state = Quoting::LineComment,
-                        // `--` is a comment only when followed by whitespace or
-                        // end of input; `5--3` is a subtraction.
-                        b'-' if next == Some(b'-')
-                            && self
-                                .bytes
-                                .get(i + 2)
-                                .is_none_or(|c| c.is_ascii_whitespace()) =>
-                        {
+                        // `--` is a comment only before a space, a control
+                        // character or the end; `5--3` is a subtraction.
+                        b'-' if dash_comment_at(self.bytes, i) => {
                             self.state = Quoting::LineComment;
                             self.index += 1;
                         }
@@ -235,9 +270,7 @@ pub fn expand_version_comments(sql: &str, server: u32) -> Option<String> {
                     state = Quoting::LineComment;
                     i += 1;
                 }
-                b'-' if next == Some(b'-')
-                    && b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) =>
-                {
+                b'-' if dash_comment_at(b, i) => {
                     state = Quoting::LineComment;
                     i += 2;
                 }
@@ -350,9 +383,7 @@ pub fn binary_literals_as_hex(sql: &[u8]) -> Option<String> {
                     state = Quoting::LineComment;
                     i += 1;
                 }
-                b'-' if next == Some(b'-')
-                    && sql.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) =>
-                {
+                b'-' if dash_comment_at(sql, i) => {
                     state = Quoting::LineComment;
                     i += 2;
                 }
@@ -663,9 +694,7 @@ pub fn keep_like_escapes(sql: &str) -> Option<String> {
                 b'"' => state = Quoting::Double,
                 b'`' => state = Quoting::Backtick,
                 b'#' => state = Quoting::LineComment,
-                b'-' if next == Some(b'-')
-                    && b.get(i + 2).is_none_or(|c| c.is_ascii_whitespace()) =>
-                {
+                b'-' if dash_comment_at(b, i) => {
                     state = Quoting::LineComment;
                     i += 1;
                 }

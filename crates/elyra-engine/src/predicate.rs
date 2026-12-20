@@ -326,30 +326,20 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     1
                 };
                 let base = eval_row(left, schema, row)?;
-                let n = eval_row(&iv.value, schema, row)?
-                    .as_mysql_f64()
-                    .unwrap_or(0.0) as i64;
-                let unit = iv
-                    .leading_field
-                    .as_ref()
-                    .map(|u| u.to_string().to_ascii_uppercase())
-                    .unwrap_or_else(|| "DAY".into());
-                Ok(apply_interval(base, sign * i128::from(n), &unit))
+                Ok(match interval_step(iv, schema, row)? {
+                    Some((n, unit)) => apply_interval(base, sign * n, &unit),
+                    None => Value::Null,
+                })
             }
             BinaryOperator::Plus if matches!(left.as_ref(), Expr::Interval(_)) => {
                 let Expr::Interval(iv) = left.as_ref() else {
                     unreachable!()
                 };
                 let base = eval_row(right, schema, row)?;
-                let n = eval_row(&iv.value, schema, row)?
-                    .as_mysql_f64()
-                    .unwrap_or(0.0) as i64;
-                let unit = iv
-                    .leading_field
-                    .as_ref()
-                    .map(|u| u.to_string().to_ascii_uppercase())
-                    .unwrap_or_else(|| "DAY".into());
-                Ok(apply_interval(base, i128::from(n), &unit))
+                Ok(match interval_step(iv, schema, row)? {
+                    Some((n, unit)) => apply_interval(base, n, &unit),
+                    None => Value::Null,
+                })
             }
             BinaryOperator::Eq
             | BinaryOperator::NotEq
@@ -375,6 +365,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         },
         Expr::Extract { field, expr, .. } => {
             let v = eval_row(expr, schema, row)?;
+            if let Some(unit) = crate::interval::Compound::of_field(field) {
+                return Ok(crate::interval::extract(unit, &v).map_or(Value::Null, Value::Int));
+            }
             Ok(date_part(&v, &field.to_string()))
         }
         Expr::MatchAgainst {
@@ -907,16 +900,10 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             let base = eval_row(args_exprs[0], schema, row)?;
             let sub = matches!(name.as_str(), "date_sub" | "subdate");
             if let Expr::Interval(iv) = args_exprs[1] {
-                let n = eval_row(&iv.value, schema, row)?
-                    .as_mysql_f64()
-                    .unwrap_or(0.0) as i64;
-                let unit = iv
-                    .leading_field
-                    .as_ref()
-                    .map(|u| u.to_string().to_ascii_uppercase())
-                    .unwrap_or_else(|| "DAY".into());
-                let n = i128::from(n);
-                return Ok(apply_interval(base, if sub { -n } else { n }, &unit));
+                return Ok(match interval_step(iv, schema, row)? {
+                    Some((n, unit)) => apply_interval(base, if sub { -n } else { n }, &unit),
+                    None => Value::Null,
+                });
             }
             let n = eval_row(args_exprs[1], schema, row)?
                 .as_mysql_f64()
@@ -3653,6 +3640,38 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<(i64, bool)> {
     let days = elyra_core::datetime::days_from_civil(y, mo, d);
     let micros = days * 86_400_000_000 + (h as i64 * 3600 + mi as i64 * 60 + se as i64) * 1_000_000;
     Some((micros, has_time))
+}
+
+/// The step `iv` moves a date by, as [`apply_interval`] takes it: an amount
+/// and its unit, or `None` when the result is NULL. A compound unit
+/// (`'1:30' MINUTE_SECOND`) is read as MySQL reads one (see
+/// [`crate::interval::amount`]) and given in months or microseconds.
+fn interval_step(
+    iv: &sqlparser::ast::Interval,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Option<(i128, String)>> {
+    use crate::interval::{Amount, Compound};
+    let value = eval_row(&iv.value, schema, row)?;
+    if let Some(unit) = iv.leading_field.as_ref().and_then(Compound::of_field) {
+        return Ok(
+            crate::interval::amount(unit, &value).map(|amount| match amount {
+                Amount::Months(n) => (n, "MONTH".to_string()),
+                Amount::Micros(n) => (n, "MICROSECOND".to_string()),
+            }),
+        );
+    }
+    // `INTERVAL NULL DAY` moves a date to NULL, as any NULL operand does.
+    if value.is_null() {
+        return Ok(None);
+    }
+    let n = value.as_mysql_f64().unwrap_or(0.0) as i64;
+    let unit = iv
+        .leading_field
+        .as_ref()
+        .map(|u| u.to_string().to_ascii_uppercase())
+        .unwrap_or_else(|| "DAY".into());
+    Ok(Some((i128::from(n), unit)))
 }
 
 /// Add/subtract an interval to a date/datetime value.

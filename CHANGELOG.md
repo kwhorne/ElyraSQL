@@ -8,6 +8,32 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **Compound interval units work**: `SECOND_MICROSECOND`,
+  `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`,
+  `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`
+  and `YEAR_MONTH`, in `DATE_ADD`, `DATE_SUB`, `d + INTERVAL ...`, `d -
+  INTERVAL ...` and `EXTRACT(unit FROM ...)`. They were syntax errors. The
+  value is read as MySQL reads it (`'1:30'`, `'-1 2'`, `1.30`, `'5'` for the
+  last field), and too many numbers give NULL. `INTERVAL NULL DAY` is NULL;
+  it left the date as it was. A unit MySQL does not have (`CENTURY`,
+  `EPOCH`) and `INTERVAL ... HOUR TO MINUTE` are 1064; they were accepted.
+- **`--` is a comment only before a space or a control character**, or at
+  the end, as in MySQL: `SELECT 1--1` is 2; it was 1, the rest read as a
+  comment. Strings, quoted names, statement splitting, `?` counting
+  (`?--?` is two placeholders) and procedure bodies follow the same rule. A
+  `--` written straight before text (`SELECT 1 --note`) is no longer a
+  comment, so such a statement now fails as it does in MySQL.
+- **`SELECT 'c', c FROM t ORDER BY c` runs**, as in MySQL: a bare name in
+  `ORDER BY`, `GROUP BY` or `HAVING` that two select-list items go by is the
+  one MySQL takes (the literal, here), and was refused as ambiguous. Where
+  MySQL refuses it -- two different columns by the name, `SELECT a AS c, c
+  ... ORDER BY c`, or a `UNION` with two columns by it -- the error is now
+  MySQL's 1052, `Column 'c' in order clause is ambiguous` (`group
+  statement`, `having clause`), not 1105. `GROUP BY c`, and `c` inside a
+  `GROUP BY` or `ORDER BY` expression, read the FROM's columns as MySQL does:
+  `SELECT 'c', c + 1 AS c, COUNT(*) FROM t GROUP BY c` groups by `t.c`, in a
+  join too when one table has `c`; when two tables have it, `GROUP BY c`
+  takes the select list's item and `ORDER BY c + 0` is 1052.
 - **Outside strict mode a string too long for its column is cut to it**, as
   MySQL stores it: `'abcdef'` in a `VARCHAR(3)` is `'abc'`. It was stored
   whole. Characters for `CHAR` and `VARCHAR`, bytes for `BINARY`,
