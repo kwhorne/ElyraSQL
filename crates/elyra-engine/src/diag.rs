@@ -388,71 +388,131 @@ pub struct DiagnosticStatement {
     pub limit: Option<usize>,
 }
 
-/// Read a diagnostic statement, or `None` for any other (and for one this
-/// does not understand, which the parser then refuses).
+/// Read a diagnostic statement, or `None` for any other. Comments and
+/// whitespace are skipped as the lexer skips them, wherever they are:
+/// `/* app */ SHOW WARNINGS` (sqlcommenter) and `SHOW WARNINGS LIMIT 1
+/// OFFSET 2` are read, so the area is not cleared before a statement that
+/// lists it.
 pub fn parse_diagnostic_statement(sql: &str) -> Option<DiagnosticStatement> {
-    let sql = sql.trim_start();
-    // Every statement is asked: answer without copying one that is not.
-    if sql.len() > 128 || !sql.get(..4)?.eq_ignore_ascii_case("show") {
+    // Every statement is asked: answer without allocating for one that does
+    // not start with SHOW.
+    let mut tokens = Tokens { rest: sql };
+    if !tokens.next()?.eq_ignore_ascii_case("show") {
         return None;
     }
-    let sql = sql.trim_end().trim_end_matches(';').trim_end();
-    let lower = sql.to_ascii_lowercase();
-    let rest = lower.strip_prefix("show")?;
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let rest = rest.trim_start();
-    let (count, rest) = match rest.strip_prefix("count") {
-        Some(after) => {
-            let compact: String = after.chars().filter(|c| !c.is_whitespace()).collect();
-            let tail = compact.strip_prefix("(*)")?;
-            // What follows `(*)` once spaces are gone; re-find it in `after`.
-            let word = if tail.starts_with("warnings") {
-                "warnings"
-            } else if tail.starts_with("errors") {
-                "errors"
-            } else {
-                return None;
-            };
-            let at = after.find(word)?;
-            (true, &after[at..])
+    let mut words: Vec<&str> = Vec::new();
+    for token in tokens {
+        if words.len() > 16 {
+            return None;
         }
-        None => (false, rest),
+        words.push(token);
+    }
+    while words.last() == Some(&";") {
+        words.pop();
+    }
+    let word = |at: usize, expected: &str| {
+        words
+            .get(at)
+            .is_some_and(|word| word.eq_ignore_ascii_case(expected))
     };
-    let (errors, rest) = match rest.strip_prefix("warnings") {
-        Some(rest) => (false, rest),
-        None => (true, rest.strip_prefix("errors")?),
+    let mut at = 0;
+    let count = word(0, "count");
+    if count {
+        if !(word(1, "(") && word(2, "*") && word(3, ")")) {
+            return None;
+        }
+        at = 4;
+    }
+    let errors = if word(at, "warnings") {
+        false
+    } else if word(at, "errors") {
+        true
+    } else {
+        return None;
     };
-    let rest = rest.trim();
+    at += 1;
     let mut statement = DiagnosticStatement {
         count,
         errors,
         offset: 0,
         limit: None,
     };
-    if rest.is_empty() {
+    if at == words.len() {
         return Some(statement);
     }
-    if count {
+    if count || !word(at, "limit") {
         return None;
     }
-    let limit = rest.strip_prefix("limit")?;
-    if !limit.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let number = |text: &str| text.trim().parse::<usize>().ok();
-    let limit = limit.trim();
-    if let Some((offset, n)) = limit.split_once(',') {
-        statement.offset = number(offset)?;
-        statement.limit = Some(number(n)?);
-    } else if let Some((n, offset)) = limit.split_once(" offset ") {
-        statement.limit = Some(number(n)?);
-        statement.offset = number(offset)?;
-    } else {
-        statement.limit = Some(number(limit)?);
+    let number = |at: usize| words.get(at).and_then(|word| word.parse::<usize>().ok());
+    let first = number(at + 1)?;
+    match words.len() - at {
+        2 => statement.limit = Some(first),
+        4 if word(at + 2, ",") => {
+            statement.offset = first;
+            statement.limit = Some(number(at + 3)?);
+        }
+        4 if word(at + 2, "offset") => {
+            statement.limit = Some(first);
+            statement.offset = number(at + 3)?;
+        }
+        _ => return None,
     }
     Some(statement)
+}
+
+/// Whether `sql`'s first word, comments skipped, is SHOW.
+pub fn starts_with_show(sql: &str) -> bool {
+    (Tokens { rest: sql })
+        .next()
+        .is_some_and(|word| word.eq_ignore_ascii_case("show"))
+}
+
+/// The tokens of a statement as far as a diagnostic statement needs them:
+/// words and numbers, and each other character on its own, with
+/// whitespace and comments (`/* */`, `-- `, `#`) skipped. An executable
+/// comment's text (`/*!40101 ... */`) is not a statement's, and ends the
+/// tokens with something no diagnostic statement has.
+struct Tokens<'a> {
+    rest: &'a str,
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<&'a str> {
+        loop {
+            self.rest = self.rest.trim_start();
+            if let Some(after) = self.rest.strip_prefix("/*") {
+                if after.starts_with('!') {
+                    let token = &self.rest[..3];
+                    self.rest = "";
+                    return Some(token);
+                }
+                self.rest = after.find("*/").map_or("", |end| &after[end + 2..]);
+            } else if self.rest.starts_with('#')
+                || (self.rest.starts_with("--")
+                    && self.rest[2..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace))
+            {
+                self.rest = self.rest.find('\n').map_or("", |end| &self.rest[end..]);
+            } else {
+                break;
+            }
+        }
+        let first = self.rest.chars().next()?;
+        let len = if first.is_ascii_alphanumeric() || first == '_' {
+            self.rest
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .unwrap_or(self.rest.len())
+        } else {
+            first.len_utf8()
+        };
+        let (token, rest) = self.rest.split_at(len);
+        self.rest = rest;
+        Some(token)
+    }
 }
 
 #[cfg(test)]
@@ -492,6 +552,42 @@ mod parse_tests {
                 errors: true,
                 ..plain
             })
+        );
+        // Comments and whitespace anywhere, as the lexer skips them.
+        for sql in [
+            "/* app='x',route='/a' */ SHOW WARNINGS",
+            "SHOW WARNINGS /* tail */",
+            "SHOW /* mid */ WARNINGS;",
+            "-- note\nSHOW WARNINGS",
+            "# note\nSHOW\n\tWARNINGS\n",
+            &format!("{}SHOW WARNINGS", " ".repeat(200)),
+        ] {
+            assert_eq!(parse_diagnostic_statement(sql), Some(plain), "{sql:?}");
+        }
+        assert_eq!(
+            parse_diagnostic_statement("SHOW WARNINGS LIMIT 5   OFFSET\n 3 /* x */ ;"),
+            Some(DiagnosticStatement {
+                offset: 3,
+                limit: Some(5),
+                ..plain
+            })
+        );
+        assert_eq!(
+            parse_diagnostic_statement("/* a */ SHOW COUNT(*) /* b */ WARNINGS"),
+            Some(DiagnosticStatement {
+                count: true,
+                ..plain
+            })
+        );
+        assert_eq!(parse_diagnostic_statement("SHOW WARNINGS LIMIT"), None);
+        assert_eq!(parse_diagnostic_statement("SHOW WARNINGS x"), None);
+        assert_eq!(
+            parse_diagnostic_statement("SHOW COUNT(*) WARNINGS LIMIT 1"),
+            None
+        );
+        assert_eq!(
+            parse_diagnostic_statement("SHOW /*!80000 WARNINGS */"),
+            None
         );
         assert_eq!(parse_diagnostic_statement("SHOW VARIABLES"), None);
         assert_eq!(parse_diagnostic_statement("SHOWWARNINGS"), None);

@@ -473,3 +473,33 @@ async fn a_call_ends_with_its_last_statements_conditions() {
     // A local variable is stored strictly, as a column is.
     assert_eq!(fails(&e, &s, "CALL p4()").await, 1441);
 }
+
+/// A SHOW WARNINGS with comments or extra whitespace -- sqlcommenter's
+/// `/* app */` in front, a comment after, a long one -- reads the area like
+/// any other: it was cleared as for any statement, and listed nothing.
+#[tokio::test]
+async fn show_warnings_with_comments_reads_the_area() {
+    let (e, s) = engine().await;
+    let truncated = "Warning 1292 Truncated incorrect DOUBLE value: 'a'";
+    let long = format!("/* {} */ SHOW WARNINGS", "x".repeat(300));
+    for sql in [
+        "/* app='shop',route='/cart' */ SHOW WARNINGS",
+        "SHOW WARNINGS /* tail */",
+        "SHOW /* mid */ WARNINGS",
+        "-- note\nSHOW WARNINGS",
+        "SHOW WARNINGS LIMIT 1   OFFSET\n  0",
+        "SHOW\n\tWARNINGS\n",
+        long.as_str(),
+        // Read by the parser, not the recogniser.
+        "SHOW `WARNINGS`",
+    ] {
+        run(&e, &s, "SELECT 'a' + 1").await;
+        assert_eq!(run(&e, &s, sql).await, [truncated], "{sql:?}");
+        // And it left the area for the next one.
+        assert_eq!(run(&e, &s, "SHOW WARNINGS").await, [truncated], "{sql:?}");
+    }
+    run(&e, &s, "SELECT 'a' + 1").await;
+    assert_eq!(run(&e, &s, "/* app */ SHOW COUNT(*) WARNINGS").await, ["1"]);
+    assert!(run(&e, &s, "SHOW ERRORS /* x */").await.is_empty());
+    assert_eq!(s.diagnostics().warning_count(), 1);
+}

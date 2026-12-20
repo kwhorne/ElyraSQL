@@ -1479,7 +1479,9 @@ impl Engine {
             return body.await;
         }
         let diagnostics = sess.diagnostics().clone();
-        diagnostics.begin(false);
+        // A SHOW the recogniser does not read but the parser reads as SHOW
+        // WARNINGS or SHOW ERRORS reads the area too: it is not cleared.
+        diagnostics.begin(diag::starts_with_show(sql) && parses_as_show_warnings(sql));
         let mut result = diag::scope(diagnostics.clone(), body).await;
         match &mut result {
             Err(error) => diagnostics.push_error(error),
@@ -3784,6 +3786,18 @@ fn show_diagnostics(
         elyra_core::ColumnDef::new("Message", ColumnType::Text, false),
     ]);
     QueryResult::Rows(RowStream::literal(schema, rows))
+}
+
+/// Whether the parser reads `sql` as `SHOW WARNINGS` or `SHOW ERRORS`.
+fn parses_as_show_warnings(sql: &str) -> bool {
+    let Ok(statements) = sqlparser::parser::Parser::parse_sql(&MySqlDialect {}, sql) else {
+        return false;
+    };
+    matches!(statements.as_slice(), [Statement::ShowVariable { variable }]
+        if variable.len() == 1
+            && ["warnings", "errors"]
+                .iter()
+                .any(|word| variable[0].value.eq_ignore_ascii_case(word)))
 }
 
 /// Put the statement's warning count in its info text, which the statement

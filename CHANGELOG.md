@@ -41,7 +41,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   (text protocol, multi-statement batches, `CALL`, `COM_STMT_EXECUTE`) and
   the `Warnings:` of the info text carry the count. `SHOW WARNINGS` was
   always empty and every count 0. Every statement but a diagnostic one
-  clears the area; a failing one leaves its error there.
+  clears the area; a failing one leaves its error there. A diagnostic
+  statement is recognised with comments and whitespace anywhere in it
+  (`/* app */ SHOW WARNINGS`, as sqlcommenter sends it).
 - **Warning 1441 for a date function out of range**: `DATE_ADD('9999-12-31',
   INTERVAL 1 DAY)`, `+ INTERVAL`, `ADDDATE`, `DATE_SUB`, `SUBDATE` and
   `TIMESTAMPADD` are NULL with `Datetime function: datetime field
