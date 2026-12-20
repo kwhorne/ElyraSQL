@@ -210,3 +210,173 @@ async fn an_aggregate_inside_an_aggregate_is_1111() {
         .unwrap_err();
     assert_eq!(err.mysql_code(), 1111, "{err}");
 }
+
+/// The tables of the shapes below: `w.c` repeats, `n` does not follow it.
+async fn engine_w() -> (Engine, Session) {
+    let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+    let s = e.session();
+    for sql in [
+        "CREATE TABLE w (id INT, c INT, n INT)",
+        "INSERT INTO w VALUES (1, 1, 10), (2, 1, 20), (3, 2, 30), (4, 2, 2), (5, 3, 1)",
+        "CREATE TABLE w2 (c INT, z INT)",
+        "INSERT INTO w2 VALUES (1, 100), (2, 200), (3, 300)",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    (e, s)
+}
+
+async fn check_w(cases: &[(&str, &[&str])]) {
+    let (e, s) = engine_w().await;
+    for (sql, want) in cases {
+        for _ in 0..2 {
+            let got = rows(&e, &s, sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            assert_eq!(got, *want, "{sql}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_star_and_an_uncorrelated_subquery_over_the_groups() {
+    check_w(&[
+        (
+            "SELECT *, SUM(COUNT(*)) OVER () FROM w GROUP BY id ORDER BY id",
+            &["1 1 10 5", "2 1 20 5", "3 2 30 5", "4 2 2 5", "5 3 1 5"],
+        ),
+        (
+            "SELECT w.*, RANK() OVER (ORDER BY COUNT(*) DESC, w.c) FROM w GROUP BY id ORDER BY id",
+            &["1 1 10 1", "2 1 20 1", "3 2 30 3", "4 2 2 3", "5 3 1 5"],
+        ),
+        (
+            "SELECT *, COUNT(*), ROW_NUMBER() OVER (ORDER BY c) FROM w2 GROUP BY c ORDER BY c",
+            &["1 100 1 1", "2 200 1 2", "3 300 1 3"],
+        ),
+        (
+            "SELECT *, SUM(COUNT(*)) OVER (ORDER BY w.id) FROM w JOIN w2 ON w.c = w2.c \
+             GROUP BY w.id ORDER BY w.id",
+            &[
+                "1 1 10 1 100 1",
+                "2 1 20 1 100 2",
+                "3 2 30 2 200 3",
+                "4 2 2 2 200 4",
+                "5 3 1 3 300 5",
+            ],
+        ),
+        (
+            "SELECT *, COUNT(*) OVER () FROM w JOIN w2 USING (c) GROUP BY id ORDER BY id",
+            &[
+                "1 1 10 100 5",
+                "1 2 20 100 5",
+                "2 3 30 200 5",
+                "2 4 2 200 5",
+                "3 5 1 300 5",
+            ],
+        ),
+        (
+            "SELECT w2.*, SUM(COUNT(*)) OVER (ORDER BY w2.c) FROM w JOIN w2 ON w.c = w2.c \
+             GROUP BY w2.c ORDER BY w2.c",
+            &["1 100 2", "2 200 4", "3 300 5"],
+        ),
+        (
+            "SELECT c, ROW_NUMBER() OVER (ORDER BY c) FROM w GROUP BY c ORDER BY (SELECT 1), c",
+            &["1 1", "2 2", "3 3"],
+        ),
+        (
+            "SELECT c, (SELECT MAX(z) FROM w2) AS m, SUM(COUNT(*)) OVER () FROM w \
+             GROUP BY c ORDER BY c",
+            &["1 300 5", "2 300 5", "3 300 5"],
+        ),
+    ])
+    .await;
+}
+
+/// `HAVING c` where `GROUP BY c` is the table's column and the select
+/// list's `c` is another: the column, as in MySQL (which warns 1052).
+#[tokio::test]
+async fn having_reads_the_column_group_by_takes() {
+    check_w(&[
+        (
+            "SELECT n AS c, COUNT(*), ROW_NUMBER() OVER (ORDER BY n) FROM w \
+             GROUP BY c HAVING c > 1 ORDER BY 1",
+            &["1 1 1", "30 2 2"],
+        ),
+        (
+            "SELECT n AS c, COUNT(*), ROW_NUMBER() OVER (ORDER BY n) FROM w \
+             GROUP BY w.c HAVING c > 1 ORDER BY 1",
+            &["1 1 1", "30 2 2"],
+        ),
+        (
+            "SELECT n AS c, COUNT(*), ROW_NUMBER() OVER (ORDER BY n) FROM w \
+             GROUP BY c, n HAVING c > 1 ORDER BY 1",
+            &["1 1 1", "2 1 2", "30 1 3"],
+        ),
+        (
+            "SELECT n AS c, SUM(COUNT(*)) OVER () FROM w \
+             GROUP BY c HAVING c > 1 AND COUNT(*) > 1 ORDER BY 1",
+            &["30 2"],
+        ),
+        (
+            "SELECT n AS c, COUNT(*), ROW_NUMBER() OVER (ORDER BY n) FROM w \
+             GROUP BY c HAVING SUM(c) > 2 ORDER BY 1",
+            &["1 1 1", "30 2 2"],
+        ),
+        (
+            "SELECT COUNT(*), ROW_NUMBER() OVER (ORDER BY COUNT(*)) FROM w \
+             GROUP BY c HAVING c > 1 ORDER BY 1",
+            &["1 1", "2 2"],
+        ),
+        // `GROUP BY` names no column by it: the select list's item.
+        (
+            "SELECT n AS c, COUNT(*), ROW_NUMBER() OVER (ORDER BY n) FROM w \
+             GROUP BY n HAVING c > 1 ORDER BY 1",
+            &["2 1 1", "10 1 2", "20 1 3", "30 1 4"],
+        ),
+        (
+            "SELECT c, COUNT(*) AS k, ROW_NUMBER() OVER (ORDER BY c) FROM w \
+             GROUP BY c HAVING k > 1 ORDER BY 1",
+            &["1 2 1", "2 2 2"],
+        ),
+        (
+            "SELECT c + 0 AS k, COUNT(*), ROW_NUMBER() OVER (ORDER BY c) FROM w \
+             GROUP BY c HAVING k > 1 ORDER BY 1",
+            &["2 2 1", "3 1 2"],
+        ),
+        (
+            "SELECT c, n AS c2, SUM(n) OVER (PARTITION BY c) FROM w \
+             GROUP BY c, n HAVING c2 > 2 ORDER BY 1, 2",
+            &["1 10 30", "1 20 30", "2 30 30"],
+        ),
+        (
+            "SELECT c, SUM(COUNT(*)) OVER () FROM w GROUP BY c WITH ROLLUP \
+             HAVING c > 1 OR c IS NULL",
+            &["2 8", "3 8", "NULL 8"],
+        ),
+    ])
+    .await;
+}
+
+/// What the grouped window path does not take is refused, not run over the
+/// table's rows (where an aggregate inside a window was `unknown function`).
+#[tokio::test]
+async fn shapes_not_taken_are_refused() {
+    let (e, s) = engine_w().await;
+    for sql in [
+        "SELECT c, (SELECT z FROM w2 WHERE w2.c = w.c) AS zz, SUM(COUNT(*)) OVER () \
+         FROM w GROUP BY c",
+        "SELECT c, (SELECT z FROM w2 WHERE w2.c = w.c) AS zz, ROW_NUMBER() OVER (ORDER BY c) \
+         FROM w GROUP BY c",
+        "SELECT c, COUNT(*) FROM w GROUP BY c ORDER BY ROW_NUMBER() OVER (ORDER BY c DESC)",
+        "SELECT c, COUNT(*) FROM w GROUP BY c ORDER BY SUM(COUNT(*)) OVER (ORDER BY c DESC), c",
+        "SELECT c, SUM(COUNT(*)) OVER () FROM w GROUP BY c ORDER BY RANK() OVER (ORDER BY c DESC)",
+    ] {
+        let err = rows(&e, &s, sql).await.unwrap_err();
+        assert_eq!(err.mysql_code(), 1235, "{sql}: {err}");
+        let message = err.to_string();
+        assert!(
+            message.contains("grouped query") && !message.contains("unknown function"),
+            "{sql}: {message}"
+        );
+    }
+}

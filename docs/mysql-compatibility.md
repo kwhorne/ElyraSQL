@@ -582,11 +582,22 @@ gaps:
   OVER ()`, `RANK() OVER (ORDER BY SUM(n))`, `PARTITION BY COUNT(*)`, also
   without `GROUP BY`, where the whole result is one group); it was refused.
   This holds with `HAVING` (an alias in it too), `WITH ROLLUP` (`GROUPING()`
-  in a window too), `DISTINCT`, joins, named windows, an uncorrelated
-  subquery in the select list, and the query's `ORDER BY`, `LIMIT` and
-  `OFFSET`. An aggregate inside an aggregate is 1111. Not yet: a window
-  function only in `ORDER BY` (1235); `PERCENT_RANK`; a correlated subquery
-  or a `*` in such a select list (the old path, a row for each table row);
+  in a window too), `DISTINCT`, joins, named windows, a `*` (`t.*`), an
+  uncorrelated subquery in the select list or `ORDER BY`, and the query's
+  `ORDER BY`, `LIMIT` and `OFFSET`. `HAVING c` reads the column `GROUP BY`
+  takes when the select list's `c` is another item (`SELECT n AS c ...
+  GROUP BY c HAVING c > 1`), as MySQL does. An aggregate inside an aggregate
+  is 1111. Not yet: a window function in the `ORDER BY` of a grouped query
+  and a correlated subquery in a grouped query with windows are 1235;
+  `PERCENT_RANK`; `GROUP BY c` over a view, a CTE or a derived table MySQL
+  merges, where the select list's `c` is another column (`SELECT n AS c FROM
+  (SELECT c, n FROM t) d GROUP BY c`), groups by the relation's column,
+  where MySQL groups by the item (with or without windows); the same
+  `HAVING c` without a window reads the item, where MySQL reads the
+  column, and a `HAVING` without a window cannot read a grouped column the
+  select list does not have; a non-aggregated column of a query grouped
+  only by its aggregates (`SELECT id, SUM(COUNT(*)) OVER () FROM t`) is
+  NULL, where MySQL gives the first row's;
   without `ORDER BY` the rows come in group order, where MySQL's follow the
   last window's sort; a window over the rows of a join or a derived table
   without grouping is still not supported (`unknown function`); the result
