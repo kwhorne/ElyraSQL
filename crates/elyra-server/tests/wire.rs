@@ -853,8 +853,10 @@ async fn session_setup_statements_need_no_privilege() {
         .query_drop("CREATE TABLE nope (id INT)")
         .await
         .unwrap_err();
+    // MySQL's 1142, its text; the host is the client's, as USER() gives it.
     assert!(
-        matches!(denied, mysql_async::Error::Server(ref e) if e.message.contains("access denied")),
+        matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
+            && e.message == "CREATE command denied to user 'reader'@'127.0.0.1' for table 'nope'"),
         "{denied:?}"
     );
 }
@@ -16659,6 +16661,50 @@ async fn reset_connection_starts_the_session_afresh() {
     .unwrap();
 }
 
+/// `mysql.user` (and the other `mysql` grant tables) were readable by any
+/// account: no password hash -- `authentication_string` is empty -- but
+/// every account's name and privileges. Refused now as MySQL refuses them,
+/// 1142, over the text and the binary protocol; global SELECT reads them.
+/// The host is the client's, as `USER()` gives it.
+#[tokio::test]
+async fn the_mysql_grant_tables_are_refused_without_select() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE USER gt_v IDENTIFIED BY 'passw0rd1'",
+        "CREATE USER gt_g IDENTIFIED BY 'passw0rd1'",
+        "GRANT SELECT ON *.* TO gt_g",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut v = srv.conn_as("gt_v", "passw0rd1").await;
+    let host: String = v.query_first("SELECT USER()").await.unwrap().unwrap();
+    let host = host.rsplit('@').next().unwrap().to_string();
+    for table in ["user", "db", "role_edges", "default_roles"] {
+        let sql = format!("SELECT COUNT(*) FROM mysql.{table}");
+        let expected = (
+            1142,
+            format!("SELECT command denied to user 'gt_v'@'{host}' for table '{table}'"),
+        );
+        for error in [
+            v.query_drop(sql.as_str()).await.unwrap_err(),
+            v.exec_drop(sql.as_str(), ()).await.unwrap_err(),
+        ] {
+            match error {
+                mysql_async::Error::Server(e) => assert_eq!((e.code, e.message), expected),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    let mut g = srv.conn_as("gt_g", "passw0rd1").await;
+    let n: i64 = g
+        .exec_first("SELECT COUNT(*) FROM mysql.user WHERE User LIKE 'gt%'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
 /// A connection's active roles are the ones granted when it logged in, as in
 /// MySQL with `activate_all_roles_on_login=ON`: a role granted later does not
 /// count until `SET ROLE` or a new login (`COM_CHANGE_USER` is one), and
@@ -16760,7 +16806,8 @@ async fn change_user_authenticates_the_new_user() {
     assert_eq!(v, Some(None), "the old session's variables are gone");
     let denied = c.query_drop("INSERT INTO cu VALUES (1)").await.unwrap_err();
     assert!(
-        matches!(denied, mysql_async::Error::Server(ref e) if e.message.contains("access denied")),
+        matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
+            && e.message == "INSERT command denied to user 'reader'@'127.0.0.1' for table 'cu'"),
         "the reader's privileges apply: {denied:?}"
     );
 

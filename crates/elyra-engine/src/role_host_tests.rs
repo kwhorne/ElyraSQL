@@ -410,11 +410,13 @@ async fn show_grants_for_another_account_takes_select() {
     }
     for sql in ["SHOW GRANTS FOR u", "SHOW GRANTS FOR rp"] {
         let error = as_v(sql).await.expect_err(sql);
-        assert!(
-            error
-                .to_string()
-                .contains("SELECT command denied to user 'v' for table 'user'"),
-            "{sql}: {error}"
+        assert_eq!(
+            (error.mysql_code(), error.to_string()),
+            (
+                1142,
+                "SELECT command denied to user 'v'@'localhost' for table 'user'".into()
+            ),
+            "{sql}"
         );
     }
     admin(&e, &s, "GRANT SELECT ON *.* TO v").await;

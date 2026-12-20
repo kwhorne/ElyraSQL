@@ -144,8 +144,14 @@ Notes and current limitations:
   determined (e.g. a multi-table `UPDATE`) requires the **global** privilege.
   `SHOW GRANTS` lists the global grant, each table grant and the roles
   granted. An account sees its own grants; another account's take global
-  `SELECT` (or `ADMIN`), and so do `mysql.role_edges` and
-  `mysql.default_roles`.
+  `SELECT` (or `ADMIN`), and so do the `mysql` grant tables: `mysql.user`,
+  `mysql.db`, `mysql.role_edges` and `mysql.default_roles` (1142 otherwise,
+  as in MySQL; before this release any account could read `mysql.user` and
+  `mysql.db` -- names and privileges, never a password hash, which
+  `authentication_string` has never held).
+- A refused privilege is MySQL's error: 1142 for a table, 1143 for a column,
+  1227 for the account statements, 1044 / 1045 for `GRANT` on a database /
+  globally, with MySQL's text.
 - The host part of `'user'@'host'` is accepted but ignored for users
   (accounts are host-independent: any host names them). A role has the host
   it was created with (`CREATE ROLE 'r'@'localhost'`; `%` by default), and a

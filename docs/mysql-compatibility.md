@@ -267,8 +267,16 @@ gaps:
   account per name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist
   (1396), and a user (not a role) matches any host;
   `information_schema.applicable_roles` / `enabled_roles` do not exist;
-  `mandatory_roles` is not supported; refused privileges are 1105 with
-  ElyraSQL's text, not 1142.
+  `mandatory_roles` is not supported.
+- Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
+  statements), 1044 and 1045 (`GRANT` on `db.*` and `*.*`), with MySQL's
+  text. The host in 1142/1143 is `USER()`'s, `127.0.0.1` for a loopback client
+  where MySQL (without `skip_name_resolve`) says `localhost`. Still ElyraSQL's
+  own 1105: `UPDATE ... WHERE` without SELECT (1142 for the table where MySQL
+  gives 1143 for the column), stored routines, triggers, `LOCK TABLES`,
+  `LOAD DATA`, `BACKUP`, `FLUSH`, and every refusal on a read-only node.
+  MySQL refuses a prepared statement over a table it may not read at
+  `PREPARE`; ElyraSQL at `EXECUTE`.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an
   atomic table recluster), **`ADD FOREIGN KEY`** and **`ADD CHECK`**. In strict

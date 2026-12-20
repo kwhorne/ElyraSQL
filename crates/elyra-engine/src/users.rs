@@ -64,6 +64,164 @@ pub(crate) async fn account_named(sess: &Session, name: &str, host: &str) -> Res
     })
 }
 
+/// The client's host for MySQL's privilege errors (1142, 1143): `USER()`'s
+/// host when `user` is the account the session logged in as, `localhost`
+/// otherwise (a session that runs as an account without a login).
+pub(crate) fn client_host(sess: &Session, user: &str) -> String {
+    let identity = sess.identity();
+    if identity.user == user && !identity.host.is_empty() {
+        identity.host
+    } else {
+        "localhost".into()
+    }
+}
+
+/// MySQL's 1142 for `user`: `privileges` refused on `table`.
+pub(crate) fn table_denied(sess: &Session, user: &str, privileges: &str, table: &str) -> Error {
+    Error::TableAccessDenied(Box::new([
+        privileges.into(),
+        user.into(),
+        client_host(sess, user),
+        table.into(),
+    ]))
+}
+
+/// Table privileges in the order MySQL lists them in 1142, with the flag
+/// each is held as (none: ElyraSQL has no such privilege, so it is never
+/// held). `ALL` on a table is every one of them.
+const TABLE_PRIVILEGE_ORDER: &[(&str, u32)] = &[
+    ("SELECT", elyra_core::users::priv_bits::SELECT),
+    ("INSERT", elyra_core::users::priv_bits::INSERT),
+    ("UPDATE", elyra_core::users::priv_bits::UPDATE),
+    ("DELETE", elyra_core::users::priv_bits::DELETE),
+    ("CREATE", elyra_core::users::priv_bits::CREATE),
+    ("DROP", elyra_core::users::priv_bits::DROP),
+    ("GRANT", 0),
+    ("REFERENCES", elyra_core::users::priv_bits::REFERENCES),
+    ("INDEX", elyra_core::users::priv_bits::INDEX),
+    ("ALTER", elyra_core::users::priv_bits::ALTER),
+    ("CREATE VIEW", 0),
+    ("SHOW VIEW", 0),
+    ("TRIGGER", 0),
+];
+
+/// The error MySQL gives an account without the privilege an account
+/// statement needs, measured on MySQL 8.4.3:
+/// - `CREATE USER` / `DROP USER` / `ALTER USER`: 1227, CREATE USER (`CREATE
+///   ROLE` and `DROP ROLE` also name their own privilege);
+/// - `GRANT role` / `REVOKE role`: 1227, WITH ADMIN, ROLE_ADMIN, SUPER;
+/// - `GRANT` / `REVOKE` privileges on a table: 1142 naming the privileges the
+///   caller does not hold on it, and GRANT; on `db.*`, 1044; on `*.*`, 1045;
+/// - `SET PASSWORD FOR` another account: 1044 for database `mysql`.
+async fn account_statement_denied(
+    sql: &str,
+    toks: &[Tok],
+    sess: &Session,
+    caller: &str,
+) -> Result<Error> {
+    let word = |i: usize, kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
+    let generic = || Error::SpecificAccessDenied("CREATE USER");
+    if word(0, "create") && word(1, "role") {
+        return Ok(Error::SpecificAccessDenied("CREATE USER, CREATE ROLE"));
+    }
+    if word(0, "drop") && word(1, "role") {
+        return Ok(Error::SpecificAccessDenied("CREATE USER, DROP ROLE"));
+    }
+    if word(0, "set") && word(1, "password") {
+        let target = if word(2, "for") {
+            parse_account(toks, 3).map(|(name, _, _)| name)
+        } else {
+            None
+        };
+        return Ok(match target {
+            Some(name) if name != caller => {
+                Error::DbAccessDenied(caller.into(), "%".into(), "mysql".into())
+            }
+            _ => Error::Query("access denied: SET PASSWORD requires ADMIN privilege".into()),
+        });
+    }
+    if !(word(0, "grant") || word(0, "revoke")) {
+        return Ok(generic());
+    }
+    let Some(on) = toks.iter().position(|t| t.is_word("on")) else {
+        return Ok(Error::SpecificAccessDenied("WITH ADMIN, ROLE_ADMIN, SUPER"));
+    };
+    let sep = if word(0, "grant") { "to" } else { "from" };
+    let end = toks
+        .iter()
+        .rposition(|t| t.is_word(sep))
+        .filter(|&end| end > on)
+        .unwrap_or(toks.len());
+    let object: String = toks[on + 1..end]
+        .iter()
+        .map(|t| match t {
+            Tok::Word(w) | Tok::Str(w) => w.clone(),
+            Tok::Sym(c) => c.to_string(),
+        })
+        .collect();
+    if object == "*" || object == "*.*" {
+        return Ok(Error::AccessDeniedGlobalGrant(caller.into(), "%".into()));
+    }
+    if let Some(database) = object.strip_suffix(".*") {
+        return Ok(Error::DbAccessDenied(
+            caller.into(),
+            "%".into(),
+            database.into(),
+        ));
+    }
+    let table = object.rsplit('.').next().unwrap_or(&object).to_string();
+    // The privileges named, as MySQL orders them.
+    let mut named: Vec<&str> = Vec::new();
+    let mut i = 1;
+    while i < on {
+        let next = |kw: &str| toks.get(i + 1).is_some_and(|t| t.is_word(kw));
+        match &toks[i] {
+            Tok::Word(w) if w.eq_ignore_ascii_case("all") => {
+                named.extend(TABLE_PRIVILEGE_ORDER.iter().map(|(name, _)| *name));
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("create") && next("view") => {
+                named.push("CREATE VIEW");
+                i += 1;
+            }
+            Tok::Word(w) if w.eq_ignore_ascii_case("show") && next("view") => {
+                named.push("SHOW VIEW");
+                i += 1;
+            }
+            Tok::Word(w) => {
+                if let Some((name, _)) = TABLE_PRIVILEGE_ORDER
+                    .iter()
+                    .find(|(name, _)| name.eq_ignore_ascii_case(w))
+                {
+                    named.push(name);
+                }
+            }
+            Tok::Sym('(') => {
+                // A column list: skip it.
+                while i < on && !matches!(toks[i], Tok::Sym(')')) {
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let held = if caller.is_empty() {
+        0
+    } else {
+        let stored = crate::mysql_grant_scope(sql, sess, sep).ok().flatten();
+        match stored {
+            Some(stored) => effective_table_privset(sess, caller, &stored).await?,
+            None => 0,
+        }
+    };
+    let missing: Vec<&str> = TABLE_PRIVILEGE_ORDER
+        .iter()
+        .filter(|(name, bit)| *name == "GRANT" || (named.contains(name) && held & bit == 0))
+        .map(|(name, _)| *name)
+        .collect();
+    Ok(table_denied(sess, caller, &missing.join(", "), &table))
+}
+
 /// How an account is shown with its host: `` `name`@`host` ``, `%` for a
 /// user.
 pub(crate) fn quoted_account(name: &str, host: &str) -> String {
@@ -110,6 +268,12 @@ pub fn check_password_policy(pw: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Whether `head` is `SHOW GRANTS ...`.
+pub(crate) fn is_show_grants(head: &str) -> bool {
+    let words: Vec<&str> = head.split_whitespace().take(2).collect();
+    matches!(words.as_slice(), [a, b] if a.eq_ignore_ascii_case("show") && b.eq_ignore_ascii_case("grants"))
 }
 
 /// True if `sql` (already trimmed) begins a user-management statement we handle.
@@ -406,13 +570,11 @@ pub async fn execute(
 
     // SHOW GRANTS [FOR user] — readable; others require Admin.
     if toks.first().map(|t| t.is_word("show")).unwrap_or(false) {
-        return show_grants(&toks, sess, caller, privilege).await;
+        return Box::pin(show_grants(&toks, sess, caller, privilege)).await;
     }
 
     if privilege < Privilege::Admin {
-        return Err(Error::Query(
-            "access denied: user management requires ADMIN privilege".into(),
-        ));
+        return Err(Box::pin(account_statement_denied(sql, &toks, sess, caller)).await?);
     }
 
     // CREATE ROLE [IF NOT EXISTS] name [, name ...]
@@ -958,9 +1120,7 @@ async fn show_grants(
     if !privileged {
         match &name {
             Some((n, _)) if n != caller => {
-                return Err(Error::Query(format!(
-                    "access denied: SELECT command denied to user '{caller}' for table 'user'"
-                )));
+                return Err(table_denied(sess, caller, "SELECT", "user"));
             }
             // Without FOR, the caller's own, as in MySQL.
             None => name = Some((caller.to_string(), "%".to_string())),

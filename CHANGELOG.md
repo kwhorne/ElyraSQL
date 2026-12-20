@@ -42,6 +42,28 @@ All notable changes to ElyraSQL are documented here. The format is based on
   itself and `FOR CURRENT_USER`.
 - **`mysql.role_edges` and `mysql.default_roles`** are readable, with MySQL's
   columns and hosts, by an account with global SELECT.
+- **Security: `mysql.user` and `mysql.db` were readable by any account**
+  (since 0.9.2). Never a password hash -- `authentication_string` has always
+  been empty -- but every account's name and coarse privileges. They now take
+  global SELECT, as in MySQL (1142 otherwise), however the query reaches
+  them: subquery, UNION, CTE, join, EXPLAIN, a prepared statement. A view an
+  administrator defines over them is read as its definer, as in MySQL.
+- **Refused privileges answer with MySQL's codes and text**:
+  - a table refused, 1142: `` INSERT command denied to user 'u'@'host' for
+    table 't' ``, naming the privileges MySQL names (`INSERT, DELETE` for
+    REPLACE, `DROP` for TRUNCATE, `DROP, ALTER` for RENAME, `INDEX`,
+    `CREATE VIEW`, ...);
+  - a column refused, 1143;
+  - `CREATE USER`, `DROP USER`, `ALTER USER`, `CREATE ROLE`, `DROP ROLE`,
+    `GRANT role`, `SET DEFAULT ROLE` for another account: 1227, naming
+    MySQL's privilege;
+  - `GRANT`/`REVOKE` on a table: 1142 naming what the caller lacks and GRANT;
+    on `db.*`, 1044; on `*.*`, 1045, as MySQL answers;
+  - `SET PASSWORD FOR` another account: 1044.
+
+  These were 1105 with ElyraSQL's own text. The host is the client's, as
+  `USER()` gives it (`127.0.0.1` where MySQL resolves `localhost`). A read-only
+  node, and a session with no account (the MCP server's), keep the old text.
 
 ## [1.13.34] - 2026-12-20
 

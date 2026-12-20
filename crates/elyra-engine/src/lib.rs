@@ -39,6 +39,8 @@ pub mod params;
 mod pasted_mark_tests;
 mod plancache;
 mod predicate;
+#[cfg(test)]
+mod privilege_error_tests;
 mod proc;
 #[cfg(test)]
 mod role_host_tests;
@@ -776,15 +778,14 @@ impl Engine {
     ) -> Result<()> {
         use sqlparser::ast::{SelectItem, SetExpr};
 
-        let role_tables = role_tables_read(stmt);
-        if let Some(table) = role_tables.first() {
+        // The `mysql` grant tables take global SELECT: ElyraSQL has no grants
+        // on the `mysql` schema, which MySQL would also accept.
+        if let Some(table) = grant_tables_read(stmt).first() {
             let global_select = users::effective_global_privset(sess, user).await?
                 & elyra_core::users::priv_bits::SELECT
                 != 0;
             if !global_select {
-                return Err(Error::Query(format!(
-                    "access denied: SELECT command denied to user '{user}' for table '{table}'"
-                )));
+                return Err(users::table_denied(sess, user, "SELECT", table));
             }
         }
         let tables = read_relations(stmt);
@@ -817,9 +818,7 @@ impl Engine {
                 if !is_relation {
                     continue;
                 }
-                return Err(Error::Query(format!(
-                    "access denied: SELECT command denied to user '{user}' for table '{t}'"
-                )));
+                return Err(users::table_denied(sess, user, "SELECT", t));
             };
             // Column-restricted: only a plain single-table SELECT can be verified.
             let simple = match stmt {
@@ -891,9 +890,18 @@ impl Engine {
                     .iter()
                     .any(|column| predicate::identifier_eq(column, r))
                 {
-                    return Err(Error::Query(format!(
-                        "access denied: no SELECT privilege on column '{t}.{r}'"
-                    )));
+                    // `SELECT *` is refused for the table, a column named for
+                    // the column, as in MySQL (1142, 1143).
+                    if all {
+                        return Err(users::table_denied(sess, user, "SELECT", t));
+                    }
+                    return Err(Error::ColumnAccessDenied(Box::new([
+                        "SELECT".into(),
+                        user.into(),
+                        users::client_host(sess, user),
+                        r.clone(),
+                        t.clone(),
+                    ])));
                 }
             }
         }
@@ -1140,9 +1148,7 @@ impl Engine {
         }
         let have = users::effective_table_privset(sess, user, name).await?;
         if have & elyra_core::users::priv_bits::CREATE == 0 {
-            return Err(Error::Query(format!(
-                "access denied: CREATE command denied to user '{user}' for table '{name}'"
-            )));
+            return Err(users::table_denied(sess, user, "CREATE", name));
         }
         Ok(())
     }
@@ -1769,9 +1775,12 @@ impl Engine {
         // rejects; see `tableopts`. The other specifications run as usual.
         if head.starts_with("alter table") {
             if let Some(alter) = tableopts::alter_table(trimmed) {
-                require_privilege(
+                require_table_privilege(
                     self.statement_privilege(privilege, user, sess).await?,
                     PrivilegedAction::AlterTable,
+                    (sess, user, self.node_read_only()),
+                    "ALTER",
+                    &mysql_table_name_fragment(&alter.table)?,
                 )?;
                 let table =
                     exec::stored_table_ident(sess, &mysql_table_name_fragment(&alter.table)?)?;
@@ -1855,9 +1864,18 @@ impl Engine {
         // ALTER TABLE ... RENAME INDEX as a malformed column rename. Handle
         // those narrow MySQL forms before the generic frontend.
         if let Some(rename) = parse_mysql_rename(trimmed) {
-            require_privilege(
+            // RENAME TABLE needs DROP and ALTER on the old name; ALTER TABLE
+            // ... RENAME INDEX, ALTER.
+            let (privileges, table) = match &rename {
+                MysqlRename::Table { old, .. } => ("DROP, ALTER", old),
+                MysqlRename::Index { table, .. } => ("ALTER", table),
+            };
+            require_table_privilege(
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::Rename,
+                (sess, user, self.node_read_only()),
+                privileges,
+                table,
             )?;
             let result = match rename {
                 MysqlRename::Table { old, new } => {
@@ -1883,9 +1901,18 @@ impl Engine {
         // KEY forms. Parse these narrow DDL statements before the generic
         // frontend so schema tools can remove indexes and keys.
         if let Some(drop) = parse_mysql_drop(trimmed) {
-            require_privilege(
+            // `DROP INDEX i ON t` needs INDEX; `ALTER TABLE t DROP ...`, ALTER.
+            let privileges = if head.starts_with("drop") {
+                "INDEX"
+            } else {
+                "ALTER"
+            };
+            require_table_privilege(
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::AlterTable,
+                (sess, user, self.node_read_only()),
+                privileges,
+                &drop.table,
             )?;
             let table = exec::stored_table_ident(sess, &drop.table)?;
             let result = match drop.kind {
@@ -2397,7 +2424,19 @@ impl Engine {
         // executed here, not by the SQL frontend.
         if users::is_user_stmt(trimmed) {
             let granted = self.statement_privilege(privilege, user, sess).await?;
-            return Ok(vec![users::execute(sql, sess, user, granted).await?]);
+            // A read-only node refuses account changes for what it is, not
+            // with MySQL's missing-privilege errors.
+            if self.node_read_only()
+                && granted < Privilege::Admin
+                && !users::is_show_grants(trimmed)
+            {
+                return Err(Error::Query(
+                    "access denied: user management requires ADMIN privilege".into(),
+                ));
+            }
+            return Ok(vec![
+                Box::pin(users::execute(sql, sess, user, granted)).await?,
+            ]);
         }
 
         // Embedding-index DDL: also parsed here, for the same reason.
@@ -3017,7 +3056,17 @@ impl Engine {
             let effective = self
                 .effective_privilege(privilege, user, &stmt, sess)
                 .await?;
-            require_privilege(effective, PrivilegedAction::Statement(need))?;
+            require_privilege(effective, PrivilegedAction::Statement(need)).map_err(|error| {
+                // A session with no account (the MCP server's) keeps the
+                // tier's message, MySQL's naming an account; so does a
+                // read-only node, whose cap is no missing privilege.
+                match statement_denial(&stmt) {
+                    Some((privileges, table)) if !user.is_empty() && !self.node_read_only() => {
+                        users::table_denied(sess, user, privileges, &table)
+                    }
+                    _ => error,
+                }
+            })?;
             // Every table the statement reads, column grants included.
             if !user.is_empty() {
                 self.authorize_reads(user, &stmt, sess).await?;
@@ -3069,9 +3118,7 @@ impl Engine {
                     let have = users::effective_table_privset(sess, user, &t).await?;
                     if have & need_bits != need_bits {
                         let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{user}' for table '{t}'"
-                        )));
+                        return Err(users::table_denied(sess, user, &missing, &t));
                     }
                 }
             }
@@ -5257,10 +5304,10 @@ fn read_relations(stmt: &Statement) -> Vec<String> {
     tables
 }
 
-/// The `mysql` tables that name who holds which role that `stmt` reads:
-/// `role_edges` and `default_roles`. MySQL lets only an account with SELECT
-/// on them (or on `*.*`) read them.
-fn role_tables_read(stmt: &Statement) -> Vec<String> {
+/// The `mysql` grant tables `stmt` reads: `user`, `db`, `role_edges` and
+/// `default_roles`, every one ElyraSQL has. MySQL lets only an account with
+/// SELECT on them (or on `mysql.*` or `*.*`) read them: 1142 otherwise.
+fn grant_tables_read(stmt: &Statement) -> Vec<String> {
     use sqlparser::ast::{ObjectName, Visit, Visitor};
     use std::ops::ControlFlow;
 
@@ -5272,7 +5319,10 @@ fn role_tables_read(stmt: &Statement) -> Vec<String> {
             if let [schema, table] = relation.0.as_slice() {
                 let table = table.value.to_ascii_lowercase();
                 if schema.value.eq_ignore_ascii_case("mysql")
-                    && matches!(table.as_str(), "role_edges" | "default_roles")
+                    && matches!(
+                        table.as_str(),
+                        "user" | "db" | "role_edges" | "default_roles"
+                    )
                 {
                     self.0.push(table);
                 }
@@ -5912,6 +5962,60 @@ impl PrivilegedAction {
             Self::Statement(_) => "statement",
         }
     }
+}
+
+/// What MySQL names when it refuses `stmt` a table privilege (1142): the
+/// privileges the statement needs and the table, for the statements on one
+/// table. `REPLACE` needs INSERT and DELETE, `TRUNCATE` DROP.
+fn statement_denial(stmt: &Statement) -> Option<(&'static str, String)> {
+    use sqlparser::ast::ObjectType;
+    let (privileges, name) = match stmt {
+        Statement::Insert(ins) => (
+            if ins.replace_into {
+                "INSERT, DELETE"
+            } else {
+                "INSERT"
+            },
+            object_name_last(&ins.table_name),
+        ),
+        Statement::Update { table, .. } => ("UPDATE", single_base_table(table)),
+        Statement::Delete(_) => ("DELETE", stmt_targets(stmt).into_iter().next()),
+        Statement::CreateTable(ct) => ("CREATE", object_name_last(&ct.name)),
+        Statement::CreateView { name, .. } => ("CREATE VIEW", object_name_last(name)),
+        Statement::AlterTable { name, .. } => ("ALTER", object_name_last(name)),
+        Statement::CreateIndex(ci) => ("INDEX", object_name_last(&ci.table_name)),
+        Statement::Truncate { table_names, .. } => (
+            "DROP",
+            table_names.first().and_then(|t| object_name_last(&t.name)),
+        ),
+        Statement::Drop {
+            object_type: ObjectType::Table | ObjectType::View,
+            names,
+            ..
+        } => ("DROP", names.first().and_then(object_name_last)),
+        _ => return None,
+    };
+    name.map(|name| (privileges, name))
+}
+
+/// [`require_privilege`] for an action on `table`, refused as MySQL refuses
+/// it: 1142 naming `privileges` and the table.
+///
+/// A session with no account, and a read-only node -- whose cap is no
+/// missing privilege -- keep the tier's message.
+fn require_table_privilege(
+    granted: Privilege,
+    action: PrivilegedAction,
+    (sess, user, read_only_node): (&Session, &str, bool),
+    privileges: &str,
+    table: &sqlparser::ast::ObjectName,
+) -> Result<()> {
+    require_privilege(granted, action).map_err(|error| match object_name_last(table) {
+        Some(table) if !user.is_empty() && !read_only_node => {
+            users::table_denied(sess, user, privileges, &table)
+        }
+        _ => error,
+    })
 }
 
 fn require_privilege(granted: Privilege, action: PrivilegedAction) -> Result<()> {
@@ -14556,8 +14660,10 @@ mod granted_role_tests {
                 .await
                 .err()
                 .expect(sql);
+            // MySQL's 1142 where MySQL names a table, ElyraSQL's own
+            // refusal for the rest.
             assert!(
-                error.to_string().contains("access denied"),
+                error.mysql_code() == 1142 || error.to_string().contains("access denied"),
                 "{sql}: {error}"
             );
         }
