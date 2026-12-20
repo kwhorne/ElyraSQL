@@ -147,11 +147,19 @@ Notes and current limitations:
   host-independent).
 - Passwords are stored only as `SHA1(SHA1(password))`.
 - A privilege change takes effect on the account's **next statement**, on every
-  connection -- replicas included.
+  connection -- replicas included -- for `SELECT`, `INSERT`, `UPDATE`,
+  `DELETE`, table and column grants and roles. The tier the account itself
+  had when it logged in (its own `ADMIN`, for instance) holds for that
+  connection until it reconnects, as MySQL keeps global privileges for a
+  connected client.
 - A user granted a role holds the role's privileges as their own -- in every
   statement (`CREATE PROCEDURE`, `RENAME TABLE`, `GRANT`, `BACKUP` included),
   for the connection slot reserved for administrators, and for `COM_DEBUG`.
-  Every granted role is active; there is no `SET ROLE`.
+  Every granted role is active at login (`activate_all_roles_on_login` is
+  `ON`); `SET ROLE` narrows that for the session -- `SET ROLE NONE` leaves the
+  account's own privileges alone -- and `SET DEFAULT ROLE` sets what `SET ROLE
+  DEFAULT` activates. An account sets its own default roles; another's takes
+  `ADMIN`.
 - On a replica or a cluster follower every connection is capped at **read**,
   and no grant -- the account's own or a role's -- lifts it past that.
 - Managing users requires the **admin** privilege. Creating the first account

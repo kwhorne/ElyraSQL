@@ -53,6 +53,7 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     node: &mut V,
     id: &Identity,
     definer: Option<&str>,
+    current_role: &str,
 ) {
     use std::ops::ControlFlow;
     let user = format!("{}@{}", id.user, id.host);
@@ -71,6 +72,9 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
             let lit = match name.as_str() {
                 "user" | "session_user" | "system_user" => Some(str_lit(&user)),
                 "current_user" => Some(str_lit(current)),
+                // `Session::current_role`: the active roles, resolved before
+                // the statement, as `` `r1`@`%`,`r2`@`%` `` or `NONE`.
+                "current_role" => Some(str_lit(current_role)),
                 "connection_id" => Some(Expr::Value(SqlValue::Number(
                     id.connection_id.to_string(),
                     false,
@@ -663,7 +667,7 @@ mod identity_tests {
     fn resolved(sql: &str, definer: Option<&str>) -> String {
         let mut stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
         assert!(resolves_identity(&stmt), "{sql}");
-        rewrite_identity(&mut stmt, &alice(), definer);
+        rewrite_identity(&mut stmt, &alice(), definer, "NONE");
         stmt.to_string()
     }
 
