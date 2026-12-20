@@ -7,14 +7,14 @@
 //! under `sys::user::` — the same records the authenticator reads.
 
 use elyra_core::users::{
-    decode_privilege, decode_user, encode_privilege, encode_user, password_digest,
-    privilege_from_actions, role_flag_key, role_member_key, role_member_prefix, table_grant_key,
-    table_grant_prefix, user_key, UserRecord, USER_PREFIX,
+    decode_privilege, decode_user, default_role_key, default_role_prefix, encode_privilege,
+    encode_user, password_digest, privilege_from_actions, role_flag_key, role_member_key,
+    role_member_prefix, table_grant_key, table_grant_prefix, user_key, UserRecord, USER_PREFIX,
 };
 use elyra_core::{Error, Privilege, Result, Schema, Value};
 
 use crate::predicate;
-use crate::session::Session;
+use crate::session::{RoleSelection, Session};
 use crate::sqllex::{tokenize, Tok};
 use crate::stream::RowStream;
 use crate::QueryResult;
@@ -22,7 +22,7 @@ use crate::QueryResult;
 /// Read a user specification (`name` or `'name'@'host'`) starting at `i`,
 /// returning the account name and the index after it. The host part is parsed
 /// and ignored (ElyraSQL accounts are host-independent).
-fn parse_userspec(toks: &[Tok], mut i: usize) -> Option<(String, usize)> {
+pub(crate) fn parse_userspec(toks: &[Tok], mut i: usize) -> Option<(String, usize)> {
     let name = match toks.get(i)? {
         Tok::Word(s) | Tok::Str(s) => s.clone(),
         _ => return None,
@@ -139,10 +139,27 @@ async fn scan_column_grants(sess: &Session, prefix: &[u8]) -> Result<Vec<String>
         .collect())
 }
 
+/// The roles of `user` that count in privilege checks on this session: those
+/// granted to it, narrowed by `SET ROLE` (see [`Session::role_selection`]).
+pub async fn roles_of(sess: &Session, user: &str) -> Result<Vec<String>> {
+    let granted = granted_roles(sess, user).await?;
+    Ok(match sess.role_selection(user) {
+        RoleSelection::All => granted,
+        RoleSelection::AllExcept(except) => granted
+            .into_iter()
+            .filter(|role| !except.contains(role))
+            .collect(),
+        RoleSelection::Only(active) => granted
+            .into_iter()
+            .filter(|role| active.contains(role))
+            .collect(),
+    })
+}
+
 /// The role names granted (directly) to `user`. A membership in a role that no
 /// longer exists is skipped: before 1.12.10, `DROP ROLE` left its members'
 /// memberships (and its grants) behind, and they kept working.
-pub async fn roles_of(sess: &Session, user: &str) -> Result<Vec<String>> {
+pub async fn granted_roles(sess: &Session, user: &str) -> Result<Vec<String>> {
     let prefix = role_member_prefix(user);
     let mut roles = Vec::new();
     for key in crate::schemacache::keys(sess, &prefix).await?.iter() {
@@ -175,14 +192,19 @@ async fn account_keys(sess: &Session, name: &str) -> Result<Vec<Vec<u8>>> {
         table_grant_prefix(name),
         format!("sys::colgrant::{name}::").into_bytes(),
         role_member_prefix(name),
+        default_role_prefix(name),
     ] {
         keys.extend(scan_keys(sess, prefix).await?);
     }
-    let members = b"sys::rolemember::".to_vec();
-    for key in scan_keys(sess, members.clone()).await? {
-        let rest = String::from_utf8_lossy(&key[members.len()..]);
-        if rest.split_once("::").is_some_and(|(_, role)| role == name) {
-            keys.push(key);
+    for others in [
+        b"sys::rolemember::".to_vec(),
+        b"sys::defaultrole::".to_vec(),
+    ] {
+        for key in scan_keys(sess, others.clone()).await? {
+            let rest = String::from_utf8_lossy(&key[others.len()..]);
+            if rest.split_once("::").is_some_and(|(_, role)| role == name) {
+                keys.push(key);
+            }
         }
     }
     Ok(keys)
@@ -809,6 +831,9 @@ async fn role_membership(toks: &[Tok], sess: &Session, grant: bool) -> Result<Qu
                 puts.push((role_member_key(&user, r), vec![1]));
             } else {
                 deletes.push(role_member_key(&user, r));
+                // A revoked role is no default role either, as in MySQL:
+                // granted again, it is not one until SET DEFAULT ROLE says so.
+                deletes.push(default_role_key(&user, r));
             }
         }
         applied += 1;

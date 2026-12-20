@@ -235,6 +235,23 @@ pub enum Error {
     #[error("Operation {0} failed for '{1}'@'%'")]
     AccountOperation(&'static str, String),
 
+    /// `SET ROLE` or `SET DEFAULT ROLE` naming a role the account was not
+    /// granted (or no role at all). MySQL 3530 (`ER_ROLE_NOT_GRANTED`), its
+    /// text: `(role, role's host, account)`.
+    #[error("`{0}`@`{1}` is not granted to `{2}`@`%`")]
+    RoleNotGranted(String, String, String),
+
+    /// `SET DEFAULT ROLE ALL TO` an account that does not exist. MySQL 3523
+    /// (`ER_UNKNOWN_AUTHID`), its text.
+    #[error("Unknown authorization ID `{0}`@`%`")]
+    UnknownAuthId(String),
+
+    /// A statement that needs a privilege the account lacks, such as `SET
+    /// DEFAULT ROLE` for another account without CREATE USER. MySQL 1227
+    /// (`ER_SPECIFIC_ACCESS_DENIED_ERROR`), its text, naming the privilege.
+    #[error("Access denied; you need (at least one of) the {0} privilege(s) for this operation")]
+    SpecificAccessDenied(&'static str),
+
     /// A view whose definer (or, `SQL SECURITY INVOKER`, whose invoker) cannot
     /// read what it reads. MySQL 1356 (`ER_VIEW_INVALID`), its text, which
     /// names the view and not the table behind it.
@@ -503,6 +520,9 @@ impl Error {
             Error::UndeclaredVariable(_) => 1327, // ER_SP_UNDECLARED_VAR
             Error::RoutineMissing(..) => 1305, // ER_SP_DOES_NOT_EXIST
             Error::AccountOperation(..) => 1396, // ER_CANNOT_USER
+            Error::RoleNotGranted(..) => 3530, // ER_ROLE_NOT_GRANTED
+            Error::UnknownAuthId(_) => 3523, // ER_UNKNOWN_AUTHID
+            Error::SpecificAccessDenied(_) => 1227, // ER_SPECIFIC_ACCESS_DENIED_ERROR
             Error::ViewRights(_) => 1356, // ER_VIEW_INVALID
             Error::TriggerMissing => 1360, // ER_TRG_DOES_NOT_EXIST
             Error::NotView(_) => 1347,    // ER_WRONG_OBJECT
@@ -560,6 +580,7 @@ impl Error {
             Error::AmbiguousColumn(_) => b"23000",
             Error::CollationCharset(_) => b"42000",
             Error::MaxPreparedStmts(_)
+            | Error::SpecificAccessDenied(_)
             | Error::EmptyQuery
             | Error::JsonKey(_)
             | Error::MultiplePrimaryKey

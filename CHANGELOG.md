@@ -47,6 +47,37 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `'abcdef'` and `'abcxyz'` to a `VARCHAR(3)` outside strict mode, or padding
   `'a'` and `X'6100'` to a `BINARY(3)`, wrote both rows under one index
   entry.
+- **`SET ROLE`, `SET DEFAULT ROLE` and `CURRENT_ROLE()`.** Every granted
+  role is still active at login, as with MySQL's
+  `activate_all_roles_on_login=ON`, which `@@activate_all_roles_on_login`
+  now reports (it was NULL). `SET ROLE DEFAULT | NONE | ALL | ALL EXCEPT
+  ... | r1, r2` was refused as unsupported; it now changes which roles
+  count in every privilege check on the session, and `SET ROLE NONE` leaves
+  the account its own privileges. `SET DEFAULT ROLE NONE | ALL | r1, r2 TO
+  u` was a syntax error; an account may set its own, anyone's with ADMIN
+  (1227 without), and it commits the open transaction, as in MySQL. A role
+  not granted is 3530, `ALL TO` an unknown account 3523. `CURRENT_ROLE()`
+  was always `NONE`; it lists the active roles as MySQL does:
+  `` `r1`@`%`,`r2`@`%` ``, in a statement, a view and a column `DEFAULT`
+  alike. A procedure or trigger runs as its definer, `root@%`, who has no
+  roles, so there `CURRENT_ROLE()` is `NONE` and `SET ROLE` applies to the
+  body alone (a role named is 3530), as MySQL treats a definer's roles; it
+  never changes the caller's. `SET DEFAULT ROLE` is refused in a read-only
+  session or transaction (1792), as `GRANT` is. `REVOKE` of a role also
+  takes it out of the account's default roles, and `DROP USER`/`DROP ROLE`
+  delete the default roles naming the account.
+- **A WRITE account can create and refresh a materialized view.** Both are
+  gated at WRITE, but the `DROP TABLE` and `CREATE TABLE ... AS` they run
+  inside needed ADMIN, so a WRITE account got past the gate and was refused
+  halfway. Those steps now run with the server's own authority, after the
+  view's query is checked against the caller's own privileges -- column
+  grants and views' definers included -- so a view shows no one what they
+  could not read directly. An account made with `CREATE USER` also needs
+  `CREATE` to create one. `DROP MATERIALIZED VIEW` is still `DROP TABLE`,
+  ADMIN's. The view's query must be one `SELECT` (1064 otherwise), checked
+  before it is stored and again at every refresh, which also covers views
+  stored by earlier versions; the view's name is quoted in the statements
+  run for it, so a backtick in it no longer ends the name.
 
 ## [1.13.33] - 2026-12-19
 

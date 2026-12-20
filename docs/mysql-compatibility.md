@@ -188,7 +188,29 @@ gaps:
 - Views, **materialized views**, row-level triggers, and stored procedures
   (parameters, local and session variables, `IF`/`WHILE`/`LOOP`/`REPEAT`,
   cursors, condition handlers) are supported; user-defined functions and
-  scheduled events are not.
+  scheduled events are not. A `WRITE` account may create and refresh a
+  materialized view (MySQL has none), reading through it only what it may
+  read itself. Its query must be a single `SELECT`.
+- **Roles work as MySQL's with `activate_all_roles_on_login = ON`**: every
+  granted role is active at login, and `@@activate_all_roles_on_login` is 1
+  (it cannot be set). `SET ROLE DEFAULT | NONE | ALL | ALL EXCEPT ... | r1, r2`
+  changes the roles that count on the session, `SET DEFAULT ROLE NONE | ALL |
+  r1, r2 TO u` (an account's own, or anyone's with `ADMIN`) sets what `SET ROLE
+  DEFAULT` activates, and `CURRENT_ROLE()` answers as MySQL does
+  (`` `r1`@`%`,`r2`@`%` ``, sorted, or `NONE`), the session's roles in a view
+  or column `DEFAULT` too. A procedure or trigger runs as its definer
+  `root@%`, who has no roles: there `CURRENT_ROLE()` is `NONE` and `SET ROLE`
+  lasts for the body alone, as MySQL treats a definer's roles (MySQL's
+  definer is the account that created it). `SET DEFAULT ROLE` is refused in
+  a read-only transaction (1792), as `GRANT` is. A role not granted is 3530
+  (`` `r`@`%` is not granted to `u`@`%` ``), `SET DEFAULT ROLE ALL TO` an
+  unknown account 3523, and another account's default roles without `ADMIN`
+  1227. A revoked role gives nothing from the next statement on. Differences:
+  roles have no host (every one is `@'%'`); a role granted while an account
+  is connected counts at once on a session that has not run `SET ROLE` (MySQL
+  waits for the next login or `SET ROLE ALL`), and `CURRENT_ROLE()` there
+  lists the roles granted now; refused privileges are 1105 with ElyraSQL's
+  text, not 1142.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an
   atomic table recluster), **`ADD FOREIGN KEY`** and **`ADD CHECK`**. In strict
@@ -565,7 +587,7 @@ gaps:
   an open transaction is refused with 1568, as MySQL does.
 - **Implicit commit, as in MySQL.** DDL (`CREATE`, `ALTER`, `DROP`, `RENAME`,
   `TRUNCATE`, indexes, views, triggers, procedures), account statements
-  (`CREATE USER`, `GRANT`, `REVOKE`, ...), `LOCK TABLES`, `FLUSH`, `ANALYZE TABLE` and a
+  (`CREATE USER`, `GRANT`, `REVOKE`, `SET DEFAULT ROLE`, ...; not `SET ROLE`), `LOCK TABLES`, `FLUSH`, `ANALYZE TABLE` and a
   new `BEGIN`/`START TRANSACTION` commit the open transaction before they run --
   also when the statement then fails. A `ROLLBACK` afterwards no longer undoes
   the writes made before the DDL. Temporary tables do not commit, and neither

@@ -1931,6 +1931,10 @@ pub enum ErrorKind {
     /// Recursive query aborted after %u iterations. Try increasing
     /// @@cte_max_recursion_depth to a larger value.
     ER_CTE_MAX_RECURSION_DEPTH = 3636,
+    /// Unknown authorization ID `%s`@`%s`
+    ER_UNKNOWN_AUTHID = 3523,
+    /// `%s`@`%s` is not granted to `%s`@`%s`
+    ER_ROLE_NOT_GRANTED = 3530,
     /// Check constraint '%s' is violated.
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
     /// No value was found by '%s' on the specified path.
@@ -2836,6 +2840,8 @@ impl From<u16> for ErrorKind {
             3154_u16 => ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG,
             3158_u16 => ErrorKind::ER_JSON_DOCUMENT_NULL_KEY,
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
+            3523_u16 => ErrorKind::ER_UNKNOWN_AUTHID,
+            3530_u16 => ErrorKind::ER_ROLE_NOT_GRANTED,
             3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
             3966_u16 => ErrorKind::ER_MISSING_JSON_VALUE,
@@ -3740,6 +3746,8 @@ impl ErrorKind {
             | ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER
             | ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
             | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
+            | ErrorKind::ER_UNKNOWN_AUTHID
+            | ErrorKind::ER_ROLE_NOT_GRANTED
             | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED => b"HY000",
             ErrorKind::ER_XAER_NOTA => b"XAE04",
             ErrorKind::ER_XA_RBROLLBACK => b"XA100",

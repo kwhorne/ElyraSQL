@@ -1716,6 +1716,7 @@ pub async fn explain(db: &Session, stmt: &sqlparser::ast::Statement) -> Result<Q
 /// behave (character sets, timeouts, case sensitivity, packet size, ...).
 fn system_variables() -> Vec<(&'static str, String)> {
     vec![
+        ("activate_all_roles_on_login", "ON".into()),
         ("auto_increment_increment", "1".into()),
         ("autocommit", "ON".into()),
         ("character_set_client", "utf8mb4".into()),
@@ -7032,7 +7033,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 // A default is evaluated for the row being inserted, as whoever
                 // inserts it: `DEFAULT (CURRENT_USER())` records them.
                 let mut e = parse_scalar_expr(d)?;
-                crate::sessfn::rewrite_identity(&mut e, &db.identity(), db.definer());
+                crate::sessfn::rewrite_identity(
+                    &mut e,
+                    &db.identity(),
+                    db.definer(),
+                    &db.current_role(),
+                );
                 default_exprs[i] = Some(e);
             }
             if let Some(g) = &m.generated {
@@ -8320,7 +8326,12 @@ fn map_ref_action(a: &Option<sqlparser::ast::ReferentialAction>) -> RefAction {
 /// (or, inside a procedure, its definer).
 pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
     let mut e = parse_scalar_expr(sql)?;
-    crate::sessfn::rewrite_identity(&mut e, &sess.identity(), sess.definer());
+    crate::sessfn::rewrite_identity(
+        &mut e,
+        &sess.identity(),
+        sess.definer(),
+        &sess.current_role(),
+    );
     predicate::eval_row(&e, &Schema::new(vec![]), &[])
 }
 
@@ -8750,10 +8761,13 @@ fn apply_before_trigger(
             let sub = substitute_newold(assignment[eq + 1..].trim(), schema, Some(row), old)?;
             let mut expr = parse_scalar_expr(&sub)?;
             // A trigger runs as its definer.
+            // Its definer, root, has no roles: CURRENT_ROLE() is NONE, as
+            // MySQL answers a definer's default roles.
             crate::sessfn::rewrite_identity(
                 &mut expr,
                 &db.identity(),
                 Some(crate::sessfn::DEFINER),
+                "NONE",
             );
             let val = predicate::eval_row(&expr, &empty, &[])?;
             row[ci] = coerce_into(val, &schema.columns[ci])?;
@@ -23987,7 +24001,12 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
                 Some(security.definer)
             };
             crate::sessfn::keeping_column_names(&mut vq, |vq| {
-                crate::sessfn::rewrite_identity(vq, &db.identity(), definer.as_deref())
+                crate::sessfn::rewrite_identity(
+                    vq,
+                    &db.identity(),
+                    definer.as_deref(),
+                    &db.current_role(),
+                )
             });
             let al = alias.clone().unwrap_or_else(|| sqlparser::ast::TableAlias {
                 name: sqlparser::ast::Ident::new(table),
