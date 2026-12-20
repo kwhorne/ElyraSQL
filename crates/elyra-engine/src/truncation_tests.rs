@@ -397,3 +397,210 @@ async fn a_long_geometry_is_not_cut() {
         ["1 72015", "2 72015"]
     );
 }
+
+/// Declare column `at` of `table` as `data_type` of `maximum`, leaving its
+/// rows as they are: a table whose rows ElyraSQL stored before it enforced
+/// the limit (a `TINYTEXT` before 1.13.34, a `VARCHAR` written outside
+/// strict mode before it).
+async fn declare_shorter(
+    s: &crate::Session,
+    table: &str,
+    at: usize,
+    data_type: &str,
+    maximum: u64,
+) {
+    let mut declarations = crate::catalog::load_declarations(s, table)
+        .await
+        .unwrap()
+        .unwrap();
+    let declaration = &mut declarations.columns[at];
+    declaration.data_type = data_type.into();
+    declaration.column_type = if data_type == "tinytext" {
+        "tinytext".into()
+    } else {
+        format!("{data_type}({maximum})")
+    };
+    declaration.character_maximum_length = Some(maximum);
+    s.commit_write(
+        vec![(
+            crate::catalog::coldecl_key(table),
+            bincode::serialize(&declarations).unwrap(),
+        )],
+        vec![],
+    )
+    .await
+    .unwrap();
+}
+
+/// A write never changes a value the statement did not write: an UPDATE of
+/// another column, or `ON DUPLICATE KEY UPDATE` of another column, leaves a
+/// stored string longer than its column as it is, in either mode, where it
+/// was cut outside strict mode and refused with 1406 in it.
+#[tokio::test]
+async fn a_long_value_the_statement_does_not_write_is_left_alone() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE old (id INT PRIMARY KEY, v VARCHAR(10), t TEXT, n INT)",
+    )
+    .await;
+    let long = "a".repeat(300);
+    run(
+        &e,
+        &s,
+        &format!("INSERT INTO old VALUES (1, 'abcdef', '{long}', 0)"),
+    )
+    .await;
+    declare_shorter(&s, "old", 1, "varchar", 3).await;
+    declare_shorter(&s, "old", 2, "tinytext", 255).await;
+    let whole = format!("abcdef {long}");
+    for mode in ["STRICT_TRANS_TABLES", ""] {
+        run(&e, &s, &format!("SET sql_mode = '{mode}'")).await;
+        run(&e, &s, "UPDATE old SET n = n + 1").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO old VALUES (1, 'x', 'y', 0) ON DUPLICATE KEY UPDATE n = n + 1",
+        )
+        .await;
+        run(&e, &s, "UPDATE old SET v = v, t = t").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT v, t FROM old").await,
+            std::slice::from_ref(&whole)
+        );
+    }
+    assert_eq!(rows(&e, &s, "SELECT n FROM old").await, ["4"]);
+    // What the statement writes is fitted to the column.
+    run(&e, &s, "SET sql_mode = 'STRICT_TRANS_TABLES'").await;
+    assert_eq!(err(&e, &s, "UPDATE old SET v = 'ghijkl'").await.0, 1406);
+    run(&e, &s, "SET sql_mode = ''").await;
+    run(&e, &s, "UPDATE old SET v = 'ghijkl'").await;
+    assert_eq!(rows(&e, &s, "SELECT v FROM old").await, ["ghi"]);
+}
+
+/// `MODIFY` to a shorter string, or to a `BINARY(n)` that pads, keeps a
+/// unique index unique: two values made one are 1062, and the table is left
+/// as it was, as MySQL refuses the ALTER. They overwrote one index entry.
+#[tokio::test]
+async fn modify_that_makes_two_unique_values_one_is_1062() {
+    let (e, s) = engine().await;
+    run(&e, &s, "SET sql_mode = ''").await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE u (id INT PRIMARY KEY, e VARCHAR(10), UNIQUE KEY (e))",
+    )
+    .await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO u VALUES (1, 'abcdef'), (2, 'abcxyz'), (3, NULL), (4, NULL)",
+    )
+    .await;
+    assert_eq!(
+        err(&e, &s, "ALTER TABLE u MODIFY e VARCHAR(3)").await,
+        (1062, "Duplicate entry 'abc' for key 'u.e'".to_string())
+    );
+    assert_eq!(
+        rows(&e, &s, "SELECT id, e FROM u ORDER BY id").await,
+        ["1 abcdef", "2 abcxyz", "3 NULL", "4 NULL"]
+    );
+    assert_eq!(
+        rows(&e, &s, "SELECT COLUMN_TYPE FROM information_schema.columns WHERE table_name = 'u' AND column_name = 'e'").await,
+        ["varchar(10)"]
+    );
+    // Values that stay apart are cut, NULLs and all.
+    run(&e, &s, "DELETE FROM u WHERE id = 2").await;
+    run(&e, &s, "ALTER TABLE u MODIFY e VARCHAR(3)").await;
+    assert_eq!(
+        rows(&e, &s, "SELECT id FROM u WHERE e = 'abc'").await,
+        ["1"]
+    );
+
+    run(
+        &e,
+        &s,
+        "CREATE TABLE b (id INT PRIMARY KEY, x VARBINARY(3), UNIQUE KEY (x))",
+    )
+    .await;
+    run(&e, &s, "INSERT INTO b VALUES (1, 'a'), (2, X'6100')").await;
+    assert_eq!(
+        err(&e, &s, "ALTER TABLE b MODIFY x BINARY(3)").await.0,
+        1062
+    );
+    assert_eq!(
+        rows(&e, &s, "SELECT id, HEX(x) FROM b ORDER BY id").await,
+        ["1 61", "2 6100"]
+    );
+}
+
+async fn create_statement(e: &Engine, s: &crate::Session, table: &str) -> String {
+    let shown = rows(e, s, &format!("SHOW CREATE TABLE {table}")).await;
+    shown[0]
+        .strip_prefix(&format!("{table} "))
+        .unwrap()
+        .to_string()
+}
+
+/// `SHOW CREATE TABLE` writes an ENUM's and a SET's members as declared,
+/// without the CHECK their membership is stored as, so a dump restores the
+/// table as it was: it showed `ENUM('SMALL','LARGE')` and the CHECK, and
+/// each restore changed the members and added a CHECK. A table from before
+/// ENUM and SET were declared as such still shows its TEXT and its CHECK.
+#[tokio::test]
+async fn show_create_table_round_trips_enum_and_set() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE en (id INT PRIMARY KEY, sz ENUM('small','Large','it''s') NOT NULL DEFAULT 'small', st SET('a','b'), CHECK (id > 0))",
+    )
+    .await;
+    let shown = create_statement(&e, &s, "en").await;
+    assert!(
+        shown.contains("`sz` ENUM('small','Large','it''s') NOT NULL DEFAULT 'small'"),
+        "{shown}"
+    );
+    assert!(shown.contains("`st` SET('a','b')"), "{shown}");
+    assert_eq!(shown.matches("CHECK").count(), 1, "{shown}");
+    // Restored under another name, it is the same table.
+    run(&e, &s, &shown.replacen("`en`", "`en2`", 1)).await;
+    assert_eq!(
+        create_statement(&e, &s, "en2").await,
+        shown.replacen("`en`", "`en2`", 1)
+    );
+    assert_eq!(
+        err(&e, &s, "INSERT INTO en2 VALUES (1, 'medium', NULL)")
+            .await
+            .0,
+        1265
+    );
+
+    // As a table from before 1.13.34 has it.
+    let mut declarations = crate::catalog::load_declarations(&s, "en")
+        .await
+        .unwrap()
+        .unwrap();
+    for at in [1, 2] {
+        declarations.columns[at].data_type = "text".into();
+        declarations.columns[at].column_type = "text".into();
+    }
+    s.commit_write(
+        vec![(
+            crate::catalog::coldecl_key("en"),
+            bincode::serialize(&declarations).unwrap(),
+        )],
+        vec![],
+    )
+    .await
+    .unwrap();
+    let old = create_statement(&e, &s, "en").await;
+    assert!(old.contains("`sz` TEXT NOT NULL"), "{old}");
+    assert_eq!(old.matches("CHECK").count(), 3, "{old}");
+    run(&e, &s, &old.replacen("`en`", "`en3`", 1)).await;
+    assert_eq!(
+        create_statement(&e, &s, "en3").await,
+        old.replacen("`en`", "`en3`", 1)
+    );
+}

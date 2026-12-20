@@ -31,7 +31,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **`TINYBLOB`, `MEDIUMBLOB`, `LONGBLOB`, `BLOB(n)`, `ENUM` and `SET`
   columns are described as MySQL describes them** in `SHOW COLUMNS` and
   `information_schema.columns`, with their lengths; they were `blob` without
-  one and `text`.
+  one and `text`. `SHOW CREATE TABLE` writes an ENUM's and a SET's
+  members as declared (`ENUM('small','Large')`) and not the CHECK their
+  membership is stored as, so a dump (`mysqldump` included) restores the
+  table as it was. A table created before keeps its `TEXT` and its CHECK,
+  as before.
+- **An UPDATE or `ON DUPLICATE KEY UPDATE` checks only what it changes**:
+  a stored value longer than its column (a `TINYTEXT` from before its limit,
+  a `VARCHAR` written outside strict mode by an earlier version), or an
+  integer outside its width, is neither cut nor refused with 1406 or 1264
+  when the statement writes another column. A strict-mode UPDATE of another
+  column was refused with 1406 before too.
+- **`ALTER ... MODIFY` that makes two values of a unique index one is
+  1062**, as in MySQL, and leaves the table as it was: cutting
+  `'abcdef'` and `'abcxyz'` to a `VARCHAR(3)` outside strict mode, or padding
+  `'a'` and `X'6100'` to a `BINARY(3)`, wrote both rows under one index
+  entry.
 
 ## [1.13.33] - 2026-12-19
 

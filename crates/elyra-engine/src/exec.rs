@@ -2922,6 +2922,21 @@ fn ref_action_sql(action: catalog::RefAction) -> Option<&'static str> {
 }
 
 /// SHOW CREATE TABLE: reconstruct the DDL from the catalog definition.
+/// A column's type as `SHOW CREATE TABLE` writes it: the keyword in capitals,
+/// as ElyraSQL writes every type, and an ENUM's or SET's members verbatim --
+/// `ENUM('small','Large')`, which a dump restores as it was.
+fn shown_column_type(declaration: &catalog::ColumnDeclaration) -> String {
+    let column_type = &declaration.column_type;
+    match declaration.data_type.as_str() {
+        keyword @ ("enum" | "set") if column_type.len() > keyword.len() => format!(
+            "{}{}",
+            keyword.to_ascii_uppercase(),
+            &column_type[keyword.len()..]
+        ),
+        _ => column_type.to_ascii_uppercase(),
+    }
+}
+
 pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> {
     // A temporary table is shown as the client named it, and as temporary.
     let client_name = crate::session::temp_table_client_name(name);
@@ -2934,7 +2949,7 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
         let mut s = format!(
             "  {} {}",
             quoted_name(&c.name),
-            declaration.column_type.to_ascii_uppercase()
+            shown_column_type(&declaration)
         );
         // A text column's collation when it is not the default, as MySQL
         // writes it; a dump left it out, and the column came back
@@ -2985,7 +3000,15 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
     // here, so a dump taken through SHOW CREATE TABLE silently dropped them and
     // schema-diff tools saw a table that did not match the one they had.
     for chk in &def.checks {
-        lines.push(format!("  CHECK ({chk})"));
+        // An ENUM's or SET's membership CHECK is the type itself, shown as
+        // the type: printed as well, a dump restored added it once more.
+        let member_of_typed_column = member_check_column(&def, chk).is_some_and(|i| {
+            let declaration = column_declaration(declarations.as_ref(), &def.schema.columns[i], i);
+            matches!(declaration.data_type.as_str(), "enum" | "set")
+        });
+        if !member_of_typed_column {
+            lines.push(format!("  CHECK ({chk})"));
+        }
     }
     for fk in &def.foreign_keys {
         let cols = fk
@@ -5907,6 +5930,14 @@ async fn recoerce_column(
         all.iter().map(|(key, _)| key.clone()).collect();
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
+    // A unique index on the column must still hold: two values cut or
+    // padded to one are 1062, as MySQL refuses the ALTER. Every row's
+    // entries are claimed, changed or not, before anything is written.
+    let unique = def
+        .indexes
+        .iter()
+        .any(|index| index.unique && !index.vector && index.cols.contains(&i));
+    let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
     for (key, old_row) in all {
         let mut coerced = coerce(old_row[i].clone(), &col.ty, &col.name)?;
         if let Some(limit) = limit {
@@ -5914,6 +5945,15 @@ async fn recoerce_column(
         }
         if let Some(width) = pad {
             pad_binary(&mut coerced, width);
+        }
+        if unique {
+            let mut row = old_row.clone();
+            row[i] = coerced.clone();
+            for probe in index::unique_probe_keys(def, &row)? {
+                if !claimed.insert(probe.clone()) {
+                    return Err(duplicate_entry(def, &row, &probe));
+                }
+            }
         }
         if coerced == old_row[i] {
             continue;
@@ -7027,6 +7067,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // PK rows coalesce by clustered key so within-statement duplicates merge;
     // rowid rows are always fresh inserts.
     let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+    // The stored row each of `batch` updates (`ON DUPLICATE KEY UPDATE`).
+    let mut batch_originals: Vec<Option<Vec<Value>>> = Vec::new();
     let mut pos_of: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
 
     // The value the last `LAST_INSERT_ID(expr)` of the assignments took.
@@ -7138,7 +7180,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             apply_before_trigger(db, t, &def.schema, &mut row, None)?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(&def, &mut row);
+            leniency.fix(&def, &mut row, None);
         }
         pad_binary_row(&mut row, &binary_widths);
 
@@ -7236,7 +7278,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // transaction itself (redb returns the previous value), avoiding any
     // existence read. This is the bulk-load hot path.
     if !replace && !on_dup && !ignore && has_pk && !db.in_txn() {
-        check_widths_batch(db, &def, &built).await?;
+        check_widths_batch(db, &def, &built, &[]).await?;
         if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
             check_fk_batch(db, &def, &built).await?;
         }
@@ -7320,6 +7362,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         .await?;
         deletes.extend(plan.deletes);
         batch = plan.rows;
+        batch_originals = plan.originals;
         affected = plan.affected;
         new_rows = plan.new_rows;
         dup_changed = plan.dup_changed;
@@ -7413,7 +7456,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     if !replace && !on_dup && !ignore && index::has_unique(&def) {
         check_unique_batch(db, &def, &batch).await?;
     }
-    check_widths_batch(db, &def, &batch).await?;
+    check_widths_batch(db, &def, &batch, &batch_originals).await?;
     if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
         check_fk_batch(db, &def, &batch).await?;
     }
@@ -7586,6 +7629,10 @@ struct UpsertPlan {
     /// The rows to write, new and updated, in the order the statement first
     /// wrote them.
     rows: Vec<(Vec<u8>, Vec<Value>)>,
+    /// Parallel to `rows`: the stored row each one updates, or `None` for a
+    /// new one. Only what the statement changed is checked against its
+    /// column (see [`check_widths_batch`]).
+    originals: Vec<Option<Vec<Value>>>,
     /// The keys and index entries of the stored rows it updated.
     deletes: Vec<Vec<u8>>,
     /// Each stored row it updated, as it was and as it is written, for the
@@ -7779,6 +7826,7 @@ async fn resolve_upserts(
 
     let mut plan = UpsertPlan {
         rows: Vec::new(),
+        originals: Vec::new(),
         deletes: Vec::new(),
         parent_changes: Vec::new(),
         after: Vec::new(),
@@ -7835,7 +7883,7 @@ async fn resolve_upserts(
             apply_before_trigger(db, t, &def.schema, &mut new, Some(&old))?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(def, &mut new);
+            leniency.fix(def, &mut new, Some(&old));
         }
         pad_binary_row(&mut new, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
@@ -7920,13 +7968,16 @@ async fn resolve_upserts(
         let Some(row) = state.row(&key).cloned() else {
             continue;
         };
+        let mut stored = None;
         if let Some(Some(origin)) = state.touched.get(&key) {
             let (_, original) = &state.originals[*origin];
             if *original != row {
                 plan.parent_changes.push((original.clone(), row.clone()));
             }
+            stored = Some(original.clone());
         }
         plan.rows.push((key, row));
+        plan.originals.push(stored);
     }
     Ok(plan)
 }
@@ -8859,19 +8910,34 @@ fn fk_probe_key(parent: &TableDef, ref_cols: &[String], vals: &[Value]) -> Resul
 /// Storage is 64-bit for every integer type, so this is the only thing standing
 /// between `TINYINT` and a value MySQL would reject with 1264. Tables written
 /// before widths were recorded have no entry and keep the old behaviour.
+///
+/// `originals` is parallel to `batch` (shorter for rows that are new): the
+/// stored row an UPDATE or upsert changes. A value it left as it was is not
+/// checked: a row stored before its column's limit was enforced (a long
+/// `TINYTEXT` before 1.13.34) is not refused for a write to another column.
 async fn check_widths_batch(
     db: &Session,
     def: &TableDef,
     batch: &[(Vec<u8>, Vec<Value>)],
+    originals: &[Option<Vec<Value>>],
 ) -> Result<()> {
+    let kept = |row: usize, i: usize, value: &Value| {
+        originals
+            .get(row)
+            .and_then(Option::as_ref)
+            .is_some_and(|original| original.get(i) == Some(value))
+    };
     if let Some(widths) = catalog::load_widths(db, &def.name).await? {
-        for (_, row) in batch {
+        for (row_index, (_, row)) in batch.iter().enumerate() {
             for (i, bits) in widths.bits.iter().enumerate() {
                 let (Some(bits), Some(value), Some(column)) =
                     (*bits, row.get(i), def.schema.columns.get(i))
                 else {
                     continue;
                 };
+                if kept(row_index, i, value) {
+                    continue;
+                }
                 let unsigned = matches!(column.ty, ColumnType::UInt);
                 let n: i128 = match value {
                     Value::Int(v) => *v as i128,
@@ -8903,6 +8969,9 @@ async fn check_widths_batch(
             let (Some(value), Some(column)) = (row.get(i), def.schema.columns.get(i)) else {
                 continue;
             };
+            if kept(row_number, i, value) {
+                continue;
+            }
             check_declared_character_length(declaration, value, &column.name, row_number + 1)?;
         }
     }
@@ -18460,7 +18529,7 @@ async fn stage_row_updates(
             apply_before_trigger(db, t, &def.schema, &mut new_row, Some(&old_row))?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(def, &mut new_row);
+            leniency.fix(def, &mut new_row, Some(&old_row));
         }
         pad_binary_row(&mut new_row, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
@@ -18545,7 +18614,9 @@ async fn stage_row_updates(
         .iter()
         .map(|row| (row.new_key.clone(), row.new_row.clone()))
         .collect();
-    check_widths_batch(db, def, &batch).await?;
+    let originals: Vec<Option<Vec<Value>>> =
+        staged.iter().map(|row| Some(row.old_row.clone())).collect();
+    check_widths_batch(db, def, &batch, &originals).await?;
     if check_fk && !ignore {
         check_fk_batch(db, def, &batch).await?;
     }
@@ -18717,10 +18788,17 @@ impl Leniency {
         }))
     }
 
-    fn fix(&self, def: &TableDef, row: &mut [Value]) {
+    /// Fit `row` to `def`. `old` is the stored row an UPDATE or upsert
+    /// changes: a value it left as it was is not touched, so a row stored
+    /// before its column's limit was enforced is not cut by a write to
+    /// another column.
+    fn fix(&self, def: &TableDef, row: &mut [Value], old: Option<&[Value]>) {
+        let kept = |i: usize, value: &Value| old.is_some_and(|old| old.get(i) == Some(value));
         for &(i, limit) in &self.strings {
             if let Some(value) = row.get_mut(i) {
-                fit_declared_string(limit, value, self.cut);
+                if !kept(i, value) {
+                    fit_declared_string(limit, value, self.cut);
+                }
             }
         }
         if !self.ignore {
@@ -18730,6 +18808,9 @@ impl Leniency {
             let Some(value) = row.get_mut(i) else {
                 continue;
             };
+            if kept(i, value) {
+                continue;
+            }
             if value.is_null() {
                 if !col.nullable {
                     if let Some(implicit) = implicit_column_value(&col.ty) {
