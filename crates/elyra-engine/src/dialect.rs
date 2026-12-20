@@ -9,8 +9,8 @@
 //! binds more tightly than any operator around it.
 //!
 //! It also parses MySQL 8's `v MEMBER OF (doc)` and `JSON_VALUE(... RETURNING
-//! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]), and
-//! MySQL's `!x`.
+//! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]), MySQL's
+//! `!x`, and the compound interval units (see [`crate::interval`]).
 //!
 //! Every other behaviour is MySQL's dialect, delegated. [`Dialect::dialect`]
 //! reports sqlparser's `MySqlDialect`, so the parser's `dialect_of!` checks
@@ -100,6 +100,11 @@ impl Dialect for MySqlDialect {
 fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
     if jsonvalue::at_json_value(parser) {
         return Some(jsonvalue::parse_json_value(parser));
+    }
+    // `INTERVAL '1:30' MINUTE_SECOND` and `EXTRACT(DAY_HOUR FROM d)`: MySQL's
+    // compound units, which sqlparser does not know.
+    if let Some(parsed) = crate::interval::parse_prefix(parser) {
+        return Some(parsed);
     }
     // MySQL's `!x`: logical NOT, binding as tightly as unary minus, so
     // `!a = b` is `(!a) = b`, not `NOT (a = b)`, and `!-1` and `SUM(!b)`

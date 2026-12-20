@@ -4936,7 +4936,13 @@ async fn join_order_by_streaming() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("ambiguous column: id"));
+    // MySQL's 1052, which says where.
+    assert!(
+        error
+            .to_string()
+            .contains("Column 'id' in order clause is ambiguous"),
+        "{error}"
+    );
 }
 
 /// ESQL-50: the streaming join builds each combined row in a reusable buffer,

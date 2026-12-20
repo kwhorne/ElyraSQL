@@ -6,6 +6,31 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Compound interval units work**: `SECOND_MICROSECOND`,
+  `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`,
+  `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`
+  and `YEAR_MONTH`, in `DATE_ADD`, `DATE_SUB`, `d + INTERVAL ...`, `d -
+  INTERVAL ...` and `EXTRACT(unit FROM ...)`. They were syntax errors. The
+  value is read as MySQL reads it (`'1:30'`, `'-1 2'`, `1.30`, `'5'` for the
+  last field), and too many numbers give NULL. `INTERVAL NULL DAY` is NULL;
+  it left the date as it was. A unit MySQL does not have (`CENTURY`,
+  `EPOCH`) and `INTERVAL ... HOUR TO MINUTE` are 1064; they were accepted.
+- **`--` is a comment only before a space or a control character**, or at
+  the end, as in MySQL: `SELECT 1--1` is 2; it was 1, the rest read as a
+  comment. Strings, quoted names, statement splitting, `?` counting
+  (`?--?` is two placeholders) and procedure bodies follow the same rule. A
+  `--` written straight before text (`SELECT 1 --note`) is no longer a
+  comment, so such a statement now fails as it does in MySQL.
+- **`SELECT 'c', c FROM t ORDER BY c` runs**, as in MySQL: a bare name in
+  `ORDER BY`, `GROUP BY` or `HAVING` that two select-list items go by is the
+  one MySQL takes (the literal, here), and was refused as ambiguous. Where
+  MySQL refuses it -- two different columns by the name, `SELECT a AS c, c
+  ... ORDER BY c`, or a `UNION` with two columns by it -- the error is now
+  MySQL's 1052, `Column 'c' in order clause is ambiguous` (`group
+  statement`, `having clause`), not 1105.
+
 ## [1.13.33] - 2026-12-19
 
 `BINARY(n)` holds n bytes, padded with `0x00`, as in MySQL.

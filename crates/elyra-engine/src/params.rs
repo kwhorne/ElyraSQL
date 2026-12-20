@@ -107,8 +107,12 @@ fn scan_text(sql: &str, mut emit: impl FnMut(Tok)) {
                     state = Q::LineComment;
                     emit(Tok::Char(c));
                 }
+                // As MySQL reads it: before a space, a control character or
+                // the end. `?--?` is two markers.
                 '-' if chars.get(i + 1) == Some(&'-')
-                    && chars.get(i + 2).is_none_or(|next| next.is_whitespace()) =>
+                    && chars
+                        .get(i + 2)
+                        .is_none_or(|&next| next == ' ' || next.is_ascii_control()) =>
                 {
                     state = Q::LineComment;
                     emit(Tok::Char(c));

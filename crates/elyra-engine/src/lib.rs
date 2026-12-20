@@ -23,9 +23,12 @@ mod ft;
 mod idalloc;
 mod index;
 mod indexddl;
+mod interval;
 mod jsonvalue;
 mod keyenc;
 pub mod lockmgr;
+#[cfg(test)]
+mod mysql_syntax_tests;
 mod nestjoin;
 mod opprec;
 pub mod params;
@@ -34,6 +37,7 @@ mod predicate;
 mod proc;
 mod rowdec;
 mod schemacache;
+mod selectref;
 mod sessfn;
 mod temporal;
 mod uniontype;
@@ -1317,6 +1321,11 @@ impl Engine {
         if let Some(expanded) = sqllex::expand_version_comments(sql, sqllex::mysql_version_id()) {
             return Box::pin(self.execute_as(&expanded, privilege, user, sess)).await;
         }
+        // `1--1` is `1 - -1` to MySQL, whose `--` starts a comment only before
+        // a space or a control character; sqlparser starts one at any `--`.
+        if let Some(spaced) = sqllex::separate_double_minus(sql) {
+            return Box::pin(self.execute_as(&spaced, privilege, user, sess)).await;
+        }
         // `CREATE [ALGORITHM=...] [DEFINER=...] [SQL SECURITY ...] VIEW` and
         // `CREATE DEFINER=... PROCEDURE|TRIGGER|...`, as mysqldump writes them:
         // the clauses are taken out, held for the statement, and the rest runs
@@ -2276,6 +2285,7 @@ impl Engine {
         let sql = numbered_sql;
         guard_sql_complexity(sql).ok()?;
         if sqllex::expand_version_comments(sql, sqllex::mysql_version_id()).is_some()
+            || sqllex::separate_double_minus(sql).is_some()
             || definer::strip(sql).is_some()
             || exec::contains_uvar_reference(sql)
             || sql.contains("@@")
@@ -2683,6 +2693,9 @@ impl Engine {
             } else {
                 rewrite(&mut stmt);
             }
+            // `ORDER BY c` where the select list has `'c'` and `c`: the item
+            // MySQL means, or its 1052.
+            selectref::resolve(&mut stmt)?;
             predicate::check_collations(&stmt)?;
             let need = required_privilege(&stmt);
             let effective = self
@@ -6833,7 +6846,7 @@ fn find_top_level_keyword(sql: &str, keyword: &[u8]) -> Option<usize> {
                     }
                     continue;
                 }
-                b'-' if bytes.get(position + 1) == Some(&b'-') => {
+                b'-' if crate::sqllex::dash_comment_at(bytes, position) => {
                     position += 2;
                     while position < bytes.len() && bytes[position] != b'\n' {
                         position += 1;

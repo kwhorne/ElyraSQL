@@ -346,6 +346,11 @@ fn agg_of(expr: &Expr) -> Option<(AggFunc, &sqlparser::ast::Function)> {
     Some((func, f))
 }
 
+/// Whether `expr` is a call of an aggregate function.
+pub(crate) fn is_aggregate_call(expr: &Expr) -> bool {
+    agg_of(expr).is_some()
+}
+
 pub(crate) fn validate_function_arity(name: &str, arity: usize) -> Result<()> {
     let valid = match name {
         "group_concat" => arity >= 1,

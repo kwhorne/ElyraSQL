@@ -23281,7 +23281,8 @@ async fn static_select_schema(
                 ctes,
                 ROW_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("group statement"))?;
         }
     }
     if let Some(having) = &select.having {
@@ -23322,9 +23323,22 @@ async fn static_select_schema(
             ctes,
             AGGREGATE_FUNCTIONS,
         ))
-        .await?;
+        .await
+        .map_err(ambiguous_in("having clause"))?;
     }
     Ok((output, visible))
+}
+
+/// A name two columns in scope have, read in `clause`: MySQL's 1052, which
+/// says where. The resolver reports it as a query error without the clause.
+fn ambiguous_in(clause: &'static str) -> impl Fn(Error) -> Error {
+    move |error| match &error {
+        Error::Query(message) => match message.strip_prefix("ambiguous column: ") {
+            Some(name) => Error::AmbiguousColumnIn(name.to_string(), clause),
+            None => error,
+        },
+        _ => error,
+    }
 }
 
 async fn static_set_schema(
@@ -23476,7 +23490,8 @@ async fn static_query_schema_scoped_inner(
                 &ctes,
                 ORDER_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("order clause"))?;
         }
     }
     if let Some(limit) = &query.limit {
