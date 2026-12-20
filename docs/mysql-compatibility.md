@@ -372,6 +372,15 @@ gaps:
   stored before then reads its `||` in the querying session's mode). `@@sql_mode` keeps the client's flag order rather than
   MySQL's canonical one. The default `sql_mode` includes
   `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES` and `NO_ENGINE_SUBSTITUTION`.
+  A stored procedure or trigger runs under the `sql_mode` it was created
+  with, as in MySQL, and the caller's mode comes back when it ends (after an
+  error too, and after a `SET sql_mode` in the body). The recorded mode is
+  in MySQL's spelling (upper case, MySQL's order) and is what `SHOW CREATE
+  PROCEDURE|TRIGGER`, `SHOW TRIGGERS` and `information_schema.ROUTINES` /
+  `TRIGGERS` show. One stored by ElyraSQL 1.13.34 or older has none and runs
+  under that version's default, `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`.
+  A combination mode (`ANSI`, `TRADITIONAL`) is recorded by its name alone, where
+  MySQL records the modes it stands for too.
 - **`ONLY_FULL_GROUP_BY`** (in the default `sql_mode`, as in MySQL 8.4) is
   enforced with MySQL's errors: 1055 (`Expression #N of SELECT list is not
   in GROUP BY clause and contains nonaggregated column 'db.t.b' which is not
@@ -399,8 +408,7 @@ gaps:
   `@` variable, `NOW()` and the like are put into the statement as values
   before the check, so `WHERE b = @v` / `WHERE b = NOW()` make `b` constant,
   where MySQL refuses; a prepared statement is checked at `EXECUTE`, where
-  MySQL refuses it at `PREPARE`; a stored routine or trigger runs with the
-  calling session's `sql_mode`, not the one it was created in; where a
+  MySQL refuses it at `PREPARE`; where a
   relation's columns cannot be known before the query runs (an
   `information_schema` table) the query is taken.
 - **`NOW()` is frozen per statement.** `NOW()`, `CURRENT_TIMESTAMP`,

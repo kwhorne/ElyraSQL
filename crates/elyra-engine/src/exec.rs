@@ -2069,11 +2069,6 @@ fn quoted_account(account: &str) -> String {
     }
 }
 
-/// The sql_mode a trigger or procedure reports. ElyraSQL does not record the
-/// mode one was created under -- its body runs under the caller's -- so it is
-/// the server's default, which is what `SET sql_mode` in a dump then restores.
-const ROUTINE_SQL_MODE: &str = crate::session::DEFAULT_SQL_MODE;
-
 /// The character set, connection collation and database collation every
 /// stored object reports: ElyraSQL speaks only utf8mb4.
 fn object_charset_columns() -> [Value; 3] {
@@ -2097,7 +2092,7 @@ pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef
         triggers.extend(
             batch
                 .iter()
-                .filter_map(|(_, v)| bincode::deserialize::<catalog::TriggerDef>(v).ok()),
+                .filter_map(|(_, v)| catalog::TriggerDef::decode(v)),
         );
         after = batch.last().map(|(k, _)| k.clone());
         if batch.len() < 512 {
@@ -2155,7 +2150,7 @@ pub async fn show_triggers(
                 Value::Text(t.body.clone()),
                 Value::Text(trigger_timing(&t).into()),
                 Value::Null,
-                Value::Text(ROUTINE_SQL_MODE.into()),
+                Value::Text(t.sql_mode().into()),
                 Value::Text(crate::sessfn::DEFINER.into()),
             ];
             row.extend(object_charset_columns());
@@ -2189,9 +2184,10 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         "Database Collation",
         "Created",
     ]);
+    let sql_mode = t.sql_mode().to_string();
     let mut row = vec![
         Value::Text(t.name),
-        Value::Text(ROUTINE_SQL_MODE.into()),
+        Value::Text(sql_mode),
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
@@ -2207,6 +2203,8 @@ pub(crate) struct ProcedureListing {
     /// Microseconds since the epoch; `None` for a procedure created before
     /// ElyraSQL recorded it.
     pub created: Option<i64>,
+    /// The sql_mode its body runs under.
+    pub sql_mode: String,
 }
 
 /// Every stored procedure, by name.
@@ -2228,6 +2226,7 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
             let key = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
             if let Some(source) = catalog::load_proc_source(db, &key).await? {
                 procedures.push(ProcedureListing {
+                    sql_mode: source.sql_mode().to_string(),
                     name: source.name,
                     definition: source.definition,
                     created: Some(source.created),
@@ -2251,6 +2250,7 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
                 name: key,
                 definition: format!("({params})\nBEGIN\n{}\nEND", def.body),
                 created: None,
+                sql_mode: crate::session::LEGACY_ROUTINE_SQL_MODE.to_string(),
             });
         }
         after = batch.last().map(|(k, _)| k.clone());
@@ -2330,7 +2330,7 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
     ]);
     let mut row = vec![
         Value::Text(procedure.name),
-        Value::Text(ROUTINE_SQL_MODE.into()),
+        Value::Text(procedure.sql_mode),
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
@@ -4349,7 +4349,7 @@ async fn information_schema(
                         Value::Text("ROW".into()),
                         Value::Text(trigger_timing(&t).into()),
                         Value::Null,
-                        Value::Text(ROUTINE_SQL_MODE.into()),
+                        Value::Text(t.sql_mode().into()),
                         Value::Text(crate::sessfn::DEFINER.into()),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -4378,7 +4378,7 @@ async fn information_schema(
                         Value::Text("DEFINER".into()),
                         created.clone(),
                         created,
-                        Value::Text(ROUTINE_SQL_MODE.into()),
+                        Value::Text(p.sql_mode),
                         Value::Text(String::new()),
                         Value::Text(crate::sessfn::DEFINER.into()),
                         Value::Text("utf8mb4".into()),
@@ -8433,7 +8433,10 @@ fn substitute_vars_with(
                 i += 1;
             }
             let word: String = cs[start..i].iter().collect();
-            let prev_dot = start > 0 && cs[start - 1] == '.';
+            // `.name` is qualified, and `@name` / `@@name` a user or system
+            // variable: a parameter named `sql_mode` turned `@@sql_mode`
+            // into `@@5`.
+            let prev_dot = start > 0 && matches!(cs[start - 1], '.' | '@');
             let next_dot = i < cs.len() && cs[i] == '.';
             let lw = word.to_ascii_lowercase();
             // A name after AS is an alias, never a reference: `SELECT x AS x`
@@ -8848,6 +8851,8 @@ fn apply_before_trigger(
     old: Option<&[Value]>,
 ) -> Result<()> {
     let empty = Schema::new(vec![]);
+    // Under the trigger's own sql_mode, the statement's back afterwards.
+    let _sql_mode = db.switch_sql_mode(t.sql_mode());
     for stmt in crate::sqllex::split_top_level(&strip_begin_end(&t.body), ';') {
         let s = stmt.trim();
         if s.is_empty() {
@@ -8887,7 +8892,10 @@ fn apply_before_trigger(
                 "NONE",
             );
             let val = predicate::eval_row(&expr, &empty, &[])?;
-            row[ci] = coerce_into(val, &schema.columns[ci])?;
+            // Strict as the trigger's mode is: `SET NEW.i = 'abc'` is 0 with a
+            // warning in a trigger created outside strict mode, as in MySQL,
+            // whatever the statement's mode.
+            row[ci] = coerce_to_column(val, &schema.columns[ci], db.strict_sql_mode())?;
         }
     }
     Ok(())
@@ -8903,7 +8911,7 @@ fn queue_after(
 ) -> Result<()> {
     for t in trigs {
         let sql = substitute_newold(&strip_begin_end(&t.body), schema, new, old)?;
-        db.queue_trigger(sql);
+        db.queue_trigger(sql, t.sql_mode().to_string());
     }
     Ok(())
 }

@@ -232,6 +232,73 @@ pub enum RoleSelection {
 /// The sql_mode a session starts with, and `@@GLOBAL.sql_mode`.
 pub const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
 
+/// The mode a stored procedure or trigger runs under when it has none
+/// recorded: one stored by ElyraSQL 1.13.34 or older, which ran every body
+/// under the default of that time. It keeps running exactly as it did.
+pub const LEGACY_ROUTINE_SQL_MODE: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+
+/// MySQL's modes in the order it lists them (the order of their bits), the
+/// order a stored object's `sql_mode` is shown in.
+const SQL_MODE_ORDER: [&str; 21] = [
+    "REAL_AS_FLOAT",
+    "PIPES_AS_CONCAT",
+    "ANSI_QUOTES",
+    "IGNORE_SPACE",
+    "ONLY_FULL_GROUP_BY",
+    "NO_UNSIGNED_SUBTRACTION",
+    "NO_DIR_IN_CREATE",
+    "ANSI",
+    "NO_AUTO_VALUE_ON_ZERO",
+    "NO_BACKSLASH_ESCAPES",
+    "STRICT_TRANS_TABLES",
+    "STRICT_ALL_TABLES",
+    "NO_ZERO_IN_DATE",
+    "NO_ZERO_DATE",
+    "ALLOW_INVALID_DATES",
+    "ERROR_FOR_DIVISION_BY_ZERO",
+    "TRADITIONAL",
+    "HIGH_NOT_PRECEDENCE",
+    "NO_ENGINE_SUBSTITUTION",
+    "PAD_CHAR_TO_FULL_LENGTH",
+    "TIME_TRUNCATE_FRACTIONAL",
+];
+
+/// A mode list as MySQL records it with a stored object: upper case, each
+/// mode once, in MySQL's order -- `SET sql_mode = 'strict_trans_tables,
+/// only_full_group_by'` is stored as `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES`.
+/// A name MySQL does not have keeps its place after the known ones.
+pub fn canonical_sql_mode(sql_mode: &str) -> String {
+    let mut modes: Vec<String> = Vec::new();
+    for item in sql_mode.split(',') {
+        let item = item.trim().to_ascii_uppercase();
+        if !item.is_empty() && !modes.contains(&item) {
+            modes.push(item);
+        }
+    }
+    let rank = |mode: &String| {
+        SQL_MODE_ORDER
+            .iter()
+            .position(|known| known == mode)
+            .unwrap_or(SQL_MODE_ORDER.len())
+    };
+    modes.sort_by_key(rank);
+    modes.join(",")
+}
+
+/// Puts back the sql_mode [`Session::switch_sql_mode`] replaced.
+pub struct SqlModeGuard<'a> {
+    session: &'a Session,
+    saved: String,
+}
+
+impl Drop for SqlModeGuard<'_> {
+    fn drop(&mut self) {
+        if self.session.sql_mode() != self.saved {
+            self.session.set_sql_mode(std::mem::take(&mut self.saved));
+        }
+    }
+}
+
 pub struct Session {
     db: Db,
     txn: Mutex<Option<TxnState>>,
@@ -265,8 +332,9 @@ pub struct Session {
     cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
     /// Nested `CALL` depth (guards against runaway procedure recursion).
     call_depth: std::sync::atomic::AtomicUsize,
-    /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine.
-    pending_triggers: Mutex<Vec<String>>,
+    /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine,
+    /// each with the sql_mode its trigger was created under.
+    pending_triggers: Mutex<Vec<(String, String)>>,
     /// Session user variables (`@name`).
     user_vars: Mutex<std::collections::HashMap<String, elyra_core::Value>>,
     /// Statements made by SQL-level `PREPARE`, by lowercased name.
@@ -717,6 +785,21 @@ impl Session {
         *self.sql_mode.lock().unwrap() = kept.join(",");
     }
 
+    /// Run under `sql_mode` until the guard is dropped, which puts back the
+    /// mode it replaced: a stored routine or trigger runs under the mode it
+    /// was created with, and the caller's comes back afterwards -- after an
+    /// error too, and after a `SET sql_mode` in the body, as in MySQL.
+    pub fn switch_sql_mode(&self, sql_mode: &str) -> SqlModeGuard<'_> {
+        let saved = self.sql_mode();
+        if saved != sql_mode {
+            self.set_sql_mode(sql_mode.to_string());
+        }
+        SqlModeGuard {
+            session: self,
+            saved,
+        }
+    }
+
     pub fn ansi_quotes(&self) -> bool {
         self.sql_mode
             .lock()
@@ -1106,13 +1189,13 @@ impl Session {
     }
 
     /// Queue a trigger body (already rendered to concrete SQL) to run after the
-    /// current DML statement.
-    pub fn queue_trigger(&self, sql: String) {
-        self.pending_triggers.lock().unwrap().push(sql);
+    /// current DML statement, under `sql_mode`: the trigger's own.
+    pub fn queue_trigger(&self, sql: String, sql_mode: String) {
+        self.pending_triggers.lock().unwrap().push((sql, sql_mode));
     }
 
-    /// Take and clear the queued trigger bodies.
-    pub fn take_triggers(&self) -> Vec<String> {
+    /// Take and clear the queued trigger bodies, each with its sql_mode.
+    pub fn take_triggers(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.pending_triggers.lock().unwrap())
     }
 

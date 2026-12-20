@@ -17,15 +17,18 @@ All notable changes to ElyraSQL are documented here. The format is based on
   aggregate), or take the mode out of `sql_mode` for the session (`SET
   sql_mode = ''`, or `REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')`).
   Laravel with `'strict' => true` (its default) already sets the mode, and
-  now gets MySQL's errors. A view is checked where it is used, and a stored
-  procedure, function or trigger runs with the calling session's mode
-  (MySQL uses the mode it was created in), so stored queries written for
-  the loose mode fail when called from a default session.
+  now gets MySQL's errors. A view is checked where it is used, as in MySQL.
 - `@@sql_mode` and `@@GLOBAL.sql_mode` start as
-  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`, and
-  `SHOW TRIGGERS` / `SHOW CREATE TRIGGER` and the routine listings report
-  that mode.
-- No change to the database file.
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`.
+- Stored procedures and triggers now run under the `sql_mode` they were
+  created with, not the caller's. One stored by 1.13.34 or older has no
+  recorded mode and runs under that version's default,
+  `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`, as it always has: a loose
+  `GROUP BY` in it keeps working after the upgrade. To move one to the new
+  default, recreate it from a session with that mode.
+- The database file: a procedure's and a trigger's catalog record gains its
+  sql_mode at the end. Records already stored are read as before; a new
+  record is still read by 1.13.34, which ignores the mode.
 
 ### Fixed
 
@@ -44,6 +47,28 @@ All notable changes to ElyraSQL are documented here. The format is based on
   and `IN` / `EXISTS` subqueries are read as MySQL reads them. Measured
   against MySQL 8.4.3 over about 300 queries, Laravel's grouped shapes
   included. The mode was accepted in `sql_mode` but not enforced.
+- **Stored procedures and triggers run under the `sql_mode` they were
+  created with**, as in MySQL, and the caller's mode comes back when the
+  body ends, after an error too. The mode is recorded at `CREATE PROCEDURE`
+  / `CREATE TRIGGER` in MySQL's spelling (upper case, MySQL's order:
+  `strict_trans_tables,only_full_group_by` is
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES`) and shown in `SHOW CREATE
+  PROCEDURE`, `SHOW CREATE TRIGGER`, `SHOW TRIGGERS` and
+  `information_schema.ROUTINES` / `TRIGGERS` (`SQL_MODE`); they showed the
+  server default. A body ran under the caller's mode, so a procedure
+  created for the loose mode failed when called from a default session.
+  A `BEFORE` trigger's `SET NEW.col = ...` is strict as the trigger's mode
+  is (`'abc'` into an INT is 0 outside strict mode; it was always 1366).
+- **`SET sql_mode = ...` in a procedure body** sets the session's mode for
+  the rest of the body (also `@@sql_mode`, `@@SESSION.sql_mode`, `SESSION
+  sql_mode`), unless a parameter or local variable has that name. It made
+  a local variable named `sql_mode`, and a later `@@sql_mode` in the body
+  was a syntax error.
+- **`@@name` in a procedure's `SET`, `DECLARE ... DEFAULT` or condition**
+  reads the session's variable; it read the server default (`SET @m =
+  @@sql_mode` gave the default mode whatever the session's was). A
+  parameter or local named like a variable (`sql_mode`) no longer replaces
+  the name after `@@`.
 - **`ANY_VALUE()`** is supported; it was 1235 `unknown function`.
 - **A grouped query's expression over a column the groups determine** has
   its value: `SELECT id, a + b FROM t GROUP BY id` gave NULL for `a + b`
