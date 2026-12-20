@@ -27,10 +27,169 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `GROUP BY` in it keeps working after the upgrade. To move one to the new
   default, recreate it from a session with that mode.
 - The database file: a procedure's and a trigger's catalog record gains its
-  sql_mode at the end, and a materialized view's under a key of its own. Records already stored are read as before; a new
-  record is still read by 1.13.34, which ignores the mode.
+  sql_mode at the end, and a materialized view's under a key of its own.
+  Records already stored are read as before; a new record is still read by
+  1.13.34, which ignores the mode.
 
 ### Fixed
+
+- **Security: an account with only INSERT could REPLACE and update rows**
+  (since 1.3.0). `REPLACE` deletes the row it replaces and `INSERT ... ON
+  DUPLICATE KEY UPDATE` updates the row it collides with, yet INSERT alone
+  let REPLACE run, and INSERT with SELECT let ON DUPLICATE KEY UPDATE run --
+  rewriting rows the account had no DELETE or UPDATE for. As in MySQL,
+  REPLACE (`... SELECT` too) now takes INSERT and DELETE, and ON DUPLICATE
+  KEY UPDATE takes INSERT and UPDATE, refused before any row is written
+  whether or not a row collides: 1142 naming what is missing (`DELETE`,
+  `UPDATE`, `INSERT`, or both). The target's write privileges are checked
+  before the tables a statement reads, as in MySQL (`REPLACE INTO t SELECT
+  ... FROM s` names DELETE on `t` first). `ON DUPLICATE KEY UPDATE c =
+  <literal>` no longer takes SELECT on the table; MySQL asks none for it.
+- **`CREATE USER a ..., b ...` created only `a`** and answered OK. Every
+  account named is created, each with its own password; the `IDENTIFIED`
+  clause of one no longer runs on into the next. An account named twice in
+  one `CREATE USER`/`CREATE ROLE`/`DROP USER`/`DROP ROLE` is MySQL's 1396,
+  and the statement changes nothing; `CREATE ROLE 'r'@'localhost', 'r'@'%'`
+  used to answer OK and keep only `'r'@'%'` (MySQL creates both; ElyraSQL
+  holds one account per name, so it is 1396). `IF NOT EXISTS` / `IF EXISTS`
+  raise MySQL's notes 3163 / 3162 for the accounts they pass over.
+- **Account statements with comments, a newline or a trailing `;`**: `SHOW
+  GRANTS;` on a read-only node (a replica or follower) was refused with
+  "user management requires ADMIN privilege"; `/* c */ CREATE USER ...` and
+  `GRANT\nSELECT ...` were syntax errors, and `SHOW /* c */ GRANTS` 1235.
+  They run as the plain statement, as in MySQL. The query log's credential
+  redaction recognises them the same way.
+- **A role granted to a connected account is no longer active at once.**
+  As in MySQL, a session's active roles are fixed when they are activated:
+  at login (every role granted then, as with `activate_all_roles_on_login=ON`)
+  or by `SET ROLE`. `SET ROLE ALL` and `ALL EXCEPT` activate the roles
+  granted at that moment. A role granted later counts only after `SET ROLE`
+  or a new login (`COM_CHANGE_USER` is one); `CURRENT_ROLE()` lists the same
+  roles. A role revoked while active gives nothing from the next statement
+  on, but is still listed. Privileges granted to or revoked from an active
+  role apply at once. `COM_RESET_CONNECTION` keeps the active roles, as in
+  MySQL; it used to activate every role again.
+- **Roles have a host**, as in MySQL. `CREATE ROLE 'r'@'localhost'` makes
+  `` `r`@`localhost` `` (hosts lower-cased, as MySQL stores them); `r` alone
+  is `` `r`@`%` ``. `GRANT`/`REVOKE` of a role, `SET ROLE`, `SET DEFAULT
+  ROLE`, `DROP ROLE`/`DROP USER`, privilege grants and `SHOW GRANTS FOR`
+  must name a role with its host. `CURRENT_ROLE()`, `SHOW GRANTS`, the
+  errors (1396, 3523, 3530, 1141) and `mysql.user` show it. Roles created
+  before this are `@'%'`. `GRANT 'r'@'h' TO u` used to read `h` as a second
+  role; an unknown role or grantee there is now 3523 (`Unknown authorization
+  ID`), not 1105.
+- **`GRANT ... TO 'u'@'host'` with a quoted host** was a syntax error ("invalid
+  GRANT/REVOKE object scope") for privilege grants. `'u'@'%'`, `` `u`@`h` ``
+  and `"u"@"h"` all work.
+- **`SHOW GRANTS` shows MySQL's account form and the roles granted**:
+  `` GRANT ... TO `u`@`%` `` (it was `TO 'u'`), and a line `` GRANT
+  `r1`@`%`,`r2`@`h` TO `u`@`%` `` for the roles. A table grant was shown as
+  `SELECT, INSERT, UPDATE, DELETE` whatever privileges it held; it shows them
+  exactly. `SHOW GRANTS FOR` an unknown account, or a role with the wrong
+  host, is 1141.
+- **`SHOW GRANTS` for another account takes global SELECT** (MySQL asks
+  SELECT on its `mysql` schema). Any account could list every account's
+  grants. An account still sees its own: `SHOW GRANTS`, `SHOW GRANTS FOR`
+  itself and `FOR CURRENT_USER`.
+- **`mysql.role_edges` and `mysql.default_roles`** are readable, with MySQL's
+  columns and hosts, by an account with global SELECT.
+- **Security: `mysql.user` and `mysql.db` were readable by any account**
+  (since 0.9.2). Never a password hash -- `authentication_string` has always
+  been empty -- but every account's name and coarse privileges. They now take
+  global SELECT, as in MySQL (1142 otherwise), however the query reaches
+  them: subquery, UNION, CTE, join, EXPLAIN, a prepared statement. A view an
+  administrator defines over them is read as its definer, as in MySQL.
+- **Refused privileges answer with MySQL's codes and text**:
+  - a table refused, 1142: `` INSERT command denied to user 'u'@'host' for
+    table 't' ``, naming the privileges MySQL names (`INSERT, DELETE` for
+    REPLACE, `DROP` for TRUNCATE, `DROP, ALTER` for RENAME, `INDEX`,
+    `CREATE VIEW`, ...);
+  - a column refused, 1143;
+  - `CREATE USER`, `DROP USER`, `ALTER USER`, `CREATE ROLE`, `DROP ROLE`,
+    `GRANT role`, `SET DEFAULT ROLE` for another account: 1227, naming
+    MySQL's privilege;
+  - `GRANT`/`REVOKE` on a table: 1142 naming what the caller lacks and GRANT;
+    on `db.*`, 1044; on `*.*`, 1045, as MySQL answers;
+  - `SET PASSWORD FOR` another account: 1044.
+
+  These were 1105 with ElyraSQL's own text. The host is the client's, as
+  `USER()` gives it (`127.0.0.1` where MySQL resolves `localhost`). A read-only
+  node, and a session with no account (the MCP server's), keep the old text.
+- A TIME plus or minus an interval (`TIME '10:00' + INTERVAL 1 HOUR`,
+  `DATE_ADD(t, INTERVAL 90 MINUTE)`, `TIMESTAMPADD(HOUR, 1, t)`) was NULL. A
+  time unit now gives a TIME (NULL with warning 1441 past ±838:59:59), and a
+  date unit a DATETIME on today's date, as in MySQL.
+- A single-unit interval value with a fraction is read as MySQL reads it:
+  `INTERVAL 1.5 DAY` is two days (it was one), a DOUBLE rounds to the
+  nearest even, and `INTERVAL 1.5 SECOND` / `'1.6' SECOND` keep their
+  fraction (it was dropped). The same holds for `ADDDATE(d, n)` and
+  `TIMESTAMPADD`; `TIMESTAMPADD(DAY, NULL, d)` and `ADDDATE(d, NULL)` are
+  NULL (they returned `d`). Text that is not a whole number warns 1292, and a
+  value MySQL cannot take (`'9223372036854775808' DAY`, `'1:2:3'
+  MINUTE_SECOND`) is NULL with warning 1441.
+- An interval's result has MySQL's type and fractional digits, and is sent
+  with exactly those digits: `DATE '2024-01-01' + INTERVAL 1000000
+  MICROSECOND` is `2024-01-01 00:00:01.000000` (a fraction was sent only
+  when not zero, always with six digits), `dt + INTERVAL 1.5 SECOND` has one
+  digit, and a column of NULLs keeps its TIME, DATE or DATETIME type.
+- A TIME read as a date (`EXTRACT(YEAR_MONTH FROM t)`, `YEAR(t)`, `DATE(t)`,
+  `TO_DAYS(t)`, `DATE_FORMAT(t, ...)`, `TIMESTAMPDIFF(DAY, t, dt)`) is today
+  at that time; it was 1970-01-01. "Today" is CURDATE()'s date: the
+  statement's, in the session time zone. A TIME compared with or combined
+  with a DATETIME was on UTC's date, read from the clock at each use, so
+  `SET time_zone = '+10:00'` put it on another day than `CURDATE()`.
+- `EXTRACT(MICROSECOND ...)` and `EXTRACT(WEEK ...)` were NULL; `EXTRACT`
+  of a negative TIME's hour, minute, second or microsecond is negative.
+  `MICROSECOND()` and `TO_SECONDS()` were unknown functions.
+- `WEEK(d)` and `WEEK(d, mode)` with an even mode, and `YEARWEEK(d)`, were
+  one week off where the year starts late in the week (`WEEK('2024-01-01')`
+  is 0, not 1).
+- `TO_DAYS` of a date in January or February of year 0 was one less than
+  MySQL's.
+- `TIMESTAMPADD` and `TIMESTAMPDIFF` over a table failed with 1054
+  (`unknown column: SECOND`). MySQL's `SQL_TSI_DAY`-style unit names work,
+  and any other unit is 1064; it was NULL.
+- A text query planned once for its shape named a column holding a temporal
+  literal with its placeholders: `SELECT DATE '2024-01-01' + INTERVAL 1 DAY`
+  was named `DATE '2024-01-01' + INTERVAL ?1 DAY`. A prepared statement's
+  names show `?`, as in MySQL, and an alias the query wrote keeps its text
+  (`` SELECT 7 AS `x ?1` `` is named `x ?1`).
+- **A `TEXT` holds 65,535 bytes**, as in MySQL. A longer value is 1406 in
+  strict mode and cut at a character boundary with warning 1265 outside it
+  or with `IGNORE`; trailing spaces are cut with note 1265 in any mode. It
+  was stored whole. A `text` column of a table created before this release
+  is left unlimited, as ElyraSQL declared spatial columns, ENUM/SET (before
+  1.13.34) and some `CREATE TABLE ... SELECT` columns `text` too, and a
+  geometry's WKT can be longer: those tables keep working as they did. A
+  TEXT added to such a table, or one a column is modified to, has the
+  limit. A table without stored declarations (from before ElyraSQL stored
+  them, or from `CREATE TABLE ... SELECT` before this release) has no
+  length limits at all, as before: `ALTER ... MODIFY c TEXT` there neither
+  cuts nor refuses its rows. `SHOW CREATE TABLE` shows such an unlimited
+  `text` as `LONGTEXT`, so a dump restores its long rows; `SHOW COLUMNS`
+  and `information_schema` still say `text`.
+- **`TEXT(n)` is accepted** and is the smallest TEXT type that holds `n`
+  characters, four bytes each in utf8mb4 (one with `CHARACTER SET latin1`):
+  `TEXT(63)` is a `TINYTEXT`, `TEXT(64)` a `TEXT`, `TEXT(16384)` a
+  `MEDIUMTEXT`, as in MySQL. It was a syntax error.
+- **Spatial columns are declared as MySQL declares them**: `SHOW COLUMNS`,
+  `information_schema.columns` and `SHOW CREATE TABLE` say `point`,
+  `geometry`, `polygon`, `linestring`, `multipoint`, `multilinestring`,
+  `multipolygon` and `geomcollection`, with NULL length, octet length,
+  character set and collation. They said `text`, with a length of 65,535.
+  `GEOMCOLLECTION` is accepted as the name of `GEOMETRYCOLLECTION`; it was
+  1235.
+- **`CREATE TABLE ... SELECT` keeps the declarations of the columns it
+  copies**: a column taken as it is from a table (named, or through `*`,
+  joins too) is declared as that column is -- `varchar(5)`, `longtext`,
+  `int`, `datetime(3)`, `point`, `enum('x','yy')` -- and holds what it
+  holds, as in MySQL. Every such column was `text`, `bigint`, `datetime`
+  or `blob`, with no limit. An expression, and a column of a view, a
+  derived table or a `UNION`, is declared by its storage type, as before.
+  The rows are copied as they are: a value an earlier release stored past
+  its column's declaration is not cut or refused. A DATETIME of a table
+  without declarations leaves the copy without declarations, so its
+  fraction is kept.
 
 - **`sql_mode` `ONLY_FULL_GROUP_BY` is enforced**, with MySQL's errors and
   texts: 1055 for the select list, `ORDER BY` and a window's `PARTITION BY`

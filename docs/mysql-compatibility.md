@@ -248,7 +248,7 @@ gaps:
   changes the roles that count on the session, `SET DEFAULT ROLE NONE | ALL |
   r1, r2 TO u` (an account's own, or anyone's with `ADMIN`) sets what `SET ROLE
   DEFAULT` activates, and `CURRENT_ROLE()` answers as MySQL does
-  (`` `r1`@`%`,`r2`@`%` ``, sorted, or `NONE`), the session's roles in a view
+  (`` `r1`@`%`,`r2`@`localhost` ``, sorted, or `NONE`), the session's roles in a view
   or column `DEFAULT` too. A procedure or trigger runs as its definer
   `root@%`, who has no roles: there `CURRENT_ROLE()` is `NONE` and `SET ROLE`
   lasts for the body alone, as MySQL treats a definer's roles (MySQL's
@@ -256,12 +256,30 @@ gaps:
   a read-only transaction (1792), as `GRANT` is. A role not granted is 3530
   (`` `r`@`%` is not granted to `u`@`%` ``), `SET DEFAULT ROLE ALL TO` an
   unknown account 3523, and another account's default roles without `ADMIN`
-  1227. A revoked role gives nothing from the next statement on. Differences:
-  roles have no host (every one is `@'%'`); a role granted while an account
-  is connected counts at once on a session that has not run `SET ROLE` (MySQL
-  waits for the next login or `SET ROLE ALL`), and `CURRENT_ROLE()` there
-  lists the roles granted now; refused privileges are 1105 with ElyraSQL's
-  text, not 1142.
+  1227. A session's active roles are fixed when activated, at login or by
+  `SET ROLE` (`ALL` is the roles granted then): a role granted later counts
+  after the next `SET ROLE` or login, one revoked gives nothing from the next
+  statement on but is still listed by `CURRENT_ROLE()`, and
+  `COM_RESET_CONNECTION` keeps them, all as in MySQL. Roles have hosts
+  (`CREATE ROLE 'r'@'localhost'`, `%` by default, lower-cased), shown by
+  `CURRENT_ROLE()`, `SHOW GRANTS`, `mysql.user`, `mysql.role_edges`,
+  `mysql.default_roles` and the errors. Differences: ElyraSQL holds one
+  account per name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist
+  (1396, `CREATE ROLE 'r'@'localhost', 'r'@'%'` included), and a user (not
+  a role) matches any host;
+  `information_schema.applicable_roles` / `enabled_roles` do not exist;
+  `mandatory_roles` is not supported.
+- Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
+  statements), 1044 and 1045 (`GRANT` on `db.*` and `*.*`), with MySQL's
+  text. The host in 1142/1143 is `USER()`'s, `127.0.0.1` for a loopback client
+  where MySQL (without `skip_name_resolve`) says `localhost`. Still ElyraSQL's
+  own 1105: `UPDATE ... WHERE` without SELECT (1142 for the table where MySQL
+  gives 1143 for the column; so is an `ON DUPLICATE KEY UPDATE` that reads
+  the row), a multi-table `UPDATE`/`DELETE` by an account with only table
+  grants (refused: it takes the global privilege), stored routines, triggers, `LOCK TABLES`,
+  `LOAD DATA`, `BACKUP`, `FLUSH`, and every refusal on a read-only node.
+  MySQL refuses a prepared statement over a table it may not read at
+  `PREPARE`; ElyraSQL at `EXECUTE`.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an
   atomic table recluster), **`ADD FOREIGN KEY`** and **`ADD CHECK`**. In strict
@@ -438,7 +456,7 @@ gaps:
   metadata, also through views, joins, derived tables and `MIN`/`MAX`; so do
   `CAST(x AS DATETIME(n))` and `TIME '10:30:00.25'`-style literals. Not yet:
   another expression over such a column (`CONCAT(b, '')`, `CAST(b AS
-  CHAR)`, `b + INTERVAL 1 DAY`, `IFNULL(b, …)`) or `NOW(3)` sends six digits
+  CHAR)`, `IFNULL(b, …)`) or `NOW(3)` sends six digits
   when there is a fraction (the value is right); and a plain `TIME` column
   in a table created before 1.13.15 keeps a fraction written to it, since
   its declaration cannot tell `TIME` from `TIME(n)`. A `TIMESTAMP` column is
@@ -470,9 +488,9 @@ gaps:
   (`ADDTIME('01:00:00', '1') + 0`) is the number its text starts with, where
   MySQL reads the time (10001); `TIMESTAMP(x, t)` of a date with a zero part
   (`'2024-00-00'`) is NULL, where MySQL computes one, and so is `TIMEDIFF`
-  of two such datetimes (`'0000-00-00 01:00:00'`); and a TIME as
-  `TIMESTAMP`'s first argument takes today's date in UTC rather than in the
-  session's time zone.
+  of two such datetimes (`'0000-00-00 01:00:00'`). A TIME as `TIMESTAMP`'s
+  first argument takes the statement's date in the session time zone, as
+  `CURDATE()` does (since Unreleased; it was UTC's).
 - **Dates and times are described as binary** (since 1.13.17): every DATE,
   DATETIME, TIMESTAMP and TIME column and expression is sent with the BINARY
   flag and the binary charset, as MySQL sends it, except `COALESCE`,
@@ -688,12 +706,30 @@ gaps:
   MINUTE_SECOND` is five seconds), a microsecond part scaled to six digits
   (`'1.5' SECOND_MICROSECOND` is 1.5 s); too many numbers is NULL. A unit
   MySQL does not have (`CENTURY`) is now 1064, and `INTERVAL NULL DAY` is
-  NULL. Not yet: MySQL's warning 1441 with such a NULL; a `TIME` operand
-  (`TIME '10:00' + INTERVAL ...`) is NULL for every unit, where MySQL gives a
-  TIME or a DATETIME; `EXTRACT(YEAR_MONTH FROM` a TIME`)` reads the TIME as
-  1970-01-01 where MySQL takes today's date, as `EXTRACT(YEAR ...)` does; a
-  single-unit value with a fraction is cut (`INTERVAL 1.6 DAY` is one day,
-  MySQL's two; `INTERVAL 1.6 SECOND` drops the .6).
+  NULL; a value MySQL cannot read is NULL with warning 1441.
+- **Intervals on a TIME, and interval values** (since Unreleased): a TIME
+  moved by a time unit (`HOUR` ... `MICROSECOND`, `HOUR_MINUTE`, ...) is a
+  TIME, NULL with warning 1441 past ±838:59:59; by a date unit (`DAY`,
+  `MONTH`, `DAY_HOUR`, ...) it is a DATETIME, today at that time. This holds
+  for `+`/`-`, `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` and
+  `TIMESTAMPADD`. A single unit reads its value as MySQL does: `SECOND` keeps
+  a fraction (`1.5 SECOND`, `'1.6' SECOND`, `1.5e0 SECOND`), every other unit
+  rounds a DECIMAL half away from zero (`1.5 DAY` is two days) and a DOUBLE
+  to the nearest even, and reads text by its leading digits with warning
+  1292. `ADDDATE(d, n)` and `TIMESTAMPADD` read `n` the same way, and a NULL
+  `n` is NULL. The result has MySQL's type and fractional digits and is sent
+  with exactly those (`DATE '2024-01-01' + INTERVAL 1000000 MICROSECOND` is
+  `2024-01-01 00:00:01.000000`, a `DATETIME(6)`; `+ INTERVAL 1.5 SECOND` has
+  one digit). A TIME read as a date (`EXTRACT(YEAR_MONTH ...)`, `YEAR()`,
+  `DATE()`, `TO_DAYS()`, `DATE_FORMAT()`, `TIMESTAMPDIFF()`, ...) is today at
+  that time; it was 1970-01-01. Today is `CURDATE()`'s date: the
+  statement's, in the session time zone. `TIMESTAMPADD`/`TIMESTAMPDIFF` over a table
+  work (the unit was read as a column, 1054), take MySQL's `SQL_TSI_` unit
+  names, and refuse any other unit with 1064. Not yet: an interval on text
+  (`'2024-01-01' + INTERVAL 1 DAY`) is typed DATE or DATETIME, where MySQL
+  types it as text (the text sent is the same); a hex literal as an interval value (`INTERVAL
+  0x10 DAY`) is 0; MySQL wraps a TIME plus a huge interval (`INTERVAL
+  9223372036854775807 SECOND`) where this is NULL with warning 1441.
 - **`YEAR` columns** work as in MySQL (since 1.13.16): a number 1-69 is
   2001-2069 and 70-99 1970-1999, `0` is 0000 but `'0'` and `'00'` are 2000, a
   fraction rounds (`'1999.5'` is 2000), a date gives its year; 1900, 2156 and
@@ -734,10 +770,42 @@ gaps:
   1265, or note 1265 for spaces cut off a `VARCHAR` or a TEXT (none for a
   `CHAR`). Not yet: a `CHAR` keeps
   trailing spaces that fit (`'ab '` in a `CHAR(3)` reads back `'ab '`, where
-  MySQL strips them); a plain `TEXT` is not limited to 65,535 bytes, since
-  ElyraSQL declares spatial columns (stored as WKT) as one; and a BLOB
-  column from before 1.13.34, declared as plain `blob` whatever its size,
-  has no limit.
+  MySQL strips them); a BLOB column from before 1.13.34, declared as plain
+  `blob` whatever its size, has no limit; and a `text` column from a table
+  created before the TEXT limit has none either (see below).
+- **A `TEXT` holds 65,535 bytes** (unreleased), by the rules above: 1406 in
+  strict mode, cut at a character boundary with warning 1265 outside it.
+  `TEXT(n)` is the smallest TEXT type that holds `n` characters -- four bytes
+  each in utf8mb4, one with `CHARACTER SET latin1` or `ascii` -- so
+  `TEXT(63)` is a `TINYTEXT` and `TEXT(64)` a `TEXT`. A `text` column of a
+  table created before this release keeps holding values of any length:
+  ElyraSQL declared spatial columns, ENUM and SET (before 1.13.34) and some
+  `CREATE TABLE ... SELECT` columns `text` as well, and a geometry's WKT can
+  be longer than a TEXT holds. Such a column is still `text` in `SHOW
+  COLUMNS` and `information_schema`, but `LONGTEXT` in `SHOW CREATE TABLE`,
+  so a dump (mysqldump too) restores its long rows. `ALTER TABLE ... MODIFY
+  c TEXT` gives it the limit. A table without stored declarations (from
+  before ElyraSQL stored them, or from `CREATE TABLE ... SELECT` before this
+  release) has no length limit on any column, and `MODIFY c TEXT` there
+  leaves its rows as they are. Not yet: `TEXT(n)`
+  past 4294967295 is 1064, where MySQL gives 1439; `TEXT(n) CHARACTER SET
+  binary` is a TEXT type, where MySQL makes it a BLOB type.
+- **Spatial columns** (unreleased) are stored as WKT text but declared as
+  MySQL declares them: `point`, `geometry`, `linestring`, `polygon`,
+  `multipoint`, `multilinestring`, `multipolygon`, and `geomcollection` for
+  `GEOMETRYCOLLECTION` and `GEOMCOLLECTION`, with no length or character set.
+  A spatial column of a table created before is still shown as `text`.
+- **`CREATE TABLE ... SELECT` column types** (unreleased): a column taken
+  as it is from a stored table, named or through `*`, keeps that column's
+  declaration and its limits (`varchar(5)`, `longtext`, `int`,
+  `datetime(3)`, `point`, `enum(...)`), as in MySQL. Rows are copied as
+  they are, a value an earlier release stored past its declaration too.
+  Not yet: an expression
+  (`CONCAT(a, 'x')`, `1 + 1`), a column of a view, a derived table or a
+  `UNION` is declared by its storage type (`text`, `bigint`), where MySQL
+  gives `varchar(6)`, `int`; the new columns are all nullable without a
+  default (MySQL keeps `NOT NULL` and the default of a copied column); and
+  a copied ENUM or SET column does not check membership.
 - **`information_schema.columns`** has MySQL's 22 columns in MySQL's order
   (since 1.13.34), `CHARACTER_OCTET_LENGTH` among them: four bytes a
   character for `CHAR`, `VARCHAR`, `ENUM` and `SET` (every character column

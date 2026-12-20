@@ -231,9 +231,9 @@ pub enum Error {
 
     /// `CREATE USER|ROLE` of an account that exists, or `DROP USER|ROLE` of
     /// one that does not, without `IF [NOT] EXISTS`. MySQL 1396
-    /// (`ER_CANNOT_USER`), its text: `(operation, account name)`.
-    #[error("Operation {0} failed for '{1}'@'%'")]
-    AccountOperation(&'static str, String),
+    /// (`ER_CANNOT_USER`), its text: `(operation, account name, host)`.
+    #[error("Operation {0} failed for '{1}'@'{2}'")]
+    AccountOperation(&'static str, String, String),
 
     /// `SET ROLE` or `SET DEFAULT ROLE` naming a role the account was not
     /// granted (or no role at all). MySQL 3530 (`ER_ROLE_NOT_GRANTED`), its
@@ -241,10 +241,45 @@ pub enum Error {
     #[error("`{0}`@`{1}` is not granted to `{2}`@`%`")]
     RoleNotGranted(String, String, String),
 
-    /// `SET DEFAULT ROLE ALL TO` an account that does not exist. MySQL 3523
-    /// (`ER_UNKNOWN_AUTHID`), its text.
-    #[error("Unknown authorization ID `{0}`@`%`")]
-    UnknownAuthId(String),
+    /// A role or account that does not exist, as `GRANT r TO u`, `REVOKE r
+    /// FROM u` and `SET DEFAULT ROLE ALL TO u` name it. MySQL 3523
+    /// (`ER_UNKNOWN_AUTHID`), its text: `(name, host)`.
+    #[error("Unknown authorization ID `{0}`@`{1}`")]
+    UnknownAuthId(String, String),
+
+    /// `SHOW GRANTS FOR` an account that does not exist -- a role named
+    /// with another host than its own among them. MySQL 1141
+    /// (`ER_NONEXISTING_GRANT`), its text: `(name, host)`.
+    #[error("There is no such grant defined for user '{0}' on host '{1}'")]
+    NoSuchGrant(String, String),
+
+    /// A statement refused a table privilege. MySQL 1142
+    /// (`ER_TABLEACCESS_DENIED_ERROR`), its text: `(privileges, user, the
+    /// client's host, table)`, as `INSERT, DELETE command denied to user
+    /// 'u'@'localhost' for table 't'`. Boxed, so that no `Result` grows.
+    #[error("{} command denied to user '{}'@'{}' for table '{}'", .0[0], .0[1], .0[2], .0[3])]
+    TableAccessDenied(Box<[String; 4]>),
+
+    /// A statement refused a column privilege. MySQL 1143
+    /// (`ER_COLUMNACCESS_DENIED_ERROR`), its text: `(privilege, user, the
+    /// client's host, column, table)`.
+    #[error(
+        "{} command denied to user '{}'@'{}' for column '{}' in table '{}'",
+        .0[0], .0[1], .0[2], .0[3], .0[4]
+    )]
+    ColumnAccessDenied(Box<[String; 5]>),
+
+    /// A statement refused a database privilege, such as `GRANT ... ON db.*`
+    /// or `SET PASSWORD FOR` another account (database `mysql`). MySQL 1044
+    /// (`ER_DBACCESS_DENIED_ERROR`), its text: `(user, account host, database)`.
+    #[error("Access denied for user '{0}'@'{1}' to database '{2}'")]
+    DbAccessDenied(String, String, String),
+
+    /// `GRANT` / `REVOKE ... ON *.*` without the privileges it gives: MySQL
+    /// answers 1045 (`ER_ACCESS_DENIED_ERROR`) there, its text: `(user,
+    /// account host)`.
+    #[error("Access denied for user '{0}'@'{1}' (using password: YES)")]
+    AccessDeniedGlobalGrant(String, String),
 
     /// A statement that needs a privilege the account lacks, such as `SET
     /// DEFAULT ROLE` for another account without CREATE USER. MySQL 1227
@@ -581,7 +616,12 @@ impl Error {
             Error::RoutineMissing(..) => 1305, // ER_SP_DOES_NOT_EXIST
             Error::AccountOperation(..) => 1396, // ER_CANNOT_USER
             Error::RoleNotGranted(..) => 3530, // ER_ROLE_NOT_GRANTED
-            Error::UnknownAuthId(_) => 3523, // ER_UNKNOWN_AUTHID
+            Error::UnknownAuthId(..) => 3523, // ER_UNKNOWN_AUTHID
+            Error::NoSuchGrant(..) => 1141, // ER_NONEXISTING_GRANT
+            Error::TableAccessDenied(..) => 1142, // ER_TABLEACCESS_DENIED_ERROR
+            Error::ColumnAccessDenied(..) => 1143, // ER_COLUMNACCESS_DENIED_ERROR
+            Error::DbAccessDenied(..) => 1044, // ER_DBACCESS_DENIED_ERROR
+            Error::AccessDeniedGlobalGrant(..) => 1045, // ER_ACCESS_DENIED_ERROR
             Error::SpecificAccessDenied(_) => 1227, // ER_SPECIFIC_ACCESS_DENIED_ERROR
             Error::ViewRights(_) => 1356, // ER_VIEW_INVALID
             Error::TriggerMissing => 1360, // ER_TRG_DOES_NOT_EXIST
@@ -649,8 +689,12 @@ impl Error {
             Error::CantGroupOn(_) => b"42000",
             Error::NotInGroupBy(..) | Error::NonAggregatedColumn(..) => b"42000",
             Error::CollationCharset(_) => b"42000",
+            Error::AccessDeniedGlobalGrant(..) => b"28000",
             Error::MaxPreparedStmts(_)
             | Error::SpecificAccessDenied(_)
+            | Error::TableAccessDenied(..)
+            | Error::ColumnAccessDenied(..)
+            | Error::DbAccessDenied(..)
             | Error::EmptyQuery
             | Error::JsonKey(_)
             | Error::MultiplePrimaryKey

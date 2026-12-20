@@ -18,7 +18,7 @@
 //! with [`blocking`].
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use elyra_core::{Error, Result};
@@ -83,6 +83,10 @@ pub struct Diagnostics {
     /// The last statement read the area (`SHOW WARNINGS`): its own OK or EOF
     /// packet counts no warnings, as MySQL's does not.
     read: AtomicBool,
+    /// The start of the running statement's date in the session time zone,
+    /// in microseconds, or `i64::MIN` before one is set: the date MySQL
+    /// puts a TIME on (see [`today`]).
+    today: AtomicI64,
 }
 
 impl Default for Diagnostics {
@@ -99,6 +103,7 @@ impl Default for Diagnostics {
             strict_write: AtomicBool::new(false),
             division_by_zero: AtomicBool::new(false),
             read: AtomicBool::new(false),
+            today: AtomicI64::new(i64::MIN),
         }
     }
 }
@@ -112,6 +117,7 @@ impl Diagnostics {
     /// statement is a diagnostic one, which reads it.
     pub fn begin(&self, diagnostic: bool) {
         self.strict_write.store(false, Ordering::Relaxed);
+        self.today.store(i64::MIN, Ordering::Relaxed);
         self.read.store(diagnostic, Ordering::Relaxed);
         if diagnostic {
             return;
@@ -227,6 +233,14 @@ impl Diagnostics {
         self.sql_notes.store(on, Ordering::Relaxed);
     }
 
+    /// The statement's instant in the session time zone (`local_micros`,
+    /// the instant NOW() is frozen to): its date is the one a TIME is on.
+    pub fn set_today(&self, local_micros: i64) {
+        const DAY: i64 = 86_400_000_000;
+        self.today
+            .store(local_micros.div_euclid(DAY) * DAY, Ordering::Relaxed);
+    }
+
     pub fn set_division_by_zero(&self, on: bool) {
         self.division_by_zero.store(on, Ordering::Relaxed);
     }
@@ -285,6 +299,13 @@ where
 {
     let diagnostics = current();
     tokio::task::spawn_blocking(move || blocking(diagnostics, work))
+}
+
+/// The start of the running statement's date in the session time zone, if
+/// a statement has set it.
+pub fn today() -> Option<i64> {
+    with_current(|diagnostics| diagnostics.today.load(Ordering::Relaxed))
+        .filter(|&today| today != i64::MIN)
 }
 
 /// Raise a condition in the current area; without one (an internal

@@ -142,23 +142,45 @@ Notes and current limitations:
   stale privileges.
 - Enforcement is deny-safe: a write/DDL statement whose target table can't be
   determined (e.g. a multi-table `UPDATE`) requires the **global** privilege.
-  `SHOW GRANTS` lists the global grant and each table grant.
-- The host part of `'user'@'host'` is accepted but ignored (accounts are
-  host-independent).
+  `SHOW GRANTS` lists the global grant, each table grant and the roles
+  granted. An account sees its own grants; another account's take global
+  `SELECT` (or `ADMIN`), and so do the `mysql` grant tables: `mysql.user`,
+  `mysql.db`, `mysql.role_edges` and `mysql.default_roles` (1142 otherwise,
+  as in MySQL; before this release any account could read `mysql.user` and
+  `mysql.db` -- names and privileges, never a password hash, which
+  `authentication_string` has never held).
+- `REPLACE` takes `INSERT` and `DELETE`, and `INSERT ... ON DUPLICATE KEY
+  UPDATE` takes `INSERT` and `UPDATE` on the table, as in MySQL, checked
+  before any row is written (from 1.3.0 to 1.13.34, `INSERT` alone let both
+  rewrite existing rows). An `ON DUPLICATE KEY UPDATE` that reads the row
+  (`c = c + 1`, `VALUES(c)`) also takes `SELECT`.
+- A refused privilege is MySQL's error: 1142 for a table, 1143 for a column,
+  1227 for the account statements, 1044 / 1045 for `GRANT` on a database /
+  globally, with MySQL's text.
+- The host part of `'user'@'host'` is accepted but ignored for users
+  (accounts are host-independent: any host names them). A role has the host
+  it was created with (`CREATE ROLE 'r'@'localhost'`; `%` by default), and a
+  statement must name it with that host. ElyraSQL holds one account per
+  name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist.
 - Passwords are stored only as `SHA1(SHA1(password))`.
 - A privilege change takes effect on the account's **next statement**, on every
   connection -- replicas included -- for `SELECT`, `INSERT`, `UPDATE`,
-  `DELETE`, table and column grants and roles. The tier the account itself
+  `DELETE`, table and column grants, privileges granted to or revoked from
+  an active role, and a role revoked. A role *granted* to a connected
+  account is not active on that connection until `SET ROLE` or a new login,
+  as in MySQL. The tier the account itself
   had when it logged in (its own `ADMIN`, for instance) holds for that
   connection until it reconnects, as MySQL keeps global privileges for a
   connected client.
 - A user granted a role holds the role's privileges as their own -- in every
   statement (`CREATE PROCEDURE`, `RENAME TABLE`, `GRANT`, `BACKUP` included),
   for the connection slot reserved for administrators, and for `COM_DEBUG`.
-  Every granted role is active at login (`activate_all_roles_on_login` is
-  `ON`); `SET ROLE` narrows that for the session -- `SET ROLE NONE` leaves the
-  account's own privileges alone -- and `SET DEFAULT ROLE` sets what `SET ROLE
-  DEFAULT` activates. An account sets its own default roles; another's takes
+  Every role granted at login is active (`activate_all_roles_on_login` is
+  `ON`); `SET ROLE` changes that for the session -- `SET ROLE NONE` leaves the
+  account's own privileges alone, `SET ROLE ALL` activates the roles granted
+  now -- and `SET DEFAULT ROLE` sets what `SET ROLE DEFAULT` activates.
+  `COM_RESET_CONNECTION` keeps the active roles; `COM_CHANGE_USER` is a new
+  login. An account sets its own default roles; another's takes
   `ADMIN`.
 - On a replica or a cluster follower every connection is capped at **read**,
   and no grant -- the account's own or a role's -- lifts it past that.
