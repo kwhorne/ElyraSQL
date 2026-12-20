@@ -3809,6 +3809,16 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "password_expired",
         ]),
         "mysql.db" => text_columns(&["Host", "Db", "User", "Select_priv", "Insert_priv"]),
+        "mysql.role_edges" => text_columns(&[
+            "FROM_HOST",
+            "FROM_USER",
+            "TO_HOST",
+            "TO_USER",
+            "WITH_ADMIN_OPTION",
+        ]),
+        "mysql.default_roles" => {
+            text_columns(&["HOST", "USER", "DEFAULT_ROLE_HOST", "DEFAULT_ROLE_USER"])
+        }
         "engines" => text_columns(&[
             "ENGINE",
             "SUPPORT",
@@ -4391,8 +4401,15 @@ async fn information_schema(
                     let y = |on: bool| Value::Text(if on { "Y" } else { "N" }.into());
                     let write = tier >= elyra_core::Privilege::Write;
                     let admin = tier >= elyra_core::Privilege::Admin;
+                    // A role has its own host and, as in MySQL, is a locked
+                    // account; a user is host-independent: `%`.
+                    let role_host = db
+                        .get(elyra_core::users::role_flag_key(&name))
+                        .await?
+                        .map(|v| elyra_core::users::decode_role_host(&v));
+                    let locked = role_host.is_some();
                     rows.push(vec![
-                        Value::Text("%".into()),
+                        Value::Text(role_host.unwrap_or_else(|| "%".into())),
                         Value::Text(name),
                         y(true),
                         y(write),
@@ -4403,7 +4420,7 @@ async fn information_schema(
                         y(admin),
                         Value::Text("mysql_native_password".into()),
                         Value::Text(String::new()),
-                        y(false),
+                        y(locked),
                         y(false),
                     ]);
                 }
@@ -4417,6 +4434,62 @@ async fn information_schema(
         "mysql.db" => {
             // No per-database grant table; report an empty, shaped result.
             Ok((schema, Vec::new()))
+        }
+        // Who holds which role (role_edges: the role FROM, the grantee TO)
+        // and which of them are default roles, with hosts, as MySQL's
+        // tables give them. A membership in a role since dropped is none.
+        "mysql.role_edges" | "mysql.default_roles" => {
+            let edges = view == "mysql.role_edges";
+            let prefix: &[u8] = if edges {
+                b"sys::rolemember::"
+            } else {
+                b"sys::defaultrole::"
+            };
+            let mut rows = Vec::new();
+            let mut after: Option<Vec<u8>> = None;
+            loop {
+                let batch = db.scan_batch(prefix.to_vec(), after.clone(), 512).await?;
+                for (k, _) in &batch {
+                    let rest = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
+                    let Some((user, role)) = rest.split_once("::") else {
+                        continue;
+                    };
+                    let role_host = match db.get(elyra_core::users::role_flag_key(role)).await? {
+                        Some(v) => elyra_core::users::decode_role_host(&v),
+                        None => continue,
+                    };
+                    if db.get(elyra_core::users::user_key(role)).await?.is_none()
+                        || db.get(elyra_core::users::user_key(user)).await?.is_none()
+                    {
+                        continue;
+                    }
+                    let user_host = db
+                        .get(elyra_core::users::role_flag_key(user))
+                        .await?
+                        .map_or_else(|| "%".into(), |v| elyra_core::users::decode_role_host(&v));
+                    rows.push(if edges {
+                        vec![
+                            Value::Text(role_host),
+                            Value::Text(role.to_string()),
+                            Value::Text(user_host),
+                            Value::Text(user.to_string()),
+                            Value::Text("N".into()),
+                        ]
+                    } else {
+                        vec![
+                            Value::Text(user_host),
+                            Value::Text(user.to_string()),
+                            Value::Text(role_host),
+                            Value::Text(role.to_string()),
+                        ]
+                    });
+                }
+                after = batch.last().map(|(k, _)| k.clone());
+                if batch.len() < 512 {
+                    break;
+                }
+            }
+            Ok((schema, rows))
         }
         "engines" => {
             let rows = vec![vec![
@@ -23941,7 +24014,11 @@ fn virtual_relation_name(name: &ObjectName) -> Option<String> {
 }
 
 fn virtual_relation_supported(name: &str) -> bool {
-    INFORMATION_SCHEMA_VIEWS.contains(&name) || matches!(name, "mysql.user" | "mysql.db")
+    INFORMATION_SCHEMA_VIEWS.contains(&name)
+        || matches!(
+            name,
+            "mysql.user" | "mysql.db" | "mysql.role_edges" | "mysql.default_roles"
+        )
 }
 
 fn collect_expr_subqueries(expr: &Expr) -> Vec<SqlQuery> {

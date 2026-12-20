@@ -214,19 +214,22 @@ struct RoleMemo {
     roles: std::sync::Arc<str>,
 }
 
-/// The roles active on a session (`SET ROLE`), out of those granted to its
-/// account. A role granted or revoked later is read fresh, so revoking one
-/// takes its privileges away from the next statement.
+/// The roles active on a session, as MySQL keeps them: fixed when they are
+/// activated -- at login, every role granted then
+/// (`activate_all_roles_on_login=ON`), or by `SET ROLE` -- and counted only
+/// as far as they are still granted. A role granted later is not active on
+/// the session until `SET ROLE` or a new login; one revoked since gives
+/// nothing from the next statement on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoleSelection {
-    /// Every granted role: the state at login, and after `SET ROLE ALL`.
+    /// Every role granted to the account, read fresh: a session that runs as
+    /// an account without having logged in as it (the embedded API, the
+    /// engine's own tests). A server connection activates its roles at login
+    /// ([`Session::activate_login_roles`]).
     All,
-    /// Every granted role but these (`SET ROLE ALL EXCEPT ...`).
-    AllExcept(Vec<String>),
-    /// These roles, as far as they are still granted (`SET ROLE r1, r2`,
-    /// `SET ROLE NONE`, `SET ROLE DEFAULT`). `CURRENT_ROLE()` lists them
-    /// even after one is revoked, as MySQL does.
-    Only(Vec<String>),
+    /// These roles, as `(name, host)`, as far as they are still granted.
+    /// `CURRENT_ROLE()` lists them even after one is revoked, as MySQL does.
+    Only(Vec<(String, String)>),
 }
 
 /// The sql_mode a session starts with, and `@@GLOBAL.sql_mode`: MySQL
@@ -978,11 +981,46 @@ impl Session {
     /// authenticated.
     pub fn set_identity(&self, identity: crate::sessfn::Identity) {
         *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = identity;
-        // A new login starts with every granted role active.
+        // A new login: its roles are activated by `activate_login_roles`.
         *self
             .role_selection
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Activate, for the account this session logged in as, every role
+    /// granted to it now, as MySQL does at login with
+    /// `activate_all_roles_on_login=ON`. A role granted later is not active
+    /// here until `SET ROLE` activates it. The server calls this once the
+    /// client has authenticated (`set_identity`), and on `COM_CHANGE_USER`.
+    ///
+    /// If the roles cannot be read, none is active: a session never holds
+    /// more than it was granted.
+    pub async fn activate_login_roles(&self) {
+        let user = self.identity().user;
+        let roles = match crate::users::granted_role_ids(self, &user).await {
+            Ok(roles) => roles,
+            Err(error) => {
+                tracing::warn!(user, %error, "could not read the roles to activate at login");
+                Vec::new()
+            }
+        };
+        self.set_role_selection(&user, RoleSelection::Only(roles));
+    }
+
+    /// Take over `old`'s active roles: `COM_RESET_CONNECTION` keeps them in
+    /// MySQL, as the account and its login do not change.
+    pub fn inherit_roles(&self, old: &Session) {
+        let selection = old
+            .role_selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        *self
+            .role_selection
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = selection;
         *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 

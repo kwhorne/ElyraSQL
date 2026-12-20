@@ -73,8 +73,33 @@ pub fn default_role_key(user: &str, role: &str) -> Vec<u8> {
 }
 
 /// Marker key prefix distinguishing a principal that is a role (vs a login user).
+/// Its value is the role's host ([`encode_role_host`]).
 pub fn role_flag_key(role: &str) -> Vec<u8> {
     format!("sys::role::{role}").into_bytes()
+}
+
+/// The value of a role's marker: its host part, as MySQL's `'r'@'host'`.
+/// `%` -- the default, and every role stored before roles had hosts -- is
+/// the single byte `1` they were stored with; any other host is `@` and the
+/// host. A host is lower-cased first: MySQL stores `'r'@'LocalHost'` as
+/// `localhost`.
+pub fn encode_role_host(host: &str) -> Vec<u8> {
+    let host = host.to_lowercase();
+    if host == "%" {
+        return vec![1];
+    }
+    let mut v = Vec::with_capacity(host.len() + 1);
+    v.push(b'@');
+    v.extend_from_slice(host.as_bytes());
+    v
+}
+
+/// The host a role's marker holds ([`encode_role_host`]).
+pub fn decode_role_host(bytes: &[u8]) -> String {
+    match bytes.split_first() {
+        Some((b'@', host)) => String::from_utf8_lossy(host).into_owned(),
+        _ => "%".into(),
+    }
 }
 
 /// Storage key for a user's global privilege flag set (`sys::ugrant::<user>`).
