@@ -21088,4 +21088,34 @@ async fn limit_operands_on_both_protocols() {
             other => panic!("{other:?}"),
         }
     }
+    // A `LIMIT ?` value on the binary protocol, as MySQL 8.4.3 takes it:
+    // NULL is 0, a string its leading integer (`'-1'` wraps to every row),
+    // a negative integer 1690 and a float 1210 -- and a DELETE refused
+    // deletes nothing.
+    let select = "SELECT id FROM lim ORDER BY id LIMIT ?";
+    use mysql_async::Value as V;
+    for (value, want) in [
+        (V::NULL, vec![]),
+        (V::Bytes(b"2abc".to_vec()), vec![1, 2]),
+        (V::Bytes(b"abc".to_vec()), vec![]),
+        (V::Bytes(b"-1".to_vec()), vec![1, 2, 3]),
+        (V::UInt(u64::MAX), vec![1, 2, 3]),
+    ] {
+        let got: Vec<i64> = c.exec(select, vec![value.clone()]).await.unwrap();
+        assert_eq!(got, want, "{value:?}");
+    }
+    for (sql, value, code) in [
+        (select, V::Int(-1), 1690),
+        (select, V::Double(2.0), 1210),
+        ("DELETE FROM lim LIMIT ?", V::Int(-1), 1690),
+    ] {
+        match c.exec_drop(sql, vec![value.clone()]).await.unwrap_err() {
+            mysql_async::Error::Server(error) => {
+                assert_eq!(error.code, code, "{value:?}: {}", error.message)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let left: Option<i64> = c.query_first("SELECT COUNT(*) FROM lim").await.unwrap();
+    assert_eq!(left, Some(3));
 }

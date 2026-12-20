@@ -627,17 +627,98 @@ pub enum LimitOperandError {
 /// literals), and the forms a value is written as -- a string, a negative or
 /// decimal number, `NULL` -- are left to the evaluation in a `LIMIT`; a `@v`
 /// or an expression is still refused, as the text had it.
+///
+/// A text of several statements is checked a statement at a time, so that a
+/// routine's definition among them takes its variables and the others do
+/// not.
 pub fn check_limit_operands(sql: &str, written: bool) -> Result<(), LimitOperandError> {
-    scan_limits(sql, written, &mut |_| {})
+    if !has_limit_word(sql) {
+        return Ok(());
+    }
+    if !sql.contains(';') {
+        return scan_limits(sql, written, None, &mut |_| {});
+    }
+    limit_statements(sql)
+        .into_iter()
+        .try_for_each(|statement| scan_limits(statement, written, None, &mut |_| {}))
 }
 
-/// The positions (0-based, in text order) of the `?` placeholders of `sql`
-/// that are `LIMIT` operands, whose values `EXECUTE` checks.
+/// The statements of `sql` as the `LIMIT` check reads them: split on the
+/// top-level `;`, where a routine's definition runs to the `END` of its
+/// `BEGIN` (its body's own `;` do not end it). [`split_statements`] leaves a
+/// text with a routine in it whole.
+fn limit_statements(sql: &str) -> Vec<&str> {
+    let expanded = expand_version_comments(sql, mysql_version_id());
+    let code = expanded.as_deref().unwrap_or(sql);
+    let mut statements = Vec::new();
+    let (mut start, mut offset) = (0usize, 0usize);
+    for part in split_top_level(code, ';') {
+        let end = offset + part.len();
+        offset = end + 1;
+        let statement = &code[start..end];
+        if defines_routine(statement) && block_depth(statement) > 0 {
+            continue;
+        }
+        statements.push(&sql[start..end]);
+        start = offset.min(sql.len());
+    }
+    if start < sql.len() {
+        statements.push(&sql[start..]);
+    }
+    statements
+}
+
+/// How many blocks a routine's text leaves open: a `BEGIN` or a `CASE`
+/// opens one, an `END` closes one (`END IF`, `END LOOP`, `END WHILE` and
+/// `END REPEAT` close what `IF`, `LOOP`, `WHILE`, `REPEAT` opened, which
+/// are not counted).
+fn block_depth(statement: &str) -> i64 {
+    let bytes = statement.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
+    let mut depth = 0i64;
+    let mut previous: Option<usize> = None;
+    for code in code_bytes(statement) {
+        let at = code.index;
+        let starts = word(code.byte) && previous != Some(at.wrapping_sub(1));
+        previous = word(code.byte).then_some(at);
+        if !starts || (at > 0 && matches!(bytes[at - 1], b'.' | b'@')) {
+            continue;
+        }
+        if keyword_at(statement, at, "begin") || keyword_at(statement, at, "case") {
+            depth += 1;
+        } else if keyword_at(statement, at, "end") {
+            let next = skip_blank(statement, at + 3);
+            let closes_other = ["if", "loop", "while", "repeat"]
+                .iter()
+                .any(|kw| keyword_at(statement, next, kw));
+            if !closes_other {
+                depth -= 1;
+            }
+        }
+    }
+    depth
+}
+
+/// Whether `limit` is anywhere in `sql`, in any case: the cheap test before
+/// a scan.
+fn has_limit_word(sql: &str) -> bool {
+    sql.as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"limit"))
+}
+
+/// The positions (0-based, in text order, as `params::count_placeholders`
+/// counts them: a version comment that runs is code) of the `?`
+/// placeholders of `sql` that are `LIMIT` operands, whose values `EXECUTE`
+/// checks.
 pub fn limit_placeholders(sql: &str) -> Vec<usize> {
+    let expanded = expand_version_comments(sql, mysql_version_id());
+    let sql = expanded.as_deref().unwrap_or(sql);
     let mut at = Vec::new();
-    if scan_limits(sql, true, &mut |offset| at.push(offset)).is_err() {
+    if scan_limits(sql, true, None, &mut |offset| at.push(offset)).is_err() {
         return Vec::new();
     }
+    at.retain(|&offset| sql.as_bytes()[offset] == b'?');
     if at.is_empty() {
         return at;
     }
@@ -650,25 +731,40 @@ pub fn limit_placeholders(sql: &str) -> Vec<usize> {
         .collect()
 }
 
-/// Every `LIMIT`'s operands, checked; `placeholder` is given the byte
-/// offset of each `?` operand.
+/// Byte offsets of the names that are `LIMIT` operands in a statement of a
+/// routine's body (`LIMIT n`, `LIMIT k, n`): where a routine's variable is
+/// put into the text, its value is read as MySQL reads it there.
+pub fn limit_operand_names(sql: &str) -> Vec<usize> {
+    let expanded = expand_version_comments(sql, mysql_version_id());
+    let sql = expanded.as_deref().unwrap_or(sql);
+    let mut at = Vec::new();
+    if scan_limits(sql, false, Some(true), &mut |offset| at.push(offset)).is_err() {
+        return Vec::new();
+    }
+    at.retain(|&offset| {
+        let c = sql.as_bytes()[offset];
+        c.is_ascii_alphabetic() || c == b'_' || c == b'$' || c >= 0x80
+    });
+    at
+}
+
+/// Every `LIMIT`'s operands, checked; `operand` is given the byte offset of
+/// each `?` and each name operand. `routine`: whether names are a routine's
+/// variables, when not as the statement says ([`defines_routine`]).
 fn scan_limits(
     sql: &str,
     written: bool,
+    routine: Option<bool>,
     placeholder: &mut dyn FnMut(usize),
 ) -> Result<(), LimitOperandError> {
-    if !sql
-        .as_bytes()
-        .windows(5)
-        .any(|w| w.eq_ignore_ascii_case(b"limit"))
-    {
+    if !has_limit_word(sql) {
         return Ok(());
     }
     let sql = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
     let scan = LimitScan {
         sql,
         written,
-        routine: defines_routine(sql.trim_start()),
+        routine: routine.unwrap_or_else(|| defines_routine(sql.trim_start())),
     };
     let bytes = sql.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
@@ -849,7 +945,10 @@ impl LimitScan<'_> {
                     "null" | "true" | "false" | "all" | "default" => {
                         Err(limit_syntax_error(sql, at))
                     }
-                    _ if routine => Ok(end),
+                    _ if routine => {
+                        placeholder(at);
+                        Ok(end)
+                    }
                     _ => Err(LimitOperandError::Undeclared(text.to_string())),
                 }
             }

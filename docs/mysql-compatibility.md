@@ -619,6 +619,10 @@ gaps:
   aggregated (one group without `GROUP BY`), and in an implicit group over
   no rows the select list reads the subquery as NULL. An aggregate of a
   query that is not aggregated otherwise, only in its `ORDER BY`, is 3029.
+  Where the outer query takes no aggregate (a subquery of its `WHERE` or
+  `ON`), the aggregate is the subquery's, and 1111 where that takes none
+  either (`WHERE EXISTS (SELECT 1 FROM u WHERE u.x < SUM(t.b))`), as in
+  MySQL; an aggregate in a `WHERE` is 1111 too (it was 1105).
   A subquery of a grouped query also reads the group's columns (`u.k <
   t.k`). In a `WHERE` the aggregate is over the subquery's one row, as in
   MySQL (`WHERE b >= (SELECT AVG(t.b))`). Aggregates without `FROM`
@@ -641,8 +645,14 @@ gaps:
   routine a NULL variable is 0 and a negative one is read as unsigned
   (`LIMIT n` with `n = -1` is every row), as in MySQL. Not yet: MySQL's
   `The variable "n" has a non-integer based type` (1064) for a routine's
-  non-integer variable in a `LIMIT`; a value of the binary protocol's
-  `COM_STMT_EXECUTE` for a `LIMIT ?` is not checked as MySQL does.
+  non-integer variable in a `LIMIT`. A `LIMIT ?` value of the binary
+  protocol's `COM_STMT_EXECUTE` is taken as MySQL takes it there: a
+  negative integer is 1690 and a float 1210, NULL is 0, a string is read by
+  its leading integer (`'2abc'` is 2, `'abc'` 0, `'-1'` every row). The
+  embedded API checks a client's text as a server does, a statement at a
+  time; a text that defines a routine and then has another statement with
+  `LIMIT name` is refused before any of it runs, where MySQL creates the
+  routine first.
 - **Select-list positions** (since 1.13.34): `GROUP BY 1` groups by the
   first item (a column, an alias's expression or any other expression), as
   MySQL does; it was read as the constant 1, so the query gave one group.

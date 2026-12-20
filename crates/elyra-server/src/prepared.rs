@@ -35,6 +35,70 @@ pub fn value_to_literal(v: ValueInner<'_>) -> String {
     }
 }
 
+/// Why a `LIMIT ?` value of `COM_STMT_EXECUTE` is refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LimitValueError {
+    /// A negative integer: 1690.
+    Negative,
+    /// A floating-point number: 1210.
+    NotInteger,
+    /// A value of another type (a date, a time): left to the evaluation.
+    Other,
+}
+
+/// A `LIMIT ?` value of `COM_STMT_EXECUTE`, as MySQL 8.4.3 reads it: an
+/// integer as it is (a negative one is refused), NULL as 0, and a string by
+/// its leading integer, as `strtoull` reads it -- `'2abc'` is 2, `'abc'` 0,
+/// `'-1'` the unsigned number of the same bits, one too big the largest.
+pub fn limit_value(value: &ValueInner<'_>) -> Result<u64, LimitValueError> {
+    match value {
+        ValueInner::NULL => Ok(0),
+        ValueInner::Int(i) if *i < 0 => Err(LimitValueError::Negative),
+        ValueInner::Int(i) => Ok(*i as u64),
+        ValueInner::UInt(u) => Ok(*u),
+        ValueInner::Double(_) => Err(LimitValueError::NotInteger),
+        ValueInner::Bytes(b) => Ok(leading_unsigned(b)),
+        _ => Err(LimitValueError::Other),
+    }
+}
+
+/// The leading integer of `text`, as C's `strtoull` reads it: after white
+/// space and a sign, the digits; a negative one wraps, one too big is the
+/// largest.
+fn leading_unsigned(text: &[u8]) -> u64 {
+    let mut at = 0;
+    while text.get(at).is_some_and(|c| c.is_ascii_whitespace()) {
+        at += 1;
+    }
+    let negative = match text.get(at) {
+        Some(b'-') => {
+            at += 1;
+            true
+        }
+        Some(b'+') => {
+            at += 1;
+            false
+        }
+        _ => false,
+    };
+    let mut n: u64 = 0;
+    while let Some(digit) = text.get(at).filter(|c| c.is_ascii_digit()) {
+        match n
+            .checked_mul(10)
+            .and_then(|n| n.checked_add(u64::from(digit - b'0')))
+        {
+            Some(next) => n = next,
+            None => return u64::MAX,
+        }
+        at += 1;
+    }
+    if negative {
+        n.wrapping_neg()
+    } else {
+        n
+    }
+}
+
 /// MySQL binary DATE/DATETIME encoding -> `'YYYY-MM-DD[ HH:MM:SS[.ffffff]]'`.
 fn datetime_literal(b: &[u8]) -> String {
     if b.len() < 4 {

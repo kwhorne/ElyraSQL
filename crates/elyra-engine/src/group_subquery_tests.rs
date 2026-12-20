@@ -21,6 +21,12 @@ async fn engine() -> (Engine, Session) {
         "INSERT INTO w2 VALUES (1, 100), (2, 200), (3, 300)",
         "CREATE TABLE g (id INT PRIMARY KEY, c VARCHAR(3), n INT)",
         "INSERT INTO g VALUES (1,'a',1),(2,'a',2),(3,'b',1),(4,'b',1),(5,'c',2)",
+        "CREATE TABLE wg (id INT PRIMARY KEY, k INT)",
+        "INSERT INTO wg VALUES (1,1),(2,2),(3,3),(4,4),(5,5)",
+        "CREATE TABLE ug (id INT PRIMARY KEY, x INT, g INT)",
+        "INSERT INTO ug VALUES (1,5,1),(2,15,1),(3,30,2),(4,50,2),(5,200,2)",
+        "CREATE TABLE td (id INT PRIMARY KEY, k INT, d DATE)",
+        "INSERT INTO td VALUES (1, 1, '2024-01-01'), (2, 1, '2024-01-11'), (3, 2, '2024-03-01')",
     ] {
         e.execute(sql, Privilege::Admin, &s).await.unwrap();
     }
@@ -447,6 +453,143 @@ async fn outer_aggregate_errors() {
         ),
     ] {
         let err = rows(&e, &s, sql).await.unwrap_err();
+        assert_eq!(err.mysql_code(), code, "{sql}: {err}");
+    }
+}
+
+/// Shapes a review of these paths found, with MySQL's values: an aggregate
+/// of the outer query only where that query takes one (in a WHERE or ON
+/// the subquery's own); a function's unit word (`DAY`) is no column; a
+/// subquery's alias names nothing in its WHERE (the outer column does);
+/// a column-less aggregate in a nested subquery's WHERE is the outermost
+/// query's; HAVING's outer aggregate without GROUP BY; named windows in
+/// ORDER BY; a derived table's GROUP BY names over another derived table.
+#[tokio::test]
+async fn shapes_found_in_review() {
+    check(&[
+        (
+            "SELECT a FROM t WHERE t.b > (SELECT SUM(t.b) FROM u LIMIT 1)",
+            &[],
+        ),
+        (
+            "SELECT a FROM t JOIN u ON u.x < (SELECT SUM(t.b)) GROUP BY a ORDER BY a",
+            &["x", "y", "z"],
+        ),
+        (
+            "SELECT a FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM u WHERE u.x < SUM(t.b)) ORDER BY a",
+            &["x", "y", "z"],
+        ),
+        (
+            "SELECT k, TIMESTAMPDIFF(DAY, MIN(d), MAX(d)), (SELECT COUNT(*) FROM u WHERE u.k = td.k) FROM td GROUP BY k ORDER BY k",
+            &["1 10 1", "2 0 1"],
+        ),
+        (
+            "SELECT k, TIMESTAMPADD(MONTH, 1, MIN(d)), ROW_NUMBER() OVER (ORDER BY k DESC) FROM td GROUP BY k ORDER BY k",
+            &["1 2024-02-01 2", "2 2024-04-01 1"],
+        ),
+        (
+            "SELECT k FROM td GROUP BY k HAVING TIMESTAMPDIFF(DAY, MIN(d), MAX(d)) > (SELECT 1) ORDER BY k",
+            &["1"],
+        ),
+        (
+            "SELECT id, TIMESTAMPDIFF(DAY, d, '2024-02-01') FROM td ORDER BY id",
+            &["1 31", "2 21", "3 -29"],
+        ),
+        (
+            "SELECT id FROM t WINDOW w AS (ORDER BY b) ORDER BY ROW_NUMBER() OVER w",
+            &["3", "4", "1", "2", "5"],
+        ),
+        (
+            "SELECT id FROM t WINDOW w AS (ORDER BY b) ORDER BY ROW_NUMBER() OVER w DESC LIMIT 2",
+            &["5", "2"],
+        ),
+        (
+            "SELECT b, (SELECT u.x AS b FROM u WHERE u.x = b LIMIT 1) FROM t GROUP BY b ORDER BY b",
+            &["5 5", "7 NULL", "10 NULL", "20 NULL", "100 NULL"],
+        ),
+        (
+            "SELECT b, (SELECT u.x AS b FROM u WHERE u.x = b ORDER BY u.x DESC LIMIT 1) FROM t GROUP BY b, a ORDER BY b",
+            &["5 5", "7 NULL", "10 NULL", "20 NULL", "100 NULL"],
+        ),
+        (
+            "SELECT k, (SELECT MAX(u.x) AS k FROM u HAVING k > 100) FROM t GROUP BY k ORDER BY k",
+            &["1 200", "2 200", "3 200", "4 200", "5 200"],
+        ),
+        (
+            "SELECT a, (SELECT (SELECT COUNT(*) FROM wg WHERE wg.k < COUNT(*)) FROM ug GROUP BY ug.g ORDER BY 1 LIMIT 1) FROM t GROUP BY a ORDER BY a",
+            &["x 1", "y 1", "z 0"],
+        ),
+        (
+            "SELECT a, (SELECT MAX((SELECT COUNT(*) FROM wg WHERE wg.k < COUNT(*))) FROM ug GROUP BY ug.g ORDER BY 1 LIMIT 1) FROM t GROUP BY a ORDER BY a",
+            &["x 1", "y 1", "z 0"],
+        ),
+        (
+            "SELECT 1 FROM t HAVING (SELECT COUNT(*) FROM u WHERE u.x < SUM(t.b)) > 0",
+            &["1"],
+        ),
+        (
+            "SELECT COUNT(*) FROM t HAVING (SELECT COUNT(*) FROM u WHERE u.x < SUM(t.b)) > 3",
+            &["5"],
+        ),
+        (
+            "SELECT 1 AS one FROM t HAVING (SELECT MAX(u.x) FROM u WHERE u.k < COUNT(*)) > 20",
+            &["1"],
+        ),
+        (
+            "SELECT id FROM t HAVING (SELECT MAX(u.x) FROM u) > id * 30 ORDER BY id",
+            &["1", "2", "3", "4", "5"],
+        ),
+        (
+            "SELECT * FROM (SELECT n AS c, COUNT(*) FROM (SELECT c, n FROM g) e GROUP BY c) d ORDER BY 1, 2",
+            &["1 3", "2 2"],
+        ),
+        (
+            "WITH q AS (SELECT n AS c, COUNT(*) AS k FROM (SELECT c, n FROM g) e GROUP BY c) SELECT * FROM q ORDER BY 1, 2",
+            &["1 3", "2 2"],
+        ),
+        (
+            "SELECT * FROM (SELECT c, COUNT(*) AS k FROM (SELECT c, n FROM g) e GROUP BY c ORDER BY ROW_NUMBER() OVER (ORDER BY c DESC) LIMIT 2) d ORDER BY c",
+            &["b 2", "c 1"],
+        ),
+        (
+            "SELECT * FROM (SELECT COUNT(*) AS k FROM (SELECT c, n FROM g) e GROUP BY c HAVING c > 'a') d ORDER BY k",
+            &["1", "2"],
+        ),
+        (
+            "SELECT * FROM (SELECT c, COUNT(*) AS k FROM (SELECT c, n FROM g) e GROUP BY c HAVING c > 'a') d ORDER BY c",
+            &["b 2", "c 1"],
+        ),
+    ])
+    .await;
+}
+
+/// An aggregate of the outer query where it takes none: MySQL's 1111. A
+/// FROM the query cannot read is its own error, not one of the grouped path.
+#[tokio::test]
+async fn outer_aggregates_where_the_outer_query_takes_none() {
+    let (e, s) = engine().await;
+    for (sql, code) in [
+        (
+            "SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.x < SUM(t.b))",
+            1111,
+        ),
+        (
+            "SELECT a FROM t WHERE t.a IN (SELECT u.id FROM u WHERE COUNT(*) > 0)",
+            1111,
+        ),
+        (
+            "UPDATE t SET b = b WHERE EXISTS (SELECT 1 FROM u WHERE u.x < SUM(t.b))",
+            1111,
+        ),
+        ("SELECT a FROM t WHERE SUM(b) > 1", 1111),
+        ("SELECT a, (SELECT 1) FROM nosuch GROUP BY a", 1146),
+        (
+            "SELECT a, (SELECT COUNT(*) FROM u WHERE u.k = t.k) FROM nosuch t GROUP BY a",
+            1146,
+        ),
+    ] {
+        let err = e.execute(sql, Privilege::Admin, &s).await;
+        let Err(err) = err else { panic!("{sql}: ran") };
         assert_eq!(err.mysql_code(), code, "{sql}: {err}");
     }
 }

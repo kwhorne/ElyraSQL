@@ -332,7 +332,12 @@ impl Engine {
                 }
                 let literals: Vec<String> = using
                     .iter()
-                    .map(|v| crate::exec::value_sql_literal(&sess.user_var(v)))
+                    .enumerate()
+                    .map(|(at, v)| match sess.user_var(v) {
+                        // NULL in a `LIMIT` is 0.
+                        Value::Null if stmt.limits.contains(&at) => "0".to_string(),
+                        value => crate::exec::value_sql_literal(&value),
+                    })
                     .collect();
                 if let Some(plan) = &stmt.plan {
                     if let Some(res) = self

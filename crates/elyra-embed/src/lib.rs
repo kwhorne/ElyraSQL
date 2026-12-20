@@ -398,6 +398,8 @@ impl Connection {
     /// Run one or more `;`-separated statements, returning one [`Outcome`] each.
     pub fn execute(&self, sql: &str) -> Result<Vec<Outcome>> {
         reject_ambient_runtime("Connection::execute")?;
+        // The client's text: checked as a server checks a query's.
+        self.engine.check_client_text(sql)?;
         self.shared.rt.block_on(async {
             let results = self
                 .engine

@@ -1274,7 +1274,7 @@ impl Engine {
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
         // A text as a client wrote it: see `execute_text`.
-        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
+        self.check_client_text(sql)?;
         self.execute_as(sql, privilege, "", sess).await
     }
 
@@ -2448,6 +2448,14 @@ impl Engine {
             None,
         )
         .await
+    }
+
+    /// What a text as a client wrote it is checked for before it runs
+    /// through [`Engine::execute_as`], which also runs the texts the engine
+    /// puts values into: each statement's `LIMIT` operands, as MySQL's
+    /// grammar reads them (`LIMIT @v`, `LIMIT -1` are 1064).
+    pub fn check_client_text(&self, sql: &str) -> Result<()> {
+        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)
     }
 
     /// Run a client's text query: through the plan cache when its shape is

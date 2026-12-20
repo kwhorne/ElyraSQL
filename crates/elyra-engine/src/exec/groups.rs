@@ -30,13 +30,16 @@ impl NameScope {
             .any(|stored| qualifier_parts_match(stored, qualifier))
     }
 
-    /// Whether the block has a column (or select-list alias) `name`; `None`
-    /// when its columns are not known.
-    fn has_column(&self, name: &str) -> Option<bool> {
-        if self
-            .aliases
-            .iter()
-            .any(|alias| predicate::identifier_eq(alias, name))
+    /// Whether the block has a column `name` -- or, with `aliases`, a
+    /// select-list alias, which MySQL resolves only in the block's own
+    /// `GROUP BY`, `HAVING` and `ORDER BY`; `None` when its columns are not
+    /// known.
+    fn has_column(&self, name: &str, aliases: bool) -> Option<bool> {
+        if aliases
+            && self
+                .aliases
+                .iter()
+                .any(|alias| predicate::identifier_eq(alias, name))
         {
             return Some(true);
         }
@@ -228,6 +231,10 @@ struct GroupRefs<'a> {
     scopes: &'a HashMap<String, NameScope>,
     /// The subqueries the visit is inside, innermost last.
     stack: Vec<Option<&'a NameScope>>,
+    /// For each subquery of `stack`: the roots of its `GROUP BY`, `HAVING`
+    /// and `ORDER BY` expressions, where its select-list aliases are names,
+    /// and how deep the visit is inside them.
+    alias_clauses: Vec<(Vec<*const Expr>, usize)>,
     /// Depth inside window functions of the outer query, whose names are
     /// the tables' (`keep` is for `ORDER BY`'s own names).
     windows: usize,
@@ -248,6 +255,7 @@ impl<'a> GroupRefs<'a> {
             outer,
             scopes,
             stack: Vec::new(),
+            alias_clauses: Vec::new(),
             windows: 0,
         }
     }
@@ -284,11 +292,12 @@ impl<'a> GroupRefs<'a> {
                     return None;
                 }
                 for (at, scope) in self.stack.iter().enumerate().rev() {
-                    if (*scope)?.has_column(&ident.value)? {
+                    let aliases = self.alias_clauses[at].1 > 0;
+                    if (*scope)?.has_column(&ident.value, aliases)? {
                         return Some(at + 1);
                     }
                 }
-                (self.outer.has_column(&ident.value) == Some(true)).then_some(0)
+                (self.outer.has_column(&ident.value, false) == Some(true)).then_some(0)
             }
             _ => None,
         }
@@ -330,6 +339,26 @@ impl<'a> GroupRefs<'a> {
         refs.any && refs.outer_only
     }
 
+    /// Whether a bare name of the outer query can be a column (of its FROM,
+    /// or an alias of its select list): not a word a function takes as an
+    /// argument (`TIMESTAMPDIFF(DAY, ...)`, `GET_FORMAT(DATE, ...)`), which
+    /// the parse leaves a name.
+    fn may_be_column(&self, ident: &Ident) -> bool {
+        if ident.quote_style.is_some() {
+            return true;
+        }
+        if self
+            .having
+            .is_some_and(|names| names.alias_of(&ident.value).is_some())
+        {
+            return true;
+        }
+        match self.outer.has_column(&ident.value, true) {
+            Some(known) => known,
+            None => !is_unit_word(&ident.value),
+        }
+    }
+
     /// A bare name of the outer query's `HAVING`, as MySQL reads it: a
     /// column `GROUP BY` names, when the select list's item by the name is
     /// not that column (MySQL warns 1052); else the select list's item;
@@ -356,6 +385,19 @@ impl VisitorMut for GroupRefs<'_> {
     fn pre_visit_query(&mut self, query: &mut SqlQuery) -> ControlFlow<()> {
         let scope = self.scopes.get(&scope_key(query));
         self.stack.push(scope);
+        let mut roots: Vec<*const Expr> = Vec::new();
+        if let Some(order_by) = &query.order_by {
+            roots.extend(order_by.exprs.iter().map(|o| &o.expr as *const Expr));
+        }
+        let mut selects = Vec::new();
+        body_selects(&query.body, &mut selects);
+        for select in selects {
+            roots.extend(select.having.iter().map(|h| h as *const Expr));
+            if let GroupByExpr::Expressions(exprs, _) = &select.group_by {
+                roots.extend(exprs.iter().map(|e| e as *const Expr));
+            }
+        }
+        self.alias_clauses.push((roots, 0));
         // An aggregate that names no column where the subquery takes none
         // (its WHERE, its GROUP BY: `WHERE u.k = COUNT(*)`) is the outer
         // query's, as in MySQL.
@@ -405,6 +447,7 @@ impl VisitorMut for GroupRefs<'_> {
 
     fn post_visit_query(&mut self, _: &mut SqlQuery) -> ControlFlow<()> {
         self.stack.pop();
+        self.alias_clauses.pop();
         ControlFlow::Continue(())
     }
 
@@ -412,12 +455,24 @@ impl VisitorMut for GroupRefs<'_> {
         if self.stack.is_empty() && matches!(expr, Expr::Function(f) if f.over.is_some()) {
             self.windows -= 1;
         }
+        let at = expr as *const Expr;
+        if let Some((roots, depth)) = self.alias_clauses.last_mut() {
+            if roots.contains(&at) {
+                *depth -= 1;
+            }
+        }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
         if self.stack.is_empty() && matches!(expr, Expr::Function(f) if f.over.is_some()) {
             self.windows += 1;
+        }
+        let at = expr as *const Expr;
+        if let Some((roots, depth)) = self.alias_clauses.last_mut() {
+            if roots.contains(&at) {
+                *depth += 1;
+            }
         }
         if !self.stack.is_empty() {
             let hide = if is_group_aggregate(expr) {
@@ -439,7 +494,9 @@ impl VisitorMut for GroupRefs<'_> {
         }
         match expr {
             Expr::Identifier(ident)
-                if ident.quote_style != Some('"') && !ident.value.starts_with("__elyra_") =>
+                if ident.quote_style != Some('"')
+                    && !ident.value.starts_with("__elyra_")
+                    && self.may_be_column(ident) =>
             {
                 if let Some(names) = self.having {
                     let name = ident.value.clone();
@@ -459,6 +516,44 @@ impl VisitorMut for GroupRefs<'_> {
         }
         ControlFlow::Continue(())
     }
+}
+
+/// A word MySQL's functions take as an argument where it parses a name: an
+/// interval unit (`TIMESTAMPDIFF(DAY, ...)`) or a temporal type
+/// (`GET_FORMAT(DATE, ...)`).
+fn is_unit_word(name: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "microsecond",
+        "second",
+        "minute",
+        "hour",
+        "day",
+        "week",
+        "month",
+        "quarter",
+        "year",
+        "second_microsecond",
+        "minute_microsecond",
+        "minute_second",
+        "hour_microsecond",
+        "hour_second",
+        "hour_minute",
+        "day_microsecond",
+        "day_second",
+        "day_minute",
+        "day_hour",
+        "year_month",
+        "date",
+        "time",
+        "datetime",
+        "timestamp",
+    ];
+    WORDS.iter().any(|word| word.eq_ignore_ascii_case(name))
+}
+
+/// Whether `expr` has a group aggregate inside one of its subqueries.
+pub(super) fn has_aggregate_in_subquery(expr: &Expr) -> bool {
+    group_aggregate_at(expr, true)
 }
 
 /// Whether `expr` has a group aggregate outside its subqueries (`inside`
@@ -1013,8 +1108,9 @@ pub(super) async fn over_groups(
             Ok(schema) => {
                 source = source.map(|source| combined_join_schema(&source, &schema));
             }
-            Err(Error::Unsupported(_)) => source = None,
-            Err(error) => return Err(error),
+            // Not known before the query runs, or an error the query
+            // itself reports where it runs: no columns to go by.
+            Err(_) => source = None,
         }
     }
     let mut select = resolve_named_windows(select)?;

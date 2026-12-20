@@ -43,10 +43,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `SELECT`, `UPDATE`, `DELETE`, `UNION`, subqueries, `SHOW WARNINGS`,
   `PREPARE` (on both protocols) and routine bodies (at `CREATE PROCEDURE`);
   `LIMIT n` outside a routine is 1327 `Undeclared variable: n`. `LIMIT @v`
-  used the variable's value; the others were 1105 or ran. `EXECUTE` checks
-  a `LIMIT ?` value as MySQL does: a string, decimal or float is 1210, a
-  negative number 1690, NULL is 0. A routine's NULL variable is 0 and a
-  negative one every row, as in MySQL; they were 1105.
+  used the variable's value; the others were 1105 or ran. The check covers
+  the embedded API (`Connection::execute`, the C API) and each statement of
+  a multi-statement text. `EXECUTE` checks a `LIMIT ?` value as MySQL does:
+  a string, decimal or float is 1210, a negative number 1690, NULL is 0;
+  `COM_STMT_EXECUTE` too, with MySQL's rules there: a negative integer is
+  1690 and a float 1210, NULL is 0, and a string is read by its leading
+  integer (`'2abc'` is 2, `'-1'` every row). A routine's NULL variable is 0
+  and a negative one every row, as in MySQL; they were 1105.
+- An aggregate where its query takes none (`WHERE SUM(b) > 1`, an outer
+  query's aggregate in a subquery of its `WHERE`: `WHERE EXISTS (SELECT 1
+  FROM u WHERE u.x < SUM(t.b))`) is MySQL's 1111, `Invalid use of group
+  function`; it was 1105, and the subquery form ran.
+- `TIMESTAMPDIFF(DAY, d1, d2)` and `TIMESTAMPADD(MONTH, ...)` over a
+  table's columns ran only over constants: the unit was read as a column
+  (1054 `unknown column: DAY`).
 - `SELECT COUNT(*)`, `SELECT AVG(10)` and other aggregates without `FROM`
   are over one row, with `WHERE` and `HAVING`; they were 1235.
 

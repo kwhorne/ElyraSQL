@@ -8423,6 +8423,9 @@ fn substitute_vars_with(
         return sql.to_string();
     }
     let sql = name_bare_projected_vars(sql, env);
+    // A variable as a `LIMIT` operand is read as MySQL reads it there.
+    let limit_names = crate::sqllex::limit_operand_names(&sql);
+    let byte_at: Vec<usize> = sql.char_indices().map(|(at, _)| at).collect();
     let cs: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -8451,7 +8454,12 @@ fn substitute_vars_with(
                     !(c.is_ascii_alphanumeric() || c == b'_')
                 });
             if !prev_dot && !next_dot && !after_as && env.contains_key(&lw) {
-                out.push_str(&literal(&env[&lw]));
+                match limit_operand_value(&env[&lw]) {
+                    Some(count) if limit_names.contains(&byte_at[start]) => {
+                        out.push_str(&literal(&Value::UInt(count)))
+                    }
+                    _ => out.push_str(&literal(&env[&lw])),
+                }
             } else {
                 out.push_str(&word);
             }
@@ -20037,16 +20045,20 @@ fn ident_name(e: &Expr) -> Option<&str> {
     }
 }
 
-/// A `LIMIT` or `OFFSET` operand's value. The text a client wrote holds an
-/// unsigned integer there (see `sqllex::check_limit_operands`); a value put
-/// in for a routine's variable or a parameter can be NULL, which MySQL reads
-/// as 0, or negative, which it reads as the unsigned number of the same bits
-/// (`LIMIT n` with `n = -1` is every row).
+/// A routine's integer variable as a `LIMIT` operand, as MySQL reads it:
+/// NULL is 0, a negative number the unsigned one of the same bits (`LIMIT n`
+/// with `n = -1` is every row). `None`: the value as it is.
+fn limit_operand_value(value: &Value) -> Option<u64> {
+    match value {
+        Value::Null => Some(0),
+        Value::Int(i) if *i < 0 => Some(*i as u64),
+        _ => None,
+    }
+}
+
 pub(crate) fn eval_usize(e: &Expr) -> Result<usize> {
     match eval_expr(e)? {
         Value::Int(i) if i >= 0 => Ok(i as usize),
-        Value::Null => Ok(0),
-        Value::Int(i) => Ok(usize::try_from(i as u64).unwrap_or(usize::MAX)),
         Value::UInt(i) => usize::try_from(i)
             .map_err(|_| Error::Query(format!("expected non-negative integer, got UInt({i})"))),
         other => Err(Error::Query(format!(
@@ -20942,6 +20954,21 @@ async fn ungrouped_having(
     {
         return Ok(None);
     }
+    // An aggregate of this query inside a subquery of HAVING (`HAVING
+    // (SELECT COUNT(*) FROM u WHERE u.x < SUM(t.b)) > 0`) makes the query
+    // one group too: the path over the groups reads it.
+    if groups::has_aggregate_in_subquery(having) {
+        let offset = match &query.offset {
+            Some(o) => eval_usize(&o.value)?,
+            None => 0,
+        };
+        let limit = query.limit.as_ref().map(eval_usize).transpose()?;
+        if let Some(result) =
+            Box::pin(groups::over_groups(db, vindex, query, outer, offset, limit)).await?
+        {
+            return Ok(Some(result));
+        }
+    }
     let mut inner = query.clone();
     let SetExpr::Select(inner_select) = inner.body.as_mut() else {
         return Ok(None);
@@ -21617,7 +21644,9 @@ async fn window_select(
 ) -> Result<QueryResult> {
     // Resolve any named windows (`WINDOW w AS (...)` + `OVER w`) into inline
     // window specs, so the rest of the pipeline only sees WindowSpecs.
+    // `ORDER BY ROW_NUMBER() OVER w` names one too.
     let resolved = resolve_named_windows(select)?;
+    let order_exprs = order_with_named_windows(select, order_exprs)?;
     let rows = scan_rows(db, def, filter).await?;
     let default_table = single_relation_alias(&resolved);
     window_rows(
@@ -21625,10 +21654,27 @@ async fn window_select(
         rows,
         &def.schema,
         default_table,
-        order_exprs,
+        &order_exprs,
         offset,
         limit,
     )
+}
+
+/// `order` with the named windows of `select` (`OVER w`) put in as their
+/// specifications.
+fn order_with_named_windows(select: &Select, order: &[(Expr, bool)]) -> Result<Vec<(Expr, bool)>> {
+    let mut out = order.to_vec();
+    if select.named_window.is_empty() {
+        return Ok(out);
+    }
+    let mut defs: WindowDefs = std::collections::HashMap::new();
+    for window in &select.named_window {
+        defs.insert(window.0.value.to_ascii_lowercase(), window.1.clone());
+    }
+    for (expr, _) in &mut out {
+        resolve_over_in_expr(expr, &defs)?;
+    }
+    Ok(out)
 }
 
 /// Whether `expr` is a call of an aggregate over the group (not over a
@@ -23627,6 +23673,10 @@ fn immediate_column_references(expr: &Expr) -> Vec<Expr> {
     struct Collector {
         query_depth: usize,
         references: Vec<Expr>,
+        /// A function's argument that is a word, not a column: the unit of
+        /// `TIMESTAMPDIFF(DAY, ...)` and `TIMESTAMPADD`, the type of
+        /// `GET_FORMAT(DATE, ...)`.
+        words: Vec<*const Expr>,
     }
 
     impl Visitor for Collector {
@@ -23643,8 +23693,26 @@ fn immediate_column_references(expr: &Expr) -> Vec<Expr> {
         }
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+            if let Expr::Function(function) = expr {
+                let name = function_name(function);
+                if matches!(
+                    name.as_str(),
+                    "timestampdiff" | "timestampadd" | "get_format"
+                ) {
+                    if let FunctionArguments::List(list) = &function.args {
+                        if let Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(
+                            first @ Expr::Identifier(_),
+                        ))) = list.args.first()
+                        {
+                            self.words.push(first as *const Expr);
+                        }
+                    }
+                }
+            }
             if self.query_depth == 0
                 && matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                && !self.words.contains(&(expr as *const Expr))
             {
                 self.references.push(expr.clone());
             }
@@ -23840,7 +23908,8 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
     }
     if aggregate_function(&name) {
         if !context.aggregates {
-            return Err(Error::Query(format!(
+            // MySQL's 1111, `Invalid use of group function`.
+            return Err(Error::InvalidGroupFunction(format!(
                 "aggregate function {name} is not allowed in {}",
                 context.clause
             )));
@@ -24008,9 +24077,15 @@ async fn validate_expression_columns(
     ctes: &std::collections::HashMap<String, Schema>,
     functions: FunctionContext,
 ) -> Result<()> {
-    // An aggregate whose columns are all an outer query's.
+    // An aggregate whose columns are all an outer query's, where the outer
+    // query takes aggregates (its select list, HAVING, ORDER BY): MySQL
+    // aggregates it there. In its WHERE or ON it is this query's, which is
+    // 1111 where this query takes none.
+    let outer_takes = OUTER_TAKES_AGGREGATES
+        .try_with(|takes| *takes)
+        .unwrap_or(true);
     let outer_aggregate = |aggregate: &Expr| {
-        let Some(outer) = outer else {
+        let Some(outer) = outer.filter(|_| outer_takes) else {
             return false;
         };
         // One that names no column (`COUNT(*)`) is too, where this query
@@ -24022,7 +24097,18 @@ async fn validate_expression_columns(
         })
     };
     validate_expression_functions(expression, functions, &outer_aggregate)?;
-    validate_expression_column_references(db, expression, local, outer, ctes).await
+    OUTER_TAKES_AGGREGATES
+        .scope(
+            functions.aggregates,
+            validate_expression_column_references(db, expression, local, outer, ctes),
+        )
+        .await
+}
+
+tokio::task_local! {
+    /// Whether the query a subquery being validated stands in takes
+    /// aggregates where the subquery is (see `validate_expression_columns`).
+    static OUTER_TAKES_AGGREGATES: bool;
 }
 
 async fn validate_expression_column_references(
@@ -27034,9 +27120,10 @@ fn derived_query_layer(query: &SqlQuery) -> Option<DerivedQueryLayer<'_>> {
             order_by
                 .exprs
                 .iter()
-                .any(|order| expr_has_subquery(&order.expr))
+                .any(|order| expr_has_subquery(&order.expr) || expr_has_window(&order.expr))
         })
         || select.from.len() != 1
+        || reads_names_its_own_way(select, group_by)
     {
         return None;
     }
@@ -27061,6 +27148,59 @@ fn derived_query_layer(query: &SqlQuery) -> Option<DerivedQueryLayer<'_>> {
         input_alias: alias,
         group_by,
     })
+}
+
+/// Whether `GROUP BY` or `HAVING` of `select` (over a derived table) has a
+/// bare name the select list also gives an item, or a `HAVING` name of a
+/// grouped column: MySQL's rules for those (see `groups::over_groups`) are
+/// the full `select`'s, which a derived layer does not apply.
+fn reads_names_its_own_way(select: &Select, group_by: &[Expr]) -> bool {
+    use sqlparser::ast::SelectItem;
+    let aliases: Vec<&str> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str()),
+            _ => None,
+        })
+        .collect();
+    let bare = |expr: &Expr| match expr {
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        Expr::Nested(inner) => match inner.as_ref() {
+            Expr::Identifier(ident) => Some(ident.value.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let aliased = |name: &str| {
+        aliases
+            .iter()
+            .any(|alias| predicate::identifier_eq(alias, name))
+    };
+    if group_by
+        .iter()
+        .any(|expr| bare(expr).is_some_and(|name| aliased(&name)))
+    {
+        return true;
+    }
+    let Some(having) = &select.having else {
+        return false;
+    };
+    let grouped = |name: &str| {
+        group_by.iter().any(|expr| match expr {
+            Expr::Identifier(ident) => predicate::identifier_eq(&ident.value, name),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .is_some_and(|last| predicate::identifier_eq(&last.value, name)),
+            _ => false,
+        })
+    };
+    immediate_column_references(having)
+        .iter()
+        .any(|reference| match reference {
+            Expr::Identifier(ident) => grouped(&ident.value),
+            _ => false,
+        })
 }
 
 /// Evaluate a linear chain of simple derived tables from the inside out. Doing

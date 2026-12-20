@@ -213,3 +213,65 @@ async fn a_routine_limit_takes_its_variables() {
     )
     .await;
 }
+
+/// A `?` in a version comment that runs is a parameter like any other, so
+/// the `LIMIT ?` after it is the second (`'abc'` is the select list's); a
+/// `LIMIT ?` inside one is checked too.
+#[tokio::test]
+async fn a_version_comment_counts_its_placeholders() {
+    let (e, s) = engine().await;
+    for sql in [
+        "SET @a = 'abc'",
+        "SET @n = 2",
+        "SET @s = '2'",
+        "PREPARE s FROM 'SELECT /*! ? AS x, */ id FROM t ORDER BY id LIMIT ?'",
+        "PREPARE s2 FROM 'SELECT id FROM t ORDER BY id /*! LIMIT ? */'",
+    ] {
+        run(&e, &s, sql).await.unwrap();
+    }
+    check(
+        &e,
+        &s,
+        &[
+            ("EXECUTE s USING @a, @n", Ok(&["abc 1", "abc 2"])),
+            ("EXECUTE s2 USING @n", Ok(&["1", "2"])),
+            (
+                "EXECUTE s2 USING @s",
+                Err((1210, "Incorrect arguments to EXECUTE")),
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A text of several statements is checked a statement at a time: a
+/// routine's variable is an operand in its body only. Neither text runs.
+#[tokio::test]
+async fn several_statements_are_checked_one_by_one() {
+    let (e, s) = engine().await;
+    check(
+        &e,
+        &s,
+        &[
+            (
+                "SELECT 1; SELECT id FROM t ORDER BY id LIMIT @v",
+                Err((1064, "near '@v' at line 1")),
+            ),
+            (
+                "CREATE PROCEDURE q(n INT) BEGIN SELECT id FROM t LIMIT n; END; \
+                 SELECT id FROM t LIMIT n",
+                Err((1327, "Undeclared variable: n")),
+            ),
+        ],
+    )
+    .await;
+    // `Engine::execute`, the embedded API's entry, checks a client's text
+    // as `execute_text` does: a `DELETE ... LIMIT -1` deletes nothing.
+    for sql in ["DELETE FROM t LIMIT -1", "DELETE FROM t LIMIT NULL"] {
+        let Err(err) = e.execute(sql, Privilege::Admin, &s).await else {
+            panic!("{sql}: ran");
+        };
+        assert_eq!(err.mysql_code(), 1064, "{sql}: {err}");
+    }
+    assert_eq!(run(&e, &s, "SELECT COUNT(*) FROM t").await.unwrap(), ["5"]);
+}
