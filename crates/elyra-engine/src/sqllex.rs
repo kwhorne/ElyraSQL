@@ -604,6 +604,270 @@ fn defines_routine(statement: &str) -> bool {
     false
 }
 
+/// What [`check_limit_operands`] found wrong with a `LIMIT` operand.
+#[derive(Debug, PartialEq, Eq)]
+pub enum LimitOperandError {
+    /// MySQL's 1064, its whole text: near the operand, at its line.
+    Syntax(String),
+    /// MySQL's 1327: a name that is no declared local variable (outside a
+    /// routine there are none).
+    Undeclared(String),
+}
+
+/// Check the operands of every `LIMIT` in `sql` (`LIMIT n`, `LIMIT m, n`,
+/// `LIMIT n OFFSET m`) as MySQL's grammar reads them: each one an unsigned
+/// integer literal, a `?` parameter or a routine's local variable. A user
+/// variable (`LIMIT @v`), a system variable, an expression (`LIMIT 1+1`,
+/// `LIMIT (2)`) or a literal of another kind (`TRUE`, `1e0`, `0x02`, `-1`,
+/// `'2'`, `NULL`) is a syntax error (1064); a name outside a routine
+/// definition is 1327.
+///
+/// `written`: `sql` is a text as a client wrote it. Otherwise values were put
+/// into it (an `EXECUTE`'s parameters, a routine's variables, written as
+/// literals), and the forms a value is written as -- a string, a negative or
+/// decimal number, `NULL` -- are left to the evaluation in a `LIMIT`; a `@v`
+/// or an expression is still refused, as the text had it.
+pub fn check_limit_operands(sql: &str, written: bool) -> Result<(), LimitOperandError> {
+    scan_limits(sql, written, &mut |_| {})
+}
+
+/// The positions (0-based, in text order) of the `?` placeholders of `sql`
+/// that are `LIMIT` operands, whose values `EXECUTE` checks.
+pub fn limit_placeholders(sql: &str) -> Vec<usize> {
+    let mut at = Vec::new();
+    if scan_limits(sql, true, &mut |offset| at.push(offset)).is_err() {
+        return Vec::new();
+    }
+    if at.is_empty() {
+        return at;
+    }
+    let marks: Vec<usize> = code_bytes(sql)
+        .filter(|c| c.byte == b'?')
+        .map(|c| c.index)
+        .collect();
+    at.iter()
+        .filter_map(|offset| marks.iter().position(|m| m == offset))
+        .collect()
+}
+
+/// Every `LIMIT`'s operands, checked; `placeholder` is given the byte
+/// offset of each `?` operand.
+fn scan_limits(
+    sql: &str,
+    written: bool,
+    placeholder: &mut dyn FnMut(usize),
+) -> Result<(), LimitOperandError> {
+    if !sql
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"limit"))
+    {
+        return Ok(());
+    }
+    let sql = sql.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    let scan = LimitScan {
+        sql,
+        written,
+        routine: defines_routine(sql.trim_start()),
+    };
+    let bytes = sql.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    for code in code_bytes(sql) {
+        let at = code.index;
+        // A word of its own: not `t.limit`, `@limit` or inside a word.
+        let starts_word = word(code.byte)
+            && (at == 0 || !(word(bytes[at - 1]) || matches!(bytes[at - 1], b'.' | b'@')));
+        if !starts_word || !keyword_at(sql, at, "limit") {
+            continue;
+        }
+        scan.limit_at(at + 5, placeholder)?;
+    }
+    Ok(())
+}
+
+/// `at` past white space and comments.
+fn skip_blank(sql: &str, mut at: usize) -> usize {
+    let bytes = sql.as_bytes();
+    loop {
+        match bytes.get(at) {
+            Some(c) if c.is_ascii_whitespace() => at += 1,
+            Some(b'#') => at = line_end(bytes, at),
+            Some(b'-') if dash_comment_at(bytes, at) => at = line_end(bytes, at),
+            Some(b'/') if bytes.get(at + 1) == Some(&b'*') && bytes.get(at + 2) != Some(&b'!') => {
+                at = match sql[at + 2..].find("*/") {
+                    Some(end) => at + 2 + end + 2,
+                    None => bytes.len(),
+                };
+            }
+            _ => return at,
+        }
+    }
+}
+
+fn line_end(bytes: &[u8], at: usize) -> usize {
+    bytes[at..]
+        .iter()
+        .position(|&c| c == b'\n')
+        .map_or(bytes.len(), |end| at + end + 1)
+}
+
+struct LimitScan<'a> {
+    sql: &'a str,
+    written: bool,
+    routine: bool,
+}
+
+impl LimitScan<'_> {
+    /// The operands of the `LIMIT` whose keyword ends at `at`.
+    fn limit_at(
+        &self,
+        at: usize,
+        placeholder: &mut dyn FnMut(usize),
+    ) -> Result<(), LimitOperandError> {
+        let sql = self.sql;
+        let mut at = self.operand(skip_blank(sql, at), placeholder)?;
+        at = skip_blank(sql, at);
+        let bytes = sql.as_bytes();
+        let second = match bytes.get(at) {
+            Some(b',') => Some(at + 1),
+            Some(_) if keyword_at(sql, at, "offset") => Some(at + 6),
+            _ => None,
+        };
+        if let Some(second) = second {
+            at = skip_blank(sql, self.operand(skip_blank(sql, second), placeholder)?);
+        }
+        match bytes.get(at) {
+            None | Some(b';' | b')') => Ok(()),
+            // The next clause (`FOR UPDATE`, `UNION`, `INTO`, ...).
+            Some(c) if c.is_ascii_alphabetic() => Ok(()),
+            Some(_) => Err(limit_syntax_error(sql, at)),
+        }
+    }
+
+    /// One `LIMIT` operand at `at`; the offset after it.
+    fn operand(
+        &self,
+        at: usize,
+        placeholder: &mut dyn FnMut(usize),
+    ) -> Result<usize, LimitOperandError> {
+        let (sql, routine, pasted) = (self.sql, self.routine, !self.written);
+        let bytes = sql.as_bytes();
+        let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+        let digits_from = |mut at: usize| {
+            while bytes.get(at).is_some_and(u8::is_ascii_digit) {
+                at += 1;
+            }
+            at
+        };
+        // A quoted string, `'...'`, from its opening quote.
+        let string_end = |at: usize| {
+            let quote = bytes[at];
+            let mut i = at + 1;
+            while i < bytes.len() {
+                // An escape, or a doubled quote.
+                if bytes[i] == b'\\' || (bytes[i] == quote && bytes.get(i + 1) == Some(&quote)) {
+                    i += 2;
+                } else if bytes[i] == quote {
+                    return i + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            bytes.len()
+        };
+        match bytes.get(at) {
+            Some(b'?') => {
+                placeholder(at);
+                Ok(digits_from(at + 1))
+            }
+            // A value put into the text: a string, a negative number.
+            Some(b'\'') if pasted => Ok(string_end(at)),
+            Some(b'-') if pasted => {
+                let number = skip_blank(sql, at + 1);
+                if bytes.get(number).is_some_and(u8::is_ascii_digit) {
+                    let end = digits_from(number);
+                    Ok(match bytes.get(end) {
+                        Some(b'.') => digits_from(end + 1),
+                        _ => end,
+                    })
+                } else {
+                    Err(limit_syntax_error(sql, at))
+                }
+            }
+            Some(b'`') => {
+                let end = string_end(at);
+                if routine {
+                    Ok(end)
+                } else {
+                    let name = sql[at + 1..end.saturating_sub(1).max(at + 1)].replace("``", "`");
+                    Err(LimitOperandError::Undeclared(name))
+                }
+            }
+            Some(&c) if word(c) => {
+                let mut end = at;
+                while bytes.get(end).is_some_and(|&c| word(c)) {
+                    end += 1;
+                }
+                let text = &sql[at..end];
+                let lower = text.to_ascii_lowercase();
+                if c.is_ascii_digit() {
+                    if text.bytes().all(|b| b.is_ascii_digit()) {
+                        // A decimal number put into the text.
+                        if bytes.get(end) == Some(&b'.') {
+                            return match pasted {
+                                true => Ok(digits_from(end + 1)),
+                                false => Err(limit_syntax_error(sql, at)),
+                            };
+                        }
+                        let significant = text.trim_start_matches('0');
+                        if significant.len() > 20
+                            || (significant.len() == 20 && significant > "18446744073709551615")
+                        {
+                            return Err(limit_syntax_error(sql, at));
+                        }
+                        return Ok(end);
+                    }
+                    let number = |rest: &str, radix: u32| {
+                        !rest.is_empty() && rest.chars().all(|c| c.is_digit(radix))
+                    };
+                    let exponent = lower
+                        .split_once('e')
+                        .is_some_and(|(mantissa, power)| number(mantissa, 10) && number(power, 10));
+                    let prefixed = lower
+                        .strip_prefix("0x")
+                        .is_some_and(|rest| number(rest, 16))
+                        || lower.strip_prefix("0b").is_some_and(|rest| number(rest, 2));
+                    if exponent || prefixed {
+                        return Err(limit_syntax_error(sql, at));
+                    }
+                }
+                match lower.as_str() {
+                    // A value put into the text.
+                    "null" if pasted => Ok(end),
+                    "x" if pasted && bytes.get(end) == Some(&b'\'') => Ok(string_end(end)),
+                    "x" | "b" if bytes.get(end) == Some(&b'\'') => Err(limit_syntax_error(sql, at)),
+                    "null" | "true" | "false" | "all" | "default" => {
+                        Err(limit_syntax_error(sql, at))
+                    }
+                    _ if routine => Ok(end),
+                    _ => Err(LimitOperandError::Undeclared(text.to_string())),
+                }
+            }
+            _ => Err(limit_syntax_error(sql, at)),
+        }
+    }
+}
+
+/// MySQL's 1064 near byte `at` of `sql`, at its line.
+fn limit_syntax_error(sql: &str, at: usize) -> LimitOperandError {
+    let near: String = sql[at..].chars().take(80).collect();
+    let line = 1 + sql[..at].matches('\n').count();
+    LimitOperandError::Syntax(format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to your \
+         MySQL server version for the right syntax to use near '{near}' at line {line}"
+    ))
+}
+
 /// Byte offset of the first top-level code byte satisfying `want`, which is
 /// given the whole statement and the candidate's offset so it can look ahead.
 pub fn find_top_level(sql: &str, want: impl Fn(&str, CodeByte) -> bool) -> Option<usize> {

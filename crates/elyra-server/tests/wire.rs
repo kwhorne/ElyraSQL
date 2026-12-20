@@ -21049,3 +21049,43 @@ async fn a_read_only_server_reads_stale_views_and_writes_nothing() {
     let n: Option<i64> = writer.query_first("SELECT n FROM ro_mv").await.unwrap();
     assert_eq!(n, Some(2), "refreshed for a reader who is no administrator");
 }
+
+/// A `LIMIT` operand on both protocols, as MySQL 8.4.3 reads it: `LIMIT ?`
+/// prepares and takes its value; `LIMIT @v` is 1064 near it at prepare and
+/// as a text query.
+#[tokio::test]
+async fn limit_operands_on_both_protocols() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE lim (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO lim VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    c.query_drop("SET @v = 2").await.unwrap();
+    let ids: Vec<i64> = c
+        .exec("SELECT id FROM lim ORDER BY id LIMIT ?", (2,))
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![1, 2]);
+    let near = "You have an error in your SQL syntax; check the manual that corresponds to \
+                your MySQL server version for the right syntax to use near '@v' at line 1";
+    let prepared = c
+        .prep("SELECT id FROM lim ORDER BY id LIMIT @v")
+        .await
+        .unwrap_err();
+    let text = c
+        .query_drop("SELECT id FROM lim ORDER BY id LIMIT @v")
+        .await
+        .unwrap_err();
+    for error in [prepared, text] {
+        match error {
+            mysql_async::Error::Server(error) => {
+                assert_eq!(error.code, 1064, "{}", error.message);
+                assert!(error.message.ends_with(near), "{}", error.message);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

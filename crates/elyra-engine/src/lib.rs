@@ -21,12 +21,16 @@ pub mod embedix;
 mod eval;
 mod exec;
 mod ft;
+#[cfg(test)]
+mod group_subquery_tests;
 mod idalloc;
 mod index;
 mod indexddl;
 mod interval;
 mod jsonvalue;
 mod keyenc;
+#[cfg(test)]
+mod limit_operand_tests;
 pub mod lockmgr;
 #[cfg(test)]
 mod matview_privilege_tests;
@@ -1269,6 +1273,8 @@ impl Engine {
         privilege: Privilege,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
+        // A text as a client wrote it: see `execute_text`.
+        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
         self.execute_as(sql, privilege, "", sess).await
     }
 
@@ -2464,6 +2470,10 @@ impl Engine {
             }
             return Ok(out);
         }
+        // A `LIMIT` operand as MySQL's grammar takes it, in the text as the
+        // client wrote it (`LIMIT -1`, `LIMIT '2'` are 1064 here; the plan
+        // cache's shape would have `?` for them).
+        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
         // `SHOW WARNINGS` reads the area a planned statement would clear.
         if !diag::is_diagnostic_statement(sql) {
             if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
@@ -2738,6 +2748,11 @@ impl Engine {
     /// once on a prepared statement's text.
     fn parse_frontend(&self, sql: &str, sess: &Session) -> Result<Frontend> {
         let dialect = MySqlDialect {};
+        // A `LIMIT` operand as MySQL's grammar takes it, read before user
+        // variables are put into the text: `LIMIT @v` is 1064, as `LIMIT
+        // 1+1` is. The text may hold values put in (an EXECUTE's, a
+        // routine's), which the evaluation takes.
+        sqllex::check_limit_operands(sql, false).map_err(limit_operand_error)?;
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
             Cow::Owned(exec::substitute_uvars_pasted(
@@ -5762,6 +5777,9 @@ fn parse_create_trigger(sql: &str) -> Result<catalog::TriggerDef> {
 /// procedure name, its definition (parameter names + body), and the text after
 /// the name as written.
 fn parse_create_procedure(sql: &str) -> Result<(String, proc::ProcDef, String)> {
+    // A `LIMIT` in the body takes an integer or a local variable, not a
+    // user variable: MySQL refuses `LIMIT @v` here (1064), not at CALL.
+    sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
     let lower = sql.to_ascii_lowercase();
     let after_proc = lower
         .find("procedure")
@@ -8067,13 +8085,16 @@ fn query_has_from(q: &sqlparser::ast::Query) -> bool {
             // A FROM-less SELECT still needs the full engine when its projection
             // or WHERE contains a subquery (scalar / EXISTS / IN), or when it
             // has row-filtering (WHERE, HAVING) or paging clauses, which the lightweight literal
-            // evaluator does not apply.
+            // evaluator does not apply, or an aggregate.
             !s.from.is_empty()
                 || s.selection.is_some()
                 || s.having.is_some()
                 || q.limit.is_some()
                 || q.offset.is_some()
                 || select_has_subquery(s)
+                // `SELECT AVG(10)`, `SELECT COUNT(*)`: an aggregate over the
+                // one row a FROM-less SELECT has.
+                || crate::aggregate::projection_has_aggregate(&s.projection)
         }
         _ => true,
     }
@@ -14811,5 +14832,13 @@ mod binary_padding_tests {
             rows(&e, &s, "SELECT HEX(b), LENGTH(b) FROM tc").await,
             ["610000 3"]
         );
+    }
+}
+
+/// The error of a `LIMIT` operand MySQL's grammar does not take.
+pub(crate) fn limit_operand_error(error: sqllex::LimitOperandError) -> Error {
+    match error {
+        sqllex::LimitOperandError::Syntax(message) => Error::Parse(message),
+        sqllex::LimitOperandError::Undeclared(name) => Error::UndeclaredVariable(name),
     }
 }

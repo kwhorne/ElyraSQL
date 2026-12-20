@@ -734,6 +734,20 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
                 .await;
         }
+        // A `LIMIT` takes an integer, a `?` or a routine's variable, as
+        // MySQL's grammar reads it when it prepares (`LIMIT @v` is 1064).
+        if let Err(error) = elyra_engine::sqllex::check_limit_operands(query, true) {
+            let (kind, message) = match error {
+                elyra_engine::sqllex::LimitOperandError::Syntax(message) => {
+                    (ErrorKind::ER_PARSE_ERROR, message)
+                }
+                elyra_engine::sqllex::LimitOperandError::Undeclared(name) => (
+                    ErrorKind::ER_SP_UNDECLARED_VAR,
+                    format!("Undeclared variable: {name}"),
+                ),
+            };
+            return info.error(kind, message.as_bytes()).await;
+        }
         let param_count = prepared::count_placeholders(query);
         // Reserve a slot in the server-wide budget first: without this an
         // authenticated client could prepare without ever closing and grow

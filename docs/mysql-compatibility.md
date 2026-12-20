@@ -587,15 +587,19 @@ gaps:
   `ORDER BY`, `LIMIT` and `OFFSET`. `HAVING c` reads the column `GROUP BY`
   takes when the select list's `c` is another item (`SELECT n AS c ...
   GROUP BY c HAVING c > 1`), as MySQL does. An aggregate inside an aggregate
-  is 1111. Not yet: a window function in the `ORDER BY` of a grouped query
-  and a correlated subquery in a grouped query with windows are 1235;
-  `PERCENT_RANK`; `GROUP BY c` over a view, a CTE or a derived table MySQL
-  merges, where the select list's `c` is another column (`SELECT n AS c FROM
-  (SELECT c, n FROM t) d GROUP BY c`), groups by the relation's column,
-  where MySQL groups by the item (with or without windows); the same
-  `HAVING c` without a window reads the item, where MySQL reads the
-  column, and a `HAVING` without a window cannot read a grouped column the
-  select list does not have; a non-aggregated column of a query grouped
+  is 1111. Since the next release, a window function in the `ORDER BY` of
+  a grouped query (`ORDER BY ROW_NUMBER() OVER (...)`), a correlated
+  subquery beside windows, in `HAVING` or `ORDER BY`, and a subquery inside
+  `OVER (...)` run too (they were 1235), and so do a window beside a
+  correlated subquery and a window or a correlated subquery only in `ORDER
+  BY` without grouping. `GROUP BY c` and `HAVING c` over a view, a CTE or
+  a derived table MySQL merges, where the select list's `c` is another
+  plain column of it (`SELECT n AS c FROM (SELECT c, n FROM t) d GROUP BY
+  c`), take the item, as MySQL does; over a derived table MySQL does not
+  merge (`LIMIT`, `DISTINCT`), for an expression item and for a table's
+  own column they take the FROM's column. `HAVING c` reads a grouped
+  column the select list does not have. Not yet: `PERCENT_RANK`; a view
+  defined `ALGORITHM=TEMPTABLE` is read as merged; a non-aggregated column of a query grouped
   only by its aggregates (`SELECT id, SUM(COUNT(*)) OVER () FROM t`) is
   NULL, where MySQL gives the first row's;
   without `ORDER BY` the rows come in group order, where MySQL's follow the
@@ -604,6 +608,41 @@ gaps:
   columns name no source table; a window over a non-aggregated column that
   is not grouped reads one row of the group, where MySQL's default
   `ONLY_FULL_GROUP_BY` gives 1055.
+- **An aggregate of the outer query inside a subquery** (since the next
+  release) is computed over the outer query's groups, as in MySQL: `SELECT
+  a, (SELECT COUNT(*) FROM u WHERE u.x < SUM(t.b)) FROM t GROUP BY a`, the
+  same in `HAVING` and `ORDER BY`, and `SELECT (SELECT SUM(t.b)) FROM t`
+  (one row). MySQL's rule: an aggregate whose columns are all the outer
+  query's belongs to it (`SUM(t.b + u.x)` is the subquery's); one without
+  columns (`COUNT(*)`) is the subquery's in its select list and the outer
+  query's in its `WHERE`; such an aggregate makes the outer query
+  aggregated (one group without `GROUP BY`), and in an implicit group over
+  no rows the select list reads the subquery as NULL. An aggregate of a
+  query that is not aggregated otherwise, only in its `ORDER BY`, is 3029.
+  A subquery of a grouped query also reads the group's columns (`u.k <
+  t.k`). In a `WHERE` the aggregate is over the subquery's one row, as in
+  MySQL (`WHERE b >= (SELECT AVG(t.b))`). Aggregates without `FROM`
+  (`SELECT COUNT(*)`, `SELECT AVG(10)`) are over one row. Not yet: `GROUP
+  BY` a subquery holding an outer aggregate; 1247 for a subquery's
+  reference to an alias of an aggregate; `SUM((SELECT MAX(t.b)))` is 1235,
+  where MySQL gives 1111; a non-aggregated column beside such an aggregate
+  without `GROUP BY` (`SELECT id, (SELECT SUM(t.b)) FROM t`) is NULL, where
+  MySQL without `ONLY_FULL_GROUP_BY` gives the first row's.
+- **`LIMIT` operands** (since the next release) are what MySQL's grammar
+  takes: an unsigned integer literal (up to 18446744073709551615), a `?` of
+  a prepared statement, or a routine's parameter or local variable. A user
+  or system variable (`LIMIT @v`), an expression (`LIMIT 1+1`, `(2)`), a
+  negative, decimal, string, hex, bit, float, `NULL` or `TRUE` literal is
+  1064, `... near '@v' at line 1` as in MySQL (after ElyraSQL's `syntax
+  error:` prefix), in every statement that has a `LIMIT`, at `PREPARE` (both
+  protocols) and at `CREATE PROCEDURE`; a name outside a routine is 1327
+  `Undeclared variable: n`. `EXECUTE` refuses a `LIMIT ?` value that is a
+  string, a decimal or a float (1210) or negative (1690); NULL is 0. In a
+  routine a NULL variable is 0 and a negative one is read as unsigned
+  (`LIMIT n` with `n = -1` is every row), as in MySQL. Not yet: MySQL's
+  `The variable "n" has a non-integer based type` (1064) for a routine's
+  non-integer variable in a `LIMIT`; a value of the binary protocol's
+  `COM_STMT_EXECUTE` for a `LIMIT ?` is not checked as MySQL does.
 - **Select-list positions** (since 1.13.34): `GROUP BY 1` groups by the
   first item (a column, an alias's expression or any other expression), as
   MySQL does; it was read as the constant 1, so the query gave one group.
