@@ -6,6 +6,8 @@
 //! never fully materialised. This is what lets ElyraSQL handle large data
 //! under high traffic.
 
+#[cfg(test)]
+mod account_statement_tests;
 mod aggregate;
 mod aggspill;
 mod aiembed;
@@ -27,6 +29,8 @@ mod idalloc;
 mod index;
 mod indexddl;
 mod interval;
+#[cfg(test)]
+mod interval_tests;
 mod jsonvalue;
 mod keyenc;
 #[cfg(test)]
@@ -43,7 +47,11 @@ pub mod params;
 mod pasted_mark_tests;
 mod plancache;
 mod predicate;
+#[cfg(test)]
+mod privilege_error_tests;
 mod proc;
+#[cfg(test)]
+mod role_host_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
@@ -57,6 +65,8 @@ mod temporal;
 mod uniontype;
 #[cfg(test)]
 mod window_group_tests;
+#[cfg(test)]
+mod write_privilege_tests;
 pub use sessfn::Identity;
 mod session;
 mod sort;
@@ -778,6 +788,16 @@ impl Engine {
     ) -> Result<()> {
         use sqlparser::ast::{SelectItem, SetExpr};
 
+        // The `mysql` grant tables take global SELECT: ElyraSQL has no grants
+        // on the `mysql` schema, which MySQL would also accept.
+        if let Some(table) = grant_tables_read(stmt).first() {
+            let global_select = users::effective_global_privset(sess, user).await?
+                & elyra_core::users::priv_bits::SELECT
+                != 0;
+            if !global_select {
+                return Err(users::table_denied(sess, user, "SELECT", table));
+            }
+        }
         let tables = read_relations(stmt);
         if tables.is_empty() {
             return Ok(());
@@ -808,9 +828,7 @@ impl Engine {
                 if !is_relation {
                     continue;
                 }
-                return Err(Error::Query(format!(
-                    "access denied: SELECT command denied to user '{user}' for table '{t}'"
-                )));
+                return Err(users::table_denied(sess, user, "SELECT", t));
             };
             // Column-restricted: only a plain single-table SELECT can be verified.
             let simple = match stmt {
@@ -882,9 +900,18 @@ impl Engine {
                     .iter()
                     .any(|column| predicate::identifier_eq(column, r))
                 {
-                    return Err(Error::Query(format!(
-                        "access denied: no SELECT privilege on column '{t}.{r}'"
-                    )));
+                    // `SELECT *` is refused for the table, a column named for
+                    // the column, as in MySQL (1142, 1143).
+                    if all {
+                        return Err(users::table_denied(sess, user, "SELECT", t));
+                    }
+                    return Err(Error::ColumnAccessDenied(Box::new([
+                        "SELECT".into(),
+                        user.into(),
+                        users::client_host(sess, user),
+                        r.clone(),
+                        t.clone(),
+                    ])));
                 }
             }
         }
@@ -1131,9 +1158,7 @@ impl Engine {
         }
         let have = users::effective_table_privset(sess, user, name).await?;
         if have & elyra_core::users::priv_bits::CREATE == 0 {
-            return Err(Error::Query(format!(
-                "access denied: CREATE command denied to user '{user}' for table '{name}'"
-            )));
+            return Err(users::table_denied(sess, user, "CREATE", name));
         }
         Ok(())
     }
@@ -1555,6 +1580,21 @@ impl Engine {
         // Cheap keyword dispatch on a short prefix — statements can be huge
         // (bulk INSERT), so never lowercase the whole thing here.
         let trimmed = sql.trim_start();
+        // An account statement with comments, a tab or a newline between its
+        // words, or a trailing `;` runs as its plain form: the checks below
+        // that read the statement's first bytes (implicit commit, read-only
+        // transaction) know it only in that form. `/* c */ CREATE USER ...`
+        // was a syntax error, and `SHOW GRANTS;` on a read-only node refused.
+        if users::is_user_stmt(trimmed) {
+            let statement = trimmed.trim_end().trim_end_matches(';');
+            let plain = sqllex::plain_code(statement);
+            let plain = plain.as_deref().unwrap_or(statement);
+            // Never longer, and the same once plain: this recurses at most a
+            // few times.
+            if plain != trimmed {
+                return Box::pin(self.execute_as(plain, privilege, user, sess)).await;
+            }
+        }
         let head: String = trimmed
             .chars()
             .take(24)
@@ -1762,9 +1802,12 @@ impl Engine {
         // rejects; see `tableopts`. The other specifications run as usual.
         if head.starts_with("alter table") {
             if let Some(alter) = tableopts::alter_table(trimmed) {
-                require_privilege(
+                require_table_privilege(
                     self.statement_privilege(privilege, user, sess).await?,
                     PrivilegedAction::AlterTable,
+                    (sess, user, self.node_read_only()),
+                    "ALTER",
+                    &mysql_table_name_fragment(&alter.table)?,
                 )?;
                 let table =
                     exec::stored_table_ident(sess, &mysql_table_name_fragment(&alter.table)?)?;
@@ -1848,9 +1891,18 @@ impl Engine {
         // ALTER TABLE ... RENAME INDEX as a malformed column rename. Handle
         // those narrow MySQL forms before the generic frontend.
         if let Some(rename) = parse_mysql_rename(trimmed) {
-            require_privilege(
+            // RENAME TABLE needs DROP and ALTER on the old name; ALTER TABLE
+            // ... RENAME INDEX, ALTER.
+            let (privileges, table) = match &rename {
+                MysqlRename::Table { old, .. } => ("DROP, ALTER", old),
+                MysqlRename::Index { table, .. } => ("ALTER", table),
+            };
+            require_table_privilege(
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::Rename,
+                (sess, user, self.node_read_only()),
+                privileges,
+                table,
             )?;
             let result = match rename {
                 MysqlRename::Table { old, new } => {
@@ -1876,9 +1928,18 @@ impl Engine {
         // KEY forms. Parse these narrow DDL statements before the generic
         // frontend so schema tools can remove indexes and keys.
         if let Some(drop) = parse_mysql_drop(trimmed) {
-            require_privilege(
+            // `DROP INDEX i ON t` needs INDEX; `ALTER TABLE t DROP ...`, ALTER.
+            let privileges = if head.starts_with("drop") {
+                "INDEX"
+            } else {
+                "ALTER"
+            };
+            require_table_privilege(
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::AlterTable,
+                (sess, user, self.node_read_only()),
+                privileges,
+                &drop.table,
             )?;
             let table = exec::stored_table_ident(sess, &drop.table)?;
             let result = match drop.kind {
@@ -2390,7 +2451,19 @@ impl Engine {
         // executed here, not by the SQL frontend.
         if users::is_user_stmt(trimmed) {
             let granted = self.statement_privilege(privilege, user, sess).await?;
-            return Ok(vec![users::execute(sql, sess, granted).await?]);
+            // A read-only node refuses account changes for what it is, not
+            // with MySQL's missing-privilege errors.
+            if self.node_read_only()
+                && granted < Privilege::Admin
+                && !users::is_show_grants(trimmed)
+            {
+                return Err(Error::Query(
+                    "access denied: user management requires ADMIN privilege".into(),
+                ));
+            }
+            return Ok(vec![
+                Box::pin(users::execute(sql, sess, user, granted)).await?,
+            ]);
         }
 
         // Embedding-index DDL: also parsed here, for the same reason.
@@ -2575,7 +2648,9 @@ impl Engine {
         {
             return None;
         }
-        let frontend = self.parse_frontend(sql, sess).ok()?;
+        let (frontend, item_names) =
+            temporal::recording_item_names(|| self.parse_frontend(sql, sess));
+        let frontend = frontend.ok()?;
         let [stmt] = frontend.statements.as_slice() else {
             return None;
         };
@@ -2616,6 +2691,7 @@ impl Engine {
             ansi_quotes: sess.ansi_quotes(),
             writes: text_statement_writes(&head),
             columns_checked,
+            item_names: item_names.into(),
         })
     }
 
@@ -2694,6 +2770,17 @@ impl Engine {
                             }
                         }
                         std::ops::ControlFlow::<()>::Continue(())
+                    });
+                    // A select item named by its text names it with the
+                    // values, as the query wrote them.
+                    temporal::bind_item_names(&mut statements, &plan.item_names, &|k| {
+                        if parameters {
+                            Some("?".into())
+                        } else {
+                            literals
+                                .get(k.checked_sub(1)?)
+                                .map(|l| l.as_ref().to_string())
+                        }
                     });
                     self.run_statements(
                         statements,
@@ -2815,6 +2902,9 @@ impl Engine {
         // spelling while retaining the existing full-column index behaviour.
         if let Some(stripped) = strip_index_prefix_lengths(&subst_sql) {
             subst_sql = Cow::Owned(stripped);
+        }
+        if let Some(rewritten) = rewrite_text_lengths(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
         }
         // CHANGE/MODIFY parse column options manually in sqlparser 0.53 and
         // omit COLLATE. Rewrite only top-level ALTER TABLE collation clauses to
@@ -2976,14 +3066,18 @@ impl Engine {
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
+            // One instant per statement, so every NOW()-family read agrees,
+            // and a TIME read as a date is on CURDATE()'s date.
+            let now = predicate::wall_micros();
+            sess.diagnostics()
+                .set_today(now + i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
             let rewrite = |stmt: &mut Statement| {
                 sessfn::rewrite(
                     stmt,
                     sess.last_insert_id(),
                     sess.row_count(),
                     &database,
-                    // One instant per statement, so every NOW()-family read agrees.
-                    predicate::wall_micros(),
+                    now,
                     // The session offset: the local now-family and
                     // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
                     sess.time_zone_offset_minutes(),
@@ -3027,30 +3121,20 @@ impl Engine {
             let effective = self
                 .effective_privilege(privilege, user, &stmt, sess)
                 .await?;
-            require_privilege(effective, PrivilegedAction::Statement(need))?;
-            // Every table the statement reads, column grants included.
-            if !user.is_empty() {
-                self.authorize_reads(user, &stmt, sess).await?;
-            }
-            // A statement after the first in one query string: the same implicit
-            // commit as above, per statement.
-            if sess.in_txn() && sess.implicit_commit_allowed() && commits_implicitly(&stmt) {
-                sess.commit().await?;
-            }
-            // A read-only transaction (or session) refuses every write before it
-            // runs. It used to accept START TRANSACTION READ ONLY and then let
-            // writes through, so only a ROLLBACK undid them.
-            if sess.read_only_now() && statement_writes(&stmt) {
-                return Err(Error::ReadOnlyTransaction);
-            }
-            // An autocommit statement that touches a table is its own
-            // transaction: it uses up a pending `SET TRANSACTION` access mode.
-            // One that touches none (`SELECT 1`, `SELECT @@var`) does not, as
-            // in MySQL.
-            if statement_writes(&stmt) || !read_relations(&stmt).is_empty() {
-                sess.consume_next_access_unless_implicit();
-            }
-            // Fine-grained write enforcement: within the write tier, require the
+            require_privilege(effective, PrivilegedAction::Statement(need)).map_err(|error| {
+                // A session with no account (the MCP server's) keeps the
+                // tier's message, MySQL's naming an account; so does a
+                // read-only node, whose cap is no missing privilege.
+                match statement_denial(&stmt) {
+                    Some((privileges, table)) if !user.is_empty() && !self.node_read_only() => {
+                        users::table_denied(sess, user, privileges, &table)
+                    }
+                    _ => error,
+                }
+            })?;
+            // Fine-grained write enforcement, before the reads as in MySQL
+            // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
+            // SELECT on `s`): within the write tier, require the
             // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
             // not merely "some write". Skipped for Admin/open-auth connections
             // (full access) and for reads/DDL (handled by the tier/Admin gates).
@@ -3079,11 +3163,31 @@ impl Engine {
                     let have = users::effective_table_privset(sess, user, &t).await?;
                     if have & need_bits != need_bits {
                         let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{user}' for table '{t}'"
-                        )));
+                        return Err(users::table_denied(sess, user, &missing, &t));
                     }
                 }
+            }
+            // Every table the statement reads, column grants included.
+            if !user.is_empty() {
+                self.authorize_reads(user, &stmt, sess).await?;
+            }
+            // A statement after the first in one query string: the same implicit
+            // commit as above, per statement.
+            if sess.in_txn() && sess.implicit_commit_allowed() && commits_implicitly(&stmt) {
+                sess.commit().await?;
+            }
+            // A read-only transaction (or session) refuses every write before it
+            // runs. It used to accept START TRANSACTION READ ONLY and then let
+            // writes through, so only a ROLLBACK undid them.
+            if sess.read_only_now() && statement_writes(&stmt) {
+                return Err(Error::ReadOnlyTransaction);
+            }
+            // An autocommit statement that touches a table is its own
+            // transaction: it uses up a pending `SET TRANSACTION` access mode.
+            // One that touches none (`SELECT 1`, `SELECT @@var`) does not, as
+            // in MySQL.
+            if statement_writes(&stmt) || !read_relations(&stmt).is_empty() {
+                sess.consume_next_access_unless_implicit();
             }
             // Outbound embedding calls are side effects and resource consumers;
             // resolve them only after every statement-level authorization gate.
@@ -3894,6 +3998,9 @@ pub struct PreparedPlan {
     /// For a SELECT: when its column check last passed. Shared by the clones
     /// of a plan, as by the sessions that run it from the plan cache.
     columns_checked: Option<std::sync::Arc<ColumnsChecked>>,
+    /// The names `temporal::rewrite` gave select items from the statement's
+    /// text, which hold its placeholders (see `temporal::bind_item_names`).
+    item_names: std::sync::Arc<[String]>,
 }
 
 /// When a plan's query last passed the column check `execute_stmt` runs
@@ -5203,7 +5310,19 @@ fn read_relations(stmt: &Statement) -> Vec<String> {
             let mut v = ins.source.as_ref().map(relations).unwrap_or_default();
             if let Some(on) = &ins.on {
                 v.extend(relations(on));
-                v.push(ins.table_name.clone());
+                // `ON DUPLICATE KEY UPDATE c = <literal>` reads nothing of the
+                // row it updates, and MySQL asks no SELECT for it; any other
+                // expression may (`c = c + 1`, `VALUES(c)`), and takes SELECT
+                // on the table.
+                let reads_row = match on {
+                    sqlparser::ast::OnInsert::DuplicateKeyUpdate(assignments) => assignments
+                        .iter()
+                        .any(|a| !matches!(a.value, Expr::Value(_))),
+                    _ => true,
+                };
+                if reads_row {
+                    v.push(ins.table_name.clone());
+                }
             }
             v
         }
@@ -5265,6 +5384,37 @@ fn read_relations(stmt: &Statement) -> Vec<String> {
     tables.sort_unstable();
     tables.dedup();
     tables
+}
+
+/// The `mysql` grant tables `stmt` reads: `user`, `db`, `role_edges` and
+/// `default_roles`, every one ElyraSQL has. MySQL lets only an account with
+/// SELECT on them (or on `mysql.*` or `*.*`) read them: 1142 otherwise.
+fn grant_tables_read(stmt: &Statement) -> Vec<String> {
+    use sqlparser::ast::{ObjectName, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct Relations(Vec<String>);
+    impl Visitor for Relations {
+        type Break = ();
+        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+            if let [schema, table] = relation.0.as_slice() {
+                let table = table.value.to_ascii_lowercase();
+                if schema.value.eq_ignore_ascii_case("mysql")
+                    && matches!(
+                        table.as_str(),
+                        "user" | "db" | "role_edges" | "default_roles"
+                    )
+                {
+                    self.0.push(table);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut r = Relations::default();
+    let _ = stmt.visit(&mut r);
+    r.0
 }
 
 /// The tables a statement uses, for table locks: those it writes, and those
@@ -5899,6 +6049,75 @@ impl PrivilegedAction {
     }
 }
 
+/// What MySQL names when it refuses `stmt` a table privilege (1142): the
+/// privileges the statement needs and the table, for the statements on one
+/// table. `REPLACE` needs INSERT and DELETE, `TRUNCATE` DROP.
+fn statement_denial(stmt: &Statement) -> Option<(&'static str, String)> {
+    use sqlparser::ast::ObjectType;
+    let (privileges, name) = match stmt {
+        Statement::Insert(ins) => (
+            if ins.replace_into {
+                "INSERT, DELETE"
+            } else if insert_updates(ins) {
+                "INSERT, UPDATE"
+            } else {
+                "INSERT"
+            },
+            object_name_last(&ins.table_name),
+        ),
+        Statement::Update { table, .. } => ("UPDATE", single_base_table(table)),
+        Statement::Delete(_) => ("DELETE", stmt_targets(stmt).into_iter().next()),
+        Statement::CreateTable(ct) => ("CREATE", object_name_last(&ct.name)),
+        Statement::CreateView { name, .. } => ("CREATE VIEW", object_name_last(name)),
+        Statement::AlterTable { name, .. } => ("ALTER", object_name_last(name)),
+        Statement::CreateIndex(ci) => ("INDEX", object_name_last(&ci.table_name)),
+        Statement::Truncate { table_names, .. } => (
+            "DROP",
+            table_names.first().and_then(|t| object_name_last(&t.name)),
+        ),
+        Statement::Drop {
+            object_type: ObjectType::Table | ObjectType::View,
+            names,
+            ..
+        } => ("DROP", names.first().and_then(object_name_last)),
+        _ => return None,
+    };
+    name.map(|name| (privileges, name))
+}
+
+/// Whether an INSERT updates the row it collides with: `ON DUPLICATE KEY
+/// UPDATE`, or an `ON CONFLICT ... DO UPDATE`.
+fn insert_updates(ins: &sqlparser::ast::Insert) -> bool {
+    use sqlparser::ast::{OnConflictAction, OnInsert};
+    match &ins.on {
+        Some(OnInsert::DuplicateKeyUpdate(_)) => true,
+        Some(OnInsert::OnConflict(conflict)) => {
+            matches!(conflict.action, OnConflictAction::DoUpdate(_))
+        }
+        _ => false,
+    }
+}
+
+/// [`require_privilege`] for an action on `table`, refused as MySQL refuses
+/// it: 1142 naming `privileges` and the table.
+///
+/// A session with no account, and a read-only node -- whose cap is no
+/// missing privilege -- keep the tier's message.
+fn require_table_privilege(
+    granted: Privilege,
+    action: PrivilegedAction,
+    (sess, user, read_only_node): (&Session, &str, bool),
+    privileges: &str,
+    table: &sqlparser::ast::ObjectName,
+) -> Result<()> {
+    require_privilege(granted, action).map_err(|error| match object_name_last(table) {
+        Some(table) if !user.is_empty() && !read_only_node => {
+            users::table_denied(sess, user, privileges, &table)
+        }
+        _ => error,
+    })
+}
+
 fn require_privilege(granted: Privilege, action: PrivilegedAction) -> Result<()> {
     let required = action.required();
     if granted >= required {
@@ -5953,6 +6172,13 @@ fn required_privilege(stmt: &Statement) -> Privilege {
 fn required_privset(stmt: &Statement) -> u32 {
     use elyra_core::users::priv_bits::*;
     match stmt {
+        // REPLACE deletes the row it replaces, and ON DUPLICATE KEY UPDATE
+        // updates it: MySQL takes DELETE and UPDATE for them as well, before
+        // any row is written (1142 naming the one missing, INSERT first).
+        // INSERT alone used to be enough, so an account with only INSERT
+        // rewrote rows it had no right to delete or update.
+        Statement::Insert(ins) if ins.replace_into => INSERT | DELETE,
+        Statement::Insert(ins) if insert_updates(ins) => INSERT | UPDATE,
         Statement::Insert(_) => INSERT,
         Statement::Update { .. } => UPDATE,
         Statement::Delete(_) => DELETE,
@@ -6792,12 +7018,57 @@ fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::Object
         .ok_or_else(|| Error::Parse(format!("invalid qualified {keyword} object name")))
 }
 
+/// `sql` with the quoted host of every `'user'@'host'` replaced by a plain
+/// word: the SQL tokenizer refuses `@'host'`, so `GRANT ... TO 'u'@'%'` was
+/// a syntax error. Only the object scope is read from what this returns.
+fn without_quoted_hosts(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                // A quoted string or name, copied whole ('' and \' inside).
+                out.push(c);
+                while let Some(d) = chars.next() {
+                    out.push(d);
+                    if d == '\\' && c != '`' {
+                        if let Some(e) = chars.next() {
+                            out.push(e);
+                        }
+                    } else if d == c {
+                        if chars.peek() == Some(&c) {
+                            out.push(chars.next().unwrap_or(c));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '@' if matches!(chars.peek(), Some('\'' | '"' | '`')) => {
+                let quote = chars.next().unwrap_or('\'');
+                while let Some(d) = chars.next() {
+                    if d == quote {
+                        if chars.peek() == Some(&quote) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push_str("@host");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn mysql_grant_scope(
     sql: &str,
     db: &Session,
     separator: &str,
 ) -> Result<Option<String>> {
-    let tokens = mysql_ddl_tokens(sql)
+    let tokens = mysql_ddl_tokens(&without_quoted_hosts(sql))
         .ok_or_else(|| Error::Parse("invalid GRANT/REVOKE object scope".into()))?;
     let end = (0..tokens.len())
         .rfind(|&position| mysql_keyword(&tokens, position, separator))
@@ -7446,6 +7717,112 @@ fn strip_create_table_options(sql: &str) -> Option<String> {
 /// collation compares exactly.
 const EXACT_TABLE_COLLATION: &str = " COLLATE=utf8mb4_bin";
 
+/// `TEXT(n)` in a column definition, as the TEXT type MySQL makes of it:
+/// the smallest that holds `n` characters of the column's character set --
+/// four bytes each in utf8mb4, so `TEXT(63)` is a `TINYTEXT` (252 bytes),
+/// `TEXT(64)` a `TEXT` and `TEXT(16384)` a `MEDIUMTEXT`. A `CHARACTER SET`
+/// after it counts too: `TEXT(255) CHARACTER SET latin1` is a `TINYTEXT`.
+/// `sqlparser` 0.53 has no length on `TEXT`, and refused it.
+///
+/// Only a `TEXT` right after a name is one, in `CREATE` and `ALTER`: a key
+/// part `KEY (text(10))` follows a parenthesis or a comma, and is left alone.
+/// A length past 4294967295 is left too, for the parser to refuse.
+fn rewrite_text_lengths(sql: &str) -> Option<String> {
+    let statement = sql.trim_start().as_bytes();
+    if !(keyword_at(statement, 0, b"create") || keyword_at(statement, 0, b"alter"))
+        || !contains_ci(sql, "text")
+    {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let skip_space = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let mut out = String::new();
+    let mut copied = 0;
+    for code in crate::sqllex::code_bytes(sql) {
+        let at = code.index;
+        if !code.byte.eq_ignore_ascii_case(&b't')
+            || at < copied
+            || !crate::sqllex::keyword_at(sql, at, "text")
+        {
+            continue;
+        }
+        let follows_name = sql[..at]
+            .trim_end()
+            .bytes()
+            .last()
+            .is_some_and(|b| b == b'`' || b == b'"' || b == b'_' || b.is_ascii_alphanumeric());
+        let open = skip_space(at + 4);
+        if !follows_name || bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let digits_start = skip_space(open + 1);
+        let mut digits_end = digits_start;
+        while bytes.get(digits_end).is_some_and(u8::is_ascii_digit) {
+            digits_end += 1;
+        }
+        let close = skip_space(digits_end);
+        if digits_end == digits_start || bytes.get(close) != Some(&b')') {
+            continue;
+        }
+        let Some(length) = sql[digits_start..digits_end]
+            .parse::<u64>()
+            .ok()
+            .filter(|&length| length <= u64::from(u32::MAX))
+        else {
+            continue;
+        };
+        let octets = length.saturating_mul(text_charset_bytes(&sql[close + 1..]));
+        let keyword = match octets {
+            0..=255 => "TINYTEXT",
+            256..=65_535 => "TEXT",
+            65_536..=16_777_215 => "MEDIUMTEXT",
+            _ => "LONGTEXT",
+        };
+        out.push_str(&sql[copied..at]);
+        out.push_str(keyword);
+        copied = close + 1;
+    }
+    (copied > 0).then(|| {
+        out.push_str(&sql[copied..]);
+        out
+    })
+}
+
+/// The most bytes a character takes in the character set a column
+/// definition's rest names first (`CHARACTER SET latin1`, `CHARSET ascii`),
+/// before the next column: 4 for utf8mb4 and when none is named.
+fn text_charset_bytes(rest: &str) -> u64 {
+    let words: Vec<&str> = rest
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(' || c == '=')
+        .filter(|word| !word.is_empty())
+        .take(3)
+        .collect();
+    let name = match words.as_slice() {
+        [character, set, name, ..]
+            if character.eq_ignore_ascii_case("character") && set.eq_ignore_ascii_case("set") =>
+        {
+            *name
+        }
+        [charset, name, ..] if charset.eq_ignore_ascii_case("charset") => *name,
+        _ => return 4,
+    };
+    match name
+        .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "latin1" | "ascii" | "binary" | "latin2" | "cp1250" | "cp1251" | "cp1252" => 1,
+        "ucs2" => 2,
+        "utf8" | "utf8mb3" => 3,
+        _ => 4,
+    }
+}
+
 /// Strip MySQL key-part prefix lengths from inline `CREATE TABLE` indexes.
 ///
 /// `sqlparser` 0.53 parses an inline key column as an [`Ident`] and therefore
@@ -7828,6 +8205,9 @@ pub fn fuzz_preprocess_parse(sql: &str) {
         s = x;
     }
     if let Some(x) = strip_index_prefix_lengths(&s) {
+        s = x;
+    }
+    if let Some(x) = rewrite_text_lengths(&s) {
         s = x;
     }
     let _ = parse_update_modifiers(&s);
@@ -8419,8 +8799,8 @@ mod comma_update_tests {
 mod mysql_ddl_compat_tests {
     use super::{
         mysql_show_index_table, parse_mysql_rename, require_privilege,
-        rewrite_alter_column_collations, strip_create_table_options, strip_index_prefix_lengths,
-        Engine, MysqlRename, PrivilegedAction,
+        rewrite_alter_column_collations, rewrite_text_lengths, strip_create_table_options,
+        strip_index_prefix_lengths, Engine, MysqlRename, PrivilegedAction,
     };
     use crate::catalog;
     use crate::dialect::MySqlDialect;
@@ -8457,6 +8837,35 @@ mod mysql_ddl_compat_tests {
                 .as_deref(),
             Some("CREATE TABLE `as_of` (id INT)")
         );
+    }
+
+    /// `TEXT(n)` after a column's name is the TEXT type that holds it; a key
+    /// part, a literal, a quoted name and other statements are left alone.
+    #[test]
+    fn text_lengths_become_the_type_that_holds_them() {
+        assert_eq!(
+            rewrite_text_lengths(
+                "CREATE TABLE t (a TEXT(63), `b` text ( 64 ), c TEXT(255) CHARSET latin1, \
+                 d VARCHAR(5) DEFAULT 'TEXT(9)', KEY k (text(5)), KEY j (a, text(4)))"
+            )
+            .as_deref(),
+            Some(
+                "CREATE TABLE t (a TINYTEXT, `b` TEXT, c TINYTEXT CHARSET latin1, \
+                 d VARCHAR(5) DEFAULT 'TEXT(9)', KEY k (text(5)), KEY j (a, text(4)))"
+            )
+        );
+        assert_eq!(
+            rewrite_text_lengths("ALTER TABLE t MODIFY a TEXT(16384)").as_deref(),
+            Some("ALTER TABLE t MODIFY a MEDIUMTEXT")
+        );
+        for unchanged in [
+            "SELECT 'a TEXT(5)'",
+            "CREATE TABLE t (a TEXT)",
+            "CREATE TABLE t (a TEXT(4294967296))",
+            "CREATE TABLE t (`a TEXT(5)` INT)",
+        ] {
+            assert_eq!(rewrite_text_lengths(unchanged), None, "{unchanged}");
+        }
     }
 
     #[test]
@@ -12497,6 +12906,8 @@ mod schema_cache_race_tests {
 mod prepared_plan_tests;
 
 #[cfg(test)]
+mod text_limit_tests;
+#[cfg(test)]
 mod truncation_tests;
 #[cfg(test)]
 mod warnings_tests;
@@ -14499,8 +14910,10 @@ mod granted_role_tests {
                 .await
                 .err()
                 .expect(sql);
+            // MySQL's 1142 where MySQL names a table, ElyraSQL's own
+            // refusal for the rest.
             assert!(
-                error.to_string().contains("access denied"),
+                error.mysql_code() == 1142 || error.to_string().contains("access denied"),
                 "{sql}: {error}"
             );
         }

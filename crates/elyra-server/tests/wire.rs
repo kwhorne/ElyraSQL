@@ -853,8 +853,10 @@ async fn session_setup_statements_need_no_privilege() {
         .query_drop("CREATE TABLE nope (id INT)")
         .await
         .unwrap_err();
+    // MySQL's 1142, its text; the host is the client's, as USER() gives it.
     assert!(
-        matches!(denied, mysql_async::Error::Server(ref e) if e.message.contains("access denied")),
+        matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
+            && e.message == "CREATE command denied to user 'reader'@'127.0.0.1' for table 'nope'"),
         "{denied:?}"
     );
 }
@@ -12085,7 +12087,7 @@ async fn call_returns_each_select_as_a_result_set() {
 /// Privilege checks read through a cache; every change must still take effect
 /// on the very next statement of a connection that has been reading all along
 /// (and so has the old answer cached): a global revoke and re-grant, a role
-/// granted and taken away, and a table grant.
+/// activated and taken away, and a table grant.
 #[tokio::test]
 async fn privilege_changes_apply_to_the_next_statement_of_a_reading_connection() {
     let srv = TestServer::start_with_auth("root", "rootpw").await;
@@ -12125,6 +12127,13 @@ async fn privilege_changes_apply_to_the_next_statement_of_a_reading_connection()
     ] {
         root.query_drop(sql).await.unwrap();
     }
+    // A role granted while connected is not active until SET ROLE, as in
+    // MySQL; the role's own privileges then count at once.
+    assert!(
+        reader.query_drop(read).await.is_err(),
+        "a role granted after login counted before SET ROLE"
+    );
+    reader.query_drop("SET ROLE ALL").await.unwrap();
     reader.query_drop(read).await.unwrap();
     root.query_drop("REVOKE cache_readers FROM cache_reader")
         .await
@@ -16652,6 +16661,117 @@ async fn reset_connection_starts_the_session_afresh() {
     .unwrap();
 }
 
+/// `mysql.user` (and the other `mysql` grant tables) were readable by any
+/// account: no password hash -- `authentication_string` is empty -- but
+/// every account's name and privileges. Refused now as MySQL refuses them,
+/// 1142, over the text and the binary protocol; global SELECT reads them.
+/// The host is the client's, as `USER()` gives it.
+#[tokio::test]
+async fn the_mysql_grant_tables_are_refused_without_select() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE USER gt_v IDENTIFIED BY 'passw0rd1'",
+        "CREATE USER gt_g IDENTIFIED BY 'passw0rd1'",
+        "GRANT SELECT ON *.* TO gt_g",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut v = srv.conn_as("gt_v", "passw0rd1").await;
+    let host: String = v.query_first("SELECT USER()").await.unwrap().unwrap();
+    let host = host.rsplit('@').next().unwrap().to_string();
+    for table in ["user", "db", "role_edges", "default_roles"] {
+        let sql = format!("SELECT COUNT(*) FROM mysql.{table}");
+        let expected = (
+            1142,
+            format!("SELECT command denied to user 'gt_v'@'{host}' for table '{table}'"),
+        );
+        for error in [
+            v.query_drop(sql.as_str()).await.unwrap_err(),
+            v.exec_drop(sql.as_str(), ()).await.unwrap_err(),
+        ] {
+            match error {
+                mysql_async::Error::Server(e) => assert_eq!((e.code, e.message), expected),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    let mut g = srv.conn_as("gt_g", "passw0rd1").await;
+    let n: i64 = g
+        .exec_first("SELECT COUNT(*) FROM mysql.user WHERE User LIKE 'gt%'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
+/// A connection's active roles are the ones granted when it logged in, as in
+/// MySQL with `activate_all_roles_on_login=ON`: a role granted later does not
+/// count until `SET ROLE` or a new login (`COM_CHANGE_USER` is one), and
+/// `COM_RESET_CONNECTION`, which is none, keeps what was active. A role
+/// granted to a connected account used to count at once, and a reset used to
+/// activate every role again.
+#[tokio::test]
+async fn roles_are_activated_at_login_and_kept_by_a_reset() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE wr_t (id INT)",
+        "CREATE USER wr_u IDENTIFIED BY 'passw0rd1'",
+        "CREATE ROLE wr_a, 'wr_b'@'localhost'",
+        "GRANT SELECT ON wr_t TO wr_a",
+        "GRANT INSERT ON wr_t TO 'wr_b'@'localhost'",
+        "GRANT wr_a TO wr_u",
+    ] {
+        root.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    async fn roles(c: &mut mysql_async::Conn) -> String {
+        c.query_first("SELECT CURRENT_ROLE()")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let insert = "INSERT INTO wr_t VALUES (1)";
+    let mut u = srv.conn_as("wr_u", "passw0rd1").await;
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    root.query_drop("GRANT 'wr_b'@'localhost' TO wr_u")
+        .await
+        .unwrap();
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    assert!(u.query_drop(insert).await.is_err());
+
+    // A reset is no login: the active roles stay, SET ROLE's too.
+    assert!(u.reset().await.unwrap());
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    assert!(u.query_drop(insert).await.is_err());
+    u.query_drop("SET ROLE NONE").await.unwrap();
+    assert!(u.reset().await.unwrap());
+    assert_eq!(roles(&mut u).await, "NONE");
+    assert!(u.query_drop("SELECT * FROM wr_t").await.is_err());
+
+    // A change of user is a login: every role granted now.
+    u.change_user(
+        mysql_async::ChangeUserOpts::default()
+            .with_user(Some("wr_u".into()))
+            .with_pass(Some("passw0rd1".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+    u.query_drop(insert).await.unwrap();
+    let mut fresh = srv.conn_as("wr_u", "passw0rd1").await;
+    assert_eq!(roles(&mut fresh).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+
+    // A revoke applies to the next statement, though the role is listed.
+    root.query_drop("REVOKE 'wr_b'@'localhost' FROM wr_u")
+        .await
+        .unwrap();
+    assert!(u.query_drop(insert).await.is_err());
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+}
+
 /// `COM_CHANGE_USER` authenticates the new user and gives it a new session.
 /// It used to be answered with an OK: the client believed it had changed
 /// user, while the session went on as the old one -- with its privileges --
@@ -16686,7 +16806,8 @@ async fn change_user_authenticates_the_new_user() {
     assert_eq!(v, Some(None), "the old session's variables are gone");
     let denied = c.query_drop("INSERT INTO cu VALUES (1)").await.unwrap_err();
     assert!(
-        matches!(denied, mysql_async::Error::Server(ref e) if e.message.contains("access denied")),
+        matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
+            && e.message == "INSERT command denied to user 'reader'@'127.0.0.1' for table 'cu'"),
         "the reader's privileges apply: {denied:?}"
     );
 
@@ -18891,6 +19012,190 @@ async fn time_addition_matches_mysql() {
             V::Date(2024, 1, 30, 23, 59, 59, 0),
         ]
     );
+}
+
+#[tokio::test]
+async fn interval_results_match_mysql() {
+    // An interval's result has MySQL's type and fractional digits, and is
+    // sent with exactly those digits: a TIME moved by a time unit is a TIME
+    // (it was NULL), by a date unit a DATETIME today; a DATETIME has the most
+    // digits of its operand and the interval -- six for a microsecond unit
+    // and for a SECOND of text or a DOUBLE, the value's own for a DECIMAL.
+    // Before, a fraction was sent with six digits and only when not zero.
+    // Generated from MySQL 8.4's answers.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE ti (id INT PRIMARY KEY, d DATE, dt DATETIME, dt3 DATETIME(3), t TIME, t2 TIME(2), f DOUBLE, n DECIMAL(5,2))",
+        "INSERT INTO ti VALUES (1, '2024-01-31', '2024-01-31 10:00:00', '2024-01-31 10:00:00.125', '10:00:00', '-01:30:00.25', 1.5, 2.5), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let render = |rows: Vec<mysql_async::Row>| {
+        let columns: Vec<(T, u8)> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| (c.column_type(), c.decimals()))
+            .collect();
+        let values = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        (values, columns)
+    };
+    type Case<'a> = (&'a str, &'a str, Vec<(T, u8)>);
+    let cases: Vec<Case> = vec![
+        (
+            "SELECT TIME '10:00' + INTERVAL 1 HOUR, TIME '10:00:00.5' + INTERVAL 1 SECOND, TIME '10:00:00' + INTERVAL 1.5 SECOND, TIME '10:00:00' + INTERVAL '1.5' SECOND, TIME '10:00:00' + INTERVAL 1 MICROSECOND, TIME '10:00' + INTERVAL '1.5' SECOND_MICROSECOND, TIME '838:59:58' + INTERVAL 1000000 MICROSECOND",
+            "11:00:00,10:00:01.5,10:00:01.5,10:00:01.500000,10:00:00.000001,10:00:01.500000,838:59:59.000000",
+            vec![
+                (T::MYSQL_TYPE_TIME, 0),
+                (T::MYSQL_TYPE_TIME, 1),
+                (T::MYSQL_TYPE_TIME, 1),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+            ],
+        ),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL 1 DAY, DATE '2024-01-01' + INTERVAL 1000000 MICROSECOND, TIMESTAMP '2024-01-01 10:00:00' + INTERVAL 1.5 SECOND, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL 3/2 SECOND, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL 1.5e0 SECOND, DATE_ADD(TIMESTAMP '2024-01-01 10:00:00.5', INTERVAL 1 DAY), TIMESTAMPADD(SECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00'), DATE '2024-01-01' - INTERVAL '1.000000' SECOND_MICROSECOND",
+            "2024-01-02,2024-01-01 00:00:01.000000,2024-01-01 10:00:01.5,2024-01-01 00:00:01.5000,2024-01-01 00:00:01.500000,2024-01-02 10:00:00.5,2024-01-01 00:00:01.5,2023-12-31 23:59:59.000000",
+            vec![
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 4),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 6),
+            ],
+        ),
+        (
+            "SELECT d + INTERVAL f SECOND, dt + INTERVAL n SECOND, dt3 + INTERVAL 1 SECOND, t2 + INTERVAL 1 HOUR, t + INTERVAL n SECOND, d + INTERVAL 1 DAY, TIME '10:00:00' + INTERVAL 1 DAY > '2000-01-01' FROM ti ORDER BY id",
+            "2024-01-31 00:00:01.500000,2024-01-31 10:00:02.50,2024-01-31 10:00:01.125,-00:30:00.25,10:00:02.50,2024-02-01,1;NULL,NULL,NULL,NULL,NULL,NULL,1",
+            vec![
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 2),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_TIME, 2),
+                (T::MYSQL_TYPE_TIME, 2),
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_LONGLONG, 0),
+            ],
+        ),
+        // `SQL_TSI_` units are typed as the plain ones.
+        (
+            "SELECT TIMESTAMPADD(SQL_TSI_SECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00'), TIMESTAMPADD(SQL_TSI_HOUR, 1, CAST(NULL AS TIME))",
+            "2024-01-01 00:00:01.5,NULL",
+            vec![(T::MYSQL_TYPE_DATETIME, 1), (T::MYSQL_TYPE_TIME, 0)],
+        ),
+        // A column of NULLs keeps the type.
+        (
+            "SELECT t + INTERVAL 1 HOUR, t + INTERVAL 1 DAY, d + INTERVAL 1 DAY, dt3 + INTERVAL 1 MINUTE, TIMESTAMPADD(MICROSECOND, 1, d), CAST(NULL AS DATE) + INTERVAL 1.5 SECOND FROM ti WHERE id = 2",
+            "NULL,NULL,NULL,NULL,NULL,NULL",
+            vec![
+                (T::MYSQL_TYPE_TIME, 0),
+                (T::MYSQL_TYPE_DATETIME, 0),
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+            ],
+        ),
+    ];
+    for (sql, want, columns) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(render(rows), (want.to_string(), columns), "{sql}");
+    }
+    // Over the binary protocol: the same types and digits.
+    use mysql_async::Value as V;
+    let stmt = c
+        .prep("SELECT t + INTERVAL ? SECOND, d + INTERVAL 1 MICROSECOND, dt3 + INTERVAL 1 DAY, TIME '10:00:00' + INTERVAL 1.5 SECOND FROM ti WHERE id = 1")
+        .await
+        .unwrap();
+    let row: mysql_async::Row = c.exec_first(&stmt, ("1.5",)).await.unwrap().unwrap();
+    let columns: Vec<(T, u8)> = row
+        .columns_ref()
+        .iter()
+        .map(|c| (c.column_type(), c.decimals()))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            (T::MYSQL_TYPE_TIME, 6),
+            (T::MYSQL_TYPE_DATETIME, 6),
+            (T::MYSQL_TYPE_DATETIME, 3),
+            (T::MYSQL_TYPE_TIME, 1),
+        ]
+    );
+    assert_eq!(
+        row.unwrap(),
+        [
+            V::Time(false, 0, 10, 0, 1, 500_000),
+            V::Date(2024, 1, 31, 0, 0, 0, 1),
+            V::Date(2024, 2, 1, 10, 0, 0, 125_000),
+            V::Time(false, 0, 10, 0, 1, 500_000),
+        ]
+    );
+    // A query planned once for its shape names its columns with its own
+    // values: `DATE '2024-01-01' + INTERVAL ?1 DAY` was the name.
+    for _ in 0..2 {
+        let rows: Vec<mysql_async::Row> = c
+            .query("SELECT 7, DATE '2024-01-01' + INTERVAL 5 DAY, CONCAT('?1', TIME '10:00')")
+            .await
+            .unwrap();
+        let names: Vec<String> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "7",
+                "DATE '2024-01-01' + INTERVAL 5 DAY",
+                "CONCAT('?1', TIME '10:00')"
+            ]
+        );
+    }
+    // An alias the query wrote keeps its text, `?1` and all, as in MySQL.
+    let name_of = |rows: &[mysql_async::Row]| -> Vec<String> {
+        rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect()
+    };
+    for _ in 0..2 {
+        let rows: Vec<mysql_async::Row> = c
+            .query("SELECT 7 AS `x ?1`, DATE '2024-01-01' AS `y ?1`, DATE '2024-01-01' + INTERVAL 5 DAY")
+            .await
+            .unwrap();
+        assert_eq!(
+            name_of(&rows),
+            ["x ?1", "y ?1", "DATE '2024-01-01' + INTERVAL 5 DAY"]
+        );
+    }
+    let rows: Vec<mysql_async::Row> = c
+        .exec("SELECT ? AS `n ?2`, TIME '10:00' + INTERVAL ? HOUR", (5, 5))
+        .await
+        .unwrap();
+    assert_eq!(name_of(&rows), ["n ?2", "TIME '10:00' + INTERVAL ? HOUR"]);
 }
 
 #[tokio::test]

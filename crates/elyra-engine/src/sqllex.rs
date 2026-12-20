@@ -63,6 +63,114 @@ pub fn dash_comment_at(bytes: &[u8], i: usize) -> bool {
             .is_none_or(|&c| c == b' ' || c.is_ascii_control())
 }
 
+/// The first `n` words of `sql`, lower-cased: runs of letters, digits, `_`
+/// and `$` in code. A comment, a literal, whitespace or any other symbol
+/// ends a word, as MySQL reads `SHOW/* c */GRANTS;` as `SHOW GRANTS`. Stops
+/// reading after the `n`th word, so a long statement costs no more than its
+/// start.
+pub fn leading_words(sql: &str, n: usize) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut last: Option<usize> = None;
+    for code in code_bytes(sql) {
+        let joined = last.is_some_and(|l| code.index == l + 1);
+        last = Some(code.index);
+        let part = code.byte.is_ascii_alphanumeric() || code.byte == b'_' || code.byte == b'$';
+        if !(part && joined) && !word.is_empty() {
+            words.push(std::mem::take(&mut word));
+            if words.len() == n {
+                return words;
+            }
+        }
+        if part {
+            word.push(code.byte.to_ascii_lowercase() as char);
+        }
+    }
+    if !word.is_empty() && words.len() < n {
+        words.push(word);
+    }
+    words
+}
+
+/// `sql` with each comment read as the space it stands for, every run of
+/// whitespace outside literals and quoted identifiers as one space, and no
+/// space at either end; `None` when that is `sql` itself. Literals and quoted
+/// identifiers are kept byte for byte.
+///
+/// The account statements are recognised by their first words; this is the
+/// form their text checks (implicit commit, read-only transaction) expect,
+/// which `CREATE /* c */ USER` or `GRANT\nSELECT` is not.
+pub fn plain_code(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut space = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let comment_end = match b {
+            b'#' => Some(line_end(bytes, i)),
+            b'-' if dash_comment_at(bytes, i) => Some(line_end(bytes, i)),
+            b'/' if bytes.get(i + 1) == Some(&b'*') => Some(
+                bytes[i + 2..]
+                    .windows(2)
+                    .position(|w| w == b"*/")
+                    .map_or(bytes.len(), |p| i + 2 + p + 2),
+            ),
+            _ => None,
+        };
+        if let Some(end) = comment_end {
+            space = true;
+            i = end;
+            continue;
+        }
+        if b.is_ascii_whitespace() {
+            space = true;
+            i += 1;
+            continue;
+        }
+        if space && !out.is_empty() {
+            out.push(b' ');
+        }
+        space = false;
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if c == b'\\' && b != b'`' {
+                    i = (i + 2).min(bytes.len());
+                } else if c == b && bytes.get(i + 1) == Some(&b) {
+                    i += 2;
+                } else if c == b {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.extend_from_slice(&bytes[start..i]);
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    if out == bytes {
+        return None;
+    }
+    // Every byte copied is either ASCII or part of a character copied whole
+    // (the delimiters above are ASCII, so no cut falls inside a character).
+    String::from_utf8(out).ok()
+}
+
+/// The byte after the line comment starting at `i`: past its newline, or the
+/// end of the input.
+fn line_end(bytes: &[u8], i: usize) -> usize {
+    bytes[i..]
+        .iter()
+        .position(|&c| c == b'\n')
+        .map_or(bytes.len(), |p| i + p + 1)
+}
+
 /// `sql` with a space between the two `-` of every `--` that is not a
 /// comment, or `None` when it has none. sqlparser's tokenizer starts a comment
 /// at any `--`, so `SELECT 1--1` was `SELECT 1`; MySQL starts one only where
@@ -800,13 +908,6 @@ fn skip_blank(sql: &str, mut at: usize) -> usize {
     }
 }
 
-fn line_end(bytes: &[u8], at: usize) -> usize {
-    bytes[at..]
-        .iter()
-        .position(|&c| c == b'\n')
-        .map_or(bytes.len(), |end| at + end + 1)
-}
-
 struct LimitScan<'a> {
     sql: &'a str,
     written: bool,
@@ -1526,5 +1627,52 @@ mod tests {
                 c.index
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod plain_code_tests {
+    use super::{leading_words, plain_code};
+
+    #[test]
+    fn leading_words_read_through_comments_and_stop_at_symbols() {
+        for sql in [
+            "SHOW GRANTS",
+            "SHOW GRANTS;",
+            "  show\tgrants ;",
+            "/* c */ SHOW GRANTS",
+            "SHOW/* c */GRANTS",
+            "-- c\nSHOW GRANTS",
+            "# c\nSHOW GRANTS FOR u",
+        ] {
+            assert_eq!(leading_words(sql, 2), ["show", "grants"], "{sql}");
+        }
+        assert_eq!(leading_words("SHOW GRANTSX", 2), ["show", "grantsx"]);
+        assert_eq!(leading_words("GRANT 'r' TO u", 2), ["grant", "to"]);
+        assert_eq!(leading_words("SET PASSWORD='x'", 2), ["set", "password"]);
+        assert_eq!(leading_words("SELECT 'æ'", 3), ["select"]);
+    }
+
+    #[test]
+    fn plain_code_keeps_literals_and_drops_comments() {
+        assert_eq!(plain_code("SHOW GRANTS"), None);
+        assert_eq!(
+            plain_code("/* c */ CREATE\n USER  u -- c\n IDENTIFIED BY 'a  /* b */ -- c'")
+                .as_deref(),
+            Some("CREATE USER u IDENTIFIED BY 'a  /* b */ -- c'")
+        );
+        assert_eq!(
+            plain_code("GRANT SELECT ON `a  b` TO \"x\"\"  y\" # c").as_deref(),
+            Some("GRANT SELECT ON `a  b` TO \"x\"\"  y\"")
+        );
+        assert_eq!(
+            plain_code("SET PASSWORD = 'it''s\\'  x'\t").as_deref(),
+            Some("SET PASSWORD = 'it''s\\'  x'")
+        );
+        // `--` without a space after it is no comment.
+        assert_eq!(plain_code("SELECT 1--1"), None);
+        // An unclosed comment or literal ends the input, without a panic.
+        assert_eq!(plain_code("GRANT /* x").as_deref(), Some("GRANT"));
+        assert_eq!(plain_code("GRANT 'æ").as_deref(), None);
     }
 }

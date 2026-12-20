@@ -395,6 +395,17 @@ async fn dropping_an_account_takes_its_default_roles_with_it() {
     assert_eq!(current_role(&e, &s, "u").await, "NONE");
 }
 
+/// Log `s` in as `user`, as the server does once the client has
+/// authenticated.
+async fn login(s: &Session, user: &str) {
+    s.set_identity(crate::Identity {
+        user: user.into(),
+        host: "localhost".into(),
+        connection_id: 2,
+    });
+    s.activate_login_roles().await;
+}
+
 /// A new login (the server sets the identity) starts with every role.
 #[tokio::test]
 async fn a_new_login_starts_with_every_role_active() {
@@ -402,11 +413,7 @@ async fn a_new_login_starts_with_every_role_active() {
     let s = e.session();
     ok(&e, &s, "u", "SET ROLE NONE").await;
     assert_eq!(current_role(&e, &s, "u").await, "NONE");
-    s.set_identity(crate::Identity {
-        user: "u".into(),
-        host: "localhost".into(),
-        connection_id: 2,
-    });
+    login(&s, "u").await;
     assert_eq!(
         current_role(&e, &s, "u").await,
         "`ra`@`%`,`rb`@`%`,`rc`@`%`"
@@ -513,11 +520,17 @@ async fn current_role_in_a_view_and_a_default_is_the_sessions() {
         column(&e, &root, "", "SELECT r FROM td ORDER BY a").await,
         ["`rb`@`%`", "`ra`@`%`,`rb`@`%`,`rc`@`%`"]
     );
-    // A grant by another session is seen by the next statement.
+    // A role granted by another session is not active until SET ROLE
+    // activates it, as in MySQL.
     admin(&e, &root, "GRANT rx TO u").await;
     assert_eq!(
         current_role(&e, &s, "u").await,
-        "`ra`@`%`,`rb`@`%`,`rc`@`%`,`rx`@`%`"
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`"
+    );
+    ok(&e, &s, "u", "SET ROLE ALL").await;
+    assert_eq!(
+        column(&e, &s, "u", "SELECT r FROM vr").await,
+        ["`ra`@`%`,`rb`@`%`,`rc`@`%`,`rx`@`%`"]
     );
 }
 
@@ -607,4 +620,131 @@ async fn a_read_only_session_refuses_set_default_role() {
     ok(&e, &s, "u", "SET ROLE DEFAULT").await;
     assert_eq!(current_role(&e, &s, "u").await, "NONE");
     let _ = root;
+}
+
+/// The roles a session has active are fixed when they are activated, at
+/// login or by SET ROLE, as MySQL 8.4 keeps them. A role granted to the
+/// account while it is connected gives nothing to that session until SET
+/// ROLE (or a new login) activates it; MySQL's CURRENT_ROLE() does not list
+/// it either. It used to count at once.
+#[tokio::test]
+async fn a_role_granted_after_login_is_not_active_until_set_role() {
+    let (e, root) = accounts().await;
+    let s = e.session();
+    login(&s, "u").await;
+    assert_eq!(can(&e, &s).await, [true, true, true, false]);
+
+    admin(&e, &root, "GRANT rx TO u").await;
+    assert_eq!(
+        current_role(&e, &s, "u").await,
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`"
+    );
+    assert_eq!(can(&e, &s).await, [true, true, true, false]);
+    // No default roles: DEFAULT activates none.
+    ok(&e, &s, "u", "SET ROLE DEFAULT").await;
+    assert_eq!(can(&e, &s).await, [false, false, false, false]);
+    // ALL is every role granted now.
+    ok(&e, &s, "u", "SET ROLE ALL").await;
+    assert_eq!(
+        current_role(&e, &s, "u").await,
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`,`rx`@`%`"
+    );
+    assert_eq!(can(&e, &s).await, [true, true, true, true]);
+
+    // After SET ROLE NONE, a role granted is not active either.
+    ok(&e, &s, "u", "SET ROLE NONE").await;
+    admin(&e, &root, "CREATE ROLE ry").await;
+    admin(&e, &root, "GRANT SELECT ON *.* TO ry").await;
+    admin(&e, &root, "GRANT ry TO u").await;
+    assert_eq!(current_role(&e, &s, "u").await, "NONE");
+    assert_eq!(can(&e, &s).await, [false, false, false, false]);
+    // A role granted since login may be named.
+    ok(&e, &s, "u", "SET ROLE ry").await;
+    assert_eq!(current_role(&e, &s, "u").await, "`ry`@`%`");
+    assert_eq!(can(&e, &s).await, [true, false, false, false]);
+
+    // ALL EXCEPT is fixed too: what is granted now, but the roles named.
+    ok(&e, &s, "u", "SET ROLE ALL EXCEPT rb, ry").await;
+    admin(&e, &root, "CREATE ROLE rz").await;
+    admin(&e, &root, "GRANT rz TO u").await;
+    assert_eq!(
+        current_role(&e, &s, "u").await,
+        "`ra`@`%`,`rc`@`%`,`rx`@`%`"
+    );
+
+    // A new login activates every role granted then.
+    let fresh = e.session();
+    login(&fresh, "u").await;
+    assert_eq!(
+        current_role(&e, &fresh, "u").await,
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`,`rx`@`%`,`ry`@`%`,`rz`@`%`"
+    );
+}
+
+/// A role revoked while it is active gives nothing from the next statement
+/// on, but stays among the active roles: CURRENT_ROLE() lists it, as MySQL
+/// does, and granted again it counts again. Dropped, it is listed too, and a
+/// role created again under its name and granted counts. Each case as
+/// MySQL 8.4 answers it.
+#[tokio::test]
+async fn a_role_revoked_while_active_is_listed_but_gives_nothing() {
+    let (e, root) = accounts().await;
+    let s = e.session();
+    login(&s, "u").await;
+    admin(&e, &root, "REVOKE rb FROM u").await;
+    // UPDATE ... WHERE reads, so it needs rb's SELECT too.
+    assert_eq!(can(&e, &s).await, [false, true, false, false]);
+    assert_eq!(
+        current_role(&e, &s, "u").await,
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`"
+    );
+    admin(&e, &root, "GRANT rb TO u").await;
+    assert_eq!(can(&e, &s).await, [true, true, true, false]);
+
+    admin(&e, &root, "DROP ROLE rc").await;
+    assert_eq!(can(&e, &s).await, [true, true, false, false]);
+    assert_eq!(
+        current_role(&e, &s, "u").await,
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`"
+    );
+    admin(&e, &root, "CREATE ROLE rc").await;
+    admin(&e, &root, "GRANT UPDATE ON t TO rc").await;
+    admin(&e, &root, "GRANT rc TO u").await;
+    assert_eq!(can(&e, &s).await, [true, true, true, false]);
+
+    // A role that is not active is not made so by being granted again.
+    ok(&e, &s, "u", "SET ROLE rb").await;
+    admin(&e, &root, "REVOKE ra FROM u").await;
+    admin(&e, &root, "GRANT ra TO u").await;
+    assert_eq!(can(&e, &s).await, [true, false, false, false]);
+}
+
+/// A privilege granted to or revoked from a role that is active applies to
+/// the next statement, as in MySQL, for roles activated at login too.
+#[tokio::test]
+async fn a_change_to_a_role_active_since_login_applies_at_once() {
+    let (e, root) = accounts().await;
+    let s = e.session();
+    login(&s, "u").await;
+    admin(&e, &root, "GRANT DELETE ON t TO ra").await;
+    assert_eq!(can(&e, &s).await, [true, true, true, true]);
+    admin(&e, &root, "REVOKE DELETE ON t FROM ra").await;
+    admin(&e, &root, "REVOKE SELECT ON *.* FROM rb").await;
+    assert_eq!(can(&e, &s).await, [false, true, false, false]);
+}
+
+/// COM_RESET_CONNECTION keeps the active roles, as in MySQL: it is no new
+/// login. The server builds a new session and hands it the old one's roles.
+#[tokio::test]
+async fn a_reset_session_keeps_its_active_roles() {
+    let (e, root) = accounts().await;
+    let s = e.session();
+    login(&s, "u").await;
+    ok(&e, &s, "u", "SET ROLE rb").await;
+    admin(&e, &root, "GRANT rx TO u").await;
+    let reset = e.session();
+    reset.set_identity(s.identity());
+    reset.inherit_roles(&s);
+    assert_eq!(current_role(&e, &reset, "u").await, "`rb`@`%`");
+    assert_eq!(can(&e, &reset).await, [true, false, false, false]);
 }
