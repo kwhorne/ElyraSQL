@@ -731,8 +731,7 @@ pub fn build_plan(
                     result_metadata: elyra_core::ResultColumnMetadata {
                         hybrid: crate::predicate::is_hybrid_expr(expr),
                         fractional_digits: crate::predicate::fractional_digits_with(expr, &|arg| {
-                            ident_index(arg, schema)
-                                .map(|i| crate::predicate::column_precision(&schema.columns[i]))
+                            ident_index(arg, schema).map(|i| schema.columns[i].clone())
                         }),
                         ..Default::default()
                     },
@@ -1312,6 +1311,8 @@ fn is_integer_function(name: &str) -> bool {
             | "bit_count"
             | "crc32"
             | "to_days"
+            | "to_seconds"
+            | "microsecond"
             | "datediff"
             | "day"
             | "dayofmonth"
@@ -1616,7 +1617,7 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
     }
     // `ADDTIME(t, '1:00')` over a TIME is a TIME, `TIMESTAMP(d)` a DATETIME.
     if let Some(ty) = crate::predicate::time_arith_type(expr, &|arg| {
-        ident_index(arg, schema).map(|i| schema.columns[i].ty.clone())
+        ident_index(arg, schema).map(|i| schema.columns[i].clone())
     }) {
         return ty;
     }

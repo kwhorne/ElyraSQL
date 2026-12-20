@@ -1610,3 +1610,130 @@ async fn decimal_precision_and_scale_are_read_and_refused_as_mysql_does() {
         1427
     );
 }
+
+#[tokio::test]
+async fn intervals_and_extract_read_text_as_mysql_does() {
+    let (e, s) = engine().await;
+    let incorrect = |v: &str| w(1292, &format!("Incorrect datetime value: '{v}'"));
+    assert_eq!(
+        answer(
+            &e,
+            &s,
+            "SELECT EXTRACT(YEAR_MONTH FROM 'garbage'), EXTRACT(HOUR_MINUTE FROM 'garbage'), \
+             EXTRACT(MICROSECOND FROM 'x')"
+        )
+        .await,
+        (
+            vec!["NULL NULL NULL".to_string()],
+            vec![
+                incorrect("garbage"),
+                truncated("time", "garbage"),
+                truncated("time", "x")
+            ]
+        )
+    );
+    assert_eq!(
+        answer(
+            &e,
+            &s,
+            "SELECT EXTRACT(YEAR_MONTH FROM '2024-01-15x'), EXTRACT(HOUR_MINUTE FROM '10:30x'), \
+             EXTRACT(DAY_HOUR FROM '2024-01-15 10:30x'), EXTRACT(YEAR_MONTH FROM 20240115), \
+             EXTRACT(YEAR_MONTH FROM 123)"
+        )
+        .await,
+        (
+            vec!["202401 1030 1510 202401 200001".to_string()],
+            vec![
+                truncated("date", "2024-01-15x"),
+                truncated("time", "10:30x"),
+                truncated("time", "2024-01-15 10:30x")
+            ]
+        )
+    );
+    // YEAR_MONTH takes a zero month as QUARTER does, and the zero date only
+    // without NO_ZERO_DATE.
+    assert_eq!(
+        answer(
+            &e,
+            &s,
+            "SELECT EXTRACT(YEAR_MONTH FROM '0000-00-00'), EXTRACT(YEAR_MONTH FROM '2024-00-01')"
+        )
+        .await,
+        (
+            vec!["NULL 202400".to_string()],
+            vec![incorrect("0000-00-00")]
+        )
+    );
+    run(&e, &s, "SET sql_mode = ''").await;
+    assert_eq!(
+        answer(&e, &s, "SELECT EXTRACT(YEAR_MONTH FROM '0000-00-00')").await,
+        (vec!["0".to_string()], vec![])
+    );
+    run(&e, &s, "SET sql_mode = DEFAULT").await;
+    // A TIME read as a date is on today's date.
+    assert_eq!(
+        run(
+            &e,
+            &s,
+            "SELECT YEAR(TIME '10:00') = YEAR(CURDATE()), \
+             DATE(TIME '30:00:00') = CURDATE() + INTERVAL 1 DAY"
+        )
+        .await,
+        vec!["1 1".to_string()]
+    );
+    // An interval's value or a date that is not all one is an error in a
+    // strict write, and a warning with IGNORE.
+    run(
+        &e,
+        &s,
+        "CREATE TABLE r6 (id INT PRIMARY KEY, d DATE, v VARCHAR(20))",
+    )
+    .await;
+    for (sql, message) in [
+        (
+            "INSERT INTO r6 VALUES (1, DATE_ADD('2024-01-01', INTERVAL '1x' DAY), NULL)",
+            "Truncated incorrect INTEGER value: '1x'",
+        ),
+        (
+            "INSERT INTO r6 VALUES (2, DATE_ADD('2024-01-01', INTERVAL '1.5x' SECOND), NULL)",
+            "Truncated incorrect DECIMAL value: '1.5x'",
+        ),
+        (
+            "INSERT INTO r6 VALUES (3, DATE_ADD('garbage', INTERVAL 1 DAY), NULL)",
+            "Incorrect datetime value: 'garbage'",
+        ),
+        (
+            "INSERT INTO r6 VALUES (4, NULL, EXTRACT(YEAR_MONTH FROM 'garbage'))",
+            "Incorrect datetime value: 'garbage'",
+        ),
+        (
+            "INSERT INTO r6 VALUES (5, NULL, EXTRACT(HOUR_MINUTE FROM 'garbage'))",
+            "Truncated incorrect time value: 'garbage'",
+        ),
+        (
+            "INSERT INTO r6 VALUES (6, NULL, TIMESTAMPADD(DAY, '2x', '2024-01-01'))",
+            "Truncated incorrect INTEGER value: '2x'",
+        ),
+        (
+            "INSERT INTO r6 VALUES (7, NULL, ADDDATE('2024-01-01', '3x'))",
+            "Truncated incorrect INTEGER value: '3x'",
+        ),
+    ] {
+        let (code, error, _) = fails(&e, &s, sql).await;
+        assert_eq!((code, error.as_str()), (1292, message), "{sql}");
+    }
+    assert_eq!(
+        answer(
+            &e,
+            &s,
+            "INSERT IGNORE INTO r6 VALUES (8, DATE_ADD('2024-01-01', INTERVAL '1x' DAY), NULL)"
+        )
+        .await
+        .1,
+        vec![truncated("INTEGER", "1x")]
+    );
+    assert_eq!(
+        run(&e, &s, "SELECT id, d FROM r6").await,
+        vec!["8 2024-01-02".to_string()]
+    );
+}

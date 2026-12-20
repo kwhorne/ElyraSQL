@@ -26,6 +26,8 @@ mod idalloc;
 mod index;
 mod indexddl;
 mod interval;
+#[cfg(test)]
+mod interval_tests;
 mod jsonvalue;
 mod keyenc;
 pub mod lockmgr;
@@ -2559,7 +2561,9 @@ impl Engine {
         {
             return None;
         }
-        let frontend = self.parse_frontend(sql, sess).ok()?;
+        let (frontend, item_names) =
+            temporal::recording_item_names(|| self.parse_frontend(sql, sess));
+        let frontend = frontend.ok()?;
         let [stmt] = frontend.statements.as_slice() else {
             return None;
         };
@@ -2600,6 +2604,7 @@ impl Engine {
             ansi_quotes: sess.ansi_quotes(),
             writes: text_statement_writes(&head),
             columns_checked,
+            item_names: item_names.into(),
         })
     }
 
@@ -2678,6 +2683,17 @@ impl Engine {
                             }
                         }
                         std::ops::ControlFlow::<()>::Continue(())
+                    });
+                    // A select item named by its text names it with the
+                    // values, as the query wrote them.
+                    temporal::bind_item_names(&mut statements, &plan.item_names, &|k| {
+                        if parameters {
+                            Some("?".into())
+                        } else {
+                            literals
+                                .get(k.checked_sub(1)?)
+                                .map(|l| l.as_ref().to_string())
+                        }
                     });
                     self.run_statements(
                         statements,
@@ -2794,6 +2810,9 @@ impl Engine {
         // spelling while retaining the existing full-column index behaviour.
         if let Some(stripped) = strip_index_prefix_lengths(&subst_sql) {
             subst_sql = Cow::Owned(stripped);
+        }
+        if let Some(rewritten) = rewrite_text_lengths(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
         }
         // CHANGE/MODIFY parse column options manually in sqlparser 0.53 and
         // omit COLLATE. Rewrite only top-level ALTER TABLE collation clauses to
@@ -2955,14 +2974,18 @@ impl Engine {
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
+            // One instant per statement, so every NOW()-family read agrees,
+            // and a TIME read as a date is on CURDATE()'s date.
+            let now = predicate::wall_micros();
+            sess.diagnostics()
+                .set_today(now + i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
             let rewrite = |stmt: &mut Statement| {
                 sessfn::rewrite(
                     stmt,
                     sess.last_insert_id(),
                     sess.row_count(),
                     &database,
-                    // One instant per statement, so every NOW()-family read agrees.
-                    predicate::wall_micros(),
+                    now,
                     // The session offset: the local now-family and
                     // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
                     sess.time_zone_offset_minutes(),
@@ -3875,6 +3898,9 @@ pub struct PreparedPlan {
     /// For a SELECT: when its column check last passed. Shared by the clones
     /// of a plan, as by the sessions that run it from the plan cache.
     columns_checked: Option<std::sync::Arc<ColumnsChecked>>,
+    /// The names `temporal::rewrite` gave select items from the statement's
+    /// text, which hold its placeholders (see `temporal::bind_item_names`).
+    item_names: std::sync::Arc<[String]>,
 }
 
 /// When a plan's query last passed the column check `execute_stmt` runs
@@ -7424,6 +7450,112 @@ fn strip_create_table_options(sql: &str) -> Option<String> {
 /// collation compares exactly.
 const EXACT_TABLE_COLLATION: &str = " COLLATE=utf8mb4_bin";
 
+/// `TEXT(n)` in a column definition, as the TEXT type MySQL makes of it:
+/// the smallest that holds `n` characters of the column's character set --
+/// four bytes each in utf8mb4, so `TEXT(63)` is a `TINYTEXT` (252 bytes),
+/// `TEXT(64)` a `TEXT` and `TEXT(16384)` a `MEDIUMTEXT`. A `CHARACTER SET`
+/// after it counts too: `TEXT(255) CHARACTER SET latin1` is a `TINYTEXT`.
+/// `sqlparser` 0.53 has no length on `TEXT`, and refused it.
+///
+/// Only a `TEXT` right after a name is one, in `CREATE` and `ALTER`: a key
+/// part `KEY (text(10))` follows a parenthesis or a comma, and is left alone.
+/// A length past 4294967295 is left too, for the parser to refuse.
+fn rewrite_text_lengths(sql: &str) -> Option<String> {
+    let statement = sql.trim_start().as_bytes();
+    if !(keyword_at(statement, 0, b"create") || keyword_at(statement, 0, b"alter"))
+        || !contains_ci(sql, "text")
+    {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let skip_space = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let mut out = String::new();
+    let mut copied = 0;
+    for code in crate::sqllex::code_bytes(sql) {
+        let at = code.index;
+        if !code.byte.eq_ignore_ascii_case(&b't')
+            || at < copied
+            || !crate::sqllex::keyword_at(sql, at, "text")
+        {
+            continue;
+        }
+        let follows_name = sql[..at]
+            .trim_end()
+            .bytes()
+            .last()
+            .is_some_and(|b| b == b'`' || b == b'"' || b == b'_' || b.is_ascii_alphanumeric());
+        let open = skip_space(at + 4);
+        if !follows_name || bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let digits_start = skip_space(open + 1);
+        let mut digits_end = digits_start;
+        while bytes.get(digits_end).is_some_and(u8::is_ascii_digit) {
+            digits_end += 1;
+        }
+        let close = skip_space(digits_end);
+        if digits_end == digits_start || bytes.get(close) != Some(&b')') {
+            continue;
+        }
+        let Some(length) = sql[digits_start..digits_end]
+            .parse::<u64>()
+            .ok()
+            .filter(|&length| length <= u64::from(u32::MAX))
+        else {
+            continue;
+        };
+        let octets = length.saturating_mul(text_charset_bytes(&sql[close + 1..]));
+        let keyword = match octets {
+            0..=255 => "TINYTEXT",
+            256..=65_535 => "TEXT",
+            65_536..=16_777_215 => "MEDIUMTEXT",
+            _ => "LONGTEXT",
+        };
+        out.push_str(&sql[copied..at]);
+        out.push_str(keyword);
+        copied = close + 1;
+    }
+    (copied > 0).then(|| {
+        out.push_str(&sql[copied..]);
+        out
+    })
+}
+
+/// The most bytes a character takes in the character set a column
+/// definition's rest names first (`CHARACTER SET latin1`, `CHARSET ascii`),
+/// before the next column: 4 for utf8mb4 and when none is named.
+fn text_charset_bytes(rest: &str) -> u64 {
+    let words: Vec<&str> = rest
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(' || c == '=')
+        .filter(|word| !word.is_empty())
+        .take(3)
+        .collect();
+    let name = match words.as_slice() {
+        [character, set, name, ..]
+            if character.eq_ignore_ascii_case("character") && set.eq_ignore_ascii_case("set") =>
+        {
+            *name
+        }
+        [charset, name, ..] if charset.eq_ignore_ascii_case("charset") => *name,
+        _ => return 4,
+    };
+    match name
+        .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "latin1" | "ascii" | "binary" | "latin2" | "cp1250" | "cp1251" | "cp1252" => 1,
+        "ucs2" => 2,
+        "utf8" | "utf8mb3" => 3,
+        _ => 4,
+    }
+}
+
 /// Strip MySQL key-part prefix lengths from inline `CREATE TABLE` indexes.
 ///
 /// `sqlparser` 0.53 parses an inline key column as an [`Ident`] and therefore
@@ -7806,6 +7938,9 @@ pub fn fuzz_preprocess_parse(sql: &str) {
         s = x;
     }
     if let Some(x) = strip_index_prefix_lengths(&s) {
+        s = x;
+    }
+    if let Some(x) = rewrite_text_lengths(&s) {
         s = x;
     }
     let _ = parse_update_modifiers(&s);
@@ -8394,8 +8529,8 @@ mod comma_update_tests {
 mod mysql_ddl_compat_tests {
     use super::{
         mysql_show_index_table, parse_mysql_rename, require_privilege,
-        rewrite_alter_column_collations, strip_create_table_options, strip_index_prefix_lengths,
-        Engine, MysqlRename, PrivilegedAction,
+        rewrite_alter_column_collations, rewrite_text_lengths, strip_create_table_options,
+        strip_index_prefix_lengths, Engine, MysqlRename, PrivilegedAction,
     };
     use crate::catalog;
     use crate::dialect::MySqlDialect;
@@ -8432,6 +8567,35 @@ mod mysql_ddl_compat_tests {
                 .as_deref(),
             Some("CREATE TABLE `as_of` (id INT)")
         );
+    }
+
+    /// `TEXT(n)` after a column's name is the TEXT type that holds it; a key
+    /// part, a literal, a quoted name and other statements are left alone.
+    #[test]
+    fn text_lengths_become_the_type_that_holds_them() {
+        assert_eq!(
+            rewrite_text_lengths(
+                "CREATE TABLE t (a TEXT(63), `b` text ( 64 ), c TEXT(255) CHARSET latin1, \
+                 d VARCHAR(5) DEFAULT 'TEXT(9)', KEY k (text(5)), KEY j (a, text(4)))"
+            )
+            .as_deref(),
+            Some(
+                "CREATE TABLE t (a TINYTEXT, `b` TEXT, c TINYTEXT CHARSET latin1, \
+                 d VARCHAR(5) DEFAULT 'TEXT(9)', KEY k (text(5)), KEY j (a, text(4)))"
+            )
+        );
+        assert_eq!(
+            rewrite_text_lengths("ALTER TABLE t MODIFY a TEXT(16384)").as_deref(),
+            Some("ALTER TABLE t MODIFY a MEDIUMTEXT")
+        );
+        for unchanged in [
+            "SELECT 'a TEXT(5)'",
+            "CREATE TABLE t (a TEXT)",
+            "CREATE TABLE t (a TEXT(4294967296))",
+            "CREATE TABLE t (`a TEXT(5)` INT)",
+        ] {
+            assert_eq!(rewrite_text_lengths(unchanged), None, "{unchanged}");
+        }
     }
 
     #[test]
@@ -12473,6 +12637,8 @@ mod prepared_plan_tests;
 
 #[cfg(test)]
 mod conversion_warnings_tests;
+#[cfg(test)]
+mod text_limit_tests;
 #[cfg(test)]
 mod truncation_tests;
 #[cfg(test)]

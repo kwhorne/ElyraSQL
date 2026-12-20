@@ -505,16 +505,73 @@ pub fn colwidth_key(table: &str) -> Vec<u8> {
 /// encoding. The execution schema intentionally remains compact: it records
 /// only the storage type, while this sidecar retains the information schema
 /// and `SHOW` need to report the original MySQL family and modifiers.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Stored as [`ColumnDeclarations::encode`] writes it: the declarations, then
+/// one byte of flags per column (see [`ColumnDeclaration::unlimited_text`]).
+/// A sidecar from before the flags is the declarations alone; it decodes with
+/// every `text` unlimited. A release from before the flags reads the newer
+/// layout too, as bincode leaves the trailing flags unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnDeclarations {
     /// Parallel to `schema.columns`. An older sidecar may be shorter; callers
     /// fall back to the storage type for an absent entry.
     pub columns: Vec<ColumnDeclaration>,
 }
 
+/// [`ColumnDeclaration::unlimited_text`] in a column's flags byte.
+const UNLIMITED_TEXT: u8 = 1;
+
+impl ColumnDeclarations {
+    /// The sidecar's stored bytes: the declarations, then their flags.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let flags: Vec<u8> = self
+            .columns
+            .iter()
+            .map(|column| {
+                if column.unlimited_text {
+                    UNLIMITED_TEXT
+                } else {
+                    0
+                }
+            })
+            .collect();
+        bincode::serialize(&(&self.columns, flags))
+            .map_err(|e| Error::Storage(format!("column declarations: {e}")))
+    }
+
+    /// The declarations [`encode`](Self::encode) wrote, or a sidecar from
+    /// before the flags: there a `text` was also what a spatial column, an
+    /// ENUM or SET and some `CREATE TABLE ... SELECT` columns were declared
+    /// as, so every `text` in it is unlimited. `None` for bytes that are
+    /// neither.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        // The older layout ends where the flags would start, so it never
+        // reads as the newer one.
+        if let Ok((mut columns, flags)) =
+            bincode::deserialize::<(Vec<ColumnDeclaration>, Vec<u8>)>(bytes)
+        {
+            for (i, column) in columns.iter_mut().enumerate() {
+                column.unlimited_text = match flags.get(i) {
+                    Some(flags) => flags & UNLIMITED_TEXT != 0,
+                    None => column.data_type == "text",
+                };
+            }
+            return Some(Self { columns });
+        }
+        let mut columns: Vec<ColumnDeclaration> = bincode::deserialize(bytes).ok()?;
+        for column in &mut columns {
+            column.unlimited_text = column.data_type == "text";
+        }
+        Some(Self { columns })
+    }
+}
+
 /// The pieces of a declared MySQL type exposed by `SHOW COLUMNS` and
 /// `information_schema.COLUMNS`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Two declarations are equal when they describe the same type: the
+/// [`unlimited_text`](Self::unlimited_text) flag is left out.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
 pub struct ColumnDeclaration {
     /// Canonical lowercase base type, such as `varchar` or `decimal`.
     pub data_type: String,
@@ -527,6 +584,24 @@ pub struct ColumnDeclaration {
     pub numeric_precision: Option<u64>,
     /// Decimal scale for exact numeric columns, when defined.
     pub numeric_scale: Option<u64>,
+    /// A `text` that is not known to be a TEXT, so it holds a value of any
+    /// length instead of 65,535 bytes: one from a sidecar written before
+    /// spatial columns, ENUM/SET and `CREATE TABLE ... SELECT` columns had
+    /// declarations of their own, or one typed only by its storage. Its
+    /// rows may be a geometry's WKT longer than a TEXT holds. Not part of
+    /// the declaration's own encoding ([`ColumnDeclarations`] stores it).
+    #[serde(skip)]
+    pub unlimited_text: bool,
+}
+
+impl PartialEq for ColumnDeclaration {
+    fn eq(&self, other: &Self) -> bool {
+        self.data_type == other.data_type
+            && self.column_type == other.column_type
+            && self.character_maximum_length == other.character_maximum_length
+            && self.numeric_precision == other.numeric_precision
+            && self.numeric_scale == other.numeric_scale
+    }
 }
 
 impl ColumnDeclaration {
@@ -628,6 +703,7 @@ mod fractional_digit_tests {
             character_maximum_length: None,
             numeric_precision: None,
             numeric_scale: None,
+            unlimited_text: false,
         }
     }
 
@@ -704,7 +780,7 @@ pub async fn load_table_comment(db: &Session, table: &str) -> Result<String> {
 /// stay readable and retain their pre-existing storage semantics.
 pub async fn load_declarations(db: &Session, table: &str) -> Result<Option<ColumnDeclarations>> {
     match crate::schemacache::get(db, coldecl_key(table)).await? {
-        Some(bytes) => Ok(bincode::deserialize(&bytes).ok()),
+        Some(bytes) => Ok(ColumnDeclarations::decode(&bytes)),
         None => Ok(None),
     }
 }

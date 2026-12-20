@@ -66,6 +66,9 @@ fn decl(
         character_maximum_length: length,
         numeric_precision: precision,
         numeric_scale: scale,
+        // An expression's `text` is a guess at its type, not a TEXT: a table
+        // created from it holds its values whole.
+        unlimited_text: data_type == "text",
     }
 }
 
