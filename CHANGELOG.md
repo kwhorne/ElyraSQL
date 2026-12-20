@@ -6,6 +6,35 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A `TEXT` holds 65,535 bytes**, as in MySQL. A longer value is 1406 in
+  strict mode and cut at a character boundary with warning 1265 outside it
+  or with `IGNORE`; trailing spaces are cut with note 1265 in any mode. It
+  was stored whole. A `text` column of a table created before this release
+  is left unlimited, as ElyraSQL declared spatial columns, ENUM/SET (before
+  1.13.34) and some `CREATE TABLE ... SELECT` columns `text` too, and a
+  geometry's WKT can be longer: those tables keep working as they did. A
+  TEXT added to such a table, or one a column is modified to, has the limit.
+- **`TEXT(n)` is accepted** and is the smallest TEXT type that holds `n`
+  characters, four bytes each in utf8mb4 (one with `CHARACTER SET latin1`):
+  `TEXT(63)` is a `TINYTEXT`, `TEXT(64)` a `TEXT`, `TEXT(16384)` a
+  `MEDIUMTEXT`, as in MySQL. It was a syntax error.
+- **Spatial columns are declared as MySQL declares them**: `SHOW COLUMNS`,
+  `information_schema.columns` and `SHOW CREATE TABLE` say `point`,
+  `geometry`, `polygon`, `linestring`, `multipoint`, `multilinestring`,
+  `multipolygon` and `geomcollection`, with NULL length, octet length,
+  character set and collation. They said `text`, with a length of 65,535.
+  `GEOMCOLLECTION` is accepted as the name of `GEOMETRYCOLLECTION`; it was
+  1235.
+- **`CREATE TABLE ... SELECT` keeps the declarations of the columns it
+  copies**: a column taken as it is from a table (named, or through `*`,
+  joins too) is declared as that column is -- `varchar(5)`, `longtext`,
+  `int`, `datetime(3)`, `point`, `enum('x','yy')` -- and holds what it
+  holds, as in MySQL. Every such column was `text`, `bigint`, `datetime`
+  or `blob`, with no limit. An expression, and a column of a view, a
+  derived table or a `UNION`, is declared by its storage type, as before.
+
 ## [1.13.34] - 2026-12-20
 
 MySQL warnings; roles (`SET ROLE`, `CURRENT_ROLE()`); compound interval

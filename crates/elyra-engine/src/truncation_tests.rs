@@ -382,8 +382,8 @@ async fn information_schema_columns_has_mysqls_columns_in_mysqls_order() {
     assert!(!own.is_empty());
 }
 
-/// A plain TEXT is not held to 65,535 bytes: a spatial column is declared
-/// as one, and its WKT can be longer.
+/// A spatial column is not held to a TEXT's 65,535 bytes: its WKT can be
+/// longer (see `text_limit_tests`).
 #[tokio::test]
 async fn a_long_geometry_is_not_cut() {
     let (e, s) = engine().await;
@@ -424,7 +424,7 @@ async fn declare_shorter(
     s.commit_write(
         vec![(
             crate::catalog::coldecl_key(table),
-            bincode::serialize(&declarations).unwrap(),
+            declarations.encode().unwrap(),
         )],
         vec![],
     )
@@ -589,7 +589,8 @@ async fn show_create_table_round_trips_enum_and_set() {
     s.commit_write(
         vec![(
             crate::catalog::coldecl_key("en"),
-            bincode::serialize(&declarations).unwrap(),
+            // In that release's layout: the declarations alone.
+            bincode::serialize(&declarations.columns).unwrap(),
         )],
         vec![],
     )

@@ -692,10 +692,35 @@ gaps:
   1265, or note 1265 for spaces cut off a `VARCHAR` or a TEXT (none for a
   `CHAR`). Not yet: a `CHAR` keeps
   trailing spaces that fit (`'ab '` in a `CHAR(3)` reads back `'ab '`, where
-  MySQL strips them); a plain `TEXT` is not limited to 65,535 bytes, since
-  ElyraSQL declares spatial columns (stored as WKT) as one; and a BLOB
-  column from before 1.13.34, declared as plain `blob` whatever its size,
-  has no limit.
+  MySQL strips them); a BLOB column from before 1.13.34, declared as plain
+  `blob` whatever its size, has no limit; and a `text` column from a table
+  created before the TEXT limit has none either (see below).
+- **A `TEXT` holds 65,535 bytes** (unreleased), by the rules above: 1406 in
+  strict mode, cut at a character boundary with warning 1265 outside it.
+  `TEXT(n)` is the smallest TEXT type that holds `n` characters -- four bytes
+  each in utf8mb4, one with `CHARACTER SET latin1` or `ascii` -- so
+  `TEXT(63)` is a `TINYTEXT` and `TEXT(64)` a `TEXT`. A `text` column of a
+  table created before this release keeps holding values of any length:
+  ElyraSQL declared spatial columns, ENUM and SET (before 1.13.34) and some
+  `CREATE TABLE ... SELECT` columns `text` as well, and a geometry's WKT can
+  be longer than a TEXT holds. Such a column is still shown as `text`.
+  `ALTER TABLE ... MODIFY c TEXT` gives it the limit. Not yet: `TEXT(n)`
+  past 4294967295 is 1064, where MySQL gives 1439; `TEXT(n) CHARACTER SET
+  binary` is a TEXT type, where MySQL makes it a BLOB type.
+- **Spatial columns** (unreleased) are stored as WKT text but declared as
+  MySQL declares them: `point`, `geometry`, `linestring`, `polygon`,
+  `multipoint`, `multilinestring`, `multipolygon`, and `geomcollection` for
+  `GEOMETRYCOLLECTION` and `GEOMCOLLECTION`, with no length or character set.
+  A spatial column of a table created before is still shown as `text`.
+- **`CREATE TABLE ... SELECT` column types** (unreleased): a column taken
+  as it is from a stored table, named or through `*`, keeps that column's
+  declaration and its limits (`varchar(5)`, `longtext`, `int`,
+  `datetime(3)`, `point`, `enum(...)`), as in MySQL. Not yet: an expression
+  (`CONCAT(a, 'x')`, `1 + 1`), a column of a view, a derived table or a
+  `UNION` is declared by its storage type (`text`, `bigint`), where MySQL
+  gives `varchar(6)`, `int`; the new columns are all nullable without a
+  default (MySQL keeps `NOT NULL` and the default of a copied column); and
+  a copied ENUM or SET column does not check membership.
 - **`information_schema.columns`** has MySQL's 22 columns in MySQL's order
   (since 1.13.34), `CHARACTER_OCTET_LENGTH` among them: four bytes a
   character for `CHAR`, `VARCHAR`, `ENUM` and `SET` (every character column

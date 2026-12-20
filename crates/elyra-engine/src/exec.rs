@@ -408,6 +408,7 @@ fn declaration(
         character_maximum_length,
         numeric_precision,
         numeric_scale,
+        unlimited_text: false,
     }
 }
 
@@ -578,6 +579,13 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
             map_type(dt)?;
             declaration("year", "year", None, None, None)
         }
+        // A spatial column is stored as WKT text, but declared as MySQL
+        // declares it: `point`, `geomcollection` for both spellings, without
+        // a length. It was `text`, which could not be told from a TEXT.
+        DataType::Custom(name, _) if spatial_type(name).is_some() => {
+            let name = spatial_type(name).unwrap_or_default();
+            declaration(name, name, None, None, None)
+        }
         _ => declaration_from_storage_type(&map_type(dt)?),
     })
 }
@@ -589,6 +597,40 @@ fn quoted_members(members: &[&str]) -> String {
         .map(|member| format!("'{}'", member.replace('\'', "''")))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// The spatial type a column type names, as MySQL declares it (lowercase,
+/// `GEOMETRYCOLLECTION` as `geomcollection`), or `None` for any other type.
+pub(crate) fn spatial_type(name: &sqlparser::ast::ObjectName) -> Option<&'static str> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    Some(match part.value.to_ascii_lowercase().as_str() {
+        "geometry" => "geometry",
+        "point" => "point",
+        "linestring" => "linestring",
+        "polygon" => "polygon",
+        "multipoint" => "multipoint",
+        "multilinestring" => "multilinestring",
+        "multipolygon" => "multipolygon",
+        "geometrycollection" | "geomcollection" => "geomcollection",
+        _ => return None,
+    })
+}
+
+/// A declared spatial type: stored as text, but not a character column.
+pub(crate) fn is_spatial_declaration(declaration: &catalog::ColumnDeclaration) -> bool {
+    matches!(
+        declaration.data_type.as_str(),
+        "geometry"
+            | "point"
+            | "linestring"
+            | "polygon"
+            | "multipoint"
+            | "multilinestring"
+            | "multipolygon"
+            | "geomcollection"
+    )
 }
 
 /// `YEAR` as a column type or a CAST target.
@@ -603,7 +645,12 @@ pub(crate) fn declaration_from_storage_type(ty: &ColumnType) -> catalog::ColumnD
         ColumnType::Int => declaration("bigint", "bigint", None, Some(19), Some(0)),
         ColumnType::UInt => declaration("bigint", "bigint unsigned", None, Some(20), Some(0)),
         ColumnType::Float => declaration("double", "double", None, Some(53), None),
-        ColumnType::Text => declaration("text", "text", Some(65_535), None, None),
+        // Typed by its storage alone, a `text` may be any string column, so
+        // it is not held to a TEXT's length.
+        ColumnType::Text => catalog::ColumnDeclaration {
+            unlimited_text: true,
+            ..declaration("text", "text", Some(65_535), None, None)
+        },
         ColumnType::Bytes => declaration("blob", "blob", None, None, None),
         ColumnType::Vector(dimension) => {
             declaration("vector", format!("vector({dimension})"), None, None, None)
@@ -699,8 +746,7 @@ enum StringLimit {
     Chars(usize),
     /// `CHAR(n)`: `n` characters, its trailing spaces cut without a note.
     PaddedChars(usize),
-    /// `TINYTEXT`, `MEDIUMTEXT`, `LONGTEXT`: bytes, cut at a character
-    /// boundary.
+    /// The TEXT family: bytes, cut at a character boundary.
     TextBytes(usize),
     /// `BINARY(n)` / `VARBINARY(n)` and the BLOB family: bytes.
     Bytes(usize),
@@ -710,17 +756,18 @@ enum StringLimit {
 /// column without one (or a table from before declarations were stored, and
 /// a BLOB declared before its own limit was).
 ///
-/// A plain `text` has none: it is also what a spatial column (stored as WKT,
-/// which can be longer), an ENUM or SET from before they were declared as
-/// such, and a column `CREATE TABLE ... SELECT` could not type are declared
-/// as, and they cannot be told from a TEXT. A TEXT longer than 65,535 bytes
-/// is stored whole, as it was.
+/// A `text` that is [`unlimited`](catalog::ColumnDeclaration::unlimited_text)
+/// has none: a table from before spatial columns, ENUM/SET and `CREATE
+/// TABLE ... SELECT` columns had declarations of their own declared them
+/// `text` too, and a geometry's WKT can be longer than a TEXT holds. Its
+/// values are stored whole, as they were. A spatial column has no limit.
 fn declared_string_limit(declaration: &catalog::ColumnDeclaration) -> Option<StringLimit> {
     let maximum = usize::try_from(declaration.character_maximum_length?).unwrap_or(usize::MAX);
     Some(match declaration.data_type.as_str() {
         "char" => StringLimit::PaddedChars(maximum),
         "varchar" => StringLimit::Chars(maximum),
-        "tinytext" | "mediumtext" | "longtext" => StringLimit::TextBytes(maximum),
+        "text" if declaration.unlimited_text => return None,
+        "tinytext" | "text" | "mediumtext" | "longtext" => StringLimit::TextBytes(maximum),
         "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
             StringLimit::Bytes(maximum)
         }
@@ -932,27 +979,7 @@ fn map_type(dt: &DataType) -> Result<ColumnType> {
             ColumnType::Int
         }
         // Spatial geometry columns are stored as WKT text.
-        DataType::Custom(name, _)
-            if name
-                .0
-                .last()
-                .map(|i| {
-                    matches!(
-                        i.value.to_ascii_lowercase().as_str(),
-                        "point"
-                            | "geometry"
-                            | "linestring"
-                            | "polygon"
-                            | "geometrycollection"
-                            | "multipoint"
-                            | "multilinestring"
-                            | "multipolygon"
-                    )
-                })
-                .unwrap_or(false) =>
-        {
-            ColumnType::Text
-        }
+        DataType::Custom(name, _) if spatial_type(name).is_some() => ColumnType::Text,
         other => {
             return Err(Error::Unsupported(format!(
                 "column type not supported: {other}"
@@ -1355,10 +1382,7 @@ async fn create_table_named(
             catalog::colwidth_key(&name),
             bincode::serialize(&widths).map_err(|e| Error::Storage(e.to_string()))?,
         ),
-        (
-            catalog::coldecl_key(&name),
-            bincode::serialize(&declarations).map_err(|e| Error::Storage(e.to_string()))?,
-        ),
+        (catalog::coldecl_key(&name), declarations.encode()?),
         // Its declarations say `TIME(n)` as `time(n)` (see the key).
         (catalog::coldecl_time_key(&name), b"1".to_vec()),
     ];
@@ -2992,7 +3016,10 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
         // A text column's collation when it is not the default, as MySQL
         // writes it; a dump left it out, and the column came back
         // case-insensitive.
-        if c.ty == ColumnType::Text && c.collation == elyra_core::Collation::Bin {
+        if c.ty == ColumnType::Text
+            && c.collation == elyra_core::Collation::Bin
+            && !is_spatial_declaration(&declaration)
+        {
             s.push_str(" COLLATE utf8mb4_bin");
         }
         if !c.nullable {
@@ -3911,9 +3938,9 @@ async fn information_schema(
                 for (i, c) in def.schema.columns.iter().enumerate() {
                     let declaration = column_declaration(declarations.as_ref(), c, i);
                     let meta = def.meta(i);
-                    // A JSON column has neither collation nor character set
-                    // in MySQL.
-                    let is_text = c.ty == ColumnType::Text;
+                    // A JSON or spatial column has neither collation nor
+                    // character set in MySQL.
+                    let is_text = c.ty == ColumnType::Text && !is_spatial_declaration(&declaration);
                     rows.push(
                         InformationSchemaColumn {
                             schema: database.clone(),
@@ -4523,6 +4550,170 @@ async fn run_virtual_select(
     Ok(QueryResult::Rows(RowStream::literal(osch, out)))
 }
 
+/// The declarations of the columns `CREATE TABLE ... AS SELECT` makes of
+/// `query` without a column list, with the type each one parses as (for its
+/// integer width), or `None` to leave the table without declarations, as
+/// such a table had before.
+///
+/// A column the query takes as it is from a stored table keeps that
+/// column's declaration -- `varchar(5)`, `longtext`, `point` -- as in MySQL,
+/// its limit with it. It was `text`. Any other column (an expression, a
+/// column of a view, a derived table or a set operation) is declared by its
+/// storage type, as it was shown before: a `text` there holds any length. A
+/// DATETIME whose fractional digits are not known leaves the table without
+/// declarations, as a `datetime` would round them away.
+async fn selected_declarations(
+    db: &Session,
+    vindex: &VectorRegistry,
+    query: &SqlQuery,
+    schema: &Schema,
+) -> Result<Option<(Vec<catalog::ColumnDeclaration>, Vec<Option<DataType>>)>> {
+    let mut sources = None;
+    if let Some(select) = plain_select(query) {
+        if reads_only_stored_tables(db, select).await? {
+            sources = Box::pin(view_column_sources(db, vindex, select, 0))
+                .await
+                .ok()
+                .flatten()
+                .filter(|sources| sources.len() == schema.columns.len());
+        }
+        // Only a column taken as it is: an expression's type is the view
+        // typing's estimate, and a length it put on a value could cut it.
+        if let (Some(sources), Some(plain)) = (
+            sources.as_mut(),
+            plain_columns(select, schema.columns.len()),
+        ) {
+            for (source, plain) in sources.iter_mut().zip(plain) {
+                if !plain {
+                    *source = None;
+                }
+            }
+        } else {
+            sources = None;
+        }
+    }
+    let mut declarations = Vec::with_capacity(schema.columns.len());
+    let mut data_types = Vec::with_capacity(schema.columns.len());
+    for (i, column) in schema.columns.iter().enumerate() {
+        let source = sources
+            .as_ref()
+            .and_then(|sources| sources[i].as_ref())
+            .and_then(|source| {
+                let data_type = parse_declared_type(&source.declaration.column_type)?;
+                // Only a declaration of the column's own storage: one that
+                // is not (a BOOL is stored as one, declared `tinyint(1)`)
+                // falls back to its storage type.
+                (map_type(&data_type).ok()? == column.ty)
+                    .then(|| (source.declaration.clone(), data_type))
+            });
+        match source {
+            Some((declaration, data_type)) => {
+                declarations.push(declaration);
+                data_types.push(Some(data_type));
+            }
+            None => {
+                let mut declaration = declaration_from_storage_type(&column.ty);
+                if column.ty == ColumnType::DateTime {
+                    match column.result_metadata.fractional_digits {
+                        Some(0) => {}
+                        Some(digits) => declaration.column_type = format!("datetime({digits})"),
+                        None => return Ok(None),
+                    }
+                }
+                declarations.push(declaration);
+                data_types.push(None);
+            }
+        }
+    }
+    Ok(Some((declarations, data_types)))
+}
+
+/// The one `SELECT` a query is, without a `WITH`, a set operation or
+/// `VALUES`.
+fn plain_select(query: &SqlQuery) -> Option<&Select> {
+    if query.with.is_some() {
+        return None;
+    }
+    match query.body.as_ref() {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::Query(query) => plain_select(query),
+        _ => None,
+    }
+}
+
+/// Whether every relation `select` reads is a stored table: not a view, a
+/// derived table or an `information_schema` view, whose columns can be
+/// expressions.
+async fn reads_only_stored_tables(db: &Session, select: &Select) -> Result<bool> {
+    for table in &select.from {
+        for factor in
+            std::iter::once(&table.relation).chain(table.joins.iter().map(|j| &j.relation))
+        {
+            let TableFactor::Table { name, .. } = factor else {
+                return Ok(false);
+            };
+            let Ok(stored) = stored_table_ident(db, name) else {
+                return Ok(false);
+            };
+            if information_schema_view(factor).is_some()
+                || catalog::load_view(db, &stored).await?.is_some()
+                || !catalog::exists(db, &stored).await?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// For each of the `width` columns of `select`, whether it is a column
+/// taken as it is (named, or through `*`) rather than an expression. `None`
+/// when the columns a `*` stands for cannot be counted: beside another `*`
+/// and an expression.
+fn plain_columns(select: &Select, width: usize) -> Option<Vec<bool>> {
+    use sqlparser::ast::SelectItem;
+    let wildcard = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    let wildcards = select
+        .projection
+        .iter()
+        .filter(|item| wildcard(item))
+        .count();
+    if wildcards == select.projection.len() {
+        return Some(vec![true; width]);
+    }
+    let expanded = match wildcards {
+        0 => 0,
+        1 => width.checked_sub(select.projection.len() - 1)?,
+        _ => return None,
+    };
+    let mut plain = Vec::with_capacity(width);
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => plain.push(
+                matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+            ),
+            _ => plain.extend(std::iter::repeat_n(true, expanded)),
+        }
+    }
+    (plain.len() == width).then_some(plain)
+}
+
+/// A column type as a declaration writes it (`varchar(5)`, `enum('a')`,
+/// `int unsigned`), parsed back; `None` when it does not parse.
+fn parse_declared_type(column_type: &str) -> Option<DataType> {
+    let dialect = crate::dialect::MySqlDialect {};
+    let mut parser = sqlparser::parser::Parser::new(&dialect)
+        .try_with_sql(column_type)
+        .ok()?;
+    let data_type = parser.parse_data_type().ok()?;
+    (parser.peek_token().token == sqlparser::tokenizer::Token::EOF).then_some(data_type)
+}
+
 /// CREATE TABLE ... AS SELECT: build a rowid table from the query's output
 /// schema (or an explicit column list) and copy the result rows.
 async fn create_table_as(
@@ -4537,14 +4728,28 @@ async fn create_table_as(
     let mut q = q.clone();
     crate::sessfn::keeping_column_names(&mut q, |_| {});
     let (qschema, rows) = run_subquery_schema(db, vindex, &q).await?;
-    let declarations = (!ct.columns.is_empty())
-        .then(|| {
-            ct.columns
-                .iter()
-                .map(|column| declaration_from_data_type(&column.data_type))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
+    // The declared types: the column list's, or else those of the columns
+    // the query takes as they are (see `selected_declarations`).
+    let (declarations, data_types): (Option<Vec<_>>, Vec<Option<DataType>>) =
+        if ct.columns.is_empty() {
+            match Box::pin(selected_declarations(db, vindex, &q, &qschema)).await? {
+                Some((declarations, data_types)) => (Some(declarations), data_types),
+                None => (None, Vec::new()),
+            }
+        } else {
+            (
+                Some(
+                    ct.columns
+                        .iter()
+                        .map(|column| declaration_from_data_type(&column.data_type))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                ct.columns
+                    .iter()
+                    .map(|column| Some(column.data_type.clone()))
+                    .collect(),
+            )
+        };
     let columns: Vec<ColumnDef> = if ct.columns.is_empty() {
         qschema
             .columns
@@ -4591,12 +4796,14 @@ async fn create_table_as(
     // Declared integer widths: recorded, so later writes are held to them, and
     // held to here. A `TINYINT` declared here used to take 1000, which the
     // binary protocol cannot send: the connection was dropped mid-result.
-    let widths: Option<Vec<Option<(i128, i128)>>> = (!ct.columns.is_empty()).then(|| {
-        ct.columns
+    let widths: Option<Vec<Option<(i128, i128)>>> = declarations.is_some().then(|| {
+        data_types
             .iter()
             .zip(&def.schema.columns)
-            .map(|(c, col)| {
-                declared_int_bits(&c.data_type)
+            .map(|(data_type, col)| {
+                data_type
+                    .as_ref()
+                    .and_then(declared_int_bits)
                     .map(|bits| int_bounds(bits, matches!(col.ty, ColumnType::UInt)))
             })
             .collect()
@@ -4604,10 +4811,9 @@ async fn create_table_as(
     let mut puts = vec![(catalog_key(name), def.encode()?)];
     if let Some(declarations) = declarations.as_ref() {
         let bits = catalog::ColumnWidths {
-            bits: ct
-                .columns
+            bits: data_types
                 .iter()
-                .map(|c| declared_int_bits(&c.data_type))
+                .map(|data_type| data_type.as_ref().and_then(declared_int_bits))
                 .collect(),
         };
         puts.push((
@@ -4616,10 +4822,10 @@ async fn create_table_as(
         ));
         puts.push((
             catalog::coldecl_key(name),
-            bincode::serialize(&catalog::ColumnDeclarations {
+            catalog::ColumnDeclarations {
                 columns: declarations.clone(),
-            })
-            .map_err(|e| Error::Storage(e.to_string()))?,
+            }
+            .encode()?,
         ));
     }
     let mut rowid = 0u64;
@@ -6107,10 +6313,7 @@ async fn adjust_declarations(
         }
     }
     db.commit_write(
-        vec![(
-            catalog::coldecl_key(table),
-            bincode::serialize(&declarations).map_err(|e| Error::Storage(e.to_string()))?,
-        )],
+        vec![(catalog::coldecl_key(table), declarations.encode()?)],
         vec![],
     )
     .await
