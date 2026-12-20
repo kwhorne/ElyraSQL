@@ -39,9 +39,32 @@ pub fn mark_pasted(literal: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
+/// `text` -- an error message about a statement whose text had values put
+/// into it -- with the [`PASTED`] marks taken off again: the mark is for the
+/// parse, and is never shown. A run of [`PASTED`] before a digit is a mark.
+pub fn unmark_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(PASTED) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(PASTED) {
+        let after = &rest[at + PASTED.len()..];
+        out.push_str(&rest[..at]);
+        if !after.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(PASTED);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 /// [`bind`] for a statement that then runs from its text: each value is
 /// marked ([`mark_pasted`]), so that the parse reads it as a value where a
-/// number would be a position.
+/// number would be a position. The text is for running only: what is shown
+/// or logged (the process list, the audit and slow-query logs) is
+/// [`bind`]'s, and an error about it goes through [`unmark_text`].
 pub fn bind_values(sql: &str, literals: &[String]) -> Result<String, String> {
     let marked: Vec<String> = literals
         .iter()

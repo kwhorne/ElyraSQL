@@ -20113,19 +20113,25 @@ async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<S
     }
     let source = if star {
         let mut source = Schema::new(Vec::new());
+        // No CTEs: `select_inner` has made each a derived table by now (and
+        // a recursive one a relation of the session's), which this reads.
         let ctes = std::collections::HashMap::new();
         for table in &select.from {
             let schema =
                 match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
                     Ok(schema) => schema,
-                    // A relation this cannot read without running the query:
-                    // refused rather than grouped by a constant.
-                    Err(_) if grouped => {
+                    // A relation this cannot read without running the query
+                    // (a table function): refused rather than grouped by a
+                    // constant.
+                    Err(Error::Unsupported(_)) if grouped => {
                         return Err(Error::Unsupported(
                             "GROUP BY a position at or after a * over this FROM".into(),
                         ))
                     }
-                    Err(_) => return Ok(None),
+                    Err(Error::Unsupported(_)) => return Ok(None),
+                    // A table that does not exist, a column that does not:
+                    // the error the query has.
+                    Err(error) => return Err(error),
                 };
             source = combined_join_schema(&source, &schema);
         }

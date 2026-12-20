@@ -594,7 +594,10 @@ gaps:
   plan or from the text) and a routine's variable there are values. Values
   put into a statement's text carry a mark (leading zeros) the parse takes
   off, so a query that itself writes a number with 24 leading zeros there
-  is read as a value too. Not yet: `GROUP BY` a position whose item is a
+  is read as a value too. The mark is never shown: the process list, the
+  audit and slow-query logs and a syntax error show the value as it is (a
+  syntax error also drops such a run of zeros the query wrote itself). Not
+  yet: `GROUP BY` a position whose item is a
   scalar subquery is 1235, as `GROUP BY (SELECT ...)` is; a position at or
   after a `*` over a relation whose columns cannot be read before the query
   runs is 1235; `ONLY_FULL_GROUP_BY`'s 1055 is not given.

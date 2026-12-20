@@ -35,6 +35,8 @@ mod mysql_syntax_tests;
 mod nestjoin;
 mod opprec;
 pub mod params;
+#[cfg(test)]
+mod pasted_mark_tests;
 mod plancache;
 mod predicate;
 mod proc;
@@ -2843,6 +2845,18 @@ impl Engine {
         if let Some(rewritten) = crate::sqllex::keep_like_escapes(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
+        // Values were put into the text marked (`@v`, a parameter, a
+        // routine's variable): the mark is the parse's, and an error about
+        // the text does not show it.
+        let pasted = subst_sql.contains(params::PASTED);
+        let parse_error = |e: &dyn std::fmt::Display| {
+            let message = e.to_string();
+            Error::Parse(if pasted {
+                params::unmark_text(&message).into_owned()
+            } else {
+                message
+            })
+        };
         let mut statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
             Ok(s) => s,
             Err(e) => {
@@ -2856,9 +2870,9 @@ impl Engine {
                     || subst_sql.contains(">>")
                 {
                     opprec::parse_sql(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
-                        .map_err(|_| Error::Parse(e.to_string()))?
+                        .map_err(|_| parse_error(&e))?
                 } else {
-                    return Err(Error::Parse(e.to_string()));
+                    return Err(parse_error(&e));
                 }
             }
         };
@@ -2868,7 +2882,7 @@ impl Engine {
         temporal::check(&statements)?;
         // Values put into the text (`@v`, a parameter, a routine's variable)
         // are values, never positions: `GROUP BY @v`.
-        if subst_sql.contains(params::PASTED) {
+        if pasted {
             selectref::unmark_pasted(&mut statements);
         }
 

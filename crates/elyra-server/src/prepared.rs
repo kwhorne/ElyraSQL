@@ -11,7 +11,7 @@
 
 use elyra_wire::ValueInner;
 
-pub use elyra_engine::params::{bind_values, count_placeholders, number_placeholders};
+pub use elyra_engine::params::{bind, bind_values, count_placeholders, number_placeholders};
 
 /// Render a bound parameter value as a SQL literal.
 ///

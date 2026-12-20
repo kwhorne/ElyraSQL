@@ -24,6 +24,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   A value is never a position, as in MySQL: `GROUP BY @v`, `ORDER BY ?` in
   a prepared statement (binary or `PREPARE`, whether it runs from a plan or
   from its text) and a routine's variable there group or sort by the value.
+  Such a value is shown as written in the process list, the audit and
+  slow-query logs and error messages. A `*` over a table that does not
+  exist is 1146 with a position too.
 - **Compound interval units work**: `SECOND_MICROSECOND`,
   `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`,
   `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`
