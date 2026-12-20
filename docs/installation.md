@@ -17,6 +17,21 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.34"
+
+    No change to the database file; a 1.13.33 database opens in 1.13.34
+    unchanged, and no configuration changes. Things to check: warnings are
+    now reported (`SHOW WARNINGS`, `@@warning_count` and the count in OK
+    and EOF packets), so clients see non-zero warning counts; a date
+    function result out of range is error 1441 in a strict-mode INSERT or
+    UPDATE; outside strict mode a string too long for its column is cut
+    with warning 1265; `--` directly followed by text is no longer a
+    comment (`SELECT 1--1` is 2); `GROUP BY 1` groups by the first
+    select-list item and window functions in a grouped query run once per
+    group, so such queries return different (correct) rows;
+    `information_schema.columns` has MySQL's 22 columns in MySQL's order;
+    `SET ROLE` and `SET DEFAULT ROLE` now run. See the changelog.
+
 !!! note "Upgrading to 1.13.33"
 
     No change to the database file; a 1.13.32 database opens in 1.13.33
@@ -1198,8 +1213,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.33   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.33
+docker pull ghcr.io/kwhorne/elyrasql:1.13.34   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.34
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

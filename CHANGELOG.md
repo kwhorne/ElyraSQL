@@ -6,6 +6,42 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.34] - 2026-12-20
+
+MySQL warnings; roles (`SET ROLE`, `CURRENT_ROLE()`); compound interval
+units; `--` comments as in MySQL; and wrong results fixed in `GROUP BY 1`,
+`SELECT * ... ORDER BY n` and window functions over a grouped query.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- Warnings are reported: `SHOW WARNINGS`, `SHOW ERRORS`,
+  `@@warning_count` and the warning count in OK and EOF packets. Clients
+  now see non-zero counts, and the `mysql` client prints them.
+- A date function result out of range (`DATE_ADD('9999-12-31', INTERVAL 1
+  DAY)`) is error 1441 in a strict-mode INSERT or UPDATE; it was stored as
+  NULL. Outside strict mode it is NULL with warning 1441.
+- Outside strict mode, a string too long for its column is cut to fit with
+  warning 1265; it was stored whole. In strict mode, TINYTEXT, MEDIUMTEXT
+  and BLOB-family values over their limit are 1406, and a value whose cut
+  part is only spaces is accepted, as in MySQL. Rows already stored keep
+  their values.
+- `--` directly followed by text is no longer a comment: `SELECT 1--1` is
+  2, and `SELECT 1 --note` is 1054, as in MySQL.
+- `GROUP BY 1` groups by the first select-list item, `SELECT * ... ORDER BY
+  n` sorts, and window functions in a grouped query run once per group:
+  such queries return different, correct rows. `ORDER BY 0`, out-of-range
+  positions and window positions are errors, as in MySQL.
+- Ambiguous names in ORDER BY, GROUP BY and HAVING are 1052 with MySQL's
+  text; they were 1105.
+- `SELECT *` from `information_schema.columns` returns MySQL's 22 columns
+  in MySQL's order; code that reads it by position must change. New ENUM,
+  SET and BLOB-family columns are described with their MySQL types.
+- `SET ROLE` and `SET DEFAULT ROLE` now run, and `CURRENT_ROLE()` lists the
+  active roles. A WRITE account can create and refresh materialized views
+  (a stored account also needs CREATE); a materialized view whose stored
+  query is more than one statement no longer refreshes (1064).
+
 ### Fixed
 
 - **A window function in a grouped query runs over the groups**, as in
