@@ -380,8 +380,13 @@ async fn the_plan_cache_runs_a_query_as_the_text_path_does() {
     texts.extend(TEXT_CASES.iter().map(|t| t.to_string()));
     for round in 0..2 {
         for text in &texts {
-            let expected = describe(e1.execute_as(text, Privilege::Admin, "root", &s1).await).await
-                + &after(&e1, &s1).await;
+            // The text path as a client's text takes it: with its `LIMIT`
+            // operands checked (`LIMIT '2'` is 1064), as `execute_text` does.
+            let text_path = match crate::sqllex::check_limit_operands(text, true) {
+                Err(error) => Err(crate::limit_operand_error(error)),
+                Ok(()) => e1.execute_as(text, Privilege::Admin, "root", &s1).await,
+            };
+            let expected = describe(text_path).await + &after(&e1, &s1).await;
             let got = describe(e2.execute_text(text, Privilege::Admin, "root", &s2).await).await
                 + &after(&e2, &s2).await;
             assert_eq!(got, expected, "\nround {round}: {text}");

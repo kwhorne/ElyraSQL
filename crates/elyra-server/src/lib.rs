@@ -187,6 +187,8 @@ impl Drop for ConnPermit {
 struct Prepared {
     sql: String,
     params: usize,
+    /// The parameters (0-based) that are `LIMIT` operands.
+    limits: Vec<usize>,
     /// The statement parsed once at prepare time, when the engine can take it
     /// (see `Engine::prepare_plan`); `None` runs every execution as text.
     plan: Option<elyra_engine::PreparedPlan>,
@@ -736,6 +738,20 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
                 .await;
         }
+        // A `LIMIT` takes an integer, a `?` or a routine's variable, as
+        // MySQL's grammar reads it when it prepares (`LIMIT @v` is 1064).
+        if let Err(error) = elyra_engine::sqllex::check_limit_operands(query, true) {
+            let (kind, message) = match error {
+                elyra_engine::sqllex::LimitOperandError::Syntax(message) => {
+                    (ErrorKind::ER_PARSE_ERROR, message)
+                }
+                elyra_engine::sqllex::LimitOperandError::Undeclared(name) => (
+                    ErrorKind::ER_SP_UNDECLARED_VAR,
+                    format!("Undeclared variable: {name}"),
+                ),
+            };
+            return info.error(kind, message.as_bytes()).await;
+        }
         let param_count = prepared::count_placeholders(query);
         // Reserve a slot in the server-wide budget first: without this an
         // authenticated client could prepare without ever closing and grow
@@ -765,6 +781,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             Prepared {
                 sql: query.to_string(),
                 params: param_count,
+                limits: elyra_engine::sqllex::limit_placeholders(query),
                 plan,
                 _permit: permit,
             },
@@ -821,7 +838,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // Render bound parameters as SQL literals and substitute them for the
         // `?` placeholders, producing a concrete statement to execute.
         let mut literals: Vec<String> = Vec::with_capacity(stmt.params);
-        for p in params {
+        for (at, p) in params.into_iter().enumerate() {
             let p = match p {
                 Ok(p) => p,
                 // As MySQL answers them: no types ever sent is 1210, a packet
@@ -843,7 +860,34 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                         .await
                 }
             };
-            literals.push(prepared::value_to_literal(p.value.into_inner()));
+            let value = p.value.into_inner();
+            if stmt.limits.contains(&at) {
+                // A `LIMIT ?` value, as MySQL 8.4 takes it on this protocol.
+                match prepared::limit_value(&value) {
+                    Ok(count) => literals.push(count.to_string()),
+                    Err(prepared::LimitValueError::Negative) => {
+                        return results
+                            .error(
+                                ErrorKind::ER_DATA_OUT_OF_RANGE,
+                                b"signed integer value is out of range in 'mysqld_stmt_execute'",
+                            )
+                            .await
+                    }
+                    Err(prepared::LimitValueError::NotInteger) => {
+                        return results
+                            .error(
+                                ErrorKind::ER_WRONG_ARGUMENTS,
+                                b"Incorrect arguments to mysqld_stmt_execute",
+                            )
+                            .await
+                    }
+                    Err(prepared::LimitValueError::Other) => {
+                        literals.push(prepared::value_to_literal(value))
+                    }
+                }
+                continue;
+            }
+            literals.push(prepared::value_to_literal(value));
         }
         // The statement with its parameters, as it is shown: in the process
         // list, the slow-query and audit logs.
@@ -2067,6 +2111,7 @@ mod guard_tests {
                 Prepared {
                     sql: "SELECT 1".into(),
                     params: 0,
+                    limits: Vec::new(),
                     plan: None,
                     _permit: StmtPermit::acquire().expect("slot available"),
                 },

@@ -48,6 +48,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
   matched no row.
 - A `DEFAULT` for a DATE or DATETIME that is no date, or a zero date the
   `sql_mode` refuses, is 1067 in strict mode.
+- `LIMIT @v` (a user variable) is a syntax error (1064), as in MySQL; it
+  used the variable's value. Use a prepared statement (`LIMIT ?`) or a
+  routine's variable. `LIMIT -1`, `LIMIT '2'`, `LIMIT NULL`, `LIMIT 1+1` and
+  the like are 1064 too, on the server and in the embedded API.
+- A `LIMIT ?` value MySQL refuses is refused: on `EXECUTE` a string, decimal
+  or float is 1210 and a negative number 1690; on the binary protocol a
+  negative integer is 1690 and a float 1210. NULL is 0.
+- An aggregate where its query takes none (`WHERE SUM(b) > 1`) is 1111, not
+  1105.
+- Queries with an outer query's aggregate in a subquery return MySQL's rows
+  (`SELECT (SELECT SUM(t.b)) FROM t` is one row), and `GROUP BY c` over a
+  merged derived table, view or CTE can group by the select list's `c`
+  where it grouped by the relation's column.
 
 ### Fixed
 
@@ -320,6 +333,55 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `GROUP BY one WITH ROLLUP`, where `one` is a select-list alias, is NULL in
   the super-aggregate row (it took a row's value once the grand total kept
   one).
+- **An aggregate of the outer query inside a subquery** is computed over the
+  outer query's groups, as in MySQL: `SELECT a, (SELECT COUNT(*) FROM u
+  WHERE u.x < SUM(t.b)) FROM t GROUP BY a`, `HAVING (SELECT ... WHERE u.k =
+  MAX(t.k))`, `ORDER BY (SELECT ...)` and `SELECT (SELECT SUM(t.b)) FROM t`
+  (one row, the sum). The aggregate is the outer query's when all its
+  columns are the outer query's (`SUM(t.b + u.x)` stays the subquery's), and
+  a `COUNT(*)` in the subquery's `WHERE` counts the outer group; it makes a
+  query without `GROUP BY` one group. In an implicit group over no rows such
+  a subquery in the select list is NULL, as in MySQL. They were refused
+  (`aggregate function sum is not allowed in row expression`) or computed
+  over the subquery's rows. An aggregate of a query not aggregated
+  otherwise, only in its `ORDER BY`, is MySQL's 3029.
+- **Correlated subqueries and windows over a grouped query**: a correlated
+  subquery in the select list, `HAVING` or `ORDER BY` of a grouped query
+  with window functions, a window function in the `ORDER BY` of a grouped
+  query (`ORDER BY ROW_NUMBER() OVER (...)`), a subquery inside a window's
+  `OVER (...)`, and without grouping a window beside a correlated subquery,
+  a window only in `ORDER BY` and a correlated subquery only in `ORDER BY`
+  now run as in MySQL; they were 1235 or `unknown function`.
+- **`GROUP BY c` / `HAVING c` over a view, CTE or derived table MySQL
+  merges**: where the select list's `c` is another plain column of it
+  (`SELECT n AS c FROM (SELECT c, n FROM t) d GROUP BY c`), `GROUP BY` and
+  `HAVING` take the item, as MySQL does; a derived table MySQL does not
+  merge (`LIMIT`, `DISTINCT`), an expression item and a table's own column
+  leave the name to the FROM's column. `HAVING c` of a grouped column the
+  select list does not have (`SELECT COUNT(*) FROM t GROUP BY c HAVING c >
+  'a'`) works; it was 1054.
+- **`LIMIT` takes what MySQL's grammar takes**: an unsigned integer literal,
+  a `?` of a prepared statement or a routine's variable. `LIMIT @v`, `LIMIT
+  @@var`, `LIMIT 1+1`, `LIMIT (2)`, `LIMIT -1`, `LIMIT '2'`, `LIMIT 2.0`,
+  `LIMIT NULL`, `LIMIT TRUE`, a hex, bit or float literal and a number past
+  18446744073709551615 are 1064 near the operand, with MySQL's text, in
+  `SELECT`, `UPDATE`, `DELETE`, `UNION`, subqueries, `SHOW WARNINGS`,
+  `PREPARE` (on both protocols) and routine bodies (at `CREATE PROCEDURE`);
+  `LIMIT n` outside a routine is 1327 `Undeclared variable: n`. `LIMIT @v`
+  used the variable's value; the others were 1105 or ran. The check covers
+  the embedded API (`Connection::execute`, the C API) and each statement of
+  a multi-statement text. `EXECUTE` checks a `LIMIT ?` value as MySQL does:
+  a string, decimal or float is 1210, a negative number 1690, NULL is 0;
+  `COM_STMT_EXECUTE` too, with MySQL's rules there: a negative integer is
+  1690 and a float 1210, NULL is 0, and a string is read by its leading
+  integer (`'2abc'` is 2, `'-1'` every row). A routine's NULL variable is 0
+  and a negative one every row, as in MySQL; they were 1105.
+- An aggregate where its query takes none (`WHERE SUM(b) > 1`, an outer
+  query's aggregate in a subquery of its `WHERE`: `WHERE EXISTS (SELECT 1
+  FROM u WHERE u.x < SUM(t.b))`) is MySQL's 1111, `Invalid use of group
+  function`; it was 1105, and the subquery form ran.
+- `SELECT COUNT(*)`, `SELECT AVG(10)` and other aggregates without `FROM`
+  are over one row, with `WHERE` and `HAVING`; they were 1235.
 
 ## [1.13.34] - 2026-12-20
 

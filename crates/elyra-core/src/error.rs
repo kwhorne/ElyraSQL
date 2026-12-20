@@ -126,6 +126,15 @@ pub enum Error {
     #[error("invalid use of group function: {0}")]
     InvalidGroupFunction(String),
 
+    /// An `ORDER BY` item (1-based) of a query that is not aggregated holds
+    /// an aggregate of it -- one inside a subquery there, whose columns are
+    /// the query's. MySQL 3029 (`ER_AGGREGATE_ORDER_NON_AGG_QUERY`), its
+    /// text.
+    #[error(
+        "Expression #{0} of ORDER BY contains aggregate function and applies to the result of a non-aggregated query"
+    )]
+    AggregateOrderNonAggregated(usize),
+
     #[error("query error: {0}")]
     Query(String),
 
@@ -580,6 +589,7 @@ impl Error {
             Error::Conflict(_) => 1213,   // ER_LOCK_DEADLOCK (serialization failure)
             Error::StorageLocked(_) => 1015, // ER_CANT_LOCK
             Error::InvalidGroupFunction(_) => 1111, // ER_INVALID_GROUP_FUNC_USE
+            Error::AggregateOrderNonAggregated(_) => 3029, // ER_AGGREGATE_ORDER_NON_AGG_QUERY
             Error::Duplicate(DuplicateError::ColumnName, _) => 1060, // ER_DUP_FIELDNAME
             Error::Duplicate(DuplicateError::Entry, _) => 1062, // ER_DUP_ENTRY
             Error::ForeignKey(_) => 1452, // ER_NO_REFERENCED_ROW

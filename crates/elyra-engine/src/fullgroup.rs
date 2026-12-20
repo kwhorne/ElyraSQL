@@ -1290,20 +1290,60 @@ impl Checker<'_> {
                 items.get(n.checked_sub(1)?)?.expr.as_ref()
             }
             Expr::Identifier(id) => {
-                if !matches!(
-                    self.resolve(scope, std::slice::from_ref(id)),
-                    Resolved::Absent
-                ) {
-                    return None;
-                }
-                items
+                let item = items
                     .iter()
                     .find(|item| item.alias.as_ref().is_some_and(|a| a.eq_ident(&id.value)))?
                     .expr
-                    .as_ref()
+                    .as_ref()?;
+                match self.resolve(scope, std::slice::from_ref(id)) {
+                    Resolved::Absent => Some(item),
+                    Resolved::Local(_) if self.alias_over_column(item, id, scope) => Some(item),
+                    _ => None,
+                }
             }
             _ => None,
         }
+    }
+
+    /// Whether select-list item `item`, aliased `name` where `name` is also
+    /// a column of the FROM, takes the name in `GROUP BY`, as MySQL does
+    /// (and the engine, see `exec::groups::alias_over_column`): when it is
+    /// another plain column of a view, CTE or derived table MySQL merges.
+    fn alias_over_column(&self, item: &Expr, name: &Ident, scope: &Scope) -> bool {
+        let (qualified, column) = match strip(item) {
+            Expr::Identifier(id) => (false, id),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => (true, &parts[parts.len() - 1]),
+            _ => return false,
+        };
+        if column.value.eq_ident(&name.value) {
+            return false;
+        }
+        // A bare name: the one derived relation that has it, when no table
+        // could.
+        if !qualified
+            && scope
+                .rels
+                .iter()
+                .any(|rel| !matches!(rel.source, Source::Derived { .. }))
+        {
+            return false;
+        }
+        let Some((r, c)) = self.column_of(item, scope) else {
+            return false;
+        };
+        let rel = &scope.rels[r];
+        let Source::Derived {
+            query,
+            opaque: false,
+            ..
+        } = &rel.source
+        else {
+            return false;
+        };
+        let Some(output) = rel.columns.as_ref().and_then(|columns| columns.get(c)) else {
+            return false;
+        };
+        crate::exec::groups::merged_output_is_plain(query, c, output)
     }
 
     // ---- the check ------------------------------------------------------

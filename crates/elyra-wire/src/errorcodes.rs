@@ -1936,6 +1936,9 @@ pub enum ErrorKind {
     /// `%s`@`%s` is not granted to `%s`@`%s`
     ER_ROLE_NOT_GRANTED = 3530,
 
+    /// Expression #%u of ORDER BY contains aggregate function and applies to
+    /// the result of a non-aggregated query
+    ER_AGGREGATE_ORDER_NON_AGG_QUERY = 3029,
     /// Expression #%u of ORDER BY clause is not in SELECT list, references
     /// column '%s' which is not in SELECT list; this is incompatible with
     /// DISTINCT
@@ -2841,6 +2844,7 @@ impl From<u16> for ErrorKind {
             1884_u16 => ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP,
             1885_u16 => ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER,
             3105_u16 => ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+            3029_u16 => ErrorKind::ER_AGGREGATE_ORDER_NON_AGG_QUERY,
             3141_u16 => ErrorKind::ER_INVALID_JSON_TEXT_IN_PARAM,
             3143_u16 => ErrorKind::ER_INVALID_JSON_PATH,
             3146_u16 => ErrorKind::ER_INVALID_TYPE_FOR_JSON,
@@ -3755,6 +3759,7 @@ impl ErrorKind {
             | ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP
             | ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER
             | ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+            | ErrorKind::ER_AGGREGATE_ORDER_NON_AGG_QUERY
             | ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT
             | ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY
             | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH

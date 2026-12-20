@@ -90,6 +90,9 @@ pub fn plans_enabled() -> bool {
 pub(crate) struct SqlPrepared {
     sql: String,
     params: usize,
+    /// The parameters (0-based) that are `LIMIT` operands, whose values
+    /// `EXECUTE` checks as MySQL does.
+    limits: Vec<usize>,
     plan: Option<PreparedPlan>,
     _permit: StmtPermit,
 }
@@ -313,9 +316,28 @@ impl Engine {
                 if using.len() != stmt.params {
                     return Err(Error::WrongArguments("EXECUTE"));
                 }
+                // A `LIMIT ?` takes an integer: MySQL refuses a string, a
+                // decimal or a float (1210) and a negative number (1690);
+                // NULL is 0.
+                for &at in &stmt.limits {
+                    match sess.user_var(&using[at]) {
+                        Value::Int(n) if n < 0 => {
+                            return Err(Error::ValueOutOfRange(
+                                "unsigned integer value is out of range in 'EXECUTE'".into(),
+                            ))
+                        }
+                        Value::Int(_) | Value::UInt(_) | Value::Null => {}
+                        _ => return Err(Error::WrongArguments("EXECUTE")),
+                    }
+                }
                 let literals: Vec<String> = using
                     .iter()
-                    .map(|v| crate::exec::value_sql_literal(&sess.user_var(v)))
+                    .enumerate()
+                    .map(|(at, v)| match sess.user_var(v) {
+                        // NULL in a `LIMIT` is 0.
+                        Value::Null if stmt.limits.contains(&at) => "0".to_string(),
+                        value => crate::exec::value_sql_literal(&value),
+                    })
                     .collect();
                 if let Some(plan) = &stmt.plan {
                     if let Some(res) = self
@@ -357,6 +379,9 @@ impl Engine {
         if is_command(&head) {
             return Err(Error::UnsupportedPs);
         }
+        // MySQL's grammar reads a `LIMIT` operand at PREPARE: `LIMIT ?` is
+        // one, `LIMIT ?+1` and `LIMIT @v` are not.
+        sqllex::check_limit_operands(&text, true).map_err(crate::limit_operand_error)?;
         let count = params::count_placeholders(&text);
         // MySQL parses at PREPARE; so does this for the statements the parser
         // reads, with the markers as values (a number, else a string, for the
@@ -396,6 +421,7 @@ impl Engine {
             StmtPermit::acquire().ok_or_else(|| Error::MaxPreparedStmts(max_prepared_stmts()))?;
         let plan = self.prepare_plan(&params::number_placeholders(&text), count, sess);
         Ok(SqlPrepared {
+            limits: sqllex::limit_placeholders(&text),
             sql: text,
             params: count,
             plan,

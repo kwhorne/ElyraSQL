@@ -359,27 +359,3 @@ async fn having_reads_the_column_group_by_takes() {
     ])
     .await;
 }
-
-/// What the grouped window path does not take is refused, not run over the
-/// table's rows (where an aggregate inside a window was `unknown function`).
-#[tokio::test]
-async fn shapes_not_taken_are_refused() {
-    let (e, s) = engine_w().await;
-    for sql in [
-        "SELECT c, (SELECT z FROM w2 WHERE w2.c = w.c) AS zz, SUM(COUNT(*)) OVER () \
-         FROM w GROUP BY c",
-        "SELECT c, (SELECT z FROM w2 WHERE w2.c = w.c) AS zz, ROW_NUMBER() OVER (ORDER BY c) \
-         FROM w GROUP BY c",
-        "SELECT c, COUNT(*) FROM w GROUP BY c ORDER BY ROW_NUMBER() OVER (ORDER BY c DESC)",
-        "SELECT c, COUNT(*) FROM w GROUP BY c ORDER BY SUM(COUNT(*)) OVER (ORDER BY c DESC), c",
-        "SELECT c, SUM(COUNT(*)) OVER () FROM w GROUP BY c ORDER BY RANK() OVER (ORDER BY c DESC)",
-    ] {
-        let err = rows(&e, &s, sql).await.unwrap_err();
-        assert_eq!(err.mysql_code(), 1235, "{sql}: {err}");
-        let message = err.to_string();
-        assert!(
-            message.contains("grouped query") && !message.contains("unknown function"),
-            "{sql}: {message}"
-        );
-    }
-}
