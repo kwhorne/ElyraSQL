@@ -383,11 +383,18 @@ impl AuditLog {
 
 /// Remove literal values before SQL text crosses an observability boundary.
 fn redact_sql(sql: &str) -> String {
-    let lower = sql.trim_start().to_ascii_lowercase();
-    if lower.starts_with("create user")
-        || lower.starts_with("alter user")
-        || lower.starts_with("set password")
-    {
+    // By the first words, as the engine recognises the statement: a comment
+    // or a newline before or between them still makes it one that carries a
+    // password, and the engine runs it.
+    let words = elyra_engine::sqllex::leading_words(sql, 2);
+    if matches!(
+        words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["create" | "alter", "user"] | ["set", "password"]
+    ) {
         return "[REDACTED CREDENTIAL STATEMENT]".into();
     }
 
@@ -433,6 +440,14 @@ mod truncate_tests {
             redact_sql("SELECT * FROM t WHERE token = 'secret'"),
             "SELECT * FROM t WHERE token = ?"
         );
+        // The engine runs these too; their passwords are no less secret.
+        for sql in [
+            "/* c */ CREATE USER alice IDENTIFIED BY \"secret\"",
+            "ALTER\nUSER alice IDENTIFIED BY \"secret\"",
+            "-- c\nSET PASSWORD = \"secret\"",
+        ] {
+            assert_eq!(redact_sql(sql), "[REDACTED CREDENTIAL STATEMENT]", "{sql}");
+        }
     }
 
     #[test]

@@ -8,6 +8,88 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **Security: an account with only INSERT could REPLACE and update rows**
+  (since 1.3.0). `REPLACE` deletes the row it replaces and `INSERT ... ON
+  DUPLICATE KEY UPDATE` updates the row it collides with, yet INSERT alone
+  let REPLACE run, and INSERT with SELECT let ON DUPLICATE KEY UPDATE run --
+  rewriting rows the account had no DELETE or UPDATE for. As in MySQL,
+  REPLACE (`... SELECT` too) now takes INSERT and DELETE, and ON DUPLICATE
+  KEY UPDATE takes INSERT and UPDATE, refused before any row is written
+  whether or not a row collides: 1142 naming what is missing (`DELETE`,
+  `UPDATE`, `INSERT`, or both). The target's write privileges are checked
+  before the tables a statement reads, as in MySQL (`REPLACE INTO t SELECT
+  ... FROM s` names DELETE on `t` first). `ON DUPLICATE KEY UPDATE c =
+  <literal>` no longer takes SELECT on the table; MySQL asks none for it.
+- **`CREATE USER a ..., b ...` created only `a`** and answered OK. Every
+  account named is created, each with its own password; the `IDENTIFIED`
+  clause of one no longer runs on into the next. An account named twice in
+  one `CREATE USER`/`CREATE ROLE`/`DROP USER`/`DROP ROLE` is MySQL's 1396,
+  and the statement changes nothing; `CREATE ROLE 'r'@'localhost', 'r'@'%'`
+  used to answer OK and keep only `'r'@'%'` (MySQL creates both; ElyraSQL
+  holds one account per name, so it is 1396). `IF NOT EXISTS` / `IF EXISTS`
+  raise MySQL's notes 3163 / 3162 for the accounts they pass over.
+- **Account statements with comments, a newline or a trailing `;`**: `SHOW
+  GRANTS;` on a read-only node (a replica or follower) was refused with
+  "user management requires ADMIN privilege"; `/* c */ CREATE USER ...` and
+  `GRANT\nSELECT ...` were syntax errors, and `SHOW /* c */ GRANTS` 1235.
+  They run as the plain statement, as in MySQL. The query log's credential
+  redaction recognises them the same way.
+- **A role granted to a connected account is no longer active at once.**
+  As in MySQL, a session's active roles are fixed when they are activated:
+  at login (every role granted then, as with `activate_all_roles_on_login=ON`)
+  or by `SET ROLE`. `SET ROLE ALL` and `ALL EXCEPT` activate the roles
+  granted at that moment. A role granted later counts only after `SET ROLE`
+  or a new login (`COM_CHANGE_USER` is one); `CURRENT_ROLE()` lists the same
+  roles. A role revoked while active gives nothing from the next statement
+  on, but is still listed. Privileges granted to or revoked from an active
+  role apply at once. `COM_RESET_CONNECTION` keeps the active roles, as in
+  MySQL; it used to activate every role again.
+- **Roles have a host**, as in MySQL. `CREATE ROLE 'r'@'localhost'` makes
+  `` `r`@`localhost` `` (hosts lower-cased, as MySQL stores them); `r` alone
+  is `` `r`@`%` ``. `GRANT`/`REVOKE` of a role, `SET ROLE`, `SET DEFAULT
+  ROLE`, `DROP ROLE`/`DROP USER`, privilege grants and `SHOW GRANTS FOR`
+  must name a role with its host. `CURRENT_ROLE()`, `SHOW GRANTS`, the
+  errors (1396, 3523, 3530, 1141) and `mysql.user` show it. Roles created
+  before this are `@'%'`. `GRANT 'r'@'h' TO u` used to read `h` as a second
+  role; an unknown role or grantee there is now 3523 (`Unknown authorization
+  ID`), not 1105.
+- **`GRANT ... TO 'u'@'host'` with a quoted host** was a syntax error ("invalid
+  GRANT/REVOKE object scope") for privilege grants. `'u'@'%'`, `` `u`@`h` ``
+  and `"u"@"h"` all work.
+- **`SHOW GRANTS` shows MySQL's account form and the roles granted**:
+  `` GRANT ... TO `u`@`%` `` (it was `TO 'u'`), and a line `` GRANT
+  `r1`@`%`,`r2`@`h` TO `u`@`%` `` for the roles. A table grant was shown as
+  `SELECT, INSERT, UPDATE, DELETE` whatever privileges it held; it shows them
+  exactly. `SHOW GRANTS FOR` an unknown account, or a role with the wrong
+  host, is 1141.
+- **`SHOW GRANTS` for another account takes global SELECT** (MySQL asks
+  SELECT on its `mysql` schema). Any account could list every account's
+  grants. An account still sees its own: `SHOW GRANTS`, `SHOW GRANTS FOR`
+  itself and `FOR CURRENT_USER`.
+- **`mysql.role_edges` and `mysql.default_roles`** are readable, with MySQL's
+  columns and hosts, by an account with global SELECT.
+- **Security: `mysql.user` and `mysql.db` were readable by any account**
+  (since 0.9.2). Never a password hash -- `authentication_string` has always
+  been empty -- but every account's name and coarse privileges. They now take
+  global SELECT, as in MySQL (1142 otherwise), however the query reaches
+  them: subquery, UNION, CTE, join, EXPLAIN, a prepared statement. A view an
+  administrator defines over them is read as its definer, as in MySQL.
+- **Refused privileges answer with MySQL's codes and text**:
+  - a table refused, 1142: `` INSERT command denied to user 'u'@'host' for
+    table 't' ``, naming the privileges MySQL names (`INSERT, DELETE` for
+    REPLACE, `DROP` for TRUNCATE, `DROP, ALTER` for RENAME, `INDEX`,
+    `CREATE VIEW`, ...);
+  - a column refused, 1143;
+  - `CREATE USER`, `DROP USER`, `ALTER USER`, `CREATE ROLE`, `DROP ROLE`,
+    `GRANT role`, `SET DEFAULT ROLE` for another account: 1227, naming
+    MySQL's privilege;
+  - `GRANT`/`REVOKE` on a table: 1142 naming what the caller lacks and GRANT;
+    on `db.*`, 1044; on `*.*`, 1045, as MySQL answers;
+  - `SET PASSWORD FOR` another account: 1044.
+
+  These were 1105 with ElyraSQL's own text. The host is the client's, as
+  `USER()` gives it (`127.0.0.1` where MySQL resolves `localhost`). A read-only
+  node, and a session with no account (the MCP server's), keep the old text.
 - A TIME plus or minus an interval (`TIME '10:00' + INTERVAL 1 HOUR`,
   `DATE_ADD(t, INTERVAL 90 MINUTE)`, `TIMESTAMPADD(HOUR, 1, t)`) was NULL. A
   time unit now gives a TIME (NULL with warning 1441 past ±838:59:59), and a
