@@ -1935,6 +1935,10 @@ pub enum ErrorKind {
     ER_UNKNOWN_AUTHID = 3523,
     /// `%s`@`%s` is not granted to `%s`@`%s`
     ER_ROLE_NOT_GRANTED = 3530,
+
+    /// Window '%s': ORDER BY or PARTITION BY uses legacy position indication
+    /// which is not supported, use expression.
+    ER_WINDOW_ILLEGAL_ORDER_BY = 3592,
     /// Check constraint '%s' is violated.
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
     /// No value was found by '%s' on the specified path.
@@ -2842,6 +2846,7 @@ impl From<u16> for ErrorKind {
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
             3523_u16 => ErrorKind::ER_UNKNOWN_AUTHID,
             3530_u16 => ErrorKind::ER_ROLE_NOT_GRANTED,
+            3592_u16 => ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY,
             3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
             3966_u16 => ErrorKind::ER_MISSING_JSON_VALUE,
@@ -3745,6 +3750,7 @@ impl ErrorKind {
             | ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP
             | ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER
             | ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+            | ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY
             | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
             | ErrorKind::ER_UNKNOWN_AUTHID
             | ErrorKind::ER_ROLE_NOT_GRANTED

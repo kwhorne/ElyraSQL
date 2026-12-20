@@ -18,6 +18,61 @@ pub fn count_placeholders(sql: &str) -> usize {
     n
 }
 
+/// The mark a number put into a statement's text as a value carries in
+/// front: zeros, which leave it the same number wherever the text is read as
+/// one. After the parse ([`Engine::parse_frontend`](crate::Engine)) a marked
+/// number is the number again, and where a number would be a select-list
+/// position (`GROUP BY @v`, `ORDER BY ?` bound in the text) a value: MySQL
+/// reads a variable or a parameter there as a value, and the text could not
+/// tell it from a position written in the query. No query writes a number
+/// with this many leading zeros.
+pub const PASTED: &str = "000000000000000000000000";
+
+/// `literal`, a value's SQL text about to be put into a statement's text,
+/// marked with [`PASTED`] when it is an unsigned integer -- the only literal
+/// that can be read as a position.
+pub fn mark_pasted(literal: &str) -> std::borrow::Cow<'_, str> {
+    if !literal.is_empty() && literal.bytes().all(|b| b.is_ascii_digit()) {
+        std::borrow::Cow::Owned(format!("{PASTED}{literal}"))
+    } else {
+        std::borrow::Cow::Borrowed(literal)
+    }
+}
+
+/// `text` -- an error message about a statement whose text had values put
+/// into it -- with the [`PASTED`] marks taken off again: the mark is for the
+/// parse, and is never shown. A run of [`PASTED`] before a digit is a mark.
+pub fn unmark_text(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains(PASTED) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(PASTED) {
+        let after = &rest[at + PASTED.len()..];
+        out.push_str(&rest[..at]);
+        if !after.starts_with(|c: char| c.is_ascii_digit()) {
+            out.push_str(PASTED);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
+/// [`bind`] for a statement that then runs from its text: each value is
+/// marked ([`mark_pasted`]), so that the parse reads it as a value where a
+/// number would be a position. The text is for running only: what is shown
+/// or logged (the process list, the audit and slow-query logs) is
+/// [`bind`]'s, and an error about it goes through [`unmark_text`].
+pub fn bind_values(sql: &str, literals: &[String]) -> Result<String, String> {
+    let marked: Vec<String> = literals
+        .iter()
+        .map(|literal| mark_pasted(literal).into_owned())
+        .collect();
+    bind(sql, &marked)
+}
+
 /// Substitute `literals` for the `?` placeholders in `sql`, in order.
 pub fn bind(sql: &str, literals: &[String]) -> Result<String, String> {
     let mut out = String::with_capacity(sql.len() + literals.len() * 4);

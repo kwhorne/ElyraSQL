@@ -35,6 +35,8 @@ mod mysql_syntax_tests;
 mod nestjoin;
 mod opprec;
 pub mod params;
+#[cfg(test)]
+mod pasted_mark_tests;
 mod plancache;
 mod predicate;
 mod proc;
@@ -43,6 +45,8 @@ mod roles;
 mod roles_tests;
 mod rowdec;
 mod schemacache;
+#[cfg(test)]
+mod select_position_tests;
 mod selectref;
 mod sessfn;
 mod temporal;
@@ -568,7 +572,7 @@ impl Engine {
                         ctx.cursor_defs.get(&key).cloned().ok_or_else(|| {
                             Error::Query(format!("cursor '{name}' is not declared"))
                         })?;
-                    let sql = exec::substitute_vars(&query, env);
+                    let sql = exec::substitute_vars_pasted(&query, env);
                     let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
                     ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
                 }
@@ -621,7 +625,7 @@ impl Engine {
                                 }
                             }
                         }
-                        let query = exec::substitute_vars(&query, env);
+                        let query = exec::substitute_vars_pasted(&query, env);
                         let (row, more) = self
                             .select_into_row(&query, targets.len(), privilege, user, sess)
                             .await?;
@@ -665,7 +669,7 @@ impl Engine {
                     }
                 }
                 ProcStmt::Sql(s) => {
-                    let sql = exec::substitute_vars(s, env);
+                    let sql = exec::substitute_vars_pasted(s, env);
                     match Box::pin(self.execute_as(&sql, privilege, user, sess)).await {
                         Ok(results) => {
                             for result in results {
@@ -2491,7 +2495,7 @@ impl Engine {
                 plan?
             }
         };
-        self.execute_plan(&plan, &literals, privilege, user, sess)
+        self.run_plan(&plan, &literals, false, privilege, user, sess)
             .await
     }
 
@@ -2608,6 +2612,23 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Option<Result<Vec<QueryResult>>> {
+        self.run_plan(plan, literals, true, privilege, user, sess)
+            .await
+    }
+
+    /// [`Engine::execute_plan`], for parameters (`parameters`) or for the
+    /// values the plan cache took out of a query's text, which are the
+    /// query's own literals: `GROUP BY 1` in the text is a position, a
+    /// parameter bound to 1 is a value.
+    async fn run_plan(
+        &self,
+        plan: &PreparedPlan,
+        literals: &[impl AsRef<str>],
+        parameters: bool,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Option<Result<Vec<QueryResult>>> {
         if literals.len() != plan.params || sess.ansi_quotes() != plan.ansi_quotes {
             return None;
         }
@@ -2635,6 +2656,13 @@ impl Engine {
                         update_modifiers,
                         dml_limit,
                     } = plan.frontend.clone();
+                    let value_of = |placeholder: &str| {
+                        let k = placeholder.strip_prefix('?')?.parse::<usize>().ok()?;
+                        values.get(k.checked_sub(1)?).cloned()
+                    };
+                    if parameters {
+                        selectref::bind_position_parameters(&mut statements, &value_of);
+                    }
                     let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
                         if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) =
                             e
@@ -2710,7 +2738,10 @@ impl Engine {
         let dialect = MySqlDialect {};
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
-            Cow::Owned(exec::substitute_uvars(sql, &sess.user_vars_snapshot()))
+            Cow::Owned(exec::substitute_uvars_pasted(
+                sql,
+                &sess.user_vars_snapshot(),
+            ))
         } else {
             Cow::Borrowed(sql)
         };
@@ -2718,7 +2749,7 @@ impl Engine {
             subst_sql = Cow::Owned(rewritten);
         }
         if subst_sql.contains("@@") {
-            subst_sql = Cow::Owned(exec::substitute_system_vars(&subst_sql, |name| {
+            subst_sql = Cow::Owned(exec::substitute_system_vars_pasted(&subst_sql, |name| {
                 sess.system_var(name)
             }));
         }
@@ -2814,7 +2845,19 @@ impl Engine {
         if let Some(rewritten) = crate::sqllex::keep_like_escapes(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
-        let statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
+        // Values were put into the text marked (`@v`, a parameter, a
+        // routine's variable): the mark is the parse's, and an error about
+        // the text does not show it.
+        let pasted = subst_sql.contains(params::PASTED);
+        let parse_error = |e: &dyn std::fmt::Display| {
+            let message = e.to_string();
+            Error::Parse(if pasted {
+                params::unmark_text(&message).into_owned()
+            } else {
+                message
+            })
+        };
+        let mut statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
             Ok(s) => s,
             Err(e) => {
                 // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP` and the
@@ -2827,9 +2870,9 @@ impl Engine {
                     || subst_sql.contains(">>")
                 {
                     opprec::parse_sql(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
-                        .map_err(|_| Error::Parse(e.to_string()))?
+                        .map_err(|_| parse_error(&e))?
                 } else {
-                    return Err(Error::Parse(e.to_string()));
+                    return Err(parse_error(&e));
                 }
             }
         };
@@ -2837,6 +2880,11 @@ impl Engine {
         // before the statement runs, as in MySQL (1525), even where it would
         // never be evaluated.
         temporal::check(&statements)?;
+        // Values put into the text (`@v`, a parameter, a routine's variable)
+        // are values, never positions: `GROUP BY @v`.
+        if pasted {
+            selectref::unmark_pasted(&mut statements);
+        }
 
         Ok(Frontend {
             statements,

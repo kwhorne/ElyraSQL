@@ -8400,6 +8400,23 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
 /// Replace bare identifiers that name a procedure variable with the variable's
 /// SQL literal, leaving string literals and qualified names untouched.
 pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String, Value>) -> String {
+    substitute_vars_with(sql, env, value_sql_literal)
+}
+
+/// [`substitute_vars`] for a statement that runs from its text: the values
+/// are marked as pasted ([`pasted_sql_literal`]).
+pub(crate) fn substitute_vars_pasted(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+) -> String {
+    substitute_vars_with(sql, env, pasted_sql_literal)
+}
+
+fn substitute_vars_with(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+    literal: fn(&Value) -> String,
+) -> String {
     if env.is_empty() {
         return sql.to_string();
     }
@@ -8432,7 +8449,7 @@ pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String,
                     !(c.is_ascii_alphanumeric() || c == b'_')
                 });
             if !prev_dot && !next_dot && !after_as && env.contains_key(&lw) {
-                out.push_str(&value_sql_literal(&env[&lw]));
+                out.push_str(&literal(&env[&lw]));
             } else {
                 out.push_str(&word);
             }
@@ -8546,6 +8563,23 @@ pub(crate) fn substitute_uvars(
     sql: &str,
     vars: &std::collections::HashMap<String, Value>,
 ) -> String {
+    substitute_uvars_with(sql, vars, value_sql_literal)
+}
+
+/// [`substitute_uvars`] for a statement's text before its parse: the values
+/// are marked as pasted ([`pasted_sql_literal`]).
+pub(crate) fn substitute_uvars_pasted(
+    sql: &str,
+    vars: &std::collections::HashMap<String, Value>,
+) -> String {
+    substitute_uvars_with(sql, vars, pasted_sql_literal)
+}
+
+fn substitute_uvars_with(
+    sql: &str,
+    vars: &std::collections::HashMap<String, Value>,
+    literal: fn(&Value) -> String,
+) -> String {
     let cs: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -8570,7 +8604,7 @@ pub(crate) fn substitute_uvars(
             if j > start {
                 let name = cs[start..j].iter().collect::<String>().to_ascii_lowercase();
                 let v = vars.get(&name).cloned().unwrap_or(Value::Null);
-                out.push_str(&value_sql_literal(&v));
+                out.push_str(&literal(&v));
                 i = j;
                 continue;
             }
@@ -8586,6 +8620,20 @@ pub(crate) fn substitute_uvars(
 /// session context, so resolving them before parsing keeps all expression paths
 /// (literal SELECTs, filters, projections, and SET right-hand sides) consistent.
 pub(crate) fn substitute_system_vars(sql: &str, resolve: impl Fn(&str) -> Value) -> String {
+    substitute_system_vars_with(sql, resolve, value_sql_literal)
+}
+
+/// [`substitute_system_vars`] for a statement's text before its parse: the
+/// values are marked as pasted ([`pasted_sql_literal`]).
+pub(crate) fn substitute_system_vars_pasted(sql: &str, resolve: impl Fn(&str) -> Value) -> String {
+    substitute_system_vars_with(sql, resolve, pasted_sql_literal)
+}
+
+fn substitute_system_vars_with(
+    sql: &str,
+    resolve: impl Fn(&str) -> Value,
+    literal: fn(&Value) -> String,
+) -> String {
     let cs: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -8605,7 +8653,7 @@ pub(crate) fn substitute_system_vars(sql: &str, resolve: impl Fn(&str) -> Value)
             }
             if end > start {
                 let name = cs[start..end].iter().collect::<String>();
-                out.push_str(&value_sql_literal(&resolve(&name)));
+                out.push_str(&literal(&resolve(&name)));
                 i = end;
                 continue;
             }
@@ -8651,6 +8699,16 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
         format!(" {literal}")
     } else {
         literal
+    }
+}
+
+/// [`value_sql_literal`], marked as a value put into the text
+/// ([`crate::params::mark_pasted`]): for a statement that is parsed next.
+pub(crate) fn pasted_sql_literal(v: &Value) -> String {
+    let literal = value_sql_literal(v);
+    match crate::params::mark_pasted(&literal) {
+        std::borrow::Cow::Owned(marked) => marked,
+        std::borrow::Cow::Borrowed(_) => literal,
     }
 }
 
@@ -9766,6 +9824,10 @@ async fn select_inner(
         }
         let expanded = expand_ctes(query)?;
         return Box::pin(select(db, vindex, &expanded)).await;
+    }
+
+    if let Some(bound) = Box::pin(bind_group_positions(db, query)).await? {
+        return Box::pin(select(db, vindex, &bound)).await;
     }
 
     // Validate database-backed qualifiers before view expansion turns a view
@@ -20018,6 +20080,177 @@ fn projected_order_expr(
     }
 }
 
+/// The select-list positions the statement's own pass (`selectref`) could
+/// not read, because they are at or after a `*` whose columns it does not
+/// know -- and those of a view stored before positions were read: `GROUP BY
+/// n` made the `n`th output column, counting a `*` as its columns, as MySQL
+/// does. `ORDER BY n` past them is 1054 (the sort itself reads the position,
+/// see [`projection_item_at`]). `None` when there is nothing to do.
+async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<SqlQuery>> {
+    use sqlparser::ast::{GroupByExpr, SelectItem};
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(None);
+    };
+    let is_position = |expr: &Expr| {
+        matches!(expr, Expr::Value(sqlparser::ast::Value::Number(..)))
+            && crate::selectref::position_literal(expr).is_some()
+    };
+    let grouped = matches!(&select.group_by, GroupByExpr::Expressions(exprs, _)
+        if exprs.iter().any(is_position));
+    let star = select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    });
+    let ordered = star
+        && query
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| order_by.exprs.iter().any(|order| is_position(&order.expr)));
+    if !grouped && !ordered {
+        return Ok(None);
+    }
+    let source = if star {
+        let mut source = Schema::new(Vec::new());
+        // No CTEs: `select_inner` has made each a derived table by now (and
+        // a recursive one a relation of the session's), which this reads.
+        let ctes = std::collections::HashMap::new();
+        for table in &select.from {
+            let schema =
+                match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+                    Ok(schema) => schema,
+                    // A relation this cannot read without running the query
+                    // (a table function): refused rather than grouped by a
+                    // constant.
+                    Err(Error::Unsupported(_)) if grouped => {
+                        return Err(Error::Unsupported(
+                            "GROUP BY a position at or after a * over this FROM".into(),
+                        ))
+                    }
+                    Err(Error::Unsupported(_)) => return Ok(None),
+                    // A table that does not exist, a column that does not:
+                    // the error the query has.
+                    Err(error) => return Err(error),
+                };
+            source = combined_join_schema(&source, &schema);
+        }
+        source
+    } else {
+        Schema::new(Vec::new())
+    };
+    let position = |expr: &Expr| {
+        crate::selectref::position_literal(expr).map(|(text, value)| {
+            (
+                text.to_string(),
+                usize::try_from(value).unwrap_or(usize::MAX),
+            )
+        })
+    };
+    if ordered {
+        for order in query.order_by.iter().flat_map(|order_by| &order_by.exprs) {
+            if let (true, Some((text, n))) = (is_position(&order.expr), position(&order.expr)) {
+                if n == 0 || projection_item_at(&select.projection, &source, n).is_none() {
+                    return Err(Error::UnknownColumnIn(text, "order clause"));
+                }
+            }
+        }
+    }
+    if !grouped {
+        return Ok(None);
+    }
+    let mut bound = query.clone();
+    let SetExpr::Select(bound_select) = bound.body.as_mut() else {
+        return Ok(None);
+    };
+    let projection = bound_select.projection.clone();
+    if let GroupByExpr::Expressions(exprs, _) = &mut bound_select.group_by {
+        for expr in exprs.iter_mut().filter(|expr| is_position(expr)) {
+            let Some((text, n)) = position(expr) else {
+                continue;
+            };
+            let item = (n > 0)
+                .then(|| projection_item_at(&projection, &source, n))
+                .flatten()
+                .ok_or_else(|| Error::UnknownColumnIn(text.clone(), "group statement"))?;
+            if crate::selectref::has_aggregate_or_window(&item) {
+                let name = projection
+                    .iter()
+                    .find_map(|candidate| match candidate {
+                        SelectItem::ExprWithAlias { expr, alias } if *expr == item => {
+                            Some(alias.value.clone())
+                        }
+                        SelectItem::UnnamedExpr(expr) if *expr == item => {
+                            Some(crate::selectref::written_name(expr))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| item.to_string());
+                return Err(Error::CantGroupOn(name));
+            }
+            *expr = match crate::selectref::position_literal(&item) {
+                // A constant item, which a number would make a position again.
+                Some((text, _)) => {
+                    Expr::Value(sqlparser::ast::Value::SingleQuotedString(text.to_string()))
+                }
+                None => item,
+            };
+        }
+    }
+    Ok(Some(bound))
+}
+
+/// The expression of the `n`th (one-based) output column of `projection`
+/// over `schema`, counting a `*` as the columns it stands for. `SELECT *
+/// ... ORDER BY 2` read the second item of the list, which was not there,
+/// and sorted by the constant 2: not at all.
+fn projection_item_at(
+    projection: &[sqlparser::ast::SelectItem],
+    schema: &Schema,
+    n: usize,
+) -> Option<Expr> {
+    use sqlparser::ast::{Ident, SelectItem};
+    let column_expr = |index: usize| {
+        let column = &schema.columns[index];
+        let mut parts: Vec<Ident> = column.qualifier.iter().cloned().map(Ident::new).collect();
+        parts.push(Ident::new(column_name(column)));
+        match parts.len() {
+            1 => Expr::Identifier(parts.remove(0)),
+            _ => Expr::CompoundIdentifier(parts),
+        }
+    };
+    let mut seen = 0usize;
+    for item in projection {
+        let columns: Vec<usize> = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                seen += 1;
+                if seen == n {
+                    return Some(expr.clone());
+                }
+                continue;
+            }
+            SelectItem::Wildcard(_) => unqualified_wildcard_indices(schema),
+            SelectItem::QualifiedWildcard(object, _) => {
+                let unqualified_schema = schema
+                    .columns
+                    .iter()
+                    .all(|column| column.qualifier.is_empty());
+                (0..schema.columns.len())
+                    .filter(|&index| {
+                        wildcard_column_name(&schema.columns[index], object, unqualified_schema)
+                            .is_some()
+                    })
+                    .collect()
+            }
+        };
+        if seen + columns.len() >= n {
+            return Some(column_expr(columns[n - seen - 1]));
+        }
+        seen += columns.len();
+    }
+    None
+}
+
 fn resolve_order_aliases(
     order: &[(Expr, bool)],
     projection: &[sqlparser::ast::SelectItem],
@@ -20029,10 +20262,8 @@ fn resolve_order_aliases(
         .map(|(e, asc)| {
             // Positional ORDER BY -> the Nth projected expression.
             if let Some(n) = order_ordinal(e) {
-                if let Some(SelectItem::UnnamedExpr(expr))
-                | Some(SelectItem::ExprWithAlias { expr, .. }) = projection.get(n - 1)
-                {
-                    return (expr.clone(), *asc);
+                if let Some(expr) = projection_item_at(projection, schema, n) {
+                    return (expr, *asc);
                 }
             }
             if let Some(name) = ident_name(e) {

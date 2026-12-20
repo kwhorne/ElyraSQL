@@ -8,6 +8,25 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`GROUP BY 1` groups by the first select-list item**, as in MySQL. A
+  position was read as the constant 1, so `SELECT c, COUNT(*) FROM t GROUP
+  BY 1` gave one row, and `SELECT n % 2, COUNT(*) ... GROUP BY 1` one row
+  with NULL. It is now the item, with `WITH ROLLUP`, `HAVING`, in
+  subqueries, views, `UNION` branches, `INSERT ... SELECT` and `CREATE TABLE
+  ... SELECT`. A position past the list is 1054 (`Unknown column '3' in
+  'group statement'`), one on an aggregate 1056 (`Can't group on
+  'COUNT(*)'`). Also: `SELECT * ... ORDER BY 2` sorts by the second column
+  of the `*`; it did not sort at all. A position counts a `*` as its
+  columns in `GROUP BY` too (`SELECT *, COUNT(*) FROM t GROUP BY 2`).
+  `ORDER BY 0` and a position past the list (or past a `*`'s columns) are
+  1054; they were accepted, 1105, or left the rows unsorted. A window's
+  `PARTITION BY 1` or `ORDER BY 1` is 3592, as in MySQL; it was a constant.
+  A value is never a position, as in MySQL: `GROUP BY @v`, `ORDER BY ?` in
+  a prepared statement (binary or `PREPARE`, whether it runs from a plan or
+  from its text) and a routine's variable there group or sort by the value.
+  Such a value is shown as written in the process list, the audit and
+  slow-query logs and error messages. A `*` over a table that does not
+  exist is 1146 with a position too.
 - **Compound interval units work**: `SECOND_MICROSECOND`,
   `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`,
   `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`

@@ -843,6 +843,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             };
             literals.push(prepared::value_to_literal(p.value.into_inner()));
         }
+        // The statement with its parameters, as it is shown: in the process
+        // list, the slow-query and audit logs.
         let sql = match prepared::bind(&stmt.sql, &literals) {
             Ok(s) => s,
             Err(e) => {
@@ -871,8 +873,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                     return res;
                 }
             }
+            // Run with the values marked, so that a parameter is never a
+            // position (`GROUP BY ?`); the mark stays in the parse.
+            let marked =
+                prepared::bind_values(&stmt.sql, &literals).map_err(elyra_core::Error::Query)?;
             self.engine
-                .execute_as(&sql, privilege, &user, &self.session)
+                .execute_as(&marked, privilege, &user, &self.session)
                 .await
         })
         .await;
@@ -893,9 +899,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 .await
             }
             Err(e) => {
-                results
-                    .error(elyra_kind(&e), client_error_text(&e).as_bytes())
-                    .await
+                let mut text = client_error_text(&e);
+                if !stmt.sql.contains(elyra_engine::params::PASTED) {
+                    text = elyra_engine::params::unmark_text(&text).into_owned();
+                }
+                results.error(elyra_kind(&e), text.as_bytes()).await
             }
         }
     }
