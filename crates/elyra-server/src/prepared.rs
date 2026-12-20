@@ -11,7 +11,7 @@
 
 use elyra_wire::ValueInner;
 
-pub use elyra_engine::params::{bind, count_placeholders, number_placeholders};
+pub use elyra_engine::params::{bind_values, count_placeholders, number_placeholders};
 
 /// Render a bound parameter value as a SQL literal.
 ///
@@ -129,6 +129,7 @@ fn hex_literal(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use elyra_engine::params::bind;
 
     #[test]
     fn a_negative_number_after_a_minus_does_not_start_a_comment() {

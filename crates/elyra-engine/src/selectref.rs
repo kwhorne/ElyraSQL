@@ -274,7 +274,7 @@ fn column_parts(expr: &Expr) -> Option<Vec<Ident>> {
 
 /// The name MySQL gives an unaliased expression: a string literal's value,
 /// anything else's text.
-fn written_name(expr: &Expr) -> String {
+pub(crate) fn written_name(expr: &Expr) -> String {
     match expr {
         Expr::Value(
             SqlValue::SingleQuotedString(s)
@@ -508,7 +508,7 @@ fn resolve_select(
 /// an integer literal that fits 64 bits unsigned (a longer one is a
 /// decimal), in parentheses or after a `+` or not. `GROUP BY -1`, `1.0`,
 /// `'1'` and `1+0` are constants. The literal as written, and its value.
-fn position_literal(expr: &Expr) -> Option<(&str, u64)> {
+pub(crate) fn position_literal(expr: &Expr) -> Option<(&str, u64)> {
     match expr {
         Expr::Value(SqlValue::Number(text, false)) if text.bytes().all(|b| b.is_ascii_digit()) => {
             Some((text, text.parse().ok()?))
@@ -576,17 +576,17 @@ fn group_positions(select: &mut Select) -> Result<Vec<usize>> {
                 SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
             )
         });
+        let past_star = match (index, star) {
+            (Some(index), Some(star)) => index >= star,
+            _ => false,
+        };
+        if past_star {
+            // Which column that is, is known once the `*` is: the executor
+            // reads it there (`exec::bind_group_positions`).
+            *expression = Expr::Value(SqlValue::Number(value.to_string(), false));
+            continue;
+        }
         let (expr, name) = match (item, star) {
-            (Some(_), Some(star)) if index.is_some_and(|index| index >= star) => {
-                return Err(Error::Unsupported(format!(
-                    "GROUP BY {text}: a position at or after a * in the select list"
-                )));
-            }
-            (None, Some(_)) if value > 0 => {
-                return Err(Error::Unsupported(format!(
-                    "GROUP BY {text}: a position at or after a * in the select list"
-                )));
-            }
             (Some(SelectItem::UnnamedExpr(expr)), _) => (expr, written_name(expr)),
             (Some(SelectItem::ExprWithAlias { expr, alias }), _) => (expr, alias.value.clone()),
             _ => return Err(Error::UnknownColumnIn(text.to_string(), "group statement")),
@@ -607,7 +607,7 @@ fn group_positions(select: &mut Select) -> Result<Vec<usize>> {
 
 /// Whether `expr` is or has, outside its subqueries, an aggregate or a
 /// window function: what a group cannot be.
-fn has_aggregate_or_window(expr: &Expr) -> bool {
+pub(crate) fn has_aggregate_or_window(expr: &Expr) -> bool {
     struct Find {
         // Depth inside subqueries.
         skip: usize,
@@ -1027,66 +1027,34 @@ fn is_aggregate_or_window(expr: &Expr) -> bool {
         || crate::aggregate::is_aggregate_call(expr)
 }
 
-/// Put the values of the parameters that stand where a number is a
-/// select-list position -- a whole `ORDER BY` or `GROUP BY` item, or one of
-/// a window's `PARTITION BY` or `ORDER BY` -- into `statements`, as values.
-/// MySQL reads a parameter there as a value, not a position: `GROUP BY ?`
-/// bound to 1 is one group, as `GROUP BY 'x'` is. Put in as the number,
-/// the value would then be read as the position. `value` gives a
-/// placeholder's value. A query's own literals (the plan cache's `?k`) are
-/// positions, and are not put in here.
-pub(crate) fn bind_position_parameters(
-    statements: &mut [Statement],
-    value: &dyn Fn(&str) -> Option<Expr>,
-) {
-    struct Bind<'a>(&'a dyn Fn(&str) -> Option<Expr>);
-    impl Bind<'_> {
-        fn slot(&self, slot: &mut Expr) {
-            let mut inner = &*slot;
-            while let Expr::Nested(expr)
-            | Expr::UnaryOp {
-                op: UnaryOperator::Plus,
-                expr,
-            } = inner
-            {
-                inner = expr;
-            }
-            let Expr::Value(SqlValue::Placeholder(name)) = inner else {
-                return;
-            };
-            let Some(value) = (self.0)(name) else {
-                return;
-            };
-            *slot = match value {
-                Expr::Value(SqlValue::Number(text, _)) => {
-                    Expr::Value(SqlValue::SingleQuotedString(text))
-                }
-                other => other,
-            };
-        }
-
-        fn window(&self, spec: &mut WindowSpec) {
+/// Call `with` on every place of `statements` where a number is a
+/// select-list position: a whole `ORDER BY` or `GROUP BY` item, or one of a
+/// window's `PARTITION BY` or `ORDER BY`.
+fn for_each_position_slot(statements: &mut [Statement], with: &mut dyn FnMut(&mut Expr)) {
+    struct Slots<'a>(&'a mut dyn FnMut(&mut Expr));
+    impl Slots<'_> {
+        fn window(&mut self, spec: &mut WindowSpec) {
             for expr in &mut spec.partition_by {
-                self.slot(expr);
+                (self.0)(expr);
             }
             for order in &mut spec.order_by {
-                self.slot(&mut order.expr);
+                (self.0)(&mut order.expr);
             }
         }
     }
-    impl VisitorMut for Bind<'_> {
+    impl VisitorMut for Slots<'_> {
         type Break = ();
 
         fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
             if let Some(order_by) = query.order_by.as_mut() {
                 for order in &mut order_by.exprs {
-                    self.slot(&mut order.expr);
+                    (self.0)(&mut order.expr);
                 }
             }
             for_each_branch(query.body.as_mut(), &mut |select| {
                 if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
                     for expr in expressions {
-                        self.slot(expr);
+                        (self.0)(expr);
                     }
                 }
                 for NamedWindowDefinition(_, window) in &mut select.named_window {
@@ -1109,8 +1077,78 @@ pub(crate) fn bind_position_parameters(
             ControlFlow::Continue(())
         }
     }
-    let mut bind = Bind(value);
+    let mut slots = Slots(with);
     for statement in statements {
-        let _ = statement.visit(&mut bind);
+        let _ = statement.visit(&mut slots);
+    }
+}
+
+/// `expr` without the parentheses and the `+` a position may be written in.
+fn bare_slot(expr: &Expr) -> &Expr {
+    let mut inner = expr;
+    while let Expr::Nested(expr)
+    | Expr::UnaryOp {
+        op: UnaryOperator::Plus,
+        expr,
+    } = inner
+    {
+        inner = expr;
+    }
+    inner
+}
+
+/// A value put in as a constant, never read as a position: a number as its
+/// text (grouping or sorting by any constant is the same).
+fn as_constant(value: Expr) -> Expr {
+    match value {
+        Expr::Value(SqlValue::Number(text, _)) => Expr::Value(SqlValue::SingleQuotedString(text)),
+        other => other,
+    }
+}
+
+/// Put the values of the parameters that stand where a number is a
+/// select-list position (see [`for_each_position_slot`]) into `statements`,
+/// as values. MySQL reads a parameter there as a value, not a position:
+/// `GROUP BY ?` bound to 1 is one group, as `GROUP BY 'x'` is. Put in as the
+/// number, the value would then be read as the position. `value` gives a
+/// placeholder's value. A query's own literals (the plan cache's `?k`) are
+/// positions, and are not put in here.
+pub(crate) fn bind_position_parameters(
+    statements: &mut [Statement],
+    value: &dyn Fn(&str) -> Option<Expr>,
+) {
+    for_each_position_slot(statements, &mut |slot| {
+        let Expr::Value(SqlValue::Placeholder(name)) = bare_slot(slot) else {
+            return;
+        };
+        if let Some(value) = value(name) {
+            *slot = as_constant(value);
+        }
+    });
+}
+
+/// The numbers [`crate::params::mark_pasted`] marked -- values put into a
+/// statement's text, from a `@` variable, a parameter or a routine's
+/// variable -- as the numbers they are, and as values where a number is a
+/// position: `GROUP BY @v` with `@v` = 1 is one group, as in MySQL.
+pub(crate) fn unmark_pasted(statements: &mut [Statement]) {
+    let pasted = |expr: &Expr| match expr {
+        Expr::Value(SqlValue::Number(text, _)) => text
+            .strip_prefix(crate::params::PASTED)
+            .map(|digits| digits.to_string()),
+        _ => None,
+    };
+    for_each_position_slot(statements, &mut |slot| {
+        if let Some(digits) = pasted(bare_slot(slot)) {
+            *slot = Expr::Value(SqlValue::SingleQuotedString(digits));
+        }
+    });
+    for statement in statements {
+        let _ = sqlparser::ast::visit_expressions_mut(statement, |expr| {
+            if let Some(digits) = pasted(expr) {
+                *expr = Expr::Value(SqlValue::Number(digits, false));
+            }
+            ControlFlow::<()>::Continue(())
+        });
     }
 }

@@ -325,7 +325,7 @@ impl Engine {
                         return res;
                     }
                 }
-                let bound = params::bind(&stmt.sql, &literals).map_err(Error::Query)?;
+                let bound = params::bind_values(&stmt.sql, &literals).map_err(Error::Query)?;
                 Box::pin(self.execute_as(&bound, privilege, user, sess)).await
             }
             Command::Deallocate { name } => {

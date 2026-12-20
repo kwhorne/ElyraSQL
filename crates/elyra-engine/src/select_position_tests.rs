@@ -23,7 +23,11 @@ async fn engine() -> (Engine, Session) {
 }
 
 async fn collect(results: Vec<QueryResult>) -> elyra_core::Result<Vec<String>> {
-    let Some(QueryResult::Rows(mut stream)) = results.into_iter().last() else {
+    // The first result with rows: a `CALL` ends with its own OK.
+    let Some(mut stream) = results.into_iter().find_map(|result| match result {
+        QueryResult::Rows(stream) => Some(stream),
+        _ => None,
+    }) else {
         panic!("no rows");
     };
     let mut out = Vec::new();
@@ -41,7 +45,7 @@ async fn collect(results: Vec<QueryResult>) -> elyra_core::Result<Vec<String>> {
     }
 }
 
-/// The rows of the last result of `sql`, each its values joined by a space.
+/// The rows of the first result of `sql` that has rows, each its values joined by a space.
 async fn rows(e: &Engine, s: &Session, sql: &str) -> elyra_core::Result<Vec<String>> {
     collect(e.execute(sql, Privilege::Admin, s).await?).await
 }
@@ -457,4 +461,156 @@ async fn a_parameter_where_a_position_goes_is_a_value() {
         e.execute(sql, Privilege::Admin, &s).await.unwrap();
     }
     assert_eq!(rows(&e, &s, "EXECUTE s1 USING @p").await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_position_counts_the_columns_of_a_star_in_group_by() {
+    let (e, s) = engine().await;
+    check(
+        &e,
+        &s,
+        &[
+            (
+                "SELECT *, COUNT(*) FROM g GROUP BY 2 ORDER BY 2",
+                &["1 a 1 3", "2 b 2 2"],
+            ),
+            (
+                "SELECT g.*, COUNT(*) FROM g GROUP BY 2 ORDER BY 2",
+                &["1 a 1 3", "2 b 2 2"],
+            ),
+            (
+                "SELECT COUNT(*), g.* FROM g GROUP BY 3 ORDER BY 3",
+                &["3 1 a 1", "2 2 b 2"],
+            ),
+            (
+                "SELECT h.*, SUM(g.n) FROM g JOIN h ON g.id = h.id GROUP BY 2 ORDER BY 2",
+                &["1 x 10 9", "2 y 20 6"],
+            ),
+            (
+                "SELECT d.*, COUNT(*) FROM (SELECT c, n % 2 AS p FROM g) d \
+                 GROUP BY 1, 2 ORDER BY 1, 2",
+                &["a 1 3", "b 0 2"],
+            ),
+            ("SELECT * FROM g GROUP BY 2 HAVING COUNT(*) > 2", &["1 a 1"]),
+        ],
+    )
+    .await;
+    check_errors(
+        &e,
+        &s,
+        &[
+            (
+                "SELECT *, COUNT(*) FROM g GROUP BY 4",
+                1056,
+                "Can't group on 'COUNT(*)'",
+            ),
+            (
+                "SELECT *, COUNT(*) AS k FROM g GROUP BY 4",
+                1056,
+                "Can't group on 'k'",
+            ),
+            (
+                "SELECT *, COUNT(*) FROM g GROUP BY 5",
+                1054,
+                "Unknown column '5' in 'group statement'",
+            ),
+            (
+                "SELECT * FROM g ORDER BY 4",
+                1054,
+                "Unknown column '4' in 'order clause'",
+            ),
+            (
+                "SELECT *, n FROM g ORDER BY 5",
+                1054,
+                "Unknown column '5' in 'order clause'",
+            ),
+            (
+                "SELECT * FROM g JOIN h ON g.id = h.id ORDER BY 7",
+                1054,
+                "Unknown column '7' in 'order clause'",
+            ),
+        ],
+    )
+    .await;
+    e.execute(
+        "CREATE VIEW vs AS SELECT *, COUNT(*) AS k FROM g GROUP BY 2",
+        Privilege::Admin,
+        &s,
+    )
+    .await
+    .unwrap();
+    check(
+        &e,
+        &s,
+        &[("SELECT c, k FROM vs ORDER BY c", &["a 3", "b 2"])],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_variable_or_a_value_put_into_the_text_is_a_value() {
+    let (e, s) = engine().await;
+    e.execute("SET @v = 2, @one = 1", Privilege::Admin, &s)
+        .await
+        .unwrap();
+    check(
+        &e,
+        &s,
+        &[
+            // MySQL reads a variable as a value: one group, no sort.
+            ("SELECT COUNT(*) FROM g GROUP BY @v", &["5"]),
+            ("SELECT c, COUNT(*) FROM g GROUP BY @one", &["a 5"]),
+            ("SELECT id FROM g ORDER BY @v", &["1", "2", "3", "4", "5"]),
+            (
+                "SELECT id FROM g ORDER BY (@v), id DESC LIMIT 2",
+                &["5", "4"],
+            ),
+            (
+                "SELECT id, SUM(n) OVER (ORDER BY @one) FROM g ORDER BY id LIMIT 1",
+                &["1 15"],
+            ),
+            // Everywhere else it is the number it was.
+            ("SELECT @v, @one + 1, @v * 3, -@v, 10-@v", &["2 2 6 -2 8"]),
+            (
+                "SELECT id FROM g WHERE id IN (@one, @v) ORDER BY id",
+                &["1", "2"],
+            ),
+            ("SELECT id FROM g ORDER BY @v + 0, id LIMIT 2", &["1", "2"]),
+            ("SELECT SUBSTRING('abcdef', @v, @v)", &["bc"]),
+            (
+                "SELECT DATE_ADD('2024-01-01', INTERVAL @v DAY)",
+                &["2024-01-03"],
+            ),
+        ],
+    )
+    .await;
+    // A prepared statement that runs from its text (it reads `@v`).
+    for sql in [
+        "PREPARE s1 FROM 'SELECT c, COUNT(*) FROM g WHERE @v IS NOT NULL GROUP BY ? ORDER BY 1'",
+        "PREPARE s2 FROM 'SELECT id FROM g WHERE @v IS NOT NULL ORDER BY ?, id LIMIT 2'",
+        "PREPARE s3 FROM 'SELECT ?, ? + 1, id FROM g WHERE id = ? AND @v IS NOT NULL'",
+        "SET @p = 1, @q = 2, @a = 7, @b = 3",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    check(
+        &e,
+        &s,
+        &[
+            ("EXECUTE s1 USING @p", &["a 5"]),
+            ("EXECUTE s2 USING @q", &["1", "2"]),
+            ("EXECUTE s3 USING @a, @a, @b", &["7 8 3"]),
+        ],
+    )
+    .await;
+    // A routine's variables and parameters.
+    e.execute(
+        "CREATE PROCEDURE pg(k INT) BEGIN DECLARE x INT DEFAULT 1; \
+         SELECT c, COUNT(*) FROM g GROUP BY x; END",
+        Privilege::Admin,
+        &s,
+    )
+    .await
+    .unwrap();
+    check(&e, &s, &[("CALL pg(2)", &["a 5"])]).await;
 }

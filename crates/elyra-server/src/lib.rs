@@ -843,7 +843,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             };
             literals.push(prepared::value_to_literal(p.value.into_inner()));
         }
-        let sql = match prepared::bind(&stmt.sql, &literals) {
+        // Marked as values: a parameter is never a position (`GROUP BY ?`).
+        let sql = match prepared::bind_values(&stmt.sql, &literals) {
             Ok(s) => s,
             Err(e) => {
                 return results

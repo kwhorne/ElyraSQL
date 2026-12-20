@@ -570,7 +570,7 @@ impl Engine {
                         ctx.cursor_defs.get(&key).cloned().ok_or_else(|| {
                             Error::Query(format!("cursor '{name}' is not declared"))
                         })?;
-                    let sql = exec::substitute_vars(&query, env);
+                    let sql = exec::substitute_vars_pasted(&query, env);
                     let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
                     ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
                 }
@@ -623,7 +623,7 @@ impl Engine {
                                 }
                             }
                         }
-                        let query = exec::substitute_vars(&query, env);
+                        let query = exec::substitute_vars_pasted(&query, env);
                         let (row, more) = self
                             .select_into_row(&query, targets.len(), privilege, user, sess)
                             .await?;
@@ -667,7 +667,7 @@ impl Engine {
                     }
                 }
                 ProcStmt::Sql(s) => {
-                    let sql = exec::substitute_vars(s, env);
+                    let sql = exec::substitute_vars_pasted(s, env);
                     match Box::pin(self.execute_as(&sql, privilege, user, sess)).await {
                         Ok(results) => {
                             for result in results {
@@ -2736,7 +2736,10 @@ impl Engine {
         let dialect = MySqlDialect {};
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
-            Cow::Owned(exec::substitute_uvars(sql, &sess.user_vars_snapshot()))
+            Cow::Owned(exec::substitute_uvars_pasted(
+                sql,
+                &sess.user_vars_snapshot(),
+            ))
         } else {
             Cow::Borrowed(sql)
         };
@@ -2744,7 +2747,7 @@ impl Engine {
             subst_sql = Cow::Owned(rewritten);
         }
         if subst_sql.contains("@@") {
-            subst_sql = Cow::Owned(exec::substitute_system_vars(&subst_sql, |name| {
+            subst_sql = Cow::Owned(exec::substitute_system_vars_pasted(&subst_sql, |name| {
                 sess.system_var(name)
             }));
         }
@@ -2840,7 +2843,7 @@ impl Engine {
         if let Some(rewritten) = crate::sqllex::keep_like_escapes(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
-        let statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
+        let mut statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
             Ok(s) => s,
             Err(e) => {
                 // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP` and the
@@ -2863,6 +2866,11 @@ impl Engine {
         // before the statement runs, as in MySQL (1525), even where it would
         // never be evaluated.
         temporal::check(&statements)?;
+        // Values put into the text (`@v`, a parameter, a routine's variable)
+        // are values, never positions: `GROUP BY @v`.
+        if subst_sql.contains(params::PASTED) {
+            selectref::unmark_pasted(&mut statements);
+        }
 
         Ok(Frontend {
             statements,
