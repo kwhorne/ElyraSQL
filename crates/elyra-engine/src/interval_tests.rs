@@ -1,0 +1,621 @@
+//! Intervals on a TIME, an interval value with a fraction, a TIME read as a
+//! date, and `TIMESTAMPADD` / `TIMESTAMPDIFF`. Every expected value is one
+//! MySQL 8.4.3 returned for the same statement; where MySQL's answer depends
+//! on today's date, the test works it out from the clock, as MySQL does.
+//! Values are the engine's text, which writes a fraction with six digits
+//! when it has one; the digits MySQL sends (`10:00:01.5`, `…10.000000`) are
+//! the result column's, checked over the wire in `interval_results_match_mysql`.
+
+use super::{Engine, Privilege, QueryResult, Session};
+
+async fn engine() -> (Engine, Session) {
+    let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+    let s = e.session();
+    for sql in [
+        "CREATE TABLE ti (id INT PRIMARY KEY, d DATE, dt DATETIME, dt3 DATETIME(3), t TIME, \
+         t2 TIME(2), f DOUBLE, n DECIMAL(5,2), s VARCHAR(20), i INT)",
+        "INSERT INTO ti VALUES (1, '2024-01-31', '2024-01-31 10:00:00', \
+         '2024-01-31 10:00:00.125', '10:00:00', '-01:30:00.25', 1.5, 2.5, '1.6', 3), \
+         (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    (e, s)
+}
+
+/// The rows of the last result of `sql`, each its values joined by a space.
+async fn rows(e: &Engine, s: &Session, sql: &str) -> elyra_core::Result<Vec<String>> {
+    let mut results = e.execute(sql, Privilege::Admin, s).await?;
+    let Some(QueryResult::Rows(mut stream)) = results.pop() else {
+        panic!("{sql}: no rows");
+    };
+    let mut out = Vec::new();
+    loop {
+        let batch = stream.next_batch(1024).await?;
+        if batch.is_empty() {
+            return Ok(out);
+        }
+        out.extend(batch.into_iter().map(|row| {
+            row.iter()
+                .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }));
+    }
+}
+
+async fn one(e: &Engine, s: &Session, sql: &str) -> String {
+    let mut all = rows(e, s, sql)
+        .await
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    assert_eq!(all.len(), 1, "{sql}");
+    all.remove(0)
+}
+
+async fn warnings(e: &Engine, s: &Session) -> Vec<String> {
+    rows(e, s, "SHOW WARNINGS").await.unwrap()
+}
+
+/// Today's date, UTC, `days` from now, as `YYYY-MM-DD`: the date MySQL
+/// puts a TIME on (the engine's time zone is UTC).
+fn today(days: i64) -> String {
+    let now = crate::predicate::wall_micros().div_euclid(86_400_000_000);
+    elyra_core::datetime::format_date((now + days) as i32)
+}
+
+#[tokio::test]
+async fn a_time_moved_by_a_time_unit_is_a_time() {
+    let (e, s) = engine().await;
+    for (sql, want) in [
+        ("SELECT TIME '10:00' + INTERVAL 1 HOUR", "11:00:00"),
+        (
+            "SELECT DATE_ADD(TIME '10:00:00', INTERVAL 90 MINUTE)",
+            "11:30:00",
+        ),
+        ("SELECT TIME '10:00:00' - INTERVAL 11 HOUR", "-01:00:00"),
+        ("SELECT TIME '-10:00:00' + INTERVAL 1 HOUR", "-09:00:00"),
+        ("SELECT TIME '00:30:00' - INTERVAL 1 HOUR", "-00:30:00"),
+        ("SELECT TIME '10:00:00' + INTERVAL -48 HOUR", "-38:00:00"),
+        (
+            "SELECT TIME '10:00:00' + INTERVAL '1:30' MINUTE_SECOND",
+            "10:01:30",
+        ),
+        (
+            "SELECT TIME '10:00:00' + INTERVAL '-1:30' HOUR_MINUTE",
+            "08:30:00",
+        ),
+        (
+            "SELECT TIME '10:00:00' + INTERVAL 1 MICROSECOND",
+            "10:00:00.000001",
+        ),
+        ("SELECT TIME '10:00:00' + INTERVAL 1.5 MINUTE", "10:02:00"),
+        ("SELECT TIME '10:00:00' + INTERVAL 1.4 MINUTE", "10:01:00"),
+        (
+            "SELECT TIME '00:00:00' - INTERVAL 1.5 SECOND",
+            "-00:00:01.500000",
+        ),
+        (
+            "SELECT DATE_SUB(TIME '10:00:00', INTERVAL 1 HOUR)",
+            "09:00:00",
+        ),
+        ("SELECT INTERVAL 1 HOUR + TIME '10:00:00'", "11:00:00"),
+        (
+            "SELECT TIMESTAMPADD(MINUTE, 90, TIME '10:00:00')",
+            "11:30:00",
+        ),
+        (
+            "SELECT ADDDATE(TIME '10:00:00', INTERVAL 2 HOUR)",
+            "12:00:00",
+        ),
+        ("SELECT TIME '838:59:58' + INTERVAL 1 SECOND", "838:59:59"),
+        ("SELECT TIME '-838:59:58' - INTERVAL 1 SECOND", "-838:59:59"),
+        (
+            "SELECT TIME '838:59:58' + INTERVAL 1000000 MICROSECOND",
+            "838:59:59",
+        ),
+        ("SELECT TIME '10:00:00' + INTERVAL NULL HOUR", "NULL"),
+        (
+            "SELECT TIME '10:00:00' + INTERVAL '1:2:3:4' HOUR_SECOND",
+            "NULL",
+        ),
+    ] {
+        assert_eq!(one(&e, &s, sql).await, want, "{sql}");
+    }
+    // Past ±838:59:59 is NULL with MySQL's warning; 838:59:59.5 is past it.
+    for sql in [
+        "SELECT TIME '838:00:00' + INTERVAL 1 HOUR",
+        "SELECT TIME '838:59:59' + INTERVAL 1 SECOND",
+        "SELECT TIME '-838:59:59' - INTERVAL 1 SECOND",
+        "SELECT TIME '10:00:00' + INTERVAL 1000 HOUR",
+        "SELECT TIME '838:59:58' + INTERVAL 1.5 SECOND",
+        "SELECT TIME '838:59:58' + INTERVAL 1000001 MICROSECOND",
+    ] {
+        assert_eq!(one(&e, &s, sql).await, "NULL", "{sql}");
+        assert_eq!(
+            warnings(&e, &s).await,
+            ["Warning 1441 Datetime function: time field overflow"],
+            "{sql}"
+        );
+    }
+    // A TIME column, NULL included.
+    assert_eq!(
+        rows(
+            &e,
+            &s,
+            "SELECT t + INTERVAL 1 HOUR, t2 + INTERVAL 1 HOUR, t + INTERVAL n SECOND, \
+             t2 + INTERVAL i SECOND, DATE_SUB(t, INTERVAL 30 MINUTE) FROM ti ORDER BY id"
+        )
+        .await
+        .unwrap(),
+        [
+            "11:00:00 -00:30:00.250000 10:00:02.500000 -01:29:57.250000 09:30:00",
+            "NULL NULL NULL NULL NULL"
+        ]
+    );
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT COUNT(*) FROM ti WHERE t + INTERVAL 1 HOUR = '11:00:00'"
+        )
+        .await,
+        "1"
+    );
+}
+
+#[tokio::test]
+async fn a_time_moved_by_a_date_unit_is_today_at_that_time() {
+    let (e, s) = engine().await;
+    let at = |days: i64, time: &str| format!("{} {time}", today(days));
+    for (sql, want) in [
+        ("SELECT TIME '10:00:00' + INTERVAL 1 DAY", at(1, "10:00:00")),
+        (
+            "SELECT TIME '10:00:00' + INTERVAL 1 WEEK",
+            at(7, "10:00:00"),
+        ),
+        (
+            "SELECT TIME '10:00:00' + INTERVAL '1 2' DAY_HOUR",
+            at(1, "12:00:00"),
+        ),
+        ("SELECT TIME '30:00:00' + INTERVAL 1 DAY", at(2, "06:00:00")),
+        (
+            "SELECT TIME '-30:00:00' + INTERVAL 1 DAY",
+            at(-1, "18:00:00"),
+        ),
+        ("SELECT ADDDATE(TIME '10:00:00', 1)", at(1, "10:00:00")),
+        ("SELECT SUBDATE(TIME '10:00:00', 1)", at(-1, "10:00:00")),
+        (
+            "SELECT TIMESTAMPADD(DAY, 1, TIME '-30:00:00')",
+            at(-1, "18:00:00"),
+        ),
+        (
+            "SELECT TIMESTAMPADD(DAY, 1.5, TIME '10:00:00')",
+            at(2, "10:00:00"),
+        ),
+    ] {
+        assert_eq!(one(&e, &s, sql).await, want, "{sql}");
+    }
+    // A month or a year moves today's date by the calendar.
+    let month = one(&e, &s, "SELECT TIME '10:00:00' + INTERVAL 1 MONTH").await;
+    let want = one(
+        &e,
+        &s,
+        &format!("SELECT DATE_ADD('{}', INTERVAL 1 MONTH)", at(0, "10:00:00")),
+    )
+    .await;
+    assert_eq!(month, want);
+    assert_eq!(
+        one(&e, &s, "SELECT t + INTERVAL 1 DAY FROM ti WHERE id = 1").await,
+        at(1, "10:00:00")
+    );
+}
+
+#[tokio::test]
+async fn a_time_read_as_a_date_is_today() {
+    let (e, s) = engine().await;
+    let (year, month, day) = elyra_core::datetime::civil_from_days(
+        crate::predicate::wall_micros().div_euclid(86_400_000_000),
+    );
+    for (sql, want) in [
+        (
+            "SELECT EXTRACT(YEAR_MONTH FROM TIME '10:00:00')",
+            format!("{year}{month:02}"),
+        ),
+        (
+            "SELECT EXTRACT(YEAR FROM TIME '10:00:00')",
+            year.to_string(),
+        ),
+        (
+            "SELECT EXTRACT(MONTH FROM TIME '10:00:00')",
+            month.to_string(),
+        ),
+        ("SELECT EXTRACT(DAY FROM TIME '10:00:00')", day.to_string()),
+        ("SELECT YEAR(TIME '10:00:00')", year.to_string()),
+        ("SELECT DATE(TIME '10:00:00')", today(0)),
+        ("SELECT DATE(TIME '30:00:00')", today(1)),
+        ("SELECT DATE(TIME '-10:00:00')", today(-1)),
+        ("SELECT DATE(TIME '838:59:59')", today(34)),
+        (
+            "SELECT DATE_FORMAT(TIME '30:00:00', '%Y-%m-%d %H:%i:%s')",
+            format!("{} 06:00:00", today(1)),
+        ),
+        (
+            "SELECT TO_DAYS(TIME '10:00:00') = TO_DAYS(CURDATE())",
+            "1".into(),
+        ),
+        (
+            "SELECT TO_SECONDS(TIME '10:00:00') - TO_SECONDS(CURDATE())",
+            "36000".into(),
+        ),
+        (
+            "SELECT TIMESTAMPDIFF(DAY, TIME '10:00:00', TIMESTAMP(CURDATE() + INTERVAL 5 DAY, \
+             '10:00:00'))",
+            "5".into(),
+        ),
+        (
+            "SELECT TIMESTAMPDIFF(HOUR, TIME '10:00:00', TIME '12:30:00')",
+            "2".into(),
+        ),
+    ] {
+        assert_eq!(one(&e, &s, sql).await, want, "{sql}");
+    }
+    // EXTRACT of a TIME's own fields keeps its sign, where HOUR() and the
+    // like do not.
+    for (sql, want) in [
+        (
+            "SELECT EXTRACT(HOUR FROM TIME '-10:00:00'), EXTRACT(SECOND FROM TIME '-10:05:07.5'), \
+             EXTRACT(MICROSECOND FROM TIME '-10:05:07.5'), HOUR(TIME '-10:00:00'), \
+             MINUTE(TIME '-10:05:00')",
+            "-10 -7 -500000 10 5",
+        ),
+        (
+            "SELECT EXTRACT(MICROSECOND FROM TIME '10:00:00.5'), \
+             EXTRACT(MICROSECOND FROM '2024-01-01 10:00:00.25'), \
+             EXTRACT(MICROSECOND FROM TIMESTAMP '2024-01-01 10:00:00.25')",
+            "500000 250000 250000",
+        ),
+        (
+            "SELECT MICROSECOND(TIME '-10:00:00.5'), MICROSECOND('2024-01-01 10:00:00.25'), \
+             MICROSECOND(NULL), MICROSECOND('abc'), MICROSECOND(10.5), \
+             MICROSECOND(DATE '2024-01-01')",
+            "500000 250000 NULL NULL 500000 0",
+        ),
+        (
+            "SELECT EXTRACT(DAY_HOUR FROM TIME '-30:00:00'), EXTRACT(HOUR FROM TIME '30:00:00')",
+            "-30 30",
+        ),
+    ] {
+        assert_eq!(one(&e, &s, sql).await, want, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn week_follows_mysqls_week_modes() {
+    let (e, s) = engine().await;
+    // WEEK(d) with an even mode counts weeks from the first Sunday; it was
+    // one too many where the year starts late in the week.
+    for (date, want) in [
+        ("2024-01-01", "0 1 53 1 1 1 1 1 0 202353 202401 1 0"),
+        ("2024-01-07", "1 1 1 1 2 1 2 1 1 202401 202401 1 1"),
+        ("2023-01-01", "1 0 1 52 1 0 1 52 1 202301 202252 52 1"),
+        ("2021-01-03", "1 0 1 53 1 0 1 52 1 202101 202053 53 1"),
+        ("2024-12-30", "52 53 52 1 53 53 1 53 52 202452 202501 1 52"),
+        (
+            "2024-06-01",
+            "21 22 21 22 22 22 22 22 21 202421 202422 22 21",
+        ),
+    ] {
+        let sql = format!(
+            "SELECT WEEK('{date}', 0), WEEK('{date}', 1), WEEK('{date}', 2), WEEK('{date}', 3), \
+             WEEK('{date}', 4), WEEK('{date}', 5), WEEK('{date}', 6), WEEK('{date}', 7), \
+             WEEK('{date}'), YEARWEEK('{date}'), YEARWEEK('{date}', 1), YEARWEEK('{date}', 3) \
+             - YEARWEEK('{date}', 3) DIV 100 * 100, EXTRACT(WEEK FROM '{date}')"
+        );
+        assert_eq!(one(&e, &s, &sql).await, want, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_single_unit_rounds_its_value_as_mysql_does() {
+    let (e, s) = engine().await;
+    let ts = "TIMESTAMP '2024-01-01 00:00:00'";
+    for (value, unit, want) in [
+        // A DECIMAL rounds half away from zero.
+        ("1.4", "DAY", "2024-01-02 00:00:00"),
+        ("1.5", "DAY", "2024-01-03 00:00:00"),
+        ("1.6", "DAY", "2024-01-03 00:00:00"),
+        ("-1.5", "DAY", "2023-12-30 00:00:00"),
+        ("2.5", "DAY", "2024-01-04 00:00:00"),
+        ("-0.5", "DAY", "2023-12-31 00:00:00"),
+        ("3/2", "DAY", "2024-01-03 00:00:00"),
+        ("1.5", "HOUR", "2024-01-01 02:00:00"),
+        ("-1.6", "MINUTE", "2023-12-31 23:58:00"),
+        ("1.5", "MONTH", "2024-03-01 00:00:00"),
+        ("1.5", "WEEK", "2024-01-15 00:00:00"),
+        ("1.5", "YEAR", "2026-01-01 00:00:00"),
+        ("1.5", "QUARTER", "2024-07-01 00:00:00"),
+        ("1.5", "MICROSECOND", "2024-01-01 00:00:00.000002"),
+        ("-1.5", "MICROSECOND", "2023-12-31 23:59:59.999998"),
+        // A DOUBLE rounds to the nearest even.
+        ("1.5e0", "DAY", "2024-01-03 00:00:00"),
+        ("2.5e0", "DAY", "2024-01-03 00:00:00"),
+        ("3.5e0", "DAY", "2024-01-05 00:00:00"),
+        ("0.5e0", "DAY", "2024-01-01 00:00:00"),
+        ("-1.5e0", "DAY", "2023-12-30 00:00:00"),
+        // Text is read by its leading digits.
+        ("'1.6'", "DAY", "2024-01-02 00:00:00"),
+        ("'-1.5'", "DAY", "2023-12-31 00:00:00"),
+        ("' 2 '", "DAY", "2024-01-03 00:00:00"),
+        ("'+3'", "DAY", "2024-01-04 00:00:00"),
+        ("'1e1'", "DAY", "2024-01-02 00:00:00"),
+        ("'abc'", "DAY", "2024-01-01 00:00:00"),
+        ("'18446744073709551614'", "DAY", "2023-12-30 00:00:00"),
+        ("18446744073709551614", "DAY", "2023-12-30 00:00:00"),
+        ("'99999999999999999999'", "DAY", "2023-12-31 00:00:00"),
+        // SECOND takes a fraction, to the microsecond, cut toward zero.
+        ("1.5", "SECOND", "2024-01-01 00:00:01.500000"),
+        ("-1.6", "SECOND", "2023-12-31 23:59:58.400000"),
+        ("'1.6'", "SECOND", "2024-01-01 00:00:01.600000"),
+        ("' 1.6x'", "SECOND", "2024-01-01 00:00:01.600000"),
+        ("'1e1'", "SECOND", "2024-01-01 00:00:10"),
+        ("'.5'", "SECOND", "2024-01-01 00:00:00.500000"),
+        ("'-0.5'", "SECOND", "2023-12-31 23:59:59.500000"),
+        ("'1.5e1'", "SECOND", "2024-01-01 00:00:15"),
+        ("'1e-6'", "SECOND", "2024-01-01 00:00:00.000001"),
+        ("1.5e0", "SECOND", "2024-01-01 00:00:01.500000"),
+        ("0.1e0 + 0.2e0", "SECOND", "2024-01-01 00:00:00.300000"),
+        ("1.0000005", "SECOND", "2024-01-01 00:00:01"),
+        ("-1.0000015", "SECOND", "2023-12-31 23:59:58.999999"),
+        ("3/2", "SECOND", "2024-01-01 00:00:01.500000"),
+        ("1e10", "SECOND", "2340-11-20 17:46:40"),
+        ("TIME '00:00:01.5'", "SECOND", "2024-01-01 00:00:01.500000"),
+        ("TIME '00:00:01.5'", "DAY", "2024-01-03 00:00:00"),
+        ("TIME '01:00:00'", "SECOND", "2024-01-01 02:46:40"),
+    ] {
+        let sql = format!("SELECT {ts} + INTERVAL {value} {unit}");
+        assert_eq!(one(&e, &s, &sql).await, want, "{sql}");
+    }
+    // The same for DATE_ADD, ADDDATE and TIMESTAMPADD, which read their
+    // value as an interval's; a NULL value is NULL.
+    for (sql, want) in [
+        (
+            "SELECT DATE_ADD(DATE '2024-01-01', INTERVAL 1.5 DAY)",
+            "2024-01-03",
+        ),
+        ("SELECT ADDDATE(DATE '2024-01-01', 1.5)", "2024-01-03"),
+        ("SELECT ADDDATE(DATE '2024-01-01', '1.5')", "2024-01-02"),
+        ("SELECT SUBDATE(DATE '2024-01-01', 1.5)", "2023-12-30"),
+        ("SELECT ADDDATE('2024-01-01', 1.5e0)", "2024-01-03"),
+        ("SELECT ADDDATE(DATE '2024-01-01', NULL)", "NULL"),
+        (
+            "SELECT TIMESTAMPADD(DAY, 1.5, TIMESTAMP '2024-01-01 00:00:00')",
+            "2024-01-03 00:00:00",
+        ),
+        (
+            "SELECT TIMESTAMPADD(SECOND, '1.5', TIMESTAMP '2024-01-01 00:00:00')",
+            "2024-01-01 00:00:01.500000",
+        ),
+        (
+            "SELECT TIMESTAMPADD(MICROSECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00')",
+            "2024-01-01 00:00:00.000002",
+        ),
+        (
+            "SELECT TIMESTAMPADD(DAY, NULL, TIMESTAMP '2024-01-01 00:00:00')",
+            "NULL",
+        ),
+        (
+            "SELECT '2024-01-01' + INTERVAL '1.5' SECOND",
+            "2024-01-01 00:00:01.500000",
+        ),
+    ] {
+        assert_eq!(one(&e, &s, sql).await, want, "{sql}");
+    }
+    // Columns: a DOUBLE, a DECIMAL, text and an integer.
+    assert_eq!(
+        rows(
+            &e,
+            &s,
+            "SELECT d + INTERVAL f DAY, d + INTERVAL n DAY, d + INTERVAL s DAY, \
+             d + INTERVAL i DAY, dt + INTERVAL f SECOND, dt + INTERVAL s SECOND, \
+             TIMESTAMPADD(SECOND, n, dt), ADDDATE(d, f), SUBDATE(d, n) FROM ti ORDER BY id"
+        )
+        .await
+        .unwrap(),
+        [
+            "2024-02-02 2024-02-03 2024-02-01 2024-02-03 2024-01-31 10:00:01.500000 \
+             2024-01-31 10:00:01.600000 2024-01-31 10:00:02.500000 2024-02-02 2024-01-28",
+            "NULL NULL NULL NULL NULL NULL NULL NULL NULL"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_interval_value_warns_as_in_mysql() {
+    let (e, s) = engine().await;
+    let ts = "TIMESTAMP '2024-01-01 00:00:00'";
+    let integer = |v: &str| format!("Warning 1292 Truncated incorrect INTEGER value: '{v}'");
+    let decimal = |v: &str| format!("Warning 1292 Truncated incorrect DECIMAL value: '{v}'");
+    let overflow = "Warning 1441 Datetime function: date_add_interval field overflow".to_string();
+    for (value, unit, want, conditions) in [
+        ("'2x'", "DAY", "2024-01-03 00:00:00", vec![integer("2x")]),
+        ("''", "DAY", "2024-01-01 00:00:00", vec![integer("")]),
+        ("'1.6'", "DAY", "2024-01-02 00:00:00", vec![integer("1.6")]),
+        (
+            "'99999999999999999999'",
+            "DAY",
+            "2023-12-31 00:00:00",
+            vec![integer("99999999999999999999")],
+        ),
+        (
+            "'-99999999999999999999'",
+            "DAY",
+            "NULL",
+            vec![integer("-99999999999999999999"), overflow.clone()],
+        ),
+        (
+            "'9223372036854775808'",
+            "DAY",
+            "NULL",
+            vec![overflow.clone()],
+        ),
+        (
+            "-9223372036854775808",
+            "DAY",
+            "NULL",
+            vec![overflow.clone()],
+        ),
+        ("' 2 '", "DAY", "2024-01-03 00:00:00", vec![]),
+        (
+            "'2.5x'",
+            "SECOND",
+            "2024-01-01 00:00:02.500000",
+            vec![decimal("2.5x")],
+        ),
+        (
+            "'abc'",
+            "SECOND",
+            "2024-01-01 00:00:00",
+            vec![decimal("abc")],
+        ),
+        (
+            "1e30",
+            "SECOND",
+            "NULL",
+            vec![decimal("1000000000000000000000000000000"), overflow.clone()],
+        ),
+        (
+            "1000000000000000000.5",
+            "SECOND",
+            "NULL",
+            vec![decimal("1000000000000000000.5"), overflow.clone()],
+        ),
+        (
+            "1e30",
+            "DAY",
+            "NULL",
+            vec!["Warning 1441 Datetime function: datetime field overflow".to_string()],
+        ),
+        // A compound value with too many numbers, or one too large.
+        ("'1:2:3'", "MINUTE_SECOND", "NULL", vec![overflow.clone()]),
+        (
+            "'99999999999999999999:1'",
+            "MINUTE_SECOND",
+            "NULL",
+            vec![overflow.clone()],
+        ),
+        ("NULL", "MINUTE_SECOND", "NULL", vec![]),
+    ] {
+        let sql = format!("SELECT {ts} + INTERVAL {value} {unit}");
+        assert_eq!(one(&e, &s, &sql).await, want, "{sql}");
+        assert_eq!(warnings(&e, &s).await, conditions, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn timestampadd_and_timestampdiff_take_units_not_columns() {
+    let (e, s) = engine().await;
+    // The unit was read as a column over a table: 1054 `unknown column:
+    // SECOND`.
+    assert_eq!(
+        rows(
+            &e,
+            &s,
+            "SELECT TIMESTAMPADD(SECOND, n, dt), TIMESTAMPADD(MINUTE, f, t), \
+             TIMESTAMPDIFF(MICROSECOND, dt, dt3) FROM ti ORDER BY id"
+        )
+        .await
+        .unwrap(),
+        [
+            "2024-01-31 10:00:02.500000 10:02:00 125000",
+            "NULL NULL NULL"
+        ]
+    );
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT id FROM ti WHERE TIMESTAMPADD(DAY, 1, d) = '2024-02-01'"
+        )
+        .await,
+        "1"
+    );
+    // MySQL's `SQL_TSI_` names; any other unit is a syntax error.
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT TIMESTAMPADD(SQL_TSI_YEAR, 1, DATE '2024-02-29'), \
+             TIMESTAMPADD(SQL_TSI_QUARTER, 1, DATE '2024-02-29'), \
+             TIMESTAMPDIFF(SQL_TSI_MONTH, '2024-01-01', '2024-05-01'), \
+             TIMESTAMPADD(SQL_TSI_MINUTE, 1, DATE '2024-02-29')"
+        )
+        .await,
+        "2025-02-28 2024-05-29 4 2024-02-29 00:01:00"
+    );
+    for sql in [
+        "SELECT TIMESTAMPADD(SQL_TSI_MICROSECOND, 1, '2024-01-01')",
+        "SELECT TIMESTAMPADD(DAY_HOUR, 1, DATE '2024-02-29')",
+        "SELECT TIMESTAMPDIFF(FOO, DATE '2024-02-29', DATE '2024-02-29')",
+        "SELECT TIMESTAMPADD(FOO, 1, d) FROM ti",
+    ] {
+        let err = rows(&e, &s, sql).await.expect_err(sql);
+        assert_eq!(err.mysql_code(), 1064, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn to_days_and_to_seconds_count_mysqls_days() {
+    let (e, s) = engine().await;
+    for (date, want) in [
+        ("0000-01-01", "1 90123"),
+        ("0000-02-28", "59 5101323"),
+        ("0000-03-01", "60 5187723"),
+        ("0001-01-01", "366 31626123"),
+        ("1970-01-01", "719528 62167222923"),
+        ("9999-12-31", "3652424 315569437323"),
+    ] {
+        let sql = format!("SELECT TO_DAYS('{date}'), TO_SECONDS('{date} 01:02:03')");
+        assert_eq!(one(&e, &s, &sql).await, want, "{sql}");
+    }
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT TO_SECONDS('2024-01-01 10:00:00.9'), TO_SECONDS(20240101), \
+             TO_SECONDS(950101), TO_SECONDS('abc'), TO_SECONDS(NULL)"
+        )
+        .await,
+        "63871322400 63871286400 62956137600 NULL NULL"
+    );
+}
+
+#[test]
+fn interval_values_read_as_mysql_reads_them() {
+    use crate::interval::{interval_int, single_step, Step, UnitKind};
+    use elyra_core::Value;
+    assert_eq!(interval_int(&Value::Decimal(15, 1)), Some(2));
+    assert_eq!(interval_int(&Value::Decimal(-15, 1)), Some(-2));
+    assert_eq!(interval_int(&Value::Decimal(14, 1)), Some(1));
+    assert_eq!(interval_int(&Value::Float(2.5)), Some(2));
+    assert_eq!(interval_int(&Value::Float(-3.5)), Some(-4));
+    assert_eq!(interval_int(&Value::Text("  7 ".into())), Some(7));
+    assert_eq!(interval_int(&Value::UInt(u64::MAX)), Some(-1));
+    assert_eq!(interval_int(&Value::Null), None);
+    assert_eq!(
+        single_step("second", &Value::Decimal(-25, 1)).unwrap(),
+        Some(Step {
+            n: -2_500_000,
+            unit: "MICROSECOND",
+            kind: UnitKind::Time
+        })
+    );
+    assert_eq!(
+        single_step("DAY", &Value::Int(3)).unwrap(),
+        Some(Step {
+            n: 3,
+            unit: "DAY",
+            kind: UnitKind::Date
+        })
+    );
+    assert_eq!(single_step("DAY", &Value::Null).unwrap(), None);
+}

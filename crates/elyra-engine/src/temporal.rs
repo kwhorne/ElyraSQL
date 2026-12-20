@@ -422,6 +422,90 @@ fn name_items(body: &mut SetExpr) {
     }
 }
 
+/// Put the values of a planned statement into the names [`name_items`] gave
+/// its select items. A statement planned from a shape (`SELECT DATE
+/// '2024-01-01' + INTERVAL ?1 DAY`, see `plancache`) was named with its
+/// placeholders, so the column was `DATE '2024-01-01' + INTERVAL ?1 DAY`;
+/// `value(k)` is the text that `?k` stands for: the value as the query wrote
+/// it, or `?` for a prepared statement's parameter, as MySQL names it. A
+/// `?k` in a quoted part of the name, or after a letter or digit, is left.
+pub(crate) fn bind_item_names(
+    statements: &mut [Statement],
+    value: &dyn Fn(usize) -> Option<String>,
+) {
+    struct Bind<'a>(&'a dyn Fn(usize) -> Option<String>);
+    impl VisitorMut for Bind<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            bind_body(&mut query.body, self.0);
+            ControlFlow::Continue(())
+        }
+    }
+    fn bind_body(body: &mut SetExpr, value: &dyn Fn(usize) -> Option<String>) {
+        match body {
+            SetExpr::Select(select) => {
+                for item in &mut select.projection {
+                    if let SelectItem::ExprWithAlias { alias, .. } = item {
+                        if alias.quote_style == Some('`') && alias.value.contains('?') {
+                            alias.value = bind_name(&alias.value, value);
+                        }
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                bind_body(left, value);
+                bind_body(right, value);
+            }
+            _ => {}
+        }
+    }
+    for statement in statements {
+        let _ = statement.visit(&mut Bind(value));
+    }
+}
+
+/// `name` with each placeholder `?k` outside quotes replaced by `value(k)`.
+fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len());
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                if c == '\\' && q != '`' && i + 1 < chars.len() {
+                    out.push(c);
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+            None if c == '?'
+                && !(i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_')) =>
+            {
+                let digits: String = chars[i + 1..]
+                    .iter()
+                    .take_while(|d| d.is_ascii_digit())
+                    .collect();
+                if let Some(text) = digits.parse::<usize>().ok().and_then(value) {
+                    out.push_str(&text);
+                    i += 1 + digits.len();
+                    continue;
+                }
+            }
+            None => {}
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
 /// Whether `expr` holds a temporal literal [`rewrite`] will turn into a cast.
 fn has_literal(expr: &Expr) -> bool {
     struct Find(bool);

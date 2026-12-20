@@ -25,6 +25,8 @@ mod idalloc;
 mod index;
 mod indexddl;
 mod interval;
+#[cfg(test)]
+mod interval_tests;
 mod jsonvalue;
 mod keyenc;
 pub mod lockmgr;
@@ -2676,6 +2678,17 @@ impl Engine {
                             }
                         }
                         std::ops::ControlFlow::<()>::Continue(())
+                    });
+                    // A select item named by its text names it with the
+                    // values, as the query wrote them.
+                    temporal::bind_item_names(&mut statements, &|k| {
+                        if parameters {
+                            Some("?".into())
+                        } else {
+                            literals
+                                .get(k.checked_sub(1)?)
+                                .map(|l| l.as_ref().to_string())
+                        }
                     });
                     self.run_statements(
                         statements,

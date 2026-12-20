@@ -6,6 +6,44 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- A TIME plus or minus an interval (`TIME '10:00' + INTERVAL 1 HOUR`,
+  `DATE_ADD(t, INTERVAL 90 MINUTE)`, `TIMESTAMPADD(HOUR, 1, t)`) was NULL. A
+  time unit now gives a TIME (NULL with warning 1441 past ±838:59:59), and a
+  date unit a DATETIME on today's date, as in MySQL.
+- A single-unit interval value with a fraction is read as MySQL reads it:
+  `INTERVAL 1.5 DAY` is two days (it was one), a DOUBLE rounds to the
+  nearest even, and `INTERVAL 1.5 SECOND` / `'1.6' SECOND` keep their
+  fraction (it was dropped). The same holds for `ADDDATE(d, n)` and
+  `TIMESTAMPADD`; `TIMESTAMPADD(DAY, NULL, d)` and `ADDDATE(d, NULL)` are
+  NULL (they returned `d`). Text that is not a whole number warns 1292, and a
+  value MySQL cannot take (`'9223372036854775808' DAY`, `'1:2:3'
+  MINUTE_SECOND`) is NULL with warning 1441.
+- An interval's result has MySQL's type and fractional digits, and is sent
+  with exactly those digits: `DATE '2024-01-01' + INTERVAL 1000000
+  MICROSECOND` is `2024-01-01 00:00:01.000000` (a fraction was sent only
+  when not zero, always with six digits), `dt + INTERVAL 1.5 SECOND` has one
+  digit, and a column of NULLs keeps its TIME, DATE or DATETIME type.
+- A TIME read as a date (`EXTRACT(YEAR_MONTH FROM t)`, `YEAR(t)`, `DATE(t)`,
+  `TO_DAYS(t)`, `DATE_FORMAT(t, ...)`, `TIMESTAMPDIFF(DAY, t, dt)`) is today
+  at that time; it was 1970-01-01.
+- `EXTRACT(MICROSECOND ...)` and `EXTRACT(WEEK ...)` were NULL; `EXTRACT`
+  of a negative TIME's hour, minute, second or microsecond is negative.
+  `MICROSECOND()` and `TO_SECONDS()` were unknown functions.
+- `WEEK(d)` and `WEEK(d, mode)` with an even mode, and `YEARWEEK(d)`, were
+  one week off where the year starts late in the week (`WEEK('2024-01-01')`
+  is 0, not 1).
+- `TO_DAYS` of a date in January or February of year 0 was one less than
+  MySQL's.
+- `TIMESTAMPADD` and `TIMESTAMPDIFF` over a table failed with 1054
+  (`unknown column: SECOND`). MySQL's `SQL_TSI_DAY`-style unit names work,
+  and any other unit is 1064; it was NULL.
+- A text query planned once for its shape named a column holding a temporal
+  literal with its placeholders: `SELECT DATE '2024-01-01' + INTERVAL 1 DAY`
+  was named `DATE '2024-01-01' + INTERVAL ?1 DAY`. A prepared statement's names show `?`, as in
+  MySQL.
+
 ## [1.13.34] - 2026-12-20
 
 MySQL warnings; roles (`SET ROLE`, `CURRENT_ROLE()`); compound interval

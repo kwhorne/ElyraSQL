@@ -13231,7 +13231,7 @@ fn per_row_column<'v>(
     let ty = values
         .find(|v| !v.is_null())
         .map(infer_val)
-        .or_else(|| predicate::time_arith_type(expr, &|arg| column_of(arg).map(|c| c.ty)))
+        .or_else(|| predicate::time_arith_type(expr, column_of))
         .unwrap_or(ColumnType::Text);
     ColumnDef {
         name,
@@ -13240,9 +13240,7 @@ fn per_row_column<'v>(
         collation: predicate::explicit_collation(expr).unwrap_or(elyra_core::Collation::Ci),
         qualifier: Vec::new(),
         result_metadata: elyra_core::ResultColumnMetadata {
-            fractional_digits: predicate::fractional_digits_with(expr, &|arg| {
-                column_of(arg).map(|c| predicate::column_precision(&c))
-            }),
+            fractional_digits: predicate::fractional_digits_with(expr, column_of),
             ..expression_metadata(expr)
         },
     }
@@ -20528,7 +20526,7 @@ fn project_exprs(
                         .map(infer_val)
                         .or_else(|| {
                             predicate::time_arith_type(e, &|arg| {
-                                direct_column(arg).map(|i| schema.columns[i].ty.clone())
+                                direct_column(arg).map(|i| schema.columns[i].clone())
                             })
                         })
                         // A predicate over no rows, or only NULLs, is a BIGINT.
@@ -20564,7 +20562,7 @@ fn project_exprs(
                 (None, Proj::Expr(e)) => elyra_core::ResultColumnMetadata {
                     // `ADDTIME(t, '00:00:00.5')` over a TIME(3) has 3 digits.
                     fractional_digits: predicate::fractional_digits_with(e, &|arg| {
-                        direct_column(arg).map(|i| predicate::column_precision(&schema.columns[i]))
+                        direct_column(arg).map(|i| schema.columns[i].clone())
                     }),
                     ..expression_metadata(e)
                 },
@@ -23958,6 +23956,10 @@ fn immediate_column_references(expr: &Expr) -> Vec<Expr> {
     struct Collector {
         query_depth: usize,
         references: Vec<Expr>,
+        // The unit of `TIMESTAMPADD(unit, ...)` / `TIMESTAMPDIFF(unit, ...)`,
+        // a word, not a column: `TIMESTAMPADD(SECOND, 1, dt)` over a table
+        // was 1054 `unknown column: SECOND`.
+        units: Vec<*const Expr>,
     }
 
     impl Visitor for Collector {
@@ -23974,8 +23976,22 @@ fn immediate_column_references(expr: &Expr) -> Vec<Expr> {
         }
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if let Expr::Function(f) = expr {
+                let name = f.name.0.last().map(|part| part.value.as_str());
+                if name.is_some_and(|name| {
+                    name.eq_ignore_ascii_case("timestampadd")
+                        || name.eq_ignore_ascii_case("timestampdiff")
+                }) {
+                    if let Ok([unit @ Expr::Identifier(_), ..]) =
+                        predicate::function_arg_exprs(f).as_deref()
+                    {
+                        self.units.push(*unit as *const Expr);
+                    }
+                }
+            }
             if self.query_depth == 0
                 && matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                && !self.units.contains(&(expr as *const Expr))
             {
                 self.references.push(expr.clone());
             }
@@ -24210,6 +24226,11 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         return Ok(());
     }
     if predicate::scalar_function_supported(&name) {
+        if matches!(name.as_str(), "timestampadd" | "timestampdiff") {
+            if let Some(unit) = predicate::function_arg_exprs(function)?.first() {
+                predicate::timestamp_unit(unit)?;
+            }
+        }
         return predicate::validate_scalar_function_arity(&name, arity);
     }
     Err(Error::Unsupported(format!("unknown function: {name}")))
