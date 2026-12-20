@@ -14455,7 +14455,7 @@ async fn mysqldump_session_statements_run() {
     let mode: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
     assert_eq!(
         mode,
-        "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+        "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
     );
 
     // Every right-hand side reads the variables as they were before the list.
@@ -14793,7 +14793,7 @@ async fn mysqldump_can_dump_a_database() {
             "md_o",
             "INSERT INTO md_log (msg) VALUES (CONCAT('order ', NEW.id))",
             "AFTER",
-            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
             "root@%",
             "utf8mb4",
             "utf8mb4_0900_ai_ci",
@@ -14816,7 +14816,7 @@ async fn mysqldump_can_dump_a_database() {
         create,
         (
             "md_o_ai".into(),
-            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION".into(),
             "CREATE DEFINER=`root`@`%` TRIGGER `md_o_ai` AFTER INSERT ON `md_o` FOR EACH ROW \
              INSERT INTO md_log (msg) VALUES (CONCAT('order ', NEW.id))"
                 .into(),

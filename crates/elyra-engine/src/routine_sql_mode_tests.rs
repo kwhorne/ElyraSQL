@@ -480,3 +480,58 @@ async fn a_materialized_view_refreshes_under_the_mode_it_was_created_with() {
         None
     );
 }
+
+/// The date and division modes switch with the rest: a routine or trigger
+/// created without them (as under 1.13.34's default) runs without them from
+/// a default session, and one created with them keeps them from a session
+/// without -- with no 3135 warning for the switch. Measured on MySQL 8.4.3.
+#[tokio::test]
+async fn the_date_and_division_modes_switch_with_the_routine() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE d (dt DATE)",
+        "CREATE TABLE d2 (dt DATE)",
+        "CREATE TABLE logd (v INT)",
+        "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'",
+        "CREATE PROCEDURE p_old() BEGIN SELECT 1/0 AS d, @@sql_mode AS m; END",
+        "CREATE PROCEDURE p_ins() BEGIN INSERT INTO logd VALUES (1/0); END",
+        "CREATE TRIGGER tr_d BEFORE INSERT ON d FOR EACH ROW SET NEW.dt = '0000-00-00'",
+        "SET sql_mode = DEFAULT",
+        "CREATE PROCEDURE p_new() BEGIN INSERT INTO logd VALUES (1/0); END",
+        "CREATE TRIGGER tr_d3 BEFORE INSERT ON d2 FOR EACH ROW SET NEW.dt = '0000-00-00'",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    assert_eq!(ok(&e, &s, "CALL p_old()").await, [format!("NULL|{LEGACY}")]);
+    assert_eq!(ok(&e, &s, "SHOW WARNINGS").await, Vec::<String>::new());
+    ok(&e, &s, "CALL p_ins()").await;
+    assert_eq!(ok(&e, &s, "SHOW WARNINGS").await, Vec::<String>::new());
+    assert_eq!(ok(&e, &s, "SELECT * FROM logd").await, ["NULL"]);
+    assert_eq!(mode(&e, &s).await, DEFAULT);
+
+    ok(&e, &s, "INSERT INTO d VALUES ('2024-01-01')").await;
+    assert_eq!(ok(&e, &s, "SELECT * FROM d").await, ["0000-00-00"]);
+    let err = run(&e, &s, "INSERT INTO d VALUES ('0000-00-00')")
+        .await
+        .unwrap_err();
+    assert_eq!(err.mysql_code(), 1292);
+
+    ok(&e, &s, "SET sql_mode = ''").await;
+    let err = run(&e, &s, "CALL p_new()").await.unwrap_err();
+    assert_eq!(
+        (err.mysql_code(), err.to_string()),
+        (1365, "Division by 0".to_string())
+    );
+    let err = run(&e, &s, "INSERT INTO d2 VALUES ('2024-01-01')")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        (err.mysql_code(), err.to_string()),
+        (
+            1292,
+            "Incorrect date value: '0000-00-00' for column 'dt' at row 1".to_string()
+        )
+    );
+    assert_eq!(mode(&e, &s).await, "");
+    assert_eq!(ok(&e, &s, "SELECT COUNT(*) FROM d2").await, ["0"]);
+}

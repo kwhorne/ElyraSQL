@@ -18,8 +18,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   sql_mode = ''`, or `REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')`).
   Laravel with `'strict' => true` (its default) already sets the mode, and
   now gets MySQL's errors. A view is checked where it is used, as in MySQL.
-- `@@sql_mode` and `@@GLOBAL.sql_mode` start as
-  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`.
+- `@@sql_mode` and `@@GLOBAL.sql_mode` start as MySQL 8.4's default,
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION`.
 - Stored procedures and triggers now run under the `sql_mode` they were
   created with, not the caller's. One stored by 1.13.34 or older has no
   recorded mode and runs under that version's default,
@@ -30,6 +30,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
   sql_mode at the end, and a materialized view's under a key of its own.
   Records already stored are read as before; a new record is still read by
   1.13.34, which ignores the mode.
+- The default `sql_mode` adds `NO_ZERO_IN_DATE`, `NO_ZERO_DATE` and
+  `ERROR_FOR_DIVISION_BY_ZERO` (with `ONLY_FULL_GROUP_BY` above, it is
+  MySQL 8.4's default). A strict INSERT or
+  UPDATE now refuses a division by zero (1365) and a zero date or a date with
+  a zero month or day (1292); `SELECT 1/0` is NULL with warning 1365. A client
+  that sets `sql_mode` itself is unaffected. Rows already stored keep their
+  values.
+- In strict mode an INSERT, UPDATE, DELETE, `INSERT ... SELECT` or `CREATE
+  TABLE ... SELECT` fails with 1292 where MySQL's does: a string that is not
+  all a number read as one (`CAST('12abc' AS SIGNED)`, `'1x' + 0`), its
+  `WHERE` included (`DELETE FROM t WHERE varchar_col = 5` over a value that
+  is no number), and a string that is no date read as one. `IGNORE` keeps
+  the warning.
+- A DATE or DATETIME column compared with a constant string that is no date
+  (`WHERE d = 'garbage'`) is error 1525, in a SELECT too, as in MySQL; it
+  matched no row.
+- A `DEFAULT` for a DATE or DATETIME that is no date, or a zero date the
+  `sql_mode` refuses, is 1067 in strict mode.
 
 ### Fixed
 
@@ -190,6 +208,65 @@ All notable changes to ElyraSQL are documented here. The format is based on
   its column's declaration is not cut or refused. A DATETIME of a table
   without declarations leaves the copy without declarations, so its
   fraction is kept.
+- Warnings MySQL raises and ElyraSQL did not, measured against MySQL 8.4.3:
+  1292 for `CAST`/`CONVERT` of a string to SIGNED, UNSIGNED, DECIMAL, DOUBLE
+  or FLOAT, for a string compared with a number (`'12abc' = 12`, `IN`,
+  `BETWEEN`, `CASE`), read as a truth value or by a math function; 1105 when
+  a CAST to SIGNED or UNSIGNED wraps around; 1264 with the value clamped for
+  a CAST to a DECIMAL(M,D) too small (it was not clamped); 1292 `Incorrect
+  datetime value` and `Truncated incorrect date value` from `CAST(... AS
+  DATE)`, `DATE`, `YEAR`, `DATE_ADD` and the other date functions; 1292
+  and 1525 for a date column compared with a string that is no date; 1411
+  from `STR_TO_DATE`; 1264 (not 1265) for a date out of range outside strict
+  mode; 3135 for a strict `sql_mode` without the three date modes. A
+  constant compared with a column warns once a statement, as in MySQL.
+- `CAST` reads a string as MySQL does: `CAST('1e3' AS SIGNED)` is 1, a
+  number past the range saturates, `CAST('-12abc' AS UNSIGNED)` is
+  18446744073709551604.
+- `STR_TO_DATE` matches MySQL on formats it got wrong: a time-only format
+  gives a TIME (`STR_TO_DATE('10:30', '%H:%i')` is `10:30:00`), a date-only
+  one a DATE, a date that does not exist or text that does not match the
+  format is NULL, spaces are skipped as MySQL skips them, `%r`, `%T`, `%j`
+  and `%p` are read as MySQL reads them.
+- `SET sql_mode = 'TRADITIONAL'` lists the modes it stands for, as MySQL
+  does.
+- A comparison stops at a NULL operand, as MySQL's does: the other operand
+  is not read, so `UPDATE t SET ... WHERE d = DATE('garbage')` over rows
+  whose `d` is NULL raises nothing and runs in strict mode. A DATE or
+  DATETIME column is read first wherever it stands. A constant the planner
+  reads ahead of the rows to look keys up raises no warning.
+- A string from COALESCE, IFNULL, GREATEST or LEAST read as a number raises
+  no warning, as in MySQL: `UPDATE t SET n = COALESCE('1x') + 1` runs in
+  strict mode.
+- `INSERT INTO t VALUES ()` and an INSERT that leaves out a DATE or DATETIME
+  column whose default is the zero date store it under `NO_ZERO_DATE`, as
+  MySQL does; a zero date written out is refused.
+- TRUE, FALSE and a comparison's result are written to a DECIMAL or DOUBLE
+  column as 1 and 0; they were refused with 1366.
+- An ENUM or SET column compared with or computed with a number is its
+  index, as in MySQL: `WHERE e = 1` is the first member, `e + 0` its
+  position, a SET's bits; they were the text read as a number (0).
+- `STR_TO_DATE` reads a week and a day of it (`%U`, `%u`, `%V`, `%v`, `%X`,
+  `%x` with `%w`, `%W` or `%a`) as MySQL does:
+  `STR_TO_DATE('202401 Monday', '%X%V %W')` is 2024-01-08.
+- `YEAR`, `MONTH`, `DAY` and `QUARTER` of a number that is no date warn
+  `Incorrect datetime value` (an error in a strict write), as in MySQL;
+  `MONTH(20240015)` and `YEAR(0)` stay 0 without one.
+- `DECIMAL(0)` is `DECIMAL(10,0)` in a CAST and a column, as in MySQL; a
+  precision past 65 is 1426, a scale past 30 1425, and a scale past the
+  precision 1427, in a CAST and in CREATE/ALTER TABLE. `CAST(5 AS
+  DECIMAL(0))` was 0, `DECIMAL(256)` wrapped around.
+- An interval's value that is not all a number (`INTERVAL '1x' DAY`,
+  `ADDDATE(d, '3x')`, `TIMESTAMPADD(DAY, '2x', d)`) is error 1292 in a strict
+  INSERT or UPDATE, as in MySQL; it was only a warning. `EXTRACT` of a
+  compound unit warns as MySQL does: `Truncated incorrect time value` for
+  text that is no time or has more after it (`EXTRACT(HOUR_MINUTE FROM
+  '10:30x')`), `Incorrect datetime value` for `YEAR_MONTH` of text that is
+  no date, an error in a strict write too; `EXTRACT(YEAR_MONTH FROM
+  '2024-00-01')` is 202400 (it was NULL).
+- A filter that storage evaluates on a thread of its own (an `ORDER BY ...
+  LIMIT` walk, a scan) reads the session's `sql_mode` and raises its
+  warnings in the statement's area; it read the default modes.
 
 - **`sql_mode` `ONLY_FULL_GROUP_BY` is enforced**, with MySQL's errors and
   texts: 1055 for the select list, `ORDER BY` and a window's `PARTITION BY`

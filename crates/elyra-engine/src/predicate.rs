@@ -83,10 +83,13 @@ pub(crate) fn unary_value(op: &UnaryOperator, v: Value) -> Result<Value> {
                 )))
             }
         }
-        (UnaryOperator::Minus, v) => Ok(v
-            .as_mysql_f64()
-            .map(|n| Value::Float(-n))
-            .unwrap_or(Value::Null)),
+        (UnaryOperator::Minus, v) => Ok({
+            crate::convert::check_double(&v)?;
+            v
+        }
+        .as_mysql_f64()
+        .map(|n| Value::Float(-n))
+        .unwrap_or(Value::Null)),
         (UnaryOperator::Plus, v) => Ok(v),
         (UnaryOperator::PGBitwiseNot, v) => Ok(match v.as_mysql_f64() {
             Some(x) => Value::Int(!(x as i64)),
@@ -232,6 +235,19 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     saw_null = true;
                     continue;
                 }
+                // An ENUM or SET against a number is its index.
+                if matches!(v, Value::Text(_)) && is_number(&rv) && is_member_column(expr, schema) {
+                    let n = member_number(expr, v.clone(), &rv, schema);
+                    if n.compare_sql(&rv, coll) == Some(std::cmp::Ordering::Equal) {
+                        found = true;
+                        break;
+                    }
+                    continue;
+                }
+                temporal_against_constant(expr, &v, item, &rv)?;
+                if !compared_with_constant(expr, &v, item, &rv)? {
+                    crate::convert::check_comparison(&v, &rv)?;
+                }
                 if v.compare_sql(&rv, coll) == Some(std::cmp::Ordering::Equal) {
                     found = true;
                     break;
@@ -276,6 +292,12 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_row(expr, schema, row)?;
             let lo = against_integer_column(expr, &v, low, eval_row(low, schema, row)?);
             let hi = against_integer_column(expr, &v, high, eval_row(high, schema, row)?);
+            // An ENUM or SET between numbers is its index.
+            let v = match (is_number(&lo), is_number(&hi)) {
+                (true, _) => member_number(expr, v, &lo, schema),
+                (false, true) => member_number(expr, v, &hi, schema),
+                _ => v,
+            };
             let coll = explicit_collation(low)
                 .or_else(|| explicit_collation(high))
                 .or_else(|| expr_collation(expr, schema))
@@ -285,6 +307,15 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             // a NULL bound yields NULL unless the other test already forces FALSE.
             // Not `cmp`: MySQL's BETWEEN does not convert a bound to JSON, so
             // `doc BETWEEN 'a' AND 'c'` compares the document's text.
+            // A string operand is read once, as MySQL reads it.
+            if !compared_with_constant(expr, &v, low, &lo)? {
+                crate::convert::check_comparison(&v, &lo)?;
+            }
+            if (!matches!(v, Value::Text(_)) || matches!(lo, Value::Text(_)))
+                && !compared_with_constant(expr, &v, high, &hi)?
+            {
+                crate::convert::check_comparison(&v, &hi)?;
+            }
             let ge = v.compare_coll(&lo, coll).map(|o| o.is_ge());
             let le = v.compare_coll(&hi, coll).map(|o| o.is_le());
             let inside = match (ge, le) {
@@ -345,14 +376,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             | BinaryOperator::LtEq
             | BinaryOperator::Gt
             | BinaryOperator::GtEq
-            | BinaryOperator::Spaceship => {
-                let l = eval_row(left, schema, row)?;
-                let r = eval_row(right, schema, row)?;
-                let r = against_integer_column(left, &l, right, r);
-                let l = against_integer_column(right, &r, left, l);
-                let l = bool_column_as_number(left, l, &r);
-                let r = bool_column_as_number(right, r, &l);
-                binary(l, op, || Ok(r), || cmp_collation(left, right, schema))
+            | BinaryOperator::Spaceship => eval_comparison(left, op, right, schema, row),
+            _ if is_arithmetic(op)
+                && (is_quiet_string_function(left)
+                    || is_quiet_string_function(right)
+                    || is_member_column(left, schema)
+                    || is_member_column(right, schema)) =>
+            {
+                eval_quiet_arithmetic(left, op, right, schema, row)
             }
             _ => binary(
                 eval_row(left, schema, row)?,
@@ -364,9 +395,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         Expr::Extract { field, expr, .. } => {
             let v = eval_row(expr, schema, row)?;
             if let Some(unit) = crate::interval::Compound::of_field(field) {
-                return Ok(crate::interval::extract(unit, &v).map_or(Value::Null, Value::Int));
+                return crate::interval::extract(unit, &v);
             }
-            Ok(extract_part(&v, &field.to_string()))
+            extract_part(&v, &field.to_string())
         }
         Expr::MatchAgainst {
             columns,
@@ -514,7 +545,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             for (cond, res) in conditions.iter().zip(results.iter()) {
                 let hit = match &op {
                     Some(ov) => {
-                        eval_row(cond, schema, row)?.compare(ov) == Some(std::cmp::Ordering::Equal)
+                        let when = eval_row(cond, schema, row)?;
+                        crate::convert::check_comparison(ov, &when)?;
+                        when.compare(ov) == Some(std::cmp::Ordering::Equal)
                     }
                     None => truthy(&eval_row(cond, schema, row)?),
                 };
@@ -528,19 +561,27 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             }
         }
         Expr::Cast {
-            expr, data_type, ..
+            expr: inner,
+            data_type,
+            ..
         } => {
-            let v = eval_row(expr, schema, row)?;
-            cast_value(v, data_type)
+            crate::convert::check_cast_decimal(data_type, &|| inner.to_string())?;
+            let v = eval_row(inner, schema, row)?;
+            cast_value(v, data_type, &|| expr.to_string())
         }
         // CONVERT(expr, type) and CONVERT(expr USING charset). A charset
         // conversion is a no-op here (everything is UTF-8); a target type casts.
         Expr::Convert {
-            expr, data_type, ..
+            expr: inner,
+            data_type,
+            ..
         } => {
-            let v = eval_row(expr, schema, row)?;
+            if let Some(ty) = data_type {
+                crate::convert::check_cast_decimal(ty, &|| inner.to_string())?;
+            }
+            let v = eval_row(inner, schema, row)?;
             match data_type {
-                Some(ty) => cast_value(v, ty),
+                Some(ty) => cast_value(v, ty, &|| expr.to_string()),
                 None => Ok(v),
             }
         }
@@ -884,7 +925,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             let unit = timestamp_unit(args_exprs[0])?;
             let a = eval_row(args_exprs[1], schema, row)?;
             let b = eval_row(args_exprs[2], schema, row)?;
-            return Ok(timestampdiff(unit, &a, &b));
+            return timestampdiff(unit, &a, &b);
         }
         // `TIMESTAMPADD(unit, n, d)` is `d + INTERVAL n unit`, and
         // `ADDDATE(d, n)` is `d + INTERVAL n DAY`: the value is read as an
@@ -1486,6 +1527,18 @@ fn sstr(a: &[Value], i: usize) -> Option<String> {
 fn nnum(a: &[Value], i: usize) -> Option<f64> {
     a.get(i).and_then(Value::as_mysql_f64)
 }
+/// [`nnum`] for a function MySQL computes on as a DOUBLE: text that is not
+/// all a number raises 1292 (`SQRT('4x')`).
+fn dnum(a: &[Value], i: usize) -> Option<f64> {
+    if let Some(Value::Text(text)) = a.get(i) {
+        if !crate::convert::is_double_text(text) {
+            crate::diag::warning(1292, || {
+                format!("Truncated incorrect DOUBLE value: '{text}'")
+            });
+        }
+    }
+    nnum(a, i)
+}
 fn str1(a: &[Value], f: impl Fn(String) -> String) -> Value {
     match sstr(a, 0) {
         Some(s) => Value::Text(f(s)),
@@ -1493,7 +1546,7 @@ fn str1(a: &[Value], f: impl Fn(String) -> String) -> Value {
     }
 }
 fn math1(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
-    match nnum(a, 0) {
+    match dnum(a, 0) {
         // A non-finite result (e.g. SQRT(-1), LN(0), LN(-1)) is out of domain;
         // MySQL returns NULL rather than NaN/inf.
         Some(x) => {
@@ -1508,7 +1561,7 @@ fn math1(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
     }
 }
 fn math1i(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
-    match nnum(a, 0) {
+    match dnum(a, 0) {
         // An approximate argument -- a DOUBLE, a string, a date or time --
         // gives a DOUBLE in MySQL: `FLOOR(1.5e0)` is 1.0e0, not 1.
         Some(x) if is_approximate(a.first()) => Value::Float(f(x)),
@@ -1564,7 +1617,7 @@ fn sql_number_text(v: &Value) -> String {
 }
 
 fn math2(a: &[Value], f: impl Fn(f64, f64) -> f64) -> Value {
-    match (nnum(a, 0), nnum(a, 1)) {
+    match (dnum(a, 0), dnum(a, 1)) {
         (Some(x), Some(y)) => Value::Float(f(x, y)),
         _ => Value::Null,
     }
@@ -1597,7 +1650,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         // time-zone tables are not loaded. NULL in any argument is NULL.
         "convert_tz" => {
             match (
-                to_micros(&a[0]),
+                to_micros(&a[0])?,
                 tz_offset_minutes(&a[1]),
                 tz_offset_minutes(&a[2]),
             ) {
@@ -1618,7 +1671,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
                     // value. A textual datetime must be parsed before numeric
                     // evaluation; treating its leading year as a number would
                     // turn `2024-01-02` into `2024` instead of epoch seconds.
-                    Value::Int(to_micros(&a[0]).map_or(0, |micros| micros / 1_000_000))
+                    Value::Int(to_micros(&a[0])?.map_or(0, |micros| micros / 1_000_000))
                 }
             }
         }
@@ -1644,12 +1697,14 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         "current_role" => Value::Text("NONE".into()),
         // ---- date parts / arithmetic ----
         "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond"
-        | "quarter" | "dayofweek" | "dayofyear" | "weekday" => date_part(&a[0], name),
-        "date" => match to_micros(&a[0]) {
+        | "quarter" | "dayofweek" | "dayofyear" | "weekday" => date_part(&a[0], name)?,
+        "date" => match to_micros(&a[0])? {
             Some(m) => Value::Date(m.div_euclid(86_400_000_000) as i32),
+            // Without NO_ZERO_DATE, MySQL's DATE('0000-00-00') is that date.
+            None if is_allowed_zero_date(&a[0]) => Value::Text("0000-00-00".into()),
             None => Value::Null,
         },
-        "time" => match a[0].read_time() {
+        "time" => match arg_time(&a[0])? {
             Some(t) => Value::Time(t.micros),
             None => Value::Null,
         },
@@ -1661,13 +1716,13 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         "timediff" => time_diff(&a[0], &a[1]),
         "addtime" => add_time(&a[0], &a[1], 1, false)?,
         "subtime" => add_time(&a[0], &a[1], -1, false)?,
-        "datediff" => match (to_micros(&a[0]), to_micros(&a[1])) {
+        "datediff" => match (to_micros(&a[0])?, to_micros(&a[1])?) {
             (Some(x), Some(y)) => {
                 Value::Int(x.div_euclid(86_400_000_000) - y.div_euclid(86_400_000_000))
             }
             _ => Value::Null,
         },
-        "last_day" => match to_micros(&a[0]) {
+        "last_day" => match to_micros(&a[0])? {
             Some(m) => {
                 let (y, mo, _) =
                     elyra_core::datetime::civil_from_days(m.div_euclid(86_400_000_000));
@@ -1677,18 +1732,18 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             }
             None => Value::Null,
         },
-        "date_format" => match (to_micros(&a[0]), sstr(a, 1)) {
+        "date_format" => match (to_micros(&a[0])?, sstr(a, 1)) {
             (Some(m), Some(fmt)) => Value::Text(format_dt(m, &fmt)),
             _ => Value::Null,
         },
-        "week" => match to_micros(&a[0]) {
+        "week" => match to_micros(&a[0])? {
             Some(m) => {
                 let mode = week_mode(nnum(a, 1).unwrap_or(0.0) as i64);
                 Value::Int(calc_week(m.div_euclid(86_400_000_000), mode).1)
             }
             None => Value::Null,
         },
-        "yearweek" => match to_micros(&a[0]) {
+        "yearweek" => match to_micros(&a[0])? {
             Some(m) => {
                 let mode = week_mode(nnum(a, 1).unwrap_or(0.0) as i64) | 2;
                 let (y, w) = calc_week(m.div_euclid(86_400_000_000), mode);
@@ -1697,7 +1752,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             None => Value::Null,
         },
         "str_to_date" => match (sstr(a, 0), sstr(a, 1)) {
-            (Some(s), Some(fmt)) => str_to_date(&s, &fmt),
+            (Some(s), Some(fmt)) => str_to_date(&s, &fmt)?,
             _ => Value::Null,
         },
         "substring_index" => match (sstr(a, 0), sstr(a, 1), nnum(a, 2)) {
@@ -1777,7 +1832,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         },
         // TO_DAYS: MySQL's day number (TO_DAYS('1970-01-01') = 719528), which
         // counts year 0 as a common year: TO_DAYS('0000-01-01') is 1.
-        "to_days" => match to_micros(&a[0]) {
+        "to_days" => match to_micros(&a[0])? {
             Some(m) => {
                 let (y, mo, d) =
                     elyra_core::datetime::civil_from_days(m.div_euclid(86_400_000_000));
@@ -1787,7 +1842,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         },
         // TO_SECONDS: seconds since 0000-01-01 00:00:00, in MySQL's day
         // numbers (TO_SECONDS('0000-01-01') is 86400).
-        "to_seconds" => match to_micros(&a[0]) {
+        "to_seconds" => match to_micros(&a[0])? {
             Some(m) => {
                 let (y, mo, d) =
                     elyra_core::datetime::civil_from_days(m.div_euclid(86_400_000_000));
@@ -1889,15 +1944,14 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             // through f64 would quietly undo the exactness of whatever produced
             // the value -- ABS(SUM(x)) being the common shape.
             Some(Value::Decimal(units, scale)) => Value::Decimal(units.abs(), *scale),
-            Some(v) => v
-                .as_mysql_f64()
+            Some(_) => dnum(a, 0)
                 .map(|x| Value::Float(x.abs()))
                 .unwrap_or(Value::Null),
             None => Value::Null,
         },
         "ceil" | "ceiling" => math1i(a, f64::ceil),
         "floor" => math1i(a, f64::floor),
-        "sign" => match nnum(a, 0) {
+        "sign" => match dnum(a, 0) {
             Some(x) => Value::Int(if x > 0.0 {
                 1
             } else if x < 0.0 {
@@ -1963,7 +2017,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
                         }
                     }
                 }
-                _ => match nnum(a, 0) {
+                _ => match dnum(a, 0) {
                     Some(x) => {
                         let m = 10f64.powi(digits);
                         // MySQL rounds a DOUBLE half to even, as C's rint()
@@ -2106,7 +2160,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             }
             None => Value::Null,
         },
-        "dayname" => match to_micros(&a[0]) {
+        "dayname" => match to_micros(&a[0])? {
             Some(m) => {
                 let wd = ((m.div_euclid(86_400_000_000).rem_euclid(7) + 3) % 7) as usize;
                 Value::Text(
@@ -2124,7 +2178,7 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             }
             None => Value::Null,
         },
-        "monthname" => match to_micros(&a[0]) {
+        "monthname" => match to_micros(&a[0])? {
             Some(m) => {
                 let (_, mo, _) =
                     elyra_core::datetime::civil_from_days(m.div_euclid(86_400_000_000));
@@ -2687,9 +2741,10 @@ fn invalid_json_text(arg: usize, function: &str) -> Error {
     )
 }
 
-fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
+/// `CAST(v AS ty)`; `name` is the expression, as a 1264 names it.
+fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String) -> Result<Value> {
     use elyra_core::datetime as dt;
-    use sqlparser::ast::{DataType as D, ExactNumberInfo};
+    use sqlparser::ast::DataType as D;
     if v.is_null() {
         return Ok(Value::Null);
     }
@@ -2718,24 +2773,63 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
     // Precise DECIMAL / binary casts need the DataType directly.
     match ty {
         D::Decimal(info) | D::Numeric(info) | D::Dec(info) => {
-            let scale = match info {
-                ExactNumberInfo::PrecisionAndScale(_, s) => *s as u8,
-                _ => 0,
+            // MySQL's DECIMAL is DECIMAL(10, 0), and DECIMAL(p) DECIMAL(p, 0).
+            // DECIMAL(0) is DECIMAL(10,0) too (one past 65 digits or 30
+            // places was refused before: `convert::check_cast_decimal`).
+            let (precision, scale) = crate::convert::decimal_precision(info);
+            let (precision, scale) = (precision.min(65) as u8, scale.min(30) as u8);
+            // A value beyond the type is its largest, with 1264, as in MySQL:
+            // `CAST(1000 AS DECIMAL(5,2))` is 999.99. It was kept whole.
+            let clamp = |units: Option<i128>| -> Result<Value> {
+                let units = units.unwrap_or(i128::MAX);
+                let (units, clamped) = crate::convert::clamp_decimal(units, precision);
+                if clamped {
+                    crate::convert::decimal_out_of_range(name)?;
+                }
+                Ok(Value::Decimal(units, scale))
             };
-            return Ok(match &v {
-                Value::Decimal(u, s) => match elyra_core::value::rescale_decimal(*u, *s, scale) {
-                    Some(rescaled) => Value::Decimal(rescaled, scale),
-                    None => Value::Null,
-                },
-                Value::Int(i) => Value::Decimal(*i as i128 * 10i128.pow(scale as u32), scale),
+            let negative_overflow = |negative: bool, units: Option<i128>| {
+                units.or(if negative { Some(i128::MIN + 1) } else { None })
+            };
+            return match &v {
+                Value::Decimal(u, s) => clamp(negative_overflow(
+                    *u < 0,
+                    elyra_core::value::rescale_decimal(*u, *s, scale),
+                )),
+                Value::Int(i) => clamp(negative_overflow(
+                    *i < 0,
+                    i128::from(*i).checked_mul(10i128.pow(u32::from(scale.min(38)))),
+                )),
+                Value::UInt(u) => {
+                    clamp(i128::from(*u).checked_mul(10i128.pow(u32::from(scale.min(38)))))
+                }
+                Value::Bool(b) => {
+                    clamp(Some(i128::from(*b) * 10i128.pow(u32::from(scale.min(38)))))
+                }
+                // Text is read as MySQL reads it, with an exponent (`'1e2'`
+                // is 100), up to where it stops being a number (`'12abc'` is
+                // 12 with 1292). It was NULL for either.
+                Value::Text(text) => Ok(Value::Decimal(
+                    crate::convert::cast_text_decimal(text, precision, scale, name)?,
+                    scale,
+                )),
+                Value::Float(f) if !f.is_finite() => Ok(Value::Null),
+                Value::Float(f) => {
+                    let read = crate::convert::decimal_text(&format!("{f:e}"));
+                    let (units, clamped) = read.to_units(precision, scale);
+                    if clamped {
+                        crate::convert::decimal_out_of_range(name)?;
+                    }
+                    Ok(Value::Decimal(units, scale))
+                }
                 other => match other
                     .to_wire_string()
                     .and_then(|s| elyra_core::value::parse_decimal(&s, scale))
                 {
-                    Some((u, s)) => Value::Decimal(u, s),
-                    None => Value::Null,
+                    Some((u, _)) => clamp(Some(u)),
+                    None => Ok(Value::Null),
                 },
-            });
+            };
         }
         D::Binary(_) | D::Varbinary(_) | D::Blob(_) | D::Bytea => {
             let mut bytes = match v {
@@ -2778,9 +2872,9 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
         match &v {
             Value::UInt(u) => Value::UInt(*u),
             Value::Int(i) => Value::UInt(*i as u64),
-            Value::Text(s) if integer_text_as_unsigned(s).is_some() => {
-                Value::UInt(integer_text_as_unsigned(s).unwrap_or_default())
-            }
+            // As MySQL's `my_strtoll10` reads it, with its warnings: `'12abc'`
+            // is 12 with 1292, `'-1'` is 2^64 - 1 with 1105.
+            Value::Text(s) => Value::UInt(crate::convert::cast_text_unsigned(s)?),
             _ => match v.as_f64() {
                 Some(x) if x >= 0.0 => Value::UInt(x.round() as u64),
                 Some(x) => Value::UInt(x.round() as i64 as u64),
@@ -2794,6 +2888,7 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
         match &v {
             Value::Int(i) => Value::Int(*i),
             Value::UInt(u) => Value::Int(*u as i64),
+            Value::Text(s) => Value::Int(crate::convert::cast_text_signed(s)?),
             _ => match v.as_f64() {
                 Some(x) => Value::Int(x.round() as i64),
                 None => Value::Int(str_to_int(&v)),
@@ -2806,21 +2901,45 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType) -> Result<Value> {
         || tn.contains("NUMERIC")
         || tn.contains("DEC")
     {
-        v.as_mysql_f64().map(Value::Float).unwrap_or(Value::Null)
+        // Text not all a number is read up to where it stops being one, with
+        // 1292, and a number beyond a DOUBLE is the largest one, as in MySQL.
+        if let Value::Text(text) = &v {
+            crate::convert::check_double_text(text)?;
+        }
+        match v.as_mysql_f64() {
+            Some(f) if f.is_infinite() => {
+                if let Value::Text(text) = &v {
+                    if crate::convert::is_double_text(text) {
+                        crate::convert::truncated("DOUBLE", text)?;
+                    }
+                }
+                Value::Float(f64::MAX.copysign(f))
+            }
+            Some(f) => Value::Float(f),
+            None => Value::Null,
+        }
     } else if tn.starts_with("DATETIME") || tn.starts_with("TIMESTAMP") {
         // Text and numbers as MySQL reads them (`'20240115103000'`,
         // `'2024/01/15 10.30'`, `20240115`); only `YYYY-MM-DD[ HH:MM:SS]`
         // text used to convert.
-        v.read_datetime()
-            .map(|r| Value::DateTime(r.micros))
-            .unwrap_or(Value::Null)
+        //
+        // What is no datetime is NULL with MySQL's 1292, and text after one
+        // is dropped with it; the zero date is itself without `NO_ZERO_DATE`.
+        match arg_datetime(&v, false)? {
+            Some(r) => Value::DateTime(r.micros),
+            None if is_allowed_zero_date(&v) => Value::Text("0000-00-00 00:00:00".into()),
+            None => Value::Null,
+        }
     } else if tn.starts_with("DATE") {
-        v.read_datetime()
-            .and_then(|r| i32::try_from(r.micros.div_euclid(86_400_000_000)).ok())
-            .map(Value::Date)
-            .unwrap_or(Value::Null)
+        match arg_datetime(&v, false)? {
+            Some(r) => i32::try_from(r.micros.div_euclid(86_400_000_000))
+                .map(Value::Date)
+                .unwrap_or(Value::Null),
+            None if is_allowed_zero_date(&v) => Value::Text("0000-00-00".into()),
+            None => Value::Null,
+        }
     } else if tn.starts_with("TIME") {
-        v.read_time()
+        arg_time(&v)?
             .map(|r| Value::Time(r.micros))
             .unwrap_or(Value::Null)
     } else {
@@ -3349,6 +3468,11 @@ fn time_diff(a: &Value, b: &Value) -> Value {
 /// UPDATE -- and so is `b` read as a datetime (`ADDTIME(t, '2024-01-15
 /// 10:30')`).
 fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Result<Value> {
+    // TIMESTAMP reads `a` as a datetime, with MySQL's warning for text
+    // that is none (`TIMESTAMP('x')`).
+    if datetime && matches!(a, Value::Text(_)) {
+        arg_datetime(a, false)?;
+    }
     Ok(match add_time_value(a, b, sign, datetime) {
         AddTime::Value(value) => value,
         AddTime::Clipped(value, sum) => {
@@ -3503,59 +3627,146 @@ fn add_time_value(a: &Value, b: &Value, sign: i64, datetime: bool) -> AddTime {
 /// Text and numbers are read as MySQL reads a date function's argument:
 /// `'20240115'`, `'2024/01/15'` and `20240115` are 2024-01-15. Only
 /// `YYYY-MM-DD[ HH:MM:SS]` used to be, and the rest gave NULL.
-/// `v` as a DATETIME in microseconds, as MySQL's `get_date` reads it: a
-/// TIME is today at that time (`DATE(TIME '30:00:00')` is tomorrow).
-fn to_micros(v: &Value) -> Option<i64> {
+/// A temporal function's argument as microseconds since 1970, as MySQL's
+/// `get_date` reads it, with its warnings (see [`arg_datetime`]): a TIME is
+/// today at that time (`DATE(TIME '30:00:00')` is tomorrow).
+fn to_micros(v: &Value) -> Result<Option<i64>> {
     match v {
-        Value::Time(t) => Some(today_micros() + t),
-        Value::Null => None,
-        _ => v.read_datetime().map(|r| r.micros),
+        Value::Time(t) => Ok(Some(today_micros() + t)),
+        Value::Null => Ok(None),
+        _ => Ok(arg_datetime(v, false)?.map(|r| r.micros)),
     }
 }
 
-fn parts(v: &Value) -> Option<(i64, u32, u32, u32, u32, u32)> {
-    let m = to_micros(v)?;
+/// A temporal function's argument read as a date or datetime, with the
+/// warning MySQL raises reading it -- an error in a strict write:
+/// `Incorrect datetime value: 'x'` for no date (NULL), `Truncated incorrect
+/// date value: '2024-01-15x'` for one with text after it (kept). The zero
+/// date, or one with a zero part, is no date where `NO_ZERO_DATE` or
+/// `NO_ZERO_IN_DATE` says so; `fuzzy` readers (YEAR, MONTH, DAY) take
+/// those without a warning.
+fn arg_datetime(v: &Value, fuzzy: bool) -> Result<Option<elyra_core::datetime::DateTimeRead>> {
+    use elyra_core::datetime::{self as dt, NotADate};
+    let text = match v {
+        Value::Text(text) => text.clone(),
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(..) | Value::Float(_) => {
+            if let Some(read) = v.read_datetime() {
+                return Ok(Some(read));
+            }
+            let zero = v.temporal_parts().is_some_and(|(_, whole, _)| whole == 0);
+            let modes = crate::diag::modes();
+            // YEAR, MONTH and DAY (`fuzzy`) read a zero date or part quietly,
+            // as MySQL does (`MONTH(20240015)` is 0); a number that is no
+            // date at all warns there too (`MONTH(20241301)`).
+            let zero_parts = match v {
+                Value::Int(n) => elyra_core::datetime::number_fuzzy_date(*n).is_some(),
+                _ => false,
+            };
+            if (fuzzy && zero_parts) || (zero && !modes.no_zero_date) {
+                return Ok(None);
+            }
+            let text = sql_number_text(v);
+            crate::diag::warn_or_fail(1292, || format!("Incorrect datetime value: '{text}'"))?;
+            return Ok(None);
+        }
+        _ => return Ok(v.read_datetime()),
+    };
+    match dt::check_datetime(&text) {
+        Ok(read) => {
+            if read.truncated {
+                let kind = if read.has_time { "datetime" } else { "date" };
+                crate::diag::warn_or_fail(1292, || {
+                    format!("Truncated incorrect {kind} value: '{text}'")
+                })?;
+            }
+            Ok(Some(read))
+        }
+        Err(why) => {
+            let modes = crate::diag::modes();
+            let silent = match why {
+                NotADate::Zero => fuzzy || !modes.no_zero_date,
+                NotADate::ZeroInDate => fuzzy || !modes.no_zero_in_date,
+                NotADate::Invalid | NotADate::OutOfRange => false,
+            };
+            if !silent {
+                crate::diag::warn_or_fail(1292, || format!("Incorrect datetime value: '{text}'"))?;
+            }
+            Ok(None)
+        }
+    }
+}
+
+/// `v` is the zero date, which `sql_mode` allows: a DATE or CAST then
+/// gives it, as MySQL does.
+fn is_allowed_zero_date(v: &Value) -> bool {
+    use elyra_core::datetime::{self as dt, NotADate};
+    if crate::diag::modes().no_zero_date {
+        return false;
+    }
+    match v {
+        Value::Text(text) => dt::check_datetime(text) == Err(NotADate::Zero),
+        Value::Int(0) | Value::UInt(0) => true,
+        _ => false,
+    }
+}
+
+/// A temporal function's argument read as a TIME, with MySQL's warning:
+/// `Truncated incorrect time value: 'x'` for text that is no time (NULL)
+/// or has text after it, or is beyond ±838:59:59 (kept, clipped).
+fn arg_time(v: &Value) -> Result<Option<elyra_core::datetime::TimeRead>> {
+    let read = v.read_time();
+    if let Value::Text(text) = v {
+        if read.is_none_or(|r| r.truncated) {
+            crate::diag::warn_or_fail(1292, || {
+                format!("Truncated incorrect time value: '{text}'")
+            })?;
+        }
+    }
+    Ok(read)
+}
+
+fn parts_of(m: i64) -> (i64, u32, u32, u32, u32, u32) {
     let days = m.div_euclid(86_400_000_000);
     let secs = m.rem_euclid(86_400_000_000) / 1_000_000;
     let (y, mo, d) = elyra_core::datetime::civil_from_days(days);
-    Some((
+    (
         y,
         mo,
         d,
         (secs / 3600) as u32,
         ((secs % 3600) / 60) as u32,
         (secs % 60) as u32,
-    ))
+    )
 }
 
 /// `EXTRACT(unit FROM v)` for a single unit. As [`date_part`], but a
 /// negative TIME gives its time fields negative (`EXTRACT(MINUTE FROM TIME
 /// '-10:05:07')` is -5, where `MINUTE()` is 5), and `WEEK` is `WEEK(v)`.
-fn extract_part(v: &Value, unit: &str) -> Value {
+fn extract_part(v: &Value, unit: &str) -> Result<Value> {
     let unit = unit.to_ascii_lowercase();
-    match unit.as_str() {
+    Ok(match unit.as_str() {
         "hour" | "minute" | "second" | "microsecond" => {
-            match (date_part(v, &unit), v.read_time()) {
+            match (date_part(v, &unit)?, v.read_time()) {
                 (Value::Int(n), Some(t)) if t.micros < 0 => Value::Int(-n),
                 (part, _) => part,
             }
         }
-        "week" => match to_micros(v) {
+        "week" => match to_micros(v)? {
             Some(m) => Value::Int(calc_week(m.div_euclid(86_400_000_000), week_mode(0)).1),
             None => Value::Null,
         },
-        _ => date_part(v, &unit),
-    }
+        _ => date_part(v, &unit)?,
+    })
 }
 
-fn date_part(v: &Value, unit: &str) -> Value {
+fn date_part(v: &Value, unit: &str) -> Result<Value> {
     // HOUR, MINUTE, SECOND and MICROSECOND read their argument as a TIME, as
     // in MySQL: `HOUR('103000')` is 10, and `HOUR('100:00:00')` is 100.
     if let Some(of) = ["hour", "minute", "second", "microsecond"]
         .iter()
         .position(|u| unit.eq_ignore_ascii_case(u))
     {
-        return match v.read_time() {
+        return Ok(match arg_time(v)? {
             Some(t) => {
                 let micros = t.micros.unsigned_abs();
                 let seconds = micros / 1_000_000;
@@ -3569,17 +3780,39 @@ fn date_part(v: &Value, unit: &str) -> Value {
                 )
             }
             None => Value::Null,
-        };
+        });
     }
-    let (y, mo, d, h, mi, s) = match parts(v) {
-        Some(p) => p,
-        None => return Value::Null,
+    // YEAR, MONTH, DAY and QUARTER read a date with a zero part, as MySQL's
+    // do, without a warning.
+    let fuzzy = ["year", "month", "day", "dayofmonth", "quarter"]
+        .iter()
+        .any(|u| unit.eq_ignore_ascii_case(u));
+    let m = match v {
+        Value::Time(t) => today_micros() + t,
+        Value::Null => return Ok(Value::Null),
+        _ => match arg_datetime(v, fuzzy)? {
+            Some(read) => read.micros,
+            // A zero date or part, which these read as MySQL does:
+            // `YEAR('0000-00-00')` is 0, `MONTH('2024-00-15')` 0.
+            None if fuzzy => {
+                // QUARTER takes a zero part, but not the zero date.
+                let quarter = unit.eq_ignore_ascii_case("quarter");
+                let Some((y, mo, d)) = zero_date_fields(v, quarter)? else {
+                    return Ok(Value::Null);
+                };
+                return Ok(Value::Int(match unit.to_ascii_lowercase().as_str() {
+                    "year" => y,
+                    "month" => i64::from(mo),
+                    "quarter" => (i64::from(mo) + 2) / 3,
+                    _ => i64::from(d),
+                }));
+            }
+            None => return Ok(Value::Null),
+        },
     };
-    let days = match to_micros(v) {
-        Some(m) => m.div_euclid(86_400_000_000),
-        None => return Value::Null,
-    };
-    Value::Int(match unit.to_ascii_lowercase().as_str() {
+    let (y, mo, d, h, mi, s) = parts_of(m);
+    let days = m.div_euclid(86_400_000_000);
+    Ok(Value::Int(match unit.to_ascii_lowercase().as_str() {
         "year" => y,
         "month" => mo as i64,
         "day" | "dayofmonth" => d as i64,
@@ -3590,8 +3823,55 @@ fn date_part(v: &Value, unit: &str) -> Value {
         "dayofweek" | "dow" => (days.rem_euclid(7) + 4) % 7 + 1,
         "weekday" => (days.rem_euclid(7) + 3) % 7,
         "dayofyear" | "doy" => days - elyra_core::datetime::days_from_civil(y, 1, 1) + 1,
-        _ => return Value::Null,
-    })
+        _ => return Ok(Value::Null),
+    }))
+}
+
+/// The year, month and day of a date with a zero part, or the zero date, that
+/// [`arg_datetime`] read as no date with `fuzzy` (`'2024-00-15'`,
+/// `20240015`), as YEAR, MONTH, DAY, QUARTER and `EXTRACT(YEAR_MONTH ...)`
+/// take it. `refuse_zero` (QUARTER, YEAR_MONTH) refuses the zero date under
+/// `NO_ZERO_DATE`, with warning 1292. `None` for what is no date at all.
+fn zero_date_fields(v: &Value, refuse_zero: bool) -> Result<Option<(i64, u32, u32)>> {
+    let fields = match v {
+        Value::Text(text) => elyra_core::datetime::read_fuzzy_date(text),
+        Value::Int(n) => elyra_core::datetime::number_fuzzy_date(*n),
+        _ => None,
+    };
+    let Some((y, mo, d)) = fields else {
+        return Ok(None);
+    };
+    if refuse_zero && (y, mo, d) == (0, 0, 0) && crate::diag::modes().no_zero_date {
+        let text = match v {
+            Value::Text(text) => text.clone(),
+            other => sql_number_text(other),
+        };
+        crate::diag::warn_or_fail(1292, || format!("Incorrect datetime value: '{text}'"))?;
+        return Ok(None);
+    }
+    Ok(Some((y, mo, d)))
+}
+
+/// `EXTRACT(YEAR_MONTH FROM v)`: `v` read as QUARTER reads it, a zero month
+/// or day taken as it is (`'2024-00-01'` is 202400) and the zero date
+/// refused under `NO_ZERO_DATE`, with MySQL's warnings; a TIME is today at
+/// that time.
+pub(crate) fn extract_year_month(v: &Value) -> Result<Value> {
+    let micros = match v {
+        Value::Time(t) => today_micros() + t,
+        Value::Null => return Ok(Value::Null),
+        _ => match arg_datetime(v, true)? {
+            Some(read) => read.micros,
+            None => {
+                return Ok(match zero_date_fields(v, true)? {
+                    Some((y, mo, _)) => Value::Int(y * 100 + i64::from(mo)),
+                    None => Value::Null,
+                })
+            }
+        },
+    };
+    let (y, mo, _) = elyra_core::datetime::civil_from_days(micros.div_euclid(86_400_000_000));
+    Ok(Value::Int(y * 100 + i64::from(mo)))
 }
 
 /// Parse an `[H]H:MM:SS` time string to seconds (for TIME_TO_SEC).
@@ -3840,13 +4120,13 @@ fn months_between(ma: i64, mb: i64) -> i64 {
     months
 }
 
-fn timestampdiff(unit: &str, a: &Value, b: &Value) -> Value {
-    let (ma, mb) = match (to_micros(a), to_micros(b)) {
+fn timestampdiff(unit: &str, a: &Value, b: &Value) -> Result<Value> {
+    let (ma, mb) = match (to_micros(a)?, to_micros(b)?) {
         (Some(x), Some(y)) => (x, y),
-        _ => return Value::Null,
+        _ => return Ok(Value::Null),
     };
     let diff = mb - ma;
-    Value::Int(match unit {
+    Ok(Value::Int(match unit {
         "MICROSECOND" => diff,
         "SECOND" => diff / 1_000_000,
         "MINUTE" => diff / 60_000_000,
@@ -3856,8 +4136,8 @@ fn timestampdiff(unit: &str, a: &Value, b: &Value) -> Value {
         "MONTH" => months_between(ma, mb),
         "QUARTER" => months_between(ma, mb) / 3,
         "YEAR" => months_between(ma, mb) / 12,
-        _ => return Value::Null,
-    })
+        _ => return Ok(Value::Null),
+    }))
 }
 
 fn days_in_year(y: i64) -> i64 {
@@ -3925,20 +4205,116 @@ fn calc_week(days: i64, mode: i64) -> (i64, i64) {
 }
 
 /// Parse a string per a MySQL `DATE_FORMAT`-style pattern (STR_TO_DATE).
-fn str_to_date(s: &str, fmt: &str) -> Value {
-    match parse_with_format(s, fmt) {
-        Some((micros, has_time)) => {
-            if has_time {
-                Value::DateTime(micros)
-            } else {
-                Value::Date(micros.div_euclid(86_400_000_000) as i32)
-            }
+/// What a STR_TO_DATE format gives, as MySQL types it: a DATE when it has
+/// only date parts, a TIME when only time parts, else a DATETIME.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FormatKind {
+    Date,
+    Time,
+    DateTime,
+}
+
+fn format_kind(fmt: &str) -> FormatKind {
+    let (mut date, mut time) = (false, false);
+    let mut chars = fmt.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            continue;
         }
-        None => Value::Null,
+        match chars.next() {
+            Some(
+                'Y' | 'y' | 'm' | 'c' | 'd' | 'e' | 'D' | 'M' | 'b' | 'j' | 'a' | 'W' | 'U' | 'u'
+                | 'V' | 'v' | 'X' | 'x' | 'w',
+            ) => date = true,
+            Some('H' | 'k' | 'h' | 'I' | 'l' | 'i' | 's' | 'S' | 'f' | 'p' | 'r' | 'T') => {
+                time = true
+            }
+            _ => {}
+        }
+    }
+    match (date, time) {
+        (true, false) => FormatKind::Date,
+        (false, true) => FormatKind::Time,
+        _ => FormatKind::DateTime,
     }
 }
 
-fn parse_with_format(s: &str, fmt: &str) -> Option<(i64, bool)> {
+/// `STR_TO_DATE(s, fmt)`, as MySQL's `extract_date_time` reads it: each
+/// format character in turn, until the text ends. Text that does not match
+/// the format, or that is no valid date (`'31/02/2024'`, or a zero part
+/// where `NO_ZERO_IN_DATE` or `NO_ZERO_DATE` refuses it), is NULL with
+/// 1411 -- that error in a strict write; text after the format's last
+/// part is dropped with 1292.
+fn str_to_date(s: &str, fmt: &str) -> Result<Value> {
+    let kind = format_kind(fmt);
+    let fail = || -> Result<Value> {
+        crate::diag::warn_or_fail(1411, || {
+            format!("Incorrect datetime value: '{s}' for function str_to_date")
+        })?;
+        Ok(Value::Null)
+    };
+    let Some(parsed) = parse_with_format(s, fmt) else {
+        return fail();
+    };
+    let time_of_day =
+        (i64::from(parsed.hour) * 3600 + i64::from(parsed.minute) * 60 + i64::from(parsed.second))
+            * 1_000_000
+            + i64::from(parsed.micros);
+    let value = if kind == FormatKind::Time {
+        Value::Time(time_of_day)
+    } else {
+        let modes = crate::diag::modes();
+        let (y, mo, d) = (parsed.year, parsed.month, parsed.day);
+        if y == 0 && mo == 0 && d == 0 {
+            if modes.no_zero_date || time_of_day != 0 {
+                return fail();
+            }
+            Value::Text(match kind {
+                FormatKind::Date => "0000-00-00".into(),
+                _ => "0000-00-00 00:00:00".into(),
+            })
+        } else if mo == 0 || d == 0 || mo > 12 || d > days_in_month(y, mo) {
+            // ElyraSQL cannot hold a zero month or day, so one is NULL even
+            // where `NO_ZERO_IN_DATE` is off.
+            return fail();
+        } else {
+            let days = elyra_core::datetime::days_from_civil(y, mo, d);
+            let micros = days * 86_400_000_000 + time_of_day;
+            match kind {
+                FormatKind::Date => Value::Date(days as i32),
+                _ => Value::DateTime(micros),
+            }
+        }
+    };
+    if parsed.truncated {
+        let word = match kind {
+            FormatKind::Date => "date",
+            FormatKind::Time => "time",
+            FormatKind::DateTime => "datetime",
+        };
+        crate::diag::warn_or_fail(1292, || format!("Truncated incorrect {word} value: '{s}'"))?;
+    }
+    Ok(value)
+}
+
+/// The parts STR_TO_DATE read; any it did not read are 0.
+#[derive(Debug, Default)]
+struct FormatParts {
+    year: i64,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+    micros: u32,
+    /// Text was left after the format's last part.
+    truncated: bool,
+}
+
+/// `s` read by `fmt` as MySQL's `extract_date_time` reads it, or `None`
+/// where MySQL fails: a literal that does not match, a part with no digits,
+/// an unknown specifier, or a part out of its range.
+fn parse_with_format(s: &str, fmt: &str) -> Option<FormatParts> {
     const MON: [&str; 12] = [
         "january",
         "february",
@@ -3953,70 +4329,97 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<(i64, bool)> {
         "november",
         "december",
     ];
+    const WEEKDAYS: [&str; 7] = [
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ];
+    // `%r` and `%T` are formats of their own.
+    let fmt = fmt.replace("%r", "%I:%i:%S %p").replace("%T", "%H:%i:%S");
     let sb: Vec<char> = s.chars().collect();
     let mut si = 0usize;
-    let (mut y, mut mo, mut d) = (1970i64, 1u32, 1u32);
-    let (mut h, mut mi, mut se) = (0u32, 0u32, 0u32);
-    let mut has_time = false;
+    let mut parts = FormatParts::default();
+    let mut usa_time = false;
     let mut pm: Option<bool> = None;
-    let read_num = |sb: &[char], si: &mut usize, maxlen: usize| -> Option<i64> {
+    let mut yearday: Option<i64> = None;
+    // The week fields, as MySQL's `extract_date_time` keeps them.
+    let mut week_number: Option<i64> = None;
+    let mut weekday = 0i64;
+    let mut strict_week = false;
+    let mut sunday_first = false;
+    let mut week_year: Option<i64> = None;
+    let mut week_year_sunday = false;
+    let skip_space = |si: &mut usize| {
         while *si < sb.len() && sb[*si].is_whitespace() {
             *si += 1;
         }
+    };
+    let read_num = |si: &mut usize, maxlen: usize| -> Option<(i64, usize)> {
         let start = *si;
         let mut n = 0i64;
-        let mut cnt = 0;
-        while *si < sb.len() && sb[*si].is_ascii_digit() && cnt < maxlen {
+        while *si < sb.len() && sb[*si].is_ascii_digit() && *si - start < maxlen {
             n = n * 10 + (sb[*si] as i64 - '0' as i64);
             *si += 1;
-            cnt += 1;
         }
-        if *si == start {
-            None
-        } else {
-            Some(n)
-        }
+        (*si > start).then_some((n, *si - start))
     };
-    let mut fi = fmt.chars();
+    // A name from `names`, whole or abbreviated to three letters.
+    let read_name = |si: &mut usize, names: &[&str]| -> Option<usize> {
+        let start = *si;
+        while *si < sb.len() && sb[*si].is_alphabetic() {
+            *si += 1;
+        }
+        let word: String = sb[start..*si].iter().collect::<String>().to_lowercase();
+        names
+            .iter()
+            .position(|name| word == *name || (word.len() == 3 && name.starts_with(&word)))
+    };
+    let mut fi = fmt.chars().peekable();
     while let Some(c) = fi.next() {
-        if c != '%' {
-            if c.is_whitespace() {
-                while si < sb.len() && sb[si].is_whitespace() {
-                    si += 1;
+        // Spaces before each part are skipped, as MySQL skips them.
+        skip_space(&mut si);
+        if si >= sb.len() {
+            break;
+        }
+        if c != '%' || fi.peek().is_none() {
+            if !c.is_whitespace() {
+                if sb[si] != c {
+                    return None;
                 }
-            } else if si < sb.len() && sb[si] == c {
                 si += 1;
             }
             continue;
         }
-        match fi.next() {
-            Some('Y') => y = read_num(&sb, &mut si, 4)?,
-            Some('y') => {
-                let v = read_num(&sb, &mut si, 2)?;
-                y = if v < 70 { 2000 + v } else { 1900 + v };
+        let spec = fi.next()?;
+        match spec {
+            'Y' => {
+                let (n, digits) = read_num(&mut si, 4)?;
+                parts.year = if digits <= 2 { two_digit_year(n) } else { n };
             }
-            Some('m') | Some('c') => mo = read_num(&sb, &mut si, 2)? as u32,
-            Some('d') | Some('e') => d = read_num(&sb, &mut si, 2)? as u32,
-            Some('H') | Some('k') => {
-                h = read_num(&sb, &mut si, 2)? as u32;
-                has_time = true;
+            'y' => parts.year = two_digit_year(read_num(&mut si, 2)?.0),
+            'm' | 'c' => parts.month = read_num(&mut si, 2)?.0 as u32,
+            'd' | 'e' => parts.day = read_num(&mut si, 2)?.0 as u32,
+            'D' => {
+                parts.day = read_num(&mut si, 2)?.0 as u32;
+                si = (si + 2).min(sb.len());
             }
-            Some('h') | Some('I') | Some('l') => {
-                h = read_num(&sb, &mut si, 2)? as u32;
-                has_time = true;
+            'H' | 'k' => parts.hour = read_num(&mut si, 2)?.0 as u32,
+            'h' | 'I' | 'l' => {
+                parts.hour = read_num(&mut si, 2)?.0 as u32;
+                usa_time = true;
             }
-            Some('i') => {
-                mi = read_num(&sb, &mut si, 2)? as u32;
-                has_time = true;
+            'i' => parts.minute = read_num(&mut si, 2)?.0 as u32,
+            's' | 'S' => parts.second = read_num(&mut si, 2)?.0 as u32,
+            'f' => {
+                let (n, digits) = read_num(&mut si, 6)?;
+                parts.micros = (n * 10i64.pow(6 - digits as u32)) as u32;
             }
-            Some('s') | Some('S') => {
-                se = read_num(&sb, &mut si, 2)? as u32;
-                has_time = true;
-            }
-            Some('p') => {
-                while si < sb.len() && sb[si].is_whitespace() {
-                    si += 1;
-                }
+            'j' => yearday = Some(read_num(&mut si, 3)?.0),
+            'p' => {
                 let a: String = sb.iter().skip(si).take(2).collect();
                 pm = match a.to_ascii_uppercase().as_str() {
                     "PM" => Some(true),
@@ -4025,39 +4428,101 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<(i64, bool)> {
                 };
                 si += 2;
             }
-            Some('M') | Some('b') => {
-                while si < sb.len() && sb[si].is_whitespace() {
-                    si += 1;
+            'M' | 'b' => parts.month = read_name(&mut si, &MON)? as u32 + 1,
+            // Monday is 1, Sunday 7.
+            'W' | 'a' => weekday = read_name(&mut si, &WEEKDAYS)? as i64 + 1,
+            'w' => {
+                weekday = read_num(&mut si, 1)?.0;
+                if weekday >= 7 {
+                    return None;
                 }
-                let start = si;
-                while si < sb.len() && sb[si].is_alphabetic() {
-                    si += 1;
+                if weekday == 0 {
+                    weekday = 7;
                 }
-                let name: String = sb[start..si]
-                    .iter()
-                    .collect::<String>()
-                    .to_ascii_lowercase();
-                mo = (MON
-                    .iter()
-                    .position(|m| m.starts_with(&name) || name.starts_with(*m))?
-                    + 1) as u32;
             }
-            Some('%') if si < sb.len() && sb[si] == '%' => si += 1,
-            _ => {}
+            'U' | 'u' | 'V' | 'v' => {
+                let week = read_num(&mut si, 2)?.0;
+                strict_week = matches!(spec, 'V' | 'v');
+                // Weeks run 0-53, and from 1 for `%V`/`%v`.
+                if week > 53 || (strict_week && week == 0) {
+                    return None;
+                }
+                week_number = Some(week);
+                sunday_first = matches!(spec, 'U' | 'V');
+            }
+            'X' | 'x' => {
+                week_year = Some(read_num(&mut si, 4)?.0);
+                week_year_sunday = spec == 'X';
+            }
+            '%' => {
+                if sb[si] != '%' {
+                    return None;
+                }
+                si += 1;
+            }
+            _ => return None,
         }
     }
-    if let Some(is_pm) = pm {
-        h %= 12;
-        if is_pm {
-            h += 12;
-        }
-    }
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
+    parts.truncated = sb[si.min(sb.len())..].iter().any(|c| !c.is_whitespace());
+    if pm.is_some() && !usa_time {
         return None;
     }
-    let days = elyra_core::datetime::days_from_civil(y, mo, d);
-    let micros = days * 86_400_000_000 + (h as i64 * 3600 + mi as i64 * 60 + se as i64) * 1_000_000;
-    Some((micros, has_time))
+    if usa_time {
+        if parts.hour > 12 || parts.hour < 1 {
+            return None;
+        }
+        parts.hour = parts.hour % 12 + if pm == Some(true) { 12 } else { 0 };
+    }
+    if parts.hour > 23 || parts.minute > 59 || parts.second > 59 {
+        return None;
+    }
+    if let Some(yearday) = yearday {
+        if !(1..=days_in_year(parts.year)).contains(&yearday) {
+            return None;
+        }
+        let days = elyra_core::datetime::days_from_civil(parts.year, 1, 1) + yearday - 1;
+        let (_, month, day) = elyra_core::datetime::civil_from_days(days);
+        parts.month = month;
+        parts.day = day;
+    }
+    // A week and a day of it give the date, as in MySQL: `%V`/`%v` need
+    // `%X`/`%x` (Sunday- and Monday-first alike), `%U`/`%u` go with `%Y`.
+    if let (Some(week), true) = (week_number, weekday != 0) {
+        if (strict_week && (week_year.is_none() || week_year_sunday != sunday_first))
+            || (!strict_week && week_year.is_some())
+        {
+            return None;
+        }
+        // Day numbers as MySQL's `calc_daynr` counts them, from year 0.
+        const EPOCH_DAYNR: i64 = 719_528;
+        let year = if strict_week { week_year? } else { parts.year };
+        let mut days = elyra_core::datetime::days_from_civil(year, 1, 1) + EPOCH_DAYNR;
+        let first = (days + 5 + i64::from(sunday_first)) % 7;
+        days += if sunday_first {
+            (if first == 0 { 0 } else { 7 }) - first + (week - 1) * 7 + weekday % 7
+        } else {
+            (if first <= 3 { 0 } else { 7 }) - first + (week - 1) * 7 + (weekday - 1)
+        };
+        if days <= 0 || days > 3_652_424 {
+            return None;
+        }
+        let (year, month, day) = elyra_core::datetime::civil_from_days(days - EPOCH_DAYNR);
+        parts.year = year;
+        parts.month = month;
+        parts.day = day;
+    }
+    Some(parts)
+}
+
+/// A two-digit year as MySQL reads one: 70-99 is 1970-1999, 0-69 2000-2069.
+fn two_digit_year(n: i64) -> i64 {
+    if n < 70 {
+        2000 + n
+    } else if n < 100 {
+        1900 + n
+    } else {
+        n
+    }
 }
 
 /// The step `iv` moves a value by, or `None` when the result is NULL. A
@@ -4132,7 +4597,7 @@ fn apply_interval(base: Value, step: crate::interval::Step) -> Result<Value> {
         // A string operand behaves as a DATE when it has no time part and as a
         // DATETIME when it does (MySQL infers the result type this way, so
         // `DATE_ADD('2024-01-31', INTERVAL 1 MONTH)` returns a DATE).
-        _ => match base.read_datetime() {
+        _ => match arg_datetime(&base, false)? {
             Some(read) => (read.micros, !read.has_time),
             None => return Ok(Value::Null),
         },
@@ -4487,6 +4952,239 @@ fn literal(v: &SqlValue) -> Result<Value> {
 /// ('...')` -- where the general rule would compare them as `f64` and match
 /// the neighbouring integers above 2^53. Any other pair is left alone: two
 /// constants, or a column against another column, follow the general rule.
+/// A comparison, as `eval_row` evaluates one: out of line, so the
+/// interpreter's own frame -- one for each level of a deep expression --
+/// stays small.
+#[inline(never)]
+fn eval_comparison(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    // MySQL reads a comparison's operands in turn and stops at a NULL, so
+    // the other is not read -- nor raises a warning, or in a strict write
+    // fails, on its value. A DATE or DATETIME column is read first
+    // wherever it stands.
+    let null_stops = !matches!(op, BinaryOperator::Spaceship);
+    let (l, r) = if null_stops && comparison_reads_right_first(left, right, schema) {
+        let r = eval_row(right, schema, row)?;
+        if r.is_null() {
+            return Ok(Value::Null);
+        }
+        (eval_row(left, schema, row)?, r)
+    } else {
+        let l = eval_row(left, schema, row)?;
+        if null_stops && l.is_null() {
+            return Ok(Value::Null);
+        }
+        (l, eval_row(right, schema, row)?)
+    };
+    let l = member_number(left, l, &r, schema);
+    let r = member_number(right, r, &l, schema);
+    // COALESCE, IFNULL, GREATEST and LEAST give a string MySQL reads as a
+    // number without a warning.
+    let l = quiet_number(left, l, &r);
+    let r = quiet_number(right, r, &l);
+    temporal_against_constant(left, &l, right, &r)?;
+    temporal_against_constant(right, &r, left, &l)?;
+    let r = against_integer_column(left, &l, right, r);
+    let l = against_integer_column(right, &r, left, l);
+    let l = bool_column_as_number(left, l, &r);
+    let r = bool_column_as_number(right, r, &l);
+    if !compared_with_constant(left, &l, right, &r)? {
+        return binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
+    }
+    // Checked: compared without reading the constant again.
+    COMPARISON_CHECKED.with(|checked| checked.set(true));
+    let answer = binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
+    COMPARISON_CHECKED.with(|checked| checked.set(false));
+    answer
+}
+
+/// Arithmetic over a COALESCE, IFNULL, GREATEST or LEAST, whose string MySQL
+/// reads as a number without a warning (see [`quiet_number`]), or over an
+/// ENUM or SET column, which is its index (see [`member_number`]).
+#[inline(never)]
+fn eval_quiet_arithmetic(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    let number = Value::Int(0);
+    let l = member_number(left, eval_row(left, schema, row)?, &number, schema);
+    let r = member_number(right, eval_row(right, schema, row)?, &number, schema);
+    let l = quiet_number(left, l, &number);
+    let r = quiet_number(right, r, &number);
+    arith(l, op, r)
+}
+
+/// The arithmetic operators, which read their operands as numbers.
+pub(crate) fn is_arithmetic(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Plus
+            | BinaryOperator::Minus
+            | BinaryOperator::Multiply
+            | BinaryOperator::Divide
+            | BinaryOperator::Modulo
+            | BinaryOperator::MyIntegerDivide
+    )
+}
+
+/// A function MySQL computes as a "hybrid" of its arguments' types --
+/// COALESCE, IFNULL, GREATEST, LEAST -- whose string result it reads as a
+/// number without a warning: `COALESCE('1x') + 1` is 2 with none, where
+/// `CONCAT('1x') + 1` warns.
+pub(crate) fn is_quiet_string_function(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => is_quiet_string_function(inner),
+        Expr::Function(f) => {
+            let name = f.name.to_string();
+            ["coalesce", "ifnull", "greatest", "least", "any_value"]
+                .iter()
+                .any(|n| name.eq_ignore_ascii_case(n))
+        }
+        _ => false,
+    }
+}
+
+/// `value`, of `e`, read as the number MySQL reads it as without a
+/// warning, where `e` is such a function and `other` a number it is
+/// computed or compared with. Unchanged otherwise.
+pub(crate) fn quiet_number(e: &Expr, value: Value, other: &Value) -> Value {
+    let numeric = matches!(
+        other,
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(..) | Value::Bool(_)
+    );
+    match value {
+        Value::Text(_) if numeric && is_quiet_string_function(e) => {
+            value.as_mysql_f64().map_or(Value::Null, Value::Float)
+        }
+        value => value,
+    }
+}
+
+/// Whether a comparison reads its right operand first: a DATE or DATETIME
+/// column against anything but a column, which MySQL reads first (a NULL
+/// there and `DATE('garbage')` on the left is not read).
+fn comparison_reads_right_first(left: &Expr, right: &Expr, schema: &Schema) -> bool {
+    !is_column_ref(left) && is_temporal_column(right, schema)
+}
+
+/// The column `e` names, if it is a column reference.
+fn column_of<'a>(e: &Expr, schema: &'a Schema) -> Option<&'a elyra_core::ColumnDef> {
+    let index = match e {
+        Expr::Identifier(identifier) => {
+            resolve_index_parts(std::slice::from_ref(identifier), schema)
+        }
+        Expr::CompoundIdentifier(parts) => resolve_index_parts(parts, schema),
+        Expr::Nested(inner) => return column_of(inner, schema),
+        _ => return None,
+    };
+    index.ok().and_then(|i| schema.columns.get(i))
+}
+
+pub(crate) fn is_temporal_column(e: &Expr, schema: &Schema) -> bool {
+    column_of(e, schema).is_some_and(|c| {
+        matches!(
+            c.ty,
+            elyra_core::ColumnType::Date | elyra_core::ColumnType::DateTime
+        )
+    })
+}
+
+/// Whether `e` is an ENUM or SET column.
+pub(crate) fn is_member_column(e: &Expr, schema: &Schema) -> bool {
+    is_column_ref(e) && column_of(e, schema).is_some_and(|c| c.result_metadata.members.is_some())
+}
+
+fn is_number(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(..) | Value::Bool(_)
+    )
+}
+
+/// An ENUM or SET column's value (`v`, of `e`) where it meets a number
+/// (`other`): the number MySQL computes with -- an ENUM's position, a SET's
+/// bits -- not its text read as one. `WHERE e = 1` is the first member.
+fn member_number(e: &Expr, v: Value, other: &Value, schema: &Schema) -> Value {
+    let Value::Text(text) = &v else {
+        return v;
+    };
+    if !is_number(other) || !is_column_ref(e) {
+        return v;
+    }
+    match column_of(e, schema)
+        .and_then(|c| c.result_metadata.members)
+        .and_then(|members| members.number(text))
+    {
+        Some(n) => Value::UInt(n),
+        None => v,
+    }
+}
+
+/// A DATE or DATETIME (`value`, of `expr`) compared with a constant string
+/// (`constant`): MySQL's 1292, and 1525 for one that is no date (see
+/// [`crate::convert::check_temporal_constant`]).
+fn temporal_against_constant(
+    expr: &Expr,
+    value: &Value,
+    constant_expr: &Expr,
+    constant: &Value,
+) -> Result<()> {
+    let datetime = match value {
+        Value::Date(_) => false,
+        Value::DateTime(_) => true,
+        _ => return Ok(()),
+    };
+    if !is_constant(constant_expr) {
+        return Ok(());
+    }
+    // An aggregate HAVING compares is a column of the engine's own, named
+    // from `\u{1}`: no column to MySQL.
+    let column = match expr {
+        Expr::Identifier(ident) => Some(ident.value.as_str()),
+        Expr::CompoundIdentifier(parts) => parts.last().map(|p| p.value.as_str()),
+        _ => None,
+    }
+    .filter(|name| !name.starts_with('\u{1}'));
+    // Read once a statement, as MySQL reads a constant when it plans one.
+    let first = || first_read(constant_expr, constant);
+    match constant {
+        Value::Text(text) => {
+            use crate::convert::TemporalConstant;
+            if crate::convert::temporal_constant(text) == TemporalConstant::Invalid || first() {
+                crate::convert::check_temporal_constant(text, datetime, column)?;
+            }
+            Ok(())
+        }
+        // A number that is no date (`d = 20241301`): 1292, and compared as
+        // it is. The number 0 is the zero date, without one.
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(..) | Value::Float(_) => {
+            let Some(column) = column else {
+                return Ok(());
+            };
+            let zero = constant
+                .temporal_parts()
+                .is_some_and(|(_, whole, _)| whole == 0);
+            if constant.read_datetime().is_some() || zero || !first() {
+                return Ok(());
+            }
+            let kind = if datetime { "datetime" } else { "date" };
+            let text = sql_number_text(constant);
+            crate::diag::warn_or_fail(1292, || {
+                format!("Incorrect {kind} value: '{text}' for column '{column}' at row 1")
+            })
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(crate) fn against_integer_column(
     column: &Expr,
     column_value: &Value,
@@ -4644,6 +5342,11 @@ pub(crate) fn binary(
         }
         _ => {}
     }
+    // A comparison stops at a NULL left operand: MySQL does not read the
+    // right one (nor raise its warnings).
+    if matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq) && l.is_null() {
+        return Ok(Value::Null);
+    }
     let r = eval_right()?;
     // Three-valued logic: a comparison with a NULL operand is NULL (UNKNOWN).
     // In WHERE this is falsy (row excluded); in CHECK it passes; in SELECT it
@@ -4732,14 +5435,9 @@ fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
     }
     // A string read as a number up to where it stops being one raises 1292,
     // as in MySQL: `'2024x' + 0` is 2024 with a warning.
+    // In a strict INSERT, UPDATE or DELETE it is that error, as in MySQL.
     for operand in [&l, &r] {
-        if let Value::Text(text) = operand {
-            if !is_whole_number_text(text) {
-                crate::diag::warning(1292, || {
-                    format!("Truncated incorrect DOUBLE value: '{text}'")
-                });
-            }
-        }
+        crate::convert::check_double(operand)?;
     }
     // A boolean *is* an integer in MySQL, so it must reach the exact integer
     // path below rather than falling through to the float one: `TRUE + 1` and
@@ -4905,44 +5603,6 @@ fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
     Ok(Value::Float(res))
 }
 
-/// Whether MySQL reads all of `text` as a number, spaces around it aside:
-/// `' 12 '`, `'.5'`, `'1e3'` and `''` are, `'2024x'`, `'1e'`, `'-'` and
-/// `'0x10'` are not.
-fn is_whole_number_text(text: &str) -> bool {
-    let bytes = text
-        .trim_matches(|c: char| c.is_ascii_whitespace())
-        .as_bytes();
-    if bytes.is_empty() {
-        return true;
-    }
-    let mut at = usize::from(matches!(bytes[0], b'+' | b'-'));
-    let digits = |at: &mut usize| {
-        let start = *at;
-        while bytes.get(*at).is_some_and(u8::is_ascii_digit) {
-            *at += 1;
-        }
-        *at - start
-    };
-    let mut mantissa = digits(&mut at);
-    if bytes.get(at) == Some(&b'.') {
-        at += 1;
-        mantissa += digits(&mut at);
-    }
-    if mantissa == 0 {
-        return false;
-    }
-    if matches!(bytes.get(at), Some(b'e' | b'E')) {
-        at += 1;
-        if matches!(bytes.get(at), Some(b'+' | b'-')) {
-            at += 1;
-        }
-        if digits(&mut at) == 0 {
-            return false;
-        }
-    }
-    at == bytes.len()
-}
-
 /// Both operands as i128 when the operation is unsigned: both are integers
 /// and at least one is BIGINT UNSIGNED.
 fn unsigned_operands(l: &Value, r: &Value) -> Option<(i128, i128)> {
@@ -4984,7 +5644,48 @@ fn arith_symbol(op: &BinaryOperator) -> &'static str {
 /// coercion and JSON against a non-JSON value as JSON; `None` when either
 /// side is NULL. Delegates to the shared [`Value::compare_sql`].
 fn cmp(l: &Value, r: &Value, coll: Collation) -> Result<Option<std::cmp::Ordering>> {
+    if !COMPARISON_CHECKED.with(std::cell::Cell::get) {
+        crate::convert::check_comparison(l, r)?;
+    }
     Ok(l.compare_sql(r, coll))
+}
+
+std::thread_local! {
+    /// The comparison being evaluated had its operands checked already
+    /// (see [`compared_with_constant`]).
+    static COMPARISON_CHECKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A column compared with a constant, either way round: the conversion
+/// warnings of reading the constant, raised the first time the statement
+/// compares it (see [`crate::diag::once`]). `false` for any other pair,
+/// which the caller checks itself -- a string column, read a row at a time,
+/// among them.
+fn compared_with_constant(a: &Expr, av: &Value, b: &Expr, bv: &Value) -> Result<bool> {
+    let constant = if is_column_ref(a) && is_constant(b) && matches!(bv, Value::Text(_)) {
+        b
+    } else if is_column_ref(b) && is_constant(a) && matches!(av, Value::Text(_)) {
+        a
+    } else {
+        return Ok(false);
+    };
+    let value = if std::ptr::eq(constant, a) { av } else { bv };
+    if first_read(constant, value) {
+        crate::convert::check_comparison(av, bv)?;
+    }
+    Ok(true)
+}
+
+/// Whether the statement reads the constant `e`, of value `v`, for the
+/// first time (see [`crate::diag::once`]): keyed by the node and its value,
+/// so a node freed and another made at its address is a different one
+/// unless it is the same constant.
+fn first_read(e: &Expr, v: &Value) -> bool {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (std::ptr::from_ref(e) as usize).hash(&mut hasher);
+    format!("{v:?}").hash(&mut hasher);
+    crate::diag::once(hasher.finish())
 }
 
 /// Collation of a bare/qualified column reference, or of an explicit
@@ -5451,7 +6152,10 @@ pub(crate) fn truthy(v: &Value) -> bool {
         Value::Float(f) => *f != 0.0,
         Value::Decimal(u, _) => *u != 0,
         Value::Null => false,
-        other => other.as_mysql_f64().map(|f| f != 0.0).unwrap_or(false),
+        other => {
+            crate::convert::note_truth_text(other);
+            other.as_mysql_f64().map(|f| f != 0.0).unwrap_or(false)
+        }
     }
 }
 
@@ -5665,28 +6369,4 @@ mod utc_and_convert_tz_tests {
         // a sub-second gap between the two reads cannot separate them.
         assert_eq!(call("utc_date", &[]), call("curdate", &[]));
     }
-}
-
-/// Text that is an integer (leading spaces, a sign, digits, then nothing
-/// that makes it a fraction or exponent) as `CAST(... AS UNSIGNED)` reads it:
-/// a negative one wraps, as in MySQL, and one past 2^64 - 1 is that.
-/// `None` for anything else.
-fn integer_text_as_unsigned(text: &str) -> Option<u64> {
-    let t = text.trim_start();
-    let (negative, rest) = match t.as_bytes().first() {
-        Some(b'-') => (true, &t[1..]),
-        Some(b'+') => (false, &t[1..]),
-        _ => (false, t),
-    };
-    let end = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if end == 0 || matches!(rest.as_bytes().get(end), Some(b'.' | b'e' | b'E')) {
-        return None;
-    }
-    let n = rest[..end].parse::<u128>().unwrap_or(u128::MAX);
-    Some(if negative {
-        let n = i128::try_from(n).unwrap_or(i128::MAX).min(1i128 << 63);
-        (-n) as i64 as u64
-    } else {
-        u64::try_from(n).unwrap_or(u64::MAX)
-    })
 }
