@@ -2158,11 +2158,6 @@ fn quoted_account(account: &str) -> String {
     }
 }
 
-/// The sql_mode a trigger or procedure reports. ElyraSQL does not record the
-/// mode one was created under -- its body runs under the caller's -- so it is
-/// the server's default, which is what `SET sql_mode` in a dump then restores.
-const ROUTINE_SQL_MODE: &str = crate::session::DEFAULT_SQL_MODE;
-
 /// The character set, connection collation and database collation every
 /// stored object reports: ElyraSQL speaks only utf8mb4.
 fn object_charset_columns() -> [Value; 3] {
@@ -2186,7 +2181,7 @@ pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef
         triggers.extend(
             batch
                 .iter()
-                .filter_map(|(_, v)| bincode::deserialize::<catalog::TriggerDef>(v).ok()),
+                .filter_map(|(_, v)| catalog::TriggerDef::decode(v)),
         );
         after = batch.last().map(|(k, _)| k.clone());
         if batch.len() < 512 {
@@ -2244,7 +2239,7 @@ pub async fn show_triggers(
                 Value::Text(t.body.clone()),
                 Value::Text(trigger_timing(&t).into()),
                 Value::Null,
-                Value::Text(ROUTINE_SQL_MODE.into()),
+                Value::Text(t.sql_mode().into()),
                 Value::Text(crate::sessfn::DEFINER.into()),
             ];
             row.extend(object_charset_columns());
@@ -2278,9 +2273,10 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         "Database Collation",
         "Created",
     ]);
+    let sql_mode = t.sql_mode().to_string();
     let mut row = vec![
         Value::Text(t.name),
-        Value::Text(ROUTINE_SQL_MODE.into()),
+        Value::Text(sql_mode),
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
@@ -2296,6 +2292,8 @@ pub(crate) struct ProcedureListing {
     /// Microseconds since the epoch; `None` for a procedure created before
     /// ElyraSQL recorded it.
     pub created: Option<i64>,
+    /// The sql_mode its body runs under.
+    pub sql_mode: String,
 }
 
 /// Every stored procedure, by name.
@@ -2317,6 +2315,7 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
             let key = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
             if let Some(source) = catalog::load_proc_source(db, &key).await? {
                 procedures.push(ProcedureListing {
+                    sql_mode: source.sql_mode().to_string(),
                     name: source.name,
                     definition: source.definition,
                     created: Some(source.created),
@@ -2340,6 +2339,7 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
                 name: key,
                 definition: format!("({params})\nBEGIN\n{}\nEND", def.body),
                 created: None,
+                sql_mode: crate::session::LEGACY_ROUTINE_SQL_MODE.to_string(),
             });
         }
         after = batch.last().map(|(k, _)| k.clone());
@@ -2419,7 +2419,7 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
     ]);
     let mut row = vec![
         Value::Text(procedure.name),
-        Value::Text(ROUTINE_SQL_MODE.into()),
+        Value::Text(procedure.sql_mode),
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
@@ -4521,7 +4521,7 @@ async fn information_schema(
                         Value::Text("ROW".into()),
                         Value::Text(trigger_timing(&t).into()),
                         Value::Null,
-                        Value::Text(ROUTINE_SQL_MODE.into()),
+                        Value::Text(t.sql_mode().into()),
                         Value::Text(crate::sessfn::DEFINER.into()),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -4550,7 +4550,7 @@ async fn information_schema(
                         Value::Text("DEFINER".into()),
                         created.clone(),
                         created,
-                        Value::Text(ROUTINE_SQL_MODE.into()),
+                        Value::Text(p.sql_mode),
                         Value::Text(String::new()),
                         Value::Text(crate::sessfn::DEFINER.into()),
                         Value::Text("utf8mb4".into()),
@@ -7616,7 +7616,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         }
 
         for t in &before_ins {
-            apply_before_trigger(db, t, &def.schema, &mut row, None)?;
+            apply_before_trigger(db, t, &def.schema, &mut row, None, row_index + 1)?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(&def, &mut row, row_index + 1, &target_columns, None);
@@ -8326,7 +8326,7 @@ async fn resolve_upserts(
             new[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore, row_index + 1)?;
         }
         for t in &before_upd {
-            apply_before_trigger(db, t, &def.schema, &mut new, Some(&old))?;
+            apply_before_trigger(db, t, &def.schema, &mut new, Some(&old), row_index + 1)?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new, row_index + 1, &[], Some(&old));
@@ -8822,7 +8822,10 @@ fn substitute_vars_with(
                 i += 1;
             }
             let word: String = cs[start..i].iter().collect();
-            let prev_dot = start > 0 && cs[start - 1] == '.';
+            // `.name` is qualified, and `@name` / `@@name` a user or system
+            // variable: a parameter named `sql_mode` turned `@@sql_mode`
+            // into `@@5`.
+            let prev_dot = start > 0 && matches!(cs[start - 1], '.' | '@');
             let next_dot = i < cs.len() && cs[i] == '.';
             let lw = word.to_ascii_lowercase();
             // A name after AS is an alias, never a reference: `SELECT x AS x`
@@ -9235,8 +9238,11 @@ fn apply_before_trigger(
     schema: &Schema,
     row: &mut [Value],
     old: Option<&[Value]>,
+    row_number: usize,
 ) -> Result<()> {
     let empty = Schema::new(vec![]);
+    // Under the trigger's own sql_mode, the statement's back afterwards.
+    let _sql_mode = db.switch_sql_mode(t.sql_mode());
     for stmt in crate::sqllex::split_top_level(&strip_begin_end(&t.body), ';') {
         let s = stmt.trim();
         if s.is_empty() {
@@ -9276,7 +9282,10 @@ fn apply_before_trigger(
                 "NONE",
             );
             let val = predicate::eval_row(&expr, &empty, &[])?;
-            row[ci] = coerce_into(val, &schema.columns[ci])?;
+            // Strict as the trigger's mode is: `SET NEW.i = 'abc'` is 0 in a
+            // trigger created outside strict mode, as in MySQL, whatever the
+            // statement's mode; in strict mode 1292 names the row.
+            row[ci] = coerce_assigned(db, val, &schema.columns[ci], false, row_number)?;
         }
     }
     Ok(())
@@ -9292,7 +9301,7 @@ fn queue_after(
 ) -> Result<()> {
     for t in trigs {
         let sql = substitute_newold(&strip_begin_end(&t.body), schema, new, old)?;
-        db.queue_trigger(sql);
+        db.queue_trigger(sql, t.sql_mode().to_string());
     }
     Ok(())
 }
@@ -9874,6 +9883,42 @@ async fn execute_rollup(
     }
     let hidden = hidden_items.len();
 
+    // `GROUP BY one` where `one` is a select-list alias, not a column of the
+    // FROM: the item is the group, and is NULL where it is rolled away. It
+    // read NULL there only because the grand total used to keep no row.
+    let mut from_columns: Option<Schema> = Some(Schema::new(Vec::new()));
+    for table in &base_select.from {
+        let ctes = std::collections::HashMap::new();
+        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+            Ok(schema) => {
+                if let Some(all) = &mut from_columns {
+                    *all = combined_join_schema(all, &schema);
+                }
+            }
+            Err(_) => from_columns = None,
+        }
+    }
+    let alias_groups: Vec<Option<String>> = group_by
+        .iter()
+        .map(|g| match g {
+            Expr::Identifier(id) => {
+                let is_column = match &from_columns {
+                    Some(schema) => schema
+                        .columns
+                        .iter()
+                        .any(|c| predicate::identifier_eq(column_name(c), &id.value)),
+                    None => true,
+                };
+                let is_alias = base_select.projection.iter().any(|item| {
+                    matches!(item, SelectItem::ExprWithAlias { alias, .. }
+                        if predicate::identifier_eq(&alias.value, &id.value))
+                });
+                (is_alias && !is_column).then(|| id.value.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
     let mut out_schema: Option<Schema> = None;
     let mut all_rows: Vec<Vec<Value>> = Vec::new();
 
@@ -9912,6 +9957,15 @@ async fn execute_rollup(
             //    reads NULL on the subtotal row exactly as MySQL's does;
             //  * `GROUPING(...)` becomes the integer its bits spell at this level.
             let dropped: Vec<String> = group_texts[k..].to_vec();
+            for alias_group in alias_groups[k..].iter().flatten() {
+                for item in &mut s.projection {
+                    if let SelectItem::ExprWithAlias { expr, alias } = item {
+                        if predicate::identifier_eq(&alias.value, alias_group) {
+                            *expr = Expr::Value(sqlparser::ast::Value::Null);
+                        }
+                    }
+                }
+            }
             let texts = group_texts.clone();
             rewrite_projection_and_having(s, &move |e: &Expr| {
                 if let Some(args) = grouping_call_args(e) {
@@ -10801,7 +10855,10 @@ async fn select_inner(
         // least two aggregates, on the assumption that the streaming path was as
         // fast for one accumulator; measured, a single SUM/MIN/COUNT/AVG over
         // 20M rows is 2.1x faster here (574 -> 271 ms), and COUNT(*) 2.4x.
-        let columnar = if filter.is_none() && !db.in_txn() {
+        // It keeps no row of the table: an item that reads one (`SELECT a,
+        // COUNT(*)` without ONLY_FULL_GROUP_BY, `ANY_VALUE(a)`) takes the
+        // general path, which keeps the first, as MySQL does.
+        let columnar = if filter.is_none() && !db.in_txn() && !plan.reads_sample() {
             plan.scalar_agg_plan(&def.schema)
         } else {
             None
@@ -19214,7 +19271,14 @@ async fn stage_row_updates(
             new_row[*i] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
         }
         for t in &before_upd {
-            apply_before_trigger(db, t, &def.schema, &mut new_row, Some(&old_row))?;
+            apply_before_trigger(
+                db,
+                t,
+                &def.schema,
+                &mut new_row,
+                Some(&old_row),
+                row_index + 1,
+            )?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new_row, row_index + 1, &[], Some(&old_row));
@@ -24650,6 +24714,13 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         }
         return Ok(());
     }
+    // ANY_VALUE(x) is x: see `fullgroup::strip_any_value`.
+    if name == "any_value" {
+        if arity != 1 {
+            return Err(Error::ParamCount("ANY_VALUE".into()));
+        }
+        return Ok(());
+    }
     if name == "hybrid" {
         if !context.hybrid {
             return Err(Error::Query(format!(
@@ -25547,7 +25618,16 @@ async fn view_factor(db: &Session, tf: &TableFactor) -> Result<bool> {
 /// `CONCAT`; this reads one stored before as MySQL would have stored it,
 /// taking `||` in the session's mode, which is all that is known of the mode
 /// it was created in.
-fn parse_view_query(db: &Session, sql: &str) -> Result<SqlQuery> {
+pub(crate) fn parse_view_query(db: &Session, sql: &str) -> Result<SqlQuery> {
+    let mut query = parse_view_query_as_written(db, sql)?;
+    // `ANY_VALUE(x)` is `x` (see `fullgroup`), checked where the view is used.
+    crate::fullgroup::strip_any_value(&mut query);
+    Ok(query)
+}
+
+/// [`parse_view_query`] with its `ANY_VALUE()` calls kept, for the
+/// `ONLY_FULL_GROUP_BY` check.
+pub(crate) fn parse_view_query_as_written(db: &Session, sql: &str) -> Result<SqlQuery> {
     let mut query = parse_query(sql)?;
     crate::sessfn::keeping_column_names(&mut query, |query| {
         crate::rewrite_pipes(query, db.pipes_as_concat())
@@ -25625,7 +25705,7 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
 }
 
 /// Parse a scalar expression (for stored defaults / generated columns).
-fn parse_scalar_expr(sql: &str) -> Result<Expr> {
+pub(crate) fn parse_scalar_expr(sql: &str) -> Result<Expr> {
     use sqlparser::ast::SelectItem;
     let q = parse_query(&format!("SELECT {sql}"))?;
     if let SetExpr::Select(sel) = q.body.as_ref() {
@@ -30333,6 +30413,17 @@ fn agg_needed_mask(schema: &Schema, filter: Option<&Expr>, plan: &AggPlan) -> Op
     // them as NULL and silently produce wrong aggregates.
     refs.extend(plan.agg_input_cols());
     refs.extend(plan.sample_input_cols());
+    // Columns a computed item reads from the group's sample row (`a + b`
+    // where `GROUP BY id` determines `b`): decoded as NULL, the item was
+    // NULL. Its aggregate results (`__agg_i`) follow the input columns.
+    let (computed, eval_schema) = plan.computed_exprs();
+    for e in computed {
+        let mut read = Vec::new();
+        if !collect_col_refs(e, eval_schema, &mut read) {
+            return None;
+        }
+        refs.extend(read.into_iter().filter(|&i| i < schema.columns.len()));
+    }
     let mut mask = vec![false; schema.columns.len()];
     for i in refs {
         if i < mask.len() {

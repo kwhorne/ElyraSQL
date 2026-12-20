@@ -82,10 +82,10 @@ fn truncated(kind: &str, value: &str) -> String {
 }
 
 #[tokio::test]
-async fn the_default_sql_mode_is_mysqls_but_only_full_group_by() {
+async fn the_default_sql_mode_is_mysqls() {
     let (e, s) = engine().await;
-    let mode = "STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,\
-                NO_ENGINE_SUBSTITUTION";
+    let mode = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,\
+                ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
     assert_eq!(run(&e, &s, "SELECT @@sql_mode").await, [mode]);
     assert_eq!(run(&e, &s, "SELECT @@GLOBAL.sql_mode").await, [mode]);
     // 1/0 is NULL with 1365 now, and a strict INSERT refuses it.

@@ -329,6 +329,46 @@ pub struct ProcSource {
     pub definition: String,
     /// When it was created, in whole seconds, as microseconds since the epoch.
     pub created: i64,
+    /// The sql_mode of the session that created it, which its body runs
+    /// under. `None` for one stored before ElyraSQL recorded it; see
+    /// [`ProcSource::sql_mode`].
+    pub sql_mode: Option<String>,
+}
+
+/// [`ProcSource`] as ElyraSQL 1.13.34 and older stored it. bincode encodes a
+/// struct's fields one after the other, with nothing to mark a missing one,
+/// so a record of this shape fails to decode as the new one -- it ends where
+/// the mode would start -- and is read as this instead. An older version
+/// reading a new record stops after `created` and never sees the mode.
+#[derive(Deserialize)]
+struct ProcSourceV1 {
+    name: String,
+    definition: String,
+    created: i64,
+}
+
+impl ProcSource {
+    /// The mode its body runs under: the one recorded, or for a procedure
+    /// from before modes were recorded, the default of that time, which it
+    /// has always run under.
+    pub fn sql_mode(&self) -> &str {
+        self.sql_mode
+            .as_deref()
+            .unwrap_or(crate::session::LEGACY_ROUTINE_SQL_MODE)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<ProcSource> {
+        if let Ok(source) = bincode::deserialize::<ProcSource>(bytes) {
+            return Some(source);
+        }
+        let old: ProcSourceV1 = bincode::deserialize(bytes).ok()?;
+        Some(ProcSource {
+            name: old.name,
+            definition: old.definition,
+            created: old.created,
+            sql_mode: None,
+        })
+    }
 }
 
 pub fn procsrc_key(name: &str) -> Vec<u8> {
@@ -338,7 +378,7 @@ pub fn procsrc_key(name: &str) -> Vec<u8> {
 /// The recorded source of procedure `name`, if it has one.
 pub async fn load_proc_source(db: &Session, name: &str) -> Result<Option<ProcSource>> {
     match db.get(procsrc_key(name)).await? {
-        Some(bytes) => Ok(bincode::deserialize(&bytes).ok()),
+        Some(bytes) => Ok(ProcSource::decode(&bytes)),
         None => Ok(None),
     }
 }
@@ -360,6 +400,47 @@ pub struct TriggerDef {
     pub before: bool,
     pub event: TrigEvent,
     pub body: String,
+    /// The sql_mode of the session that created it, which its body runs
+    /// under; `None` for one stored before ElyraSQL recorded it. Last, so a
+    /// record without it is the older layout, [`TriggerDefV1`].
+    pub sql_mode: Option<String>,
+}
+
+/// [`TriggerDef`] as ElyraSQL 1.13.34 and older stored it; see
+/// [`ProcSourceV1`] for how the two layouts are told apart.
+#[derive(Deserialize)]
+struct TriggerDefV1 {
+    name: String,
+    table: String,
+    before: bool,
+    event: TrigEvent,
+    body: String,
+}
+
+impl TriggerDef {
+    /// The mode its body runs under: the one recorded, or for a trigger from
+    /// before modes were recorded, the default of that time.
+    pub fn sql_mode(&self) -> &str {
+        self.sql_mode
+            .as_deref()
+            .unwrap_or(crate::session::LEGACY_ROUTINE_SQL_MODE)
+    }
+
+    /// A stored trigger, in either layout.
+    pub fn decode(bytes: &[u8]) -> Option<TriggerDef> {
+        if let Ok(trigger) = bincode::deserialize::<TriggerDef>(bytes) {
+            return Some(trigger);
+        }
+        let old: TriggerDefV1 = bincode::deserialize(bytes).ok()?;
+        Some(TriggerDef {
+            name: old.name,
+            table: old.table,
+            before: old.before,
+            event: old.event,
+            body: old.body,
+            sql_mode: None,
+        })
+    }
 }
 
 fn trigger_prefix(table: &str) -> Vec<u8> {
@@ -393,7 +474,7 @@ pub async fn load_triggers(db: &Session, table: &str) -> Result<Vec<TriggerDef>>
     let batch = db.scan_batch(prefix, None, 4096).await?;
     let triggers: Vec<TriggerDef> = batch
         .iter()
-        .filter_map(|(_, v)| bincode::deserialize(v).ok())
+        .filter_map(|(_, v)| TriggerDef::decode(v))
         .collect();
     if db.schema_cache_ok() {
         trigger_cache()
@@ -410,7 +491,7 @@ pub async fn stored_triggers(db: &Session, table: &str) -> Result<Vec<(Vec<u8>, 
     let batch = db.scan_batch(trigger_prefix(table), None, 4096).await?;
     Ok(batch
         .into_iter()
-        .filter_map(|(key, value)| Some((key, bincode::deserialize(&value).ok()?)))
+        .filter_map(|(key, value)| Some((key, TriggerDef::decode(&value)?)))
         .collect())
 }
 
@@ -444,7 +525,7 @@ pub async fn find_trigger(db: &Session, name: &str) -> Result<Option<TriggerDef>
     if let Some(table) = db.get(trigname_key(name)).await? {
         let table = String::from_utf8_lossy(&table).into_owned();
         if let Some(v) = db.get(trigger_key(&table, name)).await? {
-            return Ok(bincode::deserialize(&v).ok());
+            return Ok(TriggerDef::decode(&v));
         }
     }
     // Legacy fallback: scan (bounded) for triggers without an index entry.
@@ -453,7 +534,7 @@ pub async fn find_trigger(db: &Session, name: &str) -> Result<Option<TriggerDef>
         .scan_batch(b"sys::trigger::".to_vec(), None, 100_000)
         .await?;
     for (_, v) in &batch {
-        if let Ok(t) = bincode::deserialize::<TriggerDef>(v) {
+        if let Some(t) = TriggerDef::decode(v) {
             if t.name.eq_ignore_ascii_case(&want) {
                 return Ok(Some(t));
             }
@@ -798,6 +879,23 @@ pub async fn load_widths(db: &Session, table: &str) -> Result<Option<ColumnWidth
 /// in a normal table of the same name).
 pub fn matview_key(name: &str) -> Vec<u8> {
     format!("matview::{name}").into_bytes()
+}
+
+/// Storage key for the sql_mode a materialized view's query runs under on
+/// every refresh: the one of the session that created it. A view stored
+/// before it was recorded has none, and refreshes under the default of that
+/// time ([`crate::session::LEGACY_ROUTINE_SQL_MODE`]). Not under `matview::`,
+/// whose keys are the views.
+pub fn matview_mode_key(name: &str) -> Vec<u8> {
+    format!("matviewmode::{name}").into_bytes()
+}
+
+/// The sql_mode materialized view `name` refreshes under.
+pub async fn matview_sql_mode(db: &Session, name: &str) -> Result<String> {
+    Ok(match db.get(matview_mode_key(name)).await? {
+        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        None => crate::session::LEGACY_ROUTINE_SQL_MODE.to_string(),
+    })
 }
 
 /// Storage key for a materialized view's base-table dependencies + the write

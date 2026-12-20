@@ -133,8 +133,8 @@ MySQL 8.4.3:
   - Note 1051 `Unknown table 'db.t'` for `DROP TABLE|VIEW IF EXISTS` of a
     missing one, note 1050 `Table 't' already exists` for `CREATE TABLE IF
     NOT EXISTS`.
-- **Zero dates.** The default `sql_mode` is MySQL 8.4's but
-  `ONLY_FULL_GROUP_BY`: `STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,
+- **Zero dates.** The default `sql_mode` is MySQL 8.4's:
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,
   ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION` (up to 1.13.34 it was
   `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`). With `NO_ZERO_DATE` a strict
   INSERT or UPDATE refuses `'0000-00-00'` (and `0`) with 1292, and outside
@@ -443,7 +443,53 @@ gaps:
   `CREATE TABLE ... AS SELECT` the meaning is fixed by the mode the statement
   ran in, and a view stores it as `OR` or `CONCAT()` (since 1.13.17; a view
   stored before then reads its `||` in the querying session's mode). `@@sql_mode` keeps the client's flag order rather than
-  MySQL's canonical one.
+  MySQL's canonical one. The default `sql_mode` is MySQL 8.4's:
+  `ONLY_FULL_GROUP_BY`, `STRICT_TRANS_TABLES`, `NO_ZERO_IN_DATE`,
+  `NO_ZERO_DATE`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ENGINE_SUBSTITUTION`.
+  A stored procedure or trigger runs under the `sql_mode` it was created
+  with, as in MySQL, and the caller's mode comes back when it ends (after an
+  error too, and after a `SET sql_mode` in the body). The recorded mode is
+  in MySQL's spelling (upper case, MySQL's order) and is what `SHOW CREATE
+  PROCEDURE|TRIGGER`, `SHOW TRIGGERS` and `information_schema.ROUTINES` /
+  `TRIGGERS` show. One stored by ElyraSQL 1.13.34 or older has none and runs
+  under that version's default, `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`.
+  A materialized view refreshes under the mode it was created with (one
+  from 1.13.34 or older under that default); an ordinary view is checked
+  where it is read, under the reader's mode, as in MySQL.
+  `ANSI` is recorded by its name alone, where
+  MySQL records the modes it stands for too.
+- **`ONLY_FULL_GROUP_BY`** (in the default `sql_mode`, as in MySQL 8.4) is
+  enforced with MySQL's errors: 1055 (`Expression #N of SELECT list is not
+  in GROUP BY clause and contains nonaggregated column 'db.t.b' which is not
+  functionally dependent on columns in GROUP BY clause; ...`) for the select
+  list, `ORDER BY` and a window's `PARTITION BY` / `ORDER BY`; 1140 in an
+  aggregated query without `GROUP BY`; 3065 for `SELECT DISTINCT ... ORDER
+  BY` a column not selected. Allowed: grouped columns and expressions (as a
+  whole: `(a+1)*2` is refused for `GROUP BY a+1`, as in MySQL), aggregates,
+  `ANY_VALUE()`, select-list aliases, constants, and columns functionally
+  dependent on the grouped ones as MySQL finds them: a `PRIMARY KEY` or a
+  `UNIQUE` key (NOT NULL, or compared in `WHERE` / `ON`) whose columns are
+  determined; `x = y` and `x = <constant>` in `WHERE` and an inner join's
+  `ON`, and in an outer join's `ON` toward the inner side once the outer
+  columns it reads are determined; `USING` / `NATURAL`; generated columns;
+  through a view, derived table or CTE (not a set operation or recursive),
+  its keys, equalities and `GROUP BY` (a CTE's body seeing only the CTEs
+  before it); on the inner side of an outer join, a constant from inside
+  only once the join's outer columns are determined. `WITH ROLLUP` allows only the grouped
+  columns. A correlated subquery's columns of the outer query are checked.
+  The select list of an `IN` / `ANY` / `ALL` subquery without `HAVING`, the
+  `ORDER BY` of an `IN` / `EXISTS` subquery and an `EXISTS` subquery without
+  aggregates or `HAVING` are not checked, as in MySQL. A view is checked
+  where it is used (not at `CREATE VIEW`), and only a CTE that is used. The
+  checks run on every statement (`INSERT ... SELECT`, `CREATE TABLE ...
+  SELECT`, subqueries of `UPDATE` / `DELETE`, prepared statements). `SET
+  sql_mode` without the mode restores the loose behaviour. Differences: a
+  `@` variable, `NOW()` and the like are put into the statement as values
+  before the check, so `WHERE b = @v` / `WHERE b = NOW()` make `b` constant,
+  where MySQL refuses; a prepared statement is checked at `EXECUTE`, where
+  MySQL refuses it at `PREPARE`; where a
+  relation's columns cannot be known before the query runs (an
+  `information_schema` table) the query is taken.
 - **`NOW()` is frozen per statement.** `NOW()`, `CURRENT_TIMESTAMP`,
   `LOCALTIME`/`LOCALTIMESTAMP`, `CURDATE`, `CURTIME` and the `UTC_*` forms return
   one instant captured at statement start -- so two reads agree and an `INSERT`
@@ -668,15 +714,12 @@ gaps:
   where MySQL groups by the item (with or without windows); the same
   `HAVING c` without a window reads the item, where MySQL reads the
   column, and a `HAVING` without a window cannot read a grouped column the
-  select list does not have; a non-aggregated column of a query grouped
-  only by its aggregates (`SELECT id, SUM(COUNT(*)) OVER () FROM t`) is
-  NULL, where MySQL gives the first row's;
+  select list does not have;
   without `ORDER BY` the rows come in group order, where MySQL's follow the
   last window's sort; a window over the rows of a join or a derived table
   without grouping is still not supported (`unknown function`); the result
-  columns name no source table; a window over a non-aggregated column that
-  is not grouped reads one row of the group, where MySQL's default
-  `ONLY_FULL_GROUP_BY` gives 1055.
+  columns name no source table; without `ONLY_FULL_GROUP_BY`, a window over
+  a non-aggregated column that is not grouped reads one row of the group.
 - **Select-list positions** (since 1.13.34): `GROUP BY 1` groups by the
   first item (a column, an alias's expression or any other expression), as
   MySQL does; it was read as the constant 1, so the query gave one group.
@@ -702,7 +745,7 @@ gaps:
   yet: `GROUP BY` a position whose item is a
   scalar subquery is 1235, as `GROUP BY (SELECT ...)` is; a position at or
   after a `*` over a relation whose columns cannot be read before the query
-  runs is 1235; `ONLY_FULL_GROUP_BY`'s 1055 is not given.
+  runs is 1235.
 - **`--` starts a comment only before a space or a control character** (tab,
   newline, ...) or at the end (since 1.13.34), as in MySQL: `SELECT 1--1` is
   2 and `SELECT 1 -- 1` is 1. Every `--` was a comment, so `1--1` was `1`.
