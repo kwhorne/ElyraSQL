@@ -320,14 +320,12 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 let Expr::Interval(iv) = right.as_ref() else {
                     unreachable!()
                 };
-                let sign = if matches!(op, BinaryOperator::Minus) {
-                    -1
-                } else {
-                    1
-                };
                 let base = eval_row(left, schema, row)?;
                 Ok(match interval_step(iv, schema, row)? {
-                    Some((n, unit)) => apply_interval(base, sign * n, &unit)?,
+                    Some(step) if matches!(op, BinaryOperator::Minus) => {
+                        apply_interval(base, step.negated())?
+                    }
+                    Some(step) => apply_interval(base, step)?,
                     None => Value::Null,
                 })
             }
@@ -337,7 +335,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 };
                 let base = eval_row(right, schema, row)?;
                 Ok(match interval_step(iv, schema, row)? {
-                    Some((n, unit)) => apply_interval(base, n, &unit)?,
+                    Some(step) => apply_interval(base, step)?,
                     None => Value::Null,
                 })
             }
@@ -368,7 +366,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             if let Some(unit) = crate::interval::Compound::of_field(field) {
                 return Ok(crate::interval::extract(unit, &v).map_or(Value::Null, Value::Int));
             }
-            Ok(date_part(&v, &field.to_string()))
+            Ok(extract_part(&v, &field.to_string()))
         }
         Expr::MatchAgainst {
             columns,
@@ -883,33 +881,34 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             return eval_row(branch, schema, row);
         }
         "timestampdiff" if args_exprs.len() == 3 => {
-            let unit = unit_name(args_exprs[0]);
+            let unit = timestamp_unit(args_exprs[0])?;
             let a = eval_row(args_exprs[1], schema, row)?;
             let b = eval_row(args_exprs[2], schema, row)?;
-            return Ok(timestampdiff(&unit, &a, &b));
+            return Ok(timestampdiff(unit, &a, &b));
         }
+        // `TIMESTAMPADD(unit, n, d)` is `d + INTERVAL n unit`, and
+        // `ADDDATE(d, n)` is `d + INTERVAL n DAY`: the value is read as an
+        // interval's, so `1.5` is two days and a NULL is NULL.
         "timestampadd" if args_exprs.len() == 3 => {
-            let unit = unit_name(args_exprs[0]);
-            let n = eval_row(args_exprs[1], schema, row)?
-                .as_mysql_f64()
-                .unwrap_or(0.0) as i64;
+            let unit = timestamp_unit(args_exprs[0])?;
+            let n = eval_row(args_exprs[1], schema, row)?;
             let base = eval_row(args_exprs[2], schema, row)?;
-            return apply_interval(base, i128::from(n), &unit);
+            return Ok(match crate::interval::single_step(unit, &n)? {
+                Some(step) => apply_interval(base, step)?,
+                None => Value::Null,
+            });
         }
         "date_add" | "adddate" | "date_sub" | "subdate" if args_exprs.len() == 2 => {
             let base = eval_row(args_exprs[0], schema, row)?;
             let sub = matches!(name.as_str(), "date_sub" | "subdate");
-            if let Expr::Interval(iv) = args_exprs[1] {
-                return Ok(match interval_step(iv, schema, row)? {
-                    Some((n, unit)) => apply_interval(base, if sub { -n } else { n }, &unit)?,
-                    None => Value::Null,
-                });
-            }
-            let n = eval_row(args_exprs[1], schema, row)?
-                .as_mysql_f64()
-                .unwrap_or(0.0) as i64;
-            let n = i128::from(n);
-            return apply_interval(base, if sub { -n } else { n }, "DAY");
+            let step = match args_exprs[1] {
+                Expr::Interval(iv) => interval_step(iv, schema, row)?,
+                days => crate::interval::single_step("DAY", &eval_row(days, schema, row)?)?,
+            };
+            return Ok(match step {
+                Some(step) => apply_interval(base, if sub { step.negated() } else { step })?,
+                None => Value::Null,
+            });
         }
         _ => {}
     }
@@ -1644,8 +1643,8 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         "last_insert_id" | "row_count" | "found_rows" => Value::Int(0),
         "current_role" => Value::Text("NONE".into()),
         // ---- date parts / arithmetic ----
-        "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "quarter"
-        | "dayofweek" | "dayofyear" | "weekday" => date_part(&a[0], name),
+        "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond"
+        | "quarter" | "dayofweek" | "dayofyear" | "weekday" => date_part(&a[0], name),
         "date" => match to_micros(&a[0]) {
             Some(m) => Value::Date(m.div_euclid(86_400_000_000) as i32),
             None => Value::Null,
@@ -1684,14 +1683,14 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         },
         "week" => match to_micros(&a[0]) {
             Some(m) => {
-                let mode = nnum(a, 1).unwrap_or(0.0) as i64;
+                let mode = week_mode(nnum(a, 1).unwrap_or(0.0) as i64);
                 Value::Int(calc_week(m.div_euclid(86_400_000_000), mode).1)
             }
             None => Value::Null,
         },
         "yearweek" => match to_micros(&a[0]) {
             Some(m) => {
-                let mode = (nnum(a, 1).unwrap_or(0.0) as i64) | 2;
+                let mode = week_mode(nnum(a, 1).unwrap_or(0.0) as i64) | 2;
                 let (y, w) = calc_week(m.div_euclid(86_400_000_000), mode);
                 Value::Int(y * 100 + w)
             }
@@ -1776,9 +1775,25 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             Some(x) => Value::Int((x as i64 as u64).count_ones() as i64),
             None => Value::Null,
         },
-        // TO_DAYS: day number since year 0 (MySQL: TO_DAYS('1970-01-01') = 719528).
+        // TO_DAYS: MySQL's day number (TO_DAYS('1970-01-01') = 719528), which
+        // counts year 0 as a common year: TO_DAYS('0000-01-01') is 1.
         "to_days" => match to_micros(&a[0]) {
-            Some(m) => Value::Int(m.div_euclid(86_400_000_000) + 719_528),
+            Some(m) => {
+                let (y, mo, d) =
+                    elyra_core::datetime::civil_from_days(m.div_euclid(86_400_000_000));
+                Value::Int(mysql_day_number(y, mo, d))
+            }
+            None => Value::Null,
+        },
+        // TO_SECONDS: seconds since 0000-01-01 00:00:00, in MySQL's day
+        // numbers (TO_SECONDS('0000-01-01') is 86400).
+        "to_seconds" => match to_micros(&a[0]) {
+            Some(m) => {
+                let (y, mo, d) =
+                    elyra_core::datetime::civil_from_days(m.div_euclid(86_400_000_000));
+                let seconds = m.rem_euclid(86_400_000_000) / 1_000_000;
+                Value::Int(mysql_day_number(y, mo, d) * 86_400 + seconds)
+            }
             None => Value::Null,
         },
         "from_days" => from_days(&a[0])?,
@@ -2325,6 +2340,8 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         | "space"
         | "bit_count"
         | "to_days"
+        | "to_seconds"
+        | "microsecond"
         | "from_days"
         | "ascii"
         | "ord"
@@ -2874,15 +2891,229 @@ pub(crate) fn cast_fractional_digits(expr: &Expr) -> Option<u8> {
     fractional_digits_with(expr, &|_| None)
 }
 
+/// A column's definition by the expression naming it, for the typing of an
+/// expression's result before it runs; `None` where it is not known.
+pub(crate) type ColumnOf<'a> = &'a dyn Fn(&Expr) -> Option<elyra_core::ColumnDef>;
+
+/// A date, datetime or time type, for an interval's result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Temporal {
+    Date,
+    DateTime,
+    Time,
+}
+
+/// The fractional digits an interval adds to its result: a fixed number
+/// (six for a microsecond unit, none for most), or for `SECOND` those of its
+/// value.
+enum IntervalDigits<'a> {
+    Fixed(u8),
+    Of(&'a Expr),
+}
+
+/// `d + INTERVAL v unit`, `DATE_ADD(d, INTERVAL v unit)`, `ADDDATE(d, n)`,
+/// `TIMESTAMPADD(unit, v, d)` and the like: the operand moved, the kind of
+/// the unit and the digits it adds. `None` for any other expression.
+fn interval_call(expr: &Expr) -> Option<(&Expr, crate::interval::UnitKind, IntervalDigits<'_>)> {
+    use crate::interval::{single_unit, Compound};
+    fn unit_of<'a>(
+        unit: Option<&sqlparser::ast::DateTimeField>,
+        value: &'a Expr,
+    ) -> Option<(crate::interval::UnitKind, IntervalDigits<'a>)> {
+        if let Some(compound) = unit.and_then(Compound::of_field) {
+            let digits = if compound.has_microseconds() { 6 } else { 0 };
+            return Some((compound.kind(), IntervalDigits::Fixed(digits)));
+        }
+        let name = unit.map_or_else(|| "DAY".to_string(), |u| u.to_string());
+        single(&name, value)
+    }
+    fn single<'a>(
+        name: &str,
+        value: &'a Expr,
+    ) -> Option<(crate::interval::UnitKind, IntervalDigits<'a>)> {
+        let (unit, kind) = single_unit(name)?;
+        Some((
+            kind,
+            match unit {
+                "MICROSECOND" => IntervalDigits::Fixed(6),
+                "SECOND" => IntervalDigits::Of(value),
+                _ => IntervalDigits::Fixed(0),
+            },
+        ))
+    }
+    match expr {
+        Expr::Nested(e) => interval_call(e),
+        Expr::BinaryOp { left, op, right }
+            if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) =>
+        {
+            let (base, iv) = match (left.as_ref(), right.as_ref()) {
+                (base, Expr::Interval(iv)) => (base, iv),
+                (Expr::Interval(iv), base) if matches!(op, BinaryOperator::Plus) => (base, iv),
+                _ => return None,
+            };
+            let (kind, digits) = unit_of(iv.leading_field.as_ref(), &iv.value)?;
+            Some((base, kind, digits))
+        }
+        Expr::Function(f) if f.name.0.len() == 1 => {
+            let name = f.name.0[0].value.to_ascii_lowercase();
+            let args = function_arg_exprs(f).ok()?;
+            match (name.as_str(), args.as_slice()) {
+                ("date_add" | "adddate" | "date_sub" | "subdate", [base, Expr::Interval(iv)]) => {
+                    let (kind, digits) = unit_of(iv.leading_field.as_ref(), &iv.value)?;
+                    Some((*base, kind, digits))
+                }
+                ("adddate" | "subdate", [base, _]) => Some((
+                    *base,
+                    crate::interval::UnitKind::Date,
+                    IntervalDigits::Fixed(0),
+                )),
+                ("timestampadd", [unit, value, base]) => {
+                    let (kind, digits) = single(timestamp_unit(unit).ok()?, value)?;
+                    Some((*base, kind, digits))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The type and fractional digits of an interval's result, as MySQL's
+/// `Item_date_add_interval::resolve_type` gives them: a DATETIME has the
+/// most digits of its operand and the interval, a DATE stays a DATE for a
+/// date unit, and a TIME stays a TIME for a time unit; any other unit makes
+/// either a DATETIME. `None` when the expression is no interval, or its
+/// operand is not typed as a date or time (text, which MySQL types as text),
+/// and digits `None` when the interval's are not known.
+fn interval_result(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, Option<u8>)> {
+    use crate::interval::UnitKind;
+    let (base, kind, digits) = interval_call(expr)?;
+    let (base, precision) = static_temporal(base, column)?;
+    let digits = match digits {
+        IntervalDigits::Fixed(n) => Some(n),
+        IntervalDigits::Of(value) => value_decimals(value, column).map(|n| n.min(6)),
+    };
+    let widened = digits.map(|n| n.max(precision));
+    Some(match base {
+        Temporal::Date if kind == UnitKind::Date => (Temporal::Date, Some(0)),
+        Temporal::Date => (Temporal::DateTime, digits),
+        Temporal::Time if kind == UnitKind::Time => (Temporal::Time, widened),
+        Temporal::Time | Temporal::DateTime => (Temporal::DateTime, widened),
+    })
+}
+
+/// The temporal type and digits `expr` has before it runs, where they are
+/// known: a typed literal or cast, a DATE, DATETIME or TIME column, an
+/// interval's result, or `TIMESTAMP()` / `ADDTIME()` of such.
+fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> {
+    use elyra_core::ColumnType as T;
+    use sqlparser::ast::DataType as D;
+    match expr {
+        Expr::Nested(e) => static_temporal(e, column),
+        Expr::Cast { data_type, .. } => match data_type {
+            D::Date => Some((Temporal::Date, 0)),
+            D::Datetime(_) | D::Timestamp(..) => {
+                Some((Temporal::DateTime, fractional_digits_of(data_type)?))
+            }
+            D::Time(..) => Some((Temporal::Time, fractional_digits_of(data_type)?)),
+            _ => None,
+        },
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let c = column(expr)?;
+            let digits = c.result_metadata.fractional_digits.unwrap_or(0);
+            match c.ty {
+                T::Date if !c.result_metadata.hybrid => Some((Temporal::Date, 0)),
+                T::DateTime if !c.result_metadata.hybrid => Some((Temporal::DateTime, digits)),
+                T::Time if !c.result_metadata.hybrid => Some((Temporal::Time, digits)),
+                _ => None,
+            }
+        }
+        // An interval is typed once per level: a chain of them over an
+        // operand with no type (`'2024-01-01' + INTERVAL 1 DAY + ...`) was
+        // typed again by `time_arith_type`'s own look at the interval, twice
+        // per level, so 30 levels took minutes.
+        _ if interval_call(expr).is_some() => {
+            let (ty, digits) = interval_result(expr, column)?;
+            Some((ty, digits?))
+        }
+        // `TIMESTAMP()` / `ADDTIME()` of values typed by themselves; over
+        // other expressions the type is left to the value, for the same
+        // reason.
+        Expr::Function(f)
+            if function_arg_exprs(f).is_ok_and(|args| args.iter().all(|a| plain_operand(a))) =>
+        {
+            let ty = match time_arith_type(expr, column)? {
+                T::DateTime => Temporal::DateTime,
+                T::Time => Temporal::Time,
+                _ => return None,
+            };
+            Some((ty, fractional_digits_with(expr, column)?))
+        }
+        _ => None,
+    }
+}
+
+/// A literal, a column or a cast of one: an operand whose type is known
+/// without typing another expression.
+fn plain_operand(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } | Expr::Cast { expr: e, .. } => {
+            plain_operand(e)
+        }
+        _ => false,
+    }
+}
+
+/// The decimals MySQL gives an interval's value, which a `SECOND` interval
+/// gives its result: a number's as written (6 for one with an exponent, a
+/// DOUBLE), 6 for a string, a column's own, and those of simple arithmetic
+/// (`3/2` has four). `None` where they are not known.
+fn value_decimals(expr: &Expr, column: ColumnOf<'_>) -> Option<u8> {
+    use sqlparser::ast::Value as V;
+    match expr {
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => value_decimals(e, column),
+        Expr::Value(V::Number(n, _)) => Some(if n.contains(['e', 'E']) {
+            6
+        } else {
+            n.split_once('.')
+                .map_or(0, |(_, fraction)| fraction.len().min(6) as u8)
+        }),
+        Expr::Value(V::SingleQuotedString(_) | V::DoubleQuotedString(_)) => Some(6),
+        Expr::Value(V::Null | V::Boolean(_)) => Some(0),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            column(expr).map(|c| column_precision(&c))
+        }
+        Expr::Cast { data_type, .. } => fractional_digits_of(data_type).or(match data_type {
+            sqlparser::ast::DataType::Date => Some(0),
+            _ => None,
+        }),
+        Expr::BinaryOp { left, op, right } => {
+            let (l, r) = (
+                value_decimals(left, column)?,
+                value_decimals(right, column)?,
+            );
+            match op {
+                BinaryOperator::Plus | BinaryOperator::Minus => Some(l.max(r)),
+                BinaryOperator::Multiply => Some((l + r).min(6)),
+                // `div_precision_increment`, 4.
+                BinaryOperator::Divide => Some((l + 4).min(6)),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// [`cast_fractional_digits`], and the digits of `TIMESTAMP()`, `ADDTIME()`,
 /// `SUBTIME()` and `TIMEDIFF()`: the most their arguments have, as MySQL
 /// types them.
 /// `column` gives a column's digits as such an argument (see
 /// [`column_precision`]), `None` where it is not known.
-pub(crate) fn fractional_digits_with(
-    expr: &Expr,
-    column: &dyn Fn(&Expr) -> Option<u8>,
-) -> Option<u8> {
+pub(crate) fn fractional_digits_with(expr: &Expr, column: ColumnOf<'_>) -> Option<u8> {
+    if let Some((ty, digits)) = interval_result(expr, column) {
+        return digits.filter(|_| ty != Temporal::Date);
+    }
     match expr {
         Expr::Nested(e) => fractional_digits_with(e, column),
         Expr::Cast { data_type, .. } => fractional_digits_of(data_type),
@@ -2917,11 +3148,15 @@ pub(crate) fn fractional_digits_with(
 /// by (all NULL): TIMESTAMP is a DATETIME, TIMEDIFF a TIME, and ADDTIME of a
 /// TIME a TIME and of a DATE or DATETIME a DATETIME. `column` gives a
 /// column's type.
-pub(crate) fn time_arith_type(
-    expr: &Expr,
-    column: &dyn Fn(&Expr) -> Option<elyra_core::ColumnType>,
-) -> Option<elyra_core::ColumnType> {
+pub(crate) fn time_arith_type(expr: &Expr, column: ColumnOf<'_>) -> Option<elyra_core::ColumnType> {
     use elyra_core::ColumnType as T;
+    if let Some((ty, _)) = interval_result(expr, column) {
+        return Some(match ty {
+            Temporal::Date => T::Date,
+            Temporal::DateTime => T::DateTime,
+            Temporal::Time => T::Time,
+        });
+    }
     let Expr::Function(f) = expr else {
         return match expr {
             Expr::Nested(e) => time_arith_type(e, column),
@@ -2946,7 +3181,7 @@ pub(crate) fn time_arith_type(
             sqlparser::ast::DataType::Time(..) => T::Time,
             _ => return None,
         },
-        e => match time_arith_type(e, column).or_else(|| column(e))? {
+        e => match time_arith_type(e, column).or_else(|| column(e).map(|c| c.ty))? {
             T::Date | T::DateTime => T::DateTime,
             T::Time => T::Time,
             _ => return None,
@@ -2971,7 +3206,7 @@ pub(crate) fn column_precision(column: &elyra_core::ColumnDef) -> u8 {
 /// MySQL's `datetime_precision()` (or `time_precision()` when `time`) of an
 /// argument: a constant's digits as written -- 6 for text that is not a
 /// date or time -- a number's decimals, and a typed value's own.
-fn argument_precision(expr: &Expr, column: &dyn Fn(&Expr) -> Option<u8>, time: bool) -> Option<u8> {
+fn argument_precision(expr: &Expr, column: ColumnOf<'_>, time: bool) -> Option<u8> {
     use elyra_core::datetime as dt;
     use sqlparser::ast::Value as V;
     match expr {
@@ -2996,7 +3231,9 @@ fn argument_precision(expr: &Expr, column: &dyn Fn(&Expr) -> Option<u8>, time: b
             sqlparser::ast::DataType::Date => Some(0),
             _ => None,
         }),
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column(expr),
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            column(expr).map(|c| column_precision(&c))
+        }
         _ => fractional_digits_with(expr, column),
     }
 }
@@ -3153,7 +3390,7 @@ fn add_time_value(a: &Value, b: &Value, sign: i64, datetime: bool) -> AddTime {
     let typed = datetime || matches!(a, Value::Date(_) | Value::DateTime(_));
     let first = if typed {
         match a {
-            Value::Time(t) => First::DateTime(now_micros().div_euclid(DAY) * DAY + t),
+            Value::Time(t) => First::DateTime(today_micros() + t),
             _ => match a.read_datetime() {
                 Some(r) => First::DateTime(r.micros),
                 None => return AddTime::Value(Value::Null),
@@ -3266,9 +3503,11 @@ fn add_time_value(a: &Value, b: &Value, sign: i64, datetime: bool) -> AddTime {
 /// Text and numbers are read as MySQL reads a date function's argument:
 /// `'20240115'`, `'2024/01/15'` and `20240115` are 2024-01-15. Only
 /// `YYYY-MM-DD[ HH:MM:SS]` used to be, and the rest gave NULL.
+/// `v` as a DATETIME in microseconds, as MySQL's `get_date` reads it: a
+/// TIME is today at that time (`DATE(TIME '30:00:00')` is tomorrow).
 fn to_micros(v: &Value) -> Option<i64> {
     match v {
-        Value::Time(t) => Some(*t),
+        Value::Time(t) => Some(today_micros() + t),
         Value::Null => None,
         _ => v.read_datetime().map(|r| r.micros),
     }
@@ -3289,17 +3528,45 @@ fn parts(v: &Value) -> Option<(i64, u32, u32, u32, u32, u32)> {
     ))
 }
 
+/// `EXTRACT(unit FROM v)` for a single unit. As [`date_part`], but a
+/// negative TIME gives its time fields negative (`EXTRACT(MINUTE FROM TIME
+/// '-10:05:07')` is -5, where `MINUTE()` is 5), and `WEEK` is `WEEK(v)`.
+fn extract_part(v: &Value, unit: &str) -> Value {
+    let unit = unit.to_ascii_lowercase();
+    match unit.as_str() {
+        "hour" | "minute" | "second" | "microsecond" => {
+            match (date_part(v, &unit), v.read_time()) {
+                (Value::Int(n), Some(t)) if t.micros < 0 => Value::Int(-n),
+                (part, _) => part,
+            }
+        }
+        "week" => match to_micros(v) {
+            Some(m) => Value::Int(calc_week(m.div_euclid(86_400_000_000), week_mode(0)).1),
+            None => Value::Null,
+        },
+        _ => date_part(v, &unit),
+    }
+}
+
 fn date_part(v: &Value, unit: &str) -> Value {
-    // HOUR, MINUTE and SECOND read their argument as a TIME, as in MySQL:
-    // `HOUR('103000')` is 10, and `HOUR('100:00:00')` is 100.
-    if let Some(of) = ["hour", "minute", "second"]
+    // HOUR, MINUTE, SECOND and MICROSECOND read their argument as a TIME, as
+    // in MySQL: `HOUR('103000')` is 10, and `HOUR('100:00:00')` is 100.
+    if let Some(of) = ["hour", "minute", "second", "microsecond"]
         .iter()
         .position(|u| unit.eq_ignore_ascii_case(u))
     {
         return match v.read_time() {
             Some(t) => {
-                let seconds = t.micros.unsigned_abs() / 1_000_000;
-                Value::Int([seconds / 3600, seconds / 60 % 60, seconds % 60][of] as i64)
+                let micros = t.micros.unsigned_abs();
+                let seconds = micros / 1_000_000;
+                Value::Int(
+                    [
+                        seconds / 3600,
+                        seconds / 60 % 60,
+                        seconds % 60,
+                        micros % 1_000_000,
+                    ][of] as i64,
+                )
             }
             None => Value::Null,
         };
@@ -3511,6 +3778,26 @@ fn add_months(micros: i64, months: i128) -> i128 {
         + i128::from(day_micros)
 }
 
+/// The unit of `TIMESTAMPADD(unit, ...)` / `TIMESTAMPDIFF(unit, ...)`: a
+/// single unit, also with the `SQL_TSI_` prefix MySQL takes (`SQL_TSI_DAY`;
+/// not for `MICROSECOND`). Anything else is MySQL's syntax error, 1064; it
+/// was NULL.
+pub(crate) fn timestamp_unit(e: &Expr) -> Result<&'static str> {
+    let name = unit_name(e);
+    let bare = match name.strip_prefix("SQL_TSI_") {
+        Some(unit) if unit != "MICROSECOND" => unit,
+        Some(_) => "",
+        None => &name,
+    };
+    match (e, crate::interval::single_unit(bare)) {
+        (Expr::Identifier(_) | Expr::Interval(_), Some((unit, _))) => Ok(unit),
+        _ => Err(Error::Parse(format!(
+            "You have an error in your SQL syntax; check the manual that corresponds to \
+             your MySQL server version for the right syntax to use near '{e}'"
+        ))),
+    }
+}
+
 fn unit_name(e: &Expr) -> String {
     match e {
         Expr::Identifier(id) => id.value.clone(),
@@ -3584,6 +3871,18 @@ fn days_in_year(y: i64) -> i64 {
 /// Weekday of `days` (since epoch): 0-based, Monday-first unless `sunday_first`.
 fn calc_weekday(days: i64, sunday_first: bool) -> i64 {
     (days + 3 + if sunday_first { 1 } else { 0 }).rem_euclid(7)
+}
+
+/// MySQL's `week_mode`: the [`calc_week`] bits of `WEEK(d, mode)`'s mode.
+/// A mode whose weeks start on Sunday (an even one) has the first-weekday
+/// bit flipped, so `WEEK('2024-01-01')` (mode 0) is 0, not 1.
+fn week_mode(mode: i64) -> i64 {
+    let mode = mode & 7;
+    if mode & 1 == 0 {
+        mode ^ 4
+    } else {
+        mode
+    }
 }
 
 /// MySQL `calc_week`: returns `(year, week)` for the given mode bits.
@@ -3761,39 +4060,42 @@ fn parse_with_format(s: &str, fmt: &str) -> Option<(i64, bool)> {
     Some((micros, has_time))
 }
 
-/// The step `iv` moves a date by, as [`apply_interval`] takes it: an amount
-/// and its unit, or `None` when the result is NULL. A compound unit
-/// (`'1:30' MINUTE_SECOND`) is read as MySQL reads one (see
-/// [`crate::interval::amount`]) and given in months or microseconds.
+/// The step `iv` moves a value by, or `None` when the result is NULL. A
+/// compound unit (`'1:30' MINUTE_SECOND`) is read as MySQL reads one (see
+/// [`crate::interval::amount`]), a single one as `get_interval_value` reads
+/// it (see [`crate::interval::single_step`]).
 fn interval_step(
     iv: &sqlparser::ast::Interval,
     schema: &Schema,
     row: &[Value],
-) -> Result<Option<(i128, String)>> {
-    use crate::interval::{Amount, Compound};
+) -> Result<Option<crate::interval::Step>> {
+    use crate::interval::Compound;
     let value = eval_row(&iv.value, schema, row)?;
     if let Some(unit) = iv.leading_field.as_ref().and_then(Compound::of_field) {
-        return Ok(
-            crate::interval::amount(unit, &value).map(|amount| match amount {
-                Amount::Months(n) => (n, "MONTH".to_string()),
-                Amount::Micros(n) => (n, "MICROSECOND".to_string()),
-            }),
-        );
+        return unit.step(&value);
     }
-    // `INTERVAL NULL DAY` moves a date to NULL, as any NULL operand does.
-    if value.is_null() {
-        return Ok(None);
-    }
-    let n = value.as_mysql_f64().unwrap_or(0.0) as i64;
     let unit = iv
         .leading_field
         .as_ref()
-        .map(|u| u.to_string().to_ascii_uppercase())
+        .map(|u| u.to_string())
         .unwrap_or_else(|| "DAY".into());
-    Ok(Some((i128::from(n), unit)))
+    crate::interval::single_step(&unit, &value)
 }
 
-/// Add/subtract an interval to a date/datetime value.
+/// The start of today in microseconds: the date a TIME is on when MySQL
+/// reads it as a DATETIME. It is the statement's date in the session time
+/// zone, as `CURDATE()` gives it (see [`crate::diag::Diagnostics::set_today`]);
+/// outside a statement, today's date in UTC.
+pub(crate) fn today_micros() -> i64 {
+    crate::diag::today().unwrap_or_else(|| now_micros().div_euclid(86_400_000_000) * 86_400_000_000)
+}
+
+/// Add an interval's step to a date, datetime or time value.
+///
+/// A TIME moved by a time unit (`HOUR` ... `MICROSECOND`, `HOUR_MINUTE`, ...)
+/// is a TIME, NULL past ±838:59:59 with warning 1441 (`time field
+/// overflow`); by any other unit it is a DATETIME, today at that time, as in
+/// MySQL. A DATE stays a DATE for a date unit and is a DATETIME otherwise.
 ///
 /// `n` is an `i128` and the sum is worked in `i128`: an interval as large as
 /// `i64` overflowed the multiplication (`INTERVAL 9223372036854775807 SECOND`)
@@ -3801,14 +4103,31 @@ fn interval_step(
 /// result outside years 0000-9999 is NULL, as in MySQL, with warning 1441
 /// ("Datetime function: datetime field overflow") -- or that error in a
 /// strict INSERT or UPDATE; it was a date like `10000-01-01`.
-fn apply_interval(base: Value, n: i128, unit: &str) -> Result<Value> {
+fn apply_interval(base: Value, step: crate::interval::Step) -> Result<Value> {
+    use crate::interval::UnitKind;
     let overflow = || -> Result<Value> {
         crate::diag::warn_or_fail(1441, || "Datetime function: datetime field overflow".into())?;
         Ok(Value::Null)
     };
+    let (n, unit) = (step.n, step.unit);
     let (micros, was_date) = match &base {
         Value::Date(d) => (*d as i64 * 86_400_000_000, true),
         Value::DateTime(m) => (*m, false),
+        Value::Time(t) if step.kind == UnitKind::Time => {
+            let total = step.micros().map(|step| i128::from(*t) + step);
+            return match total {
+                Some(total) if total.abs() <= i128::from(elyra_core::datetime::TIME_MAX_MICROS) => {
+                    Ok(Value::Time(total as i64))
+                }
+                _ => {
+                    crate::diag::warn_or_fail(1441, || {
+                        "Datetime function: time field overflow".into()
+                    })?;
+                    Ok(Value::Null)
+                }
+            };
+        }
+        Value::Time(t) => (today_micros() + t, false),
         Value::Null => return Ok(Value::Null),
         // A string operand behaves as a DATE when it has no time part and as a
         // DATETIME when it does (MySQL infers the result type this way, so
@@ -3819,17 +4138,8 @@ fn apply_interval(base: Value, n: i128, unit: &str) -> Result<Value> {
         },
     };
     const DAY: i128 = 86_400_000_000;
-    let time_unit = matches!(unit, "HOUR" | "MINUTE" | "SECOND" | "MICROSECOND");
-    let step = match unit {
-        "MICROSECOND" => Some(n),
-        "SECOND" => Some(n * 1_000_000),
-        "MINUTE" => Some(n * 60_000_000),
-        "HOUR" => Some(n * 3_600_000_000),
-        "DAY" => Some(n * DAY),
-        "WEEK" => Some(n * 7 * DAY),
-        _ => None,
-    };
-    if let Some(step) = step {
+    let time_unit = step.kind != UnitKind::Date;
+    if let Some(step) = step.micros() {
         // Counted in MySQL's day numbers, as MySQL counts it: a result
         // before day 0 overflows, and one in year 0 is `0000-00-00`, its
         // time kept.
@@ -3978,7 +4288,7 @@ fn gen_uuid() -> String {
     )
 }
 
-fn function_arg_exprs(f: &sqlparser::ast::Function) -> Result<Vec<&Expr>> {
+pub(crate) fn function_arg_exprs(f: &sqlparser::ast::Function) -> Result<Vec<&Expr>> {
     use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
     let list = match &f.args {
         FunctionArguments::List(list) => list,

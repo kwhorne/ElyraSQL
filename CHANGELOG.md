@@ -90,6 +90,81 @@ All notable changes to ElyraSQL are documented here. The format is based on
   These were 1105 with ElyraSQL's own text. The host is the client's, as
   `USER()` gives it (`127.0.0.1` where MySQL resolves `localhost`). A read-only
   node, and a session with no account (the MCP server's), keep the old text.
+- A TIME plus or minus an interval (`TIME '10:00' + INTERVAL 1 HOUR`,
+  `DATE_ADD(t, INTERVAL 90 MINUTE)`, `TIMESTAMPADD(HOUR, 1, t)`) was NULL. A
+  time unit now gives a TIME (NULL with warning 1441 past ±838:59:59), and a
+  date unit a DATETIME on today's date, as in MySQL.
+- A single-unit interval value with a fraction is read as MySQL reads it:
+  `INTERVAL 1.5 DAY` is two days (it was one), a DOUBLE rounds to the
+  nearest even, and `INTERVAL 1.5 SECOND` / `'1.6' SECOND` keep their
+  fraction (it was dropped). The same holds for `ADDDATE(d, n)` and
+  `TIMESTAMPADD`; `TIMESTAMPADD(DAY, NULL, d)` and `ADDDATE(d, NULL)` are
+  NULL (they returned `d`). Text that is not a whole number warns 1292, and a
+  value MySQL cannot take (`'9223372036854775808' DAY`, `'1:2:3'
+  MINUTE_SECOND`) is NULL with warning 1441.
+- An interval's result has MySQL's type and fractional digits, and is sent
+  with exactly those digits: `DATE '2024-01-01' + INTERVAL 1000000
+  MICROSECOND` is `2024-01-01 00:00:01.000000` (a fraction was sent only
+  when not zero, always with six digits), `dt + INTERVAL 1.5 SECOND` has one
+  digit, and a column of NULLs keeps its TIME, DATE or DATETIME type.
+- A TIME read as a date (`EXTRACT(YEAR_MONTH FROM t)`, `YEAR(t)`, `DATE(t)`,
+  `TO_DAYS(t)`, `DATE_FORMAT(t, ...)`, `TIMESTAMPDIFF(DAY, t, dt)`) is today
+  at that time; it was 1970-01-01. "Today" is CURDATE()'s date: the
+  statement's, in the session time zone. A TIME compared with or combined
+  with a DATETIME was on UTC's date, read from the clock at each use, so
+  `SET time_zone = '+10:00'` put it on another day than `CURDATE()`.
+- `EXTRACT(MICROSECOND ...)` and `EXTRACT(WEEK ...)` were NULL; `EXTRACT`
+  of a negative TIME's hour, minute, second or microsecond is negative.
+  `MICROSECOND()` and `TO_SECONDS()` were unknown functions.
+- `WEEK(d)` and `WEEK(d, mode)` with an even mode, and `YEARWEEK(d)`, were
+  one week off where the year starts late in the week (`WEEK('2024-01-01')`
+  is 0, not 1).
+- `TO_DAYS` of a date in January or February of year 0 was one less than
+  MySQL's.
+- `TIMESTAMPADD` and `TIMESTAMPDIFF` over a table failed with 1054
+  (`unknown column: SECOND`). MySQL's `SQL_TSI_DAY`-style unit names work,
+  and any other unit is 1064; it was NULL.
+- A text query planned once for its shape named a column holding a temporal
+  literal with its placeholders: `SELECT DATE '2024-01-01' + INTERVAL 1 DAY`
+  was named `DATE '2024-01-01' + INTERVAL ?1 DAY`. A prepared statement's
+  names show `?`, as in MySQL, and an alias the query wrote keeps its text
+  (`` SELECT 7 AS `x ?1` `` is named `x ?1`).
+- **A `TEXT` holds 65,535 bytes**, as in MySQL. A longer value is 1406 in
+  strict mode and cut at a character boundary with warning 1265 outside it
+  or with `IGNORE`; trailing spaces are cut with note 1265 in any mode. It
+  was stored whole. A `text` column of a table created before this release
+  is left unlimited, as ElyraSQL declared spatial columns, ENUM/SET (before
+  1.13.34) and some `CREATE TABLE ... SELECT` columns `text` too, and a
+  geometry's WKT can be longer: those tables keep working as they did. A
+  TEXT added to such a table, or one a column is modified to, has the
+  limit. A table without stored declarations (from before ElyraSQL stored
+  them, or from `CREATE TABLE ... SELECT` before this release) has no
+  length limits at all, as before: `ALTER ... MODIFY c TEXT` there neither
+  cuts nor refuses its rows. `SHOW CREATE TABLE` shows such an unlimited
+  `text` as `LONGTEXT`, so a dump restores its long rows; `SHOW COLUMNS`
+  and `information_schema` still say `text`.
+- **`TEXT(n)` is accepted** and is the smallest TEXT type that holds `n`
+  characters, four bytes each in utf8mb4 (one with `CHARACTER SET latin1`):
+  `TEXT(63)` is a `TINYTEXT`, `TEXT(64)` a `TEXT`, `TEXT(16384)` a
+  `MEDIUMTEXT`, as in MySQL. It was a syntax error.
+- **Spatial columns are declared as MySQL declares them**: `SHOW COLUMNS`,
+  `information_schema.columns` and `SHOW CREATE TABLE` say `point`,
+  `geometry`, `polygon`, `linestring`, `multipoint`, `multilinestring`,
+  `multipolygon` and `geomcollection`, with NULL length, octet length,
+  character set and collation. They said `text`, with a length of 65,535.
+  `GEOMCOLLECTION` is accepted as the name of `GEOMETRYCOLLECTION`; it was
+  1235.
+- **`CREATE TABLE ... SELECT` keeps the declarations of the columns it
+  copies**: a column taken as it is from a table (named, or through `*`,
+  joins too) is declared as that column is -- `varchar(5)`, `longtext`,
+  `int`, `datetime(3)`, `point`, `enum('x','yy')` -- and holds what it
+  holds, as in MySQL. Every such column was `text`, `bigint`, `datetime`
+  or `blob`, with no limit. An expression, and a column of a view, a
+  derived table or a `UNION`, is declared by its storage type, as before.
+  The rows are copied as they are: a value an earlier release stored past
+  its column's declaration is not cut or refused. A DATETIME of a table
+  without declarations leaves the copy without declarations, so its
+  fraction is kept.
 
 ## [1.13.34] - 2026-12-20
 

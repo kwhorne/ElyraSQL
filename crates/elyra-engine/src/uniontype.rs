@@ -223,9 +223,7 @@ fn convert(v: Value, ty: &ColumnType) -> Value {
         }
         (T::DateTime, Value::Date(days)) => Value::DateTime(i64::from(days) * MICROS_PER_DAY),
         // A TIME is today at that time, as MySQL makes it a DATETIME.
-        (T::DateTime, Value::Time(t)) => Value::DateTime(
-            crate::predicate::now_micros().div_euclid(MICROS_PER_DAY) * MICROS_PER_DAY + t,
-        ),
+        (T::DateTime, Value::Time(t)) => Value::DateTime(crate::predicate::today_micros() + t),
         (T::Text, Value::Text(s)) => Value::Text(s),
         (T::Text, Value::Json(s)) => Value::Text(s),
         (T::Text, v) => match v.to_wire_string() {

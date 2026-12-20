@@ -405,6 +405,13 @@ fn name_items(body: &mut SetExpr) {
                 if let SelectItem::UnnamedExpr(expr) = item {
                     if has_literal(expr) {
                         let name = expr.to_string();
+                        if name.contains('?') {
+                            RECORDED.with(|r| {
+                                if let Some(names) = r.borrow_mut().as_mut() {
+                                    names.push(name.clone());
+                                }
+                            });
+                        }
                         let expr = std::mem::replace(expr, Expr::Value(SqlValue::Null));
                         *item = SelectItem::ExprWithAlias {
                             expr,
@@ -420,6 +427,120 @@ fn name_items(body: &mut SetExpr) {
         }
         _ => {}
     }
+}
+
+/// Put the values of a planned statement into the names [`name_items`] gave
+/// its select items. A statement planned from a shape (`SELECT DATE
+/// '2024-01-01' + INTERVAL ?1 DAY`, see `plancache`) was named with its
+/// placeholders, so the column was `DATE '2024-01-01' + INTERVAL ?1 DAY`;
+/// `value(k)` is the text that `?k` stands for: the value as the query wrote
+/// it, or `?` for a prepared statement's parameter, as MySQL names it. A
+/// `?k` in a quoted part of the name, or after a letter or digit, is left.
+/// Only the names `generated` lists are bound -- those [`name_items`] gave
+/// while the plan was parsed (see [`recording_item_names`]) -- so an alias
+/// the query wrote (`` AS `x ?1` ``) keeps its text.
+pub(crate) fn bind_item_names(
+    statements: &mut [Statement],
+    generated: &[String],
+    value: &dyn Fn(usize) -> Option<String>,
+) {
+    struct Bind<'a> {
+        generated: &'a [String],
+        value: &'a dyn Fn(usize) -> Option<String>,
+    }
+    impl VisitorMut for Bind<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            self.body(&mut query.body);
+            ControlFlow::Continue(())
+        }
+    }
+    impl Bind<'_> {
+        fn body(&self, body: &mut SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &mut select.projection {
+                        if let SelectItem::ExprWithAlias { alias, .. } = item {
+                            if alias.quote_style == Some('`')
+                                && self.generated.contains(&alias.value)
+                            {
+                                alias.value = bind_name(&alias.value, self.value);
+                            }
+                        }
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.body(left);
+                    self.body(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    if generated.is_empty() {
+        return;
+    }
+    let mut bind = Bind { generated, value };
+    for statement in statements {
+        let _ = statement.visit(&mut bind);
+    }
+}
+
+std::thread_local! {
+    /// The names [`name_items`] gives while [`recording_item_names`] runs.
+    static RECORDED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Run `parse`, and return the names [`name_items`] gave select items
+/// meanwhile that hold a placeholder: the ones [`bind_item_names`] binds.
+pub(crate) fn recording_item_names<T>(parse: impl FnOnce() -> T) -> (T, Vec<String>) {
+    let previous = RECORDED.with(|r| r.replace(Some(Vec::new())));
+    let out = parse();
+    let names = RECORDED.with(|r| r.replace(previous)).unwrap_or_default();
+    (out, names)
+}
+
+/// `name` with each placeholder `?k` outside quotes replaced by `value(k)`.
+fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    let mut out = String::with_capacity(name.len());
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match quote {
+            Some(q) => {
+                if c == '\\' && q != '`' && i + 1 < chars.len() {
+                    out.push(c);
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if matches!(c, '\'' | '"' | '`') => quote = Some(c),
+            None if c == '?'
+                && !(i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_')) =>
+            {
+                let digits: String = chars[i + 1..]
+                    .iter()
+                    .take_while(|d| d.is_ascii_digit())
+                    .collect();
+                if let Some(text) = digits.parse::<usize>().ok().and_then(value) {
+                    out.push_str(&text);
+                    i += 1 + digits.len();
+                    continue;
+                }
+            }
+            None => {}
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 /// Whether `expr` holds a temporal literal [`rewrite`] will turn into a cast.
