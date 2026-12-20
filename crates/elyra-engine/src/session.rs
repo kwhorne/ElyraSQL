@@ -207,6 +207,13 @@ impl Drop for DefinerGuard<'_> {
     }
 }
 
+/// What `CURRENT_ROLE()` answers, and for whom and when it was read.
+struct RoleMemo {
+    generation: u64,
+    user: String,
+    roles: std::sync::Arc<str>,
+}
+
 /// The roles active on a session (`SET ROLE`), out of those granted to its
 /// account. A role granted or revoked later is read fresh, so revoking one
 /// takes its privileges away from the next statement.
@@ -288,6 +295,9 @@ pub struct Session {
     /// `None` until then: every role granted to the account is active, as
     /// with MySQL's `activate_all_roles_on_login`.
     role_selection: Mutex<Option<(String, RoleSelection)>>,
+    /// What `CURRENT_ROLE()` answers on this session, resolved before a
+    /// statement runs (see [`Session::current_role`]).
+    role_memo: Mutex<Option<RoleMemo>>,
     /// How many procedure or trigger bodies are running: inside one,
     /// `CURRENT_USER()` is the definer's account, as in MySQL.
     definer_depth: std::sync::atomic::AtomicUsize,
@@ -444,6 +454,7 @@ impl Session {
             cancel: Arc::new(elyra_core::cancel::QueryCancel::new()),
             identity: Mutex::new(crate::sessfn::Identity::default()),
             role_selection: Mutex::new(None),
+            role_memo: Mutex::new(None),
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
             view_clauses: Mutex::new(None),
             local_relations: Mutex::new(std::collections::HashMap::new()),
@@ -924,6 +935,7 @@ impl Session {
             .role_selection
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     /// Record `SET ROLE` for `user`.
@@ -932,6 +944,43 @@ impl Session {
             .role_selection
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some((user.to_string(), selection));
+        *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// Whether `CURRENT_ROLE()` was resolved for `user` at schema generation
+    /// `generation` (which a grant, a revoke or a role change anywhere moves
+    /// on), and so still holds.
+    pub(crate) fn role_memo_holds(&self, user: &str, generation: u64) -> bool {
+        self.role_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|memo| memo.generation == generation && memo.user == user)
+    }
+
+    /// Keep what `CURRENT_ROLE()` answers for `user`, read at `generation`.
+    pub(crate) fn set_role_memo(&self, user: &str, generation: u64, roles: String) {
+        *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some(RoleMemo {
+            generation,
+            user: user.to_string(),
+            roles: roles.into(),
+        });
+    }
+
+    /// What `CURRENT_ROLE()` answers here: the roles active on the session,
+    /// as resolved before the statement (`Engine::resolve_current_role`), or
+    /// -- in a procedure or trigger, which run as their definer, `root@%` --
+    /// the definer's, which are none. MySQL answers the definer's default
+    /// roles there too.
+    pub fn current_role(&self) -> std::sync::Arc<str> {
+        if self.definer().is_some() {
+            return "NONE".into();
+        }
+        self.role_memo
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map_or_else(|| "NONE".into(), |memo| memo.roles.clone())
     }
 
     /// Which of `user`'s granted roles count on this session: what `SET ROLE`

@@ -135,7 +135,15 @@ fn syntax_error(sql: &str) -> Error {
 
 /// `SET ROLE {DEFAULT | NONE | ALL [EXCEPT role, ...] | role, ...}` for `user`
 /// on `sess`.
+///
+/// In a procedure or trigger it is the definer's, as in MySQL: their body
+/// runs as `root@%`, whose roles -- none -- it sets for the body alone. It
+/// used to set the caller's: a procedure that ran `SET ROLE ALL` undid the
+/// caller's `SET ROLE NONE` for the rest of the session.
 pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
+    if sess.definer().is_some() {
+        return set_role_as_definer(sql);
+    }
     let toks = statement_tokens(sql);
     // After SET ROLE.
     let i = 2;
@@ -197,6 +205,47 @@ pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
     };
     sess.set_role_selection(user, selection);
     Ok(())
+}
+
+/// [`set_role`] inside a procedure or trigger, for its definer `root`, who
+/// has no roles: `NONE`, `DEFAULT`, `ALL` and `ALL EXCEPT` change nothing,
+/// and a role named is 3530. Nothing outlives the body.
+fn set_role_as_definer(sql: &str) -> Result<()> {
+    let toks = statement_tokens(sql);
+    let i = 2;
+    let keyword = |kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
+    if keyword("none") || keyword("default") {
+        return if toks.len() == i + 1 {
+            Ok(())
+        } else {
+            Err(syntax_error(sql))
+        };
+    }
+    if keyword("all") {
+        let valid = toks.len() == i + 1
+            || (toks.get(i + 1).is_some_and(|t| t.is_word("except"))
+                && role_list(&toks, i + 2).is_some_and(|(_, end)| end == toks.len()));
+        return if valid {
+            Ok(())
+        } else {
+            Err(syntax_error(sql))
+        };
+    }
+    match role_list(&toks, i) {
+        Some((mut roles, end)) if end == toks.len() => {
+            let role = roles.remove(0);
+            Err(Error::RoleNotGranted(
+                role.name,
+                role.host,
+                crate::sessfn::DEFINER
+                    .split('@')
+                    .next()
+                    .unwrap_or("root")
+                    .to_string(),
+            ))
+        }
+        _ => Err(syntax_error(sql)),
+    }
 }
 
 /// `user`'s default roles that are still granted to it, sorted.

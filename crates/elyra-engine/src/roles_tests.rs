@@ -485,3 +485,126 @@ async fn current_role_is_resolved_in_every_position() {
     ok(&e, &s, "u", "EXECUTE p").await;
     assert_eq!(current_role(&e, &s, "u").await, "NONE");
 }
+
+/// CURRENT_ROLE() is resolved before every statement, so a view and a column
+/// DEFAULT answer the session's roles, as in MySQL (a view: the querying
+/// session's, DEFINER or INVOKER). It answered NONE there.
+#[tokio::test]
+async fn current_role_in_a_view_and_a_default_is_the_sessions() {
+    let (e, root) = accounts().await;
+    for sql in [
+        "CREATE VIEW vr AS SELECT CURRENT_ROLE() AS r",
+        "CREATE TABLE td (a INT, r VARCHAR(200) DEFAULT (CURRENT_ROLE()))",
+        "GRANT SELECT, INSERT ON td TO u",
+    ] {
+        admin(&e, &root, sql).await;
+    }
+    let s = e.session();
+    ok(&e, &s, "u", "SET ROLE rb").await;
+    assert_eq!(column(&e, &s, "u", "SELECT r FROM vr").await, ["`rb`@`%`"]);
+    ok(&e, &s, "u", "INSERT INTO td (a) VALUES (1)").await;
+    ok(&e, &s, "u", "SET ROLE ALL").await;
+    assert_eq!(
+        column(&e, &s, "u", "SELECT r FROM vr").await,
+        ["`ra`@`%`,`rb`@`%`,`rc`@`%`"]
+    );
+    ok(&e, &s, "u", "INSERT INTO td (a) VALUES (2)").await;
+    assert_eq!(
+        column(&e, &root, "", "SELECT r FROM td ORDER BY a").await,
+        ["`rb`@`%`", "`ra`@`%`,`rb`@`%`,`rc`@`%`"]
+    );
+    // A grant by another session is seen by the next statement.
+    admin(&e, &root, "GRANT rx TO u").await;
+    assert_eq!(
+        current_role(&e, &s, "u").await,
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`,`rx`@`%`"
+    );
+}
+
+/// A procedure or trigger runs as its definer, `root@%`, who has no roles:
+/// CURRENT_ROLE() is NONE there, in a SELECT, a DECLARE ... DEFAULT, an IF
+/// and a trigger's SET, as MySQL answers the definer's default roles.
+#[tokio::test]
+async fn current_role_in_a_procedure_or_trigger_is_the_definers() {
+    let (e, root) = accounts().await;
+    for sql in [
+        "CREATE PROCEDURE p_sel() BEGIN SELECT CURRENT_ROLE() AS r; END",
+        "CREATE PROCEDURE p_decl() BEGIN DECLARE x VARCHAR(200) DEFAULT CURRENT_ROLE(); \
+         SELECT x; END",
+        "CREATE PROCEDURE p_if() BEGIN IF CURRENT_ROLE() = 'NONE' THEN SELECT 'none'; \
+         ELSE SELECT 'some'; END IF; END",
+        "CREATE TABLE tt (a INT, r VARCHAR(200))",
+        "CREATE TRIGGER tr BEFORE INSERT ON tt FOR EACH ROW SET NEW.r = CURRENT_ROLE()",
+        "GRANT INSERT ON tt TO u",
+    ] {
+        admin(&e, &root, sql).await;
+    }
+    let s = e.session();
+    for (call, answer) in [
+        ("CALL p_sel()", "NONE"),
+        ("CALL p_decl()", "NONE"),
+        ("CALL p_if()", "none"),
+    ] {
+        assert_eq!(column(&e, &s, "u", call).await, [answer], "{call}");
+    }
+    ok(&e, &s, "u", "INSERT INTO tt (a) VALUES (1)").await;
+    assert_eq!(column(&e, &root, "", "SELECT r FROM tt").await, ["NONE"]);
+    // Outside them, the session's again.
+    assert_eq!(
+        current_role(&e, &s, "u").await,
+        "`ra`@`%`,`rb`@`%`,`rc`@`%`"
+    );
+}
+
+/// SET ROLE in a trigger or procedure body is its definer's and ends with
+/// the body, as in MySQL. A trigger's `SET ROLE ALL` replaced the caller's
+/// selection: after one INSERT, a caller's own `SET ROLE NONE` was gone and
+/// every role active again.
+#[tokio::test]
+async fn set_role_in_a_trigger_or_procedure_leaves_the_callers_roles() {
+    let (e, root) = accounts().await;
+    for sql in [
+        "CREATE TABLE ta (a INT)",
+        "CREATE TABLE tb (a INT)",
+        "CREATE TRIGGER t_all AFTER INSERT ON ta FOR EACH ROW SET ROLE ALL",
+        "CREATE TRIGGER t_rb AFTER INSERT ON tb FOR EACH ROW SET ROLE rb",
+        "GRANT INSERT ON ta TO u",
+        "GRANT INSERT ON tb TO u",
+        "CREATE PROCEDURE p_all() BEGIN PREPARE st FROM 'SET ROLE ALL'; EXECUTE st; END",
+    ] {
+        admin(&e, &root, sql).await;
+    }
+    let s = e.session();
+    ok(&e, &s, "u", "SET ROLE NONE").await;
+    ok(&e, &s, "u", "INSERT INTO ta VALUES (1)").await;
+    assert_eq!(current_role(&e, &s, "u").await, "NONE");
+    assert_eq!(can(&e, &s).await, [false, false, false, false]);
+    ok(&e, &s, "u", "CALL p_all()").await;
+    assert_eq!(current_role(&e, &s, "u").await, "NONE");
+    assert_eq!(can(&e, &s).await, [false, false, false, false]);
+    // A role is the definer's to set there, and root has none.
+    assert_eq!(
+        refused(&e, &s, "u", "INSERT INTO tb VALUES (1)").await,
+        (3530, "`rb`@`%` is not granted to `root`@`%`".into())
+    );
+    ok(&e, &s, "u", "SET ROLE ALL").await;
+    assert_eq!(can(&e, &s).await, [true, true, true, false]);
+}
+
+/// SET DEFAULT ROLE writes accounts: a read-only session refuses it with
+/// 1792, as it does GRANT. (MySQL 8.4.3 itself crashes on it there.)
+#[tokio::test]
+async fn a_read_only_session_refuses_set_default_role() {
+    let (e, root) = accounts().await;
+    let s = e.session();
+    ok(&e, &s, "u", "SET SESSION TRANSACTION READ ONLY").await;
+    for sql in ["SET DEFAULT ROLE rb TO u", "SET  DEFAULT   ROLE NONE TO u"] {
+        assert_eq!(refused(&e, &s, "u", sql).await.0, 1792, "{sql}");
+    }
+    // SET ROLE writes nothing and is allowed.
+    ok(&e, &s, "u", "SET ROLE rb").await;
+    ok(&e, &s, "u", "SET SESSION TRANSACTION READ WRITE").await;
+    ok(&e, &s, "u", "SET ROLE DEFAULT").await;
+    assert_eq!(current_role(&e, &s, "u").await, "NONE");
+    let _ = root;
+}

@@ -437,7 +437,9 @@ judge fit before deploying.
   `SET ROLE {DEFAULT | NONE | ALL | ALL EXCEPT ... | role, ...}` changes which
   of them count on the session, `SET DEFAULT ROLE {NONE | ALL | role, ...} TO
   user` sets what `SET ROLE DEFAULT` activates, and `CURRENT_ROLE()` lists the
-  active ones (`` `r1`@`%`,`r2`@`%` `` or `NONE`). Unlike MySQL, a role granted
+  active ones (`` `r1`@`%`,`r2`@`%` `` or `NONE`); in a procedure or trigger,
+  which run as `root@%`, it is `NONE`, and `SET ROLE` there lasts for the body
+  alone. Unlike MySQL, a role granted
   to an account while it is connected counts at once on a session that has not
   narrowed its roles with `SET ROLE` (MySQL activates it at the next login or
   `SET ROLE ALL`). `GRANT ... ON db.*` is accepted and maps to a

@@ -53,6 +53,7 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     node: &mut V,
     id: &Identity,
     definer: Option<&str>,
+    current_role: &str,
 ) {
     use std::ops::ControlFlow;
     let user = format!("{}@{}", id.user, id.host);
@@ -71,6 +72,9 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
             let lit = match name.as_str() {
                 "user" | "session_user" | "system_user" => Some(str_lit(&user)),
                 "current_user" => Some(str_lit(current)),
+                // `Session::current_role`: the active roles, resolved before
+                // the statement, as `` `r1`@`%`,`r2`@`%` `` or `NONE`.
+                "current_role" => Some(str_lit(current_role)),
                 "connection_id" => Some(Expr::Value(SqlValue::Number(
                     id.connection_id.to_string(),
                     false,
@@ -80,33 +84,6 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
             if let Some(lit) = lit {
                 *e = lit;
             }
-        }
-        ControlFlow::<()>::Continue(())
-    });
-}
-
-/// Whether `node` calls `CURRENT_ROLE()`, which [`rewrite_current_role`]
-/// resolves: the active roles are read from storage, so only a statement
-/// that asks for them pays for that.
-pub fn mentions_current_role<V: sqlparser::ast::Visit>(node: &V) -> bool {
-    use std::ops::ControlFlow;
-    sqlparser::ast::visit_expressions(node, |e| {
-        if niladic_name(e).as_deref() == Some("current_role") {
-            ControlFlow::Break(())
-        } else {
-            ControlFlow::Continue(())
-        }
-    })
-    .is_break()
-}
-
-/// Replace every `CURRENT_ROLE()` in `node` with `roles`, what it answers for
-/// the session (see `roles::current_role`).
-pub fn rewrite_current_role<V: sqlparser::ast::VisitMut>(node: &mut V, roles: &str) {
-    use std::ops::ControlFlow;
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
-        if niladic_name(e).as_deref() == Some("current_role") {
-            *e = str_lit(roles);
         }
         ControlFlow::<()>::Continue(())
     });
@@ -690,7 +667,7 @@ mod identity_tests {
     fn resolved(sql: &str, definer: Option<&str>) -> String {
         let mut stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
         assert!(resolves_identity(&stmt), "{sql}");
-        rewrite_identity(&mut stmt, &alice(), definer);
+        rewrite_identity(&mut stmt, &alice(), definer, "NONE");
         stmt.to_string()
     }
 

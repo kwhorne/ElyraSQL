@@ -282,3 +282,106 @@ async fn a_role_with_write_counts_and_set_role_none_removes_it() {
     )
     .await;
 }
+
+/// The name of a view went into `CREATE TABLE `name` AS ...` as it was,
+/// run as ADMIN: a backtick in it ended the name, and the rest ran as more
+/// statements -- here a DROP TABLE no one granted. It is quoted now.
+#[tokio::test]
+async fn a_backtick_in_the_name_is_quoted_not_run() {
+    let (e, root) = setup().await;
+    let s = e.session();
+    let w = Privilege::Write;
+    let name = "x`\tAS\tSELECT\t1;\tDROP\tTABLE\tsecret;\tCREATE\tTABLE\t`z";
+    let quoted = format!("`{}`", name.replace('`', "``"));
+    ok(
+        &e,
+        &s,
+        w,
+        "writer",
+        &format!("CREATE MATERIALIZED VIEW {quoted} AS SELECT COUNT(*) AS n FROM t"),
+    )
+    .await;
+    assert_eq!(
+        column(&e, &root, "SELECT COUNT(*) FROM secret").await,
+        ["1"]
+    );
+    assert_eq!(
+        column(&e, &root, &format!("SELECT n FROM {quoted}")).await,
+        ["2"]
+    );
+    // Refreshed by hand and on read, and dropped, under the same name.
+    ok(
+        &e,
+        &s,
+        w,
+        "writer",
+        &format!("REFRESH MATERIALIZED VIEW {quoted}"),
+    )
+    .await;
+    admin(&e, &root, "INSERT INTO t VALUES (3, 30)").await;
+    assert_eq!(
+        column(&e, &root, &format!("SELECT n FROM {quoted}")).await,
+        ["3"]
+    );
+    admin(&e, &root, &format!("DROP MATERIALIZED VIEW {quoted}")).await;
+    assert_eq!(
+        column(&e, &root, "SELECT COUNT(*) FROM secret").await,
+        ["1"]
+    );
+}
+
+/// Only the first statement of a view's query was checked, and all of it
+/// ran as ADMIN, on create and on every refresh. A query is now one SELECT
+/// or refused -- also one stored by an earlier version, when refreshed.
+#[tokio::test]
+async fn a_query_that_is_more_than_one_select_is_refused() {
+    let (e, root) = setup().await;
+    let s = e.session();
+    let r = Privilege::Read;
+    for sql in [
+        // Not split into statements: it defines a routine.
+        "CREATE MATERIALIZED VIEW m1 AS SELECT id FROM t; DROP TABLE secret; \
+         CREATE PROCEDURE p() AS BEGIN SELECT 1 END",
+        // A version comment runs as code.
+        "CREATE MATERIALIZED VIEW m1 AS SELECT id FROM t /*! ; DROP TABLE secret */",
+        "CREATE MATERIALIZED VIEW m1 AS DELETE FROM secret",
+    ] {
+        let error = run(&e, &s, r, "maker", sql).await.expect_err(sql);
+        assert_eq!(error.mysql_code(), 1064, "{sql}: {error}");
+        let error = e
+            .execute(sql, Privilege::Admin, &root)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} ran"));
+        assert_eq!(error.mysql_code(), 1064, "{sql}: {error}");
+        assert_eq!(
+            column(&e, &root, "SELECT COUNT(*) FROM secret").await,
+            ["1"]
+        );
+    }
+
+    // As an earlier version may have stored it.
+    admin(&e, &root, "CREATE MATERIALIZED VIEW m2 AS SELECT id FROM t").await;
+    root.commit_write(
+        vec![(
+            crate::catalog::matview_key("m2"),
+            b"SELECT id FROM t; DROP TABLE secret".to_vec(),
+        )],
+        vec![],
+    )
+    .await
+    .unwrap();
+    for (user, tier) in [("app", r), ("", Privilege::Admin)] {
+        let error = run(&e, &s, tier, user, "REFRESH MATERIALIZED VIEW m2")
+            .await
+            .expect_err("a stored batch is refused");
+        assert_eq!(error.mysql_code(), 1064, "{error}");
+    }
+    // And on read, when a base table changed.
+    admin(&e, &root, "INSERT INTO t VALUES (3, 30)").await;
+    assert!(run(&e, &s, r, "reader", "SELECT * FROM m2").await.is_err());
+    assert_eq!(
+        column(&e, &root, "SELECT COUNT(*) FROM secret").await,
+        ["1"]
+    );
+}

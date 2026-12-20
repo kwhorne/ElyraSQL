@@ -222,6 +222,28 @@ impl Engine {
         Ok(privilege.max(users::effective_global(sess, user).await?))
     }
 
+    /// Read what `CURRENT_ROLE()` answers for `user` on `sess` before a
+    /// statement, so every place that evaluates it -- the statement, a view,
+    /// a column DEFAULT -- finds it in the session (`Session::current_role`).
+    /// Read again only when the schema generation has moved (a grant, a
+    /// revoke, a role dropped, anywhere) or SET ROLE changed it: otherwise
+    /// it costs a lock and a load. A statement the engine runs for itself
+    /// (no account) or inside a procedure or trigger keeps the caller's.
+    async fn resolve_current_role(&self, user: &str, sess: &Session) -> Result<()> {
+        if user.is_empty() || sess.definer().is_some() {
+            return Ok(());
+        }
+        // Loaded before the read, so a change committed during it leaves the
+        // memo stale rather than missed.
+        let generation = elyra_storage::schema_generation();
+        if sess.role_memo_holds(user, generation) {
+            return Ok(());
+        }
+        let roles = roles::current_role(sess, user).await?;
+        sess.set_role_memo(user, generation, roles);
+        Ok(())
+    }
+
     /// What a statement is checked against: [`Engine::account_privilege`],
     /// except on a read-only node, where it stays what the server gave the
     /// connection (`Read`). Raised there, an account granted writes -- its
@@ -948,13 +970,18 @@ impl Engine {
             }
             let name = mysql_table_name_fragment(raw_name)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            let ctas = format!("CREATE TABLE `{name}` AS {query}");
+            // Checked before it is stored: every refresh runs it again, with
+            // the server's authority.
+            let view = self.matview_definition(&name, &query, sess)?;
+            let query = view.query;
             if granted >= Privilege::Admin {
-                Box::pin(self.execute_as(&ctas, privilege, user, sess)).await?;
+                Box::pin(self.execute_as(&view.ctas, privilege, user, sess)).await?;
             } else {
                 self.authorize_matview_create(&name, user, sess).await?;
-                self.authorize_matview_query(&query, user, sess).await?;
-                Box::pin(self.execute_as(&ctas, Privilege::Admin, "", sess)).await?;
+                if !user.is_empty() {
+                    self.authorize_reads(user, &view.select, sess).await?;
+                }
+                Box::pin(self.execute_as(&view.ctas, Privilege::Admin, "", sess)).await?;
             }
             let dep = exec::matview_deps_put(sess, &name, &query).await?;
             sess.commit_write(
@@ -979,8 +1006,11 @@ impl Engine {
                         format!("no such materialized view: {name}"),
                     ));
                 };
-                self.authorize_matview_query(&String::from_utf8_lossy(&query), user, sess)
-                    .await?;
+                let view =
+                    self.matview_definition(&name, &String::from_utf8_lossy(&query), sess)?;
+                if !user.is_empty() {
+                    self.authorize_reads(user, &view.select, sess).await?;
+                }
                 self.refresh_matview_atomic(&name, Privilege::Admin, "", sess)
                     .await?;
             }
@@ -1001,7 +1031,8 @@ impl Engine {
                 format!("no such materialized view: {name}"),
             ));
         }
-        Box::pin(self.execute_as(&format!("DROP TABLE `{name}`"), privilege, user, sess)).await?;
+        let drop = format!("DROP TABLE {}", quote_ident(&name));
+        Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
         sess.commit_write(
             vec![],
             vec![catalog::matview_key(&name), catalog::matdep_key(&name)],
@@ -1010,15 +1041,47 @@ impl Engine {
         Ok(vec![QueryResult::empty_ok()])
     }
 
-    /// Whether `user` may read everything a materialized view's `query`
-    /// reads: the check its SELECT would get run directly, column grants and
-    /// views' definers included.
-    async fn authorize_matview_query(&self, query: &str, user: &str, sess: &Session) -> Result<()> {
-        if user.is_empty() {
-            return Ok(());
+    /// What a materialized view `name` runs, from its stored `query`: the
+    /// `CREATE TABLE ... AS` and the query alone, parsed, for the caller's
+    /// read check (`authorize_reads`).
+    ///
+    /// That text runs with the server's authority, on create and on every
+    /// refresh, so it is refused unless it is exactly one query, and the
+    /// `CREATE TABLE` exactly one statement naming the view. The check is on
+    /// the text as it will run: version comments, which run as code, are
+    /// expanded first, and the name is quoted (a backtick doubled). Built
+    /// from a name with a backtick, or a query that was more than one
+    /// statement, it ran each of them -- a `DROP TABLE` of anyone's table
+    /// included -- as ADMIN. A view stored by an earlier version is checked
+    /// the same way when it is refreshed.
+    fn matview_definition(&self, name: &str, query: &str, sess: &Session) -> Result<MatviewSql> {
+        let expanded = sqllex::expand_version_comments(query, sqllex::mysql_version_id());
+        let query = expanded.as_deref().unwrap_or(query).trim();
+        let not_one_query = || {
+            Error::Parse(format!(
+                "the query of materialized view {name} must be one SELECT statement"
+            ))
+        };
+        let parsed = self.parse_frontend(query, sess)?;
+        let select = match <[Statement; 1]>::try_from(parsed.statements) {
+            Ok([select @ Statement::Query(_)]) => select,
+            _ => return Err(not_one_query()),
+        };
+        let ctas = format!("CREATE TABLE {} AS {query}", quote_ident(name));
+        let names_the_view = match self.parse_frontend(&ctas, sess)?.statements.as_slice() {
+            [Statement::CreateTable(ct)] => {
+                ct.query.is_some() && matches!(ct.name.0.as_slice(), [ident] if ident.value == name)
+            }
+            _ => false,
+        };
+        if !names_the_view {
+            return Err(not_one_query());
         }
-        let stmt = Statement::Query(Box::new(exec::parse_query(query)?));
-        self.authorize_reads(user, &stmt, sess).await
+        Ok(MatviewSql {
+            ctas,
+            query: query.to_string(),
+            select,
+        })
     }
 
     /// Whether `user` -- holding WRITE, short of ADMIN -- may create the
@@ -1060,15 +1123,11 @@ impl Engine {
                 ))
             }
         };
-        Box::pin(self.execute_as(&format!("DROP TABLE `{name}`"), privilege, user, sess)).await?;
-        Box::pin(self.execute_as(
-            &format!("CREATE TABLE `{name}` AS {query}"),
-            privilege,
-            user,
-            sess,
-        ))
-        .await?;
-        let dep = exec::matview_deps_put(sess, name, &query).await?;
+        let view = self.matview_definition(name, &query, sess)?;
+        let drop = format!("DROP TABLE {}", quote_ident(name));
+        Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
+        Box::pin(self.execute_as(&view.ctas, privilege, user, sess)).await?;
+        let dep = exec::matview_deps_put(sess, name, &view.query).await?;
         sess.commit_write(vec![dep], vec![]).await?;
         Ok(())
     }
@@ -1374,6 +1433,7 @@ impl Engine {
         // Reject pathologically deep expressions before any parsing/evaluation so
         // a hostile query can't overflow the worker stack and abort the process.
         guard_sql_complexity(sql)?;
+        Box::pin(self.resolve_current_role(user, sess)).await?;
         // MySQL's version comments, `/*!50001 CREATE ... */`, are code up to
         // this server's version: mysqldump writes every view this way.
         if let Some(expanded) = sqllex::expand_version_comments(sql, sqllex::mysql_version_id()) {
@@ -1413,6 +1473,12 @@ impl Engine {
             sess.commit().await?;
         }
 
+        // Writes handled as text below never reach the per-statement check in
+        // `run_statements`, so a read-only transaction refuses them here.
+        if text_statement_writes(&head) && sess.read_only_now() {
+            return Err(Error::ReadOnlyTransaction);
+        }
+
         // SET ROLE (this session's active roles) and SET DEFAULT ROLE (an
         // account's): parsed here, as the other account statements are.
         if head.starts_with("set") {
@@ -1424,6 +1490,11 @@ impl Engine {
                         Box::pin(roles::set_role(trimmed, sess, user)).await?
                     }
                     roles::RoleStatement::SetDefaultRole => {
+                        // It writes accounts, as GRANT does: a read-only
+                        // session refuses it however it is spelled.
+                        if sess.read_only_now() {
+                            return Err(Error::ReadOnlyTransaction);
+                        }
                         let granted =
                             Box::pin(self.statement_privilege(privilege, user, sess)).await?;
                         let writable = !self.node_read_only();
@@ -1435,12 +1506,6 @@ impl Engine {
                 }
                 return Ok(vec![QueryResult::empty_ok()]);
             }
-        }
-
-        // Writes handled as text below never reach the per-statement check in
-        // `run_statements`, so a read-only transaction refuses them here.
-        if text_statement_writes(&head) && sess.read_only_now() {
-            return Err(Error::ReadOnlyTransaction);
         }
 
         // START TRANSACTION with MySQL's modes, which sqlparser does not all
@@ -1530,12 +1595,7 @@ impl Engine {
                     let name = rest[..eq].trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
                     let subst = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
-                    let current_role = if contains_ci(&subst, "current_role") {
-                        Some(Box::pin(roles::current_role(sess, user)).await?)
-                    } else {
-                        None
-                    };
-                    let v = exec::eval_scalar_with_role(sess, &subst, current_role.as_deref())?;
+                    let v = exec::eval_scalar_as(sess, &subst)?;
                     sess.set_user_var(&name, v);
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
@@ -2456,6 +2516,9 @@ impl Engine {
         if literals.len() != plan.params || sess.ansi_quotes() != plan.ansi_quotes {
             return None;
         }
+        if let Err(error) = Box::pin(self.resolve_current_role(user, sess)).await {
+            return Some(Err(error));
+        }
         let mut values = Vec::with_capacity(literals.len());
         for literal in literals {
             values.push(literal_expr(literal.as_ref())?);
@@ -2731,14 +2794,6 @@ impl Engine {
             // `execute_stmt` -- about half of the 18 KB the attempt's future
             // allocated and copied for every statement.
             let mut stmt = Box::new(stmt);
-            // CURRENT_ROLE() reads the account's roles, so it is resolved
-            // here, where that can wait, and only when asked for.
-            let current_role =
-                if sessfn::resolves_identity(&stmt) && sessfn::mentions_current_role(&*stmt) {
-                    Some(Box::pin(roles::current_role(sess, user)).await?)
-                } else {
-                    None
-                };
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
@@ -2755,10 +2810,12 @@ impl Engine {
                     sess.time_zone_offset_minutes(),
                 );
                 if sessfn::resolves_identity(stmt) {
-                    sessfn::rewrite_identity(stmt, &sess.identity(), sess.definer());
-                    if let Some(roles) = &current_role {
-                        sessfn::rewrite_current_role(stmt, roles);
-                    }
+                    sessfn::rewrite_identity(
+                        stmt,
+                        &sess.identity(),
+                        sess.definer(),
+                        &sess.current_role(),
+                    );
                 }
                 // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
                 nestjoin::flatten(stmt);
@@ -3695,6 +3752,21 @@ fn plain_literal_expr(literal: &str) -> Option<sqlparser::ast::Expr> {
     })
 }
 
+/// What a materialized view runs (see [`Engine::matview_definition`]).
+struct MatviewSql {
+    /// `CREATE TABLE <name> AS <query>`.
+    ctas: String,
+    /// The query, as stored and run.
+    query: String,
+    /// The query, parsed.
+    select: Statement,
+}
+
+/// `name` as an identifier in SQL text: in backticks, each backtick doubled.
+fn quote_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
 /// A statement through the text passes and the parse (see
 /// `Engine::parse_frontend`).
 #[derive(Clone)]
@@ -4112,6 +4184,7 @@ fn text_statement_writes(head: &str) -> bool {
         "load data",
         "grant ",
         "revoke ",
+        "set default role",
         "refresh materialized",
     ]
     .iter()
