@@ -92,9 +92,12 @@ enum NotRead {
     Shape,
     /// It has one, but a part is out of range (`'2024-13-01'`).
     Invalid,
+    /// A day beyond its month (`'2024-02-30'`).
+    DayOutOfRange,
     /// A zero date or one with a zero month or day (`'2024-00-15'`), which
-    /// MySQL reads only where it allows a fuzzy date. The fraction's digits.
-    ZeroPart(u8),
+    /// MySQL reads only where it allows a fuzzy date. The fraction's digits,
+    /// and whether it is the zero date at midnight (`'0000-00-00'`).
+    ZeroPart(u8, bool),
 }
 
 fn is_space(b: u8) -> bool {
@@ -109,6 +112,11 @@ fn is_space(b: u8) -> bool {
 /// `TIME_FUZZY_DATE | TIME_DATETIME_ONLY`), which takes a zero date and only
 /// a datetime with a space before its time.
 fn str_to_datetime(b: &[u8], time_context: bool) -> Result<Fields, NotRead> {
+    str_to_datetime_with(b, time_context, false)
+}
+
+/// [`str_to_datetime`]; `fuzzy` takes a zero date or part as it is.
+fn str_to_datetime_with(b: &[u8], time_context: bool, fuzzy: bool) -> Result<Fields, NotRead> {
     let end = b.len();
     let mut s = 0;
     while s < end && is_space(b[s]) {
@@ -238,15 +246,16 @@ fn str_to_datetime(b: &[u8], time_context: bool) -> Result<Fields, NotRead> {
     {
         return Err(NotRead::Invalid);
     }
-    let zero_part = NotRead::ZeroPart(date_len[6].min(6) as u8);
+    let midnight = date[3..7].iter().all(|&part| part == 0);
+    let zero_part = NotRead::ZeroPart(date_len[6].min(6) as u8, !not_zero && midnight);
     if not_zero {
         if month != 0 && day > days_in_month(year, month) {
-            return Err(NotRead::Invalid);
+            return Err(NotRead::DayOutOfRange);
         }
-        if !time_context && (month == 0 || day == 0) {
+        if !time_context && !fuzzy && (month == 0 || day == 0) {
             return Err(zero_part);
         }
-    } else if !time_context {
+    } else if !time_context && !fuzzy {
         return Err(zero_part);
     }
     Ok(Fields {
@@ -289,6 +298,148 @@ pub fn read_datetime(s: &str) -> Option<DateTimeRead> {
     str_to_datetime(s.as_bytes(), false).ok().map(|f| f.read())
 }
 
+/// Why text or a number is not a date MySQL stores, as the condition it
+/// raises tells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotADate {
+    /// No date (`'abc'`), or a part beyond its range (`'2024-13-01'`):
+    /// "Data truncated" (1265) where MySQL stores the zero date instead.
+    Invalid,
+    /// A day beyond its month (`'2024-02-30'`): "Out of range" (1264).
+    OutOfRange,
+    /// The zero date, `'0000-00-00'` or `0`, which `NO_ZERO_DATE` refuses.
+    Zero,
+    /// A zero month or day (`'2024-00-15'`), which `NO_ZERO_IN_DATE`
+    /// refuses; the zero date with a time of day (`'0000-00-00 10:00:00'`)
+    /// is one too here. ElyraSQL stores neither.
+    ZeroInDate,
+}
+
+impl From<NotRead> for NotADate {
+    fn from(not_read: NotRead) -> Self {
+        match not_read {
+            NotRead::Shape | NotRead::Invalid => NotADate::Invalid,
+            NotRead::DayOutOfRange => NotADate::OutOfRange,
+            NotRead::ZeroPart(_, true) => NotADate::Zero,
+            NotRead::ZeroPart(_, false) => NotADate::ZeroInDate,
+        }
+    }
+}
+
+/// The year, month and day of text MySQL reads as a fuzzy date (YEAR,
+/// MONTH and DAY do): a zero date or part is taken as it is, so
+/// `'2024-00-15'` is (2024, 0, 15). `None` for what is no date.
+pub fn read_fuzzy_date(s: &str) -> Option<(i64, u32, u32)> {
+    str_to_datetime_with(s.as_bytes(), false, true)
+        .ok()
+        .map(|f| (f.year as i64, f.month as u32, f.day as u32))
+}
+
+/// [`read_fuzzy_date`] for a number (`0`, `20240015`).
+pub fn number_fuzzy_date(number: i64) -> Option<(i64, u32, u32)> {
+    if number == 0 {
+        return Some((0, 0, 0));
+    }
+    let digits = number.checked_abs().map_or(20, |n| n.to_string().len());
+    let date = match digits {
+        5 | 6 => {
+            number % 1_000_000
+                + if number % 1_000_000 / 10_000 < 70 {
+                    20_000_000
+                } else {
+                    19_000_000
+                }
+        }
+        7 | 8 => number,
+        11 | 12 => {
+            number / 1_000_000
+                + if number / 10_000_000_000 < 70 {
+                    20_000_000
+                } else {
+                    19_000_000
+                }
+        }
+        13 | 14 => number / 1_000_000,
+        _ => return None,
+    };
+    let (year, month, day) = (
+        date / 10_000,
+        (date / 100 % 100) as u32,
+        (date % 100) as u32,
+    );
+    if number < 0 || year > 9999 || month > 12 || day > 31 {
+        return None;
+    }
+    if month != 0 && u64::from(day) > days_in_month(year as u64, u64::from(month)) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// [`read_datetime`], telling why text is no date.
+pub fn check_datetime(s: &str) -> Result<DateTimeRead, NotADate> {
+    str_to_datetime(s.as_bytes(), false)
+        .map(|f| f.read())
+        .map_err(NotADate::from)
+}
+
+/// [`number_to_datetime`], telling why a number is no date: `0` is the zero
+/// date, `20240015` has a zero day.
+pub fn check_number_datetime(
+    number: i64,
+    nanos: u32,
+    fuzzy: bool,
+) -> Result<DateTimeRead, NotADate> {
+    if let Some(read) = number_to_datetime(number, nanos, fuzzy) {
+        return Ok(read);
+    }
+    if number == 0 {
+        return Err(if nanos == 0 {
+            NotADate::Zero
+        } else {
+            NotADate::ZeroInDate
+        });
+    }
+    // The fields as `number_to_datetime` splits them, to tell a zero or
+    // overlong day from no date at all.
+    let digits = number.checked_abs().map_or(20, |n| n.to_string().len());
+    let date = match digits {
+        5 | 6 => {
+            number % 1_000_000
+                + if number % 1_000_000 / 10_000 < 70 {
+                    20_000_000
+                } else {
+                    19_000_000
+                }
+        }
+        7 | 8 => number,
+        11 | 12 => {
+            number / 1_000_000
+                + if number / 10_000_000_000 < 70 {
+                    20_000_000
+                } else {
+                    19_000_000
+                }
+        }
+        13 | 14 => number / 1_000_000,
+        _ => return Err(NotADate::Invalid),
+    };
+    let (year, month, day) = (
+        date / 10_000,
+        (date / 100 % 100) as u64,
+        (date % 100) as u64,
+    );
+    if number < 0 || year > 9999 || month > 12 || day > 31 {
+        Err(NotADate::Invalid)
+    } else if month == 0 || day == 0 {
+        Err(NotADate::ZeroInDate)
+    } else if day > days_in_month(year as u64, month) {
+        Err(NotADate::OutOfRange)
+    } else {
+        Err(NotADate::Invalid)
+    }
+}
+
 /// The digits of the fraction of text that [`read_datetime`] reads, as
 /// written and at most 6: what MySQL types a constant's precision by
 /// (`'2024-01-15 10:30:00.25'` has 2), a date with a zero part included.
@@ -297,7 +448,7 @@ pub fn datetime_text_digits(s: &str) -> Option<u8> {
     match str_to_datetime(s.as_bytes(), false) {
         Ok(f) => Some(f.digits),
         // MySQL types it as a fuzzy date, which this is (`'0000-00-00'`).
-        Err(NotRead::ZeroPart(digits)) => Some(digits),
+        Err(NotRead::ZeroPart(digits, _)) => Some(digits),
         Err(_) => None,
     }
 }
@@ -358,7 +509,7 @@ pub fn read_time_text(s: &str) -> Option<(TimeText, u8)> {
                 };
                 return Some((datetime, f.digits));
             }
-            Err(NotRead::Invalid | NotRead::ZeroPart(_)) => return None,
+            Err(NotRead::Invalid | NotRead::DayOutOfRange | NotRead::ZeroPart(..)) => return None,
             Err(NotRead::Shape) => {}
         }
     }

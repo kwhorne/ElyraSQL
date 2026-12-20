@@ -90,6 +90,19 @@ impl CExpr {
                 }
             }
             Expr::BinaryOp { left, op, right } if compilable_binary(op, left, right) => {
+                // A string COALESCE gives is read as a number quietly, which
+                // the interpreter decides (`predicate::quiet_number`); and a
+                // DATE column on the right is read first.
+                if predicate::is_quiet_string_function(left)
+                    || predicate::is_quiet_string_function(right)
+                    || predicate::is_member_column(left, schema)
+                    || predicate::is_member_column(right, schema)
+                    || (is_comparison(op)
+                        && !predicate::is_column_ref(left)
+                        && predicate::is_temporal_column(right, schema))
+                {
+                    return ast(expr);
+                }
                 let mut l = CExpr::compile(left, schema);
                 let mut r = CExpr::compile(right, schema);
                 // An integer column against a constant compares as integers
@@ -118,6 +131,14 @@ impl CExpr {
                     }
                     integer_column_constant(&l, right, &mut r, schema);
                     integer_column_constant(&r, left, &mut l, schema);
+                    // A date column against a constant string that is not
+                    // all a date: read once here, or left to the interpreter
+                    // to refuse (1525) or, in a strict write, fail on.
+                    if !temporal_column_constant(&l, &mut r, schema)
+                        || !temporal_column_constant(&r, &mut l, schema)
+                    {
+                        return ast(expr);
+                    }
                 }
                 CExpr::Binary {
                     op: op.clone(),
@@ -197,6 +218,7 @@ impl CExpr {
                         saw_null = true;
                         continue;
                     }
+                    crate::convert::check_comparison(&v, rv)?;
                     if v.compare_sql(rv, *collation) == Some(std::cmp::Ordering::Equal) {
                         return Ok(Value::Bool(!*negated));
                     }
@@ -222,18 +244,82 @@ fn integer_column_constant(column: &CExpr, constant: &Expr, compiled: &mut CExpr
     let CExpr::Col(index) = column else {
         return;
     };
-    let integer = schema.columns.get(*index).is_some_and(|c| {
-        matches!(
-            c.ty,
-            elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
-        )
-    });
-    if !integer || !predicate::is_constant(constant) {
+    let Some(ty) = schema.columns.get(*index).map(|c| &c.ty) else {
+        return;
+    };
+    let integer = matches!(
+        ty,
+        elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
+    );
+    if !predicate::is_constant(constant) {
         return;
     }
-    if let Ok(value) = predicate::eval_row(constant, schema, &[]) {
-        *compiled = CExpr::Lit(predicate::int_constant(value));
+    if integer {
+        if let Ok(value) = predicate::eval_row(constant, schema, &[]) {
+            *compiled = CExpr::Lit(text_as_number(ty, predicate::int_constant(value)));
+        }
+    } else if let CExpr::Lit(value) = compiled {
+        *value = text_as_number(ty, std::mem::replace(value, Value::Null));
     }
+}
+
+/// A DATE or DATETIME column compared with a constant string that is not
+/// all a date (`d = '2024-01-15x'`): the string is read as the date once,
+/// with MySQL's one 1292. `false` where the interpreter must answer: a
+/// string that is no date (1525), or a strict write, where the 1292 is an
+/// error.
+fn temporal_column_constant(column: &CExpr, compiled: &mut CExpr, schema: &Schema) -> bool {
+    use crate::convert::TemporalConstant;
+    let CExpr::Col(index) = column else {
+        return true;
+    };
+    let Some(col) = schema.columns.get(*index) else {
+        return true;
+    };
+    let datetime = match col.ty {
+        elyra_core::ColumnType::Date => false,
+        elyra_core::ColumnType::DateTime => true,
+        _ => return true,
+    };
+    let text = match compiled {
+        CExpr::Lit(Value::Text(text)) => text,
+        // A number that is no date warns: the interpreter raises it.
+        CExpr::Lit(
+            number @ (Value::Int(_) | Value::UInt(_) | Value::Decimal(..) | Value::Float(_)),
+        ) => return number.read_datetime().is_some(),
+        _ => return true,
+    };
+    match crate::convert::temporal_constant(text) {
+        TemporalConstant::Whole => true,
+        TemporalConstant::Invalid => false,
+        TemporalConstant::Truncated(_) if crate::diag::in_strict_write() => false,
+        TemporalConstant::Truncated(micros) => {
+            let _ = crate::convert::check_temporal_constant(text, datetime, Some(&col.name));
+            *compiled = CExpr::Lit(Value::DateTime(micros));
+            true
+        }
+    }
+}
+
+/// A constant string compared with a number column is read as a DOUBLE
+/// once, as MySQL reads it once: `a = '1x'` raises one 1292, not one for
+/// each row. Where the warning would be an error (a strict write) the
+/// string is kept, and each row's comparison raises it.
+fn text_as_number(ty: &elyra_core::ColumnType, value: Value) -> Value {
+    use elyra_core::ColumnType as T;
+    let Value::Text(text) = &value else {
+        return value;
+    };
+    if !matches!(ty, T::Int | T::UInt | T::Float | T::Decimal(..))
+        || crate::convert::is_double_text(text)
+        || crate::diag::in_strict_write()
+    {
+        return value;
+    }
+    if crate::convert::check_double_text(text).is_err() {
+        return value;
+    }
+    value.as_mysql_f64().map(Value::Float).unwrap_or(value)
 }
 
 /// Compile `operand [NOT] IN (list)` when every item is a constant or NULL and
@@ -247,8 +333,29 @@ fn compile_in_list(
     negated: bool,
     schema: &Schema,
 ) -> CExpr {
-    if matches!(operand, Expr::Tuple(_)) {
+    // An ENUM or SET against numbers is its index: the interpreter decides.
+    if matches!(operand, Expr::Tuple(_)) || predicate::is_member_column(operand, schema) {
         return ast(whole);
+    }
+    // A date column against strings: the interpreter raises MySQL's
+    // conditions for one that is not all a date.
+    if let CExpr::Col(index) = CExpr::compile(operand, schema) {
+        let temporal = schema.columns.get(index).is_some_and(|c| {
+            matches!(
+                c.ty,
+                elyra_core::ColumnType::Date | elyra_core::ColumnType::DateTime
+            )
+        });
+        if temporal
+            && list.iter().any(|item| {
+                matches!(
+                    item,
+                    Expr::Value(sqlparser::ast::Value::SingleQuotedString(_))
+                )
+            })
+        {
+            return ast(whole);
+        }
     }
     let mut items = Vec::with_capacity(list.len());
     for item in list {
@@ -266,6 +373,18 @@ fn compile_in_list(
         } else {
             value.clone()
         };
+        // Text against a number column is read as a number once.
+        let column_type = match CExpr::compile(operand, schema) {
+            CExpr::Col(index) => schema.columns.get(index).map(|c| c.ty.clone()),
+            _ => None,
+        };
+        let (value, integer) = match (&column_type, &value) {
+            (Some(ty), Value::Text(_)) if constant => {
+                let number = text_as_number(ty, value);
+                (number.clone(), predicate::int_constant(number))
+            }
+            _ => (value, integer),
+        };
         items.push((value, integer));
     }
     // The column's collation, or an explicit COLLATE on either side, as the
@@ -282,6 +401,18 @@ fn compile_in_list(
         collation,
         negated,
     }
+}
+
+fn is_comparison(op: &BinaryOperator) -> bool {
+    matches!(
+        op,
+        BinaryOperator::Eq
+            | BinaryOperator::NotEq
+            | BinaryOperator::Lt
+            | BinaryOperator::LtEq
+            | BinaryOperator::Gt
+            | BinaryOperator::GtEq
+    )
 }
 
 fn ast(expr: &Expr) -> CExpr {

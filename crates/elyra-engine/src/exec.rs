@@ -380,6 +380,70 @@ fn check_int_default_expr(column: &str, bits: u8, unsigned: bool, expr: &Expr) -
     Ok(())
 }
 
+/// Refuse a literal DEFAULT a DATE, DATETIME or TIMESTAMP column cannot
+/// hold, as MySQL does in strict mode (1067, after the 1292 it reads the
+/// value with): `'garbage'`, `'2024-02-30'`, and the zero date or a zero
+/// part where `NO_ZERO_DATE` or `NO_ZERO_IN_DATE` refuses it. Without strict
+/// mode it is the warning a stored value raises.
+fn check_temporal_default(
+    column: &str,
+    data_type: &DataType,
+    options: &[ColumnOption],
+    strict: bool,
+) -> Result<()> {
+    let ty = map_type(data_type)?;
+    let kind = match ty {
+        ColumnType::Date => "date",
+        ColumnType::DateTime => "datetime",
+        _ => return Ok(()),
+    };
+    // MySQL's YEAR is an integer here.
+    if matches!(data_type, DataType::Custom(..)) {
+        return Ok(());
+    }
+    fn literal(expr: &Expr) -> Option<Value> {
+        match expr {
+            Expr::Nested(inner) => literal(inner),
+            Expr::Value(sqlparser::ast::Value::Number(n, _)) => Some(
+                n.parse::<i64>()
+                    .map(Value::Int)
+                    .unwrap_or_else(|_| Value::Text(n.clone())),
+            ),
+            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
+                Some(Value::Text(s.clone()))
+            }
+            _ => None,
+        }
+    }
+    for option in options {
+        let ColumnOption::Default(expr) = option else {
+            continue;
+        };
+        let Some(value) = literal(expr) else {
+            continue;
+        };
+        if coerce(value.clone(), &ty, column).is_ok() {
+            continue;
+        }
+        let text = value.to_wire_string().unwrap_or_default();
+        if strict {
+            diag::raise(Level::Error, 1292, || {
+                format!("Incorrect {kind} value: '{text}' for column '{column}' at row 1")
+            });
+            return Err(Error::InvalidDefault(column.to_string()));
+        }
+        let code = temporal_warning_code(&value, &ty);
+        diag::warning(code, || {
+            if code == 1264 {
+                format!("Out of range value for column '{column}' at row 1")
+            } else {
+                format!("Data truncated for column '{column}' at row 1")
+            }
+        });
+    }
+    Ok(())
+}
+
 fn character_length(length: &Option<CharacterLength>) -> Option<u64> {
     match length {
         Some(CharacterLength::IntegerLength { length, .. }) => Some(*length),
@@ -388,11 +452,7 @@ fn character_length(length: &Option<CharacterLength>) -> Option<u64> {
 }
 
 fn exact_number(precision: &ExactNumberInfo) -> (u64, u64) {
-    match precision {
-        ExactNumberInfo::None => (10, 0),
-        ExactNumberInfo::Precision(precision) => (*precision, 0),
-        ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
-    }
+    crate::convert::decimal_precision(precision)
 }
 
 fn declaration(
@@ -947,12 +1007,10 @@ fn map_type(dt: &DataType) -> Result<ColumnType> {
         DataType::Time(_, _) => ColumnType::Time,
         DataType::JSON | DataType::JSONB => ColumnType::Json,
         DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
-            let (p, s) = match info {
-                sqlparser::ast::ExactNumberInfo::None => (10, 0),
-                sqlparser::ast::ExactNumberInfo::Precision(p) => (*p as u8, 0),
-                sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, s) => (*p as u8, *s as u8),
-            };
-            ColumnType::Decimal(p, s)
+            // DECIMAL(0) is DECIMAL(10,0), as in MySQL; a precision beyond
+            // 65 was refused before (see `convert::check_decimal_column`).
+            let (p, s) = crate::convert::decimal_precision(info);
+            ColumnType::Decimal(p.min(65) as u8, s.min(30) as u8)
         }
         DataType::Custom(name, args)
             if name
@@ -1100,11 +1158,18 @@ async fn create_table_named(
                 format!("Duplicate column name '{}'", col.name.value),
             ));
         }
+        crate::convert::check_decimal_column(&col.name.value, &col.data_type)?;
         let ty = map_type(&col.data_type)?;
         let declared_type = declaration_from_data_type(&col.data_type)?;
         let column_options: Vec<ColumnOption> =
             col.options.iter().map(|o| o.option.clone()).collect();
         check_int_default(&col.name.value, &col.data_type, &column_options)?;
+        check_temporal_default(
+            &col.name.value,
+            &col.data_type,
+            &column_options,
+            db.strict_sql_mode(),
+        )?;
         // ENUM columns are constrained to their declared members via a synthesized
         // CHECK (`col IN ('a','b',...)`), reusing the existing CHECK enforcement.
         // No on-disk format change (checks already live in TableDef); NULL passes
@@ -1809,10 +1874,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("net_write_timeout", "60".into()),
         ("performance_schema", "OFF".into()),
         ("protocol_version", "10".into()),
-        (
-            "sql_mode",
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
-        ),
+        ("sql_mode", crate::session::DEFAULT_SQL_MODE.into()),
         ("sql_notes", "ON".into()),
         ("system_time_zone", "UTC".into()),
         ("time_zone", "SYSTEM".into()),
@@ -4811,7 +4873,12 @@ async fn create_table_as(
     // by its value.
     let mut q = q.clone();
     crate::sessfn::keeping_column_names(&mut q, |_| {});
-    let (qschema, rows) = run_subquery_schema(db, vindex, &q).await?;
+    // The query's rows are written, so strict mode makes a conversion's
+    // warning an error, as in MySQL.
+    let (qschema, rows) = {
+        let _strict = diag::strict_write(db.strict_sql_mode());
+        run_subquery_schema(db, vindex, &q).await?
+    };
     // The declared types: the column list's, or else those of the columns
     // the query takes as they are (see `selected_declarations`).
     let (declarations, data_types): (Option<Vec<_>>, Vec<Option<DataType>>) =
@@ -5854,6 +5921,7 @@ async fn alter_change_column(
             )
         })?;
 
+    crate::convert::check_decimal_column(new_name.unwrap_or(old), data_type)?;
     let new_ty = map_type(data_type)?;
     let declared_type = altered_declaration(db, &def.name, data_type).await?;
     let old_ty = def.schema.columns[i].ty.clone();
@@ -5881,6 +5949,7 @@ async fn alter_change_column(
     let (nullable, meta) = options_to_meta(options);
     let column_name = new_name.unwrap_or(&def.schema.columns[i].name).to_string();
     check_int_default(&column_name, data_type, options)?;
+    check_temporal_default(&column_name, data_type, options, db.strict_sql_mode())?;
     validate_column_change(
         db,
         def,
@@ -6066,6 +6135,7 @@ async fn alter_column_op(
         }
         AlterColumnOperation::DropNotNull => def.schema.columns[i].nullable = true,
         AlterColumnOperation::SetDataType { data_type, .. } => {
+            crate::convert::check_decimal_column(&def.schema.columns[i].name, data_type)?;
             let new_ty = map_type(data_type)?;
             let declared_type = altered_declaration(db, &def.name, data_type).await?;
             let old_ty = def.schema.columns[i].ty.clone();
@@ -6453,6 +6523,7 @@ async fn alter_add_column(
             format!("Duplicate column name '{}'", col.name.value),
         ));
     }
+    crate::convert::check_decimal_column(&col.name.value, &col.data_type)?;
     let ty = map_type(&col.data_type)?;
     let declared_type = altered_declaration(db, &def.name, &col.data_type).await?;
     let options = col
@@ -6462,6 +6533,12 @@ async fn alter_add_column(
         .collect::<Vec<_>>();
     let (nullable, meta) = options_to_meta(&options);
     check_int_default(&col.name.value, &col.data_type, &options)?;
+    check_temporal_default(
+        &col.name.value,
+        &col.data_type,
+        &options,
+        db.strict_sql_mode(),
+    )?;
     let is_primary = options.iter().any(|option| {
         matches!(
             option,
@@ -7496,7 +7573,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 if !provided[i] && generated_exprs[i].is_none() {
                     if let Some(de) = &default_exprs[i] {
                         let col = &def.schema.columns[i];
-                        row[i] = coerce_into(eval_expr(de)?, col)?;
+                        row[i] = coerce_default(eval_expr(de)?, col)?;
                     }
                 }
             }
@@ -14264,10 +14341,13 @@ fn as_range(
     };
     let coerce_col = |col: usize, v: &Value| {
         let c = &def.schema.columns[col];
+        if not_a_member_key(c, v) {
+            return None;
+        }
         coerce(v.clone(), &c.ty, &c.name).ok()
     };
     if let Some(col) = ident_name(left).and_then(col_of) {
-        if let Ok(v) = eval_expr(right) {
+        if let Ok(v) = plan_constant(right) {
             if let Some(cv) = coerce_col(col, &v) {
                 let op = adjust_bound_op(op, &v, &cv);
                 return Ok(Some((col, op, cv)));
@@ -14275,7 +14355,7 @@ fn as_range(
         }
     }
     if let Some(col) = ident_name(right).and_then(col_of) {
-        if let Ok(v) = eval_expr(left) {
+        if let Ok(v) = plan_constant(left) {
             if let Some(cv) = coerce_col(col, &v) {
                 let flipped = match op {
                     Gt => Lt,
@@ -14290,6 +14370,20 @@ fn as_range(
         }
     }
     Ok(None)
+}
+
+/// Whether `v` is no key of the ENUM or SET column `col`: a number, which
+/// MySQL compares with the member's index (`WHERE e = 1`), not its text.
+fn not_a_member_key(col: &ColumnDef, v: &Value) -> bool {
+    col.result_metadata.members.is_some() && !matches!(v, Value::Text(_) | Value::Null)
+}
+
+/// A constant the planner reads ahead of the rows, to look keys up: read
+/// quietly, as MySQL raises nothing there (`WHERE a = '1x' + 0` over rows
+/// whose `a` is NULL warns of nothing); the filter raises the conditions as
+/// it reads the rows.
+fn plan_constant(e: &Expr) -> Result<Value> {
+    diag::quiet(|| eval_expr(e))
 }
 
 fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value)>> {
@@ -14316,7 +14410,8 @@ fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value
         return Ok(None);
     }
     let c = &def.schema.columns[col];
-    match (eval_expr(low), eval_expr(high)) {
+    match (plan_constant(low), plan_constant(high)) {
+        (Ok(lo), Ok(hi)) if not_a_member_key(c, &lo) || not_a_member_key(c, &hi) => Ok(None),
         (Ok(lo), Ok(hi)) => match (
             coerce(lo.clone(), &c.ty, &c.name),
             coerce(hi.clone(), &c.ty, &c.name),
@@ -16931,9 +17026,12 @@ fn eq_col_literal(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
     // column and has no value without a row. It is no key lookup then; the
     // scan's filter evaluates it per row. Propagating the error refused every
     // such comparison with 1054.
-    let Ok(original) = eval_expr(lit_expr) else {
+    let Ok(original) = plan_constant(lit_expr) else {
         return Ok(None);
     };
+    if not_a_member_key(col, &original) {
+        return Ok(None);
+    }
     match coerce(original.clone(), &col.ty, &col.name) {
         // A literal the column cannot hold exactly (`k = 1024.5` on an INT key)
         // matches nothing; seeking the rounded key would match the wrong row, so
@@ -16960,7 +17058,9 @@ fn literal_value(e: &Expr) -> Option<Value> {
     }
     static EMPTY: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
     let schema = EMPTY.get_or_init(|| Schema::new(Vec::new()));
-    predicate::eval_row(e, schema, &[]).ok()
+    // Read ahead of the rows, to plan: quietly, as MySQL raises nothing
+    // there; the rows raise the warnings when the filter reads them.
+    diag::quiet(|| predicate::eval_row(e, schema, &[])).ok()
 }
 
 /// `col IN (literal, ...)` on a PK or indexed column, as (column index, values).
@@ -17018,6 +17118,12 @@ fn in_list_lookup(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
                 // of a non-match, which the residual filter re-applies -- so it can
                 // be skipped for lookup purposes.
                 Some(v) if v.is_null() => {}
+                // An ENUM or SET is compared with a number by its index,
+                // not by the text its key holds.
+                Some(v) if not_a_member_key(coldef, &v) => {
+                    usable = false;
+                    break;
+                }
                 Some(v) => match coerce(v.clone(), &coldef.ty, &coldef.name) {
                     // As for `=`: a rounded key would match a row the literal does
                     // not, so an inexact member sends the whole list to a scan.
@@ -18893,7 +18999,14 @@ fn coerce_assigned(
     row_number: usize,
 ) -> Result<Value> {
     if db.strict_sql_mode() && !ignore {
-        return coerce_to_column(v, col, true);
+        // MySQL's 1292 names the row: `Incorrect date value: '0000-00-00'
+        // for column 'd' at row 1`.
+        return coerce_to_column(v, col, true).map_err(|error| match error {
+            Error::IncorrectValue(text) if text.ends_with('\'') => {
+                Error::IncorrectValue(format!("{text} at row {row_number}"))
+            }
+            other => other,
+        });
     }
     // What strict mode refuses is stored as MySQL stores it without, with
     // the error as a warning: `'abc'` in an INT is 0 with 1366.
@@ -18909,11 +19022,19 @@ fn coerce_assigned(
                     ColumnType::Date | ColumnType::DateTime | ColumnType::Time
                 ) =>
                 {
-                    diag::warning(1265, || {
-                        format!(
-                            "Data truncated for column '{}' at row {row_number}",
-                            col.name
-                        )
+                    let code = temporal_warning_code(&v, &col.ty);
+                    diag::warning(code, || {
+                        if code == 1264 {
+                            format!(
+                                "Out of range value for column '{}' at row {row_number}",
+                                col.name
+                            )
+                        } else {
+                            format!(
+                                "Data truncated for column '{}' at row {row_number}",
+                                col.name
+                            )
+                        }
                     })
                 }
                 1366 if matches!(&v, Value::Text(_)) && is_numeric_column(&col.ty) => {
@@ -19462,6 +19583,9 @@ pub async fn delete(
     del: &Delete,
     limit_override: Option<usize>,
 ) -> Result<QueryResult> {
+    // In strict mode a conversion's warning is an error here too, as in
+    // MySQL: `DELETE FROM t WHERE s = 7` fails on an `s` of `'x'`.
+    let _strict = diag::strict_write(db.strict_sql_mode());
     let relations = match &del.from {
         FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => v,
     };
@@ -30837,6 +30961,26 @@ fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
     coerce_to_column(v, col, true)
 }
 
+/// A column's `DEFAULT` written to a row that does not name the column. A
+/// zero date default -- created where `sql_mode` allowed it -- is stored as
+/// it is, as MySQL stores it: `INSERT INTO t VALUES ()` is not refused
+/// under `NO_ZERO_DATE`, an explicit `'0000-00-00'` is.
+fn coerce_default(v: Value, col: &ColumnDef) -> Result<Value> {
+    match coerce_to_column(v.clone(), col, true) {
+        Err(Error::IncorrectValue(_))
+            if matches!(col.ty, ColumnType::Date | ColumnType::DateTime)
+                && matches!(
+                    stored_datetime_checked(&v),
+                    Err(elyra_core::datetime::NotADate::Zero
+                        | elyra_core::datetime::NotADate::ZeroInDate)
+                ) =>
+        {
+            coerce_to_column(v, col, false)
+        }
+        other => other,
+    }
+}
+
 /// `v` as written to `col`, in strict SQL mode or not: converted to its
 /// type, a YEAR by MySQL's YEAR rules, and a DATETIME or TIME rounded to the
 /// column's fractional-second digits.
@@ -30920,7 +31064,7 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
             | Value::Float(_)),
         ) => match stored_datetime(&v).filter(|r| !(strict && r.truncated)) {
             Some(read) => Value::Date(read.micros.div_euclid(86_400_000_000) as i32),
-            None if !strict => Value::Text("0000-00-00".into()),
+            None if !strict || zero_date_allowed(&v) => Value::Text("0000-00-00".into()),
             None => return Err(incorrect_temporal("date", &v, col)),
         },
         (ColumnType::DateTime, Value::DateTime(t)) => Value::DateTime(t),
@@ -30933,7 +31077,7 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
             | Value::Float(_)),
         ) => match stored_datetime(&v).filter(|r| !(strict && r.truncated)) {
             Some(read) => Value::DateTime(read.micros),
-            None if !strict => Value::Text("0000-00-00 00:00:00".into()),
+            None if !strict || zero_date_allowed(&v) => Value::Text("0000-00-00 00:00:00".into()),
             None => return Err(incorrect_temporal("datetime", &v, col)),
         },
         (ColumnType::Decimal(_, sc), Value::Text(s)) => elyra_core::value::parse_decimal(&s, *sc)
@@ -30942,6 +31086,11 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
         (ColumnType::Decimal(_, sc), Value::Int(i)) => {
             Value::Decimal(i as i128 * 10i128.pow(*sc as u32), *sc)
         }
+        // TRUE and a comparison's result are 1 and 0, as in MySQL.
+        (ColumnType::Decimal(_, sc), Value::Bool(b)) => {
+            Value::Decimal(i128::from(b) * 10i128.pow(*sc as u32), *sc)
+        }
+        (ColumnType::Float, Value::Bool(b)) => Value::Float(f64::from(u8::from(b))),
         (ColumnType::Decimal(_, sc), Value::Float(f)) => {
             elyra_core::value::parse_decimal(&f.to_string(), *sc)
                 .map(|(u, s)| Value::Decimal(u, s))
@@ -31083,15 +31232,66 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
 /// before year 1000 that CAST takes. `truncated` when text followed the
 /// value or a DATE's number had a fraction (`20240115.5`).
 fn stored_datetime(v: &Value) -> Option<elyra_core::datetime::DateTimeRead> {
+    stored_datetime_checked(v).ok()
+}
+
+/// [`stored_datetime`], telling why a value is no date.
+fn stored_datetime_checked(
+    v: &Value,
+) -> std::result::Result<elyra_core::datetime::DateTimeRead, elyra_core::datetime::NotADate> {
+    use elyra_core::datetime::{self as dt, NotADate};
     match v {
-        Value::Text(s) => elyra_core::datetime::read_datetime(s),
+        Value::Text(s) => dt::check_datetime(s),
         _ => {
-            let (negative, whole, nanos) = v.temporal_parts()?;
+            let (negative, whole, nanos) = v.temporal_parts().ok_or(NotADate::Invalid)?;
             if negative {
-                return None;
+                return Err(NotADate::Invalid);
             }
-            elyra_core::datetime::number_to_datetime(i64::try_from(whole).ok()?, nanos, false)
+            let whole = i64::try_from(whole).map_err(|_| NotADate::Invalid)?;
+            dt::check_number_datetime(whole, nanos, false)
         }
+    }
+}
+
+/// `v` is the zero date (`'0000-00-00'`, `0`) and `sql_mode` has no
+/// `NO_ZERO_DATE`: MySQL stores it as it is, in strict mode too.
+fn zero_date_allowed(v: &Value) -> bool {
+    !diag::modes().no_zero_date
+        && stored_datetime_checked(v) == Err(elyra_core::datetime::NotADate::Zero)
+}
+
+/// The warning MySQL raises for a value a DATE, DATETIME or TIMESTAMP column
+/// cannot hold, outside strict mode: 1264 "Out of range" for a day beyond
+/// its month, and for a zero date or part that `NO_ZERO_DATE` or
+/// `NO_ZERO_IN_DATE` refuses; 1265 "Data truncated" for anything else.
+fn temporal_warning_code(v: &Value, ty: &ColumnType) -> u16 {
+    use elyra_core::datetime::NotADate;
+    match ty {
+        ColumnType::Date | ColumnType::DateTime => {
+            let modes = diag::modes();
+            match stored_datetime_checked(v) {
+                Err(NotADate::OutOfRange) => 1264,
+                Err(NotADate::Zero) if modes.no_zero_date => 1264,
+                Err(NotADate::ZeroInDate) if modes.no_zero_in_date => 1264,
+                _ => 1265,
+            }
+        }
+        // A time's shape beyond its range (`'25:61:00'`, `'900:00:00'`) is
+        // out of range; anything else (`'abc'`, `'10:00x'`) truncated.
+        ColumnType::Time => match v {
+            Value::Text(text)
+                if text.trim().chars().next().is_some()
+                    && text
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | '-')) =>
+            {
+                1264
+            }
+            Value::Text(_) => 1265,
+            _ => 1264,
+        },
+        _ => 1265,
     }
 }
 

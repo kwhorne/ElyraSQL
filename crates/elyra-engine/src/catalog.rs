@@ -191,6 +191,7 @@ impl TableDef {
                 zerofill: false,
                 hybrid: false,
                 declared_int: None,
+                members: None,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {
@@ -609,6 +610,36 @@ impl ColumnDeclaration {
     /// `tinyint(1)`, else 4 for a `tinyint`, 6 for a `smallint`, 9 for a
     /// `mediumint` and 11 for an `int`, one less unsigned. `None` for a
     /// BIGINT, any other column, and a BOOL, which has its own type.
+    /// An ENUM's or SET's members, read back from `enum('a','b')`.
+    pub fn members(&self) -> Option<elyra_core::Members> {
+        let set = match self.data_type.as_str() {
+            "enum" => false,
+            "set" => true,
+            _ => return None,
+        };
+        let inner = self.column_type.split_once('(')?.1.strip_suffix(')')?;
+        let mut names = Vec::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\'' {
+                continue;
+            }
+            let mut name = String::new();
+            loop {
+                match chars.next()? {
+                    '\'' if chars.peek() == Some(&'\'') => {
+                        chars.next();
+                        name.push('\'');
+                    }
+                    '\'' => break,
+                    c => name.push(c),
+                }
+            }
+            names.push(name);
+        }
+        Some(elyra_core::Members::intern(set, names))
+    }
+
     pub fn declared_int(&self, ty: &elyra_core::ColumnType) -> Option<elyra_core::DeclaredInt> {
         use elyra_core::IntKind;
         if !matches!(
@@ -1025,6 +1056,7 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             column.result_metadata.year = declaration.data_type == "year";
             column.result_metadata.zerofill = column.result_metadata.year;
             column.result_metadata.declared_int = declaration.declared_int(&column.ty);
+            column.result_metadata.members = declaration.members();
         }
     }
     if db.schema_cache_ok() {

@@ -425,14 +425,11 @@ async fn string_arithmetic_and_division_by_zero() {
             "Warning 1292 Truncated incorrect DOUBLE value: 'abc'"
         ]
     );
-    // 1365 only under ERROR_FOR_DIVISION_BY_ZERO, which strict writes fail on.
+    // 1365 only under ERROR_FOR_DIVISION_BY_ZERO (in the default
+    // `sql_mode`), which strict writes fail on.
+    run(&e, &s, "SET sql_mode = 'STRICT_TRANS_TABLES'").await;
     assert_eq!(warnings(&e, &s, "SELECT 1 / 0").await, (0, vec![]));
-    run(
-        &e,
-        &s,
-        "SET sql_mode = 'STRICT_TRANS_TABLES,ERROR_FOR_DIVISION_BY_ZERO'",
-    )
-    .await;
+    run(&e, &s, "SET sql_mode = DEFAULT").await;
     let (count, shown) = warnings(&e, &s, "SELECT 1 / 0, 1 DIV 0, 1 % 0, MOD(1, 0)").await;
     assert_eq!(count, 4);
     assert!(shown.iter().all(|w| w == "Warning 1365 Division by 0"));

@@ -15,6 +15,7 @@ mod catalog;
 mod cexpr;
 mod colcache;
 pub mod collmig;
+mod convert;
 mod cpred;
 mod definer;
 pub mod diag;
@@ -190,6 +191,7 @@ type RetryGates = std::sync::Arc<
 
 impl Engine {
     pub fn new(db: Db) -> Self {
+        diag::carry_into_reads();
         Self {
             db,
             vindex: vindex::VectorRegistry::new(),
@@ -3315,6 +3317,8 @@ impl Engine {
                     _guards.push(lockmgr::transient(&self.locks, &t, mode).await?);
                 }
             }
+            // The constants this statement reads once are its own.
+            let _once = diag::once_scope();
             self.execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
                 .await
         }
@@ -9954,7 +9958,7 @@ mod sqlx_session_setup_tests {
         // And the variable is untouched by any of them.
         assert_eq!(
             text(&row(&engine, &session, "SELECT @@sql_mode").await[0]),
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+            crate::session::DEFAULT_SQL_MODE
         );
     }
 
@@ -12876,6 +12880,8 @@ mod schema_cache_race_tests {
 #[cfg(test)]
 mod prepared_plan_tests;
 
+#[cfg(test)]
+mod conversion_warnings_tests;
 #[cfg(test)]
 mod text_limit_tests;
 #[cfg(test)]

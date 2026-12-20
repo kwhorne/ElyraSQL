@@ -16,7 +16,8 @@
 pub mod binlog;
 mod db;
 pub use db::{
-    read_batch_in_place, read_in_place, CloseWaiter, Consensus, Db, Validation, WriteEvent, WriteOp,
+    read_batch_in_place, read_in_place, set_read_context, CloseWaiter, Consensus, Db, ReadContext,
+    Validation, WriteEvent, WriteOp,
 };
 
 mod cache;
