@@ -9988,6 +9988,14 @@ async fn select_inner(
         Some(e) => Some(eval_usize(e)?),
         None => None,
     };
+    // Window functions over groups: after the grouping, one row a group.
+    if let Some(result) = Box::pin(windows_over_groups(
+        db, vindex, query, select, offset, limit,
+    ))
+    .await?
+    {
+        return Ok(result);
+    }
     // Resolve uncorrelated WHERE subqueries into literals / value lists
     // (IN / scalar / EXISTS). A subquery that references an outer column fails
     // to resolve standalone; that marks the filter as correlated, handled
@@ -20204,6 +20212,54 @@ async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<S
 /// over `schema`, counting a `*` as the columns it stands for. `SELECT *
 /// ... ORDER BY 2` read the second item of the list, which was not there,
 /// and sorted by the constant 2: not at all.
+/// `projection` with each `*` made the columns of `schema` it stands for,
+/// each named as its column: what the select list is once the tables are
+/// known.
+fn expand_projection_stars(
+    projection: &[sqlparser::ast::SelectItem],
+    schema: &Schema,
+) -> Vec<sqlparser::ast::SelectItem> {
+    use sqlparser::ast::{Ident, SelectItem};
+    let column_item = |index: usize| {
+        let column = &schema.columns[index];
+        let name = column_name(column);
+        let mut parts: Vec<Ident> = column.qualifier.iter().cloned().map(Ident::new).collect();
+        parts.push(Ident::new(name));
+        let expr = match parts.len() {
+            1 => Expr::Identifier(parts.remove(0)),
+            _ => Expr::CompoundIdentifier(parts),
+        };
+        SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::new(name),
+        }
+    };
+    let mut out = Vec::with_capacity(projection.len());
+    for item in projection {
+        let columns: Vec<usize> = match item {
+            SelectItem::Wildcard(_) => unqualified_wildcard_indices(schema),
+            SelectItem::QualifiedWildcard(object, _) => {
+                let unqualified_schema = schema
+                    .columns
+                    .iter()
+                    .all(|column| column.qualifier.is_empty());
+                (0..schema.columns.len())
+                    .filter(|&index| {
+                        wildcard_column_name(&schema.columns[index], object, unqualified_schema)
+                            .is_some()
+                    })
+                    .collect()
+            }
+            other => {
+                out.push(other.clone());
+                continue;
+            }
+        };
+        out.extend(columns.into_iter().map(column_item));
+    }
+    out
+}
+
 fn projection_item_at(
     projection: &[sqlparser::ast::SelectItem],
     schema: &Schema,
@@ -21516,13 +21572,459 @@ async fn window_select(
     offset: usize,
     limit: Option<usize>,
 ) -> Result<QueryResult> {
-    use sqlparser::ast::SelectItem;
     // Resolve any named windows (`WINDOW w AS (...)` + `OVER w`) into inline
     // window specs, so the rest of the pipeline only sees WindowSpecs.
     let resolved = resolve_named_windows(select)?;
-    let select = &resolved;
     let rows = scan_rows(db, def, filter).await?;
-    let schema = &def.schema;
+    let default_table = single_relation_alias(&resolved);
+    window_rows(
+        &resolved,
+        rows,
+        &def.schema,
+        default_table,
+        order_exprs,
+        offset,
+        limit,
+    )
+}
+
+/// Whether `expr` is a call of an aggregate over the group (not over a
+/// window: `SUM(n) OVER ()` is a window function) or of `GROUPING`.
+fn is_group_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(function) if function.over.is_none() => {
+            aggregate::is_aggregate_call(expr)
+                || function
+                    .name
+                    .0
+                    .last()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("grouping"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is itself a subquery.
+fn is_subquery_node(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+    )
+}
+
+/// Whether `expr` has a group aggregate outside its subqueries.
+fn has_group_aggregate(expr: &Expr) -> bool {
+    use sqlparser::ast::{Visit, Visitor};
+    struct Find;
+    impl Visitor for Find {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_group_aggregate(expr) {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    expr.visit(&mut Find).is_break()
+}
+
+/// A grouped query with window functions in its select list: `SELECT c,
+/// ROW_NUMBER() OVER (ORDER BY c) FROM t GROUP BY c`, `SUM(COUNT(*)) OVER
+/// ()`, `RANK() OVER (ORDER BY SUM(n))`. MySQL computes the windows over the
+/// groups -- one row a group, after `HAVING` and `WITH ROLLUP` -- and the
+/// window path read the table's rows, ungrouped: a row for each, or for an
+/// aggregate inside a window an error.
+///
+/// The query is split in two. The groups are a query of their own: its
+/// select list is what the windows and the select list read of a group --
+/// every aggregate, and every column outside one -- each named
+/// `__elyra_g<k>`, with the query's FROM, WHERE, GROUP BY and HAVING. The
+/// windows then run over its rows ([`window_rows`]), the select list and
+/// `ORDER BY` reading those names, and keep the select list's names. A `*`
+/// is the tables' columns. `None` when the query is not grouped or has no
+/// window; an error (1235) for what this does not take -- a correlated
+/// subquery, a window function in `ORDER BY` -- rather than the window
+/// path's run over the table's rows.
+async fn windows_over_groups(
+    db: &Session,
+    vindex: &VectorRegistry,
+    query: &SqlQuery,
+    select: &Select,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<Option<QueryResult>> {
+    use sqlparser::ast::{GroupByExpr, Ident, SelectItem, VisitMut, VisitorMut};
+    let order_window = query
+        .order_by
+        .as_ref()
+        .is_some_and(|order_by| order_by.exprs.iter().any(|o| expr_has_window(&o.expr)));
+    if !projection_has_window(&select.projection) && !order_window {
+        return Ok(None);
+    }
+    let grouped = matches!(&select.group_by, GroupByExpr::Expressions(exprs, _) if !exprs.is_empty())
+        || select.projection.iter().any(|item| match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                has_group_aggregate(expr)
+            }
+            _ => false,
+        });
+    if !grouped {
+        return Ok(None);
+    }
+    // The tables' columns, for a `*` and for what `GROUP BY` and `HAVING`
+    // read as a column rather than a select-list name. A CTE is a derived
+    // table by now (`select_inner` expands them first), read as one.
+    let ctes = std::collections::HashMap::new();
+    let mut source = Some(Schema::new(Vec::new()));
+    for table in &select.from {
+        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+            Ok(schema) => {
+                source = source.map(|source| combined_join_schema(&source, &schema));
+            }
+            Err(Error::Unsupported(_)) => source = None,
+            Err(error) => return Err(error),
+        }
+    }
+    let mut select = resolve_named_windows(select)?;
+    let star = select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    });
+    if star {
+        let Some(source) = &source else {
+            return Err(Error::Unsupported(
+                "a * in a grouped query with window functions over this FROM".into(),
+            ));
+        };
+        select.projection = expand_projection_stars(&select.projection, source);
+    }
+    // The rows of a grouped query are its groups everywhere after this; the
+    // window path below reads the table's rows. What this does not take is
+    // refused, not run there.
+    let mut order: Vec<sqlparser::ast::OrderByExpr> = query
+        .order_by
+        .as_ref()
+        .map(|order_by| order_by.exprs.clone())
+        .unwrap_or_default();
+    if order_window {
+        return Err(Error::Unsupported(
+            "a window function in the ORDER BY of a grouped query".into(),
+        ));
+    }
+    // An uncorrelated subquery in the select list or `ORDER BY` is one
+    // value: put in. One that reads the group's row is not taken here.
+    let correlated = || {
+        Error::Unsupported("a correlated subquery in a grouped query with window functions".into())
+    };
+    for item in &mut select.projection {
+        let (expr, alias) = match item {
+            SelectItem::UnnamedExpr(expr) => (expr.clone(), None),
+            SelectItem::ExprWithAlias { expr, alias } => (expr.clone(), Some(alias.clone())),
+            _ => continue,
+        };
+        if !expr_has_subquery(&expr) {
+            continue;
+        }
+        let Ok(resolved) = Box::pin(resolve_subqueries(db, vindex, expr.clone())).await else {
+            return Err(correlated());
+        };
+        *item = SelectItem::ExprWithAlias {
+            expr: resolved,
+            alias: alias.unwrap_or_else(|| Ident::new(expr.to_string())),
+        };
+    }
+    for o in &mut order {
+        if expr_has_subquery(&o.expr) {
+            let Ok(resolved) = Box::pin(resolve_subqueries(db, vindex, o.expr.clone())).await
+            else {
+                return Err(correlated());
+            };
+            o.expr = resolved;
+        }
+    }
+    let select = select;
+    let order = order;
+
+    // What a group gives the windows and the select list, by name.
+    struct Hide<'a> {
+        hidden: &'a mut Vec<Expr>,
+        // Output names `ORDER BY` reads as they are.
+        keep: &'a [String],
+    }
+    impl Hide<'_> {
+        fn name(&mut self, expr: &Expr) -> Expr {
+            let at = match self.hidden.iter().position(|hidden| hidden == expr) {
+                Some(at) => at,
+                None => {
+                    self.hidden.push(expr.clone());
+                    self.hidden.len() - 1
+                }
+            };
+            Expr::Identifier(Ident::new(format!("__elyra_g{at}")))
+        }
+    }
+    impl VisitorMut for Hide<'_> {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let hide = match expr {
+                _ if is_group_aggregate(expr) => true,
+                Expr::Identifier(ident) => {
+                    ident.quote_style != Some('"')
+                        && !self
+                            .keep
+                            .iter()
+                            .any(|name| predicate::identifier_eq(name, &ident.value))
+                }
+                Expr::CompoundIdentifier(_) => true,
+                _ => false,
+            };
+            if hide {
+                *expr = self.name(expr);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut hidden: Vec<Expr> = Vec::new();
+    let mut outer = select.clone();
+    let mut names = Vec::with_capacity(outer.projection.len());
+    for item in &mut outer.projection {
+        let (expr, name) = match item {
+            SelectItem::UnnamedExpr(expr) => {
+                let name = ident_name(expr)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| expr.to_string());
+                (expr.clone(), name)
+            }
+            SelectItem::ExprWithAlias { expr, alias } => (expr.clone(), alias.value.clone()),
+            _ => unreachable!("a * was refused above"),
+        };
+        let mut expr = expr;
+        let _ = VisitMut::visit(
+            &mut expr,
+            &mut Hide {
+                hidden: &mut hidden,
+                keep: &[],
+            },
+        );
+        *item = SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::new(name.clone()),
+        };
+        names.push(name);
+    }
+    let mut order_exprs = Vec::with_capacity(order.len());
+    for o in &order {
+        let mut expr = o.expr.clone();
+        let _ = VisitMut::visit(
+            &mut expr,
+            &mut Hide {
+                hidden: &mut hidden,
+                keep: &names,
+            },
+        );
+        order_exprs.push((expr, o.asc.unwrap_or(true)));
+    }
+
+    // The groups. A name the select list gives (`GROUP BY u`, `HAVING s >
+    // 1`) is its item's expression there, unless it is a column of the
+    // tables, which GROUP BY takes first.
+    let aliases: Vec<(String, Expr)> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } if !expr_has_window(expr) => {
+                Some((alias.value.clone(), expr.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let source = source.unwrap_or_else(|| Schema::new(Vec::new()));
+    let is_column = |ident: &Ident| {
+        predicate::resolve_index_parts(std::slice::from_ref(ident), &source).is_ok()
+    };
+    let alias_of = |name: &str| {
+        aliases
+            .iter()
+            .find(|(alias, _)| predicate::identifier_eq(alias, name))
+            .map(|(_, expr)| expr)
+    };
+    // `GROUP BY name`: the tables' column first, then the select list's.
+    let group_alias = |expr: &Expr| -> Option<Expr> {
+        let Expr::Identifier(ident) = expr else {
+            return None;
+        };
+        if is_column(ident) {
+            return None;
+        }
+        alias_of(&ident.value).map(|expr| Expr::Nested(Box::new(expr.clone())))
+    };
+    let mut inner_select = select.clone();
+    inner_select.projection = hidden
+        .iter()
+        .enumerate()
+        .map(|(at, expr)| SelectItem::ExprWithAlias {
+            expr: expr.clone(),
+            alias: Ident::new(format!("__elyra_g{at}")),
+        })
+        .collect();
+    inner_select.named_window = Vec::new();
+    inner_select.distinct = None;
+    if let GroupByExpr::Expressions(exprs, _) = &mut inner_select.group_by {
+        for expr in exprs {
+            if let Some(item) = group_alias(expr) {
+                *expr = item;
+            }
+        }
+    }
+    // The columns `GROUP BY` names, by their name.
+    let group_columns: Vec<Expr> = match &inner_select.group_by {
+        GroupByExpr::Expressions(exprs, _) => exprs
+            .iter()
+            .filter(|expr| matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)))
+            .cloned()
+            .collect(),
+        GroupByExpr::All(_) => Vec::new(),
+    };
+    let group_column = |name: &str| {
+        group_columns.iter().find(|expr| {
+            let last = match expr {
+                Expr::Identifier(ident) => Some(ident),
+                Expr::CompoundIdentifier(parts) => parts.last(),
+                _ => None,
+            };
+            last.is_some_and(|ident| predicate::identifier_eq(&ident.value, name))
+        })
+    };
+    // `HAVING name`, as MySQL reads it: a column `GROUP BY` names, when the
+    // select list's item by the name is not that column (MySQL warns 1052);
+    // else the select list's item; else the tables' column. A column is
+    // read from the group, through a hidden item of the groups' query --
+    // which, as any grouped query here, sees only what it selects.
+    if let Some(having) = inner_select.having.as_mut() {
+        struct Having<'a> {
+            hidden: &'a mut Vec<Expr>,
+            alias_of: &'a dyn Fn(&str) -> Option<&'a Expr>,
+            group_column: &'a dyn Fn(&str) -> Option<&'a Expr>,
+            // Depth inside aggregates and subqueries, whose names are the
+            // tables'.
+            skip: usize,
+        }
+        impl Having<'_> {
+            /// `expr` read from the group: its columns and aggregates the
+            /// groups' hidden items.
+            fn hide(&mut self, expr: &Expr) -> Expr {
+                let mut expr = expr.clone();
+                let _ = VisitMut::visit(
+                    &mut expr,
+                    &mut Hide {
+                        hidden: self.hidden,
+                        keep: &[],
+                    },
+                );
+                expr
+            }
+        }
+        impl VisitorMut for Having<'_> {
+            type Break = ();
+            fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+                if is_group_aggregate(expr) || is_subquery_node(expr) {
+                    self.skip += 1;
+                    return ControlFlow::Continue(());
+                }
+                if self.skip > 0 {
+                    return ControlFlow::Continue(());
+                }
+                let replacement = match expr {
+                    Expr::Identifier(ident)
+                        if ident.quote_style != Some('"')
+                            && !ident.value.starts_with("__elyra_g") =>
+                    {
+                        let item = (self.alias_of)(&ident.value);
+                        match (self.group_column)(&ident.value) {
+                            Some(column) if item != Some(column) => Some(self.hide(column)),
+                            _ => match item {
+                                Some(item) => Some(Expr::Nested(Box::new(self.hide(item)))),
+                                None => Some(self.hide(&expr.clone())),
+                            },
+                        }
+                    }
+                    Expr::CompoundIdentifier(_) => Some(self.hide(&expr.clone())),
+                    _ => None,
+                };
+                if let Some(replacement) = replacement {
+                    *expr = replacement;
+                }
+                ControlFlow::Continue(())
+            }
+            fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+                if is_group_aggregate(expr) || is_subquery_node(expr) {
+                    self.skip -= 1;
+                }
+                ControlFlow::Continue(())
+            }
+        }
+        let _ = VisitMut::visit(
+            having,
+            &mut Having {
+                hidden: &mut hidden,
+                alias_of: &alias_of,
+                group_column: &group_column,
+                skip: 0,
+            },
+        );
+        inner_select.projection = hidden
+            .iter()
+            .enumerate()
+            .map(|(at, expr)| SelectItem::ExprWithAlias {
+                expr: expr.clone(),
+                alias: Ident::new(format!("__elyra_g{at}")),
+            })
+            .collect();
+    }
+    let mut inner = query.clone();
+    *inner.body = SetExpr::Select(Box::new(inner_select));
+    inner.order_by = None;
+    inner.limit = None;
+    inner.offset = None;
+    inner.limit_by = Vec::new();
+    inner.fetch = None;
+    let QueryResult::Rows(mut stream) = Box::pin(super::exec::select(db, vindex, &inner)).await?
+    else {
+        return Err(Error::Query(
+            "the groups of a windowed query gave no rows".into(),
+        ));
+    };
+    let mut rows = Vec::new();
+    loop {
+        let batch = stream.next_batch(1024).await?;
+        if batch.is_empty() {
+            break;
+        }
+        rows.extend(batch);
+    }
+    let schema = stream.schema.clone();
+    // The groups' columns say their table as a grouped query's do.
+    window_rows(&outer, rows, &schema, None, &order_exprs, offset, limit).map(Some)
+}
+
+/// The window functions of `select`'s projection (its named windows already
+/// inline) over `rows` of `schema`, then its `ORDER BY` and its page: the
+/// tail of [`window_select`], shared with [`windows_over_groups`], whose rows
+/// are the groups.
+/// `default_table` names the source table of the columns `schema` does not.
+fn window_rows(
+    select: &Select,
+    rows: Vec<Vec<Value>>,
+    schema: &Schema,
+    default_table: Option<String>,
+    order_exprs: &[(Expr, bool)],
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<QueryResult> {
+    use sqlparser::ast::SelectItem;
 
     // Precompute each window function's value per row.
     let mut win_exprs: Vec<Expr> = Vec::new();
@@ -21664,7 +22166,6 @@ async fn window_select(
     // Result metadata: a column that came straight from a relation keeps that
     // relation's name; a window value or an expression has no source table.
     let mut tables: Vec<String> = Vec::with_capacity(plan.len());
-    let default_table = single_relation_alias(select);
     for (column_index, planned) in plan.iter().enumerate() {
         let source = planned
             .source_column
@@ -23762,7 +24263,17 @@ impl sqlparser::ast::Visitor for FunctionValidator {
         let name = function_name(function);
         let aggregate = function.over.is_none() && aggregate_function(&name);
         let window = function.over.is_some();
-        if (aggregate || window) && (self.aggregate_depth != 0 || self.window_depth != 0) {
+        // An aggregate inside a window function's arguments or its window
+        // is the group's (`SUM(COUNT(*)) OVER ()`, `RANK() OVER (ORDER BY
+        // SUM(n))`), as in MySQL: the window runs over the groups.
+        if aggregate && self.aggregate_depth != 0 {
+            // MySQL 1111.
+            self.error = Some(Error::InvalidGroupFunction(
+                "an aggregate inside an aggregate".into(),
+            ));
+            return std::ops::ControlFlow::Break(());
+        }
+        if window && (self.aggregate_depth != 0 || self.window_depth != 0) {
             self.error = Some(Error::Query(
                 "aggregate and window functions cannot be nested".into(),
             ));
