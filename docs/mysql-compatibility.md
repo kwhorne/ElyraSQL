@@ -425,9 +425,9 @@ gaps:
   (`ADDTIME('01:00:00', '1') + 0`) is the number its text starts with, where
   MySQL reads the time (10001); `TIMESTAMP(x, t)` of a date with a zero part
   (`'2024-00-00'`) is NULL, where MySQL computes one, and so is `TIMEDIFF`
-  of two such datetimes (`'0000-00-00 01:00:00'`); and a TIME as
-  `TIMESTAMP`'s first argument takes today's date in UTC rather than in the
-  session's time zone.
+  of two such datetimes (`'0000-00-00 01:00:00'`). A TIME as `TIMESTAMP`'s
+  first argument takes the statement's date in the session time zone, as
+  `CURDATE()` does (since Unreleased; it was UTC's).
 - **Dates and times are described as binary** (since 1.13.17): every DATE,
   DATETIME, TIMESTAMP and TIME column and expression is sent with the BINARY
   flag and the binary charset, as MySQL sends it, except `COALESCE`,
@@ -662,12 +662,12 @@ gaps:
   `2024-01-01 00:00:01.000000`, a `DATETIME(6)`; `+ INTERVAL 1.5 SECOND` has
   one digit). A TIME read as a date (`EXTRACT(YEAR_MONTH ...)`, `YEAR()`,
   `DATE()`, `TO_DAYS()`, `DATE_FORMAT()`, `TIMESTAMPDIFF()`, ...) is today at
-  that time; it was 1970-01-01. `TIMESTAMPADD`/`TIMESTAMPDIFF` over a table
+  that time; it was 1970-01-01. Today is `CURDATE()`'s date: the
+  statement's, in the session time zone. `TIMESTAMPADD`/`TIMESTAMPDIFF` over a table
   work (the unit was read as a column, 1054), take MySQL's `SQL_TSI_` unit
   names, and refuse any other unit with 1064. Not yet: an interval on text
   (`'2024-01-01' + INTERVAL 1 DAY`) is typed DATE or DATETIME, where MySQL
-  types it as text (the text sent is the same); today's date is UTC's, not
-  the session time zone's; a hex literal as an interval value (`INTERVAL
+  types it as text (the text sent is the same); a hex literal as an interval value (`INTERVAL
   0x10 DAY`) is 0; MySQL wraps a TIME plus a huge interval (`INTERVAL
   9223372036854775807 SECOND`) where this is NULL with warning 1441.
 - **`YEAR` columns** work as in MySQL (since 1.13.16): a number 1-69 is

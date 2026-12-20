@@ -18976,6 +18976,12 @@ async fn interval_results_match_mysql() {
                 (T::MYSQL_TYPE_LONGLONG, 0),
             ],
         ),
+        // `SQL_TSI_` units are typed as the plain ones.
+        (
+            "SELECT TIMESTAMPADD(SQL_TSI_SECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00'), TIMESTAMPADD(SQL_TSI_HOUR, 1, CAST(NULL AS TIME))",
+            "2024-01-01 00:00:01.5,NULL",
+            vec![(T::MYSQL_TYPE_DATETIME, 1), (T::MYSQL_TYPE_TIME, 0)],
+        ),
         // A column of NULLs keeps the type.
         (
             "SELECT t + INTERVAL 1 HOUR, t + INTERVAL 1 DAY, d + INTERVAL 1 DAY, dt3 + INTERVAL 1 MINUTE, TIMESTAMPADD(MICROSECOND, 1, d), CAST(NULL AS DATE) + INTERVAL 1.5 SECOND FROM ti WHERE id = 2",
@@ -19046,6 +19052,29 @@ async fn interval_results_match_mysql() {
             ]
         );
     }
+    // An alias the query wrote keeps its text, `?1` and all, as in MySQL.
+    let name_of = |rows: &[mysql_async::Row]| -> Vec<String> {
+        rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect()
+    };
+    for _ in 0..2 {
+        let rows: Vec<mysql_async::Row> = c
+            .query("SELECT 7 AS `x ?1`, DATE '2024-01-01' AS `y ?1`, DATE '2024-01-01' + INTERVAL 5 DAY")
+            .await
+            .unwrap();
+        assert_eq!(
+            name_of(&rows),
+            ["x ?1", "y ?1", "DATE '2024-01-01' + INTERVAL 5 DAY"]
+        );
+    }
+    let rows: Vec<mysql_async::Row> = c
+        .exec("SELECT ? AS `n ?2`, TIME '10:00' + INTERVAL ? HOUR", (5, 5))
+        .await
+        .unwrap();
+    assert_eq!(name_of(&rows), ["n ?2", "TIME '10:00' + INTERVAL ? HOUR"]);
 }
 
 #[tokio::test]

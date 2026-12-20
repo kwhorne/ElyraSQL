@@ -27,7 +27,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
   digit, and a column of NULLs keeps its TIME, DATE or DATETIME type.
 - A TIME read as a date (`EXTRACT(YEAR_MONTH FROM t)`, `YEAR(t)`, `DATE(t)`,
   `TO_DAYS(t)`, `DATE_FORMAT(t, ...)`, `TIMESTAMPDIFF(DAY, t, dt)`) is today
-  at that time; it was 1970-01-01.
+  at that time; it was 1970-01-01. "Today" is CURDATE()'s date: the
+  statement's, in the session time zone. A TIME compared with or combined
+  with a DATETIME was on UTC's date, read from the clock at each use, so
+  `SET time_zone = '+10:00'` put it on another day than `CURDATE()`.
 - `EXTRACT(MICROSECOND ...)` and `EXTRACT(WEEK ...)` were NULL; `EXTRACT`
   of a negative TIME's hour, minute, second or microsecond is negative.
   `MICROSECOND()` and `TO_SECONDS()` were unknown functions.
@@ -41,8 +44,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   and any other unit is 1064; it was NULL.
 - A text query planned once for its shape named a column holding a temporal
   literal with its placeholders: `SELECT DATE '2024-01-01' + INTERVAL 1 DAY`
-  was named `DATE '2024-01-01' + INTERVAL ?1 DAY`. A prepared statement's names show `?`, as in
-  MySQL.
+  was named `DATE '2024-01-01' + INTERVAL ?1 DAY`. A prepared statement's
+  names show `?`, as in MySQL, and an alias the query wrote keeps its text
+  (`` SELECT 7 AS `x ?1` `` is named `x ?1`).
 
 ## [1.13.34] - 2026-12-20
 

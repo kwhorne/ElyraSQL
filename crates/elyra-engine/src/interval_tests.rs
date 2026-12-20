@@ -619,3 +619,76 @@ fn interval_values_read_as_mysql_reads_them() {
     );
     assert_eq!(single_step("DAY", &Value::Null).unwrap(), None);
 }
+
+#[test]
+fn a_long_chain_of_intervals_is_typed_in_linear_time() {
+    // 40 nested calls need more stack than a test thread's 2 MiB in a debug
+    // build, as on main; the server's threads have more.
+    std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(a_long_chain_of_intervals())
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+async fn a_long_chain_of_intervals() {
+    // Typing an interval over an operand with no type looked at the chain
+    // below it twice per level: 30 levels hung the connection while the
+    // query was planned.
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE tv (s VARCHAR(20))",
+        "INSERT INTO tv VALUES ('2024-01-01')",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    let days = " + INTERVAL 1 DAY".repeat(40);
+    let mut nested = "'2024-01-01 00:00:00'".to_string();
+    for _ in 0..40 {
+        nested = format!("ADDTIME({nested} + INTERVAL 1 SECOND, '00:00:01')");
+    }
+    for (sql, want) in [
+        (format!("SELECT '2024-01-01'{days}"), "2024-02-10"),
+        (format!("SELECT s{days} FROM tv"), "2024-02-10"),
+        (format!("SELECT {nested}"), "2024-01-01 00:01:20"),
+    ] {
+        let started = std::time::Instant::now();
+        assert_eq!(one(&e, &s, &sql).await, want, "{sql}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{sql} took {:?}",
+            started.elapsed()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_time_is_on_the_statements_date_in_the_session_zone() {
+    // MySQL puts a TIME on CURDATE()'s date, the session time zone's; it
+    // was UTC's, from the clock at each read.
+    let (e, s) = engine().await;
+    for zone in ["+10:00", "-11:00", "+00:00"] {
+        e.execute(&format!("SET time_zone = '{zone}'"), Privilege::Admin, &s)
+            .await
+            .unwrap();
+        assert_eq!(
+            one(
+                &e,
+                &s,
+                "SELECT DATE(TIME '10:00') = CURDATE(), \
+                 TIME '10:00' + INTERVAL 1 DAY = TIMESTAMP(CURDATE() + INTERVAL 1 DAY, '10:00'), \
+                 TIMESTAMP(TIME '10:00:00') = TIMESTAMP(CURDATE(), '10:00'), \
+                 EXTRACT(DAY FROM TIME '01:00') = DAY(CURDATE())"
+            )
+            .await,
+            "1 1 1 1",
+            "{zone}"
+        );
+    }
+}

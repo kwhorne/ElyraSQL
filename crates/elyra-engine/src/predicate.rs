@@ -2968,7 +2968,7 @@ fn interval_call(expr: &Expr) -> Option<(&Expr, crate::interval::UnitKind, Inter
                     IntervalDigits::Fixed(0),
                 )),
                 ("timestampadd", [unit, value, base]) => {
-                    let (kind, digits) = single(&unit_name(unit), value)?;
+                    let (kind, digits) = single(timestamp_unit(unit).ok()?, value)?;
                     Some((*base, kind, digits))
                 }
                 _ => None,
@@ -3028,10 +3028,20 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
                 _ => None,
             }
         }
-        _ => {
-            if let Some((ty, digits)) = interval_result(expr, column) {
-                return Some((ty, digits?));
-            }
+        // An interval is typed once per level: a chain of them over an
+        // operand with no type (`'2024-01-01' + INTERVAL 1 DAY + ...`) was
+        // typed again by `time_arith_type`'s own look at the interval, twice
+        // per level, so 30 levels took minutes.
+        _ if interval_call(expr).is_some() => {
+            let (ty, digits) = interval_result(expr, column)?;
+            Some((ty, digits?))
+        }
+        // `TIMESTAMP()` / `ADDTIME()` of values typed by themselves; over
+        // other expressions the type is left to the value, for the same
+        // reason.
+        Expr::Function(f)
+            if function_arg_exprs(f).is_ok_and(|args| args.iter().all(|a| plain_operand(a))) =>
+        {
             let ty = match time_arith_type(expr, column)? {
                 T::DateTime => Temporal::DateTime,
                 T::Time => Temporal::Time,
@@ -3039,6 +3049,19 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
             };
             Some((ty, fractional_digits_with(expr, column)?))
         }
+        _ => None,
+    }
+}
+
+/// A literal, a column or a cast of one: an operand whose type is known
+/// without typing another expression.
+fn plain_operand(expr: &Expr) -> bool {
+    match expr {
+        Expr::Value(_) | Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } | Expr::Cast { expr: e, .. } => {
+            plain_operand(e)
+        }
+        _ => false,
     }
 }
 
@@ -3367,7 +3390,7 @@ fn add_time_value(a: &Value, b: &Value, sign: i64, datetime: bool) -> AddTime {
     let typed = datetime || matches!(a, Value::Date(_) | Value::DateTime(_));
     let first = if typed {
         match a {
-            Value::Time(t) => First::DateTime(now_micros().div_euclid(DAY) * DAY + t),
+            Value::Time(t) => First::DateTime(today_micros() + t),
             _ => match a.read_datetime() {
                 Some(r) => First::DateTime(r.micros),
                 None => return AddTime::Value(Value::Null),
@@ -4059,10 +4082,12 @@ fn interval_step(
     crate::interval::single_step(&unit, &value)
 }
 
-/// The start of today, UTC, in microseconds: the date a TIME is on when
-/// MySQL reads it as a DATETIME.
+/// The start of today in microseconds: the date a TIME is on when MySQL
+/// reads it as a DATETIME. It is the statement's date in the session time
+/// zone, as `CURDATE()` gives it (see [`crate::diag::Diagnostics::set_today`]);
+/// outside a statement, today's date in UTC.
 pub(crate) fn today_micros() -> i64 {
-    now_micros().div_euclid(86_400_000_000) * 86_400_000_000
+    crate::diag::today().unwrap_or_else(|| now_micros().div_euclid(86_400_000_000) * 86_400_000_000)
 }
 
 /// Add an interval's step to a date, datetime or time value.
