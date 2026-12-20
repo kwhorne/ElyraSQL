@@ -1297,7 +1297,7 @@ pub fn system_var(raw: &str) -> Value {
         "version_compile_machine" => text(compile_machine()),
         "protocol_version" => Value::Int(10),
         "autocommit" => Value::Int(1),
-        "sql_mode" => text("STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"),
+        "sql_mode" => text(crate::session::DEFAULT_SQL_MODE),
         "tx_isolation" | "transaction_isolation" => text("REPEATABLE-READ"),
         "tx_read_only" | "transaction_read_only" => Value::Int(0),
         "max_allowed_packet" => Value::Int(67_108_864),

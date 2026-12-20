@@ -21,6 +21,7 @@ pub mod embedix;
 mod eval;
 mod exec;
 mod ft;
+mod fullgroup;
 mod idalloc;
 mod index;
 mod indexddl;
@@ -33,6 +34,8 @@ mod matview_privilege_tests;
 #[cfg(test)]
 mod mysql_syntax_tests;
 mod nestjoin;
+#[cfg(test)]
+mod only_full_group_by_tests;
 mod opprec;
 pub mod params;
 #[cfg(test)]
@@ -3009,6 +3012,12 @@ impl Engine {
             if !user.is_empty() {
                 self.authorize_reads(user, &stmt, sess).await?;
             }
+            // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
+            // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
+            if sess.only_full_group_by() {
+                Box::pin(fullgroup::check(sess, &stmt)).await?;
+            }
+            fullgroup::strip_any_value_in(&mut stmt);
             // A statement after the first in one query string: the same implicit
             // commit as above, per statement.
             if sess.in_txn() && sess.implicit_commit_allowed() && commits_implicitly(&stmt) {
@@ -9545,7 +9554,7 @@ mod sqlx_session_setup_tests {
         // And the variable is untouched by any of them.
         assert_eq!(
             text(&row(&engine, &session, "SELECT @@sql_mode").await[0]),
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+            crate::session::DEFAULT_SQL_MODE
         );
     }
 

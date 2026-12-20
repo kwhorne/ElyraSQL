@@ -230,7 +230,7 @@ pub enum RoleSelection {
 }
 
 /// The sql_mode a session starts with, and `@@GLOBAL.sql_mode`.
-pub const DEFAULT_SQL_MODE: &str = "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
+pub const DEFAULT_SQL_MODE: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION";
 
 pub struct Session {
     db: Db,
@@ -258,6 +258,8 @@ pub struct Session {
     internal_statements: std::sync::atomic::AtomicUsize,
     foreign_key_checks: std::sync::atomic::AtomicBool,
     no_auto_value_on_zero: std::sync::atomic::AtomicBool,
+    /// `ONLY_FULL_GROUP_BY` is in the sql_mode: see `crate::fullgroup`.
+    only_full_group_by: std::sync::atomic::AtomicBool,
     group_concat_max_len: std::sync::atomic::AtomicUsize,
     /// `@@cte_max_recursion_depth`: the iterations a recursive CTE may run.
     cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
@@ -441,6 +443,11 @@ impl Session {
             internal_statements: std::sync::atomic::AtomicUsize::new(0),
             foreign_key_checks: std::sync::atomic::AtomicBool::new(true),
             no_auto_value_on_zero: std::sync::atomic::AtomicBool::new(false),
+            only_full_group_by: std::sync::atomic::AtomicBool::new(
+                DEFAULT_SQL_MODE
+                    .split(',')
+                    .any(|mode| mode == "ONLY_FULL_GROUP_BY"),
+            ),
             group_concat_max_len: std::sync::atomic::AtomicUsize::new(1024),
             cte_max_recursion_depth: std::sync::atomic::AtomicUsize::new(1000),
             call_depth: std::sync::atomic::AtomicUsize::new(0),
@@ -703,6 +710,10 @@ impl Session {
         );
         self.diagnostics
             .set_division_by_zero(has_mode("ERROR_FOR_DIVISION_BY_ZERO"));
+        self.only_full_group_by.store(
+            has_mode("ONLY_FULL_GROUP_BY"),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         *self.sql_mode.lock().unwrap() = kept.join(",");
     }
 
@@ -769,6 +780,14 @@ impl Session {
         // read '+00:00' back, not a canonicalised synonym.
         *self.time_zone.lock().unwrap() = trimmed.to_string();
         Ok(())
+    }
+
+    /// Whether `ONLY_FULL_GROUP_BY` is in the sql_mode: a grouped query may
+    /// only read grouped columns, aggregates and what the grouped columns
+    /// determine (MySQL 1055, 1140, 3065).
+    pub fn only_full_group_by(&self) -> bool {
+        self.only_full_group_by
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn no_auto_value_on_zero(&self) -> bool {

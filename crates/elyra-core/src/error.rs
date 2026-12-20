@@ -334,6 +334,35 @@ pub enum Error {
     )]
     WindowPosition(String),
 
+    /// `sql_mode` `ONLY_FULL_GROUP_BY`: an expression of a grouped query
+    /// reads a column that is neither grouped, aggregated nor functionally
+    /// dependent on the grouped columns. The expression's position, MySQL's
+    /// name for where it is (`SELECT list`, `ORDER BY clause`, `PARTITION BY
+    /// or ORDER BY clause of window 'w'`) and the column. MySQL 1055
+    /// (`ER_WRONG_FIELD_WITH_GROUP`), with its text.
+    #[error(
+        "Expression #{0} of {1} is not in GROUP BY clause and contains nonaggregated column '{2}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
+    )]
+    NotInGroupBy(usize, String, String),
+
+    /// `sql_mode` `ONLY_FULL_GROUP_BY`: an aggregated query without `GROUP
+    /// BY` (one row) reads a column outside an aggregate. As
+    /// [`Error::NotInGroupBy`]. MySQL 1140 (`ER_MIX_OF_GROUP_FUNC_AND_FIELDS`),
+    /// with its text.
+    #[error(
+        "In aggregated query without GROUP BY, expression #{0} of {1} contains nonaggregated column '{2}'; this is incompatible with sql_mode=only_full_group_by"
+    )]
+    NonAggregatedColumn(usize, String, String),
+
+    /// `sql_mode` `ONLY_FULL_GROUP_BY`: `SELECT DISTINCT ... ORDER BY` an
+    /// expression that reads a column the select list does not have: its
+    /// position in `ORDER BY` and the column. MySQL 3065
+    /// (`ER_FIELD_IN_ORDER_NOT_SELECT`), with its text.
+    #[error(
+        "Expression #{0} of ORDER BY clause is not in SELECT list, references column '{1}' which is not in SELECT list; this is incompatible with DISTINCT"
+    )]
+    OrderNotInDistinct(usize, String),
+
     /// A list of column names of another length than the columns it names,
     /// such as `INSERT ... AS new(a)` for two columns. MySQL 1353
     /// (`ER_VIEW_WRONG_LIST`), with its text.
@@ -565,6 +594,9 @@ impl Error {
             Error::UnknownColumnIn(..) => 1054, // ER_BAD_FIELD_ERROR
             Error::CantGroupOn(_) => 1056, // ER_WRONG_GROUP_FIELD
             Error::WindowPosition(_) => 3592, // ER_WINDOW_ILLEGAL_ORDER_BY
+            Error::NotInGroupBy(..) => 1055, // ER_WRONG_FIELD_WITH_GROUP
+            Error::NonAggregatedColumn(..) => 1140, // ER_MIX_OF_GROUP_FUNC_AND_FIELDS
+            Error::OrderNotInDistinct(..) => 3065, // ER_FIELD_IN_ORDER_NOT_SELECT
             Error::ColumnNameCount => 1353, // ER_VIEW_WRONG_LIST
             Error::UnknownCollation(_) => 1273, // ER_UNKNOWN_COLLATION
             Error::CollationCharset(_) => 1253, // ER_COLLATION_CHARSET_MISMATCH
@@ -615,6 +647,7 @@ impl Error {
             Error::AmbiguousColumn(_) | Error::AmbiguousColumnIn(..) => b"23000",
             Error::UnknownColumnIn(..) => b"42S22",
             Error::CantGroupOn(_) => b"42000",
+            Error::NotInGroupBy(..) | Error::NonAggregatedColumn(..) => b"42000",
             Error::CollationCharset(_) => b"42000",
             Error::MaxPreparedStmts(_)
             | Error::SpecificAccessDenied(_)

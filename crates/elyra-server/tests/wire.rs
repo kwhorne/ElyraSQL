@@ -10981,6 +10981,10 @@ async fn group_by_expression() {
 
     // With full-group enforcement disabled, MySQL permits ordering groups by a
     // representative source value that is not part of the returned projection.
+    // With it (MySQL's default) the ORDER BY is 1055.
+    c.query_drop("SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+        .await
+        .unwrap();
     let rows: Vec<(String, i64)> = c
         .query(
             "SELECT DATE_FORMAT(ts, '%Y-%m-%d') AS day, COUNT(*)
@@ -11038,6 +11042,10 @@ async fn grouped_wildcard_projects_a_representative_row() {
     .await
     .unwrap();
 
+    // Without ONLY_FULL_GROUP_BY, which refuses this (1055), as MySQL does.
+    c.query_drop("SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+        .await
+        .unwrap();
     let rows: Vec<(i64, String, i64, Option<String>)> = c
         .query(
             "SELECT * FROM events
@@ -14436,7 +14444,10 @@ async fn mysqldump_session_statements_run() {
         .unwrap();
     assert_eq!(rows, vec![(0, "zero".into()), (5, "five".into())]);
     let mode: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
-    assert_eq!(mode, "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION");
+    assert_eq!(
+        mode,
+        "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+    );
 
     // Every right-hand side reads the variables as they were before the list.
     c.query_drop("SET @x = 5").await.unwrap();
@@ -14773,7 +14784,7 @@ async fn mysqldump_can_dump_a_database() {
             "md_o",
             "INSERT INTO md_log (msg) VALUES (CONCAT('order ', NEW.id))",
             "AFTER",
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
             "root@%",
             "utf8mb4",
             "utf8mb4_0900_ai_ci",
@@ -14796,7 +14807,7 @@ async fn mysqldump_can_dump_a_database() {
         create,
         (
             "md_o_ai".into(),
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
             "CREATE DEFINER=`root`@`%` TRIGGER `md_o_ai` AFTER INSERT ON `md_o` FOR EACH ROW \
              INSERT INTO md_log (msg) VALUES (CONCAT('order ', NEW.id))"
                 .into(),

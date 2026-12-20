@@ -49,7 +49,11 @@ async fn the_audit_log_shows_a_parameter_as_written() {
     c.query_drop("INSERT INTO g VALUES ('a', 1), ('b', 2), ('a', 3)")
         .await
         .unwrap();
-    // A parameter where a position goes is a value: one group.
+    // A parameter where a position goes is a value: one group, which
+    // ONLY_FULL_GROUP_BY refuses (1055), as MySQL does.
+    c.query_drop("SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+        .await
+        .unwrap();
     let groups: Vec<(String, i64)> = c
         .exec("SELECT c, COUNT(*) FROM g GROUP BY ?", (2,))
         .await

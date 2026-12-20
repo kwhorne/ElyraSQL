@@ -1785,10 +1785,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("net_write_timeout", "60".into()),
         ("performance_schema", "OFF".into()),
         ("protocol_version", "10".into()),
-        (
-            "sql_mode",
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
-        ),
+        ("sql_mode", crate::session::DEFAULT_SQL_MODE.into()),
         ("sql_notes", "ON".into()),
         ("system_time_zone", "UTC".into()),
         ("time_zone", "SYSTEM".into()),
@@ -9488,6 +9485,42 @@ async fn execute_rollup(
     }
     let hidden = hidden_items.len();
 
+    // `GROUP BY one` where `one` is a select-list alias, not a column of the
+    // FROM: the item is the group, and is NULL where it is rolled away. It
+    // read NULL there only because the grand total used to keep no row.
+    let mut from_columns: Option<Schema> = Some(Schema::new(Vec::new()));
+    for table in &base_select.from {
+        let ctes = std::collections::HashMap::new();
+        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+            Ok(schema) => {
+                if let Some(all) = &mut from_columns {
+                    *all = combined_join_schema(all, &schema);
+                }
+            }
+            Err(_) => from_columns = None,
+        }
+    }
+    let alias_groups: Vec<Option<String>> = group_by
+        .iter()
+        .map(|g| match g {
+            Expr::Identifier(id) => {
+                let is_column = match &from_columns {
+                    Some(schema) => schema
+                        .columns
+                        .iter()
+                        .any(|c| predicate::identifier_eq(column_name(c), &id.value)),
+                    None => true,
+                };
+                let is_alias = base_select.projection.iter().any(|item| {
+                    matches!(item, SelectItem::ExprWithAlias { alias, .. }
+                        if predicate::identifier_eq(&alias.value, &id.value))
+                });
+                (is_alias && !is_column).then(|| id.value.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
     let mut out_schema: Option<Schema> = None;
     let mut all_rows: Vec<Vec<Value>> = Vec::new();
 
@@ -9526,6 +9559,15 @@ async fn execute_rollup(
             //    reads NULL on the subtotal row exactly as MySQL's does;
             //  * `GROUPING(...)` becomes the integer its bits spell at this level.
             let dropped: Vec<String> = group_texts[k..].to_vec();
+            for alias_group in alias_groups[k..].iter().flatten() {
+                for item in &mut s.projection {
+                    if let SelectItem::ExprWithAlias { expr, alias } = item {
+                        if predicate::identifier_eq(&alias.value, alias_group) {
+                            *expr = Expr::Value(sqlparser::ast::Value::Null);
+                        }
+                    }
+                }
+            }
             let texts = group_texts.clone();
             rewrite_projection_and_having(s, &move |e: &Expr| {
                 if let Some(args) = grouping_call_args(e) {
@@ -10415,7 +10457,10 @@ async fn select_inner(
         // least two aggregates, on the assumption that the streaming path was as
         // fast for one accumulator; measured, a single SUM/MIN/COUNT/AVG over
         // 20M rows is 2.1x faster here (574 -> 271 ms), and COUNT(*) 2.4x.
-        let columnar = if filter.is_none() && !db.in_txn() {
+        // It keeps no row of the table: an item that reads one (`SELECT a,
+        // COUNT(*)` without ONLY_FULL_GROUP_BY, `ANY_VALUE(a)`) takes the
+        // general path, which keeps the first, as MySQL does.
+        let columnar = if filter.is_none() && !db.in_txn() && !plan.reads_sample() {
             plan.scalar_agg_plan(&def.schema)
         } else {
             None
@@ -24197,6 +24242,13 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         }
         return Ok(());
     }
+    // ANY_VALUE(x) is x: see `fullgroup::strip_any_value`.
+    if name == "any_value" {
+        if arity != 1 {
+            return Err(Error::ParamCount("ANY_VALUE".into()));
+        }
+        return Ok(());
+    }
     if name == "hybrid" {
         if !context.hybrid {
             return Err(Error::Query(format!(
@@ -25089,7 +25141,16 @@ async fn view_factor(db: &Session, tf: &TableFactor) -> Result<bool> {
 /// `CONCAT`; this reads one stored before as MySQL would have stored it,
 /// taking `||` in the session's mode, which is all that is known of the mode
 /// it was created in.
-fn parse_view_query(db: &Session, sql: &str) -> Result<SqlQuery> {
+pub(crate) fn parse_view_query(db: &Session, sql: &str) -> Result<SqlQuery> {
+    let mut query = parse_view_query_as_written(db, sql)?;
+    // `ANY_VALUE(x)` is `x` (see `fullgroup`), checked where the view is used.
+    crate::fullgroup::strip_any_value(&mut query);
+    Ok(query)
+}
+
+/// [`parse_view_query`] with its `ANY_VALUE()` calls kept, for the
+/// `ONLY_FULL_GROUP_BY` check.
+pub(crate) fn parse_view_query_as_written(db: &Session, sql: &str) -> Result<SqlQuery> {
     let mut query = parse_query(sql)?;
     crate::sessfn::keeping_column_names(&mut query, |query| {
         crate::rewrite_pipes(query, db.pipes_as_concat())
@@ -25167,7 +25228,7 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
 }
 
 /// Parse a scalar expression (for stored defaults / generated columns).
-fn parse_scalar_expr(sql: &str) -> Result<Expr> {
+pub(crate) fn parse_scalar_expr(sql: &str) -> Result<Expr> {
     use sqlparser::ast::SelectItem;
     let q = parse_query(&format!("SELECT {sql}"))?;
     if let SetExpr::Select(sel) = q.body.as_ref() {
@@ -29875,6 +29936,17 @@ fn agg_needed_mask(schema: &Schema, filter: Option<&Expr>, plan: &AggPlan) -> Op
     // them as NULL and silently produce wrong aggregates.
     refs.extend(plan.agg_input_cols());
     refs.extend(plan.sample_input_cols());
+    // Columns a computed item reads from the group's sample row (`a + b`
+    // where `GROUP BY id` determines `b`): decoded as NULL, the item was
+    // NULL. Its aggregate results (`__agg_i`) follow the input columns.
+    let (computed, eval_schema) = plan.computed_exprs();
+    for e in computed {
+        let mut read = Vec::new();
+        if !collect_col_refs(e, eval_schema, &mut read) {
+            return None;
+        }
+        refs.extend(read.into_iter().filter(|&i| i < schema.columns.len()));
+    }
     let mut mask = vec![false; schema.columns.len()];
     for i in refs {
         if i < mask.len() {

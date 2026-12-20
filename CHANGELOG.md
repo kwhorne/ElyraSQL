@@ -6,6 +6,56 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- `ONLY_FULL_GROUP_BY` is now in the default `sql_mode`, as in MySQL 8.4,
+  and enforced. A query that reads, outside an aggregate, a column that is
+  neither grouped nor determined by the grouped columns now fails with 1055
+  (`SELECT a, b FROM t GROUP BY a`), 1140 (`SELECT a, COUNT(*) FROM t`) or
+  3065 (`SELECT DISTINCT a FROM t ORDER BY b`) where it used to run.
+  Rewrite the query (group by the column, use `ANY_VALUE(b)` or an
+  aggregate), or take the mode out of `sql_mode` for the session (`SET
+  sql_mode = ''`, or `REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')`).
+  Laravel with `'strict' => true` (its default) already sets the mode, and
+  now gets MySQL's errors. A view is checked where it is used, and a stored
+  procedure, function or trigger runs with the calling session's mode
+  (MySQL uses the mode it was created in), so stored queries written for
+  the loose mode fail when called from a default session.
+- `@@sql_mode` and `@@GLOBAL.sql_mode` start as
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`, and
+  `SHOW TRIGGERS` / `SHOW CREATE TRIGGER` and the routine listings report
+  that mode.
+- No change to the database file.
+
+### Fixed
+
+- **`sql_mode` `ONLY_FULL_GROUP_BY` is enforced**, with MySQL's errors and
+  texts: 1055 for the select list, `ORDER BY` and a window's `PARTITION BY`
+  / `ORDER BY` of a grouped query, 1140 in an aggregated query without
+  `GROUP BY`, and 3065 for `SELECT DISTINCT ... ORDER BY` a column the
+  select list does not have. A column is allowed when it is grouped, inside
+  an aggregate or `ANY_VALUE()`, or functionally dependent on the grouped
+  columns as MySQL 8.0 finds it: a `PRIMARY KEY` or `UNIQUE` key whose
+  columns are grouped (`SELECT users.*, COUNT(posts.id) ... GROUP BY
+  users.id`), `x = y` and `x = <constant>` in `WHERE` and `ON` (an outer
+  join's only toward its inner side), `USING` / `NATURAL`, generated
+  columns, and through views, derived tables and CTEs (their keys,
+  equalities and `GROUP BY`). `WITH ROLLUP` allows only the grouped columns,
+  and `IN` / `EXISTS` subqueries are read as MySQL reads them. Measured
+  against MySQL 8.4.3 over about 300 queries, Laravel's grouped shapes
+  included. The mode was accepted in `sql_mode` but not enforced.
+- **`ANY_VALUE()`** is supported; it was 1235 `unknown function`.
+- **A grouped query's expression over a column the groups determine** has
+  its value: `SELECT id, a + b FROM t GROUP BY id` gave NULL for `a + b`
+  (only a bare column, or one that was grouped, was read).
+- **`SELECT a, COUNT(*) FROM t`** (without `ONLY_FULL_GROUP_BY`) gives the
+  first row's `a`, as MySQL does; it gave NULL when the whole table was
+  counted or summed without a `WHERE` (also `SELECT id, SUM(COUNT(*)) OVER
+  () FROM t`).
+- `GROUP BY one WITH ROLLUP`, where `one` is a select-list alias, is NULL in
+  the super-aggregate row (it took a row's value once the grand total kept
+  one).
+
 ## [1.13.34] - 2026-12-20
 
 MySQL warnings; roles (`SET ROLE`, `CURRENT_ROLE()`); compound interval

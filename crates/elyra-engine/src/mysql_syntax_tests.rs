@@ -515,6 +515,9 @@ async fn group_by_a_name_reads_the_from_columns() {
     for sql in [
         "CREATE TABLE v (a INT, d INT)",
         "INSERT INTO v VALUES (1, 7), (2, 7), (3, 8)",
+        // `GROUP BY c + 0` with `c + 1` selected is 1055 with
+        // ONLY_FULL_GROUP_BY; these were measured without it.
+        "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'",
     ] {
         e.execute(sql, Privilege::Admin, &s).await.unwrap();
     }

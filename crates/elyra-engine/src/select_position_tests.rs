@@ -10,6 +10,9 @@ async fn engine() -> (Engine, Session) {
     let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
     let s = e.session();
     for sql in [
+        // Measured on MySQL with ONLY_FULL_GROUP_BY off: these group by a
+        // constant or read columns the groups do not determine (1055 with it).
+        "SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'",
         "CREATE TABLE g (id INT PRIMARY KEY, c VARCHAR(5), n INT)",
         "INSERT INTO g VALUES (1,'a',1),(2,'b',2),(3,'a',3),(4,'b',4),(5,'a',5)",
         "CREATE TABLE h (id INT PRIMARY KEY, c VARCHAR(5), w INT)",
