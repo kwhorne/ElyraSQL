@@ -8,6 +8,14 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **A window function in a grouped query runs over the groups**, as in
+  MySQL. `SELECT c, ROW_NUMBER() OVER (ORDER BY c) FROM t GROUP BY c` gave
+  a row for each table row, numbered over them all; it now gives one row a
+  group. An aggregate inside a window is the group's, so `SUM(COUNT(*)) OVER
+  ()`, `RANK() OVER (ORDER BY SUM(n))` and `PARTITION BY COUNT(*)` work;
+  they were refused as nested. Also with `HAVING`, `WITH ROLLUP`, `DISTINCT`,
+  joins, named windows and the query's `ORDER BY` / `LIMIT`. An aggregate
+  inside an aggregate is now 1111, as in MySQL; it was 1105.
 - **`GROUP BY 1` groups by the first select-list item**, as in MySQL. A
   position was read as the constant 1, so `SELECT c, COUNT(*) FROM t GROUP
   BY 1` gave one row, and `SELECT n % 2, COUNT(*) ... GROUP BY 1` one row

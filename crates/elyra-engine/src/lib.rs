@@ -51,6 +51,8 @@ mod selectref;
 mod sessfn;
 mod temporal;
 mod uniontype;
+#[cfg(test)]
+mod window_group_tests;
 pub use sessfn::Identity;
 mod session;
 mod sort;

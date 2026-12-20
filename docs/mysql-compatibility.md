@@ -575,6 +575,24 @@ gaps:
   item than the select list does is 1052, where MySQL takes the `GROUP BY`
   column (a `HAVING` cannot yet read a grouped column the select list does
   not have); MySQL's warning 1052 for these is not given.
+- **Window functions over a grouped query** (since 1.13.34) run over the
+  groups, as in MySQL: `SELECT c, ROW_NUMBER() OVER (ORDER BY c) FROM t
+  GROUP BY c` gives a row a group, numbered over them; it gave a row for each
+  table row. An aggregate inside a window is the group's (`SUM(COUNT(*))
+  OVER ()`, `RANK() OVER (ORDER BY SUM(n))`, `PARTITION BY COUNT(*)`, also
+  without `GROUP BY`, where the whole result is one group); it was refused.
+  This holds with `HAVING` (an alias in it too), `WITH ROLLUP` (`GROUPING()`
+  in a window too), `DISTINCT`, joins, named windows, an uncorrelated
+  subquery in the select list, and the query's `ORDER BY`, `LIMIT` and
+  `OFFSET`. An aggregate inside an aggregate is 1111. Not yet: a window
+  function only in `ORDER BY` (1235); `PERCENT_RANK`; a correlated subquery
+  or a `*` in such a select list (the old path, a row for each table row);
+  without `ORDER BY` the rows come in group order, where MySQL's follow the
+  last window's sort; a window over the rows of a join or a derived table
+  without grouping is still not supported (`unknown function`); the result
+  columns name no source table; a window over a non-aggregated column that
+  is not grouped reads one row of the group, where MySQL's default
+  `ONLY_FULL_GROUP_BY` gives 1055.
 - **Select-list positions** (since 1.13.34): `GROUP BY 1` groups by the
   first item (a column, an alias's expression or any other expression), as
   MySQL does; it was read as the constant 1, so the query gave one group.
