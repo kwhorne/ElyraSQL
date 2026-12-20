@@ -12085,7 +12085,7 @@ async fn call_returns_each_select_as_a_result_set() {
 /// Privilege checks read through a cache; every change must still take effect
 /// on the very next statement of a connection that has been reading all along
 /// (and so has the old answer cached): a global revoke and re-grant, a role
-/// granted and taken away, and a table grant.
+/// activated and taken away, and a table grant.
 #[tokio::test]
 async fn privilege_changes_apply_to_the_next_statement_of_a_reading_connection() {
     let srv = TestServer::start_with_auth("root", "rootpw").await;
@@ -12125,6 +12125,13 @@ async fn privilege_changes_apply_to_the_next_statement_of_a_reading_connection()
     ] {
         root.query_drop(sql).await.unwrap();
     }
+    // A role granted while connected is not active until SET ROLE, as in
+    // MySQL; the role's own privileges then count at once.
+    assert!(
+        reader.query_drop(read).await.is_err(),
+        "a role granted after login counted before SET ROLE"
+    );
+    reader.query_drop("SET ROLE ALL").await.unwrap();
     reader.query_drop(read).await.unwrap();
     root.query_drop("REVOKE cache_readers FROM cache_reader")
         .await
@@ -16650,6 +16657,73 @@ async fn reset_connection_starts_the_session_afresh() {
     .await
     .expect("the lock was released")
     .unwrap();
+}
+
+/// A connection's active roles are the ones granted when it logged in, as in
+/// MySQL with `activate_all_roles_on_login=ON`: a role granted later does not
+/// count until `SET ROLE` or a new login (`COM_CHANGE_USER` is one), and
+/// `COM_RESET_CONNECTION`, which is none, keeps what was active. A role
+/// granted to a connected account used to count at once, and a reset used to
+/// activate every role again.
+#[tokio::test]
+async fn roles_are_activated_at_login_and_kept_by_a_reset() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE wr_t (id INT)",
+        "CREATE USER wr_u IDENTIFIED BY 'passw0rd1'",
+        "CREATE ROLE wr_a, 'wr_b'@'localhost'",
+        "GRANT SELECT ON wr_t TO wr_a",
+        "GRANT INSERT ON wr_t TO 'wr_b'@'localhost'",
+        "GRANT wr_a TO wr_u",
+    ] {
+        root.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    async fn roles(c: &mut mysql_async::Conn) -> String {
+        c.query_first("SELECT CURRENT_ROLE()")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let insert = "INSERT INTO wr_t VALUES (1)";
+    let mut u = srv.conn_as("wr_u", "passw0rd1").await;
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    root.query_drop("GRANT 'wr_b'@'localhost' TO wr_u")
+        .await
+        .unwrap();
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    assert!(u.query_drop(insert).await.is_err());
+
+    // A reset is no login: the active roles stay, SET ROLE's too.
+    assert!(u.reset().await.unwrap());
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    assert!(u.query_drop(insert).await.is_err());
+    u.query_drop("SET ROLE NONE").await.unwrap();
+    assert!(u.reset().await.unwrap());
+    assert_eq!(roles(&mut u).await, "NONE");
+    assert!(u.query_drop("SELECT * FROM wr_t").await.is_err());
+
+    // A change of user is a login: every role granted now.
+    u.change_user(
+        mysql_async::ChangeUserOpts::default()
+            .with_user(Some("wr_u".into()))
+            .with_pass(Some("passw0rd1".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+    u.query_drop(insert).await.unwrap();
+    let mut fresh = srv.conn_as("wr_u", "passw0rd1").await;
+    assert_eq!(roles(&mut fresh).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+
+    // A revoke applies to the next statement, though the role is listed.
+    root.query_drop("REVOKE 'wr_b'@'localhost' FROM wr_u")
+        .await
+        .unwrap();
+    assert!(u.query_drop(insert).await.is_err());
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`,`wr_b`@`localhost`");
 }
 
 /// `COM_CHANGE_USER` authenticates the new user and gives it a new session.

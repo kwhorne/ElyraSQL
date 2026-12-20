@@ -231,9 +231,9 @@ pub enum Error {
 
     /// `CREATE USER|ROLE` of an account that exists, or `DROP USER|ROLE` of
     /// one that does not, without `IF [NOT] EXISTS`. MySQL 1396
-    /// (`ER_CANNOT_USER`), its text: `(operation, account name)`.
-    #[error("Operation {0} failed for '{1}'@'%'")]
-    AccountOperation(&'static str, String),
+    /// (`ER_CANNOT_USER`), its text: `(operation, account name, host)`.
+    #[error("Operation {0} failed for '{1}'@'{2}'")]
+    AccountOperation(&'static str, String, String),
 
     /// `SET ROLE` or `SET DEFAULT ROLE` naming a role the account was not
     /// granted (or no role at all). MySQL 3530 (`ER_ROLE_NOT_GRANTED`), its
@@ -241,10 +241,17 @@ pub enum Error {
     #[error("`{0}`@`{1}` is not granted to `{2}`@`%`")]
     RoleNotGranted(String, String, String),
 
-    /// `SET DEFAULT ROLE ALL TO` an account that does not exist. MySQL 3523
-    /// (`ER_UNKNOWN_AUTHID`), its text.
-    #[error("Unknown authorization ID `{0}`@`%`")]
-    UnknownAuthId(String),
+    /// A role or account that does not exist, as `GRANT r TO u`, `REVOKE r
+    /// FROM u` and `SET DEFAULT ROLE ALL TO u` name it. MySQL 3523
+    /// (`ER_UNKNOWN_AUTHID`), its text: `(name, host)`.
+    #[error("Unknown authorization ID `{0}`@`{1}`")]
+    UnknownAuthId(String, String),
+
+    /// `SHOW GRANTS FOR` an account that does not exist -- a role named
+    /// with another host than its own among them. MySQL 1141
+    /// (`ER_NONEXISTING_GRANT`), its text: `(name, host)`.
+    #[error("There is no such grant defined for user '{0}' on host '{1}'")]
+    NoSuchGrant(String, String),
 
     /// A statement that needs a privilege the account lacks, such as `SET
     /// DEFAULT ROLE` for another account without CREATE USER. MySQL 1227
@@ -552,7 +559,8 @@ impl Error {
             Error::RoutineMissing(..) => 1305, // ER_SP_DOES_NOT_EXIST
             Error::AccountOperation(..) => 1396, // ER_CANNOT_USER
             Error::RoleNotGranted(..) => 3530, // ER_ROLE_NOT_GRANTED
-            Error::UnknownAuthId(_) => 3523, // ER_UNKNOWN_AUTHID
+            Error::UnknownAuthId(..) => 3523, // ER_UNKNOWN_AUTHID
+            Error::NoSuchGrant(..) => 1141, // ER_NONEXISTING_GRANT
             Error::SpecificAccessDenied(_) => 1227, // ER_SPECIFIC_ACCESS_DENIED_ERROR
             Error::ViewRights(_) => 1356, // ER_VIEW_INVALID
             Error::TriggerMissing => 1360, // ER_TRG_DOES_NOT_EXIST

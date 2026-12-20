@@ -667,6 +667,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         let ok = self.auth.verify(username, salt, auth_data);
         if ok {
             self.on_auth_success(username);
+            self.session.activate_login_roles().await;
         }
         ok
     }
@@ -708,6 +709,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         let ok = self.auth.verify_cleartext(username, password);
         if ok {
             self.on_auth_success(username);
+            self.session.activate_login_roles().await;
         }
         ok
     }
@@ -926,6 +928,9 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             self.user.lock().unwrap().clear();
         } else {
             self.session.set_identity(old.identity());
+            // The active roles stay as they were, as in MySQL: a reset is
+            // no new login.
+            self.session.inherit_roles(&old);
             self.session.set_database(&old.database());
         }
         drop(old);

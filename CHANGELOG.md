@@ -6,6 +6,43 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A role granted to a connected account is no longer active at once.**
+  As in MySQL, a session's active roles are fixed when they are activated:
+  at login (every role granted then, as with `activate_all_roles_on_login=ON`)
+  or by `SET ROLE`. `SET ROLE ALL` and `ALL EXCEPT` activate the roles
+  granted at that moment. A role granted later counts only after `SET ROLE`
+  or a new login (`COM_CHANGE_USER` is one); `CURRENT_ROLE()` lists the same
+  roles. A role revoked while active gives nothing from the next statement
+  on, but is still listed. Privileges granted to or revoked from an active
+  role apply at once. `COM_RESET_CONNECTION` keeps the active roles, as in
+  MySQL; it used to activate every role again.
+- **Roles have a host**, as in MySQL. `CREATE ROLE 'r'@'localhost'` makes
+  `` `r`@`localhost` `` (hosts lower-cased, as MySQL stores them); `r` alone
+  is `` `r`@`%` ``. `GRANT`/`REVOKE` of a role, `SET ROLE`, `SET DEFAULT
+  ROLE`, `DROP ROLE`/`DROP USER`, privilege grants and `SHOW GRANTS FOR`
+  must name a role with its host. `CURRENT_ROLE()`, `SHOW GRANTS`, the
+  errors (1396, 3523, 3530, 1141) and `mysql.user` show it. Roles created
+  before this are `@'%'`. `GRANT 'r'@'h' TO u` used to read `h` as a second
+  role; an unknown role or grantee there is now 3523 (`Unknown authorization
+  ID`), not 1105.
+- **`GRANT ... TO 'u'@'host'` with a quoted host** was a syntax error ("invalid
+  GRANT/REVOKE object scope") for privilege grants. `'u'@'%'`, `` `u`@`h` ``
+  and `"u"@"h"` all work.
+- **`SHOW GRANTS` shows MySQL's account form and the roles granted**:
+  `` GRANT ... TO `u`@`%` `` (it was `TO 'u'`), and a line `` GRANT
+  `r1`@`%`,`r2`@`h` TO `u`@`%` `` for the roles. A table grant was shown as
+  `SELECT, INSERT, UPDATE, DELETE` whatever privileges it held; it shows them
+  exactly. `SHOW GRANTS FOR` an unknown account, or a role with the wrong
+  host, is 1141.
+- **`SHOW GRANTS` for another account takes global SELECT** (MySQL asks
+  SELECT on its `mysql` schema). Any account could list every account's
+  grants. An account still sees its own: `SHOW GRANTS`, `SHOW GRANTS FOR`
+  itself and `FOR CURRENT_USER`.
+- **`mysql.role_edges` and `mysql.default_roles`** are readable, with MySQL's
+  columns and hosts, by an account with global SELECT.
+
 ## [1.13.34] - 2026-12-20
 
 MySQL warnings; roles (`SET ROLE`, `CURRENT_ROLE()`); compound interval

@@ -248,7 +248,7 @@ gaps:
   changes the roles that count on the session, `SET DEFAULT ROLE NONE | ALL |
   r1, r2 TO u` (an account's own, or anyone's with `ADMIN`) sets what `SET ROLE
   DEFAULT` activates, and `CURRENT_ROLE()` answers as MySQL does
-  (`` `r1`@`%`,`r2`@`%` ``, sorted, or `NONE`), the session's roles in a view
+  (`` `r1`@`%`,`r2`@`localhost` ``, sorted, or `NONE`), the session's roles in a view
   or column `DEFAULT` too. A procedure or trigger runs as its definer
   `root@%`, who has no roles: there `CURRENT_ROLE()` is `NONE` and `SET ROLE`
   lasts for the body alone, as MySQL treats a definer's roles (MySQL's
@@ -256,12 +256,19 @@ gaps:
   a read-only transaction (1792), as `GRANT` is. A role not granted is 3530
   (`` `r`@`%` is not granted to `u`@`%` ``), `SET DEFAULT ROLE ALL TO` an
   unknown account 3523, and another account's default roles without `ADMIN`
-  1227. A revoked role gives nothing from the next statement on. Differences:
-  roles have no host (every one is `@'%'`); a role granted while an account
-  is connected counts at once on a session that has not run `SET ROLE` (MySQL
-  waits for the next login or `SET ROLE ALL`), and `CURRENT_ROLE()` there
-  lists the roles granted now; refused privileges are 1105 with ElyraSQL's
-  text, not 1142.
+  1227. A session's active roles are fixed when activated, at login or by
+  `SET ROLE` (`ALL` is the roles granted then): a role granted later counts
+  after the next `SET ROLE` or login, one revoked gives nothing from the next
+  statement on but is still listed by `CURRENT_ROLE()`, and
+  `COM_RESET_CONNECTION` keeps them, all as in MySQL. Roles have hosts
+  (`CREATE ROLE 'r'@'localhost'`, `%` by default, lower-cased), shown by
+  `CURRENT_ROLE()`, `SHOW GRANTS`, `mysql.user`, `mysql.role_edges`,
+  `mysql.default_roles` and the errors. Differences: ElyraSQL holds one
+  account per name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist
+  (1396), and a user (not a role) matches any host;
+  `information_schema.applicable_roles` / `enabled_roles` do not exist;
+  `mandatory_roles` is not supported; refused privileges are 1105 with
+  ElyraSQL's text, not 1142.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an
   atomic table recluster), **`ADD FOREIGN KEY`** and **`ADD CHECK`**. In strict

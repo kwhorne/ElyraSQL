@@ -40,6 +40,8 @@ mod pasted_mark_tests;
 mod plancache;
 mod predicate;
 mod proc;
+#[cfg(test)]
+mod role_host_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
@@ -774,6 +776,17 @@ impl Engine {
     ) -> Result<()> {
         use sqlparser::ast::{SelectItem, SetExpr};
 
+        let role_tables = role_tables_read(stmt);
+        if let Some(table) = role_tables.first() {
+            let global_select = users::effective_global_privset(sess, user).await?
+                & elyra_core::users::priv_bits::SELECT
+                != 0;
+            if !global_select {
+                return Err(Error::Query(format!(
+                    "access denied: SELECT command denied to user '{user}' for table '{table}'"
+                )));
+            }
+        }
         let tables = read_relations(stmt);
         if tables.is_empty() {
             return Ok(());
@@ -2384,7 +2397,7 @@ impl Engine {
         // executed here, not by the SQL frontend.
         if users::is_user_stmt(trimmed) {
             let granted = self.statement_privilege(privilege, user, sess).await?;
-            return Ok(vec![users::execute(sql, sess, granted).await?]);
+            return Ok(vec![users::execute(sql, sess, user, granted).await?]);
         }
 
         // Embedding-index DDL: also parsed here, for the same reason.
@@ -5244,6 +5257,34 @@ fn read_relations(stmt: &Statement) -> Vec<String> {
     tables
 }
 
+/// The `mysql` tables that name who holds which role that `stmt` reads:
+/// `role_edges` and `default_roles`. MySQL lets only an account with SELECT
+/// on them (or on `*.*`) read them.
+fn role_tables_read(stmt: &Statement) -> Vec<String> {
+    use sqlparser::ast::{ObjectName, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct Relations(Vec<String>);
+    impl Visitor for Relations {
+        type Break = ();
+        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+            if let [schema, table] = relation.0.as_slice() {
+                let table = table.value.to_ascii_lowercase();
+                if schema.value.eq_ignore_ascii_case("mysql")
+                    && matches!(table.as_str(), "role_edges" | "default_roles")
+                {
+                    self.0.push(table);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut r = Relations::default();
+    let _ = stmt.visit(&mut r);
+    r.0
+}
+
 /// The tables a statement uses, for table locks: those it writes, and those
 /// it reads besides (views by name, not yet expanded). Names that are no table
 /// or view -- a CTE, a system schema's -- are left out.
@@ -6766,12 +6807,57 @@ fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::Object
         .ok_or_else(|| Error::Parse(format!("invalid qualified {keyword} object name")))
 }
 
+/// `sql` with the quoted host of every `'user'@'host'` replaced by a plain
+/// word: the SQL tokenizer refuses `@'host'`, so `GRANT ... TO 'u'@'%'` was
+/// a syntax error. Only the object scope is read from what this returns.
+fn without_quoted_hosts(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                // A quoted string or name, copied whole ('' and \' inside).
+                out.push(c);
+                while let Some(d) = chars.next() {
+                    out.push(d);
+                    if d == '\\' && c != '`' {
+                        if let Some(e) = chars.next() {
+                            out.push(e);
+                        }
+                    } else if d == c {
+                        if chars.peek() == Some(&c) {
+                            out.push(chars.next().unwrap_or(c));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '@' if matches!(chars.peek(), Some('\'' | '"' | '`')) => {
+                let quote = chars.next().unwrap_or('\'');
+                while let Some(d) = chars.next() {
+                    if d == quote {
+                        if chars.peek() == Some(&quote) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push_str("@host");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn mysql_grant_scope(
     sql: &str,
     db: &Session,
     separator: &str,
 ) -> Result<Option<String>> {
-    let tokens = mysql_ddl_tokens(sql)
+    let tokens = mysql_ddl_tokens(&without_quoted_hosts(sql))
         .ok_or_else(|| Error::Parse("invalid GRANT/REVOKE object scope".into()))?;
     let end = (0..tokens.len())
         .rfind(|&position| mysql_keyword(&tokens, position, separator))

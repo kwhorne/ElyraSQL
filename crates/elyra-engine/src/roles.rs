@@ -1,15 +1,17 @@
 //! `SET ROLE`, `SET DEFAULT ROLE` and `CURRENT_ROLE()`.
 //!
-//! Every role granted to an account is active when it logs in, as with
+//! Every role granted to an account is activated when it logs in, as with
 //! MySQL's `activate_all_roles_on_login=ON`, which `@@activate_all_roles_on_login`
-//! reports. `SET ROLE` narrows that per session (see [`RoleSelection`]); the
-//! privilege checks read the roles through [`users::roles_of`], which applies
-//! it. `SET DEFAULT ROLE` stores the roles `SET ROLE DEFAULT` activates.
+//! reports. `SET ROLE` activates others per session (see [`RoleSelection`]);
+//! the privilege checks read the roles through [`users::roles_of`], which
+//! applies it. `SET DEFAULT ROLE` stores the roles `SET ROLE DEFAULT`
+//! activates.
 //!
-//! Roles in ElyraSQL have no host: every one is `` `name`@`%` ``, and a role
-//! named with another host is one the account was not granted.
+//! A role has a host, as in MySQL: `CREATE ROLE 'r'@'localhost'` makes
+//! `` `r`@`localhost` ``, and `r` alone is `` `r`@`%` ``. ElyraSQL holds one
+//! account per name, so it has no two roles of one name.
 
-use elyra_core::users::{default_role_key, default_role_prefix, user_key};
+use elyra_core::users::{default_role_key, default_role_prefix};
 use elyra_core::{Error, Privilege, Result};
 
 use crate::session::{RoleSelection, Session};
@@ -69,9 +71,15 @@ struct RoleSpec {
 }
 
 impl RoleSpec {
-    /// ElyraSQL's roles are all `@'%'`.
-    fn matches_any_role(&self) -> bool {
-        self.host == "%"
+    /// Whether this is one of `granted`, by name and host.
+    fn is_among(&self, granted: &[(String, String)]) -> bool {
+        granted
+            .iter()
+            .any(|(name, host)| *name == self.name && *host == self.host)
+    }
+
+    fn id(&self) -> (String, String) {
+        (self.name.clone(), self.host.clone())
     }
 }
 
@@ -94,7 +102,8 @@ fn role_spec(toks: &[Tok], mut i: usize) -> Option<(RoleSpec, usize)> {
     let mut host = "%".to_string();
     if matches!(toks.get(i), Some(Tok::Sym('@'))) {
         match toks.get(i + 1)? {
-            Tok::Word(h) | Tok::Str(h) => host = h.clone(),
+            // Hosts are compared and shown lower-cased, as MySQL stores them.
+            Tok::Word(h) | Tok::Str(h) => host = h.to_lowercase(),
             Tok::Sym(_) => return None,
         }
         i += 2;
@@ -148,18 +157,22 @@ pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
     // After SET ROLE.
     let i = 2;
     let keyword = |kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
-    let selection = if keyword("none") || keyword("default") {
+    // Every form activates a fixed set, as in MySQL: `ALL` is the roles
+    // granted now, and one granted later is not active until the next
+    // `SET ROLE` or login.
+    let active = if keyword("none") || keyword("default") {
         if toks.len() != i + 1 {
             return Err(syntax_error(sql));
         }
         if keyword("none") {
-            RoleSelection::Only(Vec::new())
+            Vec::new()
         } else {
-            RoleSelection::Only(default_roles(sess, user).await?)
+            default_roles(sess, user).await?
         }
     } else if keyword("all") {
+        let granted = users::granted_role_ids(sess, user).await?;
         if toks.len() == i + 1 {
-            RoleSelection::All
+            granted
         } else if toks.get(i + 1).is_some_and(|t| t.is_word("except")) {
             let Some((except, end)) = role_list(&toks, i + 2) else {
                 return Err(syntax_error(sql));
@@ -169,14 +182,11 @@ pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
             }
             // A role the account was not granted is left out without an
             // error, as in MySQL.
-            let mut names: Vec<String> = except
+            let except: Vec<(String, String)> = except.iter().map(RoleSpec::id).collect();
+            granted
                 .into_iter()
-                .filter(RoleSpec::matches_any_role)
-                .map(|role| role.name)
-                .collect();
-            names.sort();
-            names.dedup();
-            RoleSelection::AllExcept(names)
+                .filter(|role| !except.contains(role))
+                .collect()
         } else {
             return Err(syntax_error(sql));
         }
@@ -187,22 +197,23 @@ pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
         if end != toks.len() {
             return Err(syntax_error(sql));
         }
-        let granted = users::granted_roles(sess, user).await?;
-        let mut names = Vec::with_capacity(roles.len());
+        let granted = users::granted_role_ids(sess, user).await?;
+        let mut active = Vec::with_capacity(roles.len());
         for role in roles {
-            if !role.matches_any_role() || !granted.contains(&role.name) {
+            if !role.is_among(&granted) {
                 return Err(Error::RoleNotGranted(
                     role.name,
                     role.host,
                     user.to_string(),
                 ));
             }
-            names.push(role.name);
+            active.push(role.id());
         }
-        names.sort();
-        names.dedup();
-        RoleSelection::Only(names)
+        active.sort();
+        active.dedup();
+        active
     };
+    let selection = RoleSelection::Only(active);
     sess.set_role_selection(user, selection);
     Ok(())
 }
@@ -248,28 +259,30 @@ fn set_role_as_definer(sql: &str) -> Result<()> {
     }
 }
 
-/// `user`'s default roles that are still granted to it, sorted.
-async fn default_roles(sess: &Session, user: &str) -> Result<Vec<String>> {
+/// `user`'s default roles that are still granted to it, as `(name, host)`,
+/// sorted.
+async fn default_roles(sess: &Session, user: &str) -> Result<Vec<(String, String)>> {
     let prefix = default_role_prefix(user);
-    let granted = users::granted_roles(sess, user).await?;
-    let mut roles: Vec<String> = crate::schemacache::keys(sess, &prefix)
+    let defaults: Vec<String> = crate::schemacache::keys(sess, &prefix)
         .await?
         .iter()
         .map(|key| String::from_utf8_lossy(&key[prefix.len()..]).into_owned())
-        .filter(|role| granted.contains(role))
         .collect();
-    roles.sort();
-    Ok(roles)
+    Ok(users::granted_role_ids(sess, user)
+        .await?
+        .into_iter()
+        .filter(|(name, _)| defaults.contains(name))
+        .collect())
 }
 
 /// What `CURRENT_ROLE()` answers for `user` on `sess`: the active roles as
-/// `` `r1`@`%`,`r2`@`%` ``, sorted, or `NONE`.
+/// `` `r1`@`%`,`r2`@`localhost` ``, sorted, or `NONE`.
 pub async fn current_role(sess: &Session, user: &str) -> Result<String> {
     let mut roles = match sess.role_selection(user) {
-        // Named by SET ROLE: listed even once revoked, as in MySQL (they no
-        // longer give any privilege; see `users::roles_of`).
+        // Activated at login or by SET ROLE: listed even once revoked, as in
+        // MySQL (they no longer give any privilege; see `users::roles_of`).
         RoleSelection::Only(roles) => roles,
-        _ => users::roles_of(sess, user).await?,
+        RoleSelection::All => users::granted_role_ids(sess, user).await?,
     };
     if roles.is_empty() {
         return Ok("NONE".into());
@@ -277,7 +290,7 @@ pub async fn current_role(sess: &Session, user: &str) -> Result<String> {
     roles.sort();
     Ok(roles
         .iter()
-        .map(|role| format!("`{}`@`%`", role.replace('`', "``")))
+        .map(|(name, host)| users::quoted_account(name, host))
         .collect::<Vec<_>>()
         .join(","))
 }
@@ -320,13 +333,13 @@ pub async fn set_default_role(
     let mut targets = Vec::new();
     loop {
         // `TO CURRENT_USER` is a syntax error in MySQL: names only.
-        let Some((name, next)) = users::parse_userspec(&toks, i) else {
+        let Some((name, host, next)) = users::parse_account(&toks, i) else {
             return Err(syntax_error(sql));
         };
         if matches!(toks.get(i), Some(Tok::Word(w)) if w.eq_ignore_ascii_case("current_user")) {
             return Err(syntax_error(sql));
         }
-        targets.push(name);
+        targets.push((name, host));
         i = next;
         if matches!(toks.get(i), Some(Tok::Sym(','))) {
             i += 1;
@@ -337,7 +350,7 @@ pub async fn set_default_role(
     if i != toks.len() {
         return Err(syntax_error(sql));
     }
-    if targets.iter().any(|t| t != caller) && granted < Privilege::Admin {
+    if targets.iter().any(|(t, _)| t != caller) && granted < Privilege::Admin {
         return Err(Error::SpecificAccessDenied("CREATE USER"));
     }
     if !writable {
@@ -348,21 +361,21 @@ pub async fn set_default_role(
     // All or nothing, as in MySQL: one refused account changes none.
     let mut puts = Vec::new();
     let mut deletes = Vec::new();
-    for target in &targets {
-        let exists = target == caller || sess.get(user_key(target)).await?.is_some();
+    for (target, target_host) in &targets {
+        let exists = target == caller || users::account_named(sess, target, target_host).await?;
         let roles = match &which {
             Which::None => Vec::new(),
             Which::All => {
                 if !exists {
-                    return Err(Error::UnknownAuthId(target.clone()));
+                    return Err(Error::UnknownAuthId(target.clone(), target_host.clone()));
                 }
                 users::granted_roles(sess, target).await?
             }
             Which::Roles(roles) => {
-                let have = users::granted_roles(sess, target).await?;
+                let have = users::granted_role_ids(sess, target).await?;
                 let mut names = Vec::with_capacity(roles.len());
                 for role in roles {
-                    if !role.matches_any_role() || !have.contains(&role.name) {
+                    if !role.is_among(&have) {
                         return Err(Error::RoleNotGranted(
                             role.name.clone(),
                             role.host.clone(),
