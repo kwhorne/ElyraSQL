@@ -529,9 +529,31 @@ gaps:
   `BINARY(4)` is `X'61000000'`, equal to it, one key with it, and four bytes
   long. `CAST(x AS BINARY(n))` is n bytes, cut or padded. A longer value is
   1406 in strict mode, for `BINARY` and `VARBINARY` by bytes (trailing spaces
-  count); `INSERT IGNORE` cuts it. Not yet: outside strict mode a longer
-  value is stored whole, where MySQL cuts it with warning 1265, as for
-  `VARCHAR`; `information_schema.columns` has no `CHARACTER_OCTET_LENGTH`.
+  count); `INSERT IGNORE` cuts it.
+- **A string too long for its column** (since 1.13.34) is 1406 in strict
+  mode and cut to the column outside it or with `IGNORE`, as MySQL stores
+  it: characters for `CHAR` and `VARCHAR`, bytes for `BINARY`, `VARBINARY`,
+  the BLOB family, `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT` (at a character
+  boundary, so 200 `é` in a `TINYTEXT` keep 127). Trailing spaces cut off a character string
+  are not an error in strict mode (`'abc  '` in a `VARCHAR(3)` is `'abc'`);
+  a binary string's are. It holds for every row of an INSERT, INSERT ...
+  SELECT, UPDATE (multi-table too), `ON DUPLICATE KEY UPDATE`, REPLACE,
+  `CREATE TABLE ... SELECT` and `ALTER ... MODIFY`. Not yet: MySQL's warning
+  1265 (and note 1265 for cut spaces) is not raised, as ElyraSQL records no
+  warnings (`SHOW WARNINGS` is empty, the warning count 0); a `CHAR` keeps
+  trailing spaces that fit (`'ab '` in a `CHAR(3)` reads back `'ab '`, where
+  MySQL strips them); a plain `TEXT` is not limited to 65,535 bytes, since
+  ElyraSQL declares spatial columns (stored as WKT) as one; and a BLOB
+  column from before 1.13.34, declared as plain `blob` whatever its size,
+  has no limit.
+- **`information_schema.columns`** has MySQL's 22 columns in MySQL's order
+  (since 1.13.34), `CHARACTER_OCTET_LENGTH` among them: four bytes a
+  character for `CHAR`, `VARCHAR`, `ENUM` and `SET` (every character column
+  is utf8mb4), the byte limit for binary strings and the TEXT and BLOB
+  families, NULL for other types. Not yet: a column declared with another
+  character set (`latin1`, `ascii`) is reported as utf8mb4, `BIT` as `bigint`,
+  `FLOAT` as `double`; `COLUMN_DEFAULT` is quoted (`'x'`), and
+  `GENERATION_EXPRESSION` is the parser's text.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,

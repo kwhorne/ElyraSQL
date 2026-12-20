@@ -12203,6 +12203,9 @@ mod schema_cache_race_tests {
 mod prepared_plan_tests;
 
 #[cfg(test)]
+mod truncation_tests;
+
+#[cfg(test)]
 mod upsert_tests {
     //! `INSERT ... ON DUPLICATE KEY UPDATE` updates the row it collides with
     //! as an UPDATE would. Every expected value is one MySQL 8.4 returned for

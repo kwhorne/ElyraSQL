@@ -119,7 +119,12 @@ judge fit before deploying.
   string, `''` for an unknown `ENUM` member). `SHOW WARNINGS` is always empty,
   so the warnings MySQL lists for those rows are not reported, and the
   `Warnings:` count in a statement's info text (`Records: 3  Duplicates: 2
-  Warnings: 0`) is always 0.
+  Warnings: 0`) is always 0. The same holds outside strict mode, where a
+  string too long for its column is cut without MySQL's warning 1265, and
+  for a date function out of range (`DATE_ADD('9999-12-31', INTERVAL 1
+  DAY)`), which is NULL without MySQL's warning 1441; in strict mode MySQL
+  refuses such a value in an INSERT or UPDATE with 1441, and ElyraSQL stores
+  NULL.
 - An ALTER TABLE that MySQL runs by copying the table (a column's type
   changed, such as `INT` to `BIGINT`) reports its rows there as affected and
   in `Records:`; ElyraSQL reports 0 for every ALTER TABLE.
