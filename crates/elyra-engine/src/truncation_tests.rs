@@ -597,7 +597,9 @@ async fn show_create_table_round_trips_enum_and_set() {
     .await
     .unwrap();
     let old = create_statement(&e, &s, "en").await;
-    assert!(old.contains("`sz` TEXT NOT NULL"), "{old}");
+    // A `text` of that release holds any length, so it is shown as the
+    // `LONGTEXT` it behaves as (see `text_limit_tests`).
+    assert!(old.contains("`sz` LONGTEXT NOT NULL"), "{old}");
     assert_eq!(old.matches("CHECK").count(), 3, "{old}");
     run(&e, &s, &old.replacen("`en`", "`en3`", 1)).await;
     assert_eq!(

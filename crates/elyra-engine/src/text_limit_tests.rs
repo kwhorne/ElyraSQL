@@ -552,3 +552,245 @@ fn declarations_round_trip_and_read_in_the_older_layout() {
     assert!(read.columns.iter().all(|c| c.unlimited_text));
     assert!(ColumnDeclarations::decode(b"\x01").is_none());
 }
+
+/// Remove the stored declarations of `table` (and its integer widths), as a
+/// table has them from before declarations were stored, or from `CREATE
+/// TABLE ... SELECT` before this release.
+async fn without_declarations(s: &crate::Session, table: &str) {
+    s.commit_write(
+        vec![],
+        vec![
+            crate::catalog::coldecl_key(table),
+            crate::catalog::colwidth_key(table),
+        ],
+    )
+    .await
+    .unwrap();
+}
+
+/// Rewrite the declaration of column `at` of `table`, leaving its rows as
+/// they are: values an earlier release stored past what it now declares.
+async fn redeclare(s: &crate::Session, table: &str, at: usize, data_type: &str, column_type: &str) {
+    let mut declarations = crate::catalog::load_declarations(s, table)
+        .await
+        .unwrap()
+        .unwrap();
+    let declaration = &mut declarations.columns[at];
+    declaration.data_type = data_type.into();
+    declaration.column_type = column_type.into();
+    declaration.character_maximum_length = (data_type == "tinytext").then_some(255);
+    declaration.numeric_precision = (data_type == "tinyint").then_some(3);
+    s.commit_write(
+        vec![(
+            crate::catalog::coldecl_key(table),
+            declarations.encode().unwrap(),
+        )],
+        vec![],
+    )
+    .await
+    .unwrap();
+}
+
+/// A DATETIME of a table without declarations keeps its fraction through
+/// `CREATE TABLE ... SELECT`: the copy is left without declarations too,
+/// where a copied `datetime` would have rounded `05.678` to `06`.
+#[tokio::test]
+async fn create_table_select_keeps_the_fraction_of_an_undeclared_datetime() {
+    let (e, s) = engine().await;
+    run(&e, &s, "CREATE TABLE src (id INT, dt DATETIME(3))").await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO src VALUES (1, '2024-01-02 03:04:05.678')",
+    )
+    .await;
+    without_declarations(&s, "src").await;
+    run(&e, &s, "CREATE TABLE copied AS SELECT * FROM src").await;
+    run(&e, &s, "CREATE TABLE named AS SELECT id, dt FROM src").await;
+    for table in ["copied", "named"] {
+        let def = crate::catalog::load(&s, table).await.unwrap();
+        assert_eq!(
+            def.schema.columns[1].result_metadata.fractional_digits,
+            None
+        );
+        assert_eq!(
+            run(&e, &s, &format!("SELECT dt FROM {table}")).await,
+            run(&e, &s, "SELECT dt FROM src").await
+        );
+    }
+}
+
+/// `CREATE TABLE ... SELECT` copies a row an earlier release stored past
+/// its column's declaration as it is, in either mode, as it did: a 300-byte
+/// TINYTEXT and a TINYINT of 1000. A new value is held to the copied
+/// declaration, as in MySQL.
+#[tokio::test]
+async fn create_table_select_copies_a_stored_value_past_its_declaration() {
+    let (e, s) = engine().await;
+    run(&e, &s, "CREATE TABLE src (tt TEXT, ti INT, v VARCHAR(10))").await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO src VALUES (REPEAT('x', 300), 1000, 'abcdefghij')",
+    )
+    .await;
+    redeclare(&s, "src", 0, "tinytext", "tinytext").await;
+    redeclare(&s, "src", 1, "tinyint", "tinyint").await;
+    redeclare(&s, "src", 2, "varchar", "varchar(3)").await;
+    let mut declarations = crate::catalog::load_declarations(&s, "src")
+        .await
+        .unwrap()
+        .unwrap();
+    declarations.columns[2].character_maximum_length = Some(3);
+    s.commit_write(
+        vec![(
+            crate::catalog::coldecl_key("src"),
+            declarations.encode().unwrap(),
+        )],
+        vec![],
+    )
+    .await
+    .unwrap();
+    run(&e, &s, "CREATE TABLE strict_copy AS SELECT * FROM src").await;
+    run(&e, &s, "SET SESSION sql_mode = ''").await;
+    run(&e, &s, "CREATE TABLE lenient_copy AS SELECT * FROM src").await;
+    for table in ["strict_copy", "lenient_copy"] {
+        assert_eq!(
+            run(&e, &s, &format!("SELECT LENGTH(tt), ti, v FROM {table}")).await,
+            ["300 1000 abcdefghij"]
+        );
+        assert_eq!(
+            types(&e, &s, table).await,
+            ["tt tinytext", "ti tinyint", "v varchar(3)"]
+        );
+    }
+    run(&e, &s, "SET SESSION sql_mode = DEFAULT").await;
+    assert_eq!(
+        err(
+            &e,
+            &s,
+            "INSERT INTO strict_copy (tt) VALUES (REPEAT('x', 256))"
+        )
+        .await
+        .0,
+        1406
+    );
+    assert_eq!(
+        err(&e, &s, "INSERT INTO strict_copy (ti) VALUES (1000)")
+            .await
+            .0,
+        1264
+    );
+}
+
+/// `SHOW CREATE TABLE` shows a `text` that holds any length -- a TEXT or a
+/// spatial column of a table from before the TEXT limit, any text column of
+/// a table without declarations -- as `LONGTEXT`, so a dump restores its
+/// long rows. A TEXT created now is `TEXT`.
+#[tokio::test]
+async fn a_dump_of_an_unlimited_text_restores_its_long_rows() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE old (id INT PRIMARY KEY, ls LINESTRING, t TEXT, nt TEXT)",
+    )
+    .await;
+    declare_as_before(&s, "old", &[1, 2]).await;
+    run(&e, &s, "CREATE TABLE bare (id INT PRIMARY KEY, t LONGTEXT)").await;
+    without_declarations(&s, "bare").await;
+    let wkt = "CONCAT('LINESTRING(', REPEAT('10 10,', 12000), '1 1)')";
+    run(
+        &e,
+        &s,
+        &format!("INSERT INTO old VALUES (1, {wkt}, REPEAT('x', 70000), 'y')"),
+    )
+    .await;
+    run(&e, &s, "INSERT INTO bare VALUES (1, REPEAT('x', 70000))").await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE fresh (id INT PRIMARY KEY, t TEXT, n INT)",
+    )
+    .await;
+    run(&e, &s, "INSERT INTO fresh VALUES (1, 'x', 1)").await;
+    for (table, columns) in [
+        // Every `text` of such a table: it cannot tell which were TEXTs.
+        (
+            "old",
+            vec!["`ls` LONGTEXT", "`t` LONGTEXT", "`nt` LONGTEXT"],
+        ),
+        ("bare", vec!["`t` LONGTEXT"]),
+        ("fresh", vec!["`t` TEXT"]),
+    ] {
+        let QueryResult::Rows(mut stream) = e
+            .execute(&format!("SHOW CREATE TABLE {table}"), Privilege::Admin, &s)
+            .await
+            .unwrap()
+            .remove(0)
+        else {
+            panic!("expected rows");
+        };
+        let ddl = stream.next_batch(1).await.unwrap()[0][1]
+            .to_wire_string()
+            .unwrap();
+        for column in columns {
+            assert!(ddl.contains(&format!("{column},")), "{column}: {ddl}");
+        }
+        // Restored under another name, it takes its rows back.
+        let restored = format!("{table}_restored");
+        run(
+            &e,
+            &s,
+            &ddl.replacen(&format!("`{table}`"), &format!("`{restored}`"), 1),
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            &format!("INSERT INTO {restored} SELECT * FROM {table}"),
+        )
+        .await;
+        assert_eq!(
+            run(&e, &s, &format!("SELECT COUNT(*) FROM {restored}")).await,
+            ["1"]
+        );
+    }
+}
+
+/// On a table without declarations, `MODIFY c TEXT` neither cuts nor
+/// refuses a stored value over 65,535 bytes, and the column takes such a
+/// value afterwards too: the table keeps no declaration to hold it to, as
+/// before.
+#[tokio::test]
+async fn modify_to_text_without_declarations_leaves_long_values() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE bare (id INT PRIMARY KEY, a LONGTEXT, b LONGTEXT)",
+    )
+    .await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO bare VALUES (1, REPEAT('x', 70000), REPEAT('y', 70000))",
+    )
+    .await;
+    without_declarations(&s, "bare").await;
+    run(&e, &s, "ALTER TABLE bare MODIFY a TEXT").await;
+    run(&e, &s, "SET SESSION sql_mode = ''").await;
+    run(&e, &s, "ALTER TABLE bare CHANGE b b TEXT").await;
+    run(&e, &s, "ALTER TABLE bare ALTER COLUMN a SET DATA TYPE TEXT").await;
+    run(&e, &s, "SET SESSION sql_mode = DEFAULT").await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO bare VALUES (2, REPEAT('x', 70000), REPEAT('y', 70000))",
+    )
+    .await;
+    assert_eq!(
+        run(&e, &s, "SELECT LENGTH(a), LENGTH(b) FROM bare ORDER BY id").await,
+        ["70000 70000", "70000 70000"]
+    );
+}

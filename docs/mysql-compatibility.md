@@ -703,8 +703,13 @@ gaps:
   table created before this release keeps holding values of any length:
   ElyraSQL declared spatial columns, ENUM and SET (before 1.13.34) and some
   `CREATE TABLE ... SELECT` columns `text` as well, and a geometry's WKT can
-  be longer than a TEXT holds. Such a column is still shown as `text`.
-  `ALTER TABLE ... MODIFY c TEXT` gives it the limit. Not yet: `TEXT(n)`
+  be longer than a TEXT holds. Such a column is still `text` in `SHOW
+  COLUMNS` and `information_schema`, but `LONGTEXT` in `SHOW CREATE TABLE`,
+  so a dump (mysqldump too) restores its long rows. `ALTER TABLE ... MODIFY
+  c TEXT` gives it the limit. A table without stored declarations (from
+  before ElyraSQL stored them, or from `CREATE TABLE ... SELECT` before this
+  release) has no length limit on any column, and `MODIFY c TEXT` there
+  leaves its rows as they are. Not yet: `TEXT(n)`
   past 4294967295 is 1064, where MySQL gives 1439; `TEXT(n) CHARACTER SET
   binary` is a TEXT type, where MySQL makes it a BLOB type.
 - **Spatial columns** (unreleased) are stored as WKT text but declared as
@@ -715,7 +720,9 @@ gaps:
 - **`CREATE TABLE ... SELECT` column types** (unreleased): a column taken
   as it is from a stored table, named or through `*`, keeps that column's
   declaration and its limits (`varchar(5)`, `longtext`, `int`,
-  `datetime(3)`, `point`, `enum(...)`), as in MySQL. Not yet: an expression
+  `datetime(3)`, `point`, `enum(...)`), as in MySQL. Rows are copied as
+  they are, a value an earlier release stored past its declaration too.
+  Not yet: an expression
   (`CONCAT(a, 'x')`, `1 + 1`), a column of a view, a derived table or a
   `UNION` is declared by its storage type (`text`, `bigint`), where MySQL
   gives `varchar(6)`, `int`; the new columns are all nullable without a

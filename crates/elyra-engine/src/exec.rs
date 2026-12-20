@@ -2987,9 +2987,16 @@ fn ref_action_sql(action: catalog::RefAction) -> Option<&'static str> {
 /// A column's type as `SHOW CREATE TABLE` writes it: the keyword in capitals,
 /// as ElyraSQL writes every type, and an ENUM's or SET's members verbatim --
 /// `ENUM('small','Large')`, which a dump restores as it was.
+///
+/// An [unlimited](catalog::ColumnDeclaration::unlimited_text) `text` -- a
+/// TEXT, spatial column or ENUM of a table from before the TEXT limit, an
+/// expression's column of `CREATE TABLE ... SELECT` -- is `LONGTEXT`, which
+/// is what it holds: a dump restored as `TEXT` would refuse its values over
+/// 65,535 bytes.
 fn shown_column_type(declaration: &catalog::ColumnDeclaration) -> String {
     let column_type = &declaration.column_type;
     match declaration.data_type.as_str() {
+        "text" if declaration.unlimited_text => "LONGTEXT".into(),
         keyword @ ("enum" | "set") if column_type.len() > keyword.len() => format!(
             "{}{}",
             keyword.to_ascii_uppercase(),
@@ -4595,6 +4602,12 @@ async fn selected_declarations(
     let mut declarations = Vec::with_capacity(schema.columns.len());
     let mut data_types = Vec::with_capacity(schema.columns.len());
     for (i, column) in schema.columns.iter().enumerate() {
+        // A DATETIME whose digits are not known -- of a table from before
+        // declarations were stored -- would be declared `datetime` and lose
+        // its fraction: `05.678` read back as `06`.
+        if column.ty == ColumnType::DateTime && column.result_metadata.fractional_digits.is_none() {
+            return Ok(None);
+        }
         let source = sources
             .as_ref()
             .and_then(|sources| sources[i].as_ref())
@@ -4613,12 +4626,10 @@ async fn selected_declarations(
             }
             None => {
                 let mut declaration = declaration_from_storage_type(&column.ty);
-                if column.ty == ColumnType::DateTime {
-                    match column.result_metadata.fractional_digits {
-                        Some(0) => {}
-                        Some(digits) => declaration.column_type = format!("datetime({digits})"),
-                        None => return Ok(None),
-                    }
+                if let (ColumnType::DateTime, Some(digits @ 1..)) =
+                    (&column.ty, column.result_metadata.fractional_digits)
+                {
+                    declaration.column_type = format!("datetime({digits})");
                 }
                 declarations.push(declaration);
                 data_types.push(None);
@@ -4796,7 +4807,12 @@ async fn create_table_as(
     // Declared integer widths: recorded, so later writes are held to them, and
     // held to here. A `TINYINT` declared here used to take 1000, which the
     // binary protocol cannot send: the connection was dropped mid-result.
-    let widths: Option<Vec<Option<(i128, i128)>>> = declarations.is_some().then(|| {
+    // The rows of a query without a column list are held to the declarations
+    // the table copies from their columns only from now on: a stored value
+    // over them (a 300-byte TINYTEXT, a TINYINT of 1000, which an earlier
+    // release stored) is copied as it is, as it was before.
+    let check_rows = !ct.columns.is_empty();
+    let widths: Option<Vec<Option<(i128, i128)>>> = check_rows.then(|| {
         data_types
             .iter()
             .zip(&def.schema.columns)
@@ -4858,7 +4874,7 @@ async fn create_table_as(
                 }
             }
         }
-        if let Some(declarations) = declarations.as_ref() {
+        if let Some(declarations) = declarations.as_ref().filter(|_| check_rows) {
             for ((value, declaration), column) in
                 r.iter_mut().zip(declarations).zip(&def.schema.columns)
             {
@@ -4877,7 +4893,7 @@ async fn create_table_as(
             }
         }
         if db.strict_sql_mode() {
-            if let Some(declarations) = declarations.as_ref() {
+            if let Some(declarations) = declarations.as_ref().filter(|_| check_rows) {
                 for (i, declaration) in declarations.iter().enumerate() {
                     let (Some(value), Some(column)) = (r.get(i), def.schema.columns.get(i)) else {
                         continue;
@@ -5766,7 +5782,7 @@ async fn alter_change_column(
         })?;
 
     let new_ty = map_type(data_type)?;
-    let declared_type = declaration_from_data_type(data_type)?;
+    let declared_type = altered_declaration(db, &def.name, data_type).await?;
     let old_ty = def.schema.columns[i].ty.clone();
     let old_collation = def.schema.columns[i].collation;
     // A text column redefined without a collation takes the table's, as in
@@ -5978,7 +5994,7 @@ async fn alter_column_op(
         AlterColumnOperation::DropNotNull => def.schema.columns[i].nullable = true,
         AlterColumnOperation::SetDataType { data_type, .. } => {
             let new_ty = map_type(data_type)?;
-            let declared_type = declaration_from_data_type(data_type)?;
+            let declared_type = altered_declaration(db, &def.name, data_type).await?;
             let old_ty = def.schema.columns[i].ty.clone();
             if def.pk_cols.contains(&i) && new_ty != old_ty {
                 return Err(Error::Unsupported(
@@ -6282,6 +6298,23 @@ enum WidthOp {
     Set(Option<u8>),
 }
 
+/// The declaration ALTER gives a column of `table` declared `data_type`. A
+/// table without stored declarations (from before they were stored, or
+/// `CREATE TABLE ... SELECT` before this release) keeps none, so its TEXT
+/// never gets the 65,535-byte limit: its rows are not cut or refused for it
+/// either (see [`adjust_declarations`]).
+async fn altered_declaration(
+    db: &Session,
+    table: &str,
+    data_type: &DataType,
+) -> Result<catalog::ColumnDeclaration> {
+    let mut declaration = declaration_from_data_type(data_type)?;
+    if declaration.data_type == "text" && catalog::load_declarations(db, table).await?.is_none() {
+        declaration.unlimited_text = true;
+    }
+    Ok(declaration)
+}
+
 /// Keep declared-type metadata positional with schema columns. As with integer
 /// widths, a missing sidecar identifies a catalog written before this feature;
 /// do not create one during ALTER because that would fabricate declarations the
@@ -6348,7 +6381,7 @@ async fn alter_add_column(
         ));
     }
     let ty = map_type(&col.data_type)?;
-    let declared_type = declaration_from_data_type(&col.data_type)?;
+    let declared_type = altered_declaration(db, &def.name, &col.data_type).await?;
     let options = col
         .options
         .iter()
