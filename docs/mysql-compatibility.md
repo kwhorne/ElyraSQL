@@ -393,7 +393,7 @@ gaps:
   metadata, also through views, joins, derived tables and `MIN`/`MAX`; so do
   `CAST(x AS DATETIME(n))` and `TIME '10:30:00.25'`-style literals. Not yet:
   another expression over such a column (`CONCAT(b, '')`, `CAST(b AS
-  CHAR)`, `b + INTERVAL 1 DAY`, `IFNULL(b, …)`) or `NOW(3)` sends six digits
+  CHAR)`, `IFNULL(b, …)`) or `NOW(3)` sends six digits
   when there is a fraction (the value is right); and a plain `TIME` column
   in a table created before 1.13.15 keeps a fraction written to it, since
   its declaration cannot tell `TIME` from `TIME(n)`. A `TIMESTAMP` column is
@@ -425,9 +425,9 @@ gaps:
   (`ADDTIME('01:00:00', '1') + 0`) is the number its text starts with, where
   MySQL reads the time (10001); `TIMESTAMP(x, t)` of a date with a zero part
   (`'2024-00-00'`) is NULL, where MySQL computes one, and so is `TIMEDIFF`
-  of two such datetimes (`'0000-00-00 01:00:00'`); and a TIME as
-  `TIMESTAMP`'s first argument takes today's date in UTC rather than in the
-  session's time zone.
+  of two such datetimes (`'0000-00-00 01:00:00'`). A TIME as `TIMESTAMP`'s
+  first argument takes the statement's date in the session time zone, as
+  `CURDATE()` does (since Unreleased; it was UTC's).
 - **Dates and times are described as binary** (since 1.13.17): every DATE,
   DATETIME, TIMESTAMP and TIME column and expression is sent with the BINARY
   flag and the binary charset, as MySQL sends it, except `COALESCE`,
@@ -646,12 +646,30 @@ gaps:
   MINUTE_SECOND` is five seconds), a microsecond part scaled to six digits
   (`'1.5' SECOND_MICROSECOND` is 1.5 s); too many numbers is NULL. A unit
   MySQL does not have (`CENTURY`) is now 1064, and `INTERVAL NULL DAY` is
-  NULL. Not yet: MySQL's warning 1441 with such a NULL; a `TIME` operand
-  (`TIME '10:00' + INTERVAL ...`) is NULL for every unit, where MySQL gives a
-  TIME or a DATETIME; `EXTRACT(YEAR_MONTH FROM` a TIME`)` reads the TIME as
-  1970-01-01 where MySQL takes today's date, as `EXTRACT(YEAR ...)` does; a
-  single-unit value with a fraction is cut (`INTERVAL 1.6 DAY` is one day,
-  MySQL's two; `INTERVAL 1.6 SECOND` drops the .6).
+  NULL; a value MySQL cannot read is NULL with warning 1441.
+- **Intervals on a TIME, and interval values** (since Unreleased): a TIME
+  moved by a time unit (`HOUR` ... `MICROSECOND`, `HOUR_MINUTE`, ...) is a
+  TIME, NULL with warning 1441 past ±838:59:59; by a date unit (`DAY`,
+  `MONTH`, `DAY_HOUR`, ...) it is a DATETIME, today at that time. This holds
+  for `+`/`-`, `DATE_ADD`, `DATE_SUB`, `ADDDATE`, `SUBDATE` and
+  `TIMESTAMPADD`. A single unit reads its value as MySQL does: `SECOND` keeps
+  a fraction (`1.5 SECOND`, `'1.6' SECOND`, `1.5e0 SECOND`), every other unit
+  rounds a DECIMAL half away from zero (`1.5 DAY` is two days) and a DOUBLE
+  to the nearest even, and reads text by its leading digits with warning
+  1292. `ADDDATE(d, n)` and `TIMESTAMPADD` read `n` the same way, and a NULL
+  `n` is NULL. The result has MySQL's type and fractional digits and is sent
+  with exactly those (`DATE '2024-01-01' + INTERVAL 1000000 MICROSECOND` is
+  `2024-01-01 00:00:01.000000`, a `DATETIME(6)`; `+ INTERVAL 1.5 SECOND` has
+  one digit). A TIME read as a date (`EXTRACT(YEAR_MONTH ...)`, `YEAR()`,
+  `DATE()`, `TO_DAYS()`, `DATE_FORMAT()`, `TIMESTAMPDIFF()`, ...) is today at
+  that time; it was 1970-01-01. Today is `CURDATE()`'s date: the
+  statement's, in the session time zone. `TIMESTAMPADD`/`TIMESTAMPDIFF` over a table
+  work (the unit was read as a column, 1054), take MySQL's `SQL_TSI_` unit
+  names, and refuse any other unit with 1064. Not yet: an interval on text
+  (`'2024-01-01' + INTERVAL 1 DAY`) is typed DATE or DATETIME, where MySQL
+  types it as text (the text sent is the same); a hex literal as an interval value (`INTERVAL
+  0x10 DAY`) is 0; MySQL wraps a TIME plus a huge interval (`INTERVAL
+  9223372036854775807 SECOND`) where this is NULL with warning 1441.
 - **`YEAR` columns** work as in MySQL (since 1.13.16): a number 1-69 is
   2001-2069 and 70-99 1970-1999, `0` is 0000 but `'0'` and `'00'` are 2000, a
   fraction rounds (`'1999.5'` is 2000), a date gives its year; 1900, 2156 and

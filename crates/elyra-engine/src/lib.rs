@@ -25,6 +25,8 @@ mod idalloc;
 mod index;
 mod indexddl;
 mod interval;
+#[cfg(test)]
+mod interval_tests;
 mod jsonvalue;
 mod keyenc;
 pub mod lockmgr;
@@ -2557,7 +2559,9 @@ impl Engine {
         {
             return None;
         }
-        let frontend = self.parse_frontend(sql, sess).ok()?;
+        let (frontend, item_names) =
+            temporal::recording_item_names(|| self.parse_frontend(sql, sess));
+        let frontend = frontend.ok()?;
         let [stmt] = frontend.statements.as_slice() else {
             return None;
         };
@@ -2598,6 +2602,7 @@ impl Engine {
             ansi_quotes: sess.ansi_quotes(),
             writes: text_statement_writes(&head),
             columns_checked,
+            item_names: item_names.into(),
         })
     }
 
@@ -2676,6 +2681,17 @@ impl Engine {
                             }
                         }
                         std::ops::ControlFlow::<()>::Continue(())
+                    });
+                    // A select item named by its text names it with the
+                    // values, as the query wrote them.
+                    temporal::bind_item_names(&mut statements, &plan.item_names, &|k| {
+                        if parameters {
+                            Some("?".into())
+                        } else {
+                            literals
+                                .get(k.checked_sub(1)?)
+                                .map(|l| l.as_ref().to_string())
+                        }
                     });
                     self.run_statements(
                         statements,
@@ -2956,14 +2972,18 @@ impl Engine {
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
+            // One instant per statement, so every NOW()-family read agrees,
+            // and a TIME read as a date is on CURDATE()'s date.
+            let now = predicate::wall_micros();
+            sess.diagnostics()
+                .set_today(now + i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
             let rewrite = |stmt: &mut Statement| {
                 sessfn::rewrite(
                     stmt,
                     sess.last_insert_id(),
                     sess.row_count(),
                     &database,
-                    // One instant per statement, so every NOW()-family read agrees.
-                    predicate::wall_micros(),
+                    now,
                     // The session offset: the local now-family and
                     // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
                     sess.time_zone_offset_minutes(),
@@ -3874,6 +3894,9 @@ pub struct PreparedPlan {
     /// For a SELECT: when its column check last passed. Shared by the clones
     /// of a plan, as by the sessions that run it from the plan cache.
     columns_checked: Option<std::sync::Arc<ColumnsChecked>>,
+    /// The names `temporal::rewrite` gave select items from the statement's
+    /// text, which hold its placeholders (see `temporal::bind_item_names`).
+    item_names: std::sync::Arc<[String]>,
 }
 
 /// When a plan's query last passed the column check `execute_stmt` runs

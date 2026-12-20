@@ -18894,6 +18894,190 @@ async fn time_addition_matches_mysql() {
 }
 
 #[tokio::test]
+async fn interval_results_match_mysql() {
+    // An interval's result has MySQL's type and fractional digits, and is
+    // sent with exactly those digits: a TIME moved by a time unit is a TIME
+    // (it was NULL), by a date unit a DATETIME today; a DATETIME has the most
+    // digits of its operand and the interval -- six for a microsecond unit
+    // and for a SECOND of text or a DOUBLE, the value's own for a DECIMAL.
+    // Before, a fraction was sent with six digits and only when not zero.
+    // Generated from MySQL 8.4's answers.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE ti (id INT PRIMARY KEY, d DATE, dt DATETIME, dt3 DATETIME(3), t TIME, t2 TIME(2), f DOUBLE, n DECIMAL(5,2))",
+        "INSERT INTO ti VALUES (1, '2024-01-31', '2024-01-31 10:00:00', '2024-01-31 10:00:00.125', '10:00:00', '-01:30:00.25', 1.5, 2.5), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let render = |rows: Vec<mysql_async::Row>| {
+        let columns: Vec<(T, u8)> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| (c.column_type(), c.decimals()))
+            .collect();
+        let values = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        (values, columns)
+    };
+    type Case<'a> = (&'a str, &'a str, Vec<(T, u8)>);
+    let cases: Vec<Case> = vec![
+        (
+            "SELECT TIME '10:00' + INTERVAL 1 HOUR, TIME '10:00:00.5' + INTERVAL 1 SECOND, TIME '10:00:00' + INTERVAL 1.5 SECOND, TIME '10:00:00' + INTERVAL '1.5' SECOND, TIME '10:00:00' + INTERVAL 1 MICROSECOND, TIME '10:00' + INTERVAL '1.5' SECOND_MICROSECOND, TIME '838:59:58' + INTERVAL 1000000 MICROSECOND",
+            "11:00:00,10:00:01.5,10:00:01.5,10:00:01.500000,10:00:00.000001,10:00:01.500000,838:59:59.000000",
+            vec![
+                (T::MYSQL_TYPE_TIME, 0),
+                (T::MYSQL_TYPE_TIME, 1),
+                (T::MYSQL_TYPE_TIME, 1),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+            ],
+        ),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL 1 DAY, DATE '2024-01-01' + INTERVAL 1000000 MICROSECOND, TIMESTAMP '2024-01-01 10:00:00' + INTERVAL 1.5 SECOND, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL 3/2 SECOND, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL 1.5e0 SECOND, DATE_ADD(TIMESTAMP '2024-01-01 10:00:00.5', INTERVAL 1 DAY), TIMESTAMPADD(SECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00'), DATE '2024-01-01' - INTERVAL '1.000000' SECOND_MICROSECOND",
+            "2024-01-02,2024-01-01 00:00:01.000000,2024-01-01 10:00:01.5,2024-01-01 00:00:01.5000,2024-01-01 00:00:01.500000,2024-01-02 10:00:00.5,2024-01-01 00:00:01.5,2023-12-31 23:59:59.000000",
+            vec![
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 4),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 6),
+            ],
+        ),
+        (
+            "SELECT d + INTERVAL f SECOND, dt + INTERVAL n SECOND, dt3 + INTERVAL 1 SECOND, t2 + INTERVAL 1 HOUR, t + INTERVAL n SECOND, d + INTERVAL 1 DAY, TIME '10:00:00' + INTERVAL 1 DAY > '2000-01-01' FROM ti ORDER BY id",
+            "2024-01-31 00:00:01.500000,2024-01-31 10:00:02.50,2024-01-31 10:00:01.125,-00:30:00.25,10:00:02.50,2024-02-01,1;NULL,NULL,NULL,NULL,NULL,NULL,1",
+            vec![
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 2),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_TIME, 2),
+                (T::MYSQL_TYPE_TIME, 2),
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_LONGLONG, 0),
+            ],
+        ),
+        // `SQL_TSI_` units are typed as the plain ones.
+        (
+            "SELECT TIMESTAMPADD(SQL_TSI_SECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00'), TIMESTAMPADD(SQL_TSI_HOUR, 1, CAST(NULL AS TIME))",
+            "2024-01-01 00:00:01.5,NULL",
+            vec![(T::MYSQL_TYPE_DATETIME, 1), (T::MYSQL_TYPE_TIME, 0)],
+        ),
+        // A column of NULLs keeps the type.
+        (
+            "SELECT t + INTERVAL 1 HOUR, t + INTERVAL 1 DAY, d + INTERVAL 1 DAY, dt3 + INTERVAL 1 MINUTE, TIMESTAMPADD(MICROSECOND, 1, d), CAST(NULL AS DATE) + INTERVAL 1.5 SECOND FROM ti WHERE id = 2",
+            "NULL,NULL,NULL,NULL,NULL,NULL",
+            vec![
+                (T::MYSQL_TYPE_TIME, 0),
+                (T::MYSQL_TYPE_DATETIME, 0),
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+            ],
+        ),
+    ];
+    for (sql, want, columns) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(render(rows), (want.to_string(), columns), "{sql}");
+    }
+    // Over the binary protocol: the same types and digits.
+    use mysql_async::Value as V;
+    let stmt = c
+        .prep("SELECT t + INTERVAL ? SECOND, d + INTERVAL 1 MICROSECOND, dt3 + INTERVAL 1 DAY, TIME '10:00:00' + INTERVAL 1.5 SECOND FROM ti WHERE id = 1")
+        .await
+        .unwrap();
+    let row: mysql_async::Row = c.exec_first(&stmt, ("1.5",)).await.unwrap().unwrap();
+    let columns: Vec<(T, u8)> = row
+        .columns_ref()
+        .iter()
+        .map(|c| (c.column_type(), c.decimals()))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            (T::MYSQL_TYPE_TIME, 6),
+            (T::MYSQL_TYPE_DATETIME, 6),
+            (T::MYSQL_TYPE_DATETIME, 3),
+            (T::MYSQL_TYPE_TIME, 1),
+        ]
+    );
+    assert_eq!(
+        row.unwrap(),
+        [
+            V::Time(false, 0, 10, 0, 1, 500_000),
+            V::Date(2024, 1, 31, 0, 0, 0, 1),
+            V::Date(2024, 2, 1, 10, 0, 0, 125_000),
+            V::Time(false, 0, 10, 0, 1, 500_000),
+        ]
+    );
+    // A query planned once for its shape names its columns with its own
+    // values: `DATE '2024-01-01' + INTERVAL ?1 DAY` was the name.
+    for _ in 0..2 {
+        let rows: Vec<mysql_async::Row> = c
+            .query("SELECT 7, DATE '2024-01-01' + INTERVAL 5 DAY, CONCAT('?1', TIME '10:00')")
+            .await
+            .unwrap();
+        let names: Vec<String> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "7",
+                "DATE '2024-01-01' + INTERVAL 5 DAY",
+                "CONCAT('?1', TIME '10:00')"
+            ]
+        );
+    }
+    // An alias the query wrote keeps its text, `?1` and all, as in MySQL.
+    let name_of = |rows: &[mysql_async::Row]| -> Vec<String> {
+        rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect()
+    };
+    for _ in 0..2 {
+        let rows: Vec<mysql_async::Row> = c
+            .query("SELECT 7 AS `x ?1`, DATE '2024-01-01' AS `y ?1`, DATE '2024-01-01' + INTERVAL 5 DAY")
+            .await
+            .unwrap();
+        assert_eq!(
+            name_of(&rows),
+            ["x ?1", "y ?1", "DATE '2024-01-01' + INTERVAL 5 DAY"]
+        );
+    }
+    let rows: Vec<mysql_async::Row> = c
+        .exec("SELECT ? AS `n ?2`, TIME '10:00' + INTERVAL ? HOUR", (5, 5))
+        .await
+        .unwrap();
+    assert_eq!(name_of(&rows), ["n ?2", "TIME '10:00' + INTERVAL ? HOUR"]);
+}
+
+#[tokio::test]
 async fn timediff_matches_mysql() {
     // TIMEDIFF(a, b), which was an unknown function (1235): `a - b` as a
     // TIME, clipped to 838:59:59. Both are read as dates when either is a
