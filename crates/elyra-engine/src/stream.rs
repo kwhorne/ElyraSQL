@@ -22,6 +22,9 @@ const SCAN_CHUNK: usize = 1024;
 pub struct RowStream {
     pub schema: Schema,
     src: Source,
+    /// The area the rows' conditions are raised in as they are read, after
+    /// the statement that made them returned (see `crate::diag`).
+    diagnostics: Option<std::sync::Arc<crate::diag::Diagnostics>>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -137,6 +140,7 @@ impl RowStream {
         reconcile_numeric_types(&mut schema, &rows);
         Self {
             schema,
+            diagnostics: None,
             src: Source::Literal(rows.into_iter()),
         }
     }
@@ -155,6 +159,7 @@ impl RowStream {
         *end.last_mut().expect("a data prefix is not empty") += 1;
         Ok(Self {
             schema: spec.out_schema,
+            diagnostics: None,
             src: Source::Scan(Scan {
                 snapshot: db.snapshot()?,
                 prefix,
@@ -193,6 +198,7 @@ impl RowStream {
         }
         Ok(Self {
             schema,
+            diagnostics: None,
             src: Source::Spill(Spill {
                 reader: BufReader::new(file),
                 path,
@@ -202,7 +208,24 @@ impl RowStream {
     }
 
     /// Fetch the next batch of up to `n` output rows. Empty = exhausted.
+    /// Raise the conditions of the rows read from here on in `diagnostics`.
+    pub fn set_diagnostics(&mut self, diagnostics: std::sync::Arc<crate::diag::Diagnostics>) {
+        // A literal's rows are made already.
+        if !matches!(self.src, Source::Literal(_)) {
+            self.diagnostics = Some(diagnostics);
+        }
+    }
+
     pub async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
+        match self.diagnostics.clone() {
+            Some(diagnostics) if !crate::diag::in_scope() => {
+                crate::diag::scope(diagnostics, self.next_batch_here(n)).await
+            }
+            _ => self.next_batch_here(n).await,
+        }
+    }
+
+    async fn next_batch_here(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
         match &mut self.src {
             Source::Literal(iter) => Ok(iter.by_ref().take(n).collect()),
             Source::Scan(scan) => scan.next_batch(n).await,

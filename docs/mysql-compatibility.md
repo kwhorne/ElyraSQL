@@ -37,12 +37,63 @@ drivers connect without modification.
   The OK packet carries MySQL's info text — `Rows matched: 2  Changed: 1
   Warnings: 0` after an UPDATE, `Records: 3  Duplicates: 0  Warnings: 0` after
   an INSERT of several rows or from a SELECT, a REPLACE or an ALTER TABLE —
-  which the `mysql` client prints under "Query OK".
+  which the `mysql` client prints under "Query OK". The OK and EOF packets
+  carry the statement's warning count (since 1.13.34; see
+  [Warnings](#warnings)).
 - **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.33`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
   `information_schema` tables GUI tools read to build their schema tree).
+
+## Warnings
+
+Since 1.13.34 each session has MySQL's diagnostics area, measured against
+MySQL 8.4.3:
+
+- **What clears it.** Every statement clears it as it starts, `SELECT`,
+  `SET`, `BEGIN` and `SHOW VARIABLES` included, except the diagnostic
+  statements that read it: `SHOW WARNINGS [LIMIT [offset,] n]`, `SHOW
+  ERRORS`, `SHOW COUNT(*) WARNINGS` and `SHOW COUNT(*) ERRORS`.
+  `@@warning_count` and `@@error_count` are the last statement's counts (the
+  `SELECT` reading them clears them). A failing statement leaves its error
+  in it: `SHOW WARNINGS` lists `Error | 1146 | ...`, and it counts as a
+  warning and an error. Each statement of a multi-statement batch has its
+  own; a `CALL` ends with its last statement's.
+- **Levels and limits.** Note, Warning and Error. `@@max_error_count`
+  (default 1024, 0 to 65,535) caps the conditions kept, while
+  `@@warning_count` counts them all. `SET sql_notes = 0` drops notes.
+- **On the wire.** The warning count is in the OK and EOF packets of the
+  text protocol, every result of a multi-statement batch and of a `CALL`,
+  and `COM_STMT_EXECUTE`, and in the `Warnings:` of the info text; a
+  diagnostic statement's own packet counts none, as MySQL's does.
+- **What raises one.**
+  - 1441 `Datetime function: datetime field overflow` (NULL) for a date
+    function past 9999-12-31 or before day 0: `DATE_ADD`, `DATE_SUB`, `+
+    INTERVAL`, `ADDDATE`, `SUBDATE`, `TIMESTAMPADD`; `add_time field
+    overflow` for `ADDTIME`/`SUBTIME`/`TIMESTAMP(a, b)`, `from_days field
+    overflow` for `FROM_DAYS`. In strict mode an INSERT or UPDATE (and a
+    stored program's local variable) fails with error 1441 instead, as in
+    MySQL. A result in year 0 is `0000-00-00`, with its time.
+  - 1292 `Truncated incorrect time value` for `ADDTIME` clipped to
+    ±838:59:59, and `Truncated incorrect DOUBLE value` for a string read as
+    a number in arithmetic (`'2024x' + 0`).
+  - 1365 `Division by 0` for `/`, `DIV`, `%` and `MOD` under
+    `ERROR_FOR_DIVISION_BY_ZERO` (an error in a strict INSERT or UPDATE).
+    ElyraSQL's default `sql_mode` does not include it, so `SELECT 1/0` is
+    NULL without a warning until a client sets it (MySQL's default has it).
+  - 1265 for a string cut to its column (note 1265 when only spaces are cut
+    off a `VARCHAR` or TEXT), for a non-member of an `ENUM`, for a date, time
+    or number string MySQL reads only in part (`'12x'` in an INT); 1366 for a
+    string with no number for an integer or DECIMAL column; 1264 for an
+    integer clamped to its column; 1048 for NULL made the implicit default by
+    `IGNORE`; 1062 and 3819 for a row `IGNORE` skips. Row numbers are the
+    statement's.
+  - Note 1051 `Unknown table 'db.t'` for `DROP TABLE|VIEW IF EXISTS` of a
+    missing one, note 1050 `Table 't' already exists` for `CREATE TABLE IF
+    NOT EXISTS`.
+- **Not yet.** See [limitations](limitations.md) for the warnings MySQL
+  raises that ElyraSQL does not.
 
 ## Laravel / Eloquent
 
@@ -298,8 +349,8 @@ gaps:
   have no width recorded and are not retroactively constrained — see
   [data types](sql/data-types.md#integer-widths-and-unsigned).
 - **Session variables.** `SET` accepts `sql_mode`, `autocommit`,
-  `foreign_key_checks`, `group_concat_max_len`, `transaction_isolation` and
-  `time_zone`, in the `SET x`, `SET SESSION x` and `SET @@session.x` spellings,
+  `foreign_key_checks`, `group_concat_max_len`, `transaction_isolation`,
+  `max_error_count`, `sql_notes` and `time_zone`, in the `SET x`, `SET SESSION x` and `SET @@session.x` spellings,
   with a comma-separated list and with a scalar subquery as the value
   (`SET sql_mode=(SELECT CONCAT(@@sql_mode, ',...'))`, which is how sqlx opens a
   connection). Other variables are refused with error 1235 rather than silently
@@ -564,8 +615,9 @@ gaps:
   refuses a value outside it with 1264, a DEFAULT outside it is 1067 (in
   `CREATE TABLE`, `ADD COLUMN`, `MODIFY` and `ALTER COLUMN ... SET DEFAULT`),
   and `MODIFY` to a narrower type refuses a row outside it with 1264 in any
-  mode. Outside strict mode MySQL clamps the value instead (to 127 for a
-  TINYINT) with a warning; ElyraSQL refuses it there, as it does on INSERT.
+  mode. Outside strict mode an INSERT or UPDATE stores the nearest bound (127
+  for a TINYINT) with warning 1264, as MySQL does (since 1.13.34); `CREATE
+  TABLE ... AS SELECT` and `MODIFY` still refuse it there.
 - **`BINARY(n)` holds n bytes** (since 1.13.33): a shorter value is padded
   with `0x00` bytes, as MySQL stores it, on INSERT, UPDATE, upsert, a
   DEFAULT, `CREATE TABLE ... AS SELECT` and `ALTER ... MODIFY`, so `X'61'` in a
@@ -581,9 +633,9 @@ gaps:
   are not an error in strict mode (`'abc  '` in a `VARCHAR(3)` is `'abc'`);
   a binary string's are. It holds for every row of an INSERT, INSERT ...
   SELECT, UPDATE (multi-table too), `ON DUPLICATE KEY UPDATE`, REPLACE,
-  `CREATE TABLE ... SELECT` and `ALTER ... MODIFY`. Not yet: MySQL's warning
-  1265 (and note 1265 for cut spaces) is not raised, as ElyraSQL records no
-  warnings (`SHOW WARNINGS` is empty, the warning count 0); a `CHAR` keeps
+  `CREATE TABLE ... SELECT` and `ALTER ... MODIFY`, with MySQL's warning
+  1265, or note 1265 for spaces cut off a `VARCHAR` or a TEXT (none for a
+  `CHAR`). Not yet: a `CHAR` keeps
   trailing spaces that fit (`'ab '` in a `CHAR(3)` reads back `'ab '`, where
   MySQL strips them); a plain `TEXT` is not limited to 65,535 bytes, since
   ElyraSQL declares spatial columns (stored as WKT) as one; and a BLOB

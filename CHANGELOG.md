@@ -34,14 +34,48 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `SELECT 'c', c + 1 AS c, COUNT(*) FROM t GROUP BY c` groups by `t.c`, in a
   join too when one table has `c`; when two tables have it, `GROUP BY c`
   takes the select list's item and `ORDER BY c + 0` is 1052.
+- **Warnings, as MySQL keeps them.** Each session has MySQL's diagnostics
+  area: `SHOW WARNINGS [LIMIT ...]`, `SHOW ERRORS`, `SHOW COUNT(*)
+  WARNINGS|ERRORS`, `@@warning_count`, `@@error_count`, `@@max_error_count`
+  and `@@sql_notes` answer as in MySQL 8.4, and the OK and EOF packets
+  (text protocol, multi-statement batches, `CALL`, `COM_STMT_EXECUTE`) and
+  the `Warnings:` of the info text carry the count. `SHOW WARNINGS` was
+  always empty and every count 0. Every statement but a diagnostic one
+  clears the area; a failing one leaves its error there. A diagnostic
+  statement is recognised with comments and whitespace anywhere in it
+  (`/* app */ SHOW WARNINGS`, as sqlcommenter sends it).
+- **Warning 1441 for a date function out of range**: `DATE_ADD('9999-12-31',
+  INTERVAL 1 DAY)`, `+ INTERVAL`, `ADDDATE`, `DATE_SUB`, `SUBDATE` and
+  `TIMESTAMPADD` are NULL with `Datetime function: datetime field
+  overflow`, `ADDTIME` with `add_time field overflow`; in strict mode an
+  INSERT or UPDATE fails with error 1441, as in MySQL, where it stored NULL.
+  A result in year 0 is `0000-00-00` (it was a date in year 0, or NULL), as
+  MySQL counts days.
+- **`MAKEDATE` and `FROM_DAYS`** exist, with MySQL's results (`FROM_DAYS`
+  of year 10000 is NULL with warning 1441). They were unknown functions.
+- **Warning 1265 for a string cut to its column** outside strict mode or
+  with `IGNORE`, and note 1265 when only spaces are cut off a `VARCHAR` or
+  TEXT (in strict mode too), with the row number; `INSERT IGNORE` and
+  `UPDATE IGNORE` raise MySQL's 1062, 1264, 1048, 3819 and 1265 for what
+  they skip or change, and `Records: 3  Duplicates: 2  Warnings: 2` counts
+  them.
+- **Outside strict mode an integer too large for its column is its bound**
+  (127 in a TINYINT) with warning 1264, a string with a number in front is
+  that number in a DOUBLE or DECIMAL (`'1.5y'` is 1.5) with 1265, and an
+  `ENUM` non-member is `''` with 1265, as MySQL stores them. They were
+  refused. `'12x'` in an INT, and an unreadable date, warn 1265; `'abc'` in
+  an INT 1366.
+- **Warning 1292** for a string read as a number in arithmetic (`'2024x' +
+  0`), **1365** for division by zero under `ERROR_FOR_DIVISION_BY_ZERO` (an
+  error in a strict INSERT or UPDATE), and **notes 1051 and 1050** for
+  `DROP TABLE|VIEW IF EXISTS` and `CREATE TABLE IF NOT EXISTS`.
 - **Outside strict mode a string too long for its column is cut to it**, as
   MySQL stores it: `'abcdef'` in a `VARCHAR(3)` is `'abc'`. It was stored
   whole. Characters for `CHAR` and `VARCHAR`, bytes for `BINARY`,
   `VARBINARY`, the BLOB family, `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT` (at
   a character boundary), on INSERT (every row), INSERT ... SELECT, UPDATE, a multi-table
   UPDATE, `ON DUPLICATE KEY UPDATE`, REPLACE, `CREATE TABLE ... SELECT` and
-  `ALTER ... MODIFY`. MySQL's warning 1265 is not raised: ElyraSQL records
-  no warnings yet.
+  `ALTER ... MODIFY`, with MySQL's warning 1265.
 - **Trailing spaces cut off a character string are not 1406 in strict
   mode**: `'abc  '` in a `VARCHAR(3)` or a `CHAR(3)` is stored as `'abc'`,
   as in MySQL. A binary string's trailing spaces still count.
