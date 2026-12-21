@@ -7,7 +7,7 @@
 //! `ai_embed` pre-pass -- keeps evaluation stateless and works wherever the
 //! function appears (projection, `WHERE`, `VALUES`, `SET`, `ORDER BY`).
 
-use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue};
+use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue, VisitMut};
 
 /// Who a connection is: what `USER()`, `CURRENT_USER()` and `CONNECTION_ID()`
 /// answer. Set by the server once the client has authenticated.
@@ -88,18 +88,17 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     definer: Option<&str>,
     current_role: &str,
 ) {
-    use std::ops::ControlFlow;
     let user = id.client();
     let account = id.account();
     let current = definer.unwrap_or(&account);
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let replace = |e: &mut Expr| {
         // `CURRENT_USER` without parentheses is the same function in MySQL
         // (a reserved word, never a column); the parser reads it as a name.
         if let Expr::Identifier(ident) = e {
             if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_user") {
                 *e = str_lit(current);
             }
-            return ControlFlow::<()>::Continue(());
+            return;
         }
         if let Some(name) = niladic_name(e) {
             let lit = match name.as_str() {
@@ -118,8 +117,8 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
                 *e = lit;
             }
         }
-        ControlFlow::<()>::Continue(())
-    });
+    };
+    let _ = node.visit(&mut Rewrite(replace));
 }
 
 /// Write `CURRENT_USER` without parentheses in a view's query as the call it
@@ -324,10 +323,25 @@ pub fn rewrite(
             | Statement::Update { .. }
             | Statement::Delete(_)
     ) {
-        let _ = sqlparser::ast::visit_expressions_mut(stmt, |e| {
-            ctx.node(e);
-            std::ops::ControlFlow::<()>::Continue(())
-        });
+        let _ = stmt.visit(&mut Rewrite(|e: &mut Expr| ctx.node(e)));
+    }
+}
+
+/// A rewrite of each expression, its arguments first; but `COLLATION(x)` and
+/// its kin before their argument, which they describe as it is written.
+struct Rewrite<F>(F);
+
+impl<F: FnMut(&mut Expr)> sqlparser::ast::VisitorMut for Rewrite<F> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> std::ops::ControlFlow<()> {
+        crate::collationfn::resolve(e);
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> std::ops::ControlFlow<()> {
+        (self.0)(e);
+        std::ops::ControlFlow::Continue(())
     }
 }
 

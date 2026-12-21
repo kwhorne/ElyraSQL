@@ -24782,7 +24782,7 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         }
         return predicate::validate_scalar_function_arity(&name, arity);
     }
-    Err(Error::Unsupported(format!("unknown function: {name}")))
+    Err(crate::unknownfn::error(&function.name))
 }
 
 struct FunctionValidator<'a> {

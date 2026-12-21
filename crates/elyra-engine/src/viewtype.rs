@@ -755,6 +755,8 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         | "second" | "week" | "weekday" | "weekofyear" | "quarter" | "yearweek" | "datediff"
         | "microsecond" | "period_diff" => int(true),
         "dayname" | "monthname" => varchar(9, true),
+        "collation" | "charset" => varchar(64, true),
+        "coercibility" => int(false),
         // A TIME for a TIME, a DATETIME for a date, text for anything else.
         "addtime" | "subtime" => match arg(0)?.declaration.data_type.as_str() {
             "time" => named("time", true),
