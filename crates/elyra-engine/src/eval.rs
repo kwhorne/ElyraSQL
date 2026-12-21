@@ -47,7 +47,7 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
             value => infer_type(value),
         };
         let _ = i;
-        columns.push(ColumnDef {
+        let mut column = ColumnDef {
             name,
             ty,
             nullable: true,
@@ -64,8 +64,12 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
                     ..Default::default()
                 },
             ),
-        });
-        row.push(value);
+        };
+        // `COALESCE(NULL, 1.5, 2)` is of the type its arguments share.
+        let mut values = [vec![value]];
+        crate::hybrid::settle(&mut column, expr, &|_| None, &mut values, 0);
+        columns.push(column);
+        row.append(&mut values[0]);
     }
 
     Ok(QueryResult::Rows(RowStream::literal(

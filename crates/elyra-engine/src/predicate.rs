@@ -482,7 +482,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             pattern,
             ..
         } => {
-            let text = eval_row(expr, schema, row)?;
+            let text = eval_as_text(expr, schema, row)?;
             let pat = eval_row(pattern, schema, row)?;
             if text.is_null() || pat.is_null() {
                 return Ok(Value::Null);
@@ -503,7 +503,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             substring_for,
             ..
         } => {
-            let s = eval_row(expr, schema, row)?;
+            let s = eval_as_text(expr, schema, row)?;
             let from = match substring_from {
                 Some(e) => eval_row(e, schema, row)?,
                 None => Value::Int(1),
@@ -521,7 +521,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             ..
         } => {
             use sqlparser::ast::TrimWhereField;
-            let s = match eval_row(expr, schema, row)? {
+            let s = match eval_as_text(expr, schema, row)? {
                 Value::Null => return Ok(Value::Null),
                 v => v.to_wire_string().unwrap_or_default(),
             };
@@ -572,11 +572,15 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     None => truthy(&eval_row(cond, schema, row)?),
                 };
                 if hit {
-                    return eval_row(res, schema, row);
+                    let v = eval_row(res, schema, row)?;
+                    return Ok(unify_case(v, res, results, else_result.as_deref(), schema));
                 }
             }
             match else_result {
-                Some(e) => eval_row(e, schema, row),
+                Some(e) => {
+                    let v = eval_row(e, schema, row)?;
+                    Ok(unify_case(v, e, results, Some(e), schema))
+                }
                 None => Ok(Value::Null),
             }
         }
@@ -586,7 +590,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             ..
         } => {
             crate::convert::check_cast_decimal(data_type, &|| inner.to_string())?;
-            let v = eval_row(inner, schema, row)?;
+            let v = eval_operand_as(inner, data_type, schema, row)?;
             cast_value(v, data_type, &|| expr.to_string())
         }
         // CONVERT(expr, type) and CONVERT(expr USING charset). A charset
@@ -599,7 +603,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             if let Some(ty) = data_type {
                 crate::convert::check_cast_decimal(ty, &|| inner.to_string())?;
             }
-            let v = eval_row(inner, schema, row)?;
+            let v = match data_type {
+                Some(ty) => eval_operand_as(inner, ty, schema, row)?,
+                None => eval_as_text(inner, schema, row)?,
+            };
             match data_type {
                 Some(ty) => cast_value(v, ty, &|| expr.to_string()),
                 None => Ok(v),
@@ -620,7 +627,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             ..
         } => {
             let ilike = matches!(expr_root, Expr::ILike { .. });
-            let text = eval_row(expr, schema, row)?;
+            let text = eval_as_text(expr, schema, row)?;
             let pat = eval_row(pattern, schema, row)?;
             if text.is_null() || pat.is_null() {
                 return Ok(Value::Null);
@@ -897,10 +904,22 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             for a in &args_exprs {
                 let v = eval_row(a, schema, row)?;
                 if !v.is_null() {
-                    return Ok(v);
+                    return Ok(crate::hybrid::unify(v, a, &args_exprs, schema));
                 }
             }
             return Ok(Value::Null);
+        }
+        "greatest" | "least" if args_exprs.len() >= 2 => {
+            let values = args_exprs
+                .iter()
+                .map(|e| eval_row(e, schema, row))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(v) =
+                crate::hybrid::extreme(name == "greatest", &values, &args_exprs, schema)
+            {
+                return Ok(v);
+            }
+            return Ok(eval_scalar(&name, &values)?.unwrap_or(Value::Null));
         }
         "isnull" if args_exprs.len() == 1 => {
             let v = eval_row(args_exprs[0], schema, row)?;
@@ -921,11 +940,12 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         }
         "ifnull" | "nvl" if args_exprs.len() == 2 => {
             let a = eval_row(args_exprs[0], schema, row)?;
-            return Ok(if a.is_null() {
-                eval_row(args_exprs[1], schema, row)?
+            let (v, from) = if a.is_null() {
+                (eval_row(args_exprs[1], schema, row)?, args_exprs[1])
             } else {
-                a
-            });
+                (a, args_exprs[0])
+            };
+            return Ok(crate::hybrid::unify(v, from, &args_exprs, schema));
         }
         "nullif" if args_exprs.len() == 2 => {
             let a = eval_row(args_exprs[0], schema, row)?;
@@ -939,7 +959,13 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         "if" if args_exprs.len() == 3 => {
             let c = truthy(&eval_row(args_exprs[0], schema, row)?);
             let branch = if c { args_exprs[1] } else { args_exprs[2] };
-            return eval_row(branch, schema, row);
+            let v = eval_row(branch, schema, row)?;
+            return Ok(crate::hybrid::unify_branch(
+                v,
+                branch,
+                &args_exprs[1..],
+                schema,
+            ));
         }
         "timestampdiff" if args_exprs.len() == 3 => {
             let unit = timestamp_unit(args_exprs[0])?;
@@ -975,10 +1001,16 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     }
 
     // Other scalar functions: eager argument evaluation.
-    let argv: Vec<Value> = args_exprs
+    let mut argv: Vec<Value> = args_exprs
         .iter()
         .map(|e| eval_row(e, schema, row))
         .collect::<Result<_>>()?;
+    let fraction = |v: &Value| matches!(v, Value::DateTime(_) | Value::Time(_));
+    if argv.iter().any(fraction) && crate::hybrid::reads_text(&name) {
+        for (v, e) in argv.iter_mut().zip(&args_exprs) {
+            *v = crate::hybrid::temporal_text(std::mem::replace(v, Value::Null), e, schema);
+        }
+    }
     if let Some(v) = eval_scalar(&name, &argv)? {
         return Ok(v);
     }
@@ -1437,10 +1469,42 @@ pub(crate) fn wall_micros() -> i64 {
         .unwrap_or(0)
 }
 
-/// Fallback for a now-family call the pre-pass did not reach (rare): the live
-/// clock. Normal execution substitutes these before evaluation.
+/// The instant the statement started, in UTC, for a now-family call the
+/// pre-pass did not substitute (a column default); the live clock outside a
+/// statement.
 pub(crate) fn now_micros() -> i64 {
-    wall_micros()
+    crate::diag::statement_clock().map_or_else(wall_micros, |(started, _)| started)
+}
+
+/// [`now_micros`] in the session's time zone.
+fn local_now_micros() -> i64 {
+    crate::diag::statement_clock().map_or_else(wall_micros, |(started, offset)| started + offset)
+}
+
+/// `micros` cut to the digits `NOW(n)`, `CURTIME(n)` and the like ask for,
+/// none without an argument; MySQL cuts here and does not round.
+fn clock_digits(name: &str, args: &[Value], micros: i64) -> Result<i64> {
+    let digits = match args.first() {
+        // NULL is how `scalar_function_supported` asks whether there is one.
+        None | Some(Value::Null) => 0,
+        Some(Value::Int(n)) if (0..=6).contains(n) => *n as u8,
+        Some(n) => {
+            return Err(Error::Raised(
+                1426,
+                format!(
+                    "Too-big precision {} specified for '{name}'. Maximum is 6.",
+                    n.to_wire_string().unwrap_or_default()
+                ),
+            ))
+        }
+    };
+    Ok(cut_fraction(micros, digits))
+}
+
+/// `micros` without the fraction digits past the `digits`th.
+pub(crate) fn cut_fraction(micros: i64, digits: u8) -> i64 {
+    let unit = 10_i64.pow(6 - u32::from(digits.min(6)));
+    micros - micros.rem_euclid(unit)
 }
 
 fn wire(v: &Value) -> Option<String> {
@@ -1651,19 +1715,32 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         // ---- date / time ----
         // SYSDATE() is the exception MySQL makes: it returns the time it is
         // called, not the statement's frozen time.
-        "sysdate" => Value::DateTime(wall_micros()),
-        "now" | "current_timestamp" | "localtime" | "localtimestamp" => {
-            Value::DateTime(now_micros())
+        "sysdate" => {
+            let offset = crate::diag::statement_clock().map_or(0, |(_, offset)| offset);
+            Value::DateTime(clock_digits(name, a, wall_micros() + offset)?)
         }
-        "curdate" | "current_date" => Value::Date(now_micros().div_euclid(86_400_000_000) as i32),
-        "curtime" | "current_time" => Value::Time(now_micros().rem_euclid(86_400_000_000)),
+        "now" | "current_timestamp" | "localtime" | "localtimestamp" => {
+            Value::DateTime(clock_digits("now", a, local_now_micros())?)
+        }
+        "curdate" | "current_date" => {
+            Value::Date(local_now_micros().div_euclid(86_400_000_000) as i32)
+        }
+        "curtime" | "current_time" => Value::Time(clock_digits(
+            "curtime",
+            a,
+            local_now_micros().rem_euclid(86_400_000_000),
+        )?),
         // The engine evaluates every temporal function in UTC (@@system_time_zone
         // is UTC), so the UTC_* forms are the local ones. `UTC_TIMESTAMP` was the
         // one temporal function whose implementation was already present under
         // another name.
-        "utc_timestamp" => Value::DateTime(now_micros()),
+        "utc_timestamp" => Value::DateTime(clock_digits(name, a, now_micros())?),
         "utc_date" => Value::Date(now_micros().div_euclid(86_400_000_000) as i32),
-        "utc_time" => Value::Time(now_micros().rem_euclid(86_400_000_000)),
+        "utc_time" => Value::Time(clock_digits(
+            name,
+            a,
+            now_micros().rem_euclid(86_400_000_000),
+        )?),
         // CONVERT_TZ(dt, from_tz, to_tz): shift by (to - from). Offsets only
         // (+HH:MM / -HH:MM / SYSTEM / UTC / GMT); a named zone needs tzdata this
         // build does not carry, so it returns NULL -- as MySQL does when its
@@ -3380,6 +3457,35 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
                 _ => return None,
             };
             Some((ty, fractional_digits_with(expr, column)?))
+        }
+        _ => None,
+    }
+}
+
+/// [`static_temporal`] as a column's type.
+pub(crate) fn static_temporal_type(
+    expr: &Expr,
+    column: ColumnOf<'_>,
+) -> Option<(elyra_core::ColumnType, u8)> {
+    static_temporal(expr, column).map(|(ty, digits)| {
+        let ty = match ty {
+            Temporal::Date => elyra_core::ColumnType::Date,
+            Temporal::DateTime => elyra_core::ColumnType::DateTime,
+            Temporal::Time => elyra_core::ColumnType::Time,
+        };
+        (ty, digits)
+    })
+}
+
+/// The column of `schema` a bare or qualified name is, as [`eval_row`]
+/// resolves it; `None` for anything else, a system variable included.
+pub(crate) fn column_index(expr: &Expr, schema: &Schema) -> Option<usize> {
+    match expr {
+        Expr::Identifier(id) if !id.value.starts_with('@') => {
+            resolve_bare(&id.value, schema).1.ok()
+        }
+        Expr::CompoundIdentifier(parts) if !parts[0].value.starts_with('@') => {
+            resolve_index_parts(parts, schema).ok()
         }
         _ => None,
     }
@@ -5347,6 +5453,48 @@ fn eval_quiet_arithmetic(
     let l = quiet_number(left, l, &number);
     let r = quiet_number(right, r, &number);
     arith(l, op, r)
+}
+
+/// The value of `e` for a reader of text (see
+/// [`crate::hybrid::temporal_text`]).
+#[inline(never)]
+fn eval_as_text(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
+    let v = eval_row(e, schema, row)?;
+    Ok(crate::hybrid::temporal_text(v, e, schema))
+}
+
+/// The operand of a cast to `ty`: a DATETIME(3) cast to text has its three
+/// digits.
+#[inline(never)]
+fn eval_operand_as(
+    e: &Expr,
+    ty: &sqlparser::ast::DataType,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    let v = eval_row(e, schema, row)?;
+    Ok(if crate::hybrid::is_text_type(ty) {
+        crate::hybrid::temporal_text(v, e, schema)
+    } else {
+        v
+    })
+}
+
+/// `v`, which the branch `from` of a `CASE` gave, as a value of the type its
+/// branches share. Out of line, so the interpreter's own frame stays small.
+#[inline(never)]
+fn unify_case(
+    v: Value,
+    from: &Expr,
+    results: &[Expr],
+    else_result: Option<&Expr>,
+    schema: &Schema,
+) -> Value {
+    if crate::hybrid::is_settled(&v, from, results.iter().chain(else_result), schema) {
+        return v;
+    }
+    let branches: Vec<&Expr> = results.iter().chain(else_result).collect();
+    crate::hybrid::unify_branch(v, from, &branches, schema)
 }
 
 /// The arithmetic operators, which read their operands as numbers.

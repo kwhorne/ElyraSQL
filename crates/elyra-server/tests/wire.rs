@@ -21833,3 +21833,129 @@ async fn only_full_group_by_after_a_name_becomes_a_view() {
         }
     }
 }
+
+/// `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST` and `LEAST` give one type
+/// whichever argument they return, and every value as that type. The column
+/// was typed by its first value and the rest left as they were, so
+/// `COALESCE(d, dt)` over a DATE and a DATETIME, or `IFNULL(n, 'none')`,
+/// ended the connection at the first row of the other type.
+///
+/// The statements, types and rows are MySQL 8.4.3's, over both protocols.
+#[tokio::test]
+async fn mixed_argument_types_match_mysql() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    let mut wrong = Vec::new();
+    for line in include_str!("data/common_types.tsv").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(setup) = line.strip_prefix('!') {
+            c.query_drop(setup).await.unwrap();
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let (sql, types, want) = (
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+        );
+        let mut result = c.query_iter(sql).await.unwrap();
+        let got_types = result
+            .columns_ref()
+            .iter()
+            .map(|c| (c.column_type() as u8).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows: Vec<mysql_async::Row> = result
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let count = rows.len();
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        if got != want || got_types != types {
+            wrong.push(format!(
+                "{sql}\n  want {types} {want}\n  got  {got_types} {got}"
+            ));
+        }
+        // The binary protocol sends a value only as wide as its column's type.
+        let prepared: Vec<mysql_async::Row> = c
+            .exec(sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("prepared {sql}: {e}"));
+        assert_eq!(prepared.len(), count, "prepared {sql}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `NOW(6)` and the like, a column default included, read the statement's
+/// instant in the session's time zone. With a precision they were read anew
+/// for every row, and in UTC whatever `time_zone` said.
+#[tokio::test]
+async fn the_clock_with_a_precision_is_the_statements() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "SET time_zone = '+05:00'",
+        "CREATE TABLE ck (id INT PRIMARY KEY, a DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), \
+         b DATETIME DEFAULT CURRENT_TIMESTAMP, \
+         c DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), d DATETIME(6))",
+        "INSERT INTO ck (id) VALUES (1), (2), (3)",
+        "UPDATE ck SET d = NOW(6)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let distinct: (u64, u64, u64) = c
+        .query_first("SELECT COUNT(DISTINCT a), COUNT(DISTINCT c), COUNT(DISTINCT d) FROM ck")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(distinct, (1, 1, 1));
+    let hours = "ROUND(TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), {}) / 3600)";
+    for e in [
+        "a",
+        "b",
+        "c",
+        "d",
+        "NOW(6)",
+        "LOCALTIME(3)",
+        "SYSDATE()",
+        "SYSDATE(3)",
+    ] {
+        let sql = format!("SELECT {} FROM ck WHERE id = 1", hours.replace("{}", e));
+        let got: Option<String> = c.query_first(&sql).await.unwrap();
+        assert_eq!(got.as_deref(), Some("5"), "{e}");
+        let got: Option<String> = c.exec_first(&sql, ()).await.unwrap();
+        assert_eq!(got.as_deref(), Some("5"), "prepared {e}");
+    }
+    for (sql, name) in [
+        ("SELECT NOW(7)", "now"),
+        ("SELECT CURTIME(9)", "curtime"),
+        ("SELECT SYSDATE(7)", "sysdate"),
+    ] {
+        let err = c.query_drop(sql).await.unwrap_err().to_string();
+        assert!(
+            err.contains("1426") && err.contains(&format!("'{name}'")),
+            "{err}"
+        );
+    }
+}

@@ -93,6 +93,11 @@ pub struct Diagnostics {
     /// in microseconds, or `i64::MIN` before one is set: the date MySQL
     /// puts a TIME on (see [`today`]).
     today: AtomicI64,
+    /// The instant the statement started, in microseconds since the epoch,
+    /// and the session's offset from UTC then: what every `NOW()` of it reads
+    /// (see [`statement_clock`]).
+    started: AtomicI64,
+    offset: AtomicI64,
 }
 
 impl Default for Diagnostics {
@@ -114,6 +119,8 @@ impl Default for Diagnostics {
             read: AtomicBool::new(false),
             once: Mutex::default(),
             today: AtomicI64::new(i64::MIN),
+            started: AtomicI64::new(i64::MIN),
+            offset: AtomicI64::new(0),
         }
     }
 }
@@ -128,6 +135,7 @@ impl Diagnostics {
     pub fn begin(&self, diagnostic: bool) {
         self.strict_write.store(false, Ordering::Relaxed);
         self.today.store(i64::MIN, Ordering::Relaxed);
+        self.started.store(i64::MIN, Ordering::Relaxed);
         self.read.store(diagnostic, Ordering::Relaxed);
         if diagnostic {
             return;
@@ -250,6 +258,14 @@ impl Diagnostics {
         const DAY: i64 = 86_400_000_000;
         self.today
             .store(local_micros.div_euclid(DAY) * DAY, Ordering::Relaxed);
+    }
+
+    /// The instant the statement started and the session's offset from UTC,
+    /// both in microseconds.
+    pub fn set_clock(&self, utc_micros: i64, offset_micros: i64) {
+        self.started.store(utc_micros, Ordering::Relaxed);
+        self.offset.store(offset_micros, Ordering::Relaxed);
+        self.set_today(utc_micros.saturating_add(offset_micros));
     }
 
     /// The `sql_mode` flags conditions depend on.
@@ -432,6 +448,20 @@ impl Drop for OnceScope {
 pub fn today() -> Option<i64> {
     with_current(|diagnostics| diagnostics.today.load(Ordering::Relaxed))
         .filter(|&today| today != i64::MIN)
+}
+
+/// The instant the running statement started, in microseconds since the epoch,
+/// and the session's offset from UTC; `None` outside a statement. MySQL's
+/// `NOW()` is this for the whole statement, wherever it is evaluated: a
+/// column default included.
+pub fn statement_clock() -> Option<(i64, i64)> {
+    with_current(|diagnostics| {
+        (
+            diagnostics.started.load(Ordering::Relaxed),
+            diagnostics.offset.load(Ordering::Relaxed),
+        )
+    })
+    .filter(|&(started, _)| started != i64::MIN)
 }
 
 /// Raise a condition in the current area; without one (an internal
