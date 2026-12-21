@@ -488,8 +488,8 @@ gaps:
   as in MySQL, under the sql_mode of then, with a `?` no constant (`WHERE b
   = ?` determines no `b`, `GROUP BY ?` groups by no column); it keeps that
   mode at `EXECUTE` and is checked again, under the mode of the `EXECUTE`,
-  only when a table or view it reads was changed since (MySQL prepares it
-  again then). Differences: a
+  only when a table or view it reads was changed since, or a name it reads
+  stands for another table or view (MySQL prepares it again then). Differences: a
   `@` variable, `NOW()` and the like are put into the statement as values
   before the check, so `WHERE b = @v` / `WHERE b = NOW()` make `b` constant,
   where MySQL refuses; MySQL also prepares a statement again when a

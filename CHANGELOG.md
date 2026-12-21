@@ -18,7 +18,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   without the mode it runs after `SET sql_mode` turns it on (it was refused),
   and it is checked again, under the mode of that `EXECUTE`, only when a
   table or view it reads was changed (`ALTER TABLE`, `CREATE INDEX`, `CREATE
-  OR REPLACE VIEW`), when MySQL prepares it again. A `PREPARE` in a stored
+  OR REPLACE VIEW`, a table dropped and a view created in its place, a
+  temporary table that hid it dropped), when MySQL prepares it again. A `PREPARE` in a stored
   routine is checked under the routine's mode, and a handler for 1055 catches
   it. An account that may not read the table still gets its privilege error
   at `EXECUTE`, and no column name at `PREPARE`.

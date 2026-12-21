@@ -21515,3 +21515,42 @@ async fn only_full_group_by_at_prepare() {
     let rows: Vec<(i64, i64)> = c.exec(&loose, ()).await.unwrap();
     assert_eq!(rows, vec![(1, 2), (2, 4)]);
 }
+
+/// A binary-protocol statement that does not group, over a name that is
+/// later a view that groups (a table replaced, or a name that did not exist
+/// at prepare), is refused at execution (1055), as MySQL refuses the
+/// statement it prepares again.
+#[tokio::test]
+async fn only_full_group_by_after_a_name_becomes_a_view() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE fv (a INT, b INT)",
+        "INSERT INTO fv VALUES (1,2),(1,3),(2,4)",
+        "CREATE TABLE w (a INT, b INT)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let over_table = c.prep("SELECT * FROM w").await.unwrap();
+    let over_missing = c.prep("SELECT * FROM v1").await.unwrap();
+    let rows: Vec<(i64, i64)> = c.exec(&over_table, ()).await.unwrap();
+    assert!(rows.is_empty());
+    for sql in [
+        "DROP TABLE w",
+        "SET sql_mode = ''",
+        "CREATE VIEW w AS SELECT a, b FROM fv GROUP BY a",
+        "CREATE VIEW v1 AS SELECT a, b FROM fv GROUP BY a",
+        "SET sql_mode = DEFAULT",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for stmt in [&over_table, &over_missing] {
+        match c.exec_drop(stmt, ()).await {
+            Err(mysql_async::Error::Server(error)) => {
+                assert_eq!(error.code, 1055, "{}", error.message);
+                assert!(error.message.contains("'elyra.fv.b'"), "{}", error.message);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}

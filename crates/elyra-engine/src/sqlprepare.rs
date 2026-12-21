@@ -109,40 +109,48 @@ pub(crate) struct SqlPrepared {
 pub struct PreparedGroupBy {
     /// The statement as prepared, its markers `?1`..`?N`.
     stmt: Box<sqlparser::ast::Statement>,
-    /// `None` for a statement no change can make refused (see
-    /// `fullgroup::check_prepared`): one an `EXECUTE` never checks.
-    under: Option<std::sync::Mutex<PreparedUnder>>,
+    under: std::sync::Mutex<PreparedUnder>,
 }
 
-/// What a prepared statement was last (re)prepared under.
+/// What a prepared statement was last (re)prepared against.
 struct PreparedUnder {
-    full_group_by: bool,
-    /// The catalog as the caches tag it, and the database: while both are
-    /// those of now, no definition `digest` covers can have changed.
-    tag: Option<(crate::catalog::CacheTag, String)>,
-    /// `fullgroup::definitions_digest` of the statement.
-    digest: u64,
+    /// `None` when the session's reads bypass the caches (a transaction that
+    /// wrote schema): then every execution looks.
+    tag: Option<PreparedTag>,
+    /// `fullgroup::definitions_digest` of the statement, for one that can be
+    /// refused (`fullgroup::check_prepared`). `None` for one that could not
+    /// be as its relations were (no grouping, no view): when the tag moves it
+    /// is checked again outright, for what reading its definitions would
+    /// cost -- a table may have been replaced by a view that groups.
+    digest: Option<u64>,
 }
 
-impl PreparedUnder {
-    async fn now(sess: &Session, stmt: &sqlparser::ast::Statement) -> PreparedUnder {
-        // Taken before the definitions are read: a change committed while
-        // they are moves the tag on, and the next execution reads again.
-        let tag = (sess.schema_cache_ok() && !sess.has_temp_tables())
-            .then(|| (crate::catalog::cache_tag(), sess.database()));
-        PreparedUnder {
-            full_group_by: sess.only_full_group_by(),
-            tag,
-            digest: crate::fullgroup::definitions_digest(sess, stmt).await,
-        }
+/// While the catalog's tag, the database and the session's temporary tables
+/// are those of now, no definition a statement reads can have changed, nor
+/// what its names stand for.
+#[derive(PartialEq)]
+struct PreparedTag {
+    catalog: crate::catalog::CacheTag,
+    database: String,
+    temp_tables: u64,
+}
+
+impl PreparedTag {
+    /// Taken before the definitions are read: a change committed while they
+    /// are moves the tag on, and the next execution reads again.
+    fn now(sess: &Session) -> Option<PreparedTag> {
+        sess.schema_cache_ok().then(|| PreparedTag {
+            catalog: crate::catalog::cache_tag(),
+            database: sess.database(),
+            temp_tables: sess.temp_tables_generation(),
+        })
     }
 
     fn holds(&self, sess: &Session) -> bool {
         sess.schema_cache_ok()
-            && !sess.has_temp_tables()
-            && self.tag.as_ref().is_some_and(|(tag, database)| {
-                *tag == crate::catalog::cache_tag() && sess.database_is(database)
-            })
+            && self.catalog == crate::catalog::cache_tag()
+            && self.temp_tables == sess.temp_tables_generation()
+            && sess.database_is(&self.database)
     }
 }
 
@@ -474,20 +482,21 @@ impl Engine {
         if !self.may_read(&stmt, privilege, user, sess).await {
             return Ok(None);
         }
-        let changes = Box::pin(crate::fullgroup::check_prepared(
+        let tag = PreparedTag::now(sess);
+        let refusable = Box::pin(crate::fullgroup::check_prepared(
             sess,
             &stmt,
             sess.only_full_group_by(),
         ))
         .await?;
-        let under = if changes {
-            Some(std::sync::Mutex::new(PreparedUnder::now(sess, &stmt).await))
+        let digest = if refusable {
+            Some(crate::fullgroup::definitions_digest(sess, &stmt).await)
         } else {
             None
         };
         Ok(Some(PreparedGroupBy {
             stmt: Box::new(stmt),
-            under,
+            under: std::sync::Mutex::new(PreparedUnder { tag, digest }),
         }))
     }
 
@@ -528,25 +537,52 @@ impl Engine {
         user: &str,
         sess: &'s Session,
     ) -> Result<Option<crate::PreparedGroupCheck<'s>>> {
-        let Some(under) = &prepared.under else {
-            return Ok(Some(sess.prepared_group_check()));
-        };
-        let unchanged = under.lock().unwrap().holds(sess);
-        if !unchanged {
-            let now = PreparedUnder::now(sess, &prepared.stmt).await;
+        let under = &prepared.under;
+        let holds = under
+            .lock()
+            .unwrap()
+            .tag
+            .as_ref()
+            .is_some_and(|tag| tag.holds(sess));
+        if !holds {
+            let tag = PreparedTag::now(sess);
             let digest = under.lock().unwrap().digest;
-            if now.digest == digest {
-                // Another table changed: the statement stays as prepared.
-                under.lock().unwrap().tag = now.tag;
-            } else {
-                if !self.may_read(&prepared.stmt, privilege, user, sess).await {
-                    return Ok(None);
+            let stmt = &prepared.stmt;
+            let digest = match digest {
+                Some(digest) => {
+                    let now = crate::fullgroup::definitions_digest(sess, stmt).await;
+                    // Unchanged: another table changed, and the statement
+                    // stays as prepared. Changed: prepared again, under the
+                    // sql_mode of now.
+                    if now != digest {
+                        if !self.may_read(stmt, privilege, user, sess).await {
+                            return Ok(None);
+                        }
+                        if sess.only_full_group_by() {
+                            Box::pin(crate::fullgroup::check(sess, stmt)).await?;
+                        }
+                    }
+                    Some(now)
                 }
-                if now.full_group_by {
-                    Box::pin(crate::fullgroup::check(sess, &prepared.stmt)).await?;
+                None => {
+                    // Nothing it read could be refused; what it reads now
+                    // may be (a view that groups, where its table was).
+                    let refusable =
+                        Box::pin(crate::fullgroup::check_prepared(sess, stmt, false)).await?;
+                    if refusable {
+                        if !self.may_read(stmt, privilege, user, sess).await {
+                            return Ok(None);
+                        }
+                        if sess.only_full_group_by() {
+                            Box::pin(crate::fullgroup::check(sess, stmt)).await?;
+                        }
+                        Some(crate::fullgroup::definitions_digest(sess, stmt).await)
+                    } else {
+                        None
+                    }
                 }
-                *under.lock().unwrap() = now;
-            }
+            };
+            *under.lock().unwrap() = PreparedUnder { tag, digest };
         }
         Ok(Some(sess.prepared_group_check()))
     }

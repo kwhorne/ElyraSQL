@@ -326,6 +326,64 @@ async fn a_changed_definition_prepares_the_statement_again() {
     assert_eq!(error(&e, &s, "EXECUTE vs").await, not_grouped(2, "b"));
 }
 
+/// A statement that does not group, over a table that is then dropped and
+/// replaced by a view that groups: MySQL prepares it again and refuses it
+/// (1055), under the sql_mode of that `EXECUTE`. So for a name that did not
+/// exist at `PREPARE` and is created as such a view (MySQL refuses that
+/// `PREPARE` with 1146; ElyraSQL prepares it, and refuses the `EXECUTE` once
+/// the view is there, as before).
+#[tokio::test]
+async fn a_table_replaced_by_a_view_that_groups() {
+    let (e, s) = engine().await;
+    ok(&e, &s, "CREATE TABLE w (a INT, b INT)").await;
+    ok(&e, &s, "PREPARE s FROM 'SELECT * FROM w'").await;
+    ok(&e, &s, "PREPARE m FROM 'SELECT * FROM v1'").await;
+    assert_eq!(ok(&e, &s, "EXECUTE s").await, Vec::<String>::new());
+    ok(&e, &s, "DROP TABLE w").await;
+    ok(&e, &s, "SET sql_mode = ''").await;
+    ok(&e, &s, "CREATE VIEW w AS SELECT a, b FROM t GROUP BY a").await;
+    ok(&e, &s, "CREATE VIEW v1 AS SELECT a, b FROM t GROUP BY a").await;
+    ok(&e, &s, &format!("SET sql_mode = '{DEFAULT}'")).await;
+    for _ in 0..2 {
+        assert_eq!(error(&e, &s, "EXECUTE s").await, not_grouped(2, "b"));
+        assert_eq!(error(&e, &s, "EXECUTE m").await, not_grouped(2, "b"));
+    }
+    // Without the mode it runs, and is prepared under that mode.
+    ok(&e, &s, "SET sql_mode = ''").await;
+    assert_eq!(ok(&e, &s, "EXECUTE s").await, ["1|2", "2|4"]);
+}
+
+/// Temporary tables, as MySQL 8.4.3 measured: another temporary table
+/// leaves a statement as prepared; an `ALTER TABLE` of the one it reads
+/// prepares it again; so does dropping a temporary table that hid the
+/// table of the same name.
+#[tokio::test]
+async fn temporary_tables() {
+    let (e, s) = engine().await;
+    ok(&e, &s, "CREATE TEMPORARY TABLE tt (a INT, b INT)").await;
+    ok(&e, &s, "INSERT INTO tt VALUES (1,2),(1,3)").await;
+    ok(&e, &s, "CREATE TEMPORARY TABLE t (a INT, b INT)").await;
+    ok(&e, &s, "SET sql_mode = ''").await;
+    ok(&e, &s, "PREPARE ts FROM 'SELECT a, b FROM tt GROUP BY a'").await;
+    ok(&e, &s, "PREPARE ts3 FROM 'SELECT a, b FROM t GROUP BY a'").await;
+    ok(&e, &s, &format!("SET sql_mode = '{DEFAULT}'")).await;
+    assert_eq!(ok(&e, &s, "EXECUTE ts").await, ["1|2"]);
+    ok(&e, &s, "CREATE TEMPORARY TABLE tt2 (x INT)").await;
+    assert_eq!(ok(&e, &s, "EXECUTE ts").await, ["1|2"]);
+    assert_eq!(ok(&e, &s, "EXECUTE ts3").await, Vec::<String>::new());
+    ok(&e, &s, "ALTER TABLE tt ADD COLUMN z INT").await;
+    let tt_b = (
+        1055,
+        "Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated \
+         column 'elyra.tt.b' which is not functionally dependent on columns in GROUP BY \
+         clause; this is incompatible with sql_mode=only_full_group_by"
+            .to_string(),
+    );
+    assert_eq!(error(&e, &s, "EXECUTE ts").await, tt_b);
+    ok(&e, &s, "DROP TEMPORARY TABLE t").await;
+    assert_eq!(error(&e, &s, "EXECUTE ts3").await, not_grouped(2, "b"));
+}
+
 /// A `PREPARE` in a routine is checked under the routine's sql_mode, and
 /// its 1055 is one a handler catches; a prepared `CALL` is checked when the
 /// routine's statement runs.

@@ -108,7 +108,8 @@ fn walk(sess: &Session, stmt: &Statement, catalog: Catalog) -> Result<()> {
 /// set), and whether a change to a table or view it reads could make it one
 /// the check refuses: it groups, aggregates or has `DISTINCT`, or reads a
 /// view (which may be replaced by one that does). One that does neither
-/// stays as it is whatever is altered.
+/// can be refused only once a name it reads stands for a view (a table
+/// dropped and a view created in its place, a name that did not exist).
 pub(crate) async fn check_prepared(
     sess: &Session,
     stmt: &Statement,
