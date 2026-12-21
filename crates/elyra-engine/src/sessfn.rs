@@ -13,12 +13,43 @@ use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue};
 /// answer. Set by the server once the client has authenticated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// The account name the client logged in as.
+    /// The account the client logged in as: its id
+    /// (`elyra_core::users::account_id`), which is its name for an account
+    /// at `%`.
     pub user: String,
-    /// The client's address, as MySQL reports it in `USER()`.
+    /// The client's host, as MySQL reports it in `USER()`: `localhost` for
+    /// a loopback client, else its address.
     pub host: String,
     /// The connection's id, as `SHOW PROCESSLIST` lists it.
     pub connection_id: u64,
+    /// Whether the account is stored nowhere: one configured at startup, or
+    /// any name logged in while the server had no accounts (it stays the
+    /// administrator after the first is created). Its tier is the one the
+    /// server gave it, and no stored record is looked for. A stored account
+    /// is not: once it is dropped, the session holds nothing.
+    pub configured: bool,
+    /// The instance of the stored account the client logged in as
+    /// (`elyra_core::users::account_instance_key`), or `None` for one that is
+    /// not bound to an instance (configured, or embedded). Once the stored
+    /// account is another instance -- dropped and created again -- the
+    /// session holds nothing of it.
+    pub instance: Option<u64>,
+}
+
+impl Identity {
+    /// `CURRENT_USER()`: the account, `name@host`.
+    pub fn account(&self) -> String {
+        format!(
+            "{}@{}",
+            elyra_core::users::id_name(&self.user),
+            elyra_core::users::id_host(&self.user)
+        )
+    }
+
+    /// `USER()`: the name the client logged in with, and its host.
+    pub fn client(&self) -> String {
+        format!("{}@{}", elyra_core::users::id_name(&self.user), self.host)
+    }
 }
 
 impl Default for Identity {
@@ -28,6 +59,8 @@ impl Default for Identity {
             user: "root".into(),
             host: "localhost".into(),
             connection_id: 1,
+            configured: true,
+            instance: None,
         }
     }
 }
@@ -42,7 +75,7 @@ pub const DEFINER: &str = "root@%";
 ///
 /// - `USER()`, `SESSION_USER()`, `SYSTEM_USER()`: `user@client-host`, the
 ///   connection's own, also inside a view or routine;
-/// - `CURRENT_USER()` / `CURRENT_USER`: the account, `user@%`; but inside a
+/// - `CURRENT_USER()` / `CURRENT_USER`: the account, `user@host`; but inside a
 ///   view, procedure or trigger the definer's (`definer`), as in MySQL;
 /// - `CONNECTION_ID()`.
 ///
@@ -56,8 +89,8 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     current_role: &str,
 ) {
     use std::ops::ControlFlow;
-    let user = format!("{}@{}", id.user, id.host);
-    let account = format!("{}@%", id.user);
+    let user = id.client();
+    let account = id.account();
     let current = definer.unwrap_or(&account);
     let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
         // `CURRENT_USER` without parentheses is the same function in MySQL
@@ -661,6 +694,8 @@ mod identity_tests {
             user: "alice".into(),
             host: "10.0.0.7".into(),
             connection_id: 42,
+            configured: false,
+            instance: None,
         }
     }
 

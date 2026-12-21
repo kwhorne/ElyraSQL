@@ -63,3 +63,31 @@ async fn an_open_server_takes_any_password() {
     login(&srv, "anyone", "").await.unwrap();
     login(&srv, "anyone", "anything").await.unwrap();
 }
+
+/// `caching_sha2_password` picks the account as `mysql_native_password`
+/// does: from 127.0.0.1 `'u'@'localhost'` before `'u'@'%'`, and only its
+/// password (measured on MySQL 8.4.3: the other's password is 1045).
+#[tokio::test]
+async fn the_most_specific_account_is_used() {
+    use mysql_async::prelude::Queryable;
+    use_caching_sha2();
+    let srv =
+        TestServer::start_with_tiers(&[("root", "rootpw", elyra_core::Privilege::Admin)]).await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE USER 'hx_a'@'localhost' IDENTIFIED BY 'pw_local1'",
+        "CREATE USER 'hx_a'@'%' IDENTIFIED BY 'pw_any12'",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    assert_eq!(
+        login(&srv, "hx_a", "pw_local1").await.unwrap(),
+        "hx_a@localhost"
+    );
+    let refused = login(&srv, "hx_a", "pw_any12").await.unwrap_err();
+    assert!(
+        matches!(refused, mysql_async::Error::Server(ref e) if e.code == 1045
+            && e.message == "Access denied for user 'hx_a'@'localhost' (using password: YES)"),
+        "{refused:?}"
+    );
+}
