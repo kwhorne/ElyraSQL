@@ -6,6 +6,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- A join whose condition compares a column of each side, written with the
+  right side's column first (`t JOIN (SELECT x FROM s) d ON d.x > t.a`),
+  compared the other way round: the nested-loop join's fast path swapped the
+  operands without mirroring the operator, so `>` acted as `<`. LEFT, RIGHT
+  and inner joins against a derived table or CTE returned wrong rows, or NULL
+  where MySQL finds a match. `t.a < d.x` was not affected. Present since
+  1.9.2 (#53).
+
 ## [1.13.35] - 2026-12-20
 
 MySQL 8.4's default `sql_mode`, `ONLY_FULL_GROUP_BY` enforced, MySQL's
