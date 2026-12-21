@@ -482,6 +482,9 @@ impl Engine {
                 Ok(frontend) if frontend.statements.len() == 1 => {
                     frontend.statements.into_iter().next().unwrap()
                 }
+                // A row compared with one of another width (1241) is
+                // refused when it is prepared too, whatever its values.
+                Err(error @ Error::OperandColumns(_)) => return Err(error),
                 _ => return Ok(None),
             },
         };
@@ -503,10 +506,26 @@ impl Engine {
         if !self.may_read(&stmt, privilege, user, sess).await {
             return Ok(None);
         }
+        // An `INSERT` of another number of values than columns, too: not for
+        // an account that may not write the table, whose columns it would
+        // count.
+        if let Statement::Insert(insert) = &stmt {
+            if self
+                .authorize_writes(privilege, user, &stmt, sess)
+                .await
+                .is_ok()
+            {
+                Box::pin(crate::exec::check_insert_columns(sess, insert)).await?;
+            }
+        }
         let tag = PreparedTag::now(sess);
+        // The names of `GROUP BY`, `HAVING` and `ORDER BY` as they are read
+        // when it runs, with MySQL's 1052, 1054 and 1056 for them.
+        let mut resolved = stmt.clone();
+        crate::selectref_resolve(sess, &mut resolved).await?;
         let refusable = Box::pin(crate::fullgroup::check_prepared(
             sess,
-            &stmt,
+            &resolved,
             sess.only_full_group_by(),
         ))
         .await?;
@@ -569,6 +588,11 @@ impl Engine {
             let tag = PreparedTag::now(sess);
             let digest = under.lock().unwrap().digest;
             let stmt = &prepared.stmt;
+            let resolved = || async {
+                let mut resolved = (**stmt).clone();
+                crate::selectref_resolve(sess, &mut resolved).await?;
+                Ok::<_, Error>(resolved)
+            };
             let digest = match digest {
                 Some(digest) => {
                     let now = crate::fullgroup::definitions_digest(sess, stmt).await;
@@ -580,7 +604,8 @@ impl Engine {
                             return Ok(None);
                         }
                         if sess.only_full_group_by() {
-                            Box::pin(crate::fullgroup::check(sess, stmt)).await?;
+                            let stmt = resolved().await?;
+                            Box::pin(crate::fullgroup::check(sess, &stmt)).await?;
                         }
                     }
                     Some(now)
@@ -595,7 +620,8 @@ impl Engine {
                             return Ok(None);
                         }
                         if sess.only_full_group_by() {
-                            Box::pin(crate::fullgroup::check(sess, stmt)).await?;
+                            let stmt = resolved().await?;
+                            Box::pin(crate::fullgroup::check(sess, &stmt)).await?;
                         }
                         Some(crate::fullgroup::definitions_digest(sess, stmt).await)
                     } else {

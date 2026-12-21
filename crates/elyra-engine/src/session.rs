@@ -1027,6 +1027,12 @@ impl Session {
             .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// [`Self::take_group_checked_at_prepare`], which stays as it is.
+    pub(crate) fn group_checked_at_prepare(&self) -> bool {
+        self.group_checked_at_prepare
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn no_auto_value_on_zero(&self) -> bool {
         self.no_auto_value_on_zero
             .load(std::sync::atomic::Ordering::Relaxed)

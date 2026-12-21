@@ -245,3 +245,17 @@ async fn an_update_that_reads_the_row_takes_select() {
     .await;
     assert_eq!(rows(&e, &s, "SELECT * FROM t").await, ["1 | z!"]);
 }
+
+/// `PREPARE` counts the columns of an INSERT, but tells an account without
+/// INSERT on the table nothing of them.
+#[tokio::test]
+async fn prepare_does_not_count_columns_for_an_account_without_insert() {
+    let (e, s) = tables().await;
+    let wide = |table: &str| format!("PREPARE p FROM 'INSERT INTO {table} VALUES (1, 2, 3)'");
+    let (code, _) = refused(&e, &s, "w", &wide("t")).await;
+    assert_eq!(code, 1136);
+    match e.execute_as(&wide("s"), Privilege::Read, "w", &s).await {
+        Ok(_) => assert_eq!(refused(&e, &s, "w", "EXECUTE p").await.0, 1142),
+        Err(error) => assert_eq!(error.mysql_code(), 1142, "{error}"),
+    }
+}

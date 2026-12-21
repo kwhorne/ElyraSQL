@@ -21833,3 +21833,60 @@ async fn only_full_group_by_after_a_name_becomes_a_view() {
         }
     }
 }
+
+/// Rows compared, and grouped by a subquery, on the binary protocol: the
+/// 1241, 1055 and 1136 MySQL 8.4.3 gives at `COM_STMT_PREPARE`, and the rows
+/// of the statements it accepts.
+#[tokio::test]
+async fn row_comparisons_and_grouped_subqueries_prepared() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE rt (id INT PRIMARY KEY, a INT, b INT)",
+        "INSERT INTO rt VALUES (1,1,1),(2,1,NULL),(3,NULL,1),(4,2,3)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, code) in [
+        ("SELECT id FROM rt WHERE (a, b) = (?, ?, ?)", 1241),
+        ("SELECT id FROM rt WHERE (a, b) < (SELECT ?)", 1241),
+        (
+            "SELECT (SELECT MAX(x.b) FROM rt x WHERE x.a = rt.a) m, id FROM rt GROUP BY m",
+            1055,
+        ),
+        ("INSERT INTO rt SELECT ?, 2", 1136),
+        ("INSERT INTO rt (id, a) VALUES (?, ?), (?)", 1136),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(error.code, code, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let ids: Vec<i64> = c
+        .exec("SELECT id FROM rt WHERE (a, b) = (?, ?)", (1, 1))
+        .await
+        .unwrap();
+    assert_eq!(ids, [1]);
+    let ids: Vec<i64> = c
+        .exec(
+            "SELECT id FROM rt WHERE (a, b) > (?, ?) ORDER BY id",
+            (1, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids, [1, 4]);
+    let compared: Vec<(i64, Option<i64>)> = c
+        .exec("SELECT id, (a, b) >= (?, 1) FROM rt ORDER BY id", (1,))
+        .await
+        .unwrap();
+    assert_eq!(compared, [(1, Some(1)), (2, None), (3, None), (4, Some(1))]);
+    let groups: Vec<(Option<i64>, i64)> = c
+        .exec(
+            "SELECT (SELECT MAX(x.b) FROM rt x WHERE x.a = rt.a) m, COUNT(*) FROM rt \
+             WHERE id > ? GROUP BY m ORDER BY m",
+            (0,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(groups, [(None, 1), (Some(1), 2), (Some(3), 1)]);
+}

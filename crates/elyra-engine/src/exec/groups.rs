@@ -177,6 +177,9 @@ impl HavingNames {
     }
 }
 
+/// The derived table of [`over_group_subqueries`].
+const ROWS: &str = "__elyra_rows";
+
 /// `expr`'s name as an item of the groups' query, `__elyra_g<k>`; added to
 /// `hidden` if it is not one yet.
 fn hidden_name(hidden: &mut Vec<Expr>, expr: &Expr) -> Expr {
@@ -238,6 +241,10 @@ struct GroupRefs<'a> {
     /// Depth inside window functions of the outer query, whose names are
     /// the tables' (`keep` is for `ORDER BY`'s own names).
     windows: usize,
+    /// For [`over_group_subqueries`]: only columns are read, aggregates are
+    /// left to be computed over them, and these expressions of `GROUP BY` are
+    /// read as columns too.
+    rows: Option<&'a [Expr]>,
 }
 
 impl<'a> GroupRefs<'a> {
@@ -257,11 +264,18 @@ impl<'a> GroupRefs<'a> {
             stack: Vec::new(),
             alias_clauses: Vec::new(),
             windows: 0,
+            rows: None,
         }
     }
 
     fn name(&mut self, expr: &Expr) -> Expr {
-        hidden_name(self.hidden, expr)
+        let name = hidden_name(self.hidden, expr);
+        match (name, self.rows) {
+            (Expr::Identifier(name), Some(_)) => {
+                Expr::CompoundIdentifier(vec![Ident::new(ROWS), name])
+            }
+            (name, _) => name,
+        }
     }
 
     /// `expr`, an expression of the outer query, read from the group.
@@ -398,6 +412,9 @@ impl VisitorMut for GroupRefs<'_> {
             }
         }
         self.alias_clauses.push((roots, 0));
+        if self.rows.is_some() {
+            return ControlFlow::Continue(());
+        }
         // An aggregate that names no column where the subquery takes none
         // (its WHERE, its GROUP BY: `WHERE u.k = COUNT(*)`) is the outer
         // query's, as in MySQL.
@@ -474,8 +491,13 @@ impl VisitorMut for GroupRefs<'_> {
                 *depth += 1;
             }
         }
+        if self.stack.is_empty() && self.rows.is_some_and(|groups| groups.contains(expr)) {
+            *expr = self.name(expr);
+            return ControlFlow::Continue(());
+        }
+        let aggregate = self.rows.is_none() && is_group_aggregate(expr);
         if !self.stack.is_empty() {
-            let hide = if is_group_aggregate(expr) {
+            let hide = if aggregate {
                 let outer = self.is_outer_aggregate(expr);
                 self.outer_aggregate |= outer;
                 outer
@@ -488,7 +510,7 @@ impl VisitorMut for GroupRefs<'_> {
             }
             return ControlFlow::Continue(());
         }
-        if is_group_aggregate(expr) {
+        if aggregate {
             *expr = self.name(expr);
             return ControlFlow::Continue(());
         }
@@ -511,6 +533,8 @@ impl VisitorMut for GroupRefs<'_> {
                     *expr = self.name(expr);
                 }
             }
+            // An outer query's column is not the tables'.
+            Expr::CompoundIdentifier(_) if self.rows.is_some() && self.level(expr) != Some(0) => {}
             Expr::CompoundIdentifier(_) => *expr = self.name(expr),
             _ => {}
         }
@@ -969,6 +993,251 @@ fn derived_has_column(relation: &TableFactor, name: &str) -> bool {
     })
 }
 
+fn is_number(expr: &Expr) -> bool {
+    matches!(expr, Expr::Value(sqlparser::ast::Value::Number(..)))
+}
+
+/// A query whose `GROUP BY` has a subquery, or names an item with one
+/// (`SELECT (SELECT MAX(u.n) FROM u WHERE u.t_id = t.id) AS m, COUNT(*) FROM
+/// t GROUP BY m`): the same over a derived table of its rows, which has the
+/// subquery computed as a column to group by, and the columns the rest
+/// reads. `None` for any other query, and where the columns of its FROM are
+/// not known without running it.
+pub(super) async fn over_group_subqueries(
+    db: &Session,
+    query: &SqlQuery,
+    select: &Select,
+) -> Result<Option<SqlQuery>> {
+    let GroupByExpr::Expressions(group_by, modifiers) = &select.group_by else {
+        return Ok(None);
+    };
+    let alias_of = |expr: &Expr| -> Option<&Expr> {
+        let ident = match expr {
+            Expr::Identifier(ident) => ident,
+            Expr::Nested(inner) => match inner.as_ref() {
+                Expr::Identifier(ident) => ident,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        select.projection.iter().find_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias }
+                if predicate::identifier_eq(&alias.value, &ident.value) =>
+            {
+                Some(expr)
+            }
+            _ => None,
+        })
+    };
+    if !group_by
+        .iter()
+        .any(|expr| expr_has_subquery(expr) || alias_of(expr).is_some_and(expr_has_subquery))
+    {
+        return Ok(None);
+    }
+    let ctes = HashMap::new();
+    let mut source = Schema::new(Vec::new());
+    for table in &select.from {
+        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+            Ok(schema) => source = combined_join_schema(&source, &schema),
+            Err(_) => return Ok(None),
+        }
+    }
+    // What each `GROUP BY` item is: the select list's by its alias where the
+    // tables have no column by the name (or MySQL takes the item over it).
+    let groups: Vec<Expr> = group_by
+        .iter()
+        .map(|expr| {
+            let Some(item) = alias_of(expr) else {
+                return expr.clone();
+            };
+            let column = match expr {
+                Expr::Nested(inner) => inner,
+                other => other,
+            };
+            let is_column = matches!(column, Expr::Identifier(ident)
+                if predicate::resolve_index_parts(std::slice::from_ref(ident), &source).is_ok());
+            if is_column && !alias_over_column(item, &select.from) {
+                return expr.clone();
+            }
+            item.clone()
+        })
+        .collect();
+    if !groups.iter().any(expr_has_subquery) {
+        return Ok(None);
+    }
+    // A number too, by the alias of its item (`SELECT 3 AS v, (SELECT ...)
+    // AS m ... GROUP BY v, m`): written in `GROUP BY` it is a position.
+    let computed: Vec<Expr> = groups
+        .iter()
+        .zip(group_by)
+        .filter(|(group, written)| {
+            expr_has_subquery(group) || (is_number(group) && !is_number(written))
+        })
+        .map(|(group, _)| group.clone())
+        .collect();
+    let mut outer = resolve_named_windows(select)?;
+    outer.projection = expand_projection_stars(&outer.projection, &source);
+    let mut order = query.order_by.clone();
+    if !outer.named_window.is_empty() {
+        let mut defs: WindowDefs = HashMap::new();
+        for window in &outer.named_window {
+            defs.insert(window.0.value.to_ascii_lowercase(), window.1.clone());
+        }
+        for o in order.iter_mut().flat_map(|order| &mut order.exprs) {
+            resolve_over_in_expr(&mut o.expr, &defs)?;
+        }
+        outer.named_window = Vec::new();
+    }
+    let outer_scope = NameScope {
+        qualifiers: join_qualifiers(db, &select.from),
+        columns: Some(source),
+        aliases: Vec::new(),
+    };
+    let mut all: Vec<&Expr> = groups.iter().collect();
+    for item in &select.projection {
+        if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = item {
+            all.push(expr);
+        }
+    }
+    all.extend(select.having.as_ref());
+    all.extend(
+        query
+            .order_by
+            .iter()
+            .flat_map(|order| order.exprs.iter().map(|o| &o.expr)),
+    );
+    let scopes = subquery_scopes(db, &all).await;
+    // An aggregate of this query is not one of its groups, in a subquery of
+    // the item either (`(SELECT SUM(t.a)) AS m`).
+    for (written, expr) in group_by.iter().zip(&groups) {
+        let mut unused = Vec::new();
+        let mut refs = GroupRefs::new(&mut unused, &outer_scope, &scopes);
+        let _ = VisitMut::visit(&mut expr.clone(), &mut refs);
+        if refs.outer_aggregate || group_aggregate_at(expr, false) {
+            let name = select.projection.iter().find_map(|item| match item {
+                SelectItem::ExprWithAlias { expr: item, alias } if item == expr => {
+                    Some(alias.value.clone())
+                }
+                _ => None,
+            });
+            return Err(Error::CantGroupOn(
+                name.unwrap_or_else(|| written.to_string()),
+            ));
+        }
+    }
+
+    let mut columns: Vec<Expr> = Vec::new();
+    let mut read = |expr: &mut Expr, keep: &[String]| {
+        let mut refs = GroupRefs::new(&mut columns, &outer_scope, &scopes);
+        refs.rows = Some(&computed);
+        refs.keep = keep;
+        let _ = VisitMut::visit(expr, &mut refs);
+    };
+    // Each item keeps the name it has.
+    let mut items: Vec<(String, Expr)> = Vec::with_capacity(outer.projection.len());
+    for item in &mut outer.projection {
+        let (name, mut expr) = match item {
+            SelectItem::UnnamedExpr(expr) => {
+                let name = ident_name(expr)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| expr.to_string());
+                (name, expr.clone())
+            }
+            SelectItem::ExprWithAlias { expr, alias } => (alias.value.clone(), expr.clone()),
+            _ => return Ok(None),
+        };
+        read(&mut expr, &[]);
+        *item = SelectItem::ExprWithAlias {
+            expr: expr.clone(),
+            alias: Ident::with_quote('`', name.clone()),
+        };
+        items.push((name, expr));
+    }
+    let mut group_exprs = groups.clone();
+    for expr in &mut group_exprs {
+        read(expr, &[]);
+    }
+    let names: Vec<String> = items.iter().map(|(name, _)| name.clone()).collect();
+    if let Some(having) = &mut outer.having {
+        // A name is the select list's, but for a column `GROUP BY` names.
+        let own: Vec<String> = names
+            .iter()
+            .filter(|name| {
+                !groups.iter().any(|group| {
+                    let column = match group {
+                        Expr::Identifier(ident) => Some(ident),
+                        Expr::CompoundIdentifier(parts) => parts.last(),
+                        _ => None,
+                    };
+                    column.is_some_and(|c| predicate::identifier_eq(&c.value, name))
+                })
+            })
+            .cloned()
+            .collect();
+        read(having, &own);
+    }
+    for o in order.iter_mut().flat_map(|order| &mut order.exprs) {
+        if matches!(&o.expr, Expr::Identifier(_)) {
+            read(&mut o.expr, &names);
+            continue;
+        }
+        // Inside an expression a name is the tables' first, and then the
+        // item's by it.
+        let own: Vec<String> = names
+            .iter()
+            .filter(|name| outer_scope.has_column(name, false) != Some(true))
+            .cloned()
+            .collect();
+        read(&mut o.expr, &own);
+        o.expr = map_expr(&o.expr, &|e| match e {
+            Expr::Identifier(ident) => items
+                .iter()
+                .find(|(name, _)| predicate::identifier_eq(name, &ident.value))
+                .map(|(_, expr)| Expr::Nested(Box::new(expr.clone()))),
+            _ => None,
+        });
+    }
+
+    let mut rows = select.clone();
+    rows.distinct = None;
+    rows.having = None;
+    rows.named_window = Vec::new();
+    rows.group_by = GroupByExpr::Expressions(Vec::new(), Vec::new());
+    rows.projection = columns
+        .into_iter()
+        .enumerate()
+        .map(|(at, expr)| SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::new(format!("__elyra_g{at}")),
+        })
+        .collect();
+    let mut derived = query.clone();
+    derived.order_by = None;
+    derived.limit = None;
+    derived.offset = None;
+    *derived.body = SetExpr::Select(Box::new(rows));
+
+    outer.selection = None;
+    outer.group_by = GroupByExpr::Expressions(group_exprs, modifiers.clone());
+    outer.from = vec![TableWithJoins {
+        relation: TableFactor::Derived {
+            lateral: false,
+            subquery: Box::new(derived),
+            alias: Some(TableAlias {
+                name: Ident::new(ROWS),
+                columns: Vec::new(),
+            }),
+        },
+        joins: Vec::new(),
+    }];
+    let mut grouped = query.clone();
+    grouped.locks = Vec::new();
+    grouped.order_by = order;
+    *grouped.body = SetExpr::Select(Box::new(outer));
+    Ok(Some(grouped))
+}
+
 /// A query computed over its groups: a grouped query (by `GROUP BY`, an
 /// aggregate, or an aggregate of it inside one of its subqueries) with
 /// window functions, with a subquery that reads the group, or with a name
@@ -1249,7 +1518,20 @@ pub(super) async fn over_groups(
     for (at, o) in order.iter().enumerate() {
         let mut expr = o.expr.clone();
         let mut refs = GroupRefs::new(&mut hidden, &outer_scope, &scopes);
-        refs.keep = &names;
+        // Inside an expression a name is the tables' first.
+        let whole = matches!(&o.expr, Expr::Identifier(_))
+            || matches!(&o.expr, Expr::Nested(inner) if matches!(inner.as_ref(), Expr::Identifier(_)));
+        let own: Vec<String>;
+        refs.keep = if whole {
+            &names
+        } else {
+            own = names
+                .iter()
+                .filter(|name| outer_scope.has_column(name, false) != Some(true))
+                .cloned()
+                .collect();
+            &own
+        };
         let _ = VisitMut::visit(&mut expr, &mut refs);
         if refs.outer_aggregate {
             order_aggregate.get_or_insert(at + 1);
@@ -1484,7 +1766,7 @@ pub(super) async fn over_groups(
 }
 
 /// `COUNT(*)`.
-fn count_star() -> Expr {
+pub(super) fn count_star() -> Expr {
     sqlparser::parser::Parser::new(&crate::dialect::MySqlDialect {})
         .try_with_sql("COUNT(*)")
         .and_then(|mut parser| parser.parse_expr())

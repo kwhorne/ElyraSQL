@@ -191,14 +191,29 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                         _ => Err(Error::OperandColumns(lhs.len())),
                     })
                     .collect::<Result<Vec<_>>>()?;
+                // Each column's collation, against a constant.
+                let null = Expr::Value(sqlparser::ast::Value::Null);
+                let collations: Vec<Collation> =
+                    le.iter().map(|e| cmp_collation(e, &null, schema)).collect();
                 let mut unknown = false;
                 for re in rows {
                     let (mut differs, mut has_null) = (false, false);
-                    for (lv, re_e) in lhs.iter().zip(re) {
+                    for (i, (lv, re_e)) in lhs.iter().zip(re).enumerate() {
                         let rv = eval_row(re_e, schema, row)?;
+                        let collation = match re_e {
+                            Expr::Value(_) => collations[i],
+                            _ => cmp_collation(&le[i], re_e, schema),
+                        };
+                        // A string read as a number warns, as in MySQL.
+                        if matches!(lv, Value::Text(_)) != matches!(rv, Value::Text(_))
+                            && !compared_with_constant(&le[i], lv, re_e, &rv)?
+                        {
+                            crate::convert::check_comparison(lv, &rv)?;
+                        }
                         if lv.is_null() || rv.is_null() {
                             has_null = true;
-                        } else if lv.compare(&rv) != Some(std::cmp::Ordering::Equal) {
+                        } else if lv.compare_sql(&rv, collation) != Some(std::cmp::Ordering::Equal)
+                        {
                             differs = true;
                             break;
                         }
@@ -662,6 +677,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 "a subquery is not supported in this expression: {other}"
             )))
         }
+        // A row where a value belongs.
+        Expr::Tuple(_) => Err(Error::OperandColumns(1)),
         other => Err(Error::Unsupported(format!(
             "expression not supported: {other}"
         ))),
@@ -796,6 +813,9 @@ fn json_path(
 
 fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -> Result<Value> {
     use elyra_vector::Metric;
+    if crate::rowcmp::is_order(f) {
+        return eval_row_order(&function_arg_exprs(f)?, schema, row);
+    }
     let name = f
         .name
         .0
@@ -5306,6 +5326,27 @@ fn eval_comparison(
         }
         (l, eval_row(right, schema, row)?)
     };
+    let (l, r) = comparison_operands(left, l, right, r, schema)?;
+    if !compared_with_constant(left, &l, right, &r)? {
+        return binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
+    }
+    // Checked: compared without reading the constant again.
+    COMPARISON_CHECKED.with(|checked| checked.set(true));
+    let answer = binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
+    COMPARISON_CHECKED.with(|checked| checked.set(false));
+    answer
+}
+
+/// The values `l` and `r` of a comparison's operands as MySQL compares them,
+/// by what the operands are.
+#[inline]
+fn comparison_operands(
+    left: &Expr,
+    l: Value,
+    right: &Expr,
+    r: Value,
+    schema: &Schema,
+) -> Result<(Value, Value)> {
     let l = member_number(left, l, &r, schema);
     let r = member_number(right, r, &l, schema);
     let l = interval_text_against_text(left, l, &r, schema);
@@ -5320,14 +5361,48 @@ fn eval_comparison(
     let l = against_integer_column(right, &r, left, l);
     let l = bool_column_as_number(left, l, &r);
     let r = bool_column_as_number(right, r, &l);
-    if !compared_with_constant(left, &l, right, &r)? {
-        return binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
+    Ok((l, r))
+}
+
+/// How the row of `args`' first half and that of its second half compare: -1,
+/// 0 or 1 by the first columns that are not equal, or NULL where a NULL comes
+/// before them (see [`crate::rowcmp`]). Each operand is read at most once.
+#[inline(never)]
+fn eval_row_order(args: &[&Expr], schema: &Schema, row: &[Value]) -> Result<Value> {
+    let (lefts, rights) = args.split_at(args.len() / 2);
+    for (left, right) in lefts.iter().zip(rights) {
+        let l = eval_row(left, schema, row)?;
+        if l.is_null() {
+            return Ok(Value::Null);
+        }
+        let r = eval_row(right, schema, row)?;
+        let (l, r) = comparison_operands(left, l, right, r, schema)?;
+        let checked = compared_with_constant(left, &l, right, &r)?;
+        let collation = || cmp_collation(left, right, schema);
+        COMPARISON_CHECKED.with(|c| c.set(checked));
+        let equal = binary(l.clone(), &BinaryOperator::Eq, || Ok(r.clone()), collation);
+        // The first comparison has given the conversions' warnings.
+        COMPARISON_CHECKED.with(|c| c.set(true));
+        let less = match &equal {
+            Ok(v) if !v.is_null() && !truthy(v) => {
+                binary(l, &BinaryOperator::Lt, || Ok(r), collation)
+            }
+            _ => Ok(Value::Null),
+        };
+        COMPARISON_CHECKED.with(|c| c.set(false));
+        let equal = equal?;
+        if equal.is_null() {
+            return Ok(Value::Null);
+        }
+        if !truthy(&equal) {
+            let less = less?;
+            return Ok(match less.is_null() {
+                true => Value::Null,
+                false => Value::Int(if truthy(&less) { -1 } else { 1 }),
+            });
+        }
     }
-    // Checked: compared without reading the constant again.
-    COMPARISON_CHECKED.with(|checked| checked.set(true));
-    let answer = binary(l, op, || Ok(r), || cmp_collation(left, right, schema));
-    COMPARISON_CHECKED.with(|checked| checked.set(false));
-    answer
+    Ok(Value::Int(0))
 }
 
 /// Arithmetic over a COALESCE, IFNULL, GREATEST or LEAST, whose string MySQL

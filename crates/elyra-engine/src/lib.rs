@@ -74,6 +74,7 @@ mod routine_check;
 mod routine_lock_load_error_tests;
 #[cfg(test)]
 mod routine_sql_mode_tests;
+mod rowcmp;
 mod rowdec;
 mod schemacache;
 #[cfg(test)]
@@ -1212,6 +1213,48 @@ impl Engine {
         Ok(())
     }
 
+    /// The *specific* privilege (INSERT/UPDATE/DELETE) `stmt` needs on each
+    /// table it writes, within the write tier.
+    pub(crate) async fn authorize_writes(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        stmt: &Statement,
+        sess: &Session,
+    ) -> Result<()> {
+        let need_bits = required_privset(stmt);
+        // Only a stored account (CREATE USER) has grants to check. An account
+        // configured at startup (`--auth user:pass:write`, `--user`) has no
+        // record; its configured tier, already enforced above, is all it
+        // has. Checking it against grants found none and fell back to read,
+        // so a `write` account could not INSERT, UPDATE or DELETE at all.
+        if need_bits != 0
+            && privilege < Privilege::Admin
+            && !user.is_empty()
+            && users::is_stored_account(sess, user).await?
+        {
+            let targets = stmt_targets(stmt);
+            if targets.is_empty() {
+                let have = users::effective_global_privset(sess, user).await?;
+                if have & need_bits != need_bits {
+                    let missing = elyra_core::users::privset_to_names(need_bits & !have);
+                    return Err(Error::Query(format!(
+                        "access denied: {missing} command denied to user '{}'",
+                        elyra_core::users::id_name(user)
+                    )));
+                }
+            }
+            for t in targets {
+                let have = users::effective_table_privset(sess, user, &t).await?;
+                if have & need_bits != need_bits {
+                    let missing = elyra_core::users::privset_to_names(need_bits & !have);
+                    return Err(users::table_denied(sess, user, &missing, &t));
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Authorize every table `stmt` reads rows from, for `user`.
     ///
     /// As in MySQL, a table is readable with the SELECT privilege globally or
@@ -1805,6 +1848,7 @@ impl Engine {
         guard_sql_complexity(sql).ok()?;
         let sql = crate::sqllex::keep_like_escapes(sql).unwrap_or_else(|| sql.to_string());
         let mut stmts = opprec::parse_sql(&MySqlDialect {}, &sql).ok()?;
+        rowcmp::lower(&mut stmts).ok()?;
         if stmts.len() != 1 {
             return None;
         }
@@ -3651,7 +3695,11 @@ impl Engine {
         // An invalid `DATE '…'` / `TIME '…'` / `TIMESTAMP '…'` is an error
         // before the statement runs, as in MySQL (1525), even where it would
         // never be evaluated.
-        temporal::check(&statements)?;
+        let rows = temporal::check(&statements)?;
+        // `(a, b) = (1, 2)` as comparisons of the columns, and MySQL's 1241.
+        if rows {
+            rowcmp::lower(&mut statements)?;
+        }
         // Values put into the text (`@v`, a parameter, a routine's variable)
         // are values, never positions: `GROUP BY @v`.
         if pasted {
@@ -3925,36 +3973,7 @@ impl Engine {
             // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
             // not merely "some write". Skipped for Admin/open-auth connections
             // (full access) and for reads/DDL (handled by the tier/Admin gates).
-            let need_bits = required_privset(&stmt);
-            // Only a stored account (CREATE USER) has grants to check. An account
-            // configured at startup (`--auth user:pass:write`, `--user`) has no
-            // record; its configured tier, already enforced above, is all it
-            // has. Checking it against grants found none and fell back to read,
-            // so a `write` account could not INSERT, UPDATE or DELETE at all.
-            if need_bits != 0
-                && privilege < Privilege::Admin
-                && !user.is_empty()
-                && users::is_stored_account(sess, user).await?
-            {
-                let targets = stmt_targets(&stmt);
-                if targets.is_empty() {
-                    let have = users::effective_global_privset(sess, user).await?;
-                    if have & need_bits != need_bits {
-                        let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{}'",
-                            elyra_core::users::id_name(user)
-                        )));
-                    }
-                }
-                for t in targets {
-                    let have = users::effective_table_privset(sess, user, &t).await?;
-                    if have & need_bits != need_bits {
-                        let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(users::table_denied(sess, user, &missing, &t));
-                    }
-                }
-            }
+            self.authorize_writes(privilege, user, &stmt, sess).await?;
             // Every table the statement reads, column grants included.
             if !user.is_empty() {
                 self.authorize_reads(user, &stmt, sess).await?;
@@ -7576,6 +7595,12 @@ fn depth_limits() -> DepthLimits {
     }
 }
 
+/// How deep an expression may nest on the current thread's stack (see
+/// [`depth_limits`]), for a rewrite that makes one deeper than it was written.
+pub(crate) fn expression_depth_limit() -> usize {
+    depth_limits().expr
+}
+
 /// [`selectref::resolve`] on `stmt`, with the FROM columns it needs read
 /// from the catalog first.
 ///
@@ -7593,6 +7618,11 @@ fn selectref_resolve<'a>(
         } else {
             selectref::Sources::new()
         };
+        // MySQL raises the warnings of a prepared statement's names (1052)
+        // when it is prepared, not again when it runs.
+        if sess.group_checked_at_prepare() {
+            return diag::quiet(|| selectref::resolve(stmt, &sources));
+        }
         selectref::resolve(stmt, &sources)
     })
 }
@@ -11382,7 +11412,7 @@ mod sqlx_session_setup_tests {
         assert!(none.unwrap_err().to_string().contains("exactly one row"));
 
         let wide = run(&engine, &session, "SET sql_mode = (SELECT 'A', 'B')").await;
-        assert!(wide.unwrap_err().to_string().contains("exactly one column"));
+        assert_eq!(wide.unwrap_err().mysql_code(), 1241);
 
         // And the variable is untouched by any of them.
         assert_eq!(
@@ -14312,7 +14342,15 @@ mod prepared_plan_tests;
 #[cfg(test)]
 mod conversion_warnings_tests;
 #[cfg(test)]
+mod group_by_subquery_tests;
+#[cfg(test)]
+mod insert_column_count_tests;
+#[cfg(test)]
 mod join_comparison_tests;
+#[cfg(test)]
+mod name_alias_tests;
+#[cfg(test)]
+mod row_comparison_tests;
 #[cfg(test)]
 mod text_limit_tests;
 #[cfg(test)]
