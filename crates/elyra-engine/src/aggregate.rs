@@ -745,6 +745,14 @@ pub fn build_plan(
                         },
                         ..Default::default()
                     };
+                    let mut metadata = metadata;
+                    if let (AggFunc::Min | AggFunc::Max, Some(arg)) = (func, agg_arg(f).0) {
+                        if let Some(typed) = crate::hybrid::column_type(arg, &|e| {
+                            ident_index(e, schema).map(|i| schema.columns[i].clone())
+                        }) {
+                            crate::hybrid::describe(&mut metadata, &typed);
+                        }
+                    }
                     match (func, agg_arg(f).0) {
                         (AggFunc::Min | AggFunc::Max, Some(arg)) => {
                             crate::predicate::with_interval_text(
@@ -805,6 +813,9 @@ pub fn build_plan(
                         }
                     },
                 });
+                settle_hybrid(&mut out_cols, expr, &|e| {
+                    ident_index(e, schema).map(|i| schema.columns[i].clone())
+                });
                 plan.push(OutCol::Computed(Box::new(expr.clone())));
             }
             continue;
@@ -836,6 +847,14 @@ pub fn build_plan(
                 Default::default(),
             ),
         });
+        // `COALESCE(MAX(d), MAX(dt))`: over the types of the aggregates.
+        settle_hybrid(&mut out_cols, &rewritten, &|e| match e {
+            Expr::Identifier(id) if id.value.starts_with("__agg_") => {
+                let slot: usize = id.value["__agg_".len()..].parse().ok()?;
+                aggregate_column(slot, &aggs, &arg_exprs, &agg_types, schema)
+            }
+            _ => ident_index(e, schema).map(|i| schema.columns[i].clone()),
+        });
         plan.push(OutCol::Computed(Box::new(rewritten)));
     }
 
@@ -843,14 +862,10 @@ pub fn build_plan(
     // `__agg_i` column per aggregate.
     let mut eval_schema = schema.clone();
     for (i, t) in agg_types.iter().enumerate() {
-        eval_schema.columns.push(ColumnDef {
-            name: format!("__agg_{i}"),
-            ty: t.clone(),
-            nullable: true,
-            collation: ci,
-            qualifier: Vec::new(),
-            result_metadata: Default::default(),
-        });
+        eval_schema.columns.push(
+            aggregate_column(i, &aggs, &arg_exprs, &agg_types, schema)
+                .unwrap_or_else(|| ColumnDef::new(format!("__agg_{i}"), t.clone(), true)),
+        );
     }
 
     let group_collations: Vec<elyra_core::Collation> = group_cols
@@ -980,7 +995,20 @@ fn register_agg(
             reread = number;
             Some(&reread)
         }
-        None => arg_expr,
+        // `GROUP_CONCAT(dt)` over a DATETIME(3) writes its three digits.
+        None => match arg_expr {
+            Some(e)
+                if func == AggFunc::GroupConcat
+                    && ident_index(e, schema).is_some_and(|i| {
+                        let digits = schema.columns[i].result_metadata.fractional_digits;
+                        digits.is_some_and(|n| n > 0)
+                    }) =>
+            {
+                reread = crate::sessfn::call_expr("concat", vec![e.clone()]);
+                Some(&reread)
+            }
+            e => e,
+        },
     };
     // MySQL's grammar has no DISTINCT for the JSON aggregates (a 1064 there).
     if distinct && matches!(func, AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg) {
@@ -1009,7 +1037,13 @@ fn register_agg(
                 // exact DECIMAL in MySQL, and MIN/MAX of it a BIGINT.
                 // Checked first, so MIN/MAX of an integer expression is BIGINT
                 // rather than a scale-0 DECIMAL.
-                let ty = if is_integer_expr(e, schema) {
+                let column_of =
+                    |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+                let ty = if let Some(typed) = crate::hybrid::column_type(e, &column_of) {
+                    // `MAX(COALESCE(u, 0))` over a BIGINT UNSIGNED is the
+                    // DECIMAL the COALESCE is.
+                    Some(typed.ty)
+                } else if is_integer_expr(e, schema) {
                     Some(ColumnType::Int)
                 } else if matches!(
                     e,
@@ -1738,7 +1772,54 @@ fn second_arg_int(f: &sqlparser::ast::Function) -> Option<i64> {
     }
 }
 
+/// The column the aggregate in `slot` is to an expression over it: of its
+/// type, with the digits `MIN` and `MAX` keep of a DATETIME or TIME column.
+fn aggregate_column(
+    slot: usize,
+    aggs: &[AggSpec],
+    arg_exprs: &[Expr],
+    agg_types: &[ColumnType],
+    schema: &Schema,
+) -> Option<ColumnDef> {
+    let ty = agg_types.get(slot)?.clone();
+    let mut column = ColumnDef::new(format!("__agg_{slot}"), ty, true);
+    let spec = aggs.get(slot)?;
+    if matches!(spec.func, AggFunc::Min | AggFunc::Max) {
+        let arg = spec.arg_col?;
+        column.result_metadata.fractional_digits = match schema.columns.get(arg) {
+            Some(c) => c.result_metadata.fractional_digits,
+            None => crate::predicate::fractional_digits_with(
+                arg_exprs.get(arg - schema.columns.len())?,
+                &|e| ident_index(e, schema).map(|i| schema.columns[i].clone()),
+            ),
+        };
+    }
+    Some(column)
+}
+
+/// Type the last of `out_cols`, computed by `expr`, by the type its branches
+/// share when it is a `COALESCE`, `IF`, `CASE` or the like and that is known.
+fn settle_hybrid(
+    out_cols: &mut [ColumnDef],
+    expr: &Expr,
+    column_of: crate::predicate::ColumnOf<'_>,
+) {
+    let Some(column) = out_cols.last_mut() else {
+        return;
+    };
+    if let Some(typed) = crate::hybrid::column_type(expr, column_of) {
+        crate::hybrid::describe(&mut column.result_metadata, &typed);
+        column.ty = typed.ty;
+    }
+}
+
 fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
+    // `MAX(COALESCE(d, dt))` is a DATETIME, whichever of the two it found.
+    if let Some(typed) = crate::hybrid::column_type(expr, &|arg| {
+        ident_index(arg, schema).map(|i| schema.columns[i].clone())
+    }) {
+        return typed.ty;
+    }
     // An exact-decimal result must be declared as one, or the wire sends it as a
     // DOUBLE and the client re-introduces the binary rounding the engine avoided.
     if let Some(scale) = decimal_scale_of(expr, schema) {
@@ -1811,6 +1892,10 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
             data_type: sqlparser::ast::DataType::Custom(name, _),
             ..
         } if crate::exec::is_year_type(name) => ColumnType::Int,
+        // `CAST(x AS SIGNED)` beside an aggregate is a BIGINT; it was text.
+        Expr::Cast { data_type, .. } => {
+            crate::hybrid::cast_type(data_type).unwrap_or(ColumnType::Text)
+        }
         // A CASE is as exact as the branch it returns; take the first branch
         // that says anything definite, which is how the value will be typed too.
         Expr::Case {

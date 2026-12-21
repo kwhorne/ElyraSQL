@@ -411,7 +411,15 @@ fn update(acc: &mut Acc, spec: &AggSpec, val: Option<Value>, row: &[Value]) {
             });
             if let Some(v) = val {
                 if let Some(n) = num(&v) {
-                    if distinct && !acc.distinct.insert(v.collation_key_coll(spec.collation)) {
+                    // Text is told apart by the number it reads as, which is
+                    // what is summed: `'1'` and `'1.0'` are one value.
+                    let key = |v: &Value| match v {
+                        Value::Text(_) | Value::Bytes(_) => {
+                            Value::Float(n).collation_key_coll(spec.collation)
+                        }
+                        v => v.collation_key_coll(spec.collation),
+                    };
+                    if distinct && !acc.distinct.insert(key(&v)) {
                         return;
                     }
                     acc.sum += n;

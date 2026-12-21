@@ -706,7 +706,7 @@ impl Value {
             Value::Bool(b) => Some(if *b { "1".into() } else { "0".into() }),
             Value::Int(i) => Some(i.to_string()),
             Value::UInt(u) => Some(u.to_string()),
-            Value::Float(f) => Some(f.to_string()),
+            Value::Float(f) => Some(double_text(*f)),
             Value::Text(s) => Some(s.clone()),
             Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
             Value::Vector(v) => {
@@ -723,6 +723,18 @@ impl Value {
             Value::Time(t) => Some(crate::datetime::format_time(*t)),
             Value::Json(s) => Some(s.clone()),
         }
+    }
+}
+
+/// A DOUBLE as MySQL writes it: its shortest digits, in full where the point
+/// falls within 15 places of them and with an exponent beyond (`1e15`,
+/// `1.5e-16`).
+pub fn double_text(f: f64) -> String {
+    let size = f.abs();
+    if f == 0.0 || (1e-15..1e15).contains(&size) || !f.is_finite() {
+        f.to_string()
+    } else {
+        format!("{f:e}")
     }
 }
 
