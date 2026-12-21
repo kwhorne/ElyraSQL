@@ -1113,6 +1113,7 @@ impl Session {
         let roles = match crate::users::granted_role_ids(self, &user).await {
             Ok(roles) => roles,
             Err(error) => {
+                let user = elyra_core::users::id_name(&user);
                 tracing::warn!(user, %error, "could not read the roles to activate at login");
                 Vec::new()
             }

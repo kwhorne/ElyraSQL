@@ -13,12 +13,31 @@ use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue};
 /// answer. Set by the server once the client has authenticated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// The account name the client logged in as.
+    /// The account the client logged in as: its id
+    /// (`elyra_core::users::account_id`), which is its name for an account
+    /// at `%`.
     pub user: String,
-    /// The client's address, as MySQL reports it in `USER()`.
+    /// The client's host, as MySQL reports it in `USER()`: `localhost` for
+    /// a loopback client, else its address.
     pub host: String,
     /// The connection's id, as `SHOW PROCESSLIST` lists it.
     pub connection_id: u64,
+}
+
+impl Identity {
+    /// `CURRENT_USER()`: the account, `name@host`.
+    pub fn account(&self) -> String {
+        format!(
+            "{}@{}",
+            elyra_core::users::id_name(&self.user),
+            elyra_core::users::id_host(&self.user)
+        )
+    }
+
+    /// `USER()`: the name the client logged in with, and its host.
+    pub fn client(&self) -> String {
+        format!("{}@{}", elyra_core::users::id_name(&self.user), self.host)
+    }
 }
 
 impl Default for Identity {
@@ -42,7 +61,7 @@ pub const DEFINER: &str = "root@%";
 ///
 /// - `USER()`, `SESSION_USER()`, `SYSTEM_USER()`: `user@client-host`, the
 ///   connection's own, also inside a view or routine;
-/// - `CURRENT_USER()` / `CURRENT_USER`: the account, `user@%`; but inside a
+/// - `CURRENT_USER()` / `CURRENT_USER`: the account, `user@host`; but inside a
 ///   view, procedure or trigger the definer's (`definer`), as in MySQL;
 /// - `CONNECTION_ID()`.
 ///
@@ -56,8 +75,8 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     current_role: &str,
 ) {
     use std::ops::ControlFlow;
-    let user = format!("{}@{}", id.user, id.host);
-    let account = format!("{}@%", id.user);
+    let user = id.client();
+    let account = id.account();
     let current = definer.unwrap_or(&account);
     let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
         // `CURRENT_USER` without parentheses is the same function in MySQL

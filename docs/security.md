@@ -157,11 +157,31 @@ Notes and current limitations:
 - A refused privilege is MySQL's error: 1142 for a table, 1143 for a column,
   1227 for the account statements, 1044 / 1045 for `GRANT` on a database /
   globally, with MySQL's text.
-- The host part of `'user'@'host'` is accepted but ignored for users
-  (accounts are host-independent: any host names them). A role has the host
-  it was created with (`CREATE ROLE 'r'@'localhost'`; `%` by default), and a
-  statement must name it with that host. ElyraSQL holds one account per
-  name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist.
+- Accounts are `'user'@'host'`, as in MySQL: `'u'@'localhost'` and
+  `'u'@'%'` are two accounts, each with its own password, privileges and
+  roles, and a statement names one by its host (`%` when none is given;
+  hosts are lower-cased). An account stored before accounts had hosts is
+  `'u'@'%'`.
+- **Login matching.** A login as `u` uses, of the accounts named `u`, the
+  one with the most specific host that matches the client, as MySQL 8.4
+  orders them: an IPv4 address, then a netmask (`10.0.0.0/255.0.0.0` or
+  `10.0.0.0/8`; the wider later), then a name, then patterns by how late
+  their first `%` or `_` comes (`127.0.0.%` before `127.%`), then `%`, then
+  the empty host. Only that account's password is tried: a wrong one is
+  refused even if a less specific account of the name would take it. The
+  client is `localhost` (and its address) when it connects over the
+  loopback (`127.0.0.0/8`, `::1`), as MySQL resolves it, and only its
+  address otherwise -- ElyraSQL does no DNS lookups, as with MySQL's
+  `skip_name_resolve`, so a name pattern such as `%.example.com` matches
+  no remote client. If the account picked is a role (a locked account in
+  MySQL, 3118) or anonymous, the login is refused with 1045 -- never tried
+  as another account. ElyraSQL creates no anonymous accounts (`CREATE USER
+  ''`); a client sending an empty user name is always refused. An account
+  configured at startup (`--user`, `--auth`) matches any host and is
+  looked up first.
+- An account holds its own privileges only. MySQL also applies database,
+  table and column grants by user name and client host, so its
+  `'u'@'localhost'` reads a table granted to `'u'@'%'`; ElyraSQL does not.
 - Passwords are stored only as `SHA1(SHA1(password))`.
 - A privilege change takes effect on the account's **next statement**, on every
   connection -- replicas included -- for `SELECT`, `INSERT`, `UPDATE`,

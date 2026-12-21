@@ -167,6 +167,13 @@ pub trait AsyncMysqlShim<W: Send> {
         "5.1.10-alpha-msql-proxy".to_string()
     }
 
+    /// The client's host as a refused login (1045) names it, MySQL's
+    /// `'u'@'host'`: `localhost` for a loopback client. `None` names the
+    /// user alone.
+    fn login_host(&self) -> Option<String> {
+        None
+    }
+
     /// Connection id
     fn connect_id(&self) -> u32 {
         u32::from_le_bytes([0x08, 0x00, 0x00, 0x00])
@@ -450,9 +457,10 @@ fn needs_auth_switch(expected: &str, client_plugin: &[u8], no_answer: bool) -> b
 }
 
 /// MySQL's text for a refused login (1045).
-fn access_denied(username: &[u8], with_password: bool) -> String {
+fn access_denied(username: &[u8], host: Option<String>, with_password: bool) -> String {
+    let host = host.map(|h| format!("@'{h}'")).unwrap_or_default();
     format!(
-        "Access denied for user '{}' (using password: {})",
+        "Access denied for user '{}'{host} (using password: {})",
         String::from_utf8_lossy(username),
         if with_password { "YES" } else { "NO" }
     )
@@ -491,7 +499,7 @@ where
             )
             .await?;
         if !authenticated {
-            let msg = access_denied(&change.username, true);
+            let msg = access_denied(&change.username, self.shim.login_host(), true);
             writers::write_err(
                 ErrorKind::ER_ACCESS_DENIED_ERROR,
                 msg.as_bytes(),
@@ -926,7 +934,11 @@ where
                     // MySQL's 1045. It was 1698, MySQL's error for an
                     // account that logs in without a password (`auth_socket`),
                     // which clients do not take for a wrong password.
-                    let err_msg = access_denied(username, !handshake.auth_response.is_empty());
+                    let err_msg = access_denied(
+                        username,
+                        self.shim.login_host(),
+                        !handshake.auth_response.is_empty(),
+                    );
                     writers::write_err(
                         ErrorKind::ER_ACCESS_DENIED_ERROR,
                         err_msg.as_bytes(),

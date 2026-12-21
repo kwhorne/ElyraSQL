@@ -241,19 +241,31 @@ fn configured_auth_plugin() -> &'static str {
 impl ElyraShim {
     /// Record privilege + username on a successful authentication (shared by the
     /// native-password and caching_sha2 paths).
-    fn on_auth_success(&self, username: &[u8]) {
-        *self.privilege.lock().unwrap() = self.auth.privilege(username);
-        let name = String::from_utf8_lossy(username).into_owned();
-        *self.user.lock().unwrap() = name.clone();
+    ///
+    /// `account` is the account the login matched (its id, as
+    /// `elyra_core::users::account_id` builds it, and its own tier): the one
+    /// statements run as, and `CURRENT_USER()`'s.
+    fn on_auth_success(&self, account: (String, elyra_core::Privilege)) {
+        let (id, privilege) = account;
+        *self.privilege.lock().unwrap() = privilege;
+        *self.user.lock().unwrap() = id.clone();
         self.session.set_identity(elyra_engine::Identity {
-            user: name.clone(),
-            host: self
+            user: id.clone(),
+            host: self.client_host().shown(),
+            connection_id: u64::from(self.conn_id),
+        });
+        self.procs.set_user(self.conn_id, id);
+    }
+
+    /// The client as login matching sees it: its address, `localhost` for a
+    /// loopback one (`elyra_core::users::ClientHost`).
+    fn client_host(&self) -> elyra_core::users::ClientHost {
+        elyra_core::users::ClientHost::parse(
+            &self
                 .procs
                 .host(self.conn_id)
                 .unwrap_or_else(|| "localhost".into()),
-            connection_id: u64::from(self.conn_id),
-        });
-        self.procs.set_user(self.conn_id, name);
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -666,9 +678,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         salt: &[u8],
         auth_data: &[u8],
     ) -> bool {
-        let ok = self.auth.verify(username, salt, auth_data);
-        if ok {
-            self.on_auth_success(username);
+        let account = self
+            .auth
+            .verify(username, &self.client_host(), salt, auth_data);
+        let ok = account.is_some();
+        if let Some(account) = account {
+            self.on_auth_success(account);
             self.session.activate_login_roles().await;
         }
         ok
@@ -700,7 +715,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     }
 
     async fn caching_sha2_requires_password(&self, username: &[u8]) -> bool {
-        self.auth.requires_password(username)
+        self.auth.requires_password(username, &self.client_host())
+    }
+
+    fn login_host(&self) -> Option<String> {
+        Some(self.client_host().shown())
     }
 
     fn caching_sha2_open(&self) -> bool {
@@ -708,9 +727,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     }
 
     async fn caching_sha2_verify(&self, username: &[u8], password: &[u8]) -> bool {
-        let ok = self.auth.verify_cleartext(username, password);
-        if ok {
-            self.on_auth_success(username);
+        let account = self
+            .auth
+            .verify_cleartext(username, &self.client_host(), password);
+        let ok = account.is_some();
+        if let Some(account) = account {
+            self.on_auth_success(account);
             self.session.activate_login_roles().await;
         }
         ok

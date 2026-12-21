@@ -231,6 +231,9 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// One connection's live state, shown by `SHOW PROCESSLIST`.
 struct ProcEntry {
+    /// The account's id (`elyra_core::users::account_id`): `'u'@'localhost'`
+    /// and `'u'@'%'` are two accounts, and see each other's sessions no more
+    /// than any other two do. The list shows its name.
     user: String,
     host: String,
     connected_at: Instant,
@@ -313,7 +316,7 @@ impl ProcRegistry {
                     if e.user.is_empty() {
                         "unauthenticated".into()
                     } else {
-                        e.user.clone()
+                        elyra_core::users::id_name(&e.user).to_string()
                     },
                     e.host.clone(),
                     String::new(), // db (single catalog)
@@ -374,7 +377,19 @@ impl AuditLog {
             .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
             .collect();
         let status = if ok { "OK" } else { "ERR" };
-        let user = if user.is_empty() { "-" } else { user };
+        // An account at `%` by its name, as always; one at another host as
+        // `name@host`.
+        let user = if user.is_empty() {
+            "-".to_string()
+        } else if elyra_core::users::id_name(user) == user {
+            user.to_string()
+        } else {
+            format!(
+                "{}@{}",
+                elyra_core::users::id_name(user),
+                elyra_core::users::id_host(user)
+            )
+        };
         if let Ok(mut f) = self.file.lock() {
             let _ = writeln!(f, "{ts}\t{conn_id}\t{user}\t{status}\t{flat}");
         }

@@ -6,6 +6,63 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- Accounts are `'name'@'host'`, as in MySQL. Every existing account reads
+  as `'name'@'%'`, with no file conversion, and logs in from any host as
+  before; a role created by 1.13.35 keeps its host. An account created at
+  another host (`CREATE USER 'u'@'localhost'`) is a separate account, and a
+  login uses the most specific account whose host matches the client.
+  Statements that named a user with a host other than `%`
+  (`GRANT ... TO 'u'@'localhost'`, `DROP USER 'u'@'localhost'`) used to
+  reach `'u'@'%'`; they now name `'u'@'localhost'`, which must exist
+  (1410, 1396, 1141, 1133 otherwise, as in MySQL).
+- A loopback client is `localhost`, as MySQL resolves it: `USER()` and the
+  1142/1143 errors say `u@localhost` where they said `u@127.0.0.1`.
+- A view whose `DEFINER` names a host no account of that name has (as
+  mysqldump writes `` DEFINER=`app`@`localhost` ``) keeps running as
+  `'app'@'%'`, as before.
+- An older version still opens the file. There, an account created at a
+  host other than `%` can neither log in nor be named; accounts at `%` work
+  as before.
+
+### Added
+
+- **Accounts with hosts.** `CREATE USER`, `DROP USER`, `ALTER USER`,
+  `SET PASSWORD`, `GRANT`, `REVOKE`, `SHOW GRANTS`, `CREATE ROLE`,
+  `DROP ROLE`, `SET ROLE`, `SET DEFAULT ROLE`, `CURRENT_USER()`,
+  `mysql.user`, `mysql.role_edges`, `mysql.default_roles`, view definers
+  and the privilege errors name an account by name and host. `'u'@'%'` and
+  `'u'@'localhost'` are two accounts with their own passwords, privileges
+  and roles, and so are two roles of one name. A host is lower-cased, and a
+  missing host is `%`. A login picks the account as MySQL 8.4 does: of the
+  accounts with the user's name, the one with the most specific host that
+  matches the client -- an IPv4 address, then a netmask
+  (`10.0.0.0/255.0.0.0`, `10.0.0.0/8`), then a name, then patterns by how
+  late their first `%` or `_` comes, `%`, and the empty host -- and only its
+  password. The client is `localhost` when it connects over the loopback,
+  and otherwise its address (ElyraSQL resolves no names). `CURRENT_USER()`
+  is `u@localhost` for that account; 1044, 1045 and 3530 name the account,
+  1142 and 1143 the client, as in MySQL. A refused login is
+  `Access denied for user 'u'@'localhost' (using password: YES)`.
+- `ALTER USER IF EXISTS` (note 3162 for an account that does not exist).
+
+### Fixed
+
+- **Security: an empty user name logged in as the server itself.** With an
+  anonymous account stored (`CREATE USER ''`, accepted until now), a client
+  that sent an empty user name and that account's password was let in, and
+  its session ran with no account: it read every table, whatever its
+  grants. ElyraSQL no longer creates anonymous accounts and never logs in
+  as one: when the account MySQL would pick is anonymous, or a role, the
+  login is refused (1045) rather than tried as a less specific account.
+- `ALTER USER u` without `IDENTIFIED BY` (`ALTER USER u ACCOUNT LOCK`) set
+  the empty password when the password policy was off. It is refused
+  (1235).
+- `GRANT ... TO` an account that does not exist is 1410, `REVOKE ... FROM`
+  one 1141, `ALTER USER` 1396 and `SET PASSWORD FOR` 1133, with MySQL's
+  text; they were 1105. 1141 has MySQL's SQLSTATE, 42000.
+
 ## [1.13.36] - 2026-12-21
 
 One wrong join result fixed: a column comparison written with the right

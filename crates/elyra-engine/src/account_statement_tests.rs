@@ -1,8 +1,6 @@
 //! Account statements that name an account twice, name several, or carry
 //! comments: answered as MySQL 8.4.3 answers them. Every expected error,
-//! note and outcome was measured on MySQL 8.4.3 with the same statements,
-//! except where a comment says ElyraSQL differs by design (one account per
-//! name).
+//! note and outcome was measured on MySQL 8.4.3 with the same statements.
 
 use super::{Engine, Privilege, QueryResult, Session};
 
@@ -126,31 +124,33 @@ async fn a_role_named_twice_is_refused_or_noted() {
     );
 }
 
-/// `CREATE ROLE 'r'@'localhost', 'r'@'%'` answered OK and kept only
-/// `'r'@'%'`, so `GRANT 'r'@'localhost' TO u` then said 3523. MySQL creates
-/// both; ElyraSQL holds one account per name, so the second is refused with
-/// the 1396 MySQL gives for an account that exists -- and neither is
-/// created.
+/// `CREATE ROLE 'r'@'localhost', 'r'@'%'` creates two roles, as in MySQL.
+/// ElyraSQL created `'r'@'%'` alone and answered OK, so `GRANT
+/// 'r'@'localhost' TO u` then said 3523; then it held one account per name
+/// and refused the second with 1396.
 #[tokio::test]
-async fn one_name_at_two_hosts_is_refused_not_half_created() {
+async fn one_name_at_two_hosts_is_two_roles() {
     let (e, s) = engine().await;
-    assert_eq!(
-        fails(&e, &s, "CREATE ROLE 'ro_r'@'localhost', 'ro_r'@'%'").await,
-        (1396, "Operation CREATE ROLE failed for 'ro_r'@'%'".into())
-    );
-    assert!(accounts_named(&e, &s, "ro_r").await.is_empty());
-    // One of them alone is created, with its host.
-    ok(&e, &s, "CREATE ROLE 'ro_r'@'localhost'").await;
+    ok(&e, &s, "CREATE ROLE 'ro_r'@'localhost', 'ro_r'@'%'").await;
     assert_eq!(
         rows(
             &e,
             &s,
-            "SELECT user, host FROM mysql.user WHERE user = 'ro_r'"
+            "SELECT user, host FROM mysql.user WHERE user = 'ro_r' ORDER BY host"
         )
         .await,
-        ["ro_r | localhost"]
+        ["ro_r | %", "ro_r | localhost"]
     );
     ok(&e, &s, "GRANT 'ro_r'@'localhost' TO v").await;
+    // Named twice in one statement, it is 1396 and creates none.
+    assert_eq!(
+        fails(&e, &s, "CREATE ROLE 'ro_s'@'localhost', 'ro_s'@'LOCALHOST'").await,
+        (
+            1396,
+            "Operation CREATE ROLE failed for 'ro_s'@'localhost'".into()
+        )
+    );
+    assert!(accounts_named(&e, &s, "ro_s").await.is_empty());
 }
 
 /// MySQL creates every account of `CREATE USER a ..., b ...`, each with its

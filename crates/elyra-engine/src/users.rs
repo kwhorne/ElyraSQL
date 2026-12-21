@@ -7,9 +7,10 @@
 //! under `sys::user::` — the same records the authenticator reads.
 
 use elyra_core::users::{
-    decode_privilege, decode_user, default_role_key, default_role_prefix, encode_privilege,
-    encode_user, password_digest, privilege_from_actions, role_flag_key, role_member_key,
-    role_member_prefix, table_grant_key, table_grant_prefix, user_key, UserRecord, USER_PREFIX,
+    account_id, decode_privilege, decode_user, default_role_key, default_role_prefix,
+    encode_privilege, encode_user, id_name, password_digest, privilege_from_actions, role_flag_key,
+    role_member_key, role_member_prefix, table_grant_key, table_grant_prefix, user_key,
+    valid_account_part, UserRecord, USER_PREFIX,
 };
 use elyra_core::{Error, Privilege, Result, Schema, Value};
 
@@ -22,8 +23,8 @@ use crate::QueryResult;
 /// Read `name` or `'name'@'host'` at `i`: the name, the host (`%` when none
 /// is given, lower-cased as MySQL stores it) and the index after it.
 ///
-/// A user account in ElyraSQL has no host: it matches whatever host names
-/// it. A role has the one it was created with (see [`account_named`]).
+/// A name or host with a character account ids are built with (a NUL or
+/// `\x01`, see [`account_id`]) is none: it could name another account's id.
 pub(crate) fn parse_account(toks: &[Tok], mut i: usize) -> Option<(String, String, usize)> {
     let name = match toks.get(i)? {
         Tok::Word(s) | Tok::Str(s) => s.clone(),
@@ -38,30 +39,113 @@ pub(crate) fn parse_account(toks: &[Tok], mut i: usize) -> Option<(String, Strin
             i += 1;
         }
     }
+    if !valid_account_part(&name) || !valid_account_part(&host) {
+        return None;
+    }
     Some((name, host, i))
 }
 
-/// The host of the role `name`, or `None` if `name` is no role. Read fresh,
-/// for the account statements.
-pub(crate) async fn stored_role_host(sess: &Session, name: &str) -> Result<Option<String>> {
+/// The host in the role marker of `id`, or `None` if `id` is no role. Read
+/// fresh, for the account statements.
+pub(crate) async fn stored_role_host(sess: &Session, id: &str) -> Result<Option<String>> {
     Ok(sess
-        .get(role_flag_key(name))
+        .get(role_flag_key(id))
         .await?
         .map(|v| elyra_core::users::decode_role_host(&v)))
 }
 
-/// Whether `name`@`host` names a stored account. A user matches any host --
-/// ElyraSQL's accounts are host-independent -- and a role only its own:
-/// `'r'@'localhost'` and `'r'@'%'` are different roles in MySQL, and
-/// ElyraSQL holds at most one of them.
-pub(crate) async fn account_named(sess: &Session, name: &str, host: &str) -> Result<bool> {
-    if sess.get(user_key(name)).await?.is_none() {
-        return Ok(false);
+/// The host of the stored account `id`: a role's is in its marker (a role
+/// from 1.13.35 is stored under its bare name with any host), a user's in
+/// its id.
+pub(crate) async fn stored_host(sess: &Session, id: &str) -> Result<String> {
+    Ok(stored_role_host(sess, id)
+        .await?
+        .unwrap_or_else(|| elyra_core::users::id_host(id)))
+}
+
+/// The stored account `name`@`host`: its id, or `None` if there is none.
+/// `'u'@'localhost'` and `'u'@'%'` are two accounts, as in MySQL, and one
+/// never stands in for the other.
+pub(crate) async fn resolve_account(
+    sess: &Session,
+    name: &str,
+    host: &str,
+) -> Result<Option<String>> {
+    let id = account_id(name, host);
+    if sess.get(user_key(&id)).await?.is_some() && stored_host(sess, &id).await? == host {
+        return Ok(Some(id));
     }
-    Ok(match stored_role_host(sess, name).await? {
-        Some(role_host) => role_host == host,
-        None => true,
-    })
+    // A role from 1.13.35, stored under its bare name with its host in its
+    // marker.
+    if host != "%"
+        && sess.get(user_key(name)).await?.is_some()
+        && stored_role_host(sess, name).await?.as_deref() == Some(host)
+    {
+        return Ok(Some(name.to_string()));
+    }
+    Ok(None)
+}
+
+/// `CREATE USER ''@...`: ElyraSQL has no anonymous accounts. MySQL would
+/// create one, and log in any user name it matches as it; ElyraSQL never
+/// logs in as one (the server's `Auth` refuses such a login).
+fn anonymous_refused() -> Error {
+    Error::Query("anonymous accounts (an empty user name) are not supported".into())
+}
+
+/// Whether `name`@`host` can be created: neither that account nor anything
+/// else is stored under its id. `'r'@'%'` cannot be while a role from
+/// 1.13.35 with another host holds the bare name `r`.
+async fn account_free(sess: &Session, name: &str, host: &str) -> Result<bool> {
+    Ok(sess.get(user_key(&account_id(name, host))).await?.is_none()
+        && resolve_account(sess, name, host).await?.is_none())
+}
+
+/// Whom a view's definer, `name@host`, names.
+pub(crate) enum Definer {
+    /// The stored account with this id.
+    Account(String),
+    /// No stored account has the name: `root@%`, or an account configured
+    /// at startup, which read everything.
+    Unstored,
+    /// Accounts of that name are stored, none of them at that host.
+    Missing,
+}
+
+/// The account a view's definer `name@host` names.
+///
+/// Before accounts had hosts, the host was not looked at: `DEFINER =
+/// 'app'@'localhost'` -- as mysqldump writes it -- named the account `app`,
+/// which is now `'app'@'%'`. A view with a definer at a host no account of
+/// that name has keeps running as that account; MySQL would refuse it (1449,
+/// its definer does not exist). A name stored only at other hosts is never
+/// one that reads everything.
+pub(crate) async fn definer_account(sess: &Session, definer: &str) -> Result<Definer> {
+    let (name, host) = definer.rsplit_once('@').unwrap_or((definer, "%"));
+    let host = host.to_lowercase();
+    // A name or host that holds an id's separator could name an id itself.
+    if !valid_account_part(name) || !valid_account_part(&host) {
+        return Ok(Definer::Missing);
+    }
+    if let Some(id) = resolve_account(sess, name, &host).await? {
+        return Ok(Definer::Account(id));
+    }
+    if sess.get(user_key(name)).await?.is_some() {
+        return Ok(Definer::Account(name.to_string()));
+    }
+    let hosts = user_key(&format!("{name}{}", elyra_core::users::HOST_SEPARATOR));
+    if !sess.scan_batch(hosts.clone(), None, 1).await?.is_empty() {
+        return Ok(Definer::Missing);
+    }
+    Ok(Definer::Unstored)
+}
+
+/// An account id as MySQL shows the account: `` `name`@`host` ``.
+pub(crate) async fn quoted_id(sess: &Session, id: &str) -> Result<String> {
+    Ok(quoted_account(
+        elyra_core::users::id_name(id),
+        &stored_host(sess, id).await?,
+    ))
 }
 
 /// The client's host for MySQL's privilege errors (1142, 1143): `USER()`'s
@@ -76,11 +160,12 @@ pub(crate) fn client_host(sess: &Session, user: &str) -> String {
     }
 }
 
-/// MySQL's 1142 for `user`: `privileges` refused on `table`.
+/// MySQL's 1142 for the account `user` (an id): `privileges` refused on
+/// `table`. It names the user and the client's host.
 pub(crate) fn table_denied(sess: &Session, user: &str, privileges: &str, table: &str) -> Error {
     Error::TableAccessDenied(Box::new([
         privileges.into(),
-        user.into(),
+        id_name(user).into(),
         client_host(sess, user),
         table.into(),
     ]))
@@ -121,6 +206,12 @@ async fn account_statement_denied(
 ) -> Result<Error> {
     let word = |i: usize, kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
     let generic = || Error::SpecificAccessDenied("CREATE USER");
+    // 1044 and 1045 name the account, `CURRENT_USER()`'s host (1142 names
+    // the client's).
+    let (caller_name, caller_host) = (
+        id_name(caller).to_string(),
+        stored_host(sess, caller).await?,
+    );
     if word(0, "create") && word(1, "role") {
         return Ok(Error::SpecificAccessDenied("CREATE USER, CREATE ROLE"));
     }
@@ -129,13 +220,13 @@ async fn account_statement_denied(
     }
     if word(0, "set") && word(1, "password") {
         let target = if word(2, "for") {
-            parse_account(toks, 3).map(|(name, _, _)| name)
+            parse_account(toks, 3).map(|(name, host, _)| account_id(&name, &host))
         } else {
             None
         };
         return Ok(match target {
-            Some(name) if name != caller => {
-                Error::DbAccessDenied(caller.into(), "%".into(), "mysql".into())
+            Some(id) if id != caller => {
+                Error::DbAccessDenied(caller_name, caller_host, "mysql".into())
             }
             _ => Error::Query("access denied: SET PASSWORD requires ADMIN privilege".into()),
         });
@@ -160,12 +251,12 @@ async fn account_statement_denied(
         })
         .collect();
     if object == "*" || object == "*.*" {
-        return Ok(Error::AccessDeniedGlobalGrant(caller.into(), "%".into()));
+        return Ok(Error::AccessDeniedGlobalGrant(caller_name, caller_host));
     }
     if let Some(database) = object.strip_suffix(".*") {
         return Ok(Error::DbAccessDenied(
-            caller.into(),
-            "%".into(),
+            caller_name,
+            caller_host,
             database.into(),
         ));
     }
@@ -353,7 +444,7 @@ pub async fn roles_of(sess: &Session, user: &str) -> Result<Vec<String>> {
     })
 }
 
-/// The role names granted (directly) to `user`. A membership in a role that no
+/// The ids of the roles granted (directly) to `user`. A membership in a role that no
 /// longer exists is skipped: before 1.12.10, `DROP ROLE` left its members'
 /// memberships (and its grants) behind, and they kept working.
 pub async fn granted_roles(sess: &Session, user: &str) -> Result<Vec<String>> {
@@ -364,7 +455,8 @@ pub async fn granted_roles(sess: &Session, user: &str) -> Result<Vec<String>> {
         .collect())
 }
 
-/// The roles granted (directly) to `user`, as `(name, host)`, sorted.
+/// The roles granted (directly) to `user`, as `(id, host)`, sorted: the
+/// role's id ([`account_id`]; its name is [`id_name`] of it) and its host.
 pub async fn granted_role_ids(sess: &Session, user: &str) -> Result<Vec<(String, String)>> {
     let prefix = role_member_prefix(user);
     let mut roles = Vec::new();
@@ -384,7 +476,7 @@ pub async fn granted_role_ids(sess: &Session, user: &str) -> Result<Vec<(String,
     Ok(roles)
 }
 
-/// Every key stored under an account's name: the account, its role marker, its
+/// Every key stored under an account's id: the account, its role marker, its
 /// global, table and column grants, the roles granted to it, and its membership
 /// in other accounts as a role. Dropping an account deletes all of them, so
 /// nothing it was granted outlives it and an account created later under the
@@ -592,18 +684,21 @@ pub async fn execute(
             i = j;
             // An existing account -- a role, or a user -- is never overwritten:
             // that used to replace a user's password and make them a role. All
-            // or nothing, as in MySQL: an error writes none of the names.
-            // ElyraSQL holds one account per name, so `'r'@'localhost'` is
-            // refused while `'r'@'%'` exists, which MySQL would allow -- and
-            // so is a name already created by this statement: `CREATE ROLE
-            // r, r` is MySQL's 1396 too, and `'r'@'localhost', 'r'@'%'` used
-            // to answer OK and keep one of them.
-            if queued.contains(&name) || sess.get(user_key(&name)).await?.is_some() {
+            // or nothing, as in MySQL: an error writes none of the names. So
+            // is an account already created by this statement: `CREATE ROLE
+            // r, r` is MySQL's 1396 too. `'r'@'localhost'` and `'r'@'%'` are
+            // two roles.
+            if name.is_empty() {
+                return Err(anonymous_refused());
+            }
+            let id = account_id(&name, &host);
+            if queued.contains(&id) || !account_free(sess, &name, &host).await? {
                 if !if_not_exists {
                     return Err(Error::AccountOperation("CREATE ROLE", name, host));
                 }
                 skipped.push((name, host));
             } else {
+                let name = id;
                 // A role is a principal (empty password) plus a role marker.
                 let rec = UserRecord {
                     digest: password_digest(b""),
@@ -694,13 +789,19 @@ pub async fn execute(
             i = j;
             // All or nothing, as in MySQL: an existing account, or one this
             // statement already names (`CREATE USER u, u`: 1396), writes none.
-            if queued.contains(&name) || sess.get(user_key(&name)).await?.is_some() {
+            // `'u'@'localhost'` and `'u'@'%'` are two accounts.
+            if name.is_empty() {
+                return Err(anonymous_refused());
+            }
+            let id = account_id(&name, &host);
+            if queued.contains(&id) || !account_free(sess, &name, &host).await? {
                 // An existing account is left as it is, password included.
                 if !if_not_exists {
                     return Err(Error::AccountOperation("CREATE USER", name, host));
                 }
                 skipped.push((name, host));
             } else {
+                let name = id;
                 check_password_policy(&password)?;
                 let rec = UserRecord {
                     digest: password_digest(password.as_bytes()),
@@ -782,14 +883,17 @@ async fn drop_accounts(toks: &[Tok], sess: &Session, op: &'static str) -> Result
     while let Some((name, host, j)) = parse_account(toks, i) {
         named = true;
         i = j;
-        if dropped.contains(&name) || !account_named(sess, &name, &host).await? {
-            if !if_exists {
-                return Err(Error::AccountOperation(op, name, host));
+        match resolve_account(sess, &name, &host).await? {
+            Some(id) if !dropped.contains(&id) => {
+                deletes.extend(account_keys(sess, &id).await?);
+                dropped.push(id);
             }
-            skipped.push((name, host));
-        } else {
-            deletes.extend(account_keys(sess, &name).await?);
-            dropped.push(name);
+            _ => {
+                if !if_exists {
+                    return Err(Error::AccountOperation(op, name, host));
+                }
+                skipped.push((name, host));
+            }
         }
         if matches!(toks.get(i), Some(Tok::Sym(','))) {
             i += 1;
@@ -812,11 +916,27 @@ async fn set_password(
     w: &impl Fn(usize) -> String,
 ) -> Result<QueryResult> {
     // Locate the target user and the new password.
-    let (name, host, pw) = if toks[0].is_word("alter") {
-        let (name, host, mut j) = parse_account(toks, 2)
+    let alter = toks[0].is_word("alter");
+    let mut if_exists = false;
+    let (name, host, pw) = if alter {
+        let mut i = 2;
+        if toks.get(i).is_some_and(|t| t.is_word("if"))
+            && toks.get(i + 1).is_some_and(|t| t.is_word("exists"))
+        {
+            if_exists = true;
+            i += 2;
+        }
+        let (name, host, mut j) = parse_account(toks, i)
             .ok_or_else(|| Error::Parse("ALTER USER: expected a user name".into()))?;
         while j < toks.len() && !toks[j].is_word("by") {
             j += 1;
+        }
+        // Without `IDENTIFIED BY` there is no password to set: an `ALTER
+        // USER u ACCOUNT LOCK` used to set the empty one.
+        if j >= toks.len() {
+            return Err(Error::Unsupported(
+                "ALTER USER: only IDENTIFIED BY 'password' is supported".into(),
+            ));
         }
         (name, host, w(j + 1))
     } else {
@@ -847,15 +967,29 @@ async fn set_password(
         (name, host, pw)
     };
 
-    let bytes = match sess.get(user_key(&name)).await? {
-        Some(bytes) if account_named(sess, &name, &host).await? => bytes,
-        _ => return Err(Error::Query(format!("user '{name}' does not exist"))),
+    // An account that does not exist is MySQL's 1396 for ALTER USER, 1133
+    // for SET PASSWORD.
+    // `ALTER USER IF EXISTS` notes it (3162).
+    let Some(id) = resolve_account(sess, &name, &host).await? else {
+        if if_exists {
+            skipped_notes(3162, "does not exist", &[(name, host)]);
+            return Ok(QueryResult::Affected(0));
+        }
+        return Err(if alter {
+            Error::AccountOperation("ALTER USER", name, host)
+        } else {
+            Error::NoMatchingUser
+        });
     };
+    let bytes = sess
+        .get(user_key(&id))
+        .await?
+        .ok_or_else(|| Error::Storage("corrupt user record".into()))?;
     let mut rec =
         decode_user(&bytes).ok_or_else(|| Error::Storage("corrupt user record".into()))?;
     check_password_policy(&pw)?;
     rec.digest = password_digest(pw.as_bytes());
-    sess.commit_write(vec![(user_key(&name), encode_user(&rec))], vec![])
+    sess.commit_write(vec![(user_key(&id), encode_user(&rec))], vec![])
         .await?;
     Ok(QueryResult::Affected(0))
 }
@@ -909,14 +1043,22 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
     // Apply to each grantee.
     let mut applied = 0u64;
     while let Some((name, host, j)) = parse_account(toks, i) {
-        let bytes = match sess.get(user_key(&name)).await? {
-            Some(bytes) if account_named(sess, &name, &host).await? => bytes,
-            _ => {
-                return Err(Error::Query(format!(
-                    "user '{name}' does not exist (CREATE USER first)"
-                )))
+        // An account that does not exist: MySQL's 1410 for GRANT (which
+        // creates none), 1141 for REVOKE.
+        let missing = || {
+            if grant {
+                Error::GrantCreatesUser
+            } else {
+                Error::NoSuchGrant(name.clone(), host.clone())
             }
         };
+        let Some(id) = resolve_account(sess, &name, &host).await? else {
+            return Err(missing());
+        };
+        let Some(bytes) = sess.get(user_key(&id)).await? else {
+            return Err(missing());
+        };
+        let name = id;
         if let (Some(table), false) = (&scoped_table, cols.is_empty()) {
             // Per-column grant: SELECT(col, ...) ON table.
             let mut puts = Vec::new();
@@ -1060,21 +1202,22 @@ async fn role_membership(toks: &[Tok], sess: &Session, grant: bool) -> Result<Qu
         }
     }
     i += 1; // past TO/FROM
+            // Each role's id: it must be a role, with that host.
+    let mut role_ids = Vec::with_capacity(roles.len());
     for (name, host) in &roles {
-        if stored_role_host(sess, name).await?.as_deref() != Some(host.as_str())
-            || sess.get(user_key(name)).await?.is_none()
-        {
-            return Err(Error::UnknownAuthId(name.clone(), host.clone()));
+        match resolve_account(sess, name, host).await? {
+            Some(id) if stored_role_host(sess, &id).await?.is_some() => role_ids.push(id),
+            _ => return Err(Error::UnknownAuthId(name.clone(), host.clone())),
         }
     }
     let mut puts = Vec::new();
     let mut deletes = Vec::new();
     let mut applied = 0u64;
     while let Some((user, host, j)) = parse_account(toks, i) {
-        if !account_named(sess, &user, &host).await? {
+        let Some(user) = resolve_account(sess, &user, &host).await? else {
             return Err(Error::UnknownAuthId(user, host));
-        }
-        for (r, _) in &roles {
+        };
+        for r in &role_ids {
             if grant {
                 puts.push((role_member_key(&user, r), vec![1]));
             } else {
@@ -1113,27 +1256,33 @@ async fn show_grants(
     caller: &str,
     privilege: Privilege,
 ) -> Result<QueryResult> {
-    let mut name = if toks.get(2).map(|t| t.is_word("for")).unwrap_or(false) {
-        if toks.get(3).is_some_and(|t| t.is_word("current_user")) {
-            Some((caller.to_string(), "%".to_string()))
+    // The account asked for: its id, or the name and host of one that does
+    // not exist.
+    let mut name: Option<std::result::Result<String, (String, String)>> =
+        if toks.get(2).map(|t| t.is_word("for")).unwrap_or(false) {
+            if toks.get(3).is_some_and(|t| t.is_word("current_user")) {
+                Some(Ok(caller.to_string()))
+            } else {
+                match parse_account(toks, 3) {
+                    Some((n, h, _)) => Some(resolve_account(sess, &n, &h).await?.ok_or((n, h))),
+                    None => None,
+                }
+            }
         } else {
-            parse_account(toks, 3).map(|(n, h, _)| (n, h))
-        }
-    } else {
-        None
-    };
+            None
+        };
     let privileged = caller.is_empty()
         || privilege >= Privilege::Admin
         || effective_global_privset(sess, caller).await? & elyra_core::users::priv_bits::SELECT
             != 0;
     if !privileged {
         match &name {
-            Some((n, _)) if n != caller => {
+            Some(Ok(id)) if id == caller => {}
+            Some(_) => {
                 return Err(table_denied(sess, caller, "SELECT", "user"));
             }
             // Without FOR, the caller's own, as in MySQL.
-            None => name = Some((caller.to_string(), "%".to_string())),
-            Some(_) => {}
+            None => name = Some(Ok(caller.to_string())),
         }
     }
     let schema = Schema::new(vec![elyra_core::ColumnDef {
@@ -1145,13 +1294,6 @@ async fn show_grants(
         result_metadata: Default::default(),
     }]);
     let mut rows = Vec::new();
-    // An account as MySQL shows it, `user`@`host`: a role with its own host.
-    async fn grantee(sess: &Session, user: &str) -> Result<String> {
-        let host = stored_role_host(sess, user)
-            .await?
-            .unwrap_or_else(|| "%".into());
-        Ok(quoted_account(user, &host))
-    }
     let emit = |rows: &mut Vec<Vec<Value>>, to: &str, flags: u32| {
         let privs = elyra_core::users::privset_to_names(flags);
         rows.push(vec![Value::Text(format!("GRANT {privs} ON *.* TO {to}"))]);
@@ -1167,7 +1309,7 @@ async fn show_grants(
         if !roles.is_empty() {
             let list = roles
                 .iter()
-                .map(|(name, host)| quoted_account(name, host))
+                .map(|(id, host)| quoted_account(id_name(id), host))
                 .collect::<Vec<_>>()
                 .join(",");
             rows.push(vec![Value::Text(format!("GRANT {list} TO {to}"))]);
@@ -1213,14 +1355,19 @@ async fn show_grants(
     }
 
     match name {
-        Some((n, host)) => {
+        Some(Err((n, host))) => return Err(Error::NoSuchGrant(n, host)),
+        Some(Ok(n)) => {
             let bytes = sess.get(user_key(&n)).await?;
-            // A role named with another host than its own is no account.
             let rec = match bytes.as_deref().and_then(decode_user) {
-                Some(rec) if account_named(sess, &n, &host).await? => rec,
-                _ => return Err(Error::NoSuchGrant(n, host)),
+                Some(rec) => rec,
+                None => {
+                    return Err(Error::NoSuchGrant(
+                        id_name(&n).to_string(),
+                        stored_host(sess, &n).await?,
+                    ))
+                }
             };
-            let to = grantee(sess, &n).await?;
+            let to = quoted_id(sess, &n).await?;
             let flags = global_flags(sess, &n, rec.privilege).await?;
             emit(&mut rows, &to, flags);
             emit_table_grants(sess, &n, &to, &mut rows).await?;
@@ -1249,7 +1396,7 @@ async fn show_grants(
                 }
             }
             for (user, p) in &names {
-                let to = grantee(sess, user).await?;
+                let to = quoted_id(sess, user).await?;
                 let flags = global_flags(sess, user, *p).await?;
                 emit(&mut rows, &to, flags);
                 emit_table_grants(sess, user, &to, &mut rows).await?;

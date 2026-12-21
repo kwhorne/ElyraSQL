@@ -856,7 +856,7 @@ async fn session_setup_statements_need_no_privilege() {
     // MySQL's 1142, its text; the host is the client's, as USER() gives it.
     assert!(
         matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
-            && e.message == "CREATE command denied to user 'reader'@'127.0.0.1' for table 'nope'"),
+            && e.message == "CREATE command denied to user 'reader'@'localhost' for table 'nope'"),
         "{denied:?}"
     );
 }
@@ -16818,7 +16818,7 @@ async fn change_user_authenticates_the_new_user() {
     let denied = c.query_drop("INSERT INTO cu VALUES (1)").await.unwrap_err();
     assert!(
         matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
-            && e.message == "INSERT command denied to user 'reader'@'127.0.0.1' for table 'cu'"),
+            && e.message == "INSERT command denied to user 'reader'@'localhost' for table 'cu'"),
         "the reader's privileges apply: {denied:?}"
     );
 

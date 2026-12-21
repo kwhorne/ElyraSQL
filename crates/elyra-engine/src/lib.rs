@@ -7,6 +7,8 @@
 //! under high traffic.
 
 #[cfg(test)]
+mod account_host_tests;
+#[cfg(test)]
 mod account_statement_tests;
 mod aggregate;
 mod aggspill;
@@ -922,7 +924,7 @@ impl Engine {
                     }
                     return Err(Error::ColumnAccessDenied(Box::new([
                         "SELECT".into(),
-                        user.into(),
+                        elyra_core::users::id_name(user).into(),
                         users::client_host(sess, user),
                         r.clone(),
                         t.clone(),
@@ -992,16 +994,13 @@ impl Engine {
         let reader = if security.invoker {
             user.to_string()
         } else {
-            let definer = security
-                .definer
-                .split('@')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            if !users::is_stored_account(sess, &definer).await? {
-                return Ok(());
+            match users::definer_account(sess, &security.definer).await? {
+                users::Definer::Account(id) => id,
+                users::Definer::Unstored => return Ok(()),
+                users::Definer::Missing => {
+                    return Err(Error::ViewRights(format!("{}.{view}", sess.database())))
+                }
             }
-            definer
         };
         let body = Statement::Query(Box::new(exec::parse_query(&sql)?));
         match Box::pin(self.authorize_reads_at(&reader, &body, sess, depth + 1)).await {
@@ -3201,7 +3200,8 @@ impl Engine {
                     if have & need_bits != need_bits {
                         let missing = elyra_core::users::privset_to_names(need_bits & !have);
                         return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{user}'"
+                            "access denied: {missing} command denied to user '{}'",
+                            elyra_core::users::id_name(user)
                         )));
                     }
                 }
