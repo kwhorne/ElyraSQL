@@ -179,6 +179,13 @@ pub struct ResultColumnMetadata {
     /// MySQL computes with and compares against a number by its index (an
     /// ENUM's 1-based position, a SET's bits): `WHERE e = 1`, `e + 0`.
     pub members: Option<Members>,
+    /// An interval over an operand typed as neither a date nor a time, such
+    /// as `DATE_ADD(varchar_col, INTERVAL 1 DAY)` or `ADDDATE(20240131, 1)`:
+    /// MySQL's `Item_date_add_interval` makes it text, a `VARCHAR(29)` it
+    /// describes as a `STRING` with 31 decimals. Only read for a `Text`
+    /// column, whose values may be dates, sent as their text; an interval
+    /// over a date or time keeps that type.
+    pub interval_text: bool,
 }
 
 /// The members of an ENUM or SET column, interned: a column's metadata is
@@ -388,6 +395,7 @@ mod schema_metadata_tests {
                     hybrid: false,
                     declared_int: None,
                     members: None,
+                    interval_text: false,
                 };
                 column
             })

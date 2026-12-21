@@ -692,3 +692,222 @@ async fn a_time_is_on_the_statements_date_in_the_session_zone() {
         );
     }
 }
+
+/// A result column's type, whether it is an interval's text, and its width.
+type Typed = (elyra_core::ColumnType, bool, Option<u32>);
+
+/// The type and metadata of each column of the last result of `sql`, and
+/// its rows as [`rows`] gives them.
+async fn typed(e: &Engine, s: &Session, sql: &str) -> (Vec<Typed>, Vec<String>) {
+    let mut results = e
+        .execute(sql, Privilege::Admin, s)
+        .await
+        .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    let Some(QueryResult::Rows(mut stream)) = results.pop() else {
+        panic!("{sql}: no rows");
+    };
+    let columns = stream
+        .schema
+        .columns
+        .iter()
+        .map(|c| {
+            (
+                c.ty.clone(),
+                c.result_metadata.interval_text,
+                c.result_metadata.character_max_length,
+            )
+        })
+        .collect();
+    let mut out = Vec::new();
+    loop {
+        let batch = stream.next_batch(1024).await.unwrap();
+        if batch.is_empty() {
+            return (columns, out);
+        }
+        out.extend(batch.into_iter().map(|row| {
+            row.iter()
+                .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                .collect::<Vec<_>>()
+                .join(" ")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn an_interval_over_text_is_text() {
+    // MySQL 8.4.3 types an interval over an operand that is neither a date
+    // nor a time -- text, a VARCHAR, a number, NULL, a user variable, MAX()
+    // of a VARCHAR -- as a VARCHAR(29), sent as a STRING, whose text is a
+    // date's or a datetime's as the value and unit make it. Over a DATE,
+    // DATETIME or TIME it keeps that type. It was a DATE or DATETIME here.
+    use elyra_core::ColumnType as T;
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE tx (id INT PRIMARY KEY, v VARCHAR(30), vd VARCHAR(30), n INT, d DATE)",
+        "INSERT INTO tx VALUES (1, '2024-01-31', '2024-01-31 10:00:00', 20240131, '2024-01-31')",
+        "SET @u = '2024-01-31'",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    let text = (T::Text, true, Some(29));
+    let cases: &[(&str, &str, Vec<Typed>)] = &[
+        (
+            "SELECT '2024-01-31' + INTERVAL 1 DAY, '2024-01-31' + INTERVAL 1 HOUR, \
+             INTERVAL 1 MONTH + '2024-01-31', '2024-01-31' + INTERVAL 1.5 SECOND, \
+             20240131 + INTERVAL 1 DAY, NULL + INTERVAL 1 DAY, 'abc' + INTERVAL 1 DAY, \
+             @u - INTERVAL 1 DAY, ('2024-01-31' + INTERVAL 1 DAY) + INTERVAL 1 HOUR",
+            "2024-02-01 2024-01-31 01:00:00 2024-02-29 2024-01-31 00:00:01.500000 2024-02-01 \
+             NULL NULL 2024-01-30 2024-02-01 01:00:00",
+            vec![text.clone(); 9],
+        ),
+        (
+            "SELECT v + INTERVAL 1 DAY, DATE_ADD(vd, INTERVAL 1 HOUR), DATE_SUB(v, INTERVAL 1 \
+             MICROSECOND), ADDDATE(n, 1), SUBDATE(v, INTERVAL '1:1' MINUTE_SECOND), \
+             TIMESTAMPADD(MONTH, 1, v), d + INTERVAL 1 DAY, DATE_ADD(d, INTERVAL 1 HOUR) \
+             FROM tx",
+            "2024-02-01 2024-01-31 11:00:00 2024-01-30 23:59:59.999999 2024-02-01 \
+             2024-01-30 23:58:59 2024-02-29 2024-02-01 2024-01-31 01:00:00",
+            [
+                vec![text.clone(); 6],
+                vec![(T::Date, false, None), (T::DateTime, false, None)],
+            ]
+            .concat(),
+        ),
+        // Grouped: `MAX(v) + INTERVAL 1 DAY` was a DOUBLE, and its date
+        // could not be sent as one; `MAX(d) + ...` is a DATE.
+        (
+            "SELECT MAX(v) + INTERVAL 1 DAY, MAX(d) + INTERVAL 1 DAY, MAX(v + INTERVAL 1 HOUR) \
+             FROM tx",
+            "2024-02-01 2024-02-01 2024-01-31 01:00:00",
+            vec![text.clone(), (T::Date, false, None), text],
+        ),
+        // Through a temporary table, as MySQL groups an unindexed column, it
+        // is a VARCHAR(29): no longer the STRING.
+        (
+            "SELECT v + INTERVAL 1 DAY FROM tx GROUP BY v",
+            "2024-02-01",
+            vec![(T::Text, false, Some(29))],
+        ),
+        (
+            "SELECT DISTINCT v + INTERVAL 1 DAY FROM tx",
+            "2024-02-01",
+            vec![(T::Text, false, Some(29))],
+        ),
+    ];
+    for (sql, want, columns) in cases {
+        let (got_columns, got) = typed(&e, &s, sql).await;
+        assert_eq!(got.join(";"), *want, "{sql}");
+        assert_eq!(&got_columns, columns, "{sql}");
+    }
+    // The value is still the date: in arithmetic it is its number, as in
+    // MySQL (`+ 0` of the text would be 2024).
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT ('2024-01-31' + INTERVAL 1 DAY) + 0, (vd + INTERVAL 1 HOUR) + 0 FROM tx"
+        )
+        .await,
+        "20240201 20240131110000"
+    );
+    // `CREATE TABLE ... AS SELECT` declares it `varchar(29)`, as MySQL does.
+    e.execute(
+        "CREATE TABLE tcx AS SELECT v + INTERVAL 1 DAY AS a, '2024-01-31' + INTERVAL 1 HOUR AS b, \
+         d + INTERVAL 1 DAY AS c, TIME '10:00:00' + INTERVAL '1 1:1:1.5' DAY_MICROSECOND AS t \
+         FROM tx",
+        Privilege::Admin,
+        &s,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        rows(
+            &e,
+            &s,
+            "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_NAME = 'tcx' ORDER BY ORDINAL_POSITION"
+        )
+        .await
+        .unwrap(),
+        ["a varchar(29)", "b varchar(29)", "c date", "t time(6)"]
+    );
+    assert_eq!(
+        one(&e, &s, "SELECT a, b, c, t FROM tcx").await,
+        "2024-02-01 2024-01-31 01:00:00 2024-02-01 35:01:01.500000"
+    );
+}
+
+#[tokio::test]
+async fn a_time_moved_by_day_microsecond_is_a_time() {
+    // MySQL keeps a TIME a TIME for `DAY_MICROSECOND`, which sits among the
+    // time units in its `interval_type`; `DAY_SECOND` and the other `DAY_*`
+    // units make it a DATETIME today. It was a DATETIME today.
+    let (e, s) = engine().await;
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT TIME '10:00:00' + INTERVAL '1 1:1:1.5' DAY_MICROSECOND, \
+             TIME '10:00:00' - INTERVAL '1 1:1:1.5' DAY_MICROSECOND, \
+             DATE_ADD(TIME '10:00:00', INTERVAL '-1 0:0:0.000001' DAY_MICROSECOND)"
+        )
+        .await,
+        "35:01:01.500000 -15:01:01.500000 -14:00:00.000001"
+    );
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT TIME '10:00:00' + INTERVAL '1 1:1:1' DAY_SECOND"
+        )
+        .await,
+        format!("{} 11:01:01", today(1))
+    );
+}
+
+#[tokio::test]
+async fn a_hex_literal_interval_is_its_number() {
+    // `INTERVAL 0x10 DAY` moves 16 days in MySQL, which reads a hex literal
+    // as the number its bytes make (the last eight of them, with warning
+    // 1292); it moved none. A compound unit reads it as its text, as before.
+    let (e, s) = engine().await;
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT DATE '2024-01-31' + INTERVAL 0x10 DAY, ADDDATE(DATE '2024-01-31', 0x10), \
+             TIMESTAMPADD(DAY, 0x10, DATE '2024-01-31'), DATE '2024-01-31' + INTERVAL -0x10 DAY, \
+             DATE '2024-01-31' + INTERVAL X'10' SECOND, '2024-01-31' + INTERVAL 0x10 DAY, \
+             DATE '2024-01-31' + INTERVAL 0xFFFFFFFFFFFFFFFF DAY, \
+             DATE '2024-01-31' + INTERVAL 0x313a32 MINUTE_SECOND"
+        )
+        .await,
+        "2024-02-16 2024-02-16 2024-02-16 2024-01-15 2024-01-31 00:00:16 2024-02-16 \
+         2024-01-30 2024-01-31 00:01:02"
+    );
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT DATE '2024-01-31' + INTERVAL 0x010000000000000000 DAY"
+        )
+        .await,
+        "2024-01-31"
+    );
+    assert_eq!(
+        warnings(&e, &s).await,
+        ["Warning 1292 Truncated incorrect BINARY value: 'x'010000000000000000''"]
+    );
+    // A binary string is read as its text: `CAST(0x10 AS BINARY)` is
+    // `'\x10'`, no number.
+    assert_eq!(
+        one(
+            &e,
+            &s,
+            "SELECT DATE '2024-01-31' + INTERVAL CAST(0x10 AS BINARY) DAY, \
+             DATE '2024-01-31' + INTERVAL CAST('2' AS BINARY) DAY"
+        )
+        .await,
+        "2024-01-31 2024-02-02"
+    );
+}

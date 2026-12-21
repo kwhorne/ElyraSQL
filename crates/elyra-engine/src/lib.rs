@@ -2804,6 +2804,9 @@ impl Engine {
                     };
                     if parameters {
                         selectref::bind_position_parameters(&mut statements, &value_of);
+                        // A parameter an interval moves is typed by its value,
+                        // not as the text literal it is bound as.
+                        temporal::parenthesize_interval_parameters(&mut statements);
                     }
                     let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
                         if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) =

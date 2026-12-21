@@ -162,6 +162,8 @@ fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultCol
         // and the binary protocol dropped the connection mid-result.
         metadata.year &= other.year;
         metadata.zerofill &= other.zerofill;
+        // An interval's text only when every branch's is.
+        metadata.interval_text &= other.interval_text;
         // An INT and a SMALLINT are an INT, as MySQL widens them; with a
         // BIGINT, a BIGINT.
         metadata.declared_int = metadata

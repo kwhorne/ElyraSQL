@@ -6,6 +6,30 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- An interval over an operand that is neither a date nor a time
+  (`'2024-01-31' + INTERVAL 1 DAY`, `DATE_ADD(varchar_col, ...)`,
+  `ADDDATE(20240131, 1)`, `TIMESTAMPADD(MONTH, 1, @v)`, `NULL + INTERVAL 1
+  DAY`) is text, as in MySQL: a `STRING` column 29 characters wide with 31
+  decimals, sent as text over the binary protocol too, and a `varchar(29)` in
+  `CREATE TABLE ... AS SELECT`. It was a DATE or DATETIME, so binary-protocol
+  clients read a date where MySQL sends a string. The text is the same as
+  before, and in arithmetic the value is still its number (`+ 0` is
+  `20240201`), as in MySQL. Over a DATE, DATETIME, TIMESTAMP or TIME column,
+  and over a prepared statement's parameter, the type is unchanged. Such a
+  column (`SELECT DATE_ADD(?, INTERVAL 1 DAY)`) is named as MySQL names it,
+  with `?`; it was named with the bound value.
+- `MAX(v) + INTERVAL 1 DAY` over a VARCHAR was typed DOUBLE, and its date
+  could not be sent as one: the connection was dropped.
+- A hex literal as an interval's amount (`INTERVAL 0x10 DAY`,
+  `ADDDATE(d, 0x10)`, `TIMESTAMPADD(DAY, X'10', d)`) is its number, 16, as in
+  MySQL; it was 0. A binary string amount is read as its text.
+- `TIME + INTERVAL ... DAY_MICROSECOND` is a TIME (`35:01:01.500000`), as in
+  MySQL; it was a DATETIME today.
+- `CREATE TABLE ... AS SELECT` declares a TIME expression with fractional
+  digits as `time(n)`; it was `time`.
+
 ## [1.13.36] - 2026-12-21
 
 One wrong join result fixed: a column comparison written with the right

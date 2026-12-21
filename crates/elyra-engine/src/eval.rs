@@ -36,6 +36,8 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         };
         let value = eval_expr(expr)?;
         let ty = match &value {
+            // `'2024-01-31' + INTERVAL 1 DAY` is text, its date sent as such.
+            _ if crate::predicate::is_interval_text(expr, &|_| None) => ColumnType::Text,
             // `TIMESTAMP('abc')` is a NULL DATETIME.
             // `NULL = 1` is a NULL BIGINT.
             Value::Null if crate::aggregate::is_predicate(expr) => ColumnType::Int,
@@ -52,12 +54,16 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
             collation: elyra_core::Collation::Ci,
             qualifier: Vec::new(),
             // `TIME '10:30:00.25'` is a TIME(2), sent with two digits.
-            result_metadata: elyra_core::ResultColumnMetadata {
-                fractional_digits: crate::predicate::cast_fractional_digits(expr),
-                year: crate::predicate::is_year_expr(expr),
-                hybrid: crate::predicate::is_hybrid_expr(expr),
-                ..Default::default()
-            },
+            result_metadata: crate::predicate::with_interval_text(
+                expr,
+                &|_| None,
+                elyra_core::ResultColumnMetadata {
+                    fractional_digits: crate::predicate::cast_fractional_digits(expr),
+                    year: crate::predicate::is_year_expr(expr),
+                    hybrid: crate::predicate::is_hybrid_expr(expr),
+                    ..Default::default()
+                },
+            ),
         });
         row.push(value);
     }

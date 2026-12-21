@@ -4763,10 +4763,27 @@ async fn selected_declarations(
             }
             None => {
                 let mut declaration = declaration_from_storage_type(&column.ty);
-                if let (ColumnType::DateTime, Some(digits @ 1..)) =
-                    (&column.ty, column.result_metadata.fractional_digits)
-                {
-                    declaration.column_type = format!("datetime({digits})");
+                match (&column.ty, column.result_metadata.fractional_digits) {
+                    (ColumnType::DateTime, Some(digits @ 1..)) => {
+                        declaration.column_type = format!("datetime({digits})");
+                    }
+                    // `t + INTERVAL '1 1:1:1.5' DAY_MICROSECOND` is a TIME(6).
+                    (ColumnType::Time, Some(digits @ 1..)) => {
+                        declaration.column_type = format!("time({digits})");
+                    }
+                    _ => {}
+                }
+                // An interval's text is a `varchar(29)`, as MySQL declares
+                // it: `CREATE TABLE t AS SELECT v + INTERVAL 1 DAY ...`.
+                if column.ty == ColumnType::Text && column.result_metadata.interval_text {
+                    let width = predicate::INTERVAL_TEXT_WIDTH;
+                    declaration = self::declaration(
+                        "varchar",
+                        format!("varchar({width})"),
+                        Some(u64::from(width)),
+                        None,
+                        None,
+                    );
                 }
                 declarations.push(declaration);
                 data_types.push(None);
@@ -10365,6 +10382,11 @@ async fn select_inner(
                     }
                 }
             }
+            // An interval's text de-duplicated is a VARCHAR(29), as MySQL's
+            // temporary table makes it, no longer a STRING.
+            for column in &mut stream.schema.columns {
+                column.result_metadata.interval_text = false;
+            }
             return Ok(QueryResult::Rows(
                 distinct_rows(stream, d_offset, d_limit, distinct_max(), db.cancel_token()).await?,
             ));
@@ -10685,6 +10707,8 @@ async fn select_inner(
             cols.push(ColumnDef {
                 name,
                 ty: match &v {
+                    // `'2024-01-31' + INTERVAL 1 DAY` is text.
+                    _ if predicate::is_interval_text(&e, &|_| None) => ColumnType::Text,
                     // `NULL = 1` is a NULL BIGINT.
                     Value::Null if crate::aggregate::is_predicate(&e) => ColumnType::Int,
                     Value::Null => {
@@ -10695,7 +10719,7 @@ async fn select_inner(
                 nullable: true,
                 collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
-                result_metadata: expression_metadata(&e),
+                result_metadata: expression_metadata(&e, &|_| None),
             });
             vals.push(v);
         }
@@ -13715,11 +13739,16 @@ fn per_row_column<'v>(
             ..source.clone()
         };
     }
-    let ty = values
-        .find(|v| !v.is_null())
-        .map(infer_val)
-        .or_else(|| predicate::time_arith_type(expr, column_of))
-        .unwrap_or(ColumnType::Text);
+    // `v + INTERVAL 1 DAY` over a VARCHAR is text, its dates sent as such.
+    let ty = if predicate::is_interval_text(expr, column_of) {
+        ColumnType::Text
+    } else {
+        values
+            .find(|v| !v.is_null())
+            .map(infer_val)
+            .or_else(|| predicate::time_arith_type(expr, column_of))
+            .unwrap_or(ColumnType::Text)
+    };
     ColumnDef {
         name,
         ty,
@@ -13728,7 +13757,7 @@ fn per_row_column<'v>(
         qualifier: Vec::new(),
         result_metadata: elyra_core::ResultColumnMetadata {
             fractional_digits: predicate::fractional_digits_with(expr, column_of),
-            ..expression_metadata(expr)
+            ..expression_metadata(expr, column_of)
         },
     }
 }
@@ -21084,19 +21113,26 @@ fn project_exprs(
                     schema.columns[idx].collation,
                 ),
                 None => (
-                    out_rows
-                        .iter()
-                        .map(|r| &r[ci])
-                        .find(|v| !v.is_null())
-                        .map(infer_val)
-                        .or_else(|| {
-                            predicate::time_arith_type(e, &|arg| {
-                                direct_column(arg).map(|i| schema.columns[i].clone())
-                            })
+                    // `v + INTERVAL 1 DAY` over a VARCHAR is text.
+                    (predicate::is_interval_text(e, &|arg| {
+                        direct_column(arg).map(|i| schema.columns[i].clone())
+                    }))
+                    .then_some(ColumnType::Text)
+                    .or_else(|| {
+                        out_rows
+                            .iter()
+                            .map(|r| &r[ci])
+                            .find(|v| !v.is_null())
+                            .map(infer_val)
+                    })
+                    .or_else(|| {
+                        predicate::time_arith_type(e, &|arg| {
+                            direct_column(arg).map(|i| schema.columns[i].clone())
                         })
-                        // A predicate over no rows, or only NULLs, is a BIGINT.
-                        .or_else(|| crate::aggregate::is_predicate(e).then_some(ColumnType::Int))
-                        .unwrap_or(ColumnType::Text),
+                    })
+                    // A predicate over no rows, or only NULLs, is a BIGINT.
+                    .or_else(|| crate::aggregate::is_predicate(e).then_some(ColumnType::Int))
+                    .unwrap_or(ColumnType::Text),
                     true,
                     // `x COLLATE utf8mb4_bin AS k` keeps its collation, so
                     // `DISTINCT` and `ORDER BY k` compare it that way.
@@ -21129,7 +21165,9 @@ fn project_exprs(
                     fractional_digits: predicate::fractional_digits_with(e, &|arg| {
                         direct_column(arg).map(|i| schema.columns[i].clone())
                     }),
-                    ..expression_metadata(e)
+                    ..expression_metadata(e, &|arg| {
+                        direct_column(arg).map(|i| schema.columns[i].clone())
+                    })
                 },
                 (None, Proj::Col(_)) => Default::default(),
             },
@@ -21158,14 +21196,22 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
 
 /// Result metadata an expression carries by itself: the fractional-second
 /// digits of `CAST(x AS DATETIME(n))` / `TIME(n)`, which is also what a
-/// `TIMESTAMP '… .25'` literal becomes, and of `ADDTIME()` over constants.
-fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
-    elyra_core::ResultColumnMetadata {
-        fractional_digits: predicate::cast_fractional_digits(expr),
-        year: predicate::is_year_expr(expr),
-        hybrid: predicate::is_hybrid_expr(expr),
-        ..Default::default()
-    }
+/// `TIMESTAMP '… .25'` literal becomes, and of `ADDTIME()` over constants;
+/// and an interval's mark as text (see [`predicate::with_interval_text`]).
+fn expression_metadata(
+    expr: &Expr,
+    column: predicate::ColumnOf<'_>,
+) -> elyra_core::ResultColumnMetadata {
+    predicate::with_interval_text(
+        expr,
+        column,
+        elyra_core::ResultColumnMetadata {
+            fractional_digits: predicate::cast_fractional_digits(expr),
+            year: predicate::is_year_expr(expr),
+            hybrid: predicate::is_hybrid_expr(expr),
+            ..Default::default()
+        },
+    )
 }
 
 fn infer_val(v: &Value) -> ColumnType {
@@ -22383,7 +22429,16 @@ fn window_rows(
                 .unwrap_or_default()
                 .to_owned(),
         );
+        // `v + INTERVAL 1 DAY` over a VARCHAR is text: beside a window, a
+        // VARCHAR(29), as MySQL's temporary table makes it.
+        let interval_text = source.is_none()
+            && matches!(&planned.evaluator, Out::Plain(e) if predicate::is_interval_text(e, &|arg| {
+                direct_column(arg).and_then(|i| schema.columns.get(i).cloned())
+            }));
         let ty = source.map(|column| column.ty.clone()).unwrap_or_else(|| {
+            if interval_text {
+                return ColumnType::Text;
+            }
             out_rows
                 .iter()
                 .map(|row| &row[column_index])
@@ -22405,7 +22460,14 @@ fn window_rows(
                 |column| column.collation,
             ),
             qualifier: Vec::new(),
-            result_metadata: source.map_or_else(Default::default, |column| column.result_metadata),
+            result_metadata: match source {
+                Some(column) => column.result_metadata,
+                None if interval_text => elyra_core::ResultColumnMetadata {
+                    character_max_length: Some(predicate::INTERVAL_TEXT_WIDTH),
+                    ..Default::default()
+                },
+                None => Default::default(),
+            },
         });
     }
     let out_schema = Schema::with_tables(cols, tables);

@@ -598,7 +598,17 @@ fn fraction_width(column: &elyra_core::ColumnDef) -> u32 {
     }
 }
 
+/// An interval's result as text (see
+/// [`elyra_core::ResultColumnMetadata::interval_text`]), which MySQL sends as
+/// a `STRING` with 31 decimals (`NOT_FIXED_DEC`).
+fn is_interval_text(column: &elyra_core::ColumnDef) -> bool {
+    column.result_metadata.interval_text && matches!(column.ty, elyra_core::ColumnType::Text)
+}
+
 fn column_decimals(column: &elyra_core::ColumnDef) -> u8 {
+    if is_interval_text(column) {
+        return 31;
+    }
     match &column.ty {
         elyra_core::ColumnType::Float => 31,
         elyra_core::ColumnType::Decimal(_, scale) => *scale,
@@ -619,6 +629,8 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
             ColumnType::MYSQL_TYPE_YEAR
         } else if let Some(declared) = declared_int(column) {
             declared_int_type(declared)
+        } else if is_interval_text(column) {
+            ColumnType::MYSQL_TYPE_STRING
         } else {
             column_type(&column.ty)
         },
