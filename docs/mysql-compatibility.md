@@ -482,12 +482,20 @@ gaps:
   aggregates or `HAVING` are not checked, as in MySQL. A view is checked
   where it is used (not at `CREATE VIEW`), and only a CTE that is used. The
   checks run on every statement (`INSERT ... SELECT`, `CREATE TABLE ...
-  SELECT`, subqueries of `UPDATE` / `DELETE`, prepared statements). `SET
-  sql_mode` without the mode restores the loose behaviour. Differences: a
+  SELECT`, subqueries of `UPDATE` / `DELETE`). `SET
+  sql_mode` without the mode restores the loose behaviour. A prepared
+  statement (`PREPARE`, `COM_STMT_PREPARE`) is checked when it is prepared,
+  as in MySQL, under the sql_mode of then, with a `?` no constant (`WHERE b
+  = ?` determines no `b`, `GROUP BY ?` groups by no column); it keeps that
+  mode at `EXECUTE` and is checked again, under the mode of the `EXECUTE`,
+  only when a table or view it reads was changed since (MySQL prepares it
+  again then). Differences: a
   `@` variable, `NOW()` and the like are put into the statement as values
   before the check, so `WHERE b = @v` / `WHERE b = NOW()` make `b` constant,
-  where MySQL refuses; a prepared statement is checked at `EXECUTE`, where
-  MySQL refuses it at `PREPARE`; where a
+  where MySQL refuses; MySQL also prepares a statement again when a
+  parameter's type differs from the one it assumed (`GROUP BY ?` prepared
+  without the mode and executed with an integer, after the mode was set, is
+  1055 there), which ElyraSQL does not; where a
   relation's columns cannot be known before the query runs (an
   `information_schema` table) the query is taken.
 - **`NOW()` is frozen per statement.** `NOW()`, `CURRENT_TIMESTAMP`,

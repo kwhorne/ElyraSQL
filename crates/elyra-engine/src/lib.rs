@@ -52,6 +52,8 @@ mod pasted_mark_tests;
 mod plancache;
 mod predicate;
 #[cfg(test)]
+mod prepared_full_group_by_tests;
+#[cfg(test)]
 mod privilege_error_tests;
 mod proc;
 #[cfg(test)]
@@ -85,7 +87,7 @@ mod viewtype;
 mod vindex;
 mod zonemap;
 
-pub use session::{client_table_names, Isolation, Session};
+pub use session::{client_table_names, Isolation, PreparedGroupCheck, Session};
 pub use sort::cleanup_stale_tempfiles;
 
 use crate::dialect::MySqlDialect;
@@ -3219,7 +3221,9 @@ impl Engine {
             }
             // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
             // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
-            if sess.only_full_group_by() {
+            // A prepared statement was checked when it was prepared, under the
+            // mode of then (see `Engine::prepared_group_check`).
+            if !sess.take_group_checked_at_prepare() && sess.only_full_group_by() {
                 Box::pin(fullgroup::check(sess, &stmt)).await?;
             }
             fullgroup::strip_any_value_in(&mut stmt);

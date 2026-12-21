@@ -94,7 +94,56 @@ pub(crate) struct SqlPrepared {
     /// `EXECUTE` checks as MySQL does.
     limits: Vec<usize>,
     plan: Option<PreparedPlan>,
+    group_by: Option<PreparedGroupBy>,
     _permit: StmtPermit,
+}
+
+/// A prepared statement's `ONLY_FULL_GROUP_BY` check, made as MySQL 8.4
+/// makes it: when the statement is prepared (`PREPARE`, `COM_STMT_PREPARE`),
+/// under the sql_mode of then, its `?` markers no constants (`WHERE b = ?`
+/// determines no `b`). An `EXECUTE` checks again only when MySQL prepares the
+/// statement again -- a table or view it reads was changed since -- and then
+/// under the sql_mode of the `EXECUTE`. So a statement prepared without the
+/// mode runs after a `SET sql_mode` that turns it on, and one prepared with
+/// it runs after one that turns it off, as in MySQL.
+pub struct PreparedGroupBy {
+    /// The statement as prepared, its markers `?1`..`?N`.
+    stmt: Box<sqlparser::ast::Statement>,
+    /// `None` for a statement no change can make refused (see
+    /// `fullgroup::check_prepared`): one an `EXECUTE` never checks.
+    under: Option<std::sync::Mutex<PreparedUnder>>,
+}
+
+/// What a prepared statement was last (re)prepared under.
+struct PreparedUnder {
+    full_group_by: bool,
+    /// The catalog as the caches tag it, and the database: while both are
+    /// those of now, no definition `digest` covers can have changed.
+    tag: Option<(crate::catalog::CacheTag, String)>,
+    /// `fullgroup::definitions_digest` of the statement.
+    digest: u64,
+}
+
+impl PreparedUnder {
+    async fn now(sess: &Session, stmt: &sqlparser::ast::Statement) -> PreparedUnder {
+        // Taken before the definitions are read: a change committed while
+        // they are moves the tag on, and the next execution reads again.
+        let tag = (sess.schema_cache_ok() && !sess.has_temp_tables())
+            .then(|| (crate::catalog::cache_tag(), sess.database()));
+        PreparedUnder {
+            full_group_by: sess.only_full_group_by(),
+            tag,
+            digest: crate::fullgroup::definitions_digest(sess, stmt).await,
+        }
+    }
+
+    fn holds(&self, sess: &Session) -> bool {
+        sess.schema_cache_ok()
+            && !sess.has_temp_tables()
+            && self.tag.as_ref().is_some_and(|(tag, database)| {
+                *tag == crate::catalog::cache_tag() && sess.database_is(database)
+            })
+    }
 }
 
 enum Command {
@@ -305,7 +354,16 @@ impl Engine {
                 // As in MySQL, a statement of the same name goes first, even
                 // when the new one then fails to prepare.
                 sess.drop_sql_prepared(&name);
-                let stmt = self.prepare_sql_text(text, sess)?;
+                let mut stmt = self.prepare_sql_text(text, sess)?;
+                stmt.group_by = self
+                    .prepare_group_check(
+                        &params::number_placeholders(&stmt.sql),
+                        stmt.plan.as_ref(),
+                        privilege,
+                        user,
+                        sess,
+                    )
+                    .await?;
                 sess.set_sql_prepared(name, std::sync::Arc::new(stmt));
                 Ok(vec![QueryResult::Affected(0)])
             }
@@ -339,6 +397,13 @@ impl Engine {
                         value => crate::exec::value_sql_literal(&value),
                     })
                     .collect();
+                let _checked = match &stmt.group_by {
+                    Some(group_by) => {
+                        self.prepared_group_check(group_by, privilege, user, sess)
+                            .await?
+                    }
+                    None => None,
+                };
                 if let Some(plan) = &stmt.plan {
                     if let Some(res) = self
                         .execute_plan(plan, &literals, privilege, user, sess)
@@ -358,6 +423,132 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// The `ONLY_FULL_GROUP_BY` check of a statement being prepared, as
+    /// MySQL makes it then (see [`PreparedGroupBy`]): 1055, 1140 or 3065 now,
+    /// under the session's sql_mode. `numbered_sql` is its text with its
+    /// markers numbered, `plan` what [`Engine::prepare_plan`] made of it.
+    ///
+    /// `None` leaves the check to each execution, under the sql_mode of then:
+    /// a statement this does not read (a `CALL`, whose routine's statements
+    /// are checked when they run, as in MySQL), or one the account may not
+    /// read -- its privilege error comes first, at `EXECUTE`, and the 1055
+    /// would name columns it may not see.
+    pub async fn prepare_group_check(
+        &self,
+        numbered_sql: &str,
+        plan: Option<&PreparedPlan>,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Option<PreparedGroupBy>> {
+        use sqlparser::ast::Statement;
+        let mut stmt = match plan {
+            Some(plan) => match plan.frontend.statements.as_slice() {
+                [stmt] => stmt.clone(),
+                _ => return Ok(None),
+            },
+            None => match self.parse_frontend(numbered_sql, sess) {
+                Ok(frontend) if frontend.statements.len() == 1 => {
+                    frontend.statements.into_iter().next().unwrap()
+                }
+                _ => return Ok(None),
+            },
+        };
+        let checked = matches!(
+            stmt,
+            Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update { .. }
+                | Statement::Delete(_)
+        ) || matches!(
+            &stmt,
+            Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
+        );
+        if !checked {
+            return Ok(None);
+        }
+        // As the statement reaches the check when it runs.
+        crate::nestjoin::flatten(&mut stmt);
+        if !self.may_read(&stmt, privilege, user, sess).await {
+            return Ok(None);
+        }
+        let changes = Box::pin(crate::fullgroup::check_prepared(
+            sess,
+            &stmt,
+            sess.only_full_group_by(),
+        ))
+        .await?;
+        let under = if changes {
+            Some(std::sync::Mutex::new(PreparedUnder::now(sess, &stmt).await))
+        } else {
+            None
+        };
+        Ok(Some(PreparedGroupBy {
+            stmt: Box::new(stmt),
+            under,
+        }))
+    }
+
+    /// Whether the account may run `stmt` and read what it reads: what the
+    /// statement's privilege checks would let through.
+    async fn may_read(
+        &self,
+        stmt: &sqlparser::ast::Statement,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> bool {
+        if self.resolve_current_role(user, sess).await.is_err() {
+            return false;
+        }
+        let need = crate::required_privilege(stmt);
+        match self.effective_privilege(privilege, user, stmt, sess).await {
+            Ok(effective) => {
+                crate::require_privilege(effective, crate::PrivilegedAction::Statement(need))
+                    .is_ok()
+                    && (user.is_empty() || self.authorize_reads(user, stmt, sess).await.is_ok())
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Before an execution of a statement [`Engine::prepare_group_check`]
+    /// took: when a table or view it reads was changed since it was last
+    /// prepared, it is prepared again, as MySQL does, and checked under the
+    /// sql_mode of now. The guard runs the execution without the check (it
+    /// was made); hold it until the execution ends. `None`: the execution
+    /// checks, after its privilege checks (the account lost a privilege it
+    /// needs since the statement was prepared).
+    pub async fn prepared_group_check<'s>(
+        &self,
+        prepared: &PreparedGroupBy,
+        privilege: Privilege,
+        user: &str,
+        sess: &'s Session,
+    ) -> Result<Option<crate::PreparedGroupCheck<'s>>> {
+        let Some(under) = &prepared.under else {
+            return Ok(Some(sess.prepared_group_check()));
+        };
+        let unchanged = under.lock().unwrap().holds(sess);
+        if !unchanged {
+            let now = PreparedUnder::now(sess, &prepared.stmt).await;
+            let digest = under.lock().unwrap().digest;
+            if now.digest == digest {
+                // Another table changed: the statement stays as prepared.
+                under.lock().unwrap().tag = now.tag;
+            } else {
+                if !self.may_read(&prepared.stmt, privilege, user, sess).await {
+                    return Ok(None);
+                }
+                if now.full_group_by {
+                    Box::pin(crate::fullgroup::check(sess, &prepared.stmt)).await?;
+                }
+                *under.lock().unwrap() = now;
+            }
+        }
+        Ok(Some(sess.prepared_group_check()))
     }
 
     /// Prepare `text` as `COM_STMT_PREPARE` does, for `PREPARE`.
@@ -425,6 +616,7 @@ impl Engine {
             sql: text,
             params: count,
             plan,
+            group_by: None,
             _permit: permit,
         })
     }

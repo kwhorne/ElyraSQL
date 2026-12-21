@@ -6,6 +6,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- `ONLY_FULL_GROUP_BY` checks a prepared statement when it is prepared, as
+  MySQL 8.4 does: `PREPARE s FROM 'SELECT a, b FROM t GROUP BY a'` and a
+  binary-protocol `COM_STMT_PREPARE` of the same text fail at once with
+  1055 (1140, 3065) and MySQL's text, where the statement used to be
+  prepared and refused only at `EXECUTE`. A `?` is no constant there, as in
+  MySQL: `WHERE b = ?` determines no `b`, and `GROUP BY ?` groups by no
+  column. A statement keeps the sql_mode it was prepared under: prepared
+  without the mode it runs after `SET sql_mode` turns it on (it was refused),
+  and it is checked again, under the mode of that `EXECUTE`, only when a
+  table or view it reads was changed (`ALTER TABLE`, `CREATE INDEX`, `CREATE
+  OR REPLACE VIEW`), when MySQL prepares it again. A `PREPARE` in a stored
+  routine is checked under the routine's mode, and a handler for 1055 catches
+  it. An account that may not read the table still gets its privilege error
+  at `EXECUTE`, and no column name at `PREPARE`.
+
 ## [1.13.36] - 2026-12-21
 
 One wrong join result fixed: a column comparison written with the right

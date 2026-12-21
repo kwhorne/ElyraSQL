@@ -305,6 +305,18 @@ impl Drop for SqlModeGuard<'_> {
     }
 }
 
+/// Ends what [`Session::prepared_group_check`] began, whether or not the
+/// statement reached the check.
+pub struct PreparedGroupCheck<'a> {
+    session: &'a Session,
+}
+
+impl Drop for PreparedGroupCheck<'_> {
+    fn drop(&mut self) {
+        self.session.take_group_checked_at_prepare();
+    }
+}
+
 pub struct Session {
     db: Db,
     txn: Mutex<Option<TxnState>>,
@@ -333,6 +345,10 @@ pub struct Session {
     no_auto_value_on_zero: std::sync::atomic::AtomicBool,
     /// `ONLY_FULL_GROUP_BY` is in the sql_mode: see `crate::fullgroup`.
     only_full_group_by: std::sync::atomic::AtomicBool,
+    /// The statement about to run is a prepared statement's, checked for
+    /// `ONLY_FULL_GROUP_BY` when it was prepared: see
+    /// [`Session::prepared_group_check`].
+    group_checked_at_prepare: std::sync::atomic::AtomicBool,
     group_concat_max_len: std::sync::atomic::AtomicUsize,
     /// `@@cte_max_recursion_depth`: the iterations a recursive CTE may run.
     cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
@@ -522,6 +538,7 @@ impl Session {
                     .split(',')
                     .any(|mode| mode == "ONLY_FULL_GROUP_BY"),
             ),
+            group_checked_at_prepare: std::sync::atomic::AtomicBool::new(false),
             group_concat_max_len: std::sync::atomic::AtomicUsize::new(1024),
             cte_max_recursion_depth: std::sync::atomic::AtomicUsize::new(1000),
             call_depth: std::sync::atomic::AtomicUsize::new(0),
@@ -921,6 +938,24 @@ impl Session {
     pub fn only_full_group_by(&self) -> bool {
         self.only_full_group_by
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Run a prepared statement whose `ONLY_FULL_GROUP_BY` check was made
+    /// when it was prepared, as MySQL makes it, until the guard is dropped:
+    /// the first statement to reach the check (the prepared one) skips it,
+    /// and the statements it runs in turn (a trigger's, a function's) are
+    /// checked as ever.
+    pub fn prepared_group_check(&self) -> PreparedGroupCheck<'_> {
+        self.group_checked_at_prepare
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        PreparedGroupCheck { session: self }
+    }
+
+    /// Whether the statement reaching the `ONLY_FULL_GROUP_BY` check was
+    /// checked when it was prepared; the next one is not.
+    pub(crate) fn take_group_checked_at_prepare(&self) -> bool {
+        self.group_checked_at_prepare
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn no_auto_value_on_zero(&self) -> bool {

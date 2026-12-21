@@ -21435,3 +21435,83 @@ async fn limit_operands_on_both_protocols() {
     let left: Option<i64> = c.query_first("SELECT COUNT(*) FROM lim").await.unwrap();
     assert_eq!(left, Some(3));
 }
+
+/// `ONLY_FULL_GROUP_BY` on the binary protocol, as MySQL 8.4.3 answers it:
+/// `COM_STMT_PREPARE` itself returns the 1055 / 1140 / 3065 (a `?` is no
+/// constant: `WHERE b = ?` determines no `b`). A statement prepared without
+/// the mode runs after it is set, until a table it reads is changed: then it
+/// is prepared again, under the sql_mode of that execution.
+#[tokio::test]
+async fn only_full_group_by_at_prepare() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE fg (a INT, b INT, c INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO fg VALUES (1,2,1),(1,3,2),(2,4,3)")
+        .await
+        .unwrap();
+    let not_grouped = |n: usize, column: &str| {
+        format!(
+            "Expression #{n} of SELECT list is not in GROUP BY clause and contains \
+             nonaggregated column 'elyra.fg.{column}' which is not functionally dependent on \
+             columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
+        )
+    };
+    for (sql, code, message) in [
+        ("SELECT a, b FROM fg GROUP BY a", 1055, not_grouped(2, "b")),
+        (
+            "SELECT SUM(a), b FROM fg",
+            1140,
+            "In aggregated query without GROUP BY, expression #2 of SELECT list contains \
+             nonaggregated column 'elyra.fg.b'; this is incompatible with \
+             sql_mode=only_full_group_by"
+                .to_string(),
+        ),
+        (
+            "SELECT DISTINCT a FROM fg ORDER BY b",
+            3065,
+            "Expression #1 of ORDER BY clause is not in SELECT list, references column \
+             'elyra.fg.b' which is not in SELECT list; this is incompatible with DISTINCT"
+                .to_string(),
+        ),
+        ("SELECT a, b FROM fg GROUP BY ?", 1055, not_grouped(1, "a")),
+        (
+            "SELECT a, b FROM fg WHERE b = ? GROUP BY a",
+            1055,
+            not_grouped(2, "b"),
+        ),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => {
+                assert_eq!((error.code, error.message), (code, message), "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let rows: Vec<(i64, i64)> = c
+        .exec("SELECT a, ? FROM fg GROUP BY a ORDER BY a", (7,))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 7), (2, 7)]);
+
+    c.query_drop("SET sql_mode = ''").await.unwrap();
+    let loose = c.prep("SELECT a, b FROM fg GROUP BY a").await.unwrap();
+    c.query_drop("SET sql_mode = DEFAULT").await.unwrap();
+    for _ in 0..2 {
+        let rows: Vec<(i64, i64)> = c.exec(&loose, ()).await.unwrap();
+        assert_eq!(rows, vec![(1, 2), (2, 4)]);
+    }
+    c.query_drop("ALTER TABLE fg ADD COLUMN z INT")
+        .await
+        .unwrap();
+    match c.exec_drop(&loose, ()).await {
+        Err(mysql_async::Error::Server(error)) => {
+            assert_eq!((error.code, error.message), (1055, not_grouped(2, "b")));
+        }
+        other => panic!("{other:?}"),
+    }
+    c.query_drop("SET sql_mode = ''").await.unwrap();
+    let rows: Vec<(i64, i64)> = c.exec(&loose, ()).await.unwrap();
+    assert_eq!(rows, vec![(1, 2), (2, 4)]);
+}

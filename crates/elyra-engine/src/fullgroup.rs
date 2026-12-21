@@ -46,6 +46,10 @@
 //! might refuse rather than refusing one MySQL runs. A view's query is
 //! checked where the view is used, as MySQL does (not at `CREATE VIEW`), and
 //! so is a CTE that is used.
+//!
+//! A prepared statement is checked when it is prepared, under the sql_mode
+//! of then, a `?` no constant; and again only when MySQL would prepare it
+//! again (see `sqlprepare::PreparedGroupBy`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -86,6 +90,10 @@ pub(crate) async fn check(sess: &Session, stmt: &Statement) -> Result<()> {
     if !catalog.needed {
         return Ok(());
     }
+    walk(sess, stmt, catalog)
+}
+
+fn walk(sess: &Session, stmt: &Statement, catalog: Catalog) -> Result<()> {
     let checker = Checker {
         sess,
         database: sess.database(),
@@ -94,6 +102,70 @@ pub(crate) async fn check(sess: &Session, stmt: &Statement) -> Result<()> {
         views_checked: RefCell::new(HashSet::new()),
     };
     checker.walk(stmt, &Env::default())
+}
+
+/// [`check`] for a statement being prepared, when `enforce` (the mode is
+/// set), and whether a change to a table or view it reads could make it one
+/// the check refuses: it groups, aggregates or has `DISTINCT`, or reads a
+/// view (which may be replaced by one that does). One that does neither
+/// stays as it is whatever is altered.
+pub(crate) async fn check_prepared(
+    sess: &Session,
+    stmt: &Statement,
+    enforce: bool,
+) -> Result<bool> {
+    if stores_queries(stmt) {
+        return Ok(false);
+    }
+    let catalog = Catalog::load(sess, stmt).await;
+    let changes = catalog.needed || !catalog.views.is_empty();
+    if enforce && catalog.needed {
+        walk(sess, stmt, catalog)?;
+    }
+    Ok(changes)
+}
+
+/// A digest of the definitions of every table and view `stmt` reads,
+/// through the views it reads: what a prepared statement was checked
+/// against. MySQL prepares a statement again when one of them changed (an
+/// `ALTER TABLE`, a `CREATE INDEX`, a view replaced), under the sql_mode of
+/// then; a change to another table leaves it as it was.
+pub(crate) async fn definitions_digest(sess: &Session, stmt: &Statement) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut names: Vec<ObjectName> = relation_names(stmt);
+    let mut seen: HashSet<String> = HashSet::new();
+    // In the order the names are met, views before what they read: the
+    // same for the same definitions.
+    while let Some(name) = names.pop() {
+        if name.0.len() == 1 && name.0[0].value.starts_with("__cte_") {
+            continue;
+        }
+        let Ok(key) = crate::exec::stored_table_ident(sess, &name) else {
+            continue;
+        };
+        if !seen.insert(key.clone()) {
+            continue;
+        }
+        key.hash(&mut hasher);
+        if let Ok(Some(sql)) = crate::catalog::load_view(sess, &key).await {
+            (1u8, &sql).hash(&mut hasher);
+            if let Ok(query) = crate::exec::parse_view_query_as_written(sess, &sql) {
+                names.extend(relation_names(&query));
+            }
+            continue;
+        }
+        match crate::catalog::load(sess, &key).await {
+            Ok(def) => (
+                2u8,
+                def.encode().unwrap_or_default(),
+                def.storage_generation,
+            )
+                .hash(&mut hasher),
+            Err(_) => 0u8.hash(&mut hasher),
+        }
+    }
+    hasher.finish()
 }
 
 /// What the check knows of a stored table.
@@ -926,7 +998,11 @@ impl Checker<'_> {
     /// subquery), aggregate, window or function whose value changes.
     fn is_constant(&self, expr: &Expr, scope: &Scope) -> bool {
         visit_own_exprs(expr, &mut |e| {
+            // A `?` is no constant to MySQL when it prepares (`WHERE b = ?`
+            // determines no `b`); a value put in for it is checked only when
+            // the statement is prepared again, still a `?`.
             let varies = self.column_of(e, scope).is_some()
+                || matches!(e, Expr::Value(SqlValue::Placeholder(_)))
                 || self.varying_subquery(e, scope)
                 || is_aggregate(e)
                 || matches!(e, Expr::Function(f) if f.over.is_some())

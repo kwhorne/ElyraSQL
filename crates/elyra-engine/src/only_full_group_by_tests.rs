@@ -568,10 +568,11 @@ async fn every_statement_is_checked() {
         ],
     )
     .await;
-    run(&e, &s, "PREPARE st FROM 'SELECT a, b FROM t GROUP BY a'")
+    // A prepared statement at `PREPARE`, as in MySQL (see
+    // `prepared_full_group_by_tests`).
+    let err = run(&e, &s, "PREPARE st FROM 'SELECT a, b FROM t GROUP BY a'")
         .await
-        .ok();
-    let err = run(&e, &s, "EXECUTE st").await.unwrap_err();
+        .unwrap_err();
     assert_eq!((err.mysql_code(), err.to_string()), (b.code(), b.message()));
 }
 
