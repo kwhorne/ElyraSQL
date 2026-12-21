@@ -32,6 +32,8 @@ mod exec;
 mod ft;
 mod fullgroup;
 #[cfg(test)]
+mod group_alias_tests;
+#[cfg(test)]
 mod group_subquery_tests;
 mod idalloc;
 mod index;

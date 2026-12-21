@@ -187,6 +187,62 @@ All notable changes to ElyraSQL are documented here. The format is based on
   routine is checked under the routine's mode, and a handler for 1055 catches
   it. An account that may not read the table still gets its privilege error
   at `EXECUTE`, and no column name at `PREPARE`.
+- `GROUP BY c`, where `c` is a select-list item's name and a column of two
+  relations of a join (`SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ...
+  GROUP BY c`), failed with 1105 (`ambiguous column`), or 1055 under
+  `ONLY_FULL_GROUP_BY`. It groups by the item, as in MySQL: an aggregate
+  there is 1056, and with no item by the name (or only a column with it
+  behind an alias) it is 1052, `Column 'c' in group statement is
+  ambiguous`. The one column a `USING` or `NATURAL` join makes of two is
+  read the same way, where the join's column used to be taken. Inside an
+  expression of `GROUP BY` or `ORDER BY` (`c + 1`, `SUM(c)`), and inside an
+  aggregate in `HAVING`, such a name is 1052 for the clause instead of
+  1105 (1235 in `HAVING`), unless the expression is a select-list item's
+  (`SELECT t1.c + 1 ... GROUP BY c + 1`), which it then is, as in MySQL. `HAVING c` with two
+  different columns `c` in `GROUP BY` is 1052 where it ran, and with
+  nothing by the name in the select list or `GROUP BY`, two relations
+  having it, 1054 instead of 1052. `GROUP BY (c)` and `ORDER BY (c)` read
+  the name as `GROUP BY c` and `ORDER BY c` do (`SELECT a AS c FROM t
+  ORDER BY (c)` sorted by the column `c`). Where the table's column is
+  taken over an item by its name (`SELECT t2.b AS a ... GROUP BY a`),
+  MySQL's warning 1052 is given, in `group statement` or `having clause`.
+- `HAVING t1.c > 1` of a column `GROUP BY` names that the select list does
+  not have (`SELECT COUNT(*) FROM t1 GROUP BY t1.c HAVING t1.c > 1`) failed
+  with 1054 over a table, a join, a view or a derived table; and `HAVING c`
+  where two relations of a join have `c` and `GROUP BY` names one of them
+  was 1052. Both read that column, as in MySQL.
+- An aggregate in `HAVING` that the select list does not have, over a join
+  (`SELECT t1.c FROM t1 JOIN t2 ... GROUP BY t1.c HAVING MAX(t2.b) > 150`),
+  failed with 1235 (`unknown function: max`) or 1054. It is computed over
+  the group, as over one table.
+- A column in `HAVING`, outside an aggregate, that neither the select list
+  nor `GROUP BY` has is 1054, `Unknown column 't2.c' in 'having clause'`,
+  as in MySQL with `ONLY_FULL_GROUP_BY` or without. `SELECT t1.c, COUNT(*)
+  FROM t1 JOIN t2 ... GROUP BY t1.c HAVING t2.c > 1` returned rows, read
+  from the select list's `t1.c`; others gave the 1054 with another text.
+  `SELECT t1.c AS x FROM t1 HAVING t1.c > 1` reads the item, where it was
+  1054.
+- A name two relations have in the select list, in `WHERE` or in `ON`
+  (`SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 0`) is 1052,
+  `Column 'c' in where clause is ambiguous` (`field list`, `on clause`),
+  as in MySQL, where it was 1105; in the `WHERE` of a multi-table `UPDATE`
+  or `DELETE` too.
+- `ORDER BY t.id` beside `t.*` in a grouped query (`SELECT t.*, COUNT(x.id)
+  AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.id`, a
+  common ORM shape) sorted by another column: the item's place in the
+  select list was taken for its output column, which the `*` shifts. Any
+  `ORDER BY` expression after a `*` is read at its output column now. And
+  `ORDER BY c` or `HAVING c` beside a `*`, where an item that is not a
+  column goes by `c` (`SELECT t.*, COUNT(*) AS c ... ORDER BY c`), reads the
+  item as MySQL does, where it was 1052.
+- A subquery's `HAVING name` that neither its select list nor its `GROUP
+  BY` has reads the query around it, as in MySQL, even where the
+  subquery's FROM has a column by the name; 1054 where no query around has
+  it. `SELECT t.id, (SELECT MAX(v) FROM x GROUP BY t_id HAVING t_id = id)
+  FROM t` read `x.id` (the same value on every row), and `... IN (SELECT
+  t_id FROM x GROUP BY t_id HAVING COUNT(*) > id)` failed with 1054.
+- `SELECT t.status ... GROUP BY t.status WITH ROLLUP HAVING status = 1`
+  failed with 1054: the rolled-up rows lost the item's name.
 
 ## [1.13.36] - 2026-12-21
 
