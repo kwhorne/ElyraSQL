@@ -7360,7 +7360,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     };
     // MySQL's OK info ("Records: 3  Duplicates: 1  Warnings: 0") comes with
     // an INSERT of several rows or from a SELECT; one row's VALUES has none.
-    let records = rows.len() as u64;
+    let mut records = rows.len() as u64;
     let with_info = from_select || records > 1;
 
     // Upsert mode: REPLACE INTO, INSERT IGNORE, ON DUPLICATE KEY UPDATE.
@@ -7645,6 +7645,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         match check_row(&checks, &def, &mut row, None, row_index + 1, lenient) {
             Err(error @ Error::CheckViolated(_)) if ignore => {
                 ignored(&error);
+                // MySQL counts it in neither Records nor Duplicates.
+                records = records.saturating_sub(1);
                 continue;
             }
             other => other?,
@@ -7675,7 +7677,17 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         built = built
             .into_iter()
             .zip(violations)
-            .filter_map(|(row, violation)| violation.is_none().then_some(row))
+            .filter_map(|(row, violation)| match violation {
+                // Left out with MySQL's warning 1452; it went silently.
+                Some(fk) => {
+                    ignored(&Error::ForeignKey(foreign_key_text(
+                        &def,
+                        &def.foreign_keys[fk],
+                    )));
+                    None
+                }
+                None => Some(row),
+            })
             .collect();
     }
     // Fast path (below): a plain INSERT or INSERT IGNORE into a PK table,
@@ -7770,8 +7782,10 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         new_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         aux_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let affected = built.len() as u64;
+        // The rows IGNORE left out before the write are its duplicates, as
+        // the slow path counts them (MySQL's info).
         let info = if with_info {
-            records_info(records, 0)
+            records_info(records, records.saturating_sub(affected))
         } else {
             String::new()
         };

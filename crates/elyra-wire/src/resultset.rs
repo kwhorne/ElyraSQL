@@ -185,7 +185,21 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     /// See [`RowWriter`](struct.RowWriter.html).
     pub async fn start(mut self, columns: &'a [Column]) -> io::Result<RowWriter<'a, W>> {
         self.finalize(true).await?;
-        RowWriter::new(self, Cow::Borrowed(columns)).await
+        RowWriter::new(self, Cow::Borrowed(columns), StatusFlags::empty()).await
+    }
+
+    /// [`start`](struct.QueryResultWriter.html#method.start) with `status`
+    /// in the EOF packet after the column definitions (for a client without
+    /// `CLIENT_DEPRECATE_EOF`): MySQL flags a prepared `CALL`'s OUT
+    /// parameters there, `SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXISTS`,
+    /// and a client reads them as OUT parameters by that flag.
+    pub async fn start_with_metadata_status(
+        mut self,
+        columns: &'a [Column],
+        status: StatusFlags,
+    ) -> io::Result<RowWriter<'a, W>> {
+        self.finalize(true).await?;
+        RowWriter::new(self, Cow::Borrowed(columns), status).await
     }
 
     /// [`start`](struct.QueryResultWriter.html#method.start) with columns the
@@ -194,7 +208,7 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     /// columns only as it runs the statement can loop over several.
     pub async fn start_owned(mut self, columns: Vec<Column>) -> io::Result<RowWriter<'a, W>> {
         self.finalize(true).await?;
-        RowWriter::new(self, Cow::Owned(columns)).await
+        RowWriter::new(self, Cow::Owned(columns), StatusFlags::empty()).await
     }
 
     /// Send an empty resultset response to the client indicating that `rows` rows were affected by
@@ -231,6 +245,20 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
         self.client_capabilities.intersects(
             CapabilityFlags::CLIENT_MULTI_RESULTS | CapabilityFlags::CLIENT_PS_MULTI_RESULTS,
         )
+    }
+
+    /// Whether the client set `CLIENT_MULTI_RESULTS` itself: over the
+    /// binary protocol MySQL sends a `CALL`'s result sets only then.
+    pub fn client_multi_results_flag(&self) -> bool {
+        self.client_capabilities
+            .contains(CapabilityFlags::CLIENT_MULTI_RESULTS)
+    }
+
+    /// Whether the client reads a prepared `CALL`'s OUT parameters as a
+    /// result set of their own (`CLIENT_PS_MULTI_RESULTS`).
+    pub fn client_ps_multi_results(&self) -> bool {
+        self.client_capabilities
+            .contains(CapabilityFlags::CLIENT_PS_MULTI_RESULTS)
     }
 
     /// Whether the client asked to send several statements in one text
@@ -287,6 +315,7 @@ where
     async fn new(
         result: QueryResultWriter<'a, W>,
         columns: Cow<'a, [Column]>,
+        metadata_status: StatusFlags,
     ) -> io::Result<RowWriter<'a, W>> {
         let bitmap_len = (columns.len() + 7 + 2) / 8;
         let client_capabilities = result.client_capabilities;
@@ -301,17 +330,18 @@ where
 
             finished: false,
         };
-        rw.start().await?;
+        rw.start(metadata_status).await?;
         Ok(rw)
     }
 
     #[inline]
-    async fn start(&mut self) -> io::Result<()> {
+    async fn start(&mut self, metadata_status: StatusFlags) -> io::Result<()> {
         if !self.columns.is_empty() {
             writers::column_definitions(
                 &*self.columns,
                 self.result.as_mut().unwrap().writer,
                 self.client_capabilities,
+                metadata_status,
             )
             .await?;
         }

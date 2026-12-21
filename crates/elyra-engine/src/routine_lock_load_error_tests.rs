@@ -1069,6 +1069,10 @@ async fn case_expressions_in_a_procedure_are_expressions() {
          IF x > 0 THEN SELECT CASE x WHEN 1 THEN 'one' ELSE CASE WHEN x > 5 THEN 'big' END END; \
          ELSE SELECT 'none'; END IF; END",
         "CREATE PROCEDURE cs(IN x INT) BEGIN CASE x WHEN 1 THEN SELECT 'one'; ELSE SELECT 'other'; END CASE; END",
+        "CREATE PROCEDURE caseexpr2(IN x INT) BEGIN \
+         IF CASE WHEN x > 0 THEN 1 ELSE 0 END = 1 THEN SELECT 'pos'; \
+         ELSEIF CASE x WHEN 0 THEN 1 END = 1 THEN SELECT 'zero'; ELSE SELECT 'neg'; END IF; \
+         WHILE CASE WHEN x < 3 THEN 1 ELSE 0 END DO SET x = x + 1; END WHILE; SELECT x; END",
     ] {
         ok(&e, &s, sql).await;
     }
@@ -1078,8 +1082,150 @@ async fn case_expressions_in_a_procedure_are_expressions() {
     assert_eq!(ok(&e, &s, "CALL c8(1)").await, ["one"]);
     assert_eq!(ok(&e, &s, "CALL c8(7)").await, ["big"]);
     assert_eq!(ok(&e, &s, "CALL c8(0)").await, ["none"]);
+    assert_eq!(ok(&e, &s, "CALL caseexpr2(1)").await, ["pos", "3"]);
+    assert_eq!(ok(&e, &s, "CALL caseexpr2(0)").await, ["zero", "3"]);
+    assert_eq!(ok(&e, &s, "CALL caseexpr2(-1)").await, ["neg", "3"]);
     assert_eq!(
         run(&e, &s, "CALL cs(1)").await.unwrap_err().mysql_code(),
         1235
     );
+}
+
+/// A handler's action sees the variables of the scope it was declared in:
+/// a SET of `done` by an outer block's handler, raised in an inner block
+/// that declares its own `done`, sets the outer one, as in MySQL (inner 0,
+/// outer 1). It set the inner one, and the block's end put the outer one
+/// back, losing it (inner 1, outer 0).
+#[tokio::test]
+async fn a_handler_sets_the_variables_of_its_own_scope() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+        "CREATE PROCEDURE sh() BEGIN \
+           DECLARE done INT DEFAULT 0; \
+           DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET done = 1; \
+           BEGIN \
+             DECLARE done INT DEFAULT 0; \
+             INSERT INTO t VALUES (1); \
+             SELECT 'inner', done; \
+           END; \
+           SELECT 'outer', done; \
+         END",
+        "CREATE PROCEDURE sh2() BEGIN \
+           DECLARE x INT DEFAULT 1; \
+           DECLARE n INT DEFAULT 0; \
+           DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET x = x + 10, n = n + 1; \
+           BEGIN \
+             DECLARE x INT DEFAULT 5; \
+             BEGIN \
+               DECLARE y INT DEFAULT 7; \
+               INSERT INTO t VALUES (1); \
+               SELECT 'deep', x, y; \
+             END; \
+             INSERT INTO t VALUES (1); \
+             SELECT 'inner', x; \
+           END; \
+           SELECT 'outer', x, n; \
+         END",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    assert_eq!(ok(&e, &s, "CALL sh()").await, ["inner 0", "outer 1"]);
+    assert_eq!(
+        ok(&e, &s, "CALL sh2()").await,
+        ["deep 5 7", "inner 5", "outer 21 2"]
+    );
+}
+
+/// `CREATE TRIGGER IF NOT EXISTS` of a trigger that exists keeps it, with
+/// note 4099; without IF NOT EXISTS it is 1359. Both replaced the trigger.
+/// `DROP TRIGGER` of a missing one is 1360 (it was 1105), and with IF
+/// EXISTS note 1360 (it was nothing).
+#[tokio::test]
+async fn create_trigger_of_an_existing_name() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE s (i INT)",
+        "CREATE TABLE d (i INT, w VARCHAR(10))",
+        "CREATE TRIGGER IF NOT EXISTS tg AFTER INSERT ON s FOR EACH ROW INSERT INTO d VALUES (NEW.i, 'first')",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    assert!(warnings(&e, &s).await.is_empty());
+    ok(
+        &e,
+        &s,
+        "CREATE TRIGGER IF NOT EXISTS tg AFTER INSERT ON s FOR EACH ROW INSERT INTO d VALUES (NEW.i, 'second')",
+    )
+    .await;
+    assert_eq!(
+        warnings(&e, &s).await,
+        ["4099 Trigger 'tg' already exists on the table 'elyra'.'s'."]
+    );
+    fails(
+        &e,
+        &s,
+        &[
+            (
+                "CREATE TRIGGER tg AFTER INSERT ON s FOR EACH ROW INSERT INTO d VALUES (NEW.i, 'third')",
+                1359,
+                b"HY000",
+                "Trigger already exists",
+            ),
+            ("DROP TRIGGER nosuch", 1360, b"HY000", "Trigger does not exist"),
+        ],
+    )
+    .await;
+    ok(&e, &s, "INSERT INTO s VALUES (1)").await;
+    assert_eq!(ok(&e, &s, "SELECT * FROM d").await, ["1 first"]);
+    ok(&e, &s, "DROP TRIGGER IF EXISTS nosuch").await;
+    assert_eq!(warnings(&e, &s).await, ["1360 Trigger does not exist"]);
+}
+
+/// `INSERT IGNORE`'s info and warnings for a row it leaves out for a
+/// foreign key (a duplicate, warning 1452) or a CHECK (neither a record nor
+/// a duplicate), as MySQL counts them. The bulk path counted no duplicates,
+/// and the foreign key's row went without a warning.
+#[tokio::test]
+async fn insert_ignore_counts_the_rows_it_leaves_out() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "INSERT INTO p VALUES (1), (2)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p(id))",
+        "CREATE TABLE ck (id INT PRIMARY KEY, i INT CHECK (i > 0))",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    let info = |results: Vec<QueryResult>| match &results[0] {
+        QueryResult::Insert { info, .. } => info.clone(),
+        _ => panic!("an INSERT's result"),
+    };
+    let results = e
+        .execute(
+            "INSERT IGNORE INTO c VALUES (1, 1), (2, 99), (3, 2)",
+            Privilege::Admin,
+            &s,
+        )
+        .await
+        .unwrap();
+    assert_eq!(info(results), "Records: 3  Duplicates: 1  Warnings: 1");
+    let warned = warnings(&e, &s).await;
+    assert_eq!(warned.len(), 1);
+    assert!(
+        warned[0].starts_with("1452 Cannot add or update a child row"),
+        "{warned:?}"
+    );
+    let results = e
+        .execute(
+            "INSERT IGNORE INTO ck VALUES (1, 1), (2, -1), (3, 3)",
+            Privilege::Admin,
+            &s,
+        )
+        .await
+        .unwrap();
+    assert_eq!(info(results), "Records: 2  Duplicates: 0  Warnings: 1");
+    assert_eq!(ok(&e, &s, "SELECT id FROM c").await, ["1", "3"]);
+    assert_eq!(ok(&e, &s, "SELECT id FROM ck").await, ["1", "3"]);
 }

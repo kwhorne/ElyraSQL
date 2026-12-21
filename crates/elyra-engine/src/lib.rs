@@ -806,6 +806,22 @@ impl Engine {
             .unwrap_or(ctx.handlers.len());
         let inactive = ctx.handlers.split_off(first_inactive);
         let running_depth = std::mem::replace(&mut ctx.depth, depth);
+        // The action sees the variables of the handler's scope: a variable
+        // a block inside it declares is out of sight, and the one it hides
+        // is back, innermost first.
+        let first_inner = ctx
+            .shadowed
+            .iter()
+            .position(|v| v.depth > depth)
+            .unwrap_or(ctx.shadowed.len());
+        let mut inner_values = Vec::new();
+        for v in ctx.shadowed[first_inner..].iter().rev() {
+            let inner = match &v.hidden {
+                Some(outer) => env.insert(v.name.clone(), outer.clone()),
+                None => env.remove(&v.name),
+            };
+            inner_values.push(inner);
+        }
         let ran = Box::pin(self.run_proc(
             std::slice::from_ref(&action),
             env,
@@ -815,6 +831,18 @@ impl Engine {
             sess,
         ))
         .await;
+        // What the action set, the hidden variables keep; the inner ones are
+        // back in sight.
+        for (v, inner) in ctx.shadowed[first_inner..]
+            .iter_mut()
+            .zip(inner_values.into_iter().rev())
+        {
+            v.hidden = env.get(&v.name).cloned();
+            match inner {
+                Some(value) => env.insert(v.name.clone(), value),
+                None => env.remove(&v.name),
+            };
+        }
         ctx.depth = running_depth;
         ctx.handlers.truncate(first_inactive);
         ctx.handlers.extend(inactive);
@@ -843,7 +871,7 @@ impl Engine {
     ) -> Result<proc::Flow> {
         use proc::{Flow, ProcStmt};
         // What the block's declarations hide, to put back at its end.
-        let mut variables: Vec<(String, Option<Value>)> = Vec::new();
+        let shadowed = ctx.shadowed.len();
         let mut conditions: Vec<(String, Option<proc::Cond>)> = Vec::new();
         let mut cursors: Vec<(String, Option<String>)> = Vec::new();
         for stmt in body {
@@ -851,7 +879,11 @@ impl Engine {
                 ProcStmt::Declare { name, .. } => {
                     let key = name.to_ascii_lowercase();
                     let hidden = env.get(&key).cloned();
-                    variables.push((key, hidden));
+                    ctx.shadowed.push(proc::Shadowed {
+                        depth: ctx.depth + 1,
+                        name: key,
+                        hidden,
+                    });
                 }
                 ProcStmt::DeclareCondition { name, .. } => {
                     let key = name.to_ascii_lowercase();
@@ -872,10 +904,10 @@ impl Engine {
         let ran = Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await;
         ctx.depth -= 1;
         ctx.handlers.truncate(handlers);
-        for (key, hidden) in variables.into_iter().rev() {
-            match hidden {
-                Some(v) => env.insert(key, v),
-                None => env.remove(&key),
+        for v in ctx.shadowed.drain(shadowed..).rev() {
+            match v.hidden {
+                Some(value) => env.insert(v.name, value),
+                None => env.remove(&v.name),
             };
         }
         for (key, hidden) in conditions.into_iter().rev() {
@@ -2480,6 +2512,25 @@ impl Engine {
                 ));
             }
             let _guard = self.lock_trigger_table(sess, &t.table).await?;
+            // A trigger of that name: MySQL's 1359, or with IF NOT EXISTS
+            // note 4099, the trigger kept. It was replaced, and IF NOT
+            // EXISTS read as the trigger's name.
+            if !head.starts_with("create or replace") {
+                if let Some(existing) = catalog::find_trigger(sess, &t.name).await? {
+                    if !mysql_if_not_exists(trimmed, "trigger") {
+                        return Err(Error::Raised(1359, "Trigger already exists".into()));
+                    }
+                    let (database, table) = (sess.database(), existing.table);
+                    let name = t.name.clone();
+                    diag::note(4099, || {
+                        format!(
+                            "Trigger '{name}' already exists on the table '{database}'.'{}'.",
+                            session::temp_table_client_name(&table)
+                        )
+                    });
+                    return Ok(vec![QueryResult::empty_ok()]);
+                }
+            }
             sess.commit_write(
                 vec![
                     (
@@ -2513,11 +2564,12 @@ impl Engine {
                     )
                     .await?;
                 }
-                None => {
-                    if !trimmed.to_ascii_lowercase().contains("if exists") {
-                        return Err(Error::Query(format!("trigger does not exist: {name}")));
-                    }
+                // MySQL's 1360, or with IF EXISTS its note; it was 1105 and
+                // nothing.
+                None if mysql_if_exists(trimmed, "trigger") => {
+                    diag::note(1360, || "Trigger does not exist".to_string());
                 }
+                None => return Err(Error::TriggerMissing),
             }
             return Ok(vec![QueryResult::empty_ok()]);
         }
@@ -7932,6 +7984,30 @@ fn strip_update_histogram(sql: &str) -> Option<String> {
     })?;
     let rest = sql[at + "update".len()..].trim_start();
     crate::sqllex::keyword_at(rest, 0, "histogram").then(|| sql[..at].trim_end().to_string())
+}
+
+/// Whether `IF NOT EXISTS` follows `keyword` in a DDL statement.
+fn mysql_if_not_exists(sql: &str, keyword: &str) -> bool {
+    mysql_ddl_tokens(sql).is_some_and(|tokens| {
+        (0..tokens.len())
+            .find(|&at| mysql_keyword(&tokens, at, keyword))
+            .is_some_and(|at| {
+                mysql_keyword(&tokens, at + 1, "if")
+                    && mysql_keyword(&tokens, at + 2, "not")
+                    && mysql_keyword(&tokens, at + 3, "exists")
+            })
+    })
+}
+
+/// Whether `IF EXISTS` follows `keyword` in a DDL statement.
+fn mysql_if_exists(sql: &str, keyword: &str) -> bool {
+    mysql_ddl_tokens(sql).is_some_and(|tokens| {
+        (0..tokens.len())
+            .find(|&at| mysql_keyword(&tokens, at, keyword))
+            .is_some_and(|at| {
+                mysql_keyword(&tokens, at + 1, "if") && mysql_keyword(&tokens, at + 2, "exists")
+            })
+    })
 }
 
 fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::ObjectName> {

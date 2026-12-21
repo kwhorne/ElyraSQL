@@ -21514,3 +21514,87 @@ async fn prepared_call_returns_out_parameters_over_the_binary_protocol() {
     let hidden: Option<Option<i64>> = c.query_first("SELECT @__elyra_ps_out_1").await.unwrap();
     assert_eq!(hidden, Some(None));
 }
+
+/// A prepared `CALL` with OUT parameters, for a client that did not set
+/// `CLIENT_PS_MULTI_RESULTS` (Connector/Python's pure driver sets only
+/// `CLIENT_MULTI_RESULTS`): the procedure's rows and the final OK, no OUT
+/// parameters, and the connection goes on. The OUT parameters' result set
+/// used to be sent to any client, and broke such a one. Without
+/// `CLIENT_MULTI_RESULTS` the rows are 1312; with both flags the OUT
+/// parameters follow, flagged `SERVER_PS_OUT_PARAMS` in the EOF after their
+/// column definitions. Packets as MySQL 8.4.3 sends them.
+#[tokio::test]
+async fn prepared_call_out_parameters_need_client_ps_multi_results() {
+    const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+    const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE PROCEDURE pio(INOUT x VARCHAR(10), OUT y DECIMAL(5,2)) \
+         BEGIN SELECT 'rs' AS r; SET x = CONCAT(x, '!'); SET y = 1.5; END",
+    )
+    .await
+    .unwrap();
+    drop(c);
+
+    let status = |eof: &[u8]| {
+        assert_eq!(eof[0], 0xfe, "an EOF packet: {eof:?}");
+        u16::from_le_bytes([eof[3], eof[4]])
+    };
+    let ok_status = |ok: &[u8]| {
+        assert_eq!(ok[0], 0x00, "an OK packet: {ok:?}");
+        u16::from_le_bytes([ok[3], ok[4]])
+    };
+    for flags in [
+        CLIENT_MULTI_RESULTS,
+        CLIENT_PS_MULTI_RESULTS,
+        CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS,
+    ] {
+        let mut c = RawConn::connect_with(srv.port, flags).await;
+        c.command(0x02, b"elyra").await;
+        let ok = c.reply(0x16, b"CALL pio(?, ?)").await;
+        assert_eq!(ok[0], 0x00, "prepare: {ok:?}");
+        let id = [ok[1], ok[2], ok[3], ok[4]];
+        assert_eq!(u16::from_le_bytes([ok[7], ok[8]]), 2);
+        for _ in 0..3 {
+            c.read_packet().await; // two parameters and their EOF
+        }
+        // 'ab' and NULL: a null bitmap with the second bit, new types bound.
+        let mut execute = id.to_vec();
+        execute.extend_from_slice(&[0, 1, 0, 0, 0, 0b10, 1, 0xfd, 0, 0x06, 0, 2, b'a', b'b']);
+        let first = c.reply(0x17, &execute).await;
+        if flags == CLIENT_PS_MULTI_RESULTS {
+            assert_eq!(
+                raw_error(&first),
+                (
+                    1312,
+                    "PROCEDURE elyra.pio can't return a result set in the given context"
+                        .to_string()
+                )
+            );
+        } else {
+            assert_eq!(first, [1], "{flags:#x}");
+            c.read_packet().await; // the column
+            c.read_packet().await; // EOF
+            assert_eq!(c.read_packet().await, [0, 0, 2, b'r', b's']);
+            assert_ne!(status(&c.read_packet().await) & 0x0008, 0);
+            if flags & CLIENT_PS_MULTI_RESULTS != 0 {
+                assert_eq!(c.read_packet().await, [2], "{flags:#x}");
+                c.read_packet().await; // x
+                c.read_packet().await; // y
+                                       // SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXISTS
+                assert_eq!(status(&c.read_packet().await) & 0x1008, 0x1008);
+                let row = c.read_packet().await;
+                assert_eq!(&row[..6], [0, 0, 3, b'a', b'b', b'!']);
+                assert_eq!(status(&c.read_packet().await) & 0x0008, 0x0008);
+            }
+            assert_eq!(ok_status(&c.read_packet().await) & 0x0008, 0, "{flags:#x}");
+        }
+        // The connection goes on.
+        assert_eq!(c.reply(0x03, b"SELECT 42").await, [1], "{flags:#x}");
+        c.read_packet().await;
+        c.read_packet().await;
+        assert_eq!(c.read_packet().await, [2, b'4', b'2']);
+        assert_eq!(c.read_packet().await[0], 0xfe);
+    }
+}

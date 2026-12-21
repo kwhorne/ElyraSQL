@@ -149,6 +149,20 @@ pub struct ProcCtx {
     /// Rows affected by the last statement the body ran (0 for a `SELECT`):
     /// what MySQL reports in the `CALL`'s final OK.
     pub last_affected: u64,
+    /// The variables the running blocks' declarations hide, innermost
+    /// last: put back at a block's end, and while a handler of an outer
+    /// block runs, so that its action sees the variables of its own scope.
+    pub shadowed: Vec<Shadowed>,
+}
+
+/// A variable a block's `DECLARE` hides (see [`ProcCtx::shadowed`]).
+pub struct Shadowed {
+    /// The depth of the block that declares it.
+    pub depth: usize,
+    /// Its name, lowercased.
+    pub name: String,
+    /// The value of the variable it hides, or `None` when it hides none.
+    pub hidden: Option<elyra_core::Value>,
 }
 
 /// A parsed procedural statement.
@@ -303,6 +317,26 @@ fn kw_at(s: &str, kw: &str) -> bool {
 }
 
 /// Classify an inline statement (after THEN/ELSE/DO/LOOP) into a ProcStmt.
+/// The assignments of `SET a = 1, b = a + 1` (after `SET `), each its own
+/// statement, run in turn as in MySQL; `None` when one has no `=`. Only the
+/// first used to be made, with the rest read into its value.
+fn set_assignments(rest: &str) -> Option<Vec<ProcStmt>> {
+    crate::sqllex::split_top_level(rest, ',')
+        .iter()
+        .map(|assignment| {
+            let eq = assignment.find('=')?;
+            Some(ProcStmt::Set {
+                name: assignment[..eq]
+                    .trim()
+                    .trim_end_matches(':')
+                    .trim()
+                    .to_string(),
+                expr: assignment[eq + 1..].trim().to_string(),
+            })
+        })
+        .collect()
+}
+
 fn inline_stmt(s: &str) -> ProcStmt {
     let low = s.to_ascii_lowercase();
     if low.starts_with("leave ") {
@@ -310,14 +344,14 @@ fn inline_stmt(s: &str) -> ProcStmt {
     } else if low.starts_with("iterate ") {
         ProcStmt::Iterate(s[8..].trim().to_string())
     } else if low.starts_with("set ") {
-        let rest = &s[4..];
-        if let Some(eq) = rest.find('=') {
-            ProcStmt::Set {
-                name: rest[..eq].trim().to_string(),
-                expr: rest[eq + 1..].trim().to_string(),
-            }
-        } else {
-            ProcStmt::Sql(s.to_string())
+        match set_assignments(&s[4..]) {
+            Some(mut sets) if sets.len() == 1 => sets.remove(0),
+            // Several assignments, run in turn.
+            Some(sets) => ProcStmt::Block {
+                label: None,
+                body: sets,
+            },
+            None => ProcStmt::Sql(s.to_string()),
         }
     } else {
         ProcStmt::Sql(s.to_string())
@@ -815,14 +849,9 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
             }
             *i += 1;
         } else if kw_at(&part, "set ") {
-            let rest = &part[4..];
-            let eq = rest
-                .find('=')
-                .ok_or_else(|| Error::Parse("SET needs '='".into()))?;
-            out.push(ProcStmt::Set {
-                name: rest[..eq].trim().to_string(),
-                expr: rest[eq + 1..].trim().to_string(),
-            });
+            out.extend(
+                set_assignments(&part[4..]).ok_or_else(|| Error::Parse("SET needs '='".into()))?,
+            );
             *i += 1;
         } else if kw_at(&part, "if ") {
             out.push(parse_if(parts, i)?);
@@ -838,8 +867,10 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
 fn split_header(part: &str, kw: &str, sep: &str) -> Result<(String, Option<String>)> {
     let after = part[kw.len()..].to_string();
     let low = after.to_ascii_lowercase();
+    // The last: the header ends its part (see `normalize`), and a CASE
+    // expression in the condition has a THEN of its own.
     let sp = low
-        .find(sep)
+        .rfind(sep)
         .ok_or_else(|| Error::Parse(format!("expected {} in {}", sep.to_uppercase(), kw.trim())))?;
     let cond = after[..sp].trim().to_string();
     let inline = after[sp + sep.len()..].trim().to_string();

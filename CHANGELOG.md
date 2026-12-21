@@ -29,6 +29,14 @@ All notable changes to ElyraSQL are documented here. The format is based on
     or `FOR SQLSTATE '23000'` no longer takes other errors: an error no
     handler names ends the procedure. Name the condition, or use
     `SQLEXCEPTION`.
+  - A nested `BEGIN ... END` in a procedure no longer commits the caller's
+    open transaction: it ran as the statements `BEGIN` and `END`, so
+    `BEGIN; CALL p(); ROLLBACK` kept what `p` wrote after the block. Now the
+    ROLLBACK undoes it, as in MySQL.
+  - `CREATE TRIGGER` of a name that exists is 1359 and `DROP TRIGGER` of a
+    missing one 1360; the first replaced the trigger, the second was 1105.
+    `CREATE TRIGGER IF NOT EXISTS` keeps the trigger that exists (note
+    4099); it replaced it too.
 - `CREATE PROCEDURE` checks the body as MySQL does and refuses what MySQL
   refuses: a duplicate variable, cursor, condition, handler or parameter, a
   declaration out of order, an undefined cursor, condition or label,
@@ -89,10 +97,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
   whose name starts with `begin` (`begin_date`) no longer cuts the body
   there.
 - While a handler runs, only the handlers of its own block are off, as in
-  MySQL; an outer block's still take what the action raises.
+  MySQL; an outer block's still take what the action raises. Its action
+  reads and sets the variables of the scope it was declared in, not those
+  of an inner block that declares the same names.
+- `SET a = 1, b = a + 1` in a procedure made only the first assignment,
+  with the rest read into its value; it makes each in turn.
+- A prepared `CALL` sends its OUT parameters' result set only to a client
+  that set `CLIENT_PS_MULTI_RESULTS`, and its procedure's result sets over
+  the binary protocol only to one that set `CLIENT_MULTI_RESULTS` (1312
+  otherwise), as MySQL does.
 - A CASE expression in a procedure (`SET r = CASE WHEN a THEN 1 ELSE 2
-  END`, `SELECT CASE ... END INTO x`) was cut into pieces at its THEN, ELSE
-  and END, and the statement failed with 1064 at CALL; it runs. The CASE
+  END`, `SELECT CASE ... END INTO x`, `IF CASE ... END = 1 THEN`) was cut
+  into pieces at its THEN, ELSE and END, and the statement failed with 1064
+  at CALL; it runs. The CASE
   statement is still not supported (1235).
 - A procedure as mysqldump writes it, `/*!50003 CREATE*/ /*!50020
   DEFINER=...*/ /*!50003 PROCEDURE p() BEGIN ...; END */`, was split at the
@@ -123,6 +140,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `INSERT IGNORE` into a table with a primary key, `LOAD DATA LOCAL`
   included, takes the bulk-insert path when no row collides; a collision
   sends the rows the way they went before, which leaves it out.
+- `INSERT IGNORE` leaves out a row without a parent with warning 1452, as
+  MySQL does, and counts it in `Duplicates:`; it went silently. A row it
+  leaves out for a CHECK constraint is counted in neither `Records:` nor
+  `Duplicates:`, as in MySQL.
 
 ## [1.13.36] - 2026-12-21
 
