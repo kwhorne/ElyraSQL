@@ -17,6 +17,23 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.37"
+
+    A 1.13.36 database opens in 1.13.37 without conversion, and no
+    configuration changes are needed. This release fixes five security
+    issues in released versions; upgrade promptly. Until then, `KILL` the
+    sessions of an account you drop. Accounts are now `'name'@'host'`, as in
+    MySQL: existing accounts read as `'name'@'%'` and log in as before, and
+    a loopback client is `localhost`. A view whose definer matches no
+    account is refused (1449 / 1045) where it used to read everything.
+    Stored procedure code that MySQL refuses now fails here too: recursion
+    is refused unless `max_sp_recursion_depth` allows it (1456), a `FETCH`
+    past the last row without a handler is 1329, creating a procedure that
+    exists is 1304 and a trigger that exists is 1359. `ONLY_FULL_GROUP_BY`
+    is checked when a statement is prepared. **Downgrading is unsupported**
+    once an account at a host other than `%` or a locked account exists.
+    See the changelog for the full list.
+
 !!! note "Upgrading to 1.13.36"
 
     A 1.13.35 database opens in 1.13.36 without conversion, and no
@@ -1237,8 +1254,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.36   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.36
+docker pull ghcr.io/kwhorne/elyrasql:1.13.37   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.37
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
