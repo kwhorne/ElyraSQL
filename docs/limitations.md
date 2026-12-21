@@ -71,11 +71,15 @@ judge fit before deploying.
 - `GROUP BY ... WITH ROLLUP` is supported: it adds a subtotal row for each
   grouping prefix and a grand-total row (dropped group columns are NULL --
   everywhere in the projection, so `CONCAT(region, '!')` is NULL on the
-  subtotal row too), re-aggregating base rows per level so `AVG`/`MIN`/`MAX`
-  stay correct. `GROUPING(col, ...)` tells a subtotal row from a group whose
+  subtotal row too, and however the column is spelled: `g`, `t.g`, a `*`),
+  re-aggregating base rows per level so `AVG`/`MIN`/`MAX` stay correct. `GROUPING(col, ...)` tells a subtotal row from a group whose
   key is genuinely NULL, with MySQL's bit layout (leftmost argument most
   significant), and may appear in the projection, `HAVING` and `ORDER BY`.
-  `ORDER BY`/`LIMIT` apply to the combined result (NULLs sort first).
+  `ORDER BY`/`LIMIT` apply to the combined result (NULLs sort first). Without
+  `ORDER BY` the subtotals come after all the groups, where MySQL puts each
+  after its own. A constant grouped by its position (`SELECT 1 AS a ... GROUP
+  BY 1 WITH ROLLUP`) keeps its value on the grand total, where MySQL has
+  NULL; by its alias it is NULL.
 - All the bitwise operators are supported: `&`, `|`, `^`, `<<`, `>>`, and unary
   `~`. They compute on 64-bit **unsigned** integers and return `BIGINT UNSIGNED`
   (`Value::UInt`), matching MySQL exactly — e.g. `~5` is `18446744073709551610`
@@ -84,7 +88,7 @@ judge fit before deploying.
   `~x` to `(x ^ 18446744073709551615)` since no SQL dialect parses the prefix.)
 - Supported beyond the basics: multi-table `UPDATE`/`DELETE` via `JOIN`,
   `INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `COUNT(DISTINCT ...)`,
-  `UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE`, row/tuple `IN`, window
+  `UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE`, row/tuple `IN` and comparisons, window
   functions incl. `LAG`/`LEAD`/`NTILE`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`,
   the `<=>` null-safe operator, `IS [NOT] TRUE/FALSE/UNKNOWN`,
   `LAST_INSERT_ID()`/`ROW_COUNT()`, `@@`system variables, `CONVERT()`,

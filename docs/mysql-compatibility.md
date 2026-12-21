@@ -729,13 +729,55 @@ gaps:
   none have it. Inside an expression (`ORDER BY c + 0`, `GROUP BY c + 0`)
   the name is the FROM's column, 1052 when two relations have it, and the
   select list's item when none has. A `UNION` sorted by a name two of its
-  columns share is 1052. Not yet: a select list with `*` keeps the old
-  lookup (an error where two items share the name); where the FROM's columns
-  cannot be known before the query runs, only a column the select list names
-  is taken for the table's; `HAVING c` where `GROUP BY c` names a different
-  item than the select list does is 1052, where MySQL takes the `GROUP BY`
-  column (a `HAVING` cannot yet read a grouped column the select list does
-  not have); MySQL's warning 1052 for these is not given.
+  columns share is 1052. Since the next release this holds beside a `*` too
+  (`SELECT t.*, id + 1 AS id FROM t ORDER BY id` sorts by the item, `SELECT
+  t.*, COUNT(*) AS id ... GROUP BY id` groups by the column, with MySQL's
+  warning 1052), an alias can be part of an `ORDER BY` expression over a
+  grouped join (`ORDER BY s / COUNT(*)`), `HAVING` reads a column behind its
+  alias (`SELECT u.t_id AS tid ... GROUP BY tid HAVING u.t_id > 1`), and a
+  subquery of `HAVING` over a table of the same name reads the outer query's
+  column where MySQL does. `PREPARE` gives the errors (1052, 1054, 1056) of
+  these names. Not yet: where the FROM's columns cannot be known before the
+  query runs, only a column the select list names is taken for the table's,
+  and a `*` over such a relation or a `USING` / `NATURAL` join keeps the old
+  lookup; `ORDER BY s * -1` where `s` is a window function's alias over a
+  join is 1054; `ORDER BY SUM(w)` of an alias `w` without grouping is 1054,
+  where MySQL gives 3029; a name that is an outer table's at two levels of
+  nesting inside a table of the same name is 1054; `HAVING (SELECT ... =
+  t.x)` of a column `t.x` that is not grouped is taken, where MySQL gives
+  1054.
+- **Comparisons of rows** (since the next release): `(a, b) = (1, 2)`, `<>`,
+  `<`, `<=`, `>`, `>=` and `<=>`, `ROW(a, b)`, rows of rows, and a row
+  against a subquery's (`(a, b) = (SELECT x, y ...)`, on either side; NULL
+  for no row, 1242 for several), wherever an expression may stand, as in
+  MySQL: column by column from the left, NULL where the column that decides
+  is NULL, each by its own collation. `= ANY` / `= SOME` and `<> ALL` over a
+  subquery are `IN` and `NOT IN`. Rows of different widths, and a row where
+  a value belongs, are 1241, at `PREPARE` too. The equality of two rows is
+  the equality of their columns to the planner: it uses an index or the
+  primary key. An ordering, and a comparison with a subquery's row, reads no
+  index, as in MySQL. Not yet: `(SELECT 1, 2) IN (SELECT ...)` is 1235, and
+  so are `> ANY`, `= ALL` and the other quantified comparisons.
+- **`GROUP BY` a subquery** (since the next release), correlated or not, by
+  its alias, its position or written out (`SELECT (SELECT MAX(n) FROM u
+  WHERE u.t_id = t.id) m, COUNT(*) FROM t GROUP BY m`), with `HAVING`,
+  `ORDER BY`, `DISTINCT`, `WITH ROLLUP` and over a join. A subquery written
+  again in the select list is not the grouped one to `ONLY_FULL_GROUP_BY`
+  (1055), as in MySQL. A subquery of an outer aggregate (`GROUP BY (SELECT
+  SUM(t.b))`) is 1056. Not yet: beside one, a subquery inside another
+  expression that reads the group by a bare name (`(SELECT ... WHERE z.k =
+  n) * 2`) is 1235; written `t.n` it works.
+- **Column counts** (since the next release): `INSERT ... SELECT` with
+  another number of columns is 1136 whatever the query (a `UNION`, a CTE,
+  `*`, a query of no row) and at `PREPARE`; a column named twice is 1110; a
+  generated column in an `INSERT ... SELECT` is 3105. A column list of a
+  view, a derived table or a CTE of another length is 1353, and `CREATE VIEW
+  v (a, b)` takes a `*` and a `UNION`. Not yet: a value given to a generated
+  column by `INSERT ... VALUES` is ignored, where MySQL gives 3105 (`DEFAULT`
+  there is 1054, where MySQL takes it); `CREATE TABLE t (a INT, b INT) AS
+  SELECT` with another number of columns than it declares is 1235, where
+  MySQL adds the query's columns by name; a recursive CTE with a list of
+  another length is 1353, where MySQL gives 1054.
 - **Window functions over a grouped query** (since 1.13.34) run over the
   groups, as in MySQL: `SELECT c, ROW_NUMBER() OVER (ORDER BY c) FROM t
   GROUP BY c` gives a row a group, numbered over them; it gave a row for each
@@ -787,8 +829,7 @@ gaps:
   A subquery of a grouped query also reads the group's columns (`u.k <
   t.k`). In a `WHERE` the aggregate is over the subquery's one row, as in
   MySQL (`WHERE b >= (SELECT AVG(t.b))`). Aggregates without `FROM`
-  (`SELECT COUNT(*)`, `SELECT AVG(10)`) are over one row. Not yet: `GROUP
-  BY` a subquery holding an outer aggregate; 1247 for a subquery's
+  (`SELECT COUNT(*)`, `SELECT AVG(10)`) are over one row. Not yet: 1247 for a subquery's
   reference to an alias of an aggregate; `SUM((SELECT MAX(t.b)))` is 1235,
   where MySQL gives 1111; a non-aggregated column beside such an aggregate
   without `GROUP BY` (`SELECT id, (SELECT SUM(t.b)) FROM t`) is NULL, where
@@ -836,9 +877,7 @@ gaps:
   is read as a value too. The mark is never shown: the process list, the
   audit and slow-query logs and a syntax error show the value as it is (a
   syntax error also drops such a run of zeros the query wrote itself). Not
-  yet: `GROUP BY` a position whose item is a
-  scalar subquery is 1235, as `GROUP BY (SELECT ...)` is; a position at or
-  after a `*` over a relation whose columns cannot be read before the query
+  yet: a position at or after a `*` over a relation whose columns cannot be read before the query
   runs is 1235.
 - **`--` starts a comment only before a space or a control character** (tab,
   newline, ...) or at the end (since 1.13.34), as in MySQL: `SELECT 1--1` is
