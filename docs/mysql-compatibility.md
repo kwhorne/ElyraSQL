@@ -320,10 +320,8 @@ gaps:
 
 - Subqueries (`WHERE`, SELECT-list, `JOIN ... ON` and `UPDATE ... SET`,
   correlated + uncorrelated, **including over joins**), derived tables, CTEs including **`WITH RECURSIVE`**, `HAVING`,
-  window functions with **explicit `ROWS` frames** and named windows,
-  `GROUP BY ... WITH ROLLUP`, set operations, numeric value-offset `RANGE`
-  frames, and peer-offset `GROUPS` frames are supported. Temporal `RANGE`
-  offsets are not yet supported.
+  window functions with explicit frames and named windows,
+  `GROUP BY ... WITH ROLLUP` and set operations are supported.
 - A recursive CTE works as in MySQL:
   - A `LIMIT` / `OFFSET` on its body applies to all its rows and ends the
     recursion once that many exist, and an `ORDER BY` there is 1235.
@@ -580,7 +578,25 @@ gaps:
   one instant captured at statement start -- so two reads agree and an `INSERT`
   with several of them is consistent, as in MySQL. The local forms carry the
   session offset (above); the `UTC_*` forms do not. `SYSDATE()` is the exception:
-  it reads the clock when it runs.
+  it reads the clock when it runs. Since 1.13.38 this holds with a precision
+  too (`NOW(6)`, `CURTIME(3)`, `DEFAULT CURRENT_TIMESTAMP(6)`): those read the
+  clock for every row, and they, `SYSDATE()` and every `CURRENT_TIMESTAMP`
+  column default ignored `time_zone`. The fraction is cut, not rounded, and a
+  precision over 6 is error 1426.
+- **One type for mixed arguments** (since 1.13.38): `COALESCE`, `IFNULL`,
+  `IF`, `CASE`, `GREATEST` and `LEAST` have one result type whichever argument
+  they return, by MySQL's rules, and every value is converted to it:
+  `COALESCE(date, datetime)` is a DATETIME, `IFNULL(n, 'none')` text,
+  `COALESCE(1, 2.50)` is `1.00`. Before, a value of another type than the
+  column's first ended the connection. `GREATEST` and `LEAST` with a DATE or
+  DATETIME among the arguments compare them as dates. Not yet: JSON mixed
+  with another type is sent as LONG_BLOB, a YEAR mixed with an INT as LONG,
+  and `NULLIF(date, x)` as VAR_STRING, each with the right value; and a table
+  or view made from such a column may declare a wider type than MySQL
+  (`text` for `varchar(20)`, `decimal(21,2)` for `decimal(12,2)`).
+- **Large and small DOUBLEs** (since 1.13.38) are written as MySQL writes
+  them, with an exponent from `1e15` up and below `1e-15` (`1e20`, not
+  `100000000000000000000`), in results, `CONCAT` and `CAST(x AS CHAR)`.
 - **Temporal literals.** `DATE '2024-01-15'`, `TIME '10:30:00'` and
   `TIMESTAMP '2024-01-15 10:30:00'` work as in MySQL (since 1.13.15), in every
   form MySQL takes: any punctuation between the parts (`DATE '2024/01/15'`),
@@ -595,11 +611,10 @@ gaps:
   is n = 0 -- rounds what is written to it to n digits and sends exactly n
   (`2024-01-15 10:30:00.120` from a `DATETIME(3)`), with n in the result
   metadata, also through views, joins, derived tables and `MIN`/`MAX`; so do
-  `CAST(x AS DATETIME(n))` and `TIME '10:30:00.25'`-style literals. Not yet:
-  another expression over such a column (`CONCAT(b, '')`, `CAST(b AS
-  CHAR)`, `IFNULL(b, …)`) or `NOW(3)` sends six digits
-  when there is a fraction (the value is right); and a plain `TIME` column
-  in a table created before 1.13.15 keeps a fraction written to it, since
+  `CAST(x AS DATETIME(n))`, `TIME '10:30:00.25'`-style literals and, since
+  1.13.38, `NOW(n)`, `IFNULL(b, …)` and the column read as text
+  (`CONCAT(b, '')`, `CAST(b AS CHAR)`, `b LIKE '%.125'`). Not yet: a plain
+  `TIME` column in a table created before 1.13.15 keeps a fraction written to it, since
   its declaration cannot tell `TIME` from `TIME(n)`. A `TIMESTAMP` column is
   sent with the DATETIME type code.
 - **Dates and times as numbers** work as in MySQL (since 1.13.15): where a
@@ -631,7 +646,7 @@ gaps:
   (`'2024-00-00'`) is NULL, where MySQL computes one, and so is `TIMEDIFF`
   of two such datetimes (`'0000-00-00 01:00:00'`). A TIME as `TIMESTAMP`'s
   first argument takes the statement's date in the session time zone, as
-  `CURDATE()` does (since Unreleased; it was UTC's).
+  `CURDATE()` does (since 1.13.37; it was UTC's).
 - **Dates and times are described as binary** (since 1.13.17): every DATE,
   DATETIME, TIMESTAMP and TIME column and expression is sent with the BINARY
   flag and the binary charset, as MySQL sends it, except `COALESCE`,
@@ -645,9 +660,8 @@ gaps:
 - **Expressions over aggregates** (since 1.13.20) have MySQL's result
   types, signed and UNSIGNED: `COALESCE(MAX(n), 0)` is a BIGINT,
   `COUNT(*) + 1` a BIGINT, `COALESCE(MAX(u), 0)` over a BIGINT UNSIGNED a
-  DECIMAL. Not yet: an expression without aggregates is typed by its
-  values, so `COALESCE(u, 0)` there is a BIGINT UNSIGNED where MySQL has a
-  DECIMAL, and a column computed over no rows is a VAR_STRING. A row
+  DECIMAL. An expression without aggregates has its type over no rows too
+  (since 1.13.38; it was a VAR_STRING). A row
   comparison, `(a, b) = (1, 2)`, is not supported (1235).
 - **Comparisons and other predicates** (since 1.13.21) are BIGINTs, sent as
   `LONGLONG` as MySQL sends them: `n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
@@ -780,6 +794,27 @@ gaps:
   item than the select list does is 1052, where MySQL takes the `GROUP BY`
   column (a `HAVING` cannot yet read a grouped column the select list does
   not have); MySQL's warning 1052 for these is not given.
+- **Window functions** (since the next release) run over any FROM -- a
+  derived table (a `UNION` too), a CTE, a view, a join, `information_schema`,
+  none -- and give MySQL's values and column types. Over anything but one
+  table, `COUNT(*) OVER ()` ran as `COUNT(*)` and gave one row, and
+  `ROW_NUMBER()` was an unknown function. All of MySQL's are there:
+  `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE`,
+  `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE` and, with `OVER`,
+  `COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `BIT_AND`, `BIT_OR`, `BIT_XOR`, the
+  standard deviations and variances, `JSON_ARRAYAGG` and `JSON_OBJECTAGG`.
+  A `RANGE` frame may have an `INTERVAL` distance over a `DATE`, `DATETIME`
+  or `TIME`. What MySQL refuses is refused with its error: 3579-3596 for a
+  window's definition and place, 1210 for `NTILE(0)`, 1235 for
+  `COUNT(DISTINCT x) OVER ()`, `GROUP_CONCAT(x) OVER ()` and `IGNORE NULLS`.
+  Without `ORDER BY` the rows come in the last window's sort, as MySQL's do.
+  Differences: `GROUPS` frames, which MySQL refuses (1235), run; `NTH_VALUE(x,
+  n) FROM FIRST` and `EXCLUDE` are syntax errors (MySQL runs the first and
+  gives 1235 for the second); a second `ROW_NUMBER() OVER ()` written as the
+  first has the first's numbers, where MySQL numbers the rows as another
+  window has sorted them by then; one JSON window function makes 1 GiB at
+  most; a frame over DOUBLEs that would take more than 200 million additions
+  is summed in another order, which may change the last digits.
 - **Window functions over a grouped query** (since 1.13.34) run over the
   groups, as in MySQL: `SELECT c, ROW_NUMBER() OVER (ORDER BY c) FROM t
   GROUP BY c` gives a row a group, numbered over them; it gave a row for each
@@ -804,13 +839,10 @@ gaps:
   merge (`LIMIT`, `DISTINCT`), for an expression item and for a table's
   own column they take the FROM's column; `ONLY_FULL_GROUP_BY` takes the
   same item as grouped. `HAVING c` reads a grouped column the select list
-  does not have. Not yet: `PERCENT_RANK`; `GROUP BY c` where `c` is a
+  does not have. Not yet: `GROUP BY c` where `c` is a
   column of two relations of the FROM and a select-list alias is ambiguous
   (1105), where MySQL takes the alias; a view
-  defined `ALGORITHM=TEMPTABLE` is read as merged;
-  without `ORDER BY` the rows come in group order, where MySQL's follow the
-  last window's sort; a window over the rows of a join or a derived table
-  without grouping is still not supported (`unknown function`); the result
+  defined `ALGORITHM=TEMPTABLE` is read as merged; the result
   columns name no source table; without `ONLY_FULL_GROUP_BY`, a window over
   a non-aggregated column that is not grouped reads one row of the group.
 - **An aggregate of the outer query inside a subquery** (since the next
@@ -901,7 +933,7 @@ gaps:
   (`'1.5' SECOND_MICROSECOND` is 1.5 s); too many numbers is NULL. A unit
   MySQL does not have (`CENTURY`) is now 1064, and `INTERVAL NULL DAY` is
   NULL; a value MySQL cannot read is NULL with warning 1441.
-- **Intervals on a TIME, and interval values** (since Unreleased): a TIME
+- **Intervals on a TIME, and interval values** (since 1.13.37): a TIME
   moved by a time unit (`HOUR` ... `MICROSECOND`, `HOUR_MINUTE`, ...) is a
   TIME, NULL with warning 1441 past ±838:59:59; by a date unit (`DAY`,
   `MONTH`, `DAY_HOUR`, ...) it is a DATETIME, today at that time. This holds

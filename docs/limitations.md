@@ -9,7 +9,7 @@ judge fit before deploying.
 - Subqueries (`WHERE`, SELECT-list, `JOIN ... ON` and the `SET` of an
   `UPDATE`, uncorrelated **and** correlated, including over joins), derived
   tables, CTEs (`WITH`, including `WITH RECURSIVE`), `HAVING`, window
-  functions with explicit `ROWS`/`RANGE` frames, set operations, and
+  functions over any FROM with explicit `ROWS`/`RANGE` frames, set operations, and
   `FROM`-less `SELECT` are supported. A correlated subquery in a `JOIN ...
   ON` runs once per joined row pair. As in MySQL, a write may not read its
   own table in a subquery (1093, or 1443 through a view) except through a
@@ -62,9 +62,9 @@ judge fit before deploying.
   views included; dropping one is the `DROP TABLE` it amounts to (`ADMIN`).
 - **Named windows** are supported: `... OVER w ... WINDOW w AS (PARTITION BY ...
   ORDER BY ...)`, including `OVER (w ...)` inheriting a named window.
-- Numeric value-offset `RANGE` frames and peer-offset `GROUPS` frames are
-  supported. Temporal `RANGE` offsets are not yet supported. Other gaps include
-  user-defined functions and events.
+- `RANGE` frames with a number or an `INTERVAL`, and `GROUPS` frames (which
+  MySQL refuses), are supported. Other gaps include user-defined functions and
+  events.
 - **A correlated subquery inside an aggregate expression** is not supported —
   `SUM(CASE WHEN t.col IN (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`,
   over one table or a join. It is refused while the statement is planned, so an
@@ -95,7 +95,7 @@ judge fit before deploying.
 - Supported beyond the basics: multi-table `UPDATE`/`DELETE` via `JOIN`,
   `INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `COUNT(DISTINCT ...)`,
   `UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE`, row/tuple `IN`, window
-  functions incl. `LAG`/`LEAD`/`NTILE`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`,
+  functions (all of MySQL's, incl. `PERCENT_RANK`, `CUME_DIST` and `NTILE`),
   the `<=>` null-safe operator, `IS [NOT] TRUE/FALSE/UNKNOWN`,
   `LAST_INSERT_ID()`/`ROW_COUNT()`, `@@`system variables, `CONVERT()`,
   `MD5`/`SHA*`/`SOUNDEX`/`REGEXP_REPLACE`, and statistical/bitwise aggregates.

@@ -13634,7 +13634,9 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("exactly one numeric ORDER BY"));
+    assert!(err
+        .to_string()
+        .contains("requires exactly one ORDER BY expression"));
 
     let err = c
         .query_iter(
@@ -13644,7 +13646,10 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("constant expressions"));
+    assert!(
+        matches!(&err, mysql_async::Error::Server(e) if e.code == 1064),
+        "{err}"
+    );
 
     let err = c
         .query_iter(
@@ -13654,7 +13659,77 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("exact non-negative integers"));
+    assert!(err.to_string().contains("of non-integral type"));
+}
+
+/// A window's columns have MySQL's types over a derived table as over a
+/// table, by both protocols (MySQL 8.4.3's types and flags).
+#[tokio::test]
+async fn window_columns_have_mysqls_types_over_any_from() {
+    use MySqlColumnType::*;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE wt (id INT PRIMARY KEY, s VARCHAR(5), d DECIMAL(10,2), dt DATE)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO wt VALUES (1, 'a', 1.50, '2024-01-01'), (2, 'b', NULL, NULL)")
+        .await
+        .unwrap();
+    // Type, NOT NULL, UNSIGNED.
+    let want = [
+        (MYSQL_TYPE_LONGLONG, true, true),
+        (MYSQL_TYPE_DOUBLE, true, false),
+        (MYSQL_TYPE_LONGLONG, true, false),
+        (MYSQL_TYPE_NEWDECIMAL, false, false),
+        (MYSQL_TYPE_VAR_STRING, false, false),
+        (MYSQL_TYPE_DATE, false, false),
+        (MYSQL_TYPE_LONGLONG, false, false),
+        (MYSQL_TYPE_DOUBLE, false, false),
+    ];
+    for from in [
+        "wt",
+        "(SELECT * FROM wt) q",
+        "wt JOIN (SELECT 1) one",
+        "(SELECT * FROM wt UNION ALL SELECT * FROM wt WHERE id > 9) q",
+    ] {
+        let sql = format!(
+            "SELECT ROW_NUMBER() OVER w, PERCENT_RANK() OVER w, COUNT(*) OVER w, SUM(id) OVER w, \
+             LAG(s) OVER w, FIRST_VALUE(dt) OVER w, MAX(id) OVER w, STDDEV(d) OVER w \
+             FROM {from} WHERE id < ? WINDOW w AS (ORDER BY id)"
+        );
+        let mut text = c.query_iter(sql.replace('?', "5")).await.unwrap();
+        let text_columns = text.columns_ref().to_vec();
+        let text_rows: Vec<mysql_async::Row> = text.collect().await.unwrap();
+        drop(text);
+        let mut binary = c.exec_iter(sql.as_str(), (5,)).await.unwrap();
+        let binary_columns = binary.columns_ref().to_vec();
+        let binary_rows: Vec<mysql_async::Row> = binary.collect().await.unwrap();
+        drop(binary);
+        for columns in [&text_columns, &binary_columns] {
+            let got: Vec<_> = columns
+                .iter()
+                .map(|column| {
+                    let flags = column.flags();
+                    (
+                        column.column_type(),
+                        flags.contains(MySqlColumnFlags::NOT_NULL_FLAG),
+                        flags.contains(MySqlColumnFlags::UNSIGNED_FLAG),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{from}");
+        }
+        assert_eq!((text_rows.len(), binary_rows.len()), (2, 2), "{from}");
+        for rows in [text_rows, binary_rows] {
+            let [first, second] = <[_; 2]>::try_from(rows).unwrap();
+            assert_eq!(first.get::<Option<String>, _>(4).unwrap(), None, "{from}");
+            assert_eq!(second.get::<u64, _>(0).unwrap(), 2, "{from}");
+            assert_eq!(second.get::<f64, _>(1).unwrap(), 1.0, "{from}");
+            assert_eq!(second.get::<i64, _>(3).unwrap(), 3, "{from}");
+            assert_eq!(second.get::<String, _>(4).unwrap(), "a", "{from}");
+            assert_eq!(second.get::<i64, _>(6).unwrap(), 2, "{from}");
+        }
+    }
 }
 
 // Statements containing non-ASCII text must not panic the connection. The keyword
@@ -21990,4 +22065,130 @@ fn the_engines_and_the_wires_sqlstates_agree() {
         }
     }
     assert!(compared > 800, "{compared}");
+}
+
+/// `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST` and `LEAST` give one type
+/// whichever argument they return, and every value as that type. The column
+/// was typed by its first value and the rest left as they were, so
+/// `COALESCE(d, dt)` over a DATE and a DATETIME, or `IFNULL(n, 'none')`,
+/// ended the connection at the first row of the other type.
+///
+/// The statements, types and rows are MySQL 8.4.3's, over both protocols.
+#[tokio::test]
+async fn mixed_argument_types_match_mysql() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    let mut wrong = Vec::new();
+    for line in include_str!("data/common_types.tsv").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(setup) = line.strip_prefix('!') {
+            c.query_drop(setup).await.unwrap();
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let (sql, types, want) = (
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+        );
+        let mut result = c.query_iter(sql).await.unwrap();
+        let got_types = result
+            .columns_ref()
+            .iter()
+            .map(|c| (c.column_type() as u8).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows: Vec<mysql_async::Row> = result
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let count = rows.len();
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        if got != want || got_types != types {
+            wrong.push(format!(
+                "{sql}\n  want {types} {want}\n  got  {got_types} {got}"
+            ));
+        }
+        // The binary protocol sends a value only as wide as its column's type.
+        let prepared: Vec<mysql_async::Row> = c
+            .exec(sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("prepared {sql}: {e}"));
+        assert_eq!(prepared.len(), count, "prepared {sql}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `NOW(6)` and the like, a column default included, read the statement's
+/// instant in the session's time zone. With a precision they were read anew
+/// for every row, and in UTC whatever `time_zone` said.
+#[tokio::test]
+async fn the_clock_with_a_precision_is_the_statements() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "SET time_zone = '+05:00'",
+        "CREATE TABLE ck (id INT PRIMARY KEY, a DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), \
+         b DATETIME DEFAULT CURRENT_TIMESTAMP, \
+         c DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), d DATETIME(6))",
+        "INSERT INTO ck (id) VALUES (1), (2), (3)",
+        "UPDATE ck SET d = NOW(6)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let distinct: (u64, u64, u64) = c
+        .query_first("SELECT COUNT(DISTINCT a), COUNT(DISTINCT c), COUNT(DISTINCT d) FROM ck")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(distinct, (1, 1, 1));
+    let hours = "ROUND(TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), {}) / 3600)";
+    for e in [
+        "a",
+        "b",
+        "c",
+        "d",
+        "NOW(6)",
+        "LOCALTIME(3)",
+        "SYSDATE()",
+        "SYSDATE(3)",
+    ] {
+        let sql = format!("SELECT {} FROM ck WHERE id = 1", hours.replace("{}", e));
+        let got: Option<String> = c.query_first(&sql).await.unwrap();
+        assert_eq!(got.as_deref(), Some("5"), "{e}");
+        let got: Option<String> = c.exec_first(&sql, ()).await.unwrap();
+        assert_eq!(got.as_deref(), Some("5"), "prepared {e}");
+    }
+    for (sql, name) in [
+        ("SELECT NOW(7)", "now"),
+        ("SELECT CURTIME(9)", "curtime"),
+        ("SELECT SYSDATE(7)", "sysdate"),
+    ] {
+        let err = c.query_drop(sql).await.unwrap_err().to_string();
+        assert!(
+            err.contains("1426") && err.contains(&format!("'{name}'")),
+            "{err}"
+        );
+    }
 }

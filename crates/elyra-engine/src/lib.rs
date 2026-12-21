@@ -35,6 +35,7 @@ mod fullgroup;
 mod group_alias_tests;
 #[cfg(test)]
 mod group_subquery_tests;
+mod hybrid;
 mod idalloc;
 mod index;
 mod indexddl;
@@ -86,7 +87,10 @@ mod stored_program_tests;
 mod temporal;
 mod uniontype;
 #[cfg(test)]
+mod window_from_tests;
+#[cfg(test)]
 mod window_group_tests;
+mod windowspec;
 #[cfg(test)]
 mod write_privilege_tests;
 pub use sessfn::Identity;
@@ -731,6 +735,11 @@ impl Engine {
             }
             if let Some(having) = &select.having {
                 ok &= collect_col_refs(having, &mut refs);
+            }
+            for sqlparser::ast::NamedWindowDefinition(_, window) in &select.named_window {
+                if let sqlparser::ast::NamedWindowExpr::WindowSpec(spec) = window {
+                    ok &= collect_window_refs(spec, &mut refs);
+                }
             }
             if let Some(ob) = &q.order_by {
                 for o in &ob.exprs {
@@ -2769,9 +2778,11 @@ impl Engine {
         // every time.
         let columns_checked = (matches!(stmt, Statement::Query(_)) && !contains_ci(sql, "__cte_"))
             .then(std::sync::Arc::default);
+        let windows = !selectref::is_values_insert(stmt) && contains_ci(sql, "over");
         Some(PreparedPlan {
             frontend,
             params,
+            windows,
             ansi_quotes: sess.ansi_quotes(),
             writes: text_statement_writes(&head),
             columns_checked,
@@ -2864,6 +2875,9 @@ impl Engine {
                         }
                         std::ops::ControlFlow::<()>::Continue(())
                     });
+                    if plan.windows && !parameters {
+                        windowspec::check_grammar(&statements, false)?;
+                    }
                     // A select item named by its text names it with the
                     // values, as the query wrote them.
                     temporal::bind_item_names(&mut statements, &plan.item_names, &|k| {
@@ -3088,6 +3102,9 @@ impl Engine {
         // before the statement runs, as in MySQL (1525), even where it would
         // never be evaluated.
         temporal::check(&statements)?;
+        if !statements.iter().all(selectref::is_values_insert) && contains_ci(&subst_sql, "over") {
+            windowspec::check_grammar(&statements, pasted)?;
+        }
         // Values put into the text (`@v`, a parameter, a routine's variable)
         // are values, never positions: `GROUP BY @v`.
         if pasted {
@@ -3293,7 +3310,7 @@ impl Engine {
             // and a TIME read as a date is on CURDATE()'s date.
             let now = predicate::wall_micros();
             sess.diagnostics()
-                .set_today(now + i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
+                .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
             let rewrite = |stmt: &mut Statement| {
                 sessfn::rewrite(
                     stmt,
@@ -4255,6 +4272,10 @@ fn count_warnings(info: &mut String, warnings: u64) {
 pub struct PreparedPlan {
     frontend: Frontend,
     params: usize,
+    /// Whether it may have a window function, whose arguments MySQL's grammar
+    /// limits: checked with a query's own literals put in (`NTILE(2)` is one,
+    /// `NTILE('2')` a syntax error of the same plan).
+    windows: bool,
     ansi_quotes: bool,
     writes: bool,
     /// For a SELECT: when its column check last passed. Shared by the clones
@@ -5471,7 +5492,15 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
             collect_col_refs(expr, out) && collect_col_refs(pattern, out)
         }
         Function(f) => {
-            use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+            use sqlparser::ast::{
+                FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, WindowType,
+            };
+            // What a window sorts by shows in its values.
+            if let Some(WindowType::WindowSpec(spec)) = &f.over {
+                if !collect_window_refs(spec, out) {
+                    return false;
+                }
+            }
             if let FunctionArguments::List(list) = &f.args {
                 for a in &list.args {
                     match a {
@@ -5489,7 +5518,18 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
                         _ => return false,
                     }
                 }
-                true
+                // Nor does the order leave the values out: `GROUP_CONCAT(id
+                // ORDER BY secret)`.
+                list.clauses.iter().all(|clause| match clause {
+                    FunctionArgumentClause::OrderBy(order) => {
+                        order.iter().all(|o| collect_col_refs(&o.expr, out))
+                    }
+                    FunctionArgumentClause::Separator(_)
+                    | FunctionArgumentClause::IgnoreOrRespectNulls(_) => true,
+                    _ => false,
+                }) && f.filter.is_none()
+                    && f.within_group.is_empty()
+                    && matches!(f.parameters, FunctionArguments::None)
             } else {
                 false
             }
@@ -5522,6 +5562,14 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
         }
         _ => false, // unknown node: be conservative
     }
+}
+
+/// [`collect_col_refs`] of a window: its frame names no column.
+fn collect_window_refs(spec: &sqlparser::ast::WindowSpec, out: &mut Vec<String>) -> bool {
+    spec.partition_by
+        .iter()
+        .chain(spec.order_by.iter().map(|order| &order.expr))
+        .all(|expr| collect_col_refs(expr, out))
 }
 
 /// Allocation-free ASCII case-insensitive substring search.
@@ -9242,11 +9290,26 @@ fn query_has_from(q: &sqlparser::ast::Query) -> bool {
                 || q.offset.is_some()
                 || select_has_subquery(s)
                 // `SELECT AVG(10)`, `SELECT COUNT(*)`: an aggregate over the
-                // one row a FROM-less SELECT has.
+                // one row a FROM-less SELECT has, or a window over it.
                 || crate::aggregate::projection_has_aggregate(&s.projection)
+                || has_window(q, s)
         }
         _ => true,
     }
+}
+
+/// Whether SELECT `s`, the body of `q`, computes a window function.
+fn has_window(q: &sqlparser::ast::Query, s: &sqlparser::ast::Select) -> bool {
+    use sqlparser::ast::SelectItem;
+    s.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            windowspec::has_window(e)
+        }
+        _ => false,
+    }) || q
+        .order_by
+        .as_ref()
+        .is_some_and(|o| o.exprs.iter().any(|o| windowspec::has_window(&o.expr)))
 }
 
 /// Whether a SELECT's projection or WHERE contains a subquery expression.
