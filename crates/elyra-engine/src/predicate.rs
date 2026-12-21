@@ -5447,21 +5447,42 @@ fn interval_text_against_text(e: &Expr, v: Value, other: &Value, schema: &Schema
     }
 }
 
-/// The ORDER BY key `v` of `e`: an interval MySQL types as text, or a
-/// column of one, sorts by its text, as MySQL sorts it: `'2024-02-01
-/// 00:00:00' + INTERVAL 0 DAY` after `'2024-2-1' + INTERVAL 0 DAY`, which is
-/// `2024-02-01`. As dates the two tied.
-pub(crate) fn interval_text_sort_key(e: &Expr, v: Value, schema: &Schema) -> Value {
-    if !matches!(v, Value::Date(_) | Value::DateTime(_)) {
-        return v;
-    }
-    let text = is_interval_text_in(e, schema)
+/// Whether the ORDER BY key `e` sorts by an interval's text: an interval
+/// MySQL types as text, or a column of one. MySQL sorts it as its text:
+/// `'2024-02-01 00:00:00' + INTERVAL 0 DAY` after `'2024-2-1' + INTERVAL 0
+/// DAY`, which is `2024-02-01`. As dates the two tied. Decided once per key,
+/// before the rows: a name lookup per row slowed every sort on a date.
+pub(crate) fn is_interval_text_key(e: &Expr, schema: &Schema) -> bool {
+    is_interval_text_in(e, schema)
         || (is_column_ref(e)
             && column_of(e, schema).is_some_and(|c| {
                 c.ty == elyra_core::ColumnType::Text && c.result_metadata.interval_text.is_some()
-            }));
-    match v.to_wire_string() {
-        Some(wire) if text => Value::Text(wire),
+            }))
+}
+
+/// [`is_interval_text_key`] for each of `order`'s keys, or `None` when none
+/// is, so a sort over ordinary keys does no more per row.
+pub(crate) fn interval_text_keys<'a>(
+    order: impl IntoIterator<Item = &'a Expr>,
+    schema: &Schema,
+) -> Option<Vec<bool>> {
+    let keys: Vec<bool> = order
+        .into_iter()
+        .map(|e| is_interval_text_key(e, schema))
+        .collect();
+    keys.contains(&true).then_some(keys)
+}
+
+/// The `at`th sort key `v`, as its text when [`interval_text_keys`] marked it.
+#[inline]
+pub(crate) fn text_key(text: Option<&[bool]>, at: usize, v: Value) -> Value {
+    match text {
+        Some(text) if text[at] && matches!(v, Value::Date(_) | Value::DateTime(_)) => {
+            match v.to_wire_string() {
+                Some(wire) => Value::Text(wire),
+                None => v,
+            }
+        }
         _ => v,
     }
 }

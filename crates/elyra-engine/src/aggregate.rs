@@ -900,6 +900,52 @@ pub fn build_plan(
 /// Register an aggregate call, returning its slot in `aggs` (its type is pushed
 /// to `agg_types`). Shared by bare aggregates and aggregates nested in
 /// expressions.
+/// The argument a numeric aggregate reads in place of `e`, a column of an
+/// interval's text that is still the interval (a merged derived table's,
+/// view's or CTE's): its date's number, as MySQL's `SUM`, `AVG`, `STD`,
+/// `VAR_*` and `BIT_*` read the interval (`SUM(x)` over 2024-02-01 and
+/// 2024-02-29 05:06:07 is 20240249290808), a DOUBLE but for the bit
+/// aggregates. Its text's number was summed: 4048. `DISTINCT` reads the
+/// text MySQL wrote to a temporary table, as `MIN`/`MAX` return it.
+fn interval_number(func: AggFunc, distinct: bool, e: &Expr, schema: &Schema) -> Option<Expr> {
+    use sqlparser::ast::{BinaryOperator, CastKind, DataType, Value as SqlValue};
+    let numeric = matches!(
+        func,
+        AggFunc::Sum
+            | AggFunc::Avg
+            | AggFunc::StddevPop
+            | AggFunc::StddevSamp
+            | AggFunc::VarPop
+            | AggFunc::VarSamp
+    );
+    let bits = matches!(func, AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor);
+    let item = ident_index(e, schema).is_some_and(|ci| {
+        let column = &schema.columns[ci];
+        column.ty == ColumnType::Text
+            && column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
+    });
+    if distinct || !(numeric || bits) || !item {
+        return None;
+    }
+    // `x + 0` reads the text as the interval's date (see
+    // `predicate::member_number`).
+    let number = Expr::BinaryOp {
+        left: Box::new(e.clone()),
+        op: BinaryOperator::Plus,
+        right: Box::new(Expr::Value(SqlValue::Number("0".into(), false))),
+    };
+    Some(if bits {
+        number
+    } else {
+        Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(number),
+            data_type: DataType::Double,
+            format: None,
+        }
+    })
+}
+
 fn register_agg(
     mut func: AggFunc,
     f: &sqlparser::ast::Function,
@@ -923,6 +969,19 @@ fn register_agg(
     };
     validate_function_arity(&name, arity)?;
     let (arg_expr, distinct) = agg_arg(f);
+    let reread;
+    // A window's reads the text MySQL wrote to its temporary table.
+    let windowed = f.over.is_some();
+    let arg_expr = match arg_expr
+        .filter(|_| !windowed)
+        .and_then(|e| interval_number(func, distinct, e, schema))
+    {
+        Some(number) => {
+            reread = number;
+            Some(&reread)
+        }
+        None => arg_expr,
+    };
     // MySQL's grammar has no DISTINCT for the JSON aggregates (a 1064 there).
     if distinct && matches!(func, AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg) {
         return Err(Error::Parse(format!(
@@ -1031,6 +1090,9 @@ fn register_agg(
             Some(ColumnType::Date) | Some(ColumnType::DateTime) | Some(ColumnType::Time) => {
                 ColumnType::Decimal(MAX_DECIMAL_PRECISION, temporal_digits)
             }
+            // Text sums as the numbers it reads as, a DOUBLE in MySQL. Typed
+            // as text, `SUM(v)` over a VARCHAR was sent as a string.
+            Some(ColumnType::Text) => ColumnType::Float,
             other => other.unwrap_or(ColumnType::Float),
         },
         // MIN and MAX return one of their values, so they are typed as the

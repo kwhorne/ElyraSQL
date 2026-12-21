@@ -615,7 +615,9 @@ impl Engine {
                         ctx.cursor_defs.get(&key).cloned().ok_or_else(|| {
                             Error::Query(format!("cursor '{name}' is not declared"))
                         })?;
-                    let sql = exec::substitute_vars_pasted(&query, env);
+                    let sql = exec::substitute_vars_pasted(&query, env, |name| {
+                        ctx.var_types.get(name).map(|(_, digits)| *digits)
+                    });
                     let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
                     ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
                 }
@@ -670,7 +672,9 @@ impl Engine {
                                 }
                             }
                         }
-                        let query = exec::substitute_vars_pasted(&query, env);
+                        let query = exec::substitute_vars_pasted(&query, env, |name| {
+                            ctx.var_types.get(name).map(|(_, digits)| *digits)
+                        });
                         let (row, more) = self
                             .select_into_row(&query, targets.len(), privilege, user, sess)
                             .await?;
@@ -716,7 +720,9 @@ impl Engine {
                     }
                 }
                 ProcStmt::Sql(s) => {
-                    let sql = exec::substitute_vars_pasted(s, env);
+                    let sql = exec::substitute_vars_pasted(s, env, |name| {
+                        ctx.var_types.get(name).map(|(_, digits)| *digits)
+                    });
                     match Box::pin(self.execute_as(&sql, privilege, user, sess)).await {
                         Ok(results) => {
                             for result in results {

@@ -8805,25 +8805,30 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
 /// Replace bare identifiers that name a procedure variable with the variable's
 /// SQL literal, leaving string literals and qualified names untouched.
 pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String, Value>) -> String {
-    substitute_vars_with(sql, env, typed_sql_literal)
+    substitute_vars_with(sql, env, |_, v| typed_sql_literal(v))
 }
 
 /// [`substitute_vars`] for a statement that runs from its text: the values
-/// are marked as pasted ([`pasted_sql_literal`]).
+/// are marked as pasted ([`pasted_sql_literal`]). A variable declared with
+/// fractional digits (`digits`, by name) is put in with that many: a
+/// `DATETIME(3)` parameter is a DATETIME(3) to the statement, as in MySQL.
 pub(crate) fn substitute_vars_pasted(
     sql: &str,
     env: &std::collections::HashMap<String, Value>,
+    digits: impl Fn(&str) -> Option<u8>,
 ) -> String {
-    substitute_vars_with(sql, env, |v| match typed_literal(v) {
-        Some(literal) => literal,
-        None => pasted_sql_literal(v),
+    substitute_vars_with(sql, env, |name, v| {
+        match typed_literal_digits(v, digits(name)) {
+            Some(literal) => literal,
+            None => pasted_sql_literal(v),
+        }
     })
 }
 
 fn substitute_vars_with(
     sql: &str,
     env: &std::collections::HashMap<String, Value>,
-    literal: fn(&Value) -> String,
+    literal: impl Fn(&str, &Value) -> String,
 ) -> String {
     if env.is_empty() {
         return sql.to_string();
@@ -8865,9 +8870,9 @@ fn substitute_vars_with(
             if !prev_dot && !next_dot && !after_as && env.contains_key(&lw) {
                 match limit_operand_value(&env[&lw]) {
                     Some(count) if limit_names.contains(&byte_at[start]) => {
-                        out.push_str(&literal(&Value::UInt(count)))
+                        out.push_str(&literal(&lw, &Value::UInt(count)))
                     }
-                    _ => out.push_str(&literal(&env[&lw])),
+                    _ => out.push_str(&literal(&lw, &env[&lw])),
                 }
             } else {
                 out.push_str(&word);
@@ -9133,13 +9138,34 @@ pub(crate) fn typed_sql_literal(v: &Value) -> String {
 /// [`typed_sql_literal`] of a date or time; `None` for any other value, and
 /// for a date with a zero month or day, which no `DATE '…'` reads.
 fn typed_literal(v: &Value) -> Option<String> {
+    typed_literal_digits(v, None)
+}
+
+/// [`typed_literal`] with a DATETIME's or TIME's fraction written to
+/// `digits` places when given (`'10:00:00.123'` for 3), so the literal is
+/// typed with them; else as the value writes it.
+fn typed_literal_digits(v: &Value, digits: Option<u8>) -> Option<String> {
     let keyword = match v {
         Value::Date(_) => "DATE",
         Value::DateTime(_) => "TIMESTAMP",
         Value::Time(_) => "TIME",
         _ => return None,
     };
-    let text = v.to_wire_string()?;
+    let mut text = v.to_wire_string()?;
+    if let (Some(digits), Value::DateTime(_) | Value::Time(_)) = (digits, v) {
+        let whole = text.find('.').unwrap_or(text.len());
+        let fraction: String = text[whole..].chars().skip(1).collect();
+        text.truncate(whole);
+        if digits > 0 {
+            let fraction: String = fraction
+                .chars()
+                .chain(std::iter::repeat('0'))
+                .take(usize::from(digits))
+                .collect();
+            text.push('.');
+            text.push_str(&fraction);
+        }
+    }
     if !matches!(v, Value::Time(_))
         && (text.get(5..7) == Some("00") || text.get(8..10) == Some("00"))
     {
@@ -11409,6 +11435,8 @@ async fn select_inner(
                 .iter()
                 .map(|(e, _)| expr_collation(e, &def.schema))
                 .collect();
+            let text_keys =
+                predicate::interval_text_keys(resolved.iter().map(|(e, _)| e), &def.schema);
             let mut sorter =
                 crate::sort::Sorter::new(asc, colls, offset, limit, crate::sort::sort_max_rows());
             // Late materialisation: with a small LIMIT nearly every scanned row
@@ -11446,9 +11474,9 @@ async fn select_inner(
                         }
                     }
                     keys.clear();
-                    for (e, _) in &resolved {
+                    for (at, (e, _)) in resolved.iter().enumerate() {
                         let v = predicate::eval_row(e, &def.schema, &probe_buf)?;
-                        keys.push(predicate::interval_text_sort_key(e, v, &def.schema));
+                        keys.push(predicate::text_key(text_keys.as_deref(), at, v));
                     }
                     if !sorter.admits(&keys) {
                         continue;
@@ -12892,6 +12920,7 @@ async fn streaming_join_order(
     let prefix = ddef.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     let mut keybuf: Vec<Value> = Vec::with_capacity(resolved.len());
+    let text_keys = predicate::interval_text_keys(resolved.iter().map(|(e, _)| e), &schema);
     let selective = chain_is_selective(&steps);
     let mut bufs: Vec<ChainBuf> = (0..steps.len()).map(|_| ChainBuf::default()).collect();
     let mut permbuf: Vec<Value> = Vec::new();
@@ -12930,9 +12959,9 @@ async fn streaming_join_order(
                         // admission test first: under `LIMIT k` almost every joined
                         // row loses it, and a losing row should not be copied at all.
                         keybuf.clear();
-                        for (e, _) in &resolved {
+                        for (at, (e, _)) in resolved.iter().enumerate() {
                             let v = predicate::eval_row(e, &schema, combined)?;
-                            keybuf.push(predicate::interval_text_sort_key(e, v, &schema));
+                            keybuf.push(predicate::text_key(text_keys.as_deref(), at, v));
                         }
                         if sorter.admits(&keybuf) {
                             sorter.push(std::mem::take(&mut keybuf), combined.to_vec())?;
@@ -22514,6 +22543,16 @@ fn window_rows(
             .iter()
             .map(|(e, _)| expr_has_window(e))
             .collect();
+        // Whether each key sorts by an interval's text, decided once: as an
+        // expression of the output columns, else of the base row.
+        let text: Vec<bool> = order_exprs
+            .iter()
+            .map(|(e, _)| {
+                predicate::is_interval_text_key(e, &out_schema)
+                    || predicate::is_interval_text_key(e, schema)
+            })
+            .collect();
+        let text_keys = text.contains(&true).then_some(text);
         for (i, orow) in out_rows.iter().enumerate() {
             let mut k = Vec::with_capacity(order_exprs.len());
             for (at, (e, _)) in order_exprs.iter().enumerate() {
@@ -22544,9 +22583,9 @@ fn window_rows(
                     _ => None,
                 };
                 let v = match position {
-                    Some(at) => {
-                        let mut v = orow[at].clone();
-                        let column = &out_schema.columns[at];
+                    Some(column) => {
+                        let mut v = orow[column].clone();
+                        let column = &out_schema.columns[column];
                         if column.ty == ColumnType::Text
                             && column.result_metadata.interval_text.is_some()
                         {
@@ -22555,10 +22594,10 @@ fn window_rows(
                         v
                     }
                     None => match predicate::eval_row(e, &out_schema, orow) {
-                        Ok(v) => predicate::interval_text_sort_key(e, v, &out_schema),
+                        Ok(v) => predicate::text_key(text_keys.as_deref(), at, v),
                         Err(_) => {
                             let v = predicate::eval_row(e, schema, &rows[i])?;
-                            predicate::interval_text_sort_key(e, v, schema)
+                            predicate::text_key(text_keys.as_deref(), at, v)
                         }
                     },
                 };
@@ -27366,14 +27405,15 @@ async fn sort_rows_with_subqueries(
 ) -> Result<()> {
     let mut check = db.cancel_check();
     let mut keyed = Vec::with_capacity(rows.len());
+    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
     for (position, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
-        for (expr, _) in order {
+        for (at, (expr, _)) in order.iter().enumerate() {
             let bound = bind(expr, row)?;
             let resolved = resolve_subqueries_with_outer(db, vindex, bound, schema, row).await?;
             let v = predicate::eval_row(&resolved, schema, row)?;
-            keys.push(predicate::interval_text_sort_key(&resolved, v, schema));
+            keys.push(predicate::text_key(text_keys.as_deref(), at, v));
         }
         keyed.push((keys, position));
     }
@@ -27457,13 +27497,15 @@ pub(crate) fn interval_text_rows(schema: &Schema, rows: &mut [Vec<Value>]) {
 /// Whether MySQL merges the derived table `q` into the query that selects
 /// from it, rather than writing its rows to a temporary table: it has no
 /// `LIMIT`, aggregate, `HAVING` or set operation (`DISTINCT`, `GROUP BY` and
-/// windows mark their columns themselves). Of one it merges, an interval's
-/// text is still the interval (see [`elyra_core::IntervalText`]).
+/// windows mark their columns themselves), and reads a table: one without
+/// `FROM` is a row of constants MySQL writes out. Of one it merges, an
+/// interval's text is still the interval (see [`elyra_core::IntervalText`]).
 fn merged_by_mysql(q: &SqlQuery) -> bool {
     let SetExpr::Select(select) = q.body.as_ref() else {
         return false;
     };
-    q.limit.is_none()
+    !select.from.is_empty()
+        && q.limit.is_none()
         && q.offset.is_none()
         && q.fetch.is_none()
         && select.having.is_none()
@@ -30623,12 +30665,13 @@ fn sort_full_rows(
     // expensive (any expression), so observe the deadline while doing it.
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
     for (i, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
-        for (e, _) in order {
+        for (at, (e, _)) in order.iter().enumerate() {
             let v = predicate::eval_row(e, schema, row)?;
-            keys.push(predicate::interval_text_sort_key(e, v, schema));
+            keys.push(predicate::text_key(text_keys.as_deref(), at, v));
         }
         keyed.push((keys, i));
     }
@@ -30646,13 +30689,15 @@ fn sort_mutation_matches(
 ) -> Result<()> {
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed = Vec::with_capacity(rows.len());
+    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
     for (position, (_, row)) in rows.iter().enumerate() {
         check.tick()?;
         let keys = order
             .iter()
-            .map(|(expr, _)| {
+            .enumerate()
+            .map(|(at, (expr, _))| {
                 let v = predicate::eval_row(expr, schema, row)?;
-                Ok(predicate::interval_text_sort_key(expr, v, schema))
+                Ok(predicate::text_key(text_keys.as_deref(), at, v))
             })
             .collect::<Result<Vec<_>>>()?;
         keyed.push((keys, position));
@@ -30726,23 +30771,29 @@ fn order_output_rows(
             Key::Expr(e) => predicate::cmp_collation(e, e, schema),
         })
         .collect();
+    // Whether each key sorts by an interval's text, decided once.
+    let text: Vec<bool> = cols
+        .iter()
+        .map(|key| match key {
+            Key::Column(c) => {
+                let column = &schema.columns[*c];
+                column.ty == ColumnType::Text && column.result_metadata.interval_text.is_some()
+            }
+            Key::Expr(e) => predicate::is_interval_text_key(e, schema),
+        })
+        .collect();
+    let text_keys = text.contains(&true).then_some(text);
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         let key = cols
             .iter()
-            .map(|key| match key {
-                Key::Column(c) => {
-                    let mut v = row[*c].clone();
-                    let column = &schema.columns[*c];
-                    if column.ty == ColumnType::Text
-                        && column.result_metadata.interval_text.is_some()
-                    {
-                        interval_text_value(&mut v);
-                    }
-                    Ok(v)
-                }
-                Key::Expr(e) => predicate::eval_row(e, schema, row)
-                    .map(|v| predicate::interval_text_sort_key(e, v, schema)),
+            .enumerate()
+            .map(|(at, key)| {
+                let v = match key {
+                    Key::Column(c) => row[*c].clone(),
+                    Key::Expr(e) => predicate::eval_row(e, schema, row)?,
+                };
+                Ok(predicate::text_key(text_keys.as_deref(), at, v))
             })
             .collect::<Result<Vec<Value>>>()?;
         keyed.push((key, i));
@@ -31108,6 +31159,16 @@ pub(crate) fn typed_variable(
     digits: u8,
     strict: bool,
 ) -> Result<Value> {
+    // A zero month or day (`'2024-00-10'`) is kept where `NO_ZERO_IN_DATE`
+    // allows it, as MySQL keeps it; ElyraSQL's dates cannot hold one, and
+    // it was the zero date.
+    if matches!(ty, ColumnType::Date | ColumnType::DateTime)
+        && matches!(v, Value::Text(_))
+        && !diag::modes().no_zero_in_date
+        && stored_datetime_checked(&v) == Err(elyra_core::datetime::NotADate::ZeroInDate)
+    {
+        return Ok(v);
+    }
     let mut column = ColumnDef::new(name, ty.clone(), true);
     column.result_metadata.fractional_digits = Some(digits);
     coerce_to_column(v, &column, strict)

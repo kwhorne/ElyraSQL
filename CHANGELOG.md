@@ -6,6 +6,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- A stored procedure's DATE, DATETIME, TIMESTAMP and TIME parameters and
+  variables now hold their type. In strict SQL mode an invalid value set to
+  one (`CALL p('2024-02-30')`, `SET d = 'garbage'`, a DEFAULT of
+  `'0000-00-00'` with `NO_ZERO_DATE`) fails with 1292, as in MySQL; it was
+  accepted as text. Without strict mode it is converted with a warning, as a
+  column converts it.
+
 ### Fixed
 
 - An interval over an operand that is neither a date nor a time
@@ -35,7 +44,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
   a trigger's `NEW` and `OLD` values, keep their type: an interval over one
   is a DATE, DATETIME or TIME, `CREATE TABLE ... AS SELECT` in a procedure
   declares `datetime`, `d + 0` is `20240131` and `NEW.t + INTERVAL 1 HOUR`
-  is `11:00:00`. They were put into the statement as text.
+  is `11:00:00`. They were put into the statement as text. A
+  DATETIME(n) or TIME(n) keeps its `n` fractional digits, and where
+  `NO_ZERO_IN_DATE` is not set a DATE keeps a zero month or day
+  (`'2024-00-10'`), as in MySQL.
+- `SUM`, `AVG`, `STD`, `VAR_*` and `BIT_*` over an interval's text from a
+  derived table, view or CTE read the interval's number, as MySQL does:
+  `SUM(x)` over 2024-02-01 and 2024-02-29 05:06:07 is 20240249290808, a
+  DOUBLE. `SUM` over a VARCHAR is a DOUBLE, as in MySQL; it was sent as
+  text.
 - An interval over `LAST_DAY()`, `DATE()`, `COALESCE()` or `CASE` of dates
   is a DATE in a grouped or aggregate query too (`LAST_DAY(MAX(d)) +
   INTERVAL 1 DAY`); it was text.

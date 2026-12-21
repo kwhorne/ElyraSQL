@@ -1208,3 +1208,119 @@ async fn a_procedures_dates_keep_their_type() {
         "20240131 11:00:00 2024-02-01"
     );
 }
+
+#[tokio::test]
+async fn an_aggregate_reads_a_derived_intervals_date() {
+    // MySQL 8.4.3's SUM, AVG, STD, VAR_* and BIT_* read an interval over text
+    // that a derived table, view or CTE merges into the query as the
+    // interval: its date's number (20240201 and 20240229050607), summed as a
+    // DOUBLE. Its text's number was summed: 4048, sent as a string. Written
+    // to a temporary table first (`LIMIT`, a derived table without `FROM`,
+    // `DISTINCT`) it is the text, and its number 2024, as before.
+    use elyra_core::ColumnType as T;
+    let (e, s) = text_engine().await;
+    for sql in [
+        "CREATE VIEW itv AS SELECT id, v + INTERVAL 1 DAY AS x FROM it",
+        "CREATE TABLE it2 (id INT PRIMARY KEY, v VARCHAR(30))",
+        "INSERT INTO it2 VALUES (1, '2024-01-31'), (2, '2024-02-28 05:06:07'), (3, NULL)",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    let derived = "(SELECT v + INTERVAL 1 DAY AS x FROM it) q";
+    let cases: &[(String, &str)] = &[
+        (
+            format!("SELECT SUM(x), MAX(x) + 0, AVG(x) FROM {derived}"),
+            "20240249290808 2024 10120124645404",
+        ),
+        (
+            format!("SELECT BIT_OR(x), BIT_AND(x), BIT_XOR(x), ROUND(STD(x)) FROM {derived}"),
+            "20240230383599 18907209 20240211476390 10120104405203",
+        ),
+        (
+            "SELECT SUM(x), AVG(x) FROM itv".into(),
+            "20240249290808 10120124645404",
+        ),
+        (
+            "WITH c AS (SELECT v + INTERVAL 1 DAY AS x FROM it) SELECT SUM(x), AVG(x) FROM c"
+                .into(),
+            "20240249290808 10120124645404",
+        ),
+        (
+            "SELECT SUM(x), AVG(x) FROM (SELECT v + INTERVAL 1 DAY AS x FROM it LIMIT 5) q".into(),
+            "4048 2024",
+        ),
+        (
+            "SELECT SUM(x), x + 0 FROM (SELECT '2024-01-31' + INTERVAL 1 HOUR AS x) q".into(),
+            "2024 2024",
+        ),
+        (format!("SELECT AVG(DISTINCT x) FROM {derived}"), "2024"),
+    ];
+    for (sql, want) in cases {
+        let (columns, got) = typed(&e, &s, sql).await;
+        assert_eq!(got.join(";"), *want, "{sql}");
+        assert!(
+            columns.iter().all(|(ty, ..)| *ty != T::Text),
+            "{sql}: {columns:?}"
+        );
+    }
+    // `SUM(v)` over a VARCHAR is a DOUBLE in MySQL; it was text.
+    let (columns, got) = typed(&e, &s, "SELECT SUM(v) FROM it2").await;
+    assert_eq!(
+        (columns[0].0.clone(), got.join(";")),
+        (T::Float, "4048".into())
+    );
+}
+
+#[tokio::test]
+async fn a_procedure_keeps_zero_in_date_and_digits() {
+    // MySQL 8.4.3, with a procedure created under sql_mode '': a DATE
+    // variable keeps a zero month or day ('2024-00-10', '2024-01-00'), and an
+    // interval over one is NULL. The zero date took its place. A
+    // DATETIME(3) and a TIME(2) parameter keep their digits: the value is
+    // rounded to them and the column has 3 and 2 decimals. It had 6.
+    let (e, s) = engine().await;
+    for sql in [
+        "SET sql_mode = ''",
+        "CREATE PROCEDURE zq(IN q DATETIME(3), IN r TIME(2)) BEGIN \
+         DECLARE e DATE DEFAULT '2024-00-10'; DECLARE f DATE DEFAULT '2024-01-00'; \
+         SELECT e, f, e + INTERVAL 1 DAY AS g, q, r, q + INTERVAL 1 SECOND AS h; END",
+        "SET sql_mode = DEFAULT",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    let mut results = e
+        .execute(
+            "CALL zq('2024-01-31 10:00:00.1234', '10:00:00.555')",
+            Privilege::Admin,
+            &s,
+        )
+        .await
+        .unwrap();
+    let Some(QueryResult::Rows(mut stream)) = results
+        .drain(..)
+        .find(|r| matches!(r, QueryResult::Rows(_)))
+    else {
+        panic!("no rows");
+    };
+    let digits: Vec<Option<u8>> = stream.schema.columns[3..]
+        .iter()
+        .map(|c| c.result_metadata.fractional_digits)
+        .collect();
+    let row: Vec<String> = stream.next_batch(1).await.unwrap()[0]
+        .iter()
+        .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+        .collect();
+    assert_eq!(
+        row,
+        [
+            "2024-00-10",
+            "2024-01-00",
+            "NULL",
+            // The values, which the server sends with the column's digits.
+            "2024-01-31 10:00:00.123000",
+            "10:00:00.560000",
+            "2024-01-31 10:00:01.123000"
+        ]
+    );
+    assert_eq!(digits, [Some(3), Some(2), Some(3)]);
+}
