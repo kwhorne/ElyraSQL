@@ -157,11 +157,74 @@ Notes and current limitations:
 - A refused privilege is MySQL's error: 1142 for a table, 1143 for a column,
   1227 for the account statements, 1044 / 1045 for `GRANT` on a database /
   globally, with MySQL's text.
-- The host part of `'user'@'host'` is accepted but ignored for users
-  (accounts are host-independent: any host names them). A role has the host
-  it was created with (`CREATE ROLE 'r'@'localhost'`; `%` by default), and a
-  statement must name it with that host. ElyraSQL holds one account per
-  name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist.
+- Accounts are `'user'@'host'`, as in MySQL: `'u'@'localhost'` and
+  `'u'@'%'` are two accounts, each with its own password, privileges and
+  roles, and a statement names one by its host (`%` when none is given;
+  hosts are lower-cased). An account stored before accounts had hosts is
+  `'u'@'%'`.
+- **Login matching.** A login as `u` uses, of the accounts named `u`, the
+  one with the most specific host that matches the client, as MySQL 8.4
+  orders them: an IPv4 address, then a netmask (`10.0.0.0/255.0.0.0` or
+  `10.0.0.0/8`; the wider later), then a name, then patterns by how late
+  their first `%` or `_` comes (`127.0.0.%` before `127.%`), then `%`, then
+  the empty host. Only that account's password is tried: a wrong one is
+  refused even if a less specific account of the name would take it. The
+  client is `localhost` (and its address) when it connects over the
+  loopback (`127.0.0.0/8`, `::1`), as MySQL resolves it, and only its
+  address otherwise -- ElyraSQL does no DNS lookups, as with MySQL's
+  `skip_name_resolve`, so a name pattern such as `%.example.com` matches
+  no remote client. **A proxy or tunnel on the server's machine** (an SSH
+  tunnel, a local connection pooler, a sidecar) makes every client it
+  forwards connect from the loopback: they all match `'u'@'localhost'`
+  accounts, whatever their real address. Do not give `localhost` accounts
+  more than such clients may have. If the account picked is locked
+  (`ACCOUNT LOCK`, or a role), its password is checked and the right one
+  refused with 3118, as in MySQL; if it is anonymous, the login is refused
+  with 1045 -- never tried as another account. ElyraSQL creates no
+  anonymous accounts (`CREATE USER ''`); a client sending an empty user
+  name is always refused, and so are `--user ''` and `--auth ':pw'`. An
+  account configured at startup (`--user`, `--auth`) matches any host and
+  is looked up first, so `CREATE USER` and `CREATE ROLE` refuse its name
+  (1235) -- a role by it would be granted to it -- and the server logs a
+  warning at start for a stored user or role an earlier version let share
+  it.
+- A session only ever runs as the account its login verified: the server
+  refuses (1045) a connection whose authentication set no account, whatever
+  the protocol layer concluded.
+- A view runs as the account its definer matches, as MySQL finds it: the
+  account of the definer's name that a login from the definer's host would
+  use. A definer that matches no account -- dropped, or never created --
+  is refused (1449, or 1045 for an account that is no administrator), as in
+  MySQL. Only a definer that is an account configured at startup reads
+  everything -- and, on a server started with no account configured,
+  `root` when no stored account matches it (ElyraSQL's own administrator,
+  which procedures and triggers run as). On a server with `--user` or
+  `--auth`, `root` is a name like any other.
+- **A dropped account's open sessions hold nothing.** From their next
+  statement they read and write no table and run no privileged statement;
+  `SELECT 1` and `CURRENT_USER()` still answer. A session is bound to the
+  account it logged in to: an account created again under the same name
+  and host is another, and the old session holds nothing of it. MySQL
+  keeps a dropped account's global privileges in its open sessions until
+  they end, and gives them an account created again under the name;
+  ElyraSQL does neither. (Until this version, such a session read every table,
+  and one whose account had a global write privilege wrote every table.)
+- With the password policy on, `IDENTIFIED WITH mysql_native_password AS
+  ''` (and the hash of the empty password) is refused as `IDENTIFIED BY ''`
+  is. The hash of a weak but non-empty password cannot be checked and is
+  accepted.
+- Account names with `::` in them, or ending in `:`, cannot be created:
+  their grants would be stored under keys another account's can be read
+  as. The server logs a warning at start for any such account an earlier
+  version created.
+- Downgrading below the version that introduced accounts with hosts is
+  unsafe once an account at a host other than `%`, a locked account, or a
+  view whose definer is such an account exists: older versions ignore
+  locks and read such a view as having no stored definer, which reads
+  everything.
+- An account holds its own privileges only. MySQL also applies database,
+  table and column grants by user name and client host, so its
+  `'u'@'localhost'` reads a table granted to `'u'@'%'`; ElyraSQL does not.
 - Passwords are stored only as `SHA1(SHA1(password))`.
 - A privilege change takes effect on the account's **next statement**, on every
   connection -- replicas included -- for `SELECT`, `INSERT`, `UPDATE`,
@@ -171,7 +234,8 @@ Notes and current limitations:
   as in MySQL. The tier the account itself
   had when it logged in (its own `ADMIN`, for instance) holds for that
   connection until it reconnects, as MySQL keeps global privileges for a
-  connected client.
+  connected client -- unless the account is dropped, which ends them at
+  once.
 - A user granted a role holds the role's privileges as their own -- in every
   statement (`CREATE PROCEDURE`, `RENAME TABLE`, `GRANT`, `BACKUP` included),
   for the connection slot reserved for administrators, and for `COM_DEBUG`.

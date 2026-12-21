@@ -318,16 +318,50 @@ gaps:
   `COM_RESET_CONNECTION` keeps them, all as in MySQL. Roles have hosts
   (`CREATE ROLE 'r'@'localhost'`, `%` by default, lower-cased), shown by
   `CURRENT_ROLE()`, `SHOW GRANTS`, `mysql.user`, `mysql.role_edges`,
-  `mysql.default_roles` and the errors. Differences: ElyraSQL holds one
-  account per name, so `'r'@'%'` and `'r'@'localhost'` cannot both exist
-  (1396, `CREATE ROLE 'r'@'localhost', 'r'@'%'` included), and a user (not
-  a role) matches any host;
-  `information_schema.applicable_roles` / `enabled_roles` do not exist;
-  `mandatory_roles` is not supported.
+  `mysql.default_roles` and the errors; `'r'@'%'` and `'r'@'localhost'`
+  are two roles. Differences: `information_schema.applicable_roles` /
+  `enabled_roles` do not exist; `mandatory_roles` is not supported.
+- **Accounts are `'name'@'host'`**, as in MySQL 8.4: users and roles alike,
+  in `CREATE`/`DROP`/`ALTER USER`, `SET PASSWORD`, `GRANT`, `REVOKE`, `SHOW
+  GRANTS`, `CURRENT_USER()` (`u@localhost`), `mysql.user`, view definers and
+  the errors (1396, 1410, 1141, 1133, 3162/3163 notes, with MySQL's texts).
+  A login uses the most specific account whose host matches the client
+  (see [security](security.md)); a loopback client is `localhost`, as
+  MySQL resolves it, so `USER()` is `u@localhost`. Differences: ElyraSQL
+  resolves no host names (a remote client matches by address only, as with
+  `skip_name_resolve`); anonymous accounts (`''@'host'`) are refused, and a
+  login MySQL would give one is refused (1045); an account holds only its
+  own privileges, where MySQL also applies database, table and column
+  grants made to another account of the same name whose host matches the
+  client; inside a view whose definer matched another host's account
+  (`'app'@'localhost'` running as `'app'@'%'`), `CURRENT_USER()` is the
+  definer as written, where MySQL gives the account; `RENAME USER` is not
+  supported; names with `::` in them or ending in `:` are refused (1235);
+  a role created by 1.13.35 at a host other than `%` keeps its bare name,
+  so `'r'@'%'` cannot be created beside it until it is dropped and created
+  again; the open sessions of a dropped account hold nothing from their
+  next statement, even once an account of the same name and host is
+  created again, where MySQL keeps their global privileges until they end
+  and gives them the new account's; `CREATE USER` and `CREATE ROLE` refuse
+  the name of an account configured at startup (1235); with the password policy on, `IDENTIFIED WITH
+  mysql_native_password AS ''` is refused as `IDENTIFIED BY ''` is.
+- **Account clauses.** `ACCOUNT LOCK` / `UNLOCK` (3118 at login, as in
+  MySQL), `IDENTIFIED BY 'pw'`, `IDENTIFIED WITH mysql_native_password |
+  caching_sha2_password [BY 'pw' | AS '*hash']` (a `mysql_native_password`
+  hash only; MySQL 8.4 has that plugin off by default and answers 1524),
+  several accounts in one `ALTER USER`, and the defaults `SHOW CREATE USER`
+  writes (`REQUIRE NONE`, `PASSWORD EXPIRE DEFAULT | NEVER`, `PASSWORD
+  HISTORY DEFAULT`, zero limits, ...). Refused with 1235: `PASSWORD EXPIRE`
+  and its intervals, `REQUIRE` anything but `NONE`, non-zero resource
+  limits and `FAILED_LOGIN_ATTEMPTS`, `COMMENT`, `ATTRIBUTE`, `DEFAULT
+  ROLE` in `CREATE`/`ALTER USER`, random passwords (`IDENTIFIED BY RANDOM
+  PASSWORD`, `TO RANDOM`), `REPLACE` / `RETAIN CURRENT PASSWORD`, other
+  plugins, a `caching_sha2_password` hash. Not supported: `SHOW CREATE
+  USER`.
 - Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
   statements), 1044 and 1045 (`GRANT` on `db.*` and `*.*`), with MySQL's
-  text. The host in 1142/1143 is `USER()`'s, `127.0.0.1` for a loopback client
-  where MySQL (without `skip_name_resolve`) says `localhost`. Still ElyraSQL's
+  text. The host in 1142/1143 is `USER()`'s (`localhost` for a loopback
+  client, as in MySQL), in 1044/1045 the account's. Still ElyraSQL's
   own 1105: `UPDATE ... WHERE` without SELECT (1142 for the table where MySQL
   gives 1143 for the column; so is an `ON DUPLICATE KEY UPDATE` that reads
   the row), a multi-table `UPDATE`/`DELETE` by an account with only table

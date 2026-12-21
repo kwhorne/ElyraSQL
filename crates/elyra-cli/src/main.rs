@@ -257,6 +257,9 @@ fn parse_auth_spec(spec: &str) -> anyhow::Result<(String, String, elyra_core::Pr
         "read" | "readonly" => elyra_core::Privilege::Read,
         other => anyhow::bail!("unknown role '{other}' (use admin|write|read)"),
     };
+    if parts[0].is_empty() {
+        anyhow::bail!("--auth needs a user name, got '{spec}'");
+    }
     Ok((parts[0].to_string(), parts[1].to_string(), role))
 }
 
@@ -268,6 +271,11 @@ fn bootstrap_accounts(
 ) -> anyhow::Result<Vec<(String, String, elyra_core::Privilege)>> {
     let mut entries = Vec::new();
     if let Some(u) = user {
+        // An empty name would be an account no client names but one sending
+        // an empty user name, and it would be an administrator.
+        if u.is_empty() {
+            anyhow::bail!("--user needs a user name");
+        }
         entries.push((u, password, elyra_core::Privilege::Admin));
     }
     for spec in auth {
@@ -720,4 +728,21 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_account_tests {
+    use super::{bootstrap_accounts, parse_auth_spec};
+
+    /// An account configured at startup must have a name: an empty one was
+    /// an administrator that a client sending an empty user name logged in
+    /// as.
+    #[test]
+    fn an_empty_startup_account_name_is_refused() {
+        assert!(parse_auth_spec(":pw:admin").is_err());
+        assert!(parse_auth_spec(":pw").is_err());
+        assert!(bootstrap_accounts(Some(String::new()), "pw".into(), vec![]).is_err());
+        assert!(parse_auth_spec("u:pw:read").is_ok());
+        assert!(bootstrap_accounts(Some("root".into()), "pw".into(), vec![]).is_ok());
+    }
 }
