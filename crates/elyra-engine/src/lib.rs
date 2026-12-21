@@ -12994,6 +12994,8 @@ mod prepared_plan_tests;
 #[cfg(test)]
 mod conversion_warnings_tests;
 #[cfg(test)]
+mod join_comparison_tests;
+#[cfg(test)]
 mod text_limit_tests;
 #[cfg(test)]
 mod truncation_tests;

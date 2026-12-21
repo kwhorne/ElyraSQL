@@ -16754,6 +16754,20 @@ enum ComparisonOp {
     GtEq,
 }
 
+impl ComparisonOp {
+    /// The operator with its operands swapped: `a < b` is `b > a`.
+    fn mirrored(self) -> ComparisonOp {
+        match self {
+            ComparisonOp::Eq => ComparisonOp::Eq,
+            ComparisonOp::NotEq => ComparisonOp::NotEq,
+            ComparisonOp::Lt => ComparisonOp::Gt,
+            ComparisonOp::LtEq => ComparisonOp::GtEq,
+            ComparisonOp::Gt => ComparisonOp::Lt,
+            ComparisonOp::GtEq => ComparisonOp::LtEq,
+        }
+    }
+}
+
 impl CrossComparison {
     #[inline]
     fn matches_row(&self, lrow: &[Value], rrow: &[Value]) -> bool {
@@ -16797,20 +16811,19 @@ fn cross_comparison(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<Cro
         B::GtEq => ComparisonOp::GtEq,
         _ => return None,
     };
-    let (left_col, right_col) = if refs_in_schema(left, lschema) && refs_in_schema(right, rschema) {
-        (
-            expr_col_index(left, lschema)?,
-            expr_col_index(right, rschema)?,
-        )
+    // `matches_row` compares the left relation's value with the right's, so
+    // a condition written the other way round (`d.x > t.a` with `t` on the
+    // left) swaps its operands and mirrors its operator: `t.a < d.x`.
+    let (lexpr, rexpr, op) = if refs_in_schema(left, lschema) && refs_in_schema(right, rschema) {
+        (left, right, op)
     } else if refs_in_schema(right, lschema) && refs_in_schema(left, rschema) {
-        (
-            expr_col_index(right, lschema)?,
-            expr_col_index(left, rschema)?,
-        )
+        (right, left, op.mirrored())
     } else {
         return None;
     };
-    let bin = expr_collation(left, lschema).is_bin() || expr_collation(right, rschema).is_bin();
+    let left_col = expr_col_index(lexpr, lschema)?;
+    let right_col = expr_col_index(rexpr, rschema)?;
+    let bin = expr_collation(lexpr, lschema).is_bin() || expr_collation(rexpr, rschema).is_bin();
     Some(CrossComparison {
         left_col,
         right_col,
