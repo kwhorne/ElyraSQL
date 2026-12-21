@@ -1871,6 +1871,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("max_allowed_packet", "67108864".into()),
         ("max_connections", "151".into()),
         ("max_error_count", diag::DEFAULT_MAX_ERROR_COUNT.to_string()),
+        ("max_sp_recursion_depth", "0".into()),
         ("net_buffer_length", "16384".into()),
         ("net_read_timeout", "30".into()),
         ("net_write_timeout", "60".into()),
@@ -1986,6 +1987,7 @@ pub fn show_variables(
                 "foreign_key_checks" => if db.foreign_key_checks() { "ON" } else { "OFF" }.into(),
                 "group_concat_max_len" => db.group_concat_max_len().to_string(),
                 "cte_max_recursion_depth" => db.cte_max_recursion_depth().to_string(),
+                "max_sp_recursion_depth" => db.max_sp_recursion_depth().to_string(),
                 "sql_mode" => db.sql_mode(),
                 "max_error_count" => db.diagnostics().max_error_count().to_string(),
                 "sql_notes" => if db.diagnostics().sql_notes() {
@@ -7391,7 +7393,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     };
     // MySQL's OK info ("Records: 3  Duplicates: 1  Warnings: 0") comes with
     // an INSERT of several rows or from a SELECT; one row's VALUES has none.
-    let records = rows.len() as u64;
+    let mut records = rows.len() as u64;
     let with_info = from_select || records > 1;
 
     // Upsert mode: REPLACE INTO, INSERT IGNORE, ON DUPLICATE KEY UPDATE.
@@ -7590,11 +7592,14 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         .collect();
     for (row_index, vals) in rows.into_iter().enumerate() {
         if vals.len() != target.len() {
-            return Err(Error::Query(format!(
-                "column count mismatch: {} values for {} columns",
-                vals.len(),
-                target.len()
-            )));
+            // MySQL's 1136, with its text; it was 1105.
+            return Err(Error::Raised(
+                1136,
+                format!(
+                    "Column count doesn't match value count at row {}",
+                    row_index + 1
+                ),
+            ));
         }
 
         let mut row = vec![Value::Null; def.schema.columns.len()];
@@ -7673,6 +7678,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         match check_row(&checks, &def, &mut row, None, row_index + 1, lenient) {
             Err(error @ Error::CheckViolated(_)) if ignore => {
                 ignored(&error);
+                // MySQL counts it in neither Records nor Duplicates.
+                records = records.saturating_sub(1);
                 continue;
             }
             other => other?,
@@ -7703,12 +7710,30 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         built = built
             .into_iter()
             .zip(violations)
-            .filter_map(|(row, violation)| violation.is_none().then_some(row))
+            .filter_map(|(row, violation)| match violation {
+                // Left out with MySQL's warning 1452; it went silently.
+                Some(fk) => {
+                    ignored(&Error::ForeignKey(foreign_key_text(
+                        &def,
+                        &def.foreign_keys[fk],
+                    )));
+                    None
+                }
+                None => Some(row),
+            })
             .collect();
     }
+    // Fast path (below): a plain INSERT or INSERT IGNORE into a PK table,
+    // outside a transaction or as the first write of an INSERT IGNORE's own
+    // statement transaction, with no triggers.
+    let fast = !replace
+        && !on_dup
+        && has_pk
+        && (!db.in_txn() || (ignore && trigs.is_empty() && db.in_empty_statement_txn()));
     // INSERT IGNORE skips a row that collides on any unique key, not only the
-    // primary key: checking the primary key alone wrote the duplicate.
-    if ignore && !on_dup && index::has_unique(&def) {
+    // primary key: checking the primary key alone wrote the duplicate. The
+    // fast path finds a collision as it writes, and checks only then.
+    if ignore && !on_dup && !fast && index::has_unique(&def) {
         built = skip_unique_conflicts(db, &def, built).await?;
     }
     // REPLACE deletes every row the new row collides with, as a DELETE would,
@@ -7751,11 +7776,16 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         replaced = Some(cascade_puts);
     }
 
-    // Fast path: a plain INSERT (no IGNORE/REPLACE/ON DUPLICATE) into a PK
-    // table outside a transaction detects duplicates inside the write
-    // transaction itself (redb returns the previous value), avoiding any
-    // existence read. This is the bulk-load hot path.
-    if !replace && !on_dup && !ignore && has_pk && !db.in_txn() {
+    // Fast path: a plain INSERT (no REPLACE/ON DUPLICATE) into a PK table
+    // outside a transaction detects duplicates inside the write transaction
+    // itself (redb returns the previous value), avoiding any existence read.
+    // This is the bulk-load hot path. An INSERT IGNORE takes it too -- `LOAD
+    // DATA LOCAL` is one -- as the only write of its statement transaction:
+    // the write is atomic and refuses a taken key, so committing it by itself
+    // is committing the transaction. When a row collides, nothing is written
+    // and the rows go the way below, in the transaction, which leaves the
+    // colliding ones out.
+    if fast {
         check_widths_batch(db, &def, &built, &[]).await?;
         if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
             check_fk_batch(db, &def, &built).await?;
@@ -7785,44 +7815,56 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         new_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         aux_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let affected = built.len() as u64;
+        // The rows IGNORE left out before the write are its duplicates, as
+        // the slow path counts them (MySQL's info).
         let info = if with_info {
-            records_info(records, 0)
+            records_info(records, records.saturating_sub(affected))
         } else {
             String::new()
         };
         // Storage refuses a duplicate key without knowing whose it is; find
         // the row and key so the error names them, as MySQL's does.
-        if let Err(error) = db
+        let committed = match db
             .raw_db()
             .commit_insert(new_puts, aux_puts, Vec::new())
             .await
         {
-            return Err(match error {
-                Error::Duplicate(DuplicateError::Entry, _) => {
-                    insert_duplicate(db, &def, &built).await?.unwrap_or(error)
+            Ok(()) => true,
+            Err(Error::Duplicate(DuplicateError::Entry, _)) if ignore => false,
+            Err(error) => {
+                return Err(match error {
+                    Error::Duplicate(DuplicateError::Entry, _) => {
+                        insert_duplicate(db, &def, &built).await?.unwrap_or(error)
+                    }
+                    other => other,
+                })
+            }
+        };
+        if committed {
+            if !after_ins.is_empty() {
+                for (_, row) in &built {
+                    queue_after(db, &after_ins, &def.schema, Some(row), None)?;
                 }
-                other => other,
+            }
+            db.set_last_insert_id(first_generated_id);
+            return Ok(QueryResult::Insert {
+                affected_rows: affected,
+                last_insert_id: if first_generated_id != 0 {
+                    first_generated_id as u64
+                } else {
+                    built
+                        .iter()
+                        .rev()
+                        .find_map(|(_, row)| stored_auto_id(row))
+                        .unwrap_or(0)
+                },
+                info,
             });
         }
-        if !after_ins.is_empty() {
-            for (_, row) in &built {
-                queue_after(db, &after_ins, &def.schema, Some(row), None)?;
-            }
+        // A collision: the rows go the way below, the colliding ones left out.
+        if ignore && index::has_unique(&def) {
+            built = skip_unique_conflicts(db, &def, built).await?;
         }
-        db.set_last_insert_id(first_generated_id);
-        return Ok(QueryResult::Insert {
-            affected_rows: affected,
-            last_insert_id: if first_generated_id != 0 {
-                first_generated_id as u64
-            } else {
-                built
-                    .iter()
-                    .rev()
-                    .find_map(|(_, row)| stored_auto_id(row))
-                    .unwrap_or(0)
-            },
-            info,
-        });
     }
 
     // ON DUPLICATE KEY UPDATE runs row by row, each colliding row updated as
@@ -15340,6 +15382,7 @@ pub async fn matview_is_stale(db: &Session, name: &str) -> Result<bool> {
 }
 
 /// A parsed `LOAD DATA INFILE` statement.
+#[derive(Clone)]
 pub struct LoadSpec {
     pub path: String,
     pub table: String,
@@ -15348,6 +15391,27 @@ pub struct LoadSpec {
     pub enclosed: Option<char>,
     pub line_term: String,
     pub ignore: usize,
+    /// `LOAD DATA LOCAL`: as in MySQL, errors in the data are warnings, as
+    /// with `IGNORE`.
+    pub local: bool,
+    /// `REPLACE` or `IGNORE` before `INTO TABLE`: what a duplicate key does.
+    pub duplicates: LoadDuplicates,
+}
+
+/// What `LOAD DATA` does with a row whose key is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadDuplicates {
+    Error,
+    Ignore,
+    Replace,
+}
+
+impl LoadSpec {
+    /// Whether errors in the data are warnings: `IGNORE`, or `LOCAL`, which
+    /// MySQL treats as `IGNORE`.
+    pub fn lenient(&self) -> bool {
+        self.local || self.duplicates == LoadDuplicates::Ignore
+    }
 }
 
 /// Parse `LOAD DATA [LOCAL] INFILE '<path>' INTO TABLE <t> [FIELDS TERMINATED BY
@@ -15408,12 +15472,21 @@ pub fn parse_load_data(sql: &str) -> Result<LoadSpec> {
         .find("lines terminated by")
         .and_then(|p| quoted(p + "lines terminated by".len()))
         .unwrap_or_else(|| "\n".to_string());
-    let ignore = lower.find("ignore").and_then(|p| {
+    // `IGNORE n LINES`: an `IGNORE` before `INTO TABLE` is the duplicate
+    // handling, and was read as this one, which made a file's header a row.
+    let ignore = lower.match_indices("ignore").find_map(|(p, _)| {
         sql[p + "ignore".len()..]
             .split_whitespace()
             .next()
             .and_then(|n| n.parse::<usize>().ok())
     });
+    let before_into: Vec<&str> = lower[..into].split_whitespace().collect();
+    let duplicates = match before_into.last() {
+        Some(&"replace") => LoadDuplicates::Replace,
+        Some(&"ignore") => LoadDuplicates::Ignore,
+        _ => LoadDuplicates::Error,
+    };
+    let local = lower[..infile].split_whitespace().any(|w| w == "local");
     // Optional explicit column list: the last `(...)` group.
     let cols = if let (Some(open), Some(close)) = (sql.rfind('('), sql.rfind(')')) {
         if open < close && open > into {
@@ -15436,6 +15509,8 @@ pub fn parse_load_data(sql: &str) -> Result<LoadSpec> {
         enclosed,
         line_term,
         ignore: ignore.unwrap_or(0),
+        local,
+        duplicates,
     })
 }
 
@@ -15485,8 +15560,14 @@ pub fn load_batches<'a>(
 /// The `INSERT` for one batch of [`load_batches`]: the statement a client would
 /// send (`INSERT INTO t (cols) VALUES ...`), built without printing the rows.
 pub fn load_insert(spec: &LoadSpec, rows: Vec<Vec<Expr>>) -> Result<sqlparser::ast::Statement> {
+    let verb = match spec.duplicates {
+        LoadDuplicates::Replace => "REPLACE",
+        // LOCAL is IGNORE, as in MySQL.
+        _ if spec.lenient() => "INSERT IGNORE",
+        _ => "INSERT",
+    };
     let sql = format!(
-        "INSERT INTO `{}`{} VALUES (NULL)",
+        "{verb} INTO `{}`{} VALUES (NULL)",
         spec.table,
         load_column_list(spec)
     );
@@ -15534,6 +15615,8 @@ mod load_data_tests {
             enclosed: None,
             line_term: "\n".into(),
             ignore: 0,
+            local: false,
+            duplicates: super::LoadDuplicates::Error,
         }
     }
 

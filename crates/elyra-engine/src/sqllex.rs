@@ -623,15 +623,19 @@ pub fn split_statements(sql: &str) -> Option<Vec<String>> {
     let expanded = expand_version_comments(sql, mysql_version_id());
     let code = expanded.as_deref().unwrap_or(sql);
     let mut statements: Vec<String> = Vec::new();
+    let mut routine = false;
     let mut offset = 0usize;
     for part in split_top_level(code, ';') {
         let written = &sql[offset..offset + part.len()];
         offset += part.len() + 1;
         if has_code(&part) {
+            // Read as code: mysqldump writes `/*!50003 CREATE*/ ...
+            // /*!50003 PROCEDURE p() BEGIN ...; END */`.
+            routine |= defines_routine(&part);
             statements.push(written.to_string());
         }
     }
-    if statements.len() < 2 || statements.iter().any(|s| defines_routine(s)) {
+    if statements.len() < 2 || routine {
         return None;
     }
     Some(statements)
@@ -1512,6 +1516,11 @@ mod tests {
         );
         assert_eq!(
             split("CREATE PROCEDURE p() BEGIN SELECT 1; SELECT 2; END"),
+            None
+        );
+        // As mysqldump writes a procedure: it was split at its body's `;`.
+        assert_eq!(
+            split("/*!50003 CREATE*/ /*!50020 DEFINER=`root`@`localhost`*/ /*!50003 PROCEDURE `d3`() BEGIN SELECT 'd3'; END */;"),
             None
         );
         assert_eq!(

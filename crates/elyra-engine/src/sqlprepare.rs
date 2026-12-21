@@ -396,6 +396,27 @@ impl Engine {
                         _ => return Err(Error::WrongArguments("EXECUTE")),
                     }
                 }
+                // A `CALL` takes the variables themselves, as MySQL binds
+                // them: an OUT or INOUT parameter is written back to its
+                // variable. Their values used to be pasted in, so OUT was
+                // lost (and is now 1414, a value where a variable belongs).
+                if crate::is_call_text(&stmt.sql) {
+                    let variables: Vec<String> = using
+                        .iter()
+                        .map(|v| {
+                            let plain = v
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+                            if plain {
+                                format!("@{v}")
+                            } else {
+                                format!("@`{}`", v.replace('`', "``"))
+                            }
+                        })
+                        .collect();
+                    let bound = params::bind(&stmt.sql, &variables).map_err(Error::Query)?;
+                    return Box::pin(self.execute_as(&bound, privilege, user, sess)).await;
+                }
                 let literals: Vec<String> = using
                     .iter()
                     .enumerate()

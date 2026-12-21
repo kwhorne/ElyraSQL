@@ -9070,15 +9070,17 @@ async fn qualifier_preflight_review_regressions() {
     c.query_drop("CREATE PROCEDURE local_procedure() BEGIN SELECT 1; END")
         .await
         .unwrap();
-    for sql in [
-        "DROP TRIGGER missing_database.local_trigger",
-        "DROP PROCEDURE missing_database.local_procedure",
-        "CALL missing_database.local_procedure()",
+    // A trigger of a missing database is 1049; a routine is 1305, as in
+    // MySQL 8.4.3.
+    for (sql, code) in [
+        ("DROP TRIGGER missing_database.local_trigger", 1049),
+        ("DROP PROCEDURE missing_database.local_procedure", 1305),
+        ("CALL missing_database.local_procedure()", 1305),
     ] {
         let error = c.query_drop(sql).await.unwrap_err();
         assert!(
-            matches!(error, mysql_async::Error::Server(ref error) if error.code == 1049),
-            "{sql}: expected 1049, got {error:?}"
+            matches!(error, mysql_async::Error::Server(ref error) if error.code == code),
+            "{sql}: expected {code}, got {error:?}"
         );
     }
     c.query_drop("INSERT INTO trigger_schema VALUES (7)")
@@ -21550,6 +21552,167 @@ async fn limit_operands_on_both_protocols() {
     }
     let left: Option<i64> = c.query_first("SELECT COUNT(*) FROM lim").await.unwrap();
     assert_eq!(left, Some(3));
+}
+
+/// A prepared `CALL` with `?` for an OUT or INOUT parameter, over the binary
+/// protocol: the parameters come back as a result set of their own before
+/// the final OK, as MySQL 8.4.3 sends them (`b` = 30; `x` = 'ab!', `y` =
+/// 1.5 after the procedure's own result set). The values used to be pasted
+/// in, the OUT value was lost, and with the argument checks it was 1414.
+/// `CALL po(?, @o)` writes `@o`.
+#[tokio::test]
+async fn prepared_call_returns_out_parameters_over_the_binary_protocol() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE PROCEDURE po(IN a INT, OUT b INT) BEGIN SET b = a * 10; END")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE PROCEDURE pio(INOUT x VARCHAR(10), OUT y DECIMAL(5,2)) \
+         BEGIN SELECT 'rs' AS r; SET x = CONCAT(x, '!'); SET y = 1.5; END",
+    )
+    .await
+    .unwrap();
+
+    async fn result_sets(
+        c: &mut mysql_async::Conn,
+        sql: &str,
+        params: Vec<mysql_async::Value>,
+    ) -> Vec<(Vec<String>, Vec<Vec<mysql_async::Value>>)> {
+        let mut out = Vec::new();
+        let mut result = c.exec_iter(sql, params).await.unwrap();
+        loop {
+            let columns = result
+                .columns_ref()
+                .iter()
+                .map(|c| c.name_str().into_owned())
+                .collect::<Vec<_>>();
+            let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+            if !columns.is_empty() {
+                out.push((columns, rows.into_iter().map(|r| r.unwrap()).collect()));
+            }
+            if result.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    let sets = result_sets(
+        &mut c,
+        "CALL po(?, ?)",
+        vec![mysql_async::Value::Int(3), mysql_async::Value::NULL],
+    )
+    .await;
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0].0, ["b"]);
+    assert_eq!(sets[0].1, [vec![mysql_async::Value::Int(30)]]);
+
+    let sets = result_sets(
+        &mut c,
+        "CALL pio(?, ?)",
+        vec![
+            mysql_async::Value::Bytes(b"ab".to_vec()),
+            mysql_async::Value::NULL,
+        ],
+    )
+    .await;
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert_eq!(sets[0].0, ["r"]);
+    assert_eq!(sets[1].0, ["x", "y"]);
+    assert_eq!(sets[1].1[0][0], mysql_async::Value::Bytes(b"ab!".to_vec()));
+
+    let sets = result_sets(&mut c, "CALL po(?, @o)", vec![mysql_async::Value::Int(4)]).await;
+    assert!(sets.is_empty(), "{sets:?}");
+    let o: Option<i64> = c.query_first("SELECT @o").await.unwrap();
+    assert_eq!(o, Some(40));
+    // The variables that carried the parameters are gone.
+    let hidden: Option<Option<i64>> = c.query_first("SELECT @__elyra_ps_out_1").await.unwrap();
+    assert_eq!(hidden, Some(None));
+}
+
+/// A prepared `CALL` with OUT parameters, for a client that did not set
+/// `CLIENT_PS_MULTI_RESULTS` (Connector/Python's pure driver sets only
+/// `CLIENT_MULTI_RESULTS`): the procedure's rows and the final OK, no OUT
+/// parameters, and the connection goes on. The OUT parameters' result set
+/// used to be sent to any client, and broke such a one. Without
+/// `CLIENT_MULTI_RESULTS` the rows are 1312; with both flags the OUT
+/// parameters follow, flagged `SERVER_PS_OUT_PARAMS` in the EOF after their
+/// column definitions. Packets as MySQL 8.4.3 sends them.
+#[tokio::test]
+async fn prepared_call_out_parameters_need_client_ps_multi_results() {
+    const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+    const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE PROCEDURE pio(INOUT x VARCHAR(10), OUT y DECIMAL(5,2)) \
+         BEGIN SELECT 'rs' AS r; SET x = CONCAT(x, '!'); SET y = 1.5; END",
+    )
+    .await
+    .unwrap();
+    drop(c);
+
+    let status = |eof: &[u8]| {
+        assert_eq!(eof[0], 0xfe, "an EOF packet: {eof:?}");
+        u16::from_le_bytes([eof[3], eof[4]])
+    };
+    let ok_status = |ok: &[u8]| {
+        assert_eq!(ok[0], 0x00, "an OK packet: {ok:?}");
+        u16::from_le_bytes([ok[3], ok[4]])
+    };
+    for flags in [
+        CLIENT_MULTI_RESULTS,
+        CLIENT_PS_MULTI_RESULTS,
+        CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS,
+    ] {
+        let mut c = RawConn::connect_with(srv.port, flags).await;
+        c.command(0x02, b"elyra").await;
+        let ok = c.reply(0x16, b"CALL pio(?, ?)").await;
+        assert_eq!(ok[0], 0x00, "prepare: {ok:?}");
+        let id = [ok[1], ok[2], ok[3], ok[4]];
+        assert_eq!(u16::from_le_bytes([ok[7], ok[8]]), 2);
+        for _ in 0..3 {
+            c.read_packet().await; // two parameters and their EOF
+        }
+        // 'ab' and NULL: a null bitmap with the second bit, new types bound.
+        let mut execute = id.to_vec();
+        execute.extend_from_slice(&[0, 1, 0, 0, 0, 0b10, 1, 0xfd, 0, 0x06, 0, 2, b'a', b'b']);
+        let first = c.reply(0x17, &execute).await;
+        if flags == CLIENT_PS_MULTI_RESULTS {
+            assert_eq!(
+                raw_error(&first),
+                (
+                    1312,
+                    "PROCEDURE elyra.pio can't return a result set in the given context"
+                        .to_string()
+                )
+            );
+        } else {
+            assert_eq!(first, [1], "{flags:#x}");
+            c.read_packet().await; // the column
+            c.read_packet().await; // EOF
+            assert_eq!(c.read_packet().await, [0, 0, 2, b'r', b's']);
+            assert_ne!(status(&c.read_packet().await) & 0x0008, 0);
+            if flags & CLIENT_PS_MULTI_RESULTS != 0 {
+                assert_eq!(c.read_packet().await, [2], "{flags:#x}");
+                c.read_packet().await; // x
+                c.read_packet().await; // y
+                                       // SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXISTS
+                assert_eq!(status(&c.read_packet().await) & 0x1008, 0x1008);
+                let row = c.read_packet().await;
+                assert_eq!(&row[..6], [0, 0, 3, b'a', b'b', b'!']);
+                assert_eq!(status(&c.read_packet().await) & 0x0008, 0x0008);
+            }
+            assert_eq!(ok_status(&c.read_packet().await) & 0x0008, 0, "{flags:#x}");
+        }
+        // The connection goes on.
+        assert_eq!(c.reply(0x03, b"SELECT 42").await, [1], "{flags:#x}");
+        c.read_packet().await;
+        c.read_packet().await;
+        assert_eq!(c.read_packet().await, [2, b'4', b'2']);
+        assert_eq!(c.read_packet().await[0], 0xfe);
+    }
 }
 
 /// `ONLY_FULL_GROUP_BY` on the binary protocol, as MySQL 8.4.3 answers it:

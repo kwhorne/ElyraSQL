@@ -178,6 +178,7 @@ pub(crate) async fn column_definitions<'a, I, W>(
     i: I,
     w: &mut PacketWriter<W>,
     client_capabilities: CapabilityFlags,
+    status: StatusFlags,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = &'a Column>,
@@ -187,5 +188,20 @@ where
     let i = i.into_iter();
     w.write_lenenc_int(i.len() as u64)?;
     w.end_packet().await?;
-    write_column_definitions_41(i, w, client_capabilities, false).await
+    if status.is_empty() {
+        return write_column_definitions_41(i, w, client_capabilities, false).await;
+    }
+    let deprecate_eof = client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF);
+    write_column_definitions_41(
+        i,
+        w,
+        client_capabilities | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+        false,
+    )
+    .await?;
+    if deprecate_eof {
+        Ok(())
+    } else {
+        write_eof_packet(w, status, 0).await
+    }
 }

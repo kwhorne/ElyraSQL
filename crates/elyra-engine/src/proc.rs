@@ -33,8 +33,9 @@ pub enum Flow {
     Normal,
     Leave(String),
     Iterate(String),
-    /// An EXIT handler fired: unwind the whole procedure body.
-    Exit,
+    /// An EXIT handler declared in the block at this depth fired: unwind to
+    /// the end of that block (0, the procedure's own, ends the procedure).
+    Exit(usize),
 }
 
 /// A condition a handler responds to.
@@ -42,8 +43,45 @@ pub enum Flow {
 pub enum Cond {
     NotFound,
     SqlException,
+    SqlWarning,
     SqlState(String),
     Code(u64),
+    /// A condition declared by name (`DECLARE c CONDITION FOR ...`).
+    Named(String),
+}
+
+impl Cond {
+    /// Whether this condition matches `raised`. A warning raises no
+    /// condition here, so `SQLWARNING` matches nothing; `NOT FOUND` is
+    /// SQLSTATE `02000`, as is MySQL's 1329. A named condition has to be
+    /// resolved (see [`Handler::resolved`]) before it matches.
+    pub fn matches(&self, raised: Raised<'_>) -> bool {
+        match (self, raised) {
+            (Cond::NotFound, Raised::NotFound) => true,
+            (Cond::SqlState(s), Raised::NotFound) => s == "02000",
+            (Cond::Code(c), Raised::NotFound) => *c == 1329,
+            (Cond::SqlException, Raised::Error(_)) => true,
+            (Cond::SqlState(s), Raised::Error(e)) => s.as_bytes() == e.sqlstate(),
+            (Cond::Code(c), Raised::Error(e)) => *c == u64::from(e.mysql_code()),
+            _ => false,
+        }
+    }
+
+    /// The condition value, for comparing handlers of one block: `NOT FOUND`
+    /// is SQLSTATE `02000`, as MySQL compares them.
+    pub(crate) fn value(&self) -> Cond {
+        match self {
+            Cond::NotFound => Cond::SqlState("02000".into()),
+            other => other.clone(),
+        }
+    }
+}
+
+/// What a handler is asked to handle: no row (`NOT FOUND`), or an error.
+#[derive(Debug, Clone, Copy)]
+pub enum Raised<'a> {
+    NotFound,
+    Error(&'a Error),
 }
 
 /// What a handler does after running its action.
@@ -59,17 +97,29 @@ pub struct Handler {
     pub kind: HandlerKind,
     pub conds: Vec<Cond>,
     pub action: Box<ProcStmt>,
+    /// The depth of the block it is declared in, once declared (0 for the
+    /// procedure's own block).
+    pub depth: usize,
 }
 
 impl Handler {
-    /// Whether this handler responds to the given condition (`not_found` picks
-    /// NOT FOUND / SQLSTATE 02000; otherwise any SQL error).
-    pub fn matches(&self, not_found: bool) -> bool {
-        self.conds.iter().any(|c| match c {
-            Cond::NotFound => not_found,
-            Cond::SqlState(s) => (s == "02000") == not_found,
-            Cond::SqlException | Cond::Code(_) => !not_found,
-        })
+    /// Whether this handler responds to `raised`.
+    pub fn matches(&self, raised: Raised<'_>) -> bool {
+        self.conds.iter().any(|c| c.matches(raised))
+    }
+
+    /// This handler with every named condition replaced by what it was
+    /// declared for; a name not declared matches nothing.
+    pub fn resolved(&self, conditions: &HashMap<String, Cond>) -> Handler {
+        let mut handler = self.clone();
+        for cond in &mut handler.conds {
+            if let Cond::Named(name) = cond {
+                if let Some(value) = conditions.get(&name.to_ascii_lowercase()) {
+                    *cond = value.clone();
+                }
+            }
+        }
+        handler
     }
 }
 
@@ -84,8 +134,13 @@ pub struct Cursor {
 #[derive(Default)]
 pub struct ProcCtx {
     pub cursor_defs: HashMap<String, String>,
+    /// Declared conditions, by lowercased name.
+    pub conditions: HashMap<String, Cond>,
     pub cursors: HashMap<String, Cursor>,
     pub handlers: Vec<Handler>,
+    /// How many `BEGIN ... END` blocks deep the running statement is: 0 in
+    /// the procedure's own.
+    pub depth: usize,
     /// The result set of every `SELECT` the body ran, in order -- including
     /// those of nested `CALL`s -- which the `CALL` sends to the client, as
     /// MySQL does. Read when the `SELECT` runs, so later statements in the
@@ -94,9 +149,25 @@ pub struct ProcCtx {
     /// Rows affected by the last statement the body ran (0 for a `SELECT`):
     /// what MySQL reports in the `CALL`'s final OK.
     pub last_affected: u64,
+    /// The variables the running blocks' declarations hide, innermost
+    /// last: put back at a block's end, and while a handler of an outer
+    /// block runs, so that its action sees the variables of its own scope.
+    pub shadowed: Vec<Shadowed>,
     /// The variables and parameters declared as a date or time, by name: a
     /// value set to one is converted to its type (see [`temporal_type`]).
     pub var_types: HashMap<String, VarType>,
+}
+
+/// A variable a block's `DECLARE` hides (see [`ProcCtx::shadowed`]).
+pub struct Shadowed {
+    /// The depth of the block that declares it.
+    pub depth: usize,
+    /// Its name, lowercased.
+    pub name: String,
+    /// The value of the variable it hides, or `None` when it hides none.
+    pub hidden: Option<elyra_core::Value>,
+    /// The declared date or time type of the variable it hides, if any.
+    pub hidden_type: Option<VarType>,
 }
 
 /// A date or time type a variable or parameter is declared with: its column
@@ -173,6 +244,11 @@ pub enum ProcStmt {
     },
     Leave(String),
     Iterate(String),
+    /// A nested `[label:] BEGIN ... END [label]` block, or a handler's.
+    Block {
+        label: Option<String>,
+        body: Vec<ProcStmt>,
+    },
     /// `DECLARE cur CURSOR FOR <select>`
     DeclareCursor {
         name: String,
@@ -189,6 +265,11 @@ pub enum ProcStmt {
     CloseCursor(String),
     /// `DECLARE {CONTINUE|EXIT} HANDLER FOR <cond>[, ...] <action>`
     DeclareHandler(Handler),
+    /// `DECLARE name CONDITION FOR {SQLSTATE [VALUE] 'xxxxx' | error_code}`
+    DeclareCondition {
+        name: String,
+        value: Cond,
+    },
     Sql(String),
 }
 
@@ -284,6 +365,26 @@ fn kw_at(s: &str, kw: &str) -> bool {
 }
 
 /// Classify an inline statement (after THEN/ELSE/DO/LOOP) into a ProcStmt.
+/// The assignments of `SET a = 1, b = a + 1` (after `SET `), each its own
+/// statement, run in turn as in MySQL; `None` when one has no `=`. Only the
+/// first used to be made, with the rest read into its value.
+fn set_assignments(rest: &str) -> Option<Vec<ProcStmt>> {
+    crate::sqllex::split_top_level(rest, ',')
+        .iter()
+        .map(|assignment| {
+            let eq = assignment.find('=')?;
+            Some(ProcStmt::Set {
+                name: assignment[..eq]
+                    .trim()
+                    .trim_end_matches(':')
+                    .trim()
+                    .to_string(),
+                expr: assignment[eq + 1..].trim().to_string(),
+            })
+        })
+        .collect()
+}
+
 fn inline_stmt(s: &str) -> ProcStmt {
     let low = s.to_ascii_lowercase();
     if low.starts_with("leave ") {
@@ -291,14 +392,14 @@ fn inline_stmt(s: &str) -> ProcStmt {
     } else if low.starts_with("iterate ") {
         ProcStmt::Iterate(s[8..].trim().to_string())
     } else if low.starts_with("set ") {
-        let rest = &s[4..];
-        if let Some(eq) = rest.find('=') {
-            ProcStmt::Set {
-                name: rest[..eq].trim().to_string(),
-                expr: rest[eq + 1..].trim().to_string(),
-            }
-        } else {
-            ProcStmt::Sql(s.to_string())
+        match set_assignments(&s[4..]) {
+            Some(mut sets) if sets.len() == 1 => sets.remove(0),
+            // Several assignments, run in turn.
+            Some(sets) => ProcStmt::Block {
+                label: None,
+                body: sets,
+            },
+            None => ProcStmt::Sql(s.to_string()),
         }
     } else {
         ProcStmt::Sql(s.to_string())
@@ -317,56 +418,133 @@ fn parse_handler(part: &str) -> Result<ProcStmt> {
     let for_pos = low
         .find(" for ")
         .ok_or_else(|| Error::Parse("HANDLER requires FOR".into()))?;
-    let after = rest[for_pos + " for ".len()..].trim();
-    // Consume condition tokens; the first token that is not part of a condition
-    // (nor a comma) begins the action.
-    let bytes: Vec<&str> = after.split_whitespace().collect();
+    let mut after = rest[for_pos + " for ".len()..].trim_start();
+    // A comma-separated list of conditions; what follows the last is the
+    // action. A name that is no condition keyword is a declared condition.
     let mut conds = Vec::new();
-    let mut k = 0;
-    while k < bytes.len() {
-        let w = bytes[k].trim_end_matches(',').to_ascii_lowercase();
-        match w.as_str() {
-            "not"
-                if k + 1 < bytes.len()
-                    && bytes[k + 1]
-                        .trim_end_matches(',')
-                        .eq_ignore_ascii_case("found") =>
-            {
-                conds.push(Cond::NotFound);
-                k += 2;
-            }
-            "sqlexception" => {
-                conds.push(Cond::SqlException);
-                k += 1;
-            }
-            "sqlwarning" => {
-                conds.push(Cond::SqlException);
-                k += 1;
-            }
-            "sqlstate" if k + 1 < bytes.len() => {
-                let s = bytes[k + 1].trim_matches(['\'', '"', ',']).to_string();
-                conds.push(Cond::SqlState(s));
-                k += 2;
-            }
-            other if other.parse::<u64>().is_ok() => {
-                conds.push(Cond::Code(other.parse().unwrap()));
-                k += 1;
-            }
-            _ => break,
+    loop {
+        let (cond, rest) = parse_condition(after)
+            .ok_or_else(|| Error::Parse("HANDLER requires a condition".into()))?;
+        conds.push(cond);
+        after = rest.trim_start();
+        match after.strip_prefix(',') {
+            Some(more) => after = more.trim_start(),
+            None => break,
         }
     }
-    if conds.is_empty() {
-        return Err(Error::Parse("HANDLER requires a condition".into()));
-    }
-    let action_text = bytes[k..].join(" ");
-    if action_text.trim().is_empty() {
+    let action_text = after.trim();
+    if action_text.is_empty() {
         return Err(Error::Parse("HANDLER requires an action".into()));
     }
     Ok(ProcStmt::DeclareHandler(Handler {
         kind,
         conds,
-        action: Box::new(inline_stmt(action_text.trim())),
+        action: Box::new(inline_stmt(action_text)),
+        depth: 0,
     }))
+}
+
+/// One condition value at the start of `text` -- `SQLSTATE [VALUE] 'xxxxx'`,
+/// an error code, `SQLWARNING`, `NOT FOUND`, `SQLEXCEPTION` or a declared
+/// condition's name -- and the text after it.
+fn parse_condition(text: &str) -> Option<(Cond, &str)> {
+    let word_end = |t: &str| {
+        t.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+            .unwrap_or(t.len())
+    };
+    let end = word_end(text);
+    let (word, rest) = text.split_at(end);
+    let lower = word.to_ascii_lowercase();
+    match lower.as_str() {
+        "" => {
+            // A quoted condition name.
+            let quote = text.chars().next().filter(|c| *c == '`')?;
+            let close = text[1..].find(quote)? + 1;
+            Some((Cond::Named(text[1..close].to_string()), &text[close + 1..]))
+        }
+        "sqlstate" => {
+            let mut rest = rest.trim_start();
+            if rest
+                .get(..5)
+                .is_some_and(|w| w.eq_ignore_ascii_case("value"))
+            {
+                rest = rest[5..].trim_start();
+            }
+            let quote = rest.chars().next().filter(|c| *c == '\'' || *c == '"')?;
+            let close = rest[1..].find(quote)? + 1;
+            Some((
+                Cond::SqlState(rest[1..close].to_string()),
+                &rest[close + 1..],
+            ))
+        }
+        "sqlwarning" => Some((Cond::SqlWarning, rest)),
+        "sqlexception" => Some((Cond::SqlException, rest)),
+        "not" => {
+            let rest = rest.trim_start();
+            let found = word_end(rest);
+            rest[..found]
+                .eq_ignore_ascii_case("found")
+                .then(|| (Cond::NotFound, &rest[found..]))
+        }
+        _ if lower.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((Cond::Code(lower.parse().ok()?), rest))
+        }
+        _ => Some((Cond::Named(word.to_string()), rest)),
+    }
+}
+
+/// Parse `DECLARE name CONDITION FOR <value>`, or `None` when `part` is no
+/// condition declaration.
+fn parse_declare_condition(part: &str) -> Option<Result<ProcStmt>> {
+    let rest = part["declare".len()..].trim_start();
+    let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+    let (name, after) = rest.split_at(end);
+    let after = after.trim_start();
+    let keyword = after.get(..9)?;
+    if !keyword.eq_ignore_ascii_case("condition") || !after[9..].starts_with(char::is_whitespace) {
+        return None;
+    }
+    let after = after[9..].trim_start();
+    let Some(value) = after
+        .get(..3)
+        .filter(|f| f.eq_ignore_ascii_case("for"))
+        .map(|_| after[3..].trim_start())
+    else {
+        return Some(Err(Error::Parse("CONDITION requires FOR".into())));
+    };
+    Some(match parse_condition(value) {
+        Some((value @ (Cond::SqlState(_) | Cond::Code(_)), rest)) if rest.trim().is_empty() => {
+            Ok(ProcStmt::DeclareCondition {
+                name: name.trim_matches('`').to_string(),
+                value,
+            })
+        }
+        _ => Err(Error::Parse(
+            "CONDITION FOR takes SQLSTATE 'xxxxx' or an error code".into(),
+        )),
+    })
+}
+
+/// The names of `DECLARE a, b, c type ...` (after `DECLARE `), and the text
+/// after them.
+fn declared_names(rest: &str) -> (Vec<String>, &str) {
+    let mut names = Vec::new();
+    let mut rest = rest.trim_start();
+    loop {
+        let end = rest
+            .find(|c: char| c.is_whitespace() || c == ',')
+            .unwrap_or(rest.len());
+        if end == 0 {
+            break;
+        }
+        names.push(rest[..end].trim_matches('`').to_string());
+        rest = rest[end..].trim_start();
+        match rest.strip_prefix(',') {
+            Some(more) => rest = more.trim_start(),
+            None => break,
+        }
+    }
+    (names, rest)
 }
 
 /// Insert `;` boundaries around control-flow keywords so that block headers and
@@ -387,6 +565,10 @@ fn normalize(body: &str) -> String {
     };
     let mut i = 0;
     let mut prev = String::new();
+    // How many CASE expressions (`SELECT CASE WHEN a THEN b ELSE c END`) are
+    // open: their WHEN, THEN, ELSE and END are not the statements'. A CASE
+    // that starts a statement is the CASE statement.
+    let mut case_depth = 0usize;
     while i < cs.len() {
         let c = cs[i];
         // A keyword in a string, a quoted name or a comment is no keyword: a
@@ -408,6 +590,27 @@ fn normalize(body: &str) -> String {
             }
             let word: String = cs[start..i].iter().collect();
             let low = word.to_ascii_lowercase();
+            if case_depth > 0 {
+                match low.as_str() {
+                    "case" => case_depth += 1,
+                    "end" => case_depth -= 1,
+                    _ => {}
+                }
+                out.push_str(&word);
+                prev = low;
+                continue;
+            }
+            if low == "case" && prev != "end" {
+                let before = out.trim_end();
+                let starts_statement =
+                    before.is_empty() || before.ends_with(';') || before.ends_with(':');
+                if !starts_statement {
+                    case_depth = 1;
+                    out.push_str(&word);
+                    prev = low;
+                    continue;
+                }
+            }
             if BEFORE.contains(&low.as_str()) && prev != "end" {
                 ensure_semi(&mut out);
                 out.push(' ');
@@ -429,6 +632,23 @@ fn normalize(body: &str) -> String {
     out
 }
 
+/// The label after a loop's `END LOOP|WHILE|REPEAT`, if any, has to be the
+/// loop's: MySQL's 1310 otherwise.
+fn end_label(after: &str, label: &Option<String>) -> Result<()> {
+    let end = after.trim();
+    if end.is_empty()
+        || label
+            .as_deref()
+            .is_some_and(|l| l.eq_ignore_ascii_case(end))
+    {
+        return Ok(());
+    }
+    Err(Error::Raised(
+        1310,
+        format!("End-label {end} without match"),
+    ))
+}
+
 /// Parse a procedure body into procedural statements.
 pub fn parse(body: &str) -> Result<Vec<ProcStmt>> {
     let parts = split_parts(&normalize(body));
@@ -438,13 +658,77 @@ pub fn parse(body: &str) -> Result<Vec<ProcStmt>> {
 
 /// Parse statements until one of `terminators` (e.g. `END IF`) is reached; the
 /// cursor is left on the terminator part.
+/// The terminator of [`parse_block`] that is a block's `END [label]`, which
+/// `END IF`, `END LOOP` and the like are not.
+const BLOCK_END: &str = "\0end";
+
+/// Whether `sql` opens a block -- `BEGIN`, or `label: BEGIN` -- and its label
+/// as written.
+pub(crate) fn block_start(sql: &str) -> Option<Option<&str>> {
+    let sql = sql.trim();
+    if sql.eq_ignore_ascii_case("begin") {
+        return Some(None);
+    }
+    let (label, rest) = sql.split_once(':')?;
+    let label = label.trim().trim_matches('`');
+    let is_name = !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+    (is_name && rest.trim().eq_ignore_ascii_case("begin")).then_some(Some(label))
+}
+
+/// Whether `sql` closes a block: `END`, or `END label`.
+pub(crate) fn is_block_end(sql: &str) -> bool {
+    let mut words = sql.split_whitespace();
+    words.next().is_some_and(|w| w.eq_ignore_ascii_case("end"))
+        && words.next().is_none_or(|label| {
+            let keyword = ["if", "loop", "while", "repeat", "case"]
+                .iter()
+                .any(|k| label.eq_ignore_ascii_case(k));
+            !keyword
+                && label
+                    .trim_matches('`')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        })
+        && words.next().is_none()
+}
+
+/// The statements of a block whose `BEGIN` is the part before `*i`, up to
+/// its `END [label]`, which is consumed.
+fn parse_nested_block(parts: &[String], i: &mut usize, label: Option<String>) -> Result<ProcStmt> {
+    let body = parse_block(parts, i, &[BLOCK_END])?;
+    let Some(end) = parts.get(*i) else {
+        return Err(Error::Parse("BEGIN without END".into()));
+    };
+    end_label(end.trim()["end".len()..].trim().trim_matches('`'), &label)?;
+    *i += 1;
+    Ok(ProcStmt::Block { label, body })
+}
+
 fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<Vec<ProcStmt>> {
     let mut out = Vec::new();
     while *i < parts.len() {
         let part = parts[*i].clone();
         let low = part.to_ascii_lowercase();
-        if terminators.iter().any(|t| low.starts_with(t)) {
+        if terminators.iter().any(|t| {
+            if *t == BLOCK_END {
+                is_block_end(&part)
+            } else {
+                low.starts_with(t)
+            }
+        }) {
             return Ok(out);
+        }
+        // A nested `[label:] BEGIN ... END [label]`: a block of its own. It
+        // used to run as the statements `BEGIN` and `END` -- a transaction
+        // started and committed in the middle of the procedure.
+        if let Some(label) = block_start(&part) {
+            let label = label.map(str::to_string);
+            *i += 1;
+            out.push(parse_nested_block(parts, i, label)?);
+            continue;
         }
         // Optional statement label: `name: WHILE|LOOP|REPEAT ...`.
         let (label, part) = match part.find(':') {
@@ -479,6 +763,7 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
             if *i >= parts.len() {
                 return Err(Error::Parse("LOOP without END LOOP".into()));
             }
+            end_label(&parts[*i]["end loop".len()..], &label)?;
             *i += 1;
             out.push(ProcStmt::Loop { label, body });
         } else if kw_at(&part, "repeat") {
@@ -501,11 +786,13 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
                 Some(e) => up[5..e].trim().to_string(),
                 None => up[5..].trim().to_string(),
             };
-            if ulow.contains("end repeat") {
+            if let Some(e) = ulow.find("end repeat") {
+                end_label(&up[e + "end repeat".len()..], &label)?;
                 *i += 1;
             } else {
                 *i += 1;
                 if *i < parts.len() && parts[*i].to_ascii_lowercase().starts_with("end repeat") {
+                    end_label(&parts[*i]["end repeat".len()..], &label)?;
                     *i += 1;
                 }
             }
@@ -545,8 +832,20 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
             out.push(ProcStmt::DeclareCursor { name, query });
             *i += 1;
         } else if kw_at(&part, "declare ") && low.contains(" handler ") {
-            out.push(parse_handler(&part)?);
+            let mut handler = parse_handler(&part)?;
             *i += 1;
+            // An action `BEGIN ... END` is the handler's block: the parts up
+            // to its END. They used to run where the handler was declared,
+            // and the action was the statement `BEGIN`.
+            if let ProcStmt::DeclareHandler(h) = &mut handler {
+                if let ProcStmt::Sql(action) = &*h.action {
+                    if let Some(label) = block_start(action) {
+                        let label = label.map(str::to_string);
+                        *h.action = parse_nested_block(parts, i, label)?;
+                    }
+                }
+            }
+            out.push(handler);
         } else if kw_at(&part, "open ") {
             out.push(ProcStmt::OpenCursor(part[5..].trim().to_string()));
             *i += 1;
@@ -574,38 +873,40 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
                 .collect();
             out.push(ProcStmt::Fetch { cursor, vars });
             *i += 1;
+        } else if let Some(condition) = kw_at(&part, "declare ")
+            .then(|| parse_declare_condition(&part))
+            .flatten()
+        {
+            out.push(condition?);
+            *i += 1;
         } else if kw_at(&part, "declare ") {
-            let rest = part[8..].trim();
-            // name type [DEFAULT expr]
-            let name = rest
-                .split_whitespace()
-                .next()
-                .ok_or_else(|| Error::Parse("DECLARE needs a name".into()))?
-                .to_string();
-            let default_at = low.find("default");
-            let default = default_at.map(|p| part[p + "default".len()..].trim().to_string());
-            // The type, between the name and any DEFAULT.
-            let ty = rest
-                .get(name.len()..)
-                .and_then(|after| {
-                    let end = after
-                        .to_ascii_lowercase()
-                        .find("default")
-                        .unwrap_or(after.len());
-                    after.get(..end)
-                })
-                .and_then(temporal_type);
-            out.push(ProcStmt::Declare { name, default, ty });
+            // name [, name ...] type [DEFAULT expr]: each name a variable.
+            // Only the first used to be declared, named `a,`.
+            let (names, after) = declared_names(&part[8..]);
+            if names.is_empty() {
+                return Err(Error::Parse("DECLARE needs a name".into()));
+            }
+            let default = low
+                .find("default")
+                .map(|p| part[p + "default".len()..].trim().to_string());
+            // The type, between the names and any DEFAULT.
+            let end = after
+                .to_ascii_lowercase()
+                .find("default")
+                .unwrap_or(after.len());
+            let ty = after.get(..end).and_then(temporal_type);
+            for name in names {
+                out.push(ProcStmt::Declare {
+                    name,
+                    default: default.clone(),
+                    ty: ty.clone(),
+                });
+            }
             *i += 1;
         } else if kw_at(&part, "set ") {
-            let rest = &part[4..];
-            let eq = rest
-                .find('=')
-                .ok_or_else(|| Error::Parse("SET needs '='".into()))?;
-            out.push(ProcStmt::Set {
-                name: rest[..eq].trim().to_string(),
-                expr: rest[eq + 1..].trim().to_string(),
-            });
+            out.extend(
+                set_assignments(&part[4..]).ok_or_else(|| Error::Parse("SET needs '='".into()))?,
+            );
             *i += 1;
         } else if kw_at(&part, "if ") {
             out.push(parse_if(parts, i)?);
@@ -621,8 +922,10 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
 fn split_header(part: &str, kw: &str, sep: &str) -> Result<(String, Option<String>)> {
     let after = part[kw.len()..].to_string();
     let low = after.to_ascii_lowercase();
+    // The last: the header ends its part (see `normalize`), and a CASE
+    // expression in the condition has a THEN of its own.
     let sp = low
-        .find(sep)
+        .rfind(sep)
         .ok_or_else(|| Error::Parse(format!("expected {} in {}", sep.to_uppercase(), kw.trim())))?;
     let cond = after[..sp].trim().to_string();
     let inline = after[sp + sep.len()..].trim().to_string();
@@ -696,6 +999,7 @@ fn parse_while(
     if *i >= parts.len() {
         return Err(Error::Parse("WHILE without END WHILE".into()));
     }
+    end_label(&parts[*i]["end while".len()..], &label)?;
     *i += 1; // consume END WHILE
     Ok(ProcStmt::While { label, cond, body })
 }

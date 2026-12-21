@@ -69,6 +69,9 @@ mod role_host_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
+mod routine_check;
+#[cfg(test)]
+mod routine_lock_load_error_tests;
 #[cfg(test)]
 mod routine_sql_mode_tests;
 mod rowdec;
@@ -200,6 +203,8 @@ pub struct Engine {
     /// Set while this node only serves reads -- a replica, or a cluster node
     /// that is not the leader (see [`Engine::with_node_read_only`]).
     node_read_only: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The global system variables `SET GLOBAL` changes.
+    globals: std::sync::Arc<session::GlobalVars>,
     /// Which names are accounts configured at startup (see
     /// [`Engine::set_startup_accounts`]).
     startup_accounts: std::sync::Arc<std::sync::RwLock<StartupAccounts>>,
@@ -252,6 +257,7 @@ impl Engine {
             retry_gates: RetryGates::default(),
             plans: std::sync::Arc::new(plancache::PlanCache::new()),
             node_read_only: None,
+            globals: std::sync::Arc::default(),
             startup_accounts: std::sync::Arc::new(std::sync::RwLock::new(
                 StartupAccounts::default(),
             )),
@@ -515,7 +521,7 @@ impl Engine {
     }
 
     pub fn session(&self) -> Session {
-        Session::new(self.db.clone(), self.locks.clone())
+        Session::new(self.db.clone(), self.locks.clone()).with_globals(self.globals.clone())
     }
 
     /// Drop every temporary table left in the database by a run that ended
@@ -778,60 +784,45 @@ impl Engine {
                     }
                 }
                 ProcStmt::DeclareHandler(h) => {
-                    ctx.handlers.push(h.clone());
+                    let mut handler = h.resolved(&ctx.conditions);
+                    handler.depth = ctx.depth;
+                    ctx.handlers.push(handler);
+                }
+                ProcStmt::Block { label, body } => {
+                    let f = Box::pin(self.run_block(label, body, env, ctx, privilege, user, sess))
+                        .await?;
+                    if f != Flow::Normal {
+                        return Ok(f);
+                    }
+                }
+                ProcStmt::DeclareCondition { name, value } => {
+                    ctx.conditions
+                        .insert(name.to_ascii_lowercase(), value.clone());
                 }
                 ProcStmt::DeclareCursor { name, query } => {
                     ctx.cursor_defs
                         .insert(name.to_ascii_lowercase(), query.clone());
                 }
-                ProcStmt::OpenCursor(name) => {
-                    let key = name.to_ascii_lowercase();
-                    let query =
-                        ctx.cursor_defs.get(&key).cloned().ok_or_else(|| {
-                            Error::Query(format!("cursor '{name}' is not declared"))
-                        })?;
-                    let sql = exec::substitute_vars_pasted(&query, env, |name| {
-                        ctx.var_types.get(name).map(|(_, digits)| *digits)
-                    });
-                    let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
-                    ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
-                }
-                ProcStmt::CloseCursor(name) => {
-                    ctx.cursors.remove(&name.to_ascii_lowercase());
-                }
-                ProcStmt::Fetch { cursor, vars } => {
-                    let key = cursor.to_ascii_lowercase();
-                    let row = {
-                        let cur = ctx.cursors.get_mut(&key).ok_or_else(|| {
-                            Error::Query(format!("cursor '{cursor}' is not open"))
-                        })?;
-                        if cur.pos < cur.rows.len() {
-                            let r = cur.rows[cur.pos].clone();
-                            cur.pos += 1;
-                            Some(r)
-                        } else {
-                            None
-                        }
+                ProcStmt::OpenCursor(_) | ProcStmt::CloseCursor(_) | ProcStmt::Fetch { .. } => {
+                    // A cursor's errors are conditions a handler may take, as
+                    // any statement's: MySQL's 1324 (no such cursor), 1325
+                    // (open already), 1326 (not open), 1328 (the row has
+                    // another number of columns than FETCH has variables) and
+                    // 1329, the NOT FOUND of a FETCH past the last row.
+                    let outcome =
+                        Box::pin(self.run_cursor_stmt(stmt, env, ctx, privilege, user, sess)).await;
+                    let raised = match &outcome {
+                        Ok(()) => continue,
+                        Err(e) if e.mysql_code() == 1329 => proc::Raised::NotFound,
+                        Err(e) => proc::Raised::Error(e),
                     };
-                    match row {
-                        Some(r) => {
-                            for (v, val) in vars.iter().zip(r) {
-                                let key = v.to_ascii_lowercase();
-                                let val = typed_variable(ctx, &key, val, sess)?;
-                                env.insert(key, val);
-                            }
-                        }
-                        None => {
-                            // NOT FOUND: run a matching handler if one is declared.
-                            if let Some(flow) = self
-                                .run_handler(ctx, env, true, privilege, user, sess)
-                                .await?
-                            {
-                                if flow == Flow::Exit {
-                                    return Ok(Flow::Exit);
-                                }
-                            }
-                        }
+                    match self
+                        .run_handler(ctx, env, raised, privilege, user, sess)
+                        .await?
+                    {
+                        Some(f @ Flow::Exit(_)) => return Ok(f),
+                        Some(_) => {}
+                        None => outcome?,
                     }
                 }
                 ProcStmt::Sql(s) if split_select_into(s).is_some() => {
@@ -875,24 +866,53 @@ impl Engine {
                         Ok(true) => {}
                         // No row: MySQL's NOT FOUND condition, as for FETCH.
                         Ok(false) => {
-                            if let Some(Flow::Exit) = self
-                                .run_handler(ctx, env, true, privilege, user, sess)
+                            match self
+                                .run_handler(
+                                    ctx,
+                                    env,
+                                    proc::Raised::NotFound,
+                                    privilege,
+                                    user,
+                                    sess,
+                                )
                                 .await?
                             {
-                                return Ok(Flow::Exit);
+                                Some(f @ Flow::Exit(_)) => return Ok(f),
+                                Some(_) => {}
+                                // Unhandled, MySQL's NOT FOUND is a warning
+                                // here.
+                                None => diag::warning(1329, || {
+                                    "No data - zero rows fetched, selected, or processed".into()
+                                }),
                             }
                         }
                         Err(e) => {
                             match self
-                                .run_handler(ctx, env, false, privilege, user, sess)
+                                .run_handler(
+                                    ctx,
+                                    env,
+                                    proc::Raised::Error(&e),
+                                    privilege,
+                                    user,
+                                    sess,
+                                )
                                 .await?
                             {
-                                Some(Flow::Exit) => return Ok(Flow::Exit),
+                                Some(f @ Flow::Exit(_)) => return Ok(f),
                                 Some(_) => {}
                                 None => return Err(e),
                             }
                         }
                     }
+                }
+                // The CASE statement is not supported: MySQL's not-supported
+                // error (1235), not the syntax error (1064) its first part was.
+                ProcStmt::Sql(s)
+                    if s.split(|c: char| !c.is_ascii_alphabetic())
+                        .next()
+                        .is_some_and(|w| w.eq_ignore_ascii_case("case")) =>
+                {
+                    return Err(Error::Unsupported("CASE statement".into()));
                 }
                 ProcStmt::Sql(s) => {
                     let sql = exec::substitute_vars_pasted(s, env, |name| {
@@ -920,10 +940,17 @@ impl Engine {
                         }
                         Err(e) => {
                             match self
-                                .run_handler(ctx, env, false, privilege, user, sess)
+                                .run_handler(
+                                    ctx,
+                                    env,
+                                    proc::Raised::Error(&e),
+                                    privilege,
+                                    user,
+                                    sess,
+                                )
                                 .await?
                             {
-                                Some(Flow::Exit) => return Ok(Flow::Exit),
+                                Some(f @ Flow::Exit(_)) => return Ok(f),
                                 Some(_) => {} // CONTINUE handler ran: swallow the error
                                 None => return Err(e),
                             }
@@ -935,14 +962,20 @@ impl Engine {
         Ok(Flow::Normal)
     }
 
-    /// Find and run a declared handler matching the current condition. Returns
-    /// `Some(Flow)` if a handler ran (its kind decides continue vs exit), or
-    /// `None` if no handler matched.
+    /// Find and run a declared handler matching the condition `raised`.
+    /// Returns `Some(Flow)` if a handler ran (its kind decides continue vs
+    /// exit), or `None` if no handler matched.
+    ///
+    /// While the handler's action runs, the procedure's handlers are not
+    /// active, as in MySQL: a condition the action raises goes to the caller.
+    /// The action used to be its own handler, so an action that failed --
+    /// `RESIGNAL`, say -- called itself until the stack overflowed and the
+    /// server aborted.
     async fn run_handler(
         &self,
         ctx: &mut proc::ProcCtx,
         env: &mut std::collections::HashMap<String, Value>,
-        not_found: bool,
+        raised: proc::Raised<'_>,
         privilege: Privilege,
         user: &str,
         sess: &Session,
@@ -951,12 +984,42 @@ impl Engine {
             .handlers
             .iter()
             .rev()
-            .find(|h| h.matches(not_found))
-            .map(|h| (h.kind, (*h.action).clone()));
-        let Some((kind, action)) = found else {
+            .find(|h| h.matches(raised))
+            .map(|h| (h.kind, (*h.action).clone(), h.depth));
+        let Some((kind, action, depth)) = found else {
             return Ok(None);
         };
-        Box::pin(self.run_proc(
+        // The action runs in the handler's block, whose handlers -- and
+        // those of the blocks inside it -- are not active meanwhile; an outer
+        // block's are.
+        let first_inactive = ctx
+            .handlers
+            .iter()
+            .position(|h| h.depth >= depth)
+            .unwrap_or(ctx.handlers.len());
+        let inactive = ctx.handlers.split_off(first_inactive);
+        let running_depth = std::mem::replace(&mut ctx.depth, depth);
+        // The action sees the variables of the handler's scope: a variable
+        // a block inside it declares is out of sight, and the one it hides
+        // is back, innermost first.
+        let first_inner = ctx
+            .shadowed
+            .iter()
+            .position(|v| v.depth > depth)
+            .unwrap_or(ctx.shadowed.len());
+        let mut inner_values = Vec::new();
+        for v in ctx.shadowed[first_inner..].iter().rev() {
+            let inner = match &v.hidden {
+                Some(outer) => env.insert(v.name.clone(), outer.clone()),
+                None => env.remove(&v.name),
+            };
+            let inner_type = match &v.hidden_type {
+                Some(outer) => ctx.var_types.insert(v.name.clone(), outer.clone()),
+                None => ctx.var_types.remove(&v.name),
+            };
+            inner_values.push((inner, inner_type));
+        }
+        let ran = Box::pin(self.run_proc(
             std::slice::from_ref(&action),
             env,
             ctx,
@@ -964,11 +1027,189 @@ impl Engine {
             user,
             sess,
         ))
-        .await?;
+        .await;
+        // What the action set, the hidden variables keep; the inner ones are
+        // back in sight.
+        for (v, inner) in ctx.shadowed[first_inner..]
+            .iter_mut()
+            .zip(inner_values.into_iter().rev())
+        {
+            v.hidden = env.get(&v.name).cloned();
+            let (inner, inner_type) = inner;
+            match inner {
+                Some(value) => env.insert(v.name.clone(), value),
+                None => env.remove(&v.name),
+            };
+            match inner_type {
+                Some(ty) => ctx.var_types.insert(v.name.clone(), ty),
+                None => ctx.var_types.remove(&v.name),
+            };
+        }
+        ctx.depth = running_depth;
+        ctx.handlers.truncate(first_inactive);
+        ctx.handlers.extend(inactive);
+        // An outer block's EXIT handler took a condition of the action.
+        if let f @ proc::Flow::Exit(_) = ran? {
+            return Ok(Some(f));
+        }
         Ok(Some(match kind {
-            proc::HandlerKind::Exit => proc::Flow::Exit,
+            proc::HandlerKind::Exit => proc::Flow::Exit(depth),
             proc::HandlerKind::Continue => proc::Flow::Normal,
         }))
+    }
+
+    /// Run a nested `BEGIN ... END` block: what it declares is gone at its
+    /// end, and `LEAVE label` or an EXIT handler of its own ends it.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_block(
+        &self,
+        label: &Option<String>,
+        body: &[proc::ProcStmt],
+        env: &mut std::collections::HashMap<String, Value>,
+        ctx: &mut proc::ProcCtx,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<proc::Flow> {
+        use proc::{Flow, ProcStmt};
+        // What the block's declarations hide, to put back at its end.
+        let shadowed = ctx.shadowed.len();
+        let mut conditions: Vec<(String, Option<proc::Cond>)> = Vec::new();
+        let mut cursors: Vec<(String, Option<String>)> = Vec::new();
+        for stmt in body {
+            match stmt {
+                ProcStmt::Declare { name, .. } => {
+                    let key = name.to_ascii_lowercase();
+                    let hidden = env.get(&key).cloned();
+                    let hidden_type = ctx.var_types.get(&key).cloned();
+                    ctx.shadowed.push(proc::Shadowed {
+                        depth: ctx.depth + 1,
+                        name: key,
+                        hidden,
+                        hidden_type,
+                    });
+                }
+                ProcStmt::DeclareCondition { name, .. } => {
+                    let key = name.to_ascii_lowercase();
+                    let hidden = ctx.conditions.get(&key).cloned();
+                    conditions.push((key, hidden));
+                }
+                ProcStmt::DeclareCursor { name, .. } => {
+                    let key = name.to_ascii_lowercase();
+                    let hidden = ctx.cursor_defs.get(&key).cloned();
+                    cursors.push((key, hidden));
+                }
+                _ => {}
+            }
+        }
+        let handlers = ctx.handlers.len();
+        ctx.depth += 1;
+        let depth = ctx.depth;
+        let ran = Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await;
+        ctx.depth -= 1;
+        ctx.handlers.truncate(handlers);
+        for v in ctx.shadowed.drain(shadowed..).rev() {
+            match v.hidden_type {
+                Some(ty) => ctx.var_types.insert(v.name.clone(), ty),
+                None => ctx.var_types.remove(&v.name),
+            };
+            match v.hidden {
+                Some(value) => env.insert(v.name, value),
+                None => env.remove(&v.name),
+            };
+        }
+        for (key, hidden) in conditions.into_iter().rev() {
+            match hidden {
+                Some(c) => ctx.conditions.insert(key, c),
+                None => ctx.conditions.remove(&key),
+            };
+        }
+        for (key, hidden) in cursors.into_iter().rev() {
+            // A cursor of the block is closed at its end, as in MySQL.
+            ctx.cursors.remove(&key);
+            match hidden {
+                Some(q) => ctx.cursor_defs.insert(key, q),
+                None => ctx.cursor_defs.remove(&key),
+            };
+        }
+        Ok(match ran? {
+            Flow::Exit(d) if d == depth => Flow::Normal,
+            Flow::Leave(l) if label.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&l)) => {
+                Flow::Normal
+            }
+            other => other,
+        })
+    }
+
+    /// Run a cursor statement of a procedure body: OPEN, FETCH or CLOSE.
+    async fn run_cursor_stmt(
+        &self,
+        stmt: &proc::ProcStmt,
+        env: &mut std::collections::HashMap<String, Value>,
+        ctx: &mut proc::ProcCtx,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<()> {
+        use proc::ProcStmt;
+        let undefined =
+            |name: &str| routine_check::sp_error(1324, format!("Undefined CURSOR: {name}"));
+        let not_open = || routine_check::sp_error(1326, "Cursor is not open".into());
+        match stmt {
+            ProcStmt::OpenCursor(name) => {
+                let key = name.to_ascii_lowercase();
+                let query = ctx
+                    .cursor_defs
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| undefined(name))?;
+                if ctx.cursors.contains_key(&key) {
+                    return Err(routine_check::sp_error(
+                        1325,
+                        "Cursor is already open".into(),
+                    ));
+                }
+                let sql = exec::substitute_vars_pasted(&query, env, |name| {
+                    ctx.var_types.get(name).map(|(_, digits)| *digits)
+                });
+                let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
+                ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
+            }
+            ProcStmt::CloseCursor(name) => {
+                let key = name.to_ascii_lowercase();
+                if !ctx.cursor_defs.contains_key(&key) {
+                    return Err(undefined(name));
+                }
+                ctx.cursors.remove(&key).ok_or_else(not_open)?;
+            }
+            ProcStmt::Fetch { cursor, vars } => {
+                let key = cursor.to_ascii_lowercase();
+                if !ctx.cursor_defs.contains_key(&key) {
+                    return Err(undefined(cursor));
+                }
+                let cur = ctx.cursors.get_mut(&key).ok_or_else(not_open)?;
+                let Some(row) = cur.rows.get(cur.pos).cloned() else {
+                    return Err(routine_check::sp_error(
+                        1329,
+                        "No data - zero rows fetched, selected, or processed".into(),
+                    ));
+                };
+                if row.len() != vars.len() {
+                    return Err(routine_check::sp_error(
+                        1328,
+                        "Incorrect number of FETCH variables".into(),
+                    ));
+                }
+                cur.pos += 1;
+                for (v, val) in vars.iter().zip(row) {
+                    let key = v.to_ascii_lowercase();
+                    let val = typed_variable(ctx, &key, val, sess)?;
+                    env.insert(key, val);
+                }
+            }
+            _ => unreachable!("not a cursor statement"),
+        }
+        Ok(())
     }
 
     /// Authorize every table `stmt` reads rows from, for `user`.
@@ -1908,7 +2149,9 @@ impl Engine {
         // snapshot, so it is a no-op).
         if head.starts_with("start transaction") {
             if let Some(access) = start_transaction_modes(trimmed) {
-                sess.begin_with_access(access?)?;
+                let access = access?;
+                release_table_locks_for_transaction(sess);
+                sess.begin_with_access(access)?;
                 return Ok(vec![QueryResult::empty_ok()]);
             }
         }
@@ -2162,6 +2405,7 @@ impl Engine {
                     // session's temporary ones (1146 for those), as in MySQL.
                     let old = exec::object_ident(sess, &old)?;
                     let new = exec::object_ident(sess, &new)?;
+                    own_write_lock(sess, &old)?;
                     if session::is_temp_table_name(&new) {
                         return Err(Error::WrongTableName(new));
                     }
@@ -2169,6 +2413,7 @@ impl Engine {
                 }
                 MysqlRename::Index { table, old, new } => {
                     let table = exec::stored_table_ident(sess, &table)?;
+                    own_write_lock(sess, &table)?;
                     with_records_info(exec::rename_index(sess, &table, &old, &new).await?)
                 }
             };
@@ -2194,6 +2439,7 @@ impl Engine {
                 &drop.table,
             )?;
             let table = exec::stored_table_ident(sess, &drop.table)?;
+            own_write_lock(sess, &table)?;
             let result = match drop.kind {
                 MysqlDropKind::Index => exec::drop_index(sess, &table, &drop.name).await?,
                 MysqlDropKind::ForeignKey => {
@@ -2340,6 +2586,23 @@ impl Engine {
             return Box::pin(self.materialized_view(trimmed, privilege, granted, user, sess)).await;
         }
 
+        // `SET GLOBAL max_sp_recursion_depth`: the server's value, which new
+        // sessions start from, as in MySQL. It was a syntax error.
+        if let Some(value) = set_global_sp_recursion_depth(trimmed) {
+            if self.statement_privilege(privilege, user, sess).await? < Privilege::Admin {
+                return Err(Error::SpecificAccessDenied(
+                    "SUPER or SYSTEM_VARIABLES_ADMIN",
+                ));
+            }
+            let depth = if value.eq_ignore_ascii_case("default") {
+                0
+            } else {
+                sp_recursion_depth(&exec::eval_scalar_as(sess, value)?)?
+            };
+            self.globals.set_max_sp_recursion_depth(depth);
+            return Ok(vec![QueryResult::empty_ok()]);
+        }
+
         // LOAD DATA INFILE '<server-side path>' INTO TABLE t ... — reads a file on
         // the server and bulk-inserts it (requires ADMIN, like MySQL's FILE priv).
         if head.starts_with("load data") {
@@ -2347,34 +2610,7 @@ impl Engine {
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::LoadDataInfile,
             )?;
-            let mut spec = exec::parse_load_data(trimmed)?;
-            let table = mysql_load_data_table(trimmed)?;
-            spec.table = exec::stored_table_ident(sess, &table)?;
-            let content = tokio::fs::read_to_string(&spec.path).await.map_err(|e| {
-                Error::Query(format!("LOAD DATA: cannot read '{}': {e}", spec.path))
-            })?;
-            // Keep LOAD DATA on the plain-INSERT writer fast path while
-            // amortising durable commits over a genuinely bulk-sized unit. Each
-            // batch is built as an INSERT statement directly -- no SQL text to
-            // parse -- and one at a time, so a large file never exists as
-            // statements all at once.
-            let mut total = 0u64;
-            let mut records = 0u64;
-            for rows in exec::load_batches(&spec, &content, 50_000) {
-                records += rows.len() as u64;
-                let stmt = exec::load_insert(&spec, rows)?;
-                for r in self
-                    .run_statements(vec![stmt], privilege, user, sess, None, None, None)
-                    .await?
-                {
-                    total += r.affected_rows().unwrap_or(0);
-                }
-            }
-            sess.set_row_count(total as i64);
-            return Ok(vec![QueryResult::AffectedInfo {
-                affected_rows: total,
-                info: exec::load_data_info(records, total),
-            }]);
+            return Box::pin(self.load_data(trimmed, privilege, user, sess)).await;
         }
 
         // FLUSH: mysqldump --lock-all-tables opens with `FLUSH /*!40101 LOCAL
@@ -2438,19 +2674,38 @@ impl Engine {
             // the statement itself was rejected.
             let locks = mysql_lock_tables(trimmed)?
                 .into_iter()
-                .map(|(table, mode)| Ok((exec::stored_table_ident(sess, &table)?, mode)))
+                .map(|(table, alias, mode)| {
+                    Ok((exec::stored_table_ident(sess, &table)?, alias, mode))
+                })
                 .collect::<Result<Vec<_>>>()?;
+            // Under FLUSH TABLES WITH READ LOCK a table cannot be locked for
+            // writing: MySQL's 1223. Locking for reading keeps the global
+            // lock until UNLOCK TABLES, as in MySQL; either used to release
+            // it.
+            let global = sess.under_global_read_lock();
+            if global
+                && locks
+                    .iter()
+                    .any(|(_, _, mode)| *mode == lockmgr::LockMode::Exclusive)
+            {
+                return Err(Error::ConflictingReadLock);
+            }
             // A new LOCK TABLES first releases what the session held, as in
             // MySQL; it used to keep the old locks, so READ could not become
             // WRITE and a table no longer named stayed locked.
-            sess.unlock_tables();
+            if !global {
+                sess.unlock_tables();
+            }
             let mut named: Vec<String> = Vec::new();
             let mut all: Vec<(String, lockmgr::LockMode)> = Vec::new();
-            for (table, mode) in locks {
-                if named.iter().any(|n| n.eq_ignore_ascii_case(&table)) {
-                    return Err(Error::NotUniqueTable(table));
+            for (table, alias, mode) in locks {
+                // A table may be locked under several aliases (`t READ, t AS
+                // s WRITE`), as in MySQL; one name twice is 1066.
+                let name = alias.unwrap_or_else(|| table.clone());
+                if named.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    return Err(Error::NotUniqueTable(name));
                 }
-                named.push(table.clone());
+                named.push(name);
                 // Locking a view locks the tables it reads, as in MySQL.
                 let is_view = catalog::load_view(sess, &table).await?.is_some();
                 if !is_view {
@@ -2461,7 +2716,11 @@ impl Engine {
                 }
                 all.push((table, mode));
             }
-            sess.lock_tables(&strongest_locks(all), false).await?;
+            if global {
+                sess.lock_tables_under_global(&strongest_locks(all)).await?;
+            } else {
+                sess.lock_tables(&strongest_locks(all), false).await?;
+            }
             return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("unlock tables") || head.starts_with("unlock table") {
@@ -2488,6 +2747,25 @@ impl Engine {
                 ));
             }
             let _guard = self.lock_trigger_table(sess, &t.table).await?;
+            // A trigger of that name: MySQL's 1359, or with IF NOT EXISTS
+            // note 4099, the trigger kept. It was replaced, and IF NOT
+            // EXISTS read as the trigger's name.
+            if !head.starts_with("create or replace") {
+                if let Some(existing) = catalog::find_trigger(sess, &t.name).await? {
+                    if !mysql_if_not_exists(trimmed, "trigger") {
+                        return Err(Error::Raised(1359, "Trigger already exists".into()));
+                    }
+                    let (database, table) = (sess.database(), existing.table);
+                    let name = t.name.clone();
+                    diag::note(4099, || {
+                        format!(
+                            "Trigger '{name}' already exists on the table '{database}'.'{}'.",
+                            session::temp_table_client_name(&table)
+                        )
+                    });
+                    return Ok(vec![QueryResult::empty_ok()]);
+                }
+            }
             sess.commit_write(
                 vec![
                     (
@@ -2521,11 +2799,12 @@ impl Engine {
                     )
                     .await?;
                 }
-                None => {
-                    if !trimmed.to_ascii_lowercase().contains("if exists") {
-                        return Err(Error::Query(format!("trigger does not exist: {name}")));
-                    }
+                // MySQL's 1360, or with IF EXISTS its note; it was 1105 and
+                // nothing.
+                None if mysql_if_exists(trimmed, "trigger") => {
+                    diag::note(1360, || "Trigger does not exist".to_string());
                 }
+                None => return Err(Error::TriggerMissing),
             }
             return Ok(vec![QueryResult::empty_ok()]);
         }
@@ -2556,14 +2835,35 @@ impl Engine {
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::CreateProcedure,
             )?;
-            let (_, def, definition) = parse_create_procedure(trimmed)?;
+            let CreateProcedure {
+                def,
+                definition,
+                label,
+                if_not_exists,
+                ..
+            } = parse_create_procedure(trimmed)?;
             // Parse the body now, not first at CALL. A body that cannot be
             // parsed should fail for the person who wrote it, with the statement
             // in front of them -- not for whoever calls the procedure later,
-            // after it has been stored and has survived a restart.
-            proc::parse(&def.body)?;
+            // after it has been stored and has survived a restart. MySQL's
+            // checks of what it declares and names are made here too.
+            let body = proc::parse(&def.body)?;
+            routine_check::check_procedure(&def.params, label.as_deref(), &body)?;
             let procedure = mysql_named_object(trimmed, "procedure")?;
             let name = exec::object_ident(sess, &procedure)?;
+            // An existing procedure is MySQL's 1304, a note with `IF NOT
+            // EXISTS`; it used to be replaced silently. `CREATE OR REPLACE`
+            // still replaces it.
+            if !head.starts_with("create or replace")
+                && sess.get(catalog::proc_key(&name)).await?.is_some()
+            {
+                let message = format!("PROCEDURE {name} already exists");
+                if if_not_exists {
+                    diag::note(1304, || message);
+                    return Ok(vec![QueryResult::empty_ok()]);
+                }
+                return Err(routine_check::sp_error(1304, message));
+            }
             let enc = bincode::serialize(&def).map_err(|e| Error::Storage(e.to_string()))?;
             let source = catalog::ProcSource {
                 name: name.clone(),
@@ -2589,18 +2889,27 @@ impl Engine {
                 PrivilegedAction::DropProcedure,
             )?;
             let procedure = mysql_named_object(trimmed, "procedure")?;
-            let name = exec::object_ident(sess, &procedure)?;
-            // A missing procedure is MySQL's 1305 unless `IF EXISTS`; it used to
-            // be dropped silently either way.
-            if sess.get(catalog::proc_key(&name)).await?.is_none() {
-                if drop_if_exists(trimmed) {
+            // A missing procedure is MySQL's 1305 unless `IF EXISTS`, and a
+            // note then; it used to be dropped silently either way. One of
+            // another database is missing too.
+            let missing = match routine_ident(sess, &procedure, "PROCEDURE") {
+                Ok(name) => match sess.get(catalog::proc_key(&name)).await? {
+                    Some(_) => Ok(name),
+                    None => Err(Error::RoutineMissing(
+                        "PROCEDURE",
+                        format!("{}.{name}", sess.database()),
+                    )),
+                },
+                Err(e) => Err(e),
+            };
+            let name = match missing {
+                Ok(name) => name,
+                Err(e @ Error::RoutineMissing(..)) if drop_if_exists(trimmed) => {
+                    diag::note(1305, || e.to_string());
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
-                return Err(Error::RoutineMissing(
-                    "PROCEDURE",
-                    format!("{}.{name}", sess.database()),
-                ));
-            }
+                Err(e) => return Err(e),
+            };
             sess.commit_write(
                 vec![],
                 vec![catalog::proc_key(&name), catalog::procsrc_key(&name)],
@@ -2617,19 +2926,61 @@ impl Engine {
                 PrivilegedAction::DropProcedure,
             )?;
             let function = mysql_named_object(trimmed, "function")?;
-            let name = exec::object_ident(sess, &function)?;
-            if drop_if_exists(trimmed) {
+            let missing = match routine_ident(sess, &function, "FUNCTION") {
+                Ok(name) => {
+                    Error::RoutineMissing("FUNCTION", format!("{}.{name}", sess.database()))
+                }
+                Err(e) => e,
+            };
+            if matches!(missing, Error::RoutineMissing(..)) && drop_if_exists(trimmed) {
+                diag::note(1305, || missing.to_string());
                 return Ok(vec![QueryResult::empty_ok()]);
             }
-            return Err(Error::RoutineMissing(
-                "FUNCTION",
-                format!("{}.{name}", sess.database()),
+            return Err(missing);
+        }
+        // `ALTER PROCEDURE|FUNCTION name characteristic ...`: a missing
+        // routine is MySQL's 1305 (no stored function exists). Changing an
+        // existing procedure's characteristics is not supported; it was a
+        // syntax error either way.
+        if head.starts_with("alter procedure") || head.starts_with("alter function") {
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::DropProcedure,
+            )?;
+            let (keyword, kind) = if head.starts_with("alter procedure") {
+                ("procedure", "PROCEDURE")
+            } else {
+                ("function", "FUNCTION")
+            };
+            let object = mysql_named_object(trimmed, keyword)?;
+            let name = routine_ident(sess, &object, kind)?;
+            if kind == "FUNCTION" || sess.get(catalog::proc_key(&name)).await?.is_none() {
+                return Err(Error::RoutineMissing(
+                    kind,
+                    format!("{}.{name}", sess.database()),
+                ));
+            }
+            return Err(Error::Unsupported("ALTER PROCEDURE".into()));
+        }
+        // Stored functions are not supported: `CREATE FUNCTION` is MySQL's
+        // not-supported error (1235), not the syntax error (1064) it was.
+        if head.starts_with("create function") || head.starts_with("create aggregate function") {
+            return Err(Error::Unsupported(
+                "CREATE FUNCTION (stored functions)".into(),
             ));
+        }
+        // SIGNAL and RESIGNAL are not supported: MySQL's not-supported error
+        // (1235), not the syntax error (1064) they were.
+        for keyword in ["signal", "resignal"] {
+            let word = head.split(|c: char| !c.is_ascii_alphabetic()).next();
+            if word == Some(keyword) {
+                return Err(Error::Unsupported(keyword.to_ascii_uppercase()));
+            }
         }
         if head.starts_with("call ") {
             let call = trimmed[4..].trim().trim_end_matches(';');
             let procedure = mysql_named_object(trimmed, "call")?;
-            let name = exec::object_ident(sess, &procedure)?;
+            let name = routine_ident(sess, &procedure, "PROCEDURE")?;
             let def: proc::ProcDef = match sess.get(catalog::proc_key(&name)).await? {
                 Some(b) => bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
                 None => {
@@ -2645,13 +2996,21 @@ impl Engine {
                 std::collections::HashMap::new();
             let mut writeback: Vec<(String, String)> = Vec::new();
             let uvars = sess.user_vars_snapshot();
-            if let (Some(open), Some(close)) = (call.find('('), call.rfind(')')) {
+            let parens = (call.find('('), call.rfind(')'));
+            if !matches!(parens, (Some(_), Some(_))) {
+                check_call_arguments(sess, &name, &def, &[])?;
+            }
+            if let (Some(open), Some(close)) = parens {
                 let args_s = &call[open + 1..close];
-                let args: Vec<&str> = if args_s.trim().is_empty() {
+                // Split at the commas between arguments only: `CONCAT('a',
+                // 'b')` is one.
+                let args: Vec<String> = if args_s.trim().is_empty() {
                     Vec::new()
                 } else {
-                    args_s.split(',').collect()
+                    crate::sqllex::split_top_level(args_s, ',')
                 };
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                check_call_arguments(sess, &name, &def, &args)?;
                 for (i, a) in args.iter().enumerate() {
                     let Some((pname, mode)) = def.params.get(i) else {
                         continue;
@@ -2665,7 +3024,7 @@ impl Engine {
                             );
                         }
                         proc::ParamMode::Out | proc::ParamMode::Inout => {
-                            let var = a.trim_start_matches('@').to_string();
+                            let var = user_var_name(a.trim_start_matches('@'));
                             if a.starts_with('@') {
                                 writeback.push((pname.clone(), var.clone()));
                             }
@@ -2706,12 +3065,12 @@ impl Engine {
                     }
                 }
             }
-            sess.enter_call()?;
+            sess.enter_procedure(&name)?;
             let r = {
                 let _definer = sess.as_definer();
                 Box::pin(self.run_proc(&stmts, &mut env, &mut ctx, privilege, user, sess)).await
             };
-            sess.leave_call();
+            sess.leave_procedure();
             r?; // Flow::Exit from an EXIT handler is normal completion
             for (pname, var) in writeback {
                 sess.set_user_var(&var, env.get(&pname).cloned().unwrap_or(Value::Null));
@@ -3336,6 +3695,136 @@ impl Engine {
         Ok((Some(first), !found.is_empty()))
     }
 
+    /// For each `?` of the prepared `CALL` text `sql`, in order: the name of
+    /// the OUT or INOUT parameter it is the whole argument for, or `None`.
+    /// Empty when `sql` is no `CALL` of a procedure that exists. A client
+    /// that executes it over the binary protocol gets those parameters'
+    /// values back, as MySQL sends them.
+    pub async fn call_out_parameters(&self, sql: &str, sess: &Session) -> Vec<Option<String>> {
+        let Ok(procedure) = mysql_named_object(sql, "call") else {
+            return Vec::new();
+        };
+        let Ok(name) = routine_ident(sess, &procedure, "PROCEDURE") else {
+            return Vec::new();
+        };
+        let Ok(Some(bytes)) = sess.get(catalog::proc_key(&name)).await else {
+            return Vec::new();
+        };
+        let Ok(def) = bincode::deserialize::<proc::ProcDef>(&bytes) else {
+            return Vec::new();
+        };
+        let call = sql.trim().trim_end_matches(';');
+        let (Some(open), Some(close)) = (call.find('('), call.rfind(')')) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (i, arg) in crate::sqllex::split_top_level(&call[open + 1..close], ',')
+            .iter()
+            .enumerate()
+        {
+            let count = params::count_placeholders(arg);
+            match def.params.get(i) {
+                Some((pname, mode)) if *mode != proc::ParamMode::In && arg.trim() == "?" => {
+                    out.push(Some(pname.clone()));
+                }
+                _ => out.extend(std::iter::repeat_n(None, count)),
+            }
+        }
+        out
+    }
+
+    /// Set user variable `name` to the value of the SQL literal `literal`.
+    pub fn set_user_var_literal(&self, sess: &Session, name: &str, literal: &str) -> Result<()> {
+        let value = exec::eval_scalar_as(sess, literal)?;
+        sess.set_user_var(name, value);
+        Ok(())
+    }
+
+    /// The result set of a prepared `CALL`'s OUT and INOUT parameters, one
+    /// row of `(name, value)`, as MySQL sends it over the binary protocol.
+    pub fn out_parameters_result(parameters: Vec<(String, Value)>) -> QueryResult {
+        let columns = parameters
+            .iter()
+            .map(|(name, value)| {
+                elyra_core::ColumnDef::new(name.clone(), eval::infer_type(value), true)
+            })
+            .collect();
+        let row = parameters.into_iter().map(|(_, value)| value).collect();
+        QueryResult::Rows(RowStream::literal(Schema::new(columns), vec![row]))
+    }
+
+    /// `LOAD DATA [LOCAL] INFILE`, its privilege checked. A future of its own,
+    /// boxed by the caller, so its state takes no room in the statement
+    /// dispatcher's (whose frame a deep expression on a small stack needs).
+    async fn load_data(
+        &self,
+        trimmed: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Vec<QueryResult>> {
+        let mut spec = exec::parse_load_data(trimmed)?;
+        let table = mysql_load_data_table(trimmed)?;
+        spec.table = exec::stored_table_ident(sess, &table)?;
+        // The columns the fields go to: the column list, or the table's.
+        let columns: Vec<String> = if spec.cols.is_empty() {
+            let def = catalog::load(sess, &spec.table).await?;
+            def.schema.columns.iter().map(|c| c.name.clone()).collect()
+        } else {
+            spec.cols.clone()
+        };
+        let width = columns.len();
+        let content = read_load_file(&spec).await?;
+        // In strict mode a row with too few or too many fields is an
+        // error, unless IGNORE or LOCAL make it a warning, as in MySQL.
+        let strict = sess.strict_sql_mode() && !spec.lenient();
+        let mut row_number = 0usize;
+        // Keep LOAD DATA on the plain-INSERT writer fast path while
+        // amortising durable commits over a genuinely bulk-sized unit. Each
+        // batch is built as an INSERT statement directly -- no SQL text to
+        // parse -- and one at a time, so a large file never exists as
+        // statements all at once.
+        let mut total = 0u64;
+        let mut records = 0u64;
+        for mut rows in exec::load_batches(&spec, &content, 50_000) {
+            records += rows.len() as u64;
+            for row in &mut rows {
+                row_number += 1;
+                fit_load_row(row, width, row_number, strict)?;
+            }
+            // A short row loads into the columns it has fields for, the
+            // rest taking their defaults: consecutive rows of one width
+            // go as one INSERT, in file order.
+            let mut runs: Vec<(usize, Vec<Vec<sqlparser::ast::Expr>>)> = Vec::new();
+            for row in rows {
+                match runs.last_mut() {
+                    Some((fields, run)) if *fields == row.len() => run.push(row),
+                    _ => runs.push((row.len(), vec![row])),
+                }
+            }
+            for (fields, run) in runs {
+                let stmt = if fields == width {
+                    exec::load_insert(&spec, run)?
+                } else {
+                    let mut short = spec.clone();
+                    short.cols = columns[..fields].to_vec();
+                    exec::load_insert(&short, run)?
+                };
+                for r in self
+                    .run_statements(vec![stmt], privilege, user, sess, None, None, None)
+                    .await?
+                {
+                    total += r.affected_rows().unwrap_or(0);
+                }
+            }
+        }
+        sess.set_row_count(total as i64);
+        Ok(vec![QueryResult::AffectedInfo {
+            affected_rows: total,
+            info: exec::load_data_info(records, total),
+        }])
+    }
+
     /// Run parsed statements: the per-statement privilege checks, session
     /// function rewrites, implicit transactions, materialised-view refreshes and
     /// `ROW_COUNT()` tracking, then execution. Every statement goes through here,
@@ -3574,7 +4063,7 @@ impl Engine {
         columns_checked: Option<&ColumnsChecked>,
     ) -> Result<QueryResult> {
         if statement_transaction {
-            sess.begin()?;
+            sess.begin_statement()?;
         }
         // Refreshes and the query that consumes them are one atomic unit.
         // Autocommit uses a temporary transaction; an explicit transaction
@@ -3912,6 +4401,7 @@ impl Engine {
                 Ok(QueryResult::Affected(0))
             }
             Statement::StartTransaction { modes, .. } => {
+                release_table_locks_for_transaction(sess);
                 let access = modes.iter().rev().find_map(|mode| match mode {
                     sqlparser::ast::TransactionMode::AccessMode(access) => {
                         Some(*access == sqlparser::ast::TransactionAccessMode::ReadOnly)
@@ -4136,6 +4626,10 @@ impl Engine {
                 None if is_default_keyword(&expr) && name == "max_error_count" => {
                     Value::Int(crate::diag::DEFAULT_MAX_ERROR_COUNT as i64)
                 }
+                // The global value, as in MySQL.
+                None if is_default_keyword(&expr) && name == "max_sp_recursion_depth" => {
+                    Value::Int(sess.globals().max_sp_recursion_depth() as i64)
+                }
                 None => set_expression_value(&expr)?,
             };
             match name.as_str() {
@@ -4149,6 +4643,11 @@ impl Engine {
                 }
                 "group_concat_max_len" => {
                     sess.set_group_concat_max_len(session_usize(&value, "group_concat_max_len")?)
+                }
+                // MySQL's range, 0 to 255; a larger value is clamped, with
+                // its warning.
+                "max_sp_recursion_depth" => {
+                    sess.set_max_sp_recursion_depth(sp_recursion_depth(&value)?)
                 }
                 // MySQL's range, 0 to 2^32 - 1; a larger value is clamped.
                 "cte_max_recursion_depth" => sess.set_cte_max_recursion_depth(
@@ -4650,6 +5149,54 @@ fn session_text(value: Value, variable: &str) -> Result<String> {
             "{variable} expects a string, got {other:?}"
         ))),
     }
+}
+
+/// A value for `@@max_sp_recursion_depth`: MySQL's range is 0 to 255, and a
+/// value outside it is clamped with warning 1292.
+fn sp_recursion_depth(value: &Value) -> Result<usize> {
+    let truncated = |written: String| {
+        diag::warning(1292, || {
+            format!("Truncated incorrect max_sp_recursion_depth value: '{written}'")
+        })
+    };
+    if let Value::Int(n) = value {
+        if *n < 0 {
+            truncated(n.to_string());
+            return Ok(0);
+        }
+    }
+    let depth = session_usize(value, "max_sp_recursion_depth")?;
+    if depth > 255 {
+        truncated(depth.to_string());
+    }
+    Ok(depth.min(255))
+}
+
+/// `SET GLOBAL max_sp_recursion_depth = v` or `SET @@global.
+/// max_sp_recursion_depth = v`: the text of `v`, or `None` for any other
+/// statement. The parser takes no `SET GLOBAL`.
+fn set_global_sp_recursion_depth(sql: &str) -> Option<&str> {
+    let body = sql.trim().trim_end_matches(';').trim_end();
+    if !crate::sqllex::keyword_at(body, 0, "set") {
+        return None;
+    }
+    let rest = body[3..].trim_start();
+    let rest = if crate::sqllex::keyword_at(rest, 0, "global") {
+        rest["global".len()..].trim_start()
+    } else {
+        let lower = rest.get(..9)?.to_ascii_lowercase();
+        (lower == "@@global.").then(|| &rest[9..])?
+    };
+    let name = "max_sp_recursion_depth";
+    if !crate::sqllex::keyword_at(rest, 0, name) {
+        return None;
+    }
+    let rest = rest[name.len()..].trim_start();
+    let value = rest
+        .strip_prefix(":=")
+        .or_else(|| rest.strip_prefix('='))?
+        .trim();
+    (!value.is_empty() && !value.contains(',')).then_some(value)
 }
 
 fn session_usize(value: &Value, variable: &str) -> Result<usize> {
@@ -5841,22 +6388,108 @@ fn check_own_locks(
             | Statement::Update { .. }
             | Statement::Delete(_)
     );
-    if !dml || !sess.holds_table_locks() || sess.in_routine() {
+    if !sess.holds_table_locks() || sess.in_trigger() {
         return Ok(());
     }
-    for t in &access.writes {
-        match sess.held_lock(t) {
-            Some(lockmgr::LockMode::Exclusive) => {}
-            Some(lockmgr::LockMode::Shared) => return Err(Error::TableLockedForRead(t.clone())),
-            None => return Err(Error::TableNotLocked(t.clone())),
-        }
+    if let Some(checked) = ddl_own_locks(sess, stmt) {
+        return checked;
     }
-    for t in &access.reads {
-        if sess.held_lock(t).is_none() {
-            return Err(Error::TableNotLocked(t.clone()));
+    if !dml {
+        return Ok(());
+    }
+    // A temporary table is not locked, nor needs to be: it used to be
+    // refused (1100).
+    let temporary = |t: &str| session::is_temp_table_name(t) || sess.temp_table(t).is_some();
+    for t in &access.writes {
+        own_write_lock(sess, t)?;
+    }
+    // `SELECT ... FOR UPDATE` writes, to MySQL's locks: 1099 under READ.
+    let for_update = matches!(stmt, Statement::Query(q) if q.locks.iter().any(|l| {
+        l.lock_type == sqlparser::ast::LockType::Update
+    }));
+    for t in access.reads.iter().filter(|t| !temporary(t)) {
+        match sess.held_lock(t) {
+            None => return Err(Error::TableNotLocked(t.clone())),
+            Some(lockmgr::LockMode::Shared) if for_update => {
+                return Err(Error::TableLockedForRead(t.clone()))
+            }
+            Some(_) => {}
         }
     }
     Ok(())
+}
+
+/// `START TRANSACTION` / `BEGIN` releases the session's `LOCK TABLES` locks,
+/// as in MySQL; a global read lock stays. They used to be kept, and the
+/// transaction could use only the tables locked.
+fn release_table_locks_for_transaction(sess: &Session) {
+    if sess.holds_table_locks() && !sess.in_routine() {
+        sess.release_table_locks();
+    }
+}
+
+/// Under this session's `LOCK TABLES`, a statement that changes table
+/// `table` needs it locked `WRITE`: 1099 for a `READ` lock, 1100 for none, as
+/// in MySQL. A temporary table needs no lock.
+fn own_write_lock(sess: &Session, table: &str) -> Result<()> {
+    if !sess.holds_table_locks()
+        || sess.in_trigger()
+        || session::is_temp_table_name(table)
+        || sess.temp_table(table).is_some()
+    {
+        return Ok(());
+    }
+    match sess.held_lock(table) {
+        Some(lockmgr::LockMode::Exclusive) => Ok(()),
+        Some(lockmgr::LockMode::Shared) => Err(Error::TableLockedForRead(table.to_string())),
+        None => Err(Error::TableNotLocked(table.to_string())),
+    }
+}
+
+/// What MySQL refuses of a schema statement under `LOCK TABLES`, or `None`
+/// for a statement that is none: `TRUNCATE`, `DROP TABLE`, `ALTER TABLE` and
+/// `CREATE INDEX` need their table locked `WRITE` (1099, 1100), `CREATE
+/// TABLE` makes a table that is not locked (1100), and `CREATE VIEW` cannot
+/// run at all (1192). A temporary table is not locked, nor needs to be. These
+/// all used to run, and dropped or changed a table another statement was
+/// told it held.
+fn ddl_own_locks(sess: &Session, stmt: &Statement) -> Option<Result<()>> {
+    use sqlparser::ast::ObjectType;
+    let write = |name: &sqlparser::ast::ObjectName| match exec::object_ident(sess, name) {
+        Ok(table) => own_write_lock(sess, &table),
+        // Another database's: the statement reports it.
+        Err(_) => Ok(()),
+    };
+    Some(match stmt {
+        Statement::Truncate { table_names, .. } => {
+            table_names.iter().try_for_each(|t| write(&t.name))
+        }
+        Statement::Drop {
+            object_type: ObjectType::Table,
+            names,
+            temporary: false,
+            ..
+        } => names.iter().try_for_each(write),
+        Statement::AlterTable { name, .. } => write(name),
+        Statement::CreateIndex(index) => write(&index.table_name),
+        Statement::CreateTable(table) if !table.temporary => {
+            match exec::object_ident(sess, &table.name) {
+                // `IF NOT EXISTS` of a table this session locked: nothing to
+                // create.
+                Ok(name) if table.if_not_exists && sess.held_lock(&name).is_some() => Ok(()),
+                // Under a global read lock as well, nothing is created: 1223.
+                Ok(_) if sess.under_global_read_lock() => Err(Error::ConflictingReadLock),
+                Ok(name) => Err(Error::TableNotLocked(name)),
+                Err(_) => Ok(()),
+            }
+        }
+        Statement::CreateView { .. } => Err(Error::Raised(
+            1192,
+            "Can't execute the given command because you have active locked tables or an active transaction"
+                .into(),
+        )),
+        _ => return None,
+    })
 }
 
 /// The statement-long locks to wait for: every table written, exclusively, and
@@ -6326,47 +6959,355 @@ fn sets_session_sql_mode(name: &str, env: &std::collections::HashMap<String, Val
     var == "sql_mode" && (scoped || !env.contains_key("sql_mode"))
 }
 
+/// The text of a `LOAD DATA` file, or MySQL's error for one it cannot read:
+/// the file's name and the system's reason, as `File '/x.csv' not found (OS
+/// errno 2 - No such file or directory)`. One that cannot be opened is 29
+/// (`EE_FILENOTFOUND`) from the server; with `LOCAL` it is the client that
+/// reads the file, and the mysql client answers 2 for it. One that cannot be
+/// read, a directory, is 2 (`EE_READ`). Each used to be 1105.
+async fn read_load_file(spec: &exec::LoadSpec) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let reason = |e: &std::io::Error| {
+        let text = e.to_string();
+        let text = match text.rfind(" (os error ") {
+            Some(cut) => text[..cut].to_string(),
+            None => text,
+        };
+        format!("OS errno {} - {text}", e.raw_os_error().unwrap_or(0))
+    };
+    let path = &spec.path;
+    let mut file = tokio::fs::File::open(path).await.map_err(|e| {
+        let code = if spec.local { 2 } else { 29 };
+        Error::Raised(code, format!("File '{path}' not found ({})", reason(&e)))
+    })?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .await
+        .map_err(|e| Error::Raised(2, format!("Error reading file '{path}' ({})", reason(&e))))?;
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Query(format!("LOAD DATA: '{path}' is not UTF-8 text")))
+}
+
+/// Fit a row of a `LOAD DATA` file to the `width` columns it loads, as MySQL
+/// does: a missing field leaves its column to its default, with warning 1261
+/// for each, and fields past the last are dropped, with warning 1262 for the
+/// row. In a strict load the first such row is the error instead. Such a row
+/// used to fail the whole load with 1105.
+fn fit_load_row(
+    row: &mut Vec<sqlparser::ast::Expr>,
+    width: usize,
+    row_number: usize,
+    strict: bool,
+) -> Result<()> {
+    use std::cmp::Ordering;
+    match row.len().cmp(&width) {
+        Ordering::Equal => {}
+        Ordering::Less => {
+            let message = || format!("Row {row_number} doesn't contain data for all columns");
+            if strict {
+                return Err(Error::Raised(1261, message()));
+            }
+            for _ in row.len()..width {
+                diag::warning(1261, message);
+            }
+        }
+        Ordering::Greater => {
+            let message = || {
+                format!(
+                    "Row {row_number} was truncated; it contained more data than there were input columns"
+                )
+            };
+            if strict {
+                return Err(Error::Raised(1262, message()));
+            }
+            diag::warning(1262, message);
+            row.truncate(width);
+        }
+    }
+    Ok(())
+}
+
+/// The stored name of the routine `object` names. ElyraSQL has one database,
+/// so a routine of another is one that does not exist: MySQL's 1305, which
+/// names it as written, rather than 1049.
+/// Whether `sql` is a `CALL` statement.
+pub(crate) fn is_call_text(sql: &str) -> bool {
+    let sql = sql.trim_start();
+    sql.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("call"))
+        && sql[4..].starts_with(|c: char| c.is_whitespace() || c == '`')
+}
+
+/// A user variable's name as written after its `@`: `` `a b` `` is `a b`.
+fn user_var_name(written: &str) -> String {
+    let written = written.trim();
+    match written
+        .strip_prefix('`')
+        .and_then(|name| name.strip_suffix('`'))
+    {
+        Some(name) => name.replace("``", "`"),
+        None => written.trim_matches(['\'', '"']).to_string(),
+    }
+}
+
+fn routine_ident(
+    sess: &Session,
+    object: &sqlparser::ast::ObjectName,
+    kind: &'static str,
+) -> Result<String> {
+    match exec::object_ident(sess, object) {
+        Err(Error::UnknownDatabase(database)) => Err(Error::RoutineMissing(
+            kind,
+            format!(
+                "{database}.{}",
+                object.0.last().map_or("", |ident| ident.value.as_str())
+            ),
+        )),
+        other => other,
+    }
+}
+
+/// MySQL's checks of a `CALL`'s arguments: as many as the procedure has
+/// parameters (1318), and a variable for each OUT or INOUT one (1414). In a
+/// procedure a local variable is one too, but the body's statements reach
+/// here with their locals already replaced by values; those are not checked.
+fn check_call_arguments(
+    sess: &Session,
+    name: &str,
+    def: &proc::ProcDef,
+    args: &[&str],
+) -> Result<()> {
+    let qualified = format!("{}.{name}", sess.database());
+    if args.len() != def.params.len() {
+        return Err(routine_check::sp_error(
+            1318,
+            format!(
+                "Incorrect number of arguments for PROCEDURE {qualified}; expected {}, got {}",
+                def.params.len(),
+                args.len()
+            ),
+        ));
+    }
+    if sess.in_routine() {
+        return Ok(());
+    }
+    for (i, (arg, (_, mode))) in args.iter().zip(&def.params).enumerate() {
+        let arg = arg.trim();
+        let variable = arg.strip_prefix('@').is_some_and(|v| {
+            !v.is_empty()
+                && !v.starts_with('@')
+                && (v.starts_with(['`', '\'', '"'])
+                    || v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.'))
+        });
+        if *mode != proc::ParamMode::In && !variable {
+            return Err(routine_check::sp_error(
+                1414,
+                format!(
+                    "OUT or INOUT argument {} for routine {qualified} is not a variable or NEW pseudo-variable in BEFORE trigger",
+                    i + 1
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Parse `CREATE [OR REPLACE] PROCEDURE name(params) BEGIN <body> END` into the
 /// procedure name, its definition (parameter names + body), and the text after
 /// the name as written.
-fn parse_create_procedure(sql: &str) -> Result<(String, proc::ProcDef, String)> {
+fn parse_create_procedure(sql: &str) -> Result<CreateProcedure> {
     // A `LIMIT` in the body takes an integer or a local variable, not a
     // user variable: MySQL refuses `LIMIT @v` here (1064), not at CALL.
     sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
-    let lower = sql.to_ascii_lowercase();
-    let after_proc = lower
-        .find("procedure")
-        .map(|i| i + "procedure".len())
-        .ok_or_else(|| Error::Parse("malformed CREATE PROCEDURE".into()))?;
-    let rest = sql[after_proc..].trim_start();
-    let name: String = rest
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != '(')
-        .collect();
-    let definition = rest[name.len()..]
+    let malformed = || Error::Parse("malformed CREATE PROCEDURE".into());
+    let no_body = || Error::Parse("CREATE PROCEDURE requires a BEGIN ... END body".into());
+    let tokens = spanned_tokens(sql);
+    let word = |i: usize, kw: &str| {
+        tokens
+            .get(i)
+            .is_some_and(|(t, r)| *t == SpanTok::Word && sql[r.clone()].eq_ignore_ascii_case(kw))
+    };
+    let named = |i: usize| matches!(tokens.get(i), Some((SpanTok::Word | SpanTok::Quoted, _)));
+    let unquoted = |r: &std::ops::Range<usize>| {
+        let text = &sql[r.clone()];
+        match text.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
+            Some(inner) => inner.replace("``", "`"),
+            None => text.to_string(),
+        }
+    };
+    let procedure = (0..tokens.len())
+        .find(|&i| word(i, "procedure"))
+        .ok_or_else(malformed)?;
+    let mut at = procedure + 1;
+    // `IF NOT EXISTS`: it used to be read as a procedure named `IF`.
+    let if_not_exists = word(at, "if") && word(at + 1, "not") && word(at + 2, "exists");
+    if if_not_exists {
+        at += 3;
+    }
+    if !named(at) {
+        return Err(Error::Parse("CREATE PROCEDURE requires a name".into()));
+    }
+    // `name` or `db.name`.
+    let mut name_end = at;
+    if matches!(tokens.get(at + 1), Some((SpanTok::Punct(b'.'), _))) && named(at + 2) {
+        name_end = at + 2;
+    }
+    let name = unquoted(&tokens[name_end].1);
+    let after_name = tokens[name_end].1.end;
+    // Up to the last token: a comment after END, or the `*/` closing a
+    // `/*! ... */` around the statement, is not part of it.
+    let last = tokens.last().map_or(sql.len(), |(_, range)| range.end);
+    let definition = sql[after_name..last.max(after_name)]
         .trim()
         .trim_end_matches(';')
         .trim_end()
         .to_string();
-    let name = name.trim_matches(['`', '"']).to_string();
-    if name.is_empty() {
-        return Err(Error::Parse("CREATE PROCEDURE requires a name".into()));
+    // The parameter list, between the `(` after the name and its `)`.
+    let mut params = Vec::new();
+    let mut after_params = after_name;
+    if let Some((SpanTok::Punct(b'('), open)) = tokens.get(name_end + 1) {
+        let close = crate::sqllex::matching_paren_end(sql, open.start).ok_or_else(malformed)?;
+        let inner = &sql[open.start + 1..close - 1];
+        // The commas between parameters only: a type such as
+        // `DECIMAL(10,2)` has its own.
+        for p in crate::sqllex::split_top_level(inner, ',') {
+            // [IN|OUT|INOUT] name type -> take the name token.
+            let toks: Vec<&str> = p.split_whitespace().collect();
+            let (mode, nm) = match toks.as_slice() {
+                [] => continue,
+                [a] => (proc::ParamMode::In, *a),
+                [a, b, ..] => match a.to_ascii_lowercase().as_str() {
+                    "out" => (proc::ParamMode::Out, *b),
+                    "inout" => (proc::ParamMode::Inout, *b),
+                    "in" => (proc::ParamMode::In, *b),
+                    _ => (proc::ParamMode::In, *a),
+                },
+            };
+            params.push((nm.trim_matches(['`', '"']).to_ascii_lowercase(), mode));
+        }
+        after_params = close;
     }
-    // Parameter list, if any, between the first '(' and its matching ')'.
-    let params = procedure_parameters(&sql[after_proc..])
-        .into_iter()
-        .map(|(name, mode, _)| (name, mode))
-        .collect();
-    let begin = lower
-        .find("begin")
-        .map(|i| i + "begin".len())
-        .ok_or_else(|| Error::Parse("CREATE PROCEDURE requires a BEGIN ... END body".into()))?;
-    let end = lower
-        .rfind("end")
-        .filter(|e| *e >= begin)
-        .ok_or_else(|| Error::Parse("CREATE PROCEDURE requires a BEGIN ... END body".into()))?;
-    let body = sql[begin..end].trim().to_string();
-    Ok((name, proc::ProcDef { params, body }, definition))
+    // The body, `[label:] BEGIN ... END [label]`: the first BEGIN after the
+    // parameters and the last END, as words -- not inside a name such as
+    // `begin_date`, a string or a comment. Whitespace and comments may stand
+    // between the label, its colon and BEGIN, as in MySQL.
+    let begin = (0..tokens.len())
+        .find(|&i| tokens[i].1.start >= after_params && word(i, "begin"))
+        .ok_or_else(no_body)?;
+    let end = (begin + 1..tokens.len())
+        .rev()
+        .find(|&i| word(i, "end"))
+        .ok_or_else(no_body)?;
+    let body = sql[tokens[begin].1.end..tokens[end].1.start]
+        .trim()
+        .to_string();
+    let label = (begin >= 2
+        && matches!(tokens[begin - 1], (SpanTok::Punct(b':'), _))
+        && named(begin - 2)
+        && tokens[begin - 2].1.start >= after_params)
+        .then(|| unquoted(&tokens[begin - 2].1))
+        .filter(|label| !label.is_empty());
+    Ok(CreateProcedure {
+        name,
+        def: proc::ProcDef { params, body },
+        definition,
+        label,
+        if_not_exists,
+    })
+}
+
+/// A `CREATE PROCEDURE` statement, read.
+struct CreateProcedure {
+    /// The procedure's name as written, without a database.
+    #[allow(dead_code)]
+    name: String,
+    def: proc::ProcDef,
+    /// The text after the name: what `SHOW CREATE PROCEDURE` shows of it.
+    definition: String,
+    /// The label of the body's block (`label: BEGIN`), which LEAVE may name.
+    label: Option<String>,
+    if_not_exists: bool,
+}
+
+/// A token of [`spanned_tokens`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpanTok {
+    /// A run of identifier characters: a keyword, a name or a number.
+    Word,
+    /// A `` `quoted` `` name.
+    Quoted,
+    /// A `'...'` or `"..."` string.
+    Str,
+    /// One other byte.
+    Punct(u8),
+}
+
+/// The tokens of `sql` with their byte ranges, as MySQL lexes them: words,
+/// quoted names, strings and single punctuation bytes. Whitespace and
+/// comments (`#`, `-- `, `/* */`) are skipped; the text of a `/*! ... */`
+/// comment is lexed, as MySQL runs it.
+fn spanned_tokens(sql: &str) -> Vec<(SpanTok, std::ops::Range<usize>)> {
+    let b = sql.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let mut out = Vec::new();
+    let mut i = 0;
+    // Inside a `/*! ... */` comment, which MySQL runs as code.
+    let mut versioned = false;
+    while i < b.len() {
+        let c = b[i];
+        let start = i;
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if versioned && c == b'*' && b.get(i + 1) == Some(&b'/') {
+            versioned = false;
+            i += 2;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') && b.get(i + 2) == Some(&b'!') {
+            versioned = true;
+            i += 3;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+        } else if c == b'#' || (c == b'-' && sqllex::dash_comment_at(b, i)) {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else if matches!(c, b'\'' | b'"' | b'`') {
+            i += 1;
+            while i < b.len() {
+                let escaped = b[i] == b'\\' && c != b'`';
+                if escaped || (b[i] == c && b.get(i + 1) == Some(&c)) {
+                    i += 2;
+                } else if b[i] == c {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let i = i.min(b.len());
+            let kind = if c == b'`' {
+                SpanTok::Quoted
+            } else {
+                SpanTok::Str
+            };
+            out.push((kind, start..i));
+        } else if ident(c) {
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            out.push((SpanTok::Word, start..i));
+        } else {
+            i += 1;
+            out.push((SpanTok::Punct(c), start..i));
+        }
+    }
+    out
 }
 
 #[derive(Clone, Copy)]
@@ -6599,25 +7540,30 @@ fn configured_max_expr_depth() -> usize {
 ///
 /// - **Expression nesting** (`1+1+1...`, nested parens/functions, boolean
 ///   chains) is evaluated by [`crate::predicate::eval_row`], whose frame is
-///   huge -- measured at ~18 KiB in debug, ~720 B in release. This is the acute
-///   overflow: ~90 levels exhaust a 2 MiB debug stack, so this ceiling is the one
-///   derived from the current thread's remaining stack.
+///   huge -- measured at ~33 KiB a level in debug, ~4.4 KiB in release (in
+///   1.13.37; it was ~18 KiB and ~720 B when this guard was written). This is
+///   the acute overflow: ~50 levels exhaust a 2 MiB debug stack, so this
+///   ceiling is the one derived from the current thread's remaining stack.
 /// - **Total AST depth**, which also counts `UNION`/`INTERSECT`/`EXCEPT` chains,
 ///   is kept at the configured ceiling. Set-operation execution is iterative (it
 ///   does not recurse per branch), so a chain is shallow to evaluate; its
 ///   behaviour is unchanged, and large chains are exercised against a running
 ///   server, where a worker's stack is generous, rather than in-process.
 fn depth_limits() -> DepthLimits {
-    // Per recursion level of the evaluator, over the measured frame, with
-    // headroom. A debug build's frames are ~25x a release build's.
+    // Per recursion level of the evaluator, over the measured frame (33,440 B
+    // in debug, 4,464 B in release), with headroom. The frame grows as the
+    // evaluator does: these were 24 KiB and 2 KiB, which a release build's
+    // 4.4 KiB frame outgrew -- a depth the guard let through could abort a
+    // small stack, or a server with ELYRASQL_MAX_EXPR_DEPTH set high.
     const EXPR_FRAME: usize = if cfg!(debug_assertions) {
-        24 * 1024
+        40 * 1024
     } else {
-        2 * 1024
+        6 * 1024
     };
     // Overhead on the stack when the evaluator runs but not here at the guard
-    // (the async execution frames between the two), plus a safety margin.
-    const RESERVE: usize = 384 * 1024;
+    // (the async execution frames between the two: 385,280 B in debug,
+    // 37,856 B in release), plus a safety margin.
+    const RESERVE: usize = 448 * 1024;
     let configured = configured_max_expr_depth();
     let expr = match stacker::remaining_stack() {
         Some(remaining) => configured.min(remaining.saturating_sub(RESERVE) / EXPR_FRAME),
@@ -7369,6 +8315,30 @@ fn strip_update_histogram(sql: &str) -> Option<String> {
     crate::sqllex::keyword_at(rest, 0, "histogram").then(|| sql[..at].trim_end().to_string())
 }
 
+/// Whether `IF NOT EXISTS` follows `keyword` in a DDL statement.
+fn mysql_if_not_exists(sql: &str, keyword: &str) -> bool {
+    mysql_ddl_tokens(sql).is_some_and(|tokens| {
+        (0..tokens.len())
+            .find(|&at| mysql_keyword(&tokens, at, keyword))
+            .is_some_and(|at| {
+                mysql_keyword(&tokens, at + 1, "if")
+                    && mysql_keyword(&tokens, at + 2, "not")
+                    && mysql_keyword(&tokens, at + 3, "exists")
+            })
+    })
+}
+
+/// Whether `IF EXISTS` follows `keyword` in a DDL statement.
+fn mysql_if_exists(sql: &str, keyword: &str) -> bool {
+    mysql_ddl_tokens(sql).is_some_and(|tokens| {
+        (0..tokens.len())
+            .find(|&at| mysql_keyword(&tokens, at, keyword))
+            .is_some_and(|at| {
+                mysql_keyword(&tokens, at + 1, "if") && mysql_keyword(&tokens, at + 2, "exists")
+            })
+    })
+}
+
 fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::ObjectName> {
     let tokens = mysql_ddl_tokens(sql)
         .ok_or_else(|| Error::Parse(format!("invalid {keyword} object name")))?;
@@ -7378,6 +8348,11 @@ fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::Object
     let mut start = keyword_position + 1;
     if mysql_keyword(&tokens, start, "if") && mysql_keyword(&tokens, start + 1, "exists") {
         start += 2;
+    } else if mysql_keyword(&tokens, start, "if")
+        && mysql_keyword(&tokens, start + 1, "not")
+        && mysql_keyword(&tokens, start + 2, "exists")
+    {
+        start += 3;
     }
     let end = if matches!(tokens.get(start + 1), Some(Token::Period)) {
         start + 3
@@ -7533,7 +8508,15 @@ fn mysql_load_data_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {
         .ok_or_else(|| Error::Parse("LOAD DATA has an invalid table name".into()))
 }
 
-fn mysql_lock_tables(sql: &str) -> Result<Vec<(sqlparser::ast::ObjectName, lockmgr::LockMode)>> {
+fn mysql_lock_tables(
+    sql: &str,
+) -> Result<
+    Vec<(
+        sqlparser::ast::ObjectName,
+        Option<String>,
+        lockmgr::LockMode,
+    )>,
+> {
     let tokens = mysql_ddl_tokens(sql)
         .ok_or_else(|| Error::Parse("invalid LOCK TABLES statement".into()))?;
     if !mysql_keyword(&tokens, 0, "lock")
@@ -7568,8 +8551,20 @@ fn mysql_lock_tables(sql: &str) -> Result<Vec<(sqlparser::ast::ObjectName, lockm
                 "LOCK TABLES requires READ or WRITE for each table".into(),
             ));
         }
+        // `t [AS] alias READ`: the alias, the name the lock goes by.
+        let alias = modifiers.iter().find_map(|token| match token {
+            Token::Word(word)
+                if !["as", "read", "write", "local", "low_priority"]
+                    .iter()
+                    .any(|k| word.value.eq_ignore_ascii_case(k)) =>
+            {
+                Some(word.value.clone())
+            }
+            _ => None,
+        });
         entries.push((
             name,
+            alias,
             if write {
                 lockmgr::LockMode::Exclusive
             } else {
@@ -9007,6 +10002,38 @@ mod deep_statement_small_stack_tests {
         );
     }
 
+    /// Every depth the guard lets through runs, up to the first it refuses:
+    /// its per-level estimate covers the evaluator's real frame. The fixed
+    /// depths above skipped the band where a release build's frame, grown past
+    /// the estimate, overflowed a depth the guard allowed.
+    #[test]
+    fn every_depth_the_guard_allows_runs_on_a_small_stack() {
+        let (allowed, refused) = on_small_stack(1024, || {
+            block_on(async {
+                let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+                let session = engine.session();
+                let mut allowed = 0;
+                for depth in 1usize..=2000 {
+                    let sql = format!("SELECT 1{}", "+1".repeat(depth));
+                    if engine
+                        .execute(&sql, Privilege::Admin, &session)
+                        .await
+                        .is_err()
+                    {
+                        return (allowed, Some(depth));
+                    }
+                    allowed = depth;
+                }
+                (allowed, None)
+            })
+        });
+        assert!(allowed >= 1, "depth 1 should run");
+        assert!(
+            refused.is_some(),
+            "a 1 MiB stack refuses some depth up to 2000"
+        );
+    }
+
     /// The refusal is the guard's clean error, not a panic, and names the cause.
     #[test]
     fn the_refusal_is_a_clean_error() {
@@ -9047,9 +10074,11 @@ mod deep_statement_small_stack_tests {
                     .execute(&union, Privilege::Admin, &session)
                     .await
                     .is_ok();
-                // A 200-deep arithmetic expression is far shallower in the AST
-                // but recurses the evaluator 200 frames deep -- refused here.
-                let expr = format!("SELECT 1{}", "+1".repeat(200));
+                // A 400-deep arithmetic expression is far shallower in the AST
+                // but recurses the evaluator 400 frames deep -- refused here,
+                // in a debug build and a release one (whose ~4.4 KiB frame
+                // runs 200 levels on 2 MiB).
+                let expr = format!("SELECT 1{}", "+1".repeat(400));
                 let expr_ok = engine
                     .execute(&expr, Privilege::Admin, &session)
                     .await
@@ -9058,7 +10087,7 @@ mod deep_statement_small_stack_tests {
             })
         });
         assert!(union_ok, "a 100-branch UNION should run on a 2 MiB stack");
-        assert!(!expr_ok, "a 200-deep expression should be refused there");
+        assert!(!expr_ok, "a 400-deep expression should be refused there");
     }
 
     /// The limit follows the stack: a deep expression refused on a small stack
