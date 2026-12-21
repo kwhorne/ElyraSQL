@@ -8,6 +8,56 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Upgrading
 
+- `NOW(n)`, `CURTIME(n)`, `SYSDATE()` and column defaults of
+  `CURRENT_TIMESTAMP` follow the session's `time_zone`, as `NOW()` already
+  did. A session with an offset (`SET time_zone = '+02:00'`) stored UTC
+  through a `DEFAULT CURRENT_TIMESTAMP`; it now stores its local time, as in
+  MySQL. Rows already written are not changed. Sessions in UTC see no
+  difference.
+- A DOUBLE of `1e15` or more, or below `1e-15`, is written with an exponent,
+  as MySQL writes it: `1e20` where it was `100000000000000000000`.
+- `ROW_NUMBER() OVER (...) - 2` over the first row is 1690, `BIGINT UNSIGNED
+  value is out of range`, as in MySQL: cast it to SIGNED where a negative
+  result is meant.
+- Without `ORDER BY`, a query with window functions returns its rows in the
+  order of the last window's sort, as MySQL does.
+- **`CREATE PROCEDURE` and `CREATE TRIGGER` refuse what MySQL refuses** in a
+  body: a syntax error (1064), a `SET` of a name that is neither declared nor
+  a system variable (1193), an undefined condition (1319), and in a trigger
+  `NEW` or `OLD` where the event has no such row or the table no such column
+  (1363, 1362, 1054), and a statement that ends the transaction (1422) or
+  returns rows (1415). What is stored already still runs as it did. A
+  statement MySQL has and ElyraSQL does not is no error at `CREATE`; it
+  fails when it runs, as before.
+- **A `SET` of a system variable in a procedure takes effect** on the
+  session, as in MySQL (`SET foreign_key_checks = 0`). It set a local variable
+  of that name, so nothing happened. One ElyraSQL does not support is 1235
+  there, as outside a procedure.
+- **BEFORE DELETE triggers fire.** They were stored and never ran. `REPLACE`
+  fires the DELETE triggers for the rows it replaces. **One with an SQL
+  statement in it (`INSERT INTO log ...`) now refuses every DELETE from its
+  table with 1235**, as BEFORE INSERT and UPDATE triggers do: look for them in
+  `SHOW TRIGGERS` before upgrading, and make them AFTER DELETE or drop them.
+- A trigger's event is the word after its timing. It was looked for in the
+  whole text before `ON`, so a trigger named `log_insert` was read as one on
+  INSERT whatever it was on. **A trigger created that way keeps the event it
+  was stored with**: check `SHOW TRIGGERS`, and recreate it if it is wrong.
+- `FOLLOWS` and `PRECEDES` in `CREATE TRIGGER` are 1235. The words were taken
+  into the body, and every write to the table failed.
+- The file format is unchanged. A procedure or trigger whose body uses the
+  new statements fails when it runs on an earlier version.
+- **A prepared statement is checked against the schema when it is prepared**,
+  by SQL `PREPARE` and `COM_STMT_PREPARE`, as in MySQL: one that names a table
+  or column that does not exist (1146, 1054), or a table the account may not
+  use (1142), is refused then, not at its first `EXECUTE`. Code that prepares
+  a statement before it creates the table must create the table first. DDL
+  and `SHOW` statements are prepared as before.
+- A result column that holds a parameter is named by its text, `?` in it, as
+  in MySQL (`SELECT ?` has a column `?`), not by the value sent. Code that
+  read such a column by the value's name should give it an alias.
+- A function that does not exist is error 1305 (was 1235). 1235 is now for a
+  function that MySQL has and ElyraSQL does not.
+- Nothing changes on disk.
 - Statements that ran and are now refused, as in MySQL: an INSERT that names
   a column twice (1110; the last value was kept), `INSERT ... SELECT` into a
   generated column (3105; the value was ignored), and `INSERT ... SELECT`
@@ -22,6 +72,41 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Added
 
+- **Window functions over any FROM**: a derived table (a `UNION` too), a CTE,
+  a view, a join, `information_schema` and none, with `WHERE`, grouping,
+  `HAVING`, `WITH ROLLUP`, `DISTINCT`, `ORDER BY`, `LIMIT`, named windows and
+  subqueries. `ROW_NUMBER()`, `RANK()`, `LAG()` and the rest were an unknown
+  function (1235) there.
+- `PERCENT_RANK` and `CUME_DIST`, and `BIT_AND`, `BIT_OR`, `BIT_XOR`, `STD`, `STDDEV`,
+  `STDDEV_POP`, `STDDEV_SAMP`, `VARIANCE`, `VAR_POP`, `VAR_SAMP` and
+  `JSON_OBJECTAGG` with `OVER`.
+- `RANGE` frames with an `INTERVAL` distance over a `DATE`, `DATETIME` or
+  `TIME`.
+- The `CASE` statement in stored programs, simple and searched, with 1339
+  when no branch is true.
+- `SIGNAL` and `RESIGNAL`, with MySQL's `SET` items, conditions, defaults and
+  errors. A BEFORE trigger that signals refuses the write. `SIGNAL` works
+  outside a stored program too.
+- `GET [CURRENT|STACKED] DIAGNOSTICS`, for the statement and its conditions.
+- Variables, control flow and handlers in triggers, and subqueries in the
+  `SET`, `IF` and other expressions of a procedure or an AFTER trigger.
+- `CREATE PROCEDURE p() <statement>`, without `BEGIN ... END`.
+- `information_schema.ROUTINES` has `ROUTINE_DEFINITION`, `SQL_DATA_ACCESS`,
+  `SECURITY_TYPE` and `ROUTINE_COMMENT` as they were given, and `SHOW
+  PROCEDURE STATUS` the last two.
+- **`RENAME USER a TO b [, c TO d]`.** Password, lock, grants at every level,
+  roles and default roles follow the account, in one write that is replicated
+  like the other account statements. All pairs are renamed or none: 1396, or
+  3532 for a role that is granted to someone. An account configured at
+  startup is refused (1235). The renamed account's open sessions hold
+  nothing from their next statement, as after `DROP USER`, and a view keeps
+  the definer it was created with (warning 4005).
+- **`SHOW CREATE USER`**, for one's own account, and for others with a global
+  SELECT (1044 otherwise). The password hash is shown only to an account
+  that also has ADMIN; others see `<secret>`.
+- `COLLATION()`, `CHARSET()` and `COERCIBILITY()`.
+- The ODBC forms `{d '...'}`, `{t '...'}`, `{ts '...'}` and `{fn ...}`.
+- `PREPARE` of `SELECT ... INTO @v`, which was a syntax error.
 - **Comparisons of rows**: `(a, b) = (1, 2)`, `<>`, `<`, `<=`, `>`, `>=`,
   `<=>`, `ROW(a, b)`, rows of rows, and a row against a subquery's (`(a, b)
   = (SELECT x, y ...)`), in any clause, with parameters, and in `CHECK` and
@@ -35,6 +120,82 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`COALESCE`, `IFNULL`, `IF` and `CASE` over mixed types ended the
+  connection.** The result column took the type of the first value, and a
+  later value of another type could not be sent: `COALESCE(d, dt)` over a
+  DATE and a DATETIME, or `IFNULL(n, 'none')`, lost the connection
+  mid-result. In other cases the value came through unconverted. These,
+  `GREATEST` and `LEAST` now have one type for all arguments by MySQL's
+  rules, over both protocols, in expressions over aggregates, over no rows,
+  and in `CREATE TABLE ... AS SELECT` and views.
+- **`GREATEST` and `LEAST` with a date** compare as dates and answer in a
+  date's form: `LEAST(d, '2024-1-5')` is `2024-01-05`.
+- **`NOW(6)` and the other clock functions with a precision** read the clock
+  anew for every row and ignored `time_zone`, as did `SYSDATE()` and
+  `DEFAULT CURRENT_TIMESTAMP`. They read the statement's instant in the
+  session's zone (`SYSDATE()` the clock), send exactly `n` digits, and refuse
+  a precision over 6 with 1426.
+- **A `DATETIME(n)` or `TIME(n)` read as text** has its `n` digits:
+  `CONCAT(dt3, '')` ends in `.125`, not `.125000`, and `dt3 LIKE '%.125'`
+  matches.
+- **A computed column over no rows** has its type, not VAR_STRING.
+- **`SUM(DISTINCT text)` and `AVG(DISTINCT text)`** count `'1'` and `'1.0'`
+  once, as the same number.
+- **Wrong result**: an aggregate with `OVER` over anything but one table ran
+  without its `OVER`: `SELECT id, COUNT(*) OVER () FROM (SELECT * FROM t) q`
+  gave one row. No path reads an aggregate and leaves its window out any
+  more: it computes the window or refuses the statement.
+- **Wrong result**: a join that looks up a table's rows by an index lost those
+  whose key has another type than the column: `u.id = q.rn` where `u.id` is
+  an INT and `rn` a BIGINT UNSIGNED, a DECIMAL, a DOUBLE or a
+  `ROW_NUMBER()`, `u.id = t.s` where `s` is text, and a DATE beside a
+  DATETIME. An index is used where the value has one key in it (`'7'` for an
+  INT); the rows are compared otherwise.
+- **Security**: an account with SELECT on some columns of a table could sort
+  by the others in a window (`RANK() OVER (ORDER BY secret)`) or in
+  `GROUP_CONCAT(id ORDER BY secret)`, whose result gave their order away. It
+  is 1143, as in MySQL.
+- Window functions have MySQL's column types: `ROW_NUMBER`, `RANK`,
+  `DENSE_RANK` and `NTILE` are BIGINT UNSIGNED and never NULL, and `LAG` and
+  `LEAD` have the common type of the value and the default, also in a view.
+- A window function where MySQL allows none (`WHERE`, `GROUP BY`, `HAVING`,
+  `ON`, `UPDATE ... SET`, a generated column) is 3593, and a wrong window
+  definition has its own error (3579-3589, 3591, 3594-3596).
+- `NTILE(0)`, `NTH_VALUE(x, 0)` and a negative or NULL row count are 1210 or a
+  syntax error, as in MySQL; they were taken for another number. `DISTINCT`
+  and `IGNORE NULLS` in a window function, which were ignored, are 1235.
+- **Wrong result**: a procedure's local variable passed as an `OUT` or `INOUT`
+  argument (`DECLARE x INT; CALL p(x);`) gets the value. It stayed as it was,
+  without an error. Such an argument that is no variable is 1414 there too.
+- A `CALL` that fails returns the result sets of the statements before, and
+  then the error, as MySQL does, over both protocols. It returned the error
+  alone.
+- An AFTER trigger that fails undoes the statement that fired it, and what
+  the triggers before it wrote. The rows stayed.
+- Handlers are chosen as in MySQL: by the innermost block, and in it an error
+  code before an SQLSTATE before a class. A warning of a statement that
+  succeeds, and an error in an `IF`, `WHILE` or `CASE` condition, reach them.
+- `ROW_COUNT()` between a procedure's statements and after a `CALL` is
+  MySQL's.
+- `SHOW CREATE PROCEDURE` writes the characteristics as MySQL does.
+- A statement after a `CREATE PROCEDURE` or `CREATE TRIGGER` in one query
+  runs. The whole text was taken as the routine's.
+- `PREPARE` and `COM_STMT_PREPARE` of a statement over a missing table or
+  column, or a table the account may not use, succeeded; see Upgrading. The
+  check costs a few microseconds for each prepare, and a `SELECT`'s first
+  execution does not repeat it.
+- `PREPARE` and `COM_STMT_PREPARE` refused (1055, since 1.13.37) a query over
+  a join that groups by a select alias which is also the name of a column of
+  two of its tables (`SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ON ... GROUP
+  BY c`). The same query ran when it was sent as text.
+- `CURRENT_USER()` in a view whose definer matched another host's account
+  (`'app'@'10.0.0.1'` running as `'app'@'%'`) is that account, not the
+  definer as written; and `CREATE VIEW` takes `CURRENT_USER` without
+  parentheses (it was 1054).
+- Names in errors as MySQL writes them: `Unknown column 't.nope' in 'field
+  list'` (had the database in it, or no clause), `Unknown database 'x'`,
+  1051 for `SELECT x.*` of an unknown table (was 1235), `Unknown table 'x' in
+  MULTI DELETE`. An unknown column or function is reported before 1055.
 - `SELECT *, id FROM t` and any other column beside a bare `*` over one
   table: the column was left out of the result.
 - `ORDER BY s / COUNT(*)` and `ORDER BY s * -1`, where `s` is a select-list

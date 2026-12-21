@@ -23,7 +23,7 @@ use tokio::io::AsyncWrite;
 use crate::packet_writer::PacketWriter;
 use crate::value::ToMysqlValue;
 use crate::{writers, OkResponse};
-use crate::{Column, ErrorKind, StatementData};
+use crate::{Column, ErrorCode, StatementData};
 
 /// Convenience type for responding to a client `USE <db>` command.
 pub struct InitWriter<'a, W> {
@@ -47,7 +47,7 @@ impl<'a, W: 'a + AsyncWrite + Unpin> InitWriter<'a, W> {
     /// Although you can return any valid MySQL error code you probably want
     /// to keep it similar to the MySQL server and issue either a
     /// `ErrorKind::ER_BAD_DB_ERROR` or a `ErrorKind::ER_DBACCESS_DENIED_ERROR`.
-    pub async fn error<E>(self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn error<E>(self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]> + ?Sized,
     {
@@ -94,7 +94,7 @@ impl<'a, W: AsyncWrite + Unpin + 'a> StatementMetaWriter<'a, W> {
     }
 
     /// Reply to the client's `PREPARE` with an error.
-    pub async fn error<E>(self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn error<E>(self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]> + ?Sized,
     {
@@ -231,7 +231,7 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     }
 
     /// Reply to the client's query with an error.
-    pub async fn error<E>(mut self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn error<E>(mut self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]> + ?Sized,
     {
@@ -586,7 +586,7 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
     }
 
     /// End this resultset response, and indicate to the client there was an error.
-    pub async fn finish_error<E>(mut self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn finish_error<E>(mut self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]>,
     {

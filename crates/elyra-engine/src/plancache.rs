@@ -45,6 +45,10 @@ const STRING_KEEPERS: &[&str] = &[
     "charset",
     "character",
     "binary",
+    // ODBC's `{d '2024-01-15'}`.
+    "d",
+    "t",
+    "ts",
 ];
 
 fn is_word(c: u8) -> bool {

@@ -245,26 +245,31 @@ async fn a_version_comment_counts_its_placeholders() {
 }
 
 /// A text of several statements is checked a statement at a time: a
-/// routine's variable is an operand in its body only. Neither text runs.
+/// routine's variable is an operand in its body only.
 #[tokio::test]
 async fn several_statements_are_checked_one_by_one() {
     let (e, s) = engine().await;
     check(
         &e,
         &s,
-        &[
-            (
-                "SELECT 1; SELECT id FROM t ORDER BY id LIMIT @v",
-                Err((1064, "near '@v' at line 1")),
-            ),
-            (
-                "CREATE PROCEDURE q(n INT) BEGIN SELECT id FROM t LIMIT n; END; \
-                 SELECT id FROM t LIMIT n",
-                Err((1327, "Undeclared variable: n")),
-            ),
-        ],
+        &[(
+            "SELECT 1; SELECT id FROM t ORDER BY id LIMIT @v",
+            Err((1064, "near '@v' at line 1")),
+        )],
     )
     .await;
+    // The procedure ends at its body's END, and is created before the next
+    // statement fails, as in MySQL.
+    let err = run(
+        &e,
+        &s,
+        "CREATE PROCEDURE q(n INT) BEGIN SELECT id FROM t ORDER BY id LIMIT n; END; \
+         SELECT id FROM t LIMIT n",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.mysql_code(), 1327, "{err}");
+    assert_eq!(run(&e, &s, "CALL q(1)").await.unwrap().len(), 1);
     // `Engine::execute`, the embedded API's entry, checks a client's text
     // as `execute_text` does: a `DELETE ... LIMIT -1` deletes nothing.
     for sql in ["DELETE FROM t LIMIT -1", "DELETE FROM t LIMIT NULL"] {

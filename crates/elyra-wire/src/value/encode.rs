@@ -37,8 +37,7 @@ pub trait ToMysqlValue {
 
 // A number in a text-protocol row used to be formatted into a new `String`
 // per value. Integers go through `itoa` and floats through a buffer on the
-// stack; the text is the same, byte for byte (`Display`'s, which is not
-// `ryu`'s: `1e20` stays `100000000000000000000`, as clients have seen it).
+// stack.
 macro_rules! mysql_text_trivial {
     () => {
         fn to_mysql_text<W: Write>(&self, w: &mut W) -> io::Result<()> {
@@ -66,15 +65,25 @@ itoa_text!(u8, i8, u16, i16, u32, i32, u64, i64, usize, isize);
 macro_rules! float_text {
     ($($t:ty),*) => {$(
         impl NumberText for $t {
+            // As MySQL writes one: with an exponent once the point is more
+            // than 15 places from its digits (`1e15`, `1.5e-16`). Never
+            // longer than the buffer, so nothing is written out in full.
             fn write<W: Write>(&self, w: &mut W) -> io::Result<()> {
                 let mut buf = StackText::default();
-                if fmt::Write::write_fmt(&mut buf, format_args!("{}", self)).is_ok() {
-                    w.write_lenenc_str(buf.as_bytes()).map(|_| ())
+                let size = self.abs();
+                let plain = *self == 0.0 || (1e-15..1e15).contains(&size) || !self.is_finite();
+                let text = if plain {
+                    fmt::Write::write_fmt(&mut buf, format_args!("{self}"))
                 } else {
-                    // Longer than the buffer (a huge or tiny value written out
-                    // in full): as before.
-                    w.write_lenenc_str(format!("{}", self).as_bytes()).map(|_| ())
-                }
+                    fmt::Write::write_fmt(&mut buf, format_args!("{self:e}"))
+                };
+                text.map_err(|_| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("cannot write {self:e} as text"),
+                    )
+                })?;
+                w.write_lenenc_str(buf.as_bytes()).map(|_| ())
             }
         }
     )*};
@@ -777,18 +786,36 @@ mod number_text_tests {
             -2.5,
             1.0 / 3.0,
             123456.789,
-            1e20,
             1e-7,
-            f64::MAX,          // 309 digits: longer than the stack buffer
-            f64::MIN_POSITIVE, // 300+ digits after the point
-            f64::EPSILON,
+            999_999_999_999_999.9,
             f64::NAN,
             f64::INFINITY,
             f64::NEG_INFINITY,
         ];
         for v in floats {
             assert_eq!(text(v), display(v), "{v}");
-            assert_eq!(text(v as f32), display(v as f32), "{v}");
         }
+        for v in [0.0f32, -2.5, 0.1, 16_777_216.0, f32::NAN] {
+            assert_eq!(text(v), display(v), "{v}");
+        }
+    }
+
+    /// What MySQL 8.4.3 sends for each.
+    #[test]
+    fn a_double_far_from_its_point_has_an_exponent() {
+        for (v, want) in [
+            (1e14f64, "100000000000000"),
+            (1e15, "1e15"),
+            (-1e15, "-1e15"),
+            (1e20, "1e20"),
+            (123_456_789_012_345_678.0, "1.2345678901234568e17"),
+            (1e-15, "0.000000000000001"),
+            (1e-16, "1e-16"),
+            (f64::MAX, "1.7976931348623157e308"),
+            (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
+        ] {
+            assert_eq!(text(v), display(want));
+        }
+        assert_eq!(text(1e20f32), display("1e20"));
     }
 }

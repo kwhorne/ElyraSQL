@@ -11,6 +11,8 @@ mod account_clause_tests;
 #[cfg(test)]
 mod account_host_tests;
 #[cfg(test)]
+mod account_rename_tests;
+#[cfg(test)]
 mod account_session_tests;
 #[cfg(test)]
 mod account_statement_tests;
@@ -20,6 +22,7 @@ mod aiembed;
 mod catalog;
 mod cexpr;
 mod colcache;
+mod collationfn;
 pub mod collmig;
 mod convert;
 mod cpred;
@@ -32,9 +35,12 @@ mod exec;
 mod ft;
 mod fullgroup;
 #[cfg(test)]
+mod function_compat_tests;
+#[cfg(test)]
 mod group_alias_tests;
 #[cfg(test)]
 mod group_subquery_tests;
+mod hybrid;
 mod idalloc;
 mod index;
 mod indexddl;
@@ -60,10 +66,14 @@ mod pasted_mark_tests;
 mod plancache;
 mod predicate;
 #[cfg(test)]
+mod prepare_check_tests;
+#[cfg(test)]
 mod prepared_full_group_by_tests;
 #[cfg(test)]
 mod privilege_error_tests;
 mod proc;
+mod procrun;
+mod renameuser;
 #[cfg(test)]
 mod role_host_tests;
 mod roles;
@@ -81,19 +91,28 @@ mod schemacache;
 mod select_position_tests;
 mod selectref;
 mod sessfn;
+#[cfg(test)]
+mod stored_program_tests;
 mod temporal;
 mod uniontype;
 #[cfg(test)]
+mod window_from_tests;
+#[cfg(test)]
 mod window_group_tests;
+mod windowspec;
 #[cfg(test)]
 mod write_privilege_tests;
 pub use sessfn::Identity;
 mod session;
+mod signal;
 mod sort;
 pub mod sqllex;
 pub mod sqlprepare;
 mod stream;
+mod sysvars;
 mod tableopts;
+mod trigger;
+mod unknownfn;
 mod users;
 mod viewtype;
 mod vindex;
@@ -112,6 +131,12 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 use std::borrow::Cow;
 
 pub use stream::RowStream;
+
+/// Whether `sql` is a `SIGNAL`, `RESIGNAL` or `GET DIAGNOSTICS` statement,
+/// which cannot be prepared.
+pub fn is_signal_statement(sql: &str) -> bool {
+    signal::is_statement(sql)
+}
 
 #[derive(Clone)]
 struct UpdateModifiers {
@@ -208,7 +233,7 @@ pub struct Engine {
     globals: std::sync::Arc<session::GlobalVars>,
     /// Which names are accounts configured at startup (see
     /// [`Engine::set_startup_accounts`]).
-    startup_accounts: std::sync::Arc<std::sync::RwLock<StartupAccounts>>,
+    startup_accounts: SharedStartupAccounts,
 }
 
 /// The accounts a server has that are stored nowhere: those configured at
@@ -241,6 +266,9 @@ impl Default for StartupAccounts {
         }
     }
 }
+
+/// An engine's [`StartupAccounts`], shared with its sessions.
+pub(crate) type SharedStartupAccounts = std::sync::Arc<std::sync::RwLock<StartupAccounts>>;
 
 /// One queue per table for autocommit statements re-run after losing a write
 /// conflict (see [`Engine::acquire_retry_gates`]).
@@ -522,7 +550,9 @@ impl Engine {
     }
 
     pub fn session(&self) -> Session {
-        Session::new(self.db.clone(), self.locks.clone()).with_globals(self.globals.clone())
+        Session::new(self.db.clone(), self.locks.clone())
+            .with_globals(self.globals.clone())
+            .with_startup_accounts(self.startup_accounts.clone())
     }
 
     /// Drop every temporary table left in the database by a run that ended
@@ -600,622 +630,9 @@ impl Engine {
         self.db.clone()
     }
 
-    /// Interpret a parsed procedure body against a variable environment,
-    /// returning any control-flow signal that escaped it.
-    async fn run_proc(
-        &self,
-        stmts: &[proc::ProcStmt],
-        env: &mut std::collections::HashMap<String, Value>,
-        ctx: &mut proc::ProcCtx,
-        privilege: Privilege,
-        user: &str,
-        sess: &Session,
-    ) -> Result<proc::Flow> {
-        use proc::{Flow, ProcStmt};
-        const MAX_LOOP: u64 = 10_000_000;
-        let cond = |c: &str, env: &std::collections::HashMap<String, Value>| -> Result<bool> {
-            Ok(truthy(&exec::eval_scalar_as(
-                sess,
-                &subst_proc(c, env, sess),
-            )?))
-        };
-        // How a loop body's escape signal is handled by a loop with `label`.
-        enum Act {
-            Continue,
-            Break,
-            Bubble(Flow),
-        }
-        let act = |f: Flow, label: &Option<String>| -> Act {
-            match f {
-                Flow::Normal => Act::Continue,
-                Flow::Iterate(ref l) if label.as_deref() == Some(l.as_str()) => Act::Continue,
-                Flow::Leave(ref l) if label.as_deref() == Some(l.as_str()) => Act::Break,
-                other => Act::Bubble(other),
-            }
-        };
-        for stmt in stmts {
-            // Each statement of the body starts the CALL's diagnostics area
-            // afresh, as in MySQL: the CALL ends with its last statement's
-            // conditions. Control flow and a diagnostic statement do not.
-            let clears = match stmt {
-                ProcStmt::Sql(sql) => !diag::is_diagnostic_statement(sql),
-                ProcStmt::Declare { .. }
-                | ProcStmt::Set { .. }
-                | ProcStmt::OpenCursor(_)
-                | ProcStmt::Fetch { .. } => true,
-                _ => false,
-            };
-            if clears {
-                if let Some(diagnostics) = diag::current() {
-                    diagnostics.clear();
-                }
-            }
-            match stmt {
-                ProcStmt::Declare { name, default, ty } => {
-                    // A local variable is stored as a column is: in strict
-                    // mode, what would be a warning is an error (1441, 1365).
-                    let _strict = diag::strict_write(sess.strict_sql_mode());
-                    let v = match default {
-                        Some(e) => exec::eval_scalar_as(sess, &subst_proc(e, env, sess))?,
-                        None => Value::Null,
-                    };
-                    let key = name.to_ascii_lowercase();
-                    match ty {
-                        Some(ty) => {
-                            ctx.var_types.insert(key.clone(), ty.clone());
-                        }
-                        None => {
-                            ctx.var_types.remove(&key);
-                        }
-                    }
-                    let v = typed_variable(ctx, &key, v, sess)?;
-                    env.insert(key, v);
-                }
-                ProcStmt::Set { name, expr } if sets_session_sql_mode(name, env) => {
-                    // The session's sql_mode, which the CALL puts back when it
-                    // ends. It used to become a local variable named
-                    // `sql_mode`, which `@@sql_mode` later in the body was then
-                    // rewritten to read -- a syntax error.
-                    let sql = format!("SET SESSION sql_mode = {}", subst_proc(expr, env, sess));
-                    Box::pin(self.execute_as(&sql, privilege, user, sess)).await?;
-                }
-                ProcStmt::Set { name, expr } => {
-                    let local = !name.starts_with('@');
-                    let _strict = diag::strict_write(local && sess.strict_sql_mode());
-                    let v = exec::eval_scalar_as(sess, &subst_proc(expr, env, sess))?;
-                    // A `@user` variable belongs to the session and outlives the
-                    // CALL (as in MySQL); a bare name is a procedure local. `@@`
-                    // system variables are left to the dispatcher, unchanged.
-                    match name.strip_prefix('@') {
-                        Some(uvar) if !uvar.starts_with('@') => sess.set_user_var(uvar, v),
-                        _ => {
-                            let key = name.to_ascii_lowercase();
-                            let v = typed_variable(ctx, &key, v, sess)?;
-                            env.insert(key, v);
-                        }
-                    }
-                }
-                ProcStmt::Leave(l) => return Ok(Flow::Leave(l.clone())),
-                ProcStmt::Iterate(l) => return Ok(Flow::Iterate(l.clone())),
-                ProcStmt::If { branches, els } => {
-                    let mut ran = false;
-                    for (c, body) in branches {
-                        if cond(c, env)? {
-                            let f = Box::pin(self.run_proc(body, env, ctx, privilege, user, sess))
-                                .await?;
-                            if f != Flow::Normal {
-                                return Ok(f);
-                            }
-                            ran = true;
-                            break;
-                        }
-                    }
-                    if !ran {
-                        if let Some(body) = els {
-                            let f = Box::pin(self.run_proc(body, env, ctx, privilege, user, sess))
-                                .await?;
-                            if f != Flow::Normal {
-                                return Ok(f);
-                            }
-                        }
-                    }
-                }
-                ProcStmt::While {
-                    label,
-                    cond: c,
-                    body,
-                } => {
-                    let mut n = 0u64;
-                    while cond(c, env)? {
-                        let f =
-                            Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await?;
-                        match act(f, label) {
-                            Act::Continue => {}
-                            Act::Break => break,
-                            Act::Bubble(o) => return Ok(o),
-                        }
-                        n += 1;
-                        if n.is_multiple_of(1024) {
-                            tokio::task::yield_now().await;
-                        }
-                        if n >= MAX_LOOP {
-                            return Err(Error::Query("WHILE exceeded iteration limit".into()));
-                        }
-                    }
-                }
-                ProcStmt::Loop { label, body } => {
-                    let mut n = 0u64;
-                    loop {
-                        let f =
-                            Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await?;
-                        match act(f, label) {
-                            Act::Continue => {}
-                            Act::Break => break,
-                            Act::Bubble(o) => return Ok(o),
-                        }
-                        n += 1;
-                        if n.is_multiple_of(1024) {
-                            tokio::task::yield_now().await;
-                        }
-                        if n >= MAX_LOOP {
-                            return Err(Error::Query("LOOP exceeded iteration limit".into()));
-                        }
-                    }
-                }
-                ProcStmt::Repeat { label, body, until } => {
-                    let mut n = 0u64;
-                    loop {
-                        let f =
-                            Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await?;
-                        match act(f, label) {
-                            Act::Continue => {}
-                            Act::Break => break,
-                            Act::Bubble(o) => return Ok(o),
-                        }
-                        if cond(until, env)? {
-                            break;
-                        }
-                        n += 1;
-                        if n.is_multiple_of(1024) {
-                            tokio::task::yield_now().await;
-                        }
-                        if n >= MAX_LOOP {
-                            return Err(Error::Query("REPEAT exceeded iteration limit".into()));
-                        }
-                    }
-                }
-                ProcStmt::DeclareHandler(h) => {
-                    let mut handler = h.resolved(&ctx.conditions);
-                    handler.depth = ctx.depth;
-                    ctx.handlers.push(handler);
-                }
-                ProcStmt::Block { label, body } => {
-                    let f = Box::pin(self.run_block(label, body, env, ctx, privilege, user, sess))
-                        .await?;
-                    if f != Flow::Normal {
-                        return Ok(f);
-                    }
-                }
-                ProcStmt::DeclareCondition { name, value } => {
-                    ctx.conditions
-                        .insert(name.to_ascii_lowercase(), value.clone());
-                }
-                ProcStmt::DeclareCursor { name, query } => {
-                    ctx.cursor_defs
-                        .insert(name.to_ascii_lowercase(), query.clone());
-                }
-                ProcStmt::OpenCursor(_) | ProcStmt::CloseCursor(_) | ProcStmt::Fetch { .. } => {
-                    // A cursor's errors are conditions a handler may take, as
-                    // any statement's: MySQL's 1324 (no such cursor), 1325
-                    // (open already), 1326 (not open), 1328 (the row has
-                    // another number of columns than FETCH has variables) and
-                    // 1329, the NOT FOUND of a FETCH past the last row.
-                    let outcome =
-                        Box::pin(self.run_cursor_stmt(stmt, env, ctx, privilege, user, sess)).await;
-                    let raised = match &outcome {
-                        Ok(()) => continue,
-                        Err(e) if e.mysql_code() == 1329 => proc::Raised::NotFound,
-                        Err(e) => proc::Raised::Error(e),
-                    };
-                    match self
-                        .run_handler(ctx, env, raised, privilege, user, sess)
-                        .await?
-                    {
-                        Some(f @ Flow::Exit(_)) => return Ok(f),
-                        Some(_) => {}
-                        None => outcome?,
-                    }
-                }
-                ProcStmt::Sql(s) if split_select_into(s).is_some() => {
-                    // SELECT ... INTO locals and @variables. The targets are cut
-                    // out before locals are substituted: substituting them made
-                    // `INTO n` read `INTO 0`, a syntax error.
-                    let outcome = async {
-                        let (query, targets) = split_select_into(s).expect("checked")?;
-                        for target in &targets {
-                            if let IntoTarget::Local(name) = target {
-                                if !env.contains_key(&name.to_ascii_lowercase()) {
-                                    return Err(Error::UndeclaredVariable(name.clone()));
-                                }
-                            }
-                        }
-                        let query = exec::substitute_vars_pasted(&query, env, |name| {
-                            ctx.var_types.get(name).map(|(_, digits)| *digits)
-                        });
-                        let (row, more) = self
-                            .select_into_row(&query, targets.len(), privilege, user, sess)
-                            .await?;
-                        let found = row.is_some();
-                        for (target, value) in targets.iter().zip(row.unwrap_or_default()) {
-                            match target {
-                                IntoTarget::User(name) => sess.set_user_var(name, value),
-                                IntoTarget::Local(name) => {
-                                    let key = name.to_ascii_lowercase();
-                                    let value = typed_variable(ctx, &key, value, sess)?;
-                                    env.insert(key, value);
-                                }
-                            }
-                        }
-                        if more {
-                            return Err(Error::TooManyRows);
-                        }
-                        Ok(found)
-                    }
-                    .await;
-                    ctx.last_affected = 0;
-                    match outcome {
-                        Ok(true) => {}
-                        // No row: MySQL's NOT FOUND condition, as for FETCH.
-                        Ok(false) => {
-                            match self
-                                .run_handler(
-                                    ctx,
-                                    env,
-                                    proc::Raised::NotFound,
-                                    privilege,
-                                    user,
-                                    sess,
-                                )
-                                .await?
-                            {
-                                Some(f @ Flow::Exit(_)) => return Ok(f),
-                                Some(_) => {}
-                                // Unhandled, MySQL's NOT FOUND is a warning
-                                // here.
-                                None => diag::warning(1329, || {
-                                    "No data - zero rows fetched, selected, or processed".into()
-                                }),
-                            }
-                        }
-                        Err(e) => {
-                            match self
-                                .run_handler(
-                                    ctx,
-                                    env,
-                                    proc::Raised::Error(&e),
-                                    privilege,
-                                    user,
-                                    sess,
-                                )
-                                .await?
-                            {
-                                Some(f @ Flow::Exit(_)) => return Ok(f),
-                                Some(_) => {}
-                                None => return Err(e),
-                            }
-                        }
-                    }
-                }
-                // The CASE statement is not supported: MySQL's not-supported
-                // error (1235), not the syntax error (1064) its first part was.
-                ProcStmt::Sql(s)
-                    if s.split(|c: char| !c.is_ascii_alphabetic())
-                        .next()
-                        .is_some_and(|w| w.eq_ignore_ascii_case("case")) =>
-                {
-                    return Err(Error::Unsupported("CASE statement".into()));
-                }
-                ProcStmt::Sql(s) => {
-                    let sql = exec::substitute_vars_pasted(s, env, |name| {
-                        ctx.var_types.get(name).map(|(_, digits)| *digits)
-                    });
-                    match Box::pin(self.execute_as(&sql, privilege, user, sess)).await {
-                        Ok(results) => {
-                            for result in results {
-                                ctx.last_affected = match result {
-                                    QueryResult::Rows(mut rows) => {
-                                        let mut all = Vec::new();
-                                        loop {
-                                            let batch = rows.next_batch(1024).await?;
-                                            if batch.is_empty() {
-                                                break;
-                                            }
-                                            all.extend(batch);
-                                        }
-                                        ctx.results.push((rows.schema.clone(), all));
-                                        0
-                                    }
-                                    other => other.affected_rows().unwrap_or(0),
-                                };
-                            }
-                        }
-                        Err(e) => {
-                            match self
-                                .run_handler(
-                                    ctx,
-                                    env,
-                                    proc::Raised::Error(&e),
-                                    privilege,
-                                    user,
-                                    sess,
-                                )
-                                .await?
-                            {
-                                Some(f @ Flow::Exit(_)) => return Ok(f),
-                                Some(_) => {} // CONTINUE handler ran: swallow the error
-                                None => return Err(e),
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Ok(Flow::Normal)
-    }
-
-    /// Find and run a declared handler matching the condition `raised`.
-    /// Returns `Some(Flow)` if a handler ran (its kind decides continue vs
-    /// exit), or `None` if no handler matched.
-    ///
-    /// While the handler's action runs, the procedure's handlers are not
-    /// active, as in MySQL: a condition the action raises goes to the caller.
-    /// The action used to be its own handler, so an action that failed --
-    /// `RESIGNAL`, say -- called itself until the stack overflowed and the
-    /// server aborted.
-    async fn run_handler(
-        &self,
-        ctx: &mut proc::ProcCtx,
-        env: &mut std::collections::HashMap<String, Value>,
-        raised: proc::Raised<'_>,
-        privilege: Privilege,
-        user: &str,
-        sess: &Session,
-    ) -> Result<Option<proc::Flow>> {
-        let found = ctx
-            .handlers
-            .iter()
-            .rev()
-            .find(|h| h.matches(raised))
-            .map(|h| (h.kind, (*h.action).clone(), h.depth));
-        let Some((kind, action, depth)) = found else {
-            return Ok(None);
-        };
-        // The action runs in the handler's block, whose handlers -- and
-        // those of the blocks inside it -- are not active meanwhile; an outer
-        // block's are.
-        let first_inactive = ctx
-            .handlers
-            .iter()
-            .position(|h| h.depth >= depth)
-            .unwrap_or(ctx.handlers.len());
-        let inactive = ctx.handlers.split_off(first_inactive);
-        let running_depth = std::mem::replace(&mut ctx.depth, depth);
-        // The action sees the variables of the handler's scope: a variable
-        // a block inside it declares is out of sight, and the one it hides
-        // is back, innermost first.
-        let first_inner = ctx
-            .shadowed
-            .iter()
-            .position(|v| v.depth > depth)
-            .unwrap_or(ctx.shadowed.len());
-        let mut inner_values = Vec::new();
-        for v in ctx.shadowed[first_inner..].iter().rev() {
-            let inner = match &v.hidden {
-                Some(outer) => env.insert(v.name.clone(), outer.clone()),
-                None => env.remove(&v.name),
-            };
-            let inner_type = match &v.hidden_type {
-                Some(outer) => ctx.var_types.insert(v.name.clone(), outer.clone()),
-                None => ctx.var_types.remove(&v.name),
-            };
-            inner_values.push((inner, inner_type));
-        }
-        let ran = Box::pin(self.run_proc(
-            std::slice::from_ref(&action),
-            env,
-            ctx,
-            privilege,
-            user,
-            sess,
-        ))
-        .await;
-        // What the action set, the hidden variables keep; the inner ones are
-        // back in sight.
-        for (v, inner) in ctx.shadowed[first_inner..]
-            .iter_mut()
-            .zip(inner_values.into_iter().rev())
-        {
-            v.hidden = env.get(&v.name).cloned();
-            let (inner, inner_type) = inner;
-            match inner {
-                Some(value) => env.insert(v.name.clone(), value),
-                None => env.remove(&v.name),
-            };
-            match inner_type {
-                Some(ty) => ctx.var_types.insert(v.name.clone(), ty),
-                None => ctx.var_types.remove(&v.name),
-            };
-        }
-        ctx.depth = running_depth;
-        ctx.handlers.truncate(first_inactive);
-        ctx.handlers.extend(inactive);
-        // An outer block's EXIT handler took a condition of the action.
-        if let f @ proc::Flow::Exit(_) = ran? {
-            return Ok(Some(f));
-        }
-        Ok(Some(match kind {
-            proc::HandlerKind::Exit => proc::Flow::Exit(depth),
-            proc::HandlerKind::Continue => proc::Flow::Normal,
-        }))
-    }
-
-    /// Run a nested `BEGIN ... END` block: what it declares is gone at its
-    /// end, and `LEAVE label` or an EXIT handler of its own ends it.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_block(
-        &self,
-        label: &Option<String>,
-        body: &[proc::ProcStmt],
-        env: &mut std::collections::HashMap<String, Value>,
-        ctx: &mut proc::ProcCtx,
-        privilege: Privilege,
-        user: &str,
-        sess: &Session,
-    ) -> Result<proc::Flow> {
-        use proc::{Flow, ProcStmt};
-        // What the block's declarations hide, to put back at its end.
-        let shadowed = ctx.shadowed.len();
-        let mut conditions: Vec<(String, Option<proc::Cond>)> = Vec::new();
-        let mut cursors: Vec<(String, Option<String>)> = Vec::new();
-        for stmt in body {
-            match stmt {
-                ProcStmt::Declare { name, .. } => {
-                    let key = name.to_ascii_lowercase();
-                    let hidden = env.get(&key).cloned();
-                    let hidden_type = ctx.var_types.get(&key).cloned();
-                    ctx.shadowed.push(proc::Shadowed {
-                        depth: ctx.depth + 1,
-                        name: key,
-                        hidden,
-                        hidden_type,
-                    });
-                }
-                ProcStmt::DeclareCondition { name, .. } => {
-                    let key = name.to_ascii_lowercase();
-                    let hidden = ctx.conditions.get(&key).cloned();
-                    conditions.push((key, hidden));
-                }
-                ProcStmt::DeclareCursor { name, .. } => {
-                    let key = name.to_ascii_lowercase();
-                    let hidden = ctx.cursor_defs.get(&key).cloned();
-                    cursors.push((key, hidden));
-                }
-                _ => {}
-            }
-        }
-        let handlers = ctx.handlers.len();
-        ctx.depth += 1;
-        let depth = ctx.depth;
-        let ran = Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await;
-        ctx.depth -= 1;
-        ctx.handlers.truncate(handlers);
-        for v in ctx.shadowed.drain(shadowed..).rev() {
-            match v.hidden_type {
-                Some(ty) => ctx.var_types.insert(v.name.clone(), ty),
-                None => ctx.var_types.remove(&v.name),
-            };
-            match v.hidden {
-                Some(value) => env.insert(v.name, value),
-                None => env.remove(&v.name),
-            };
-        }
-        for (key, hidden) in conditions.into_iter().rev() {
-            match hidden {
-                Some(c) => ctx.conditions.insert(key, c),
-                None => ctx.conditions.remove(&key),
-            };
-        }
-        for (key, hidden) in cursors.into_iter().rev() {
-            // A cursor of the block is closed at its end, as in MySQL.
-            ctx.cursors.remove(&key);
-            match hidden {
-                Some(q) => ctx.cursor_defs.insert(key, q),
-                None => ctx.cursor_defs.remove(&key),
-            };
-        }
-        Ok(match ran? {
-            Flow::Exit(d) if d == depth => Flow::Normal,
-            Flow::Leave(l) if label.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&l)) => {
-                Flow::Normal
-            }
-            other => other,
-        })
-    }
-
-    /// Run a cursor statement of a procedure body: OPEN, FETCH or CLOSE.
-    async fn run_cursor_stmt(
-        &self,
-        stmt: &proc::ProcStmt,
-        env: &mut std::collections::HashMap<String, Value>,
-        ctx: &mut proc::ProcCtx,
-        privilege: Privilege,
-        user: &str,
-        sess: &Session,
-    ) -> Result<()> {
-        use proc::ProcStmt;
-        let undefined =
-            |name: &str| routine_check::sp_error(1324, format!("Undefined CURSOR: {name}"));
-        let not_open = || routine_check::sp_error(1326, "Cursor is not open".into());
-        match stmt {
-            ProcStmt::OpenCursor(name) => {
-                let key = name.to_ascii_lowercase();
-                let query = ctx
-                    .cursor_defs
-                    .get(&key)
-                    .cloned()
-                    .ok_or_else(|| undefined(name))?;
-                if ctx.cursors.contains_key(&key) {
-                    return Err(routine_check::sp_error(
-                        1325,
-                        "Cursor is already open".into(),
-                    ));
-                }
-                let sql = exec::substitute_vars_pasted(&query, env, |name| {
-                    ctx.var_types.get(name).map(|(_, digits)| *digits)
-                });
-                let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
-                ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
-            }
-            ProcStmt::CloseCursor(name) => {
-                let key = name.to_ascii_lowercase();
-                if !ctx.cursor_defs.contains_key(&key) {
-                    return Err(undefined(name));
-                }
-                ctx.cursors.remove(&key).ok_or_else(not_open)?;
-            }
-            ProcStmt::Fetch { cursor, vars } => {
-                let key = cursor.to_ascii_lowercase();
-                if !ctx.cursor_defs.contains_key(&key) {
-                    return Err(undefined(cursor));
-                }
-                let cur = ctx.cursors.get_mut(&key).ok_or_else(not_open)?;
-                let Some(row) = cur.rows.get(cur.pos).cloned() else {
-                    return Err(routine_check::sp_error(
-                        1329,
-                        "No data - zero rows fetched, selected, or processed".into(),
-                    ));
-                };
-                if row.len() != vars.len() {
-                    return Err(routine_check::sp_error(
-                        1328,
-                        "Incorrect number of FETCH variables".into(),
-                    ));
-                }
-                cur.pos += 1;
-                for (v, val) in vars.iter().zip(row) {
-                    let key = v.to_ascii_lowercase();
-                    let val = typed_variable(ctx, &key, val, sess)?;
-                    env.insert(key, val);
-                }
-            }
-            _ => unreachable!("not a cursor statement"),
-        }
-        Ok(())
-    }
-
     /// The *specific* privilege (INSERT/UPDATE/DELETE) `stmt` needs on each
     /// table it writes, within the write tier.
-    pub(crate) async fn authorize_writes(
+    async fn authorize_writes(
         &self,
         privilege: Privilege,
         user: &str,
@@ -1375,6 +792,11 @@ impl Engine {
             }
             if let Some(having) = &select.having {
                 ok &= collect_col_refs(having, &mut refs);
+            }
+            for sqlparser::ast::NamedWindowDefinition(_, window) in &select.named_window {
+                if let sqlparser::ast::NamedWindowExpr::WindowSpec(spec) = window {
+                    ok &= collect_window_refs(spec, &mut refs);
+                }
             }
             if let Some(ob) = &q.order_by {
                 for o in &ob.exprs {
@@ -1805,6 +1227,9 @@ impl Engine {
 
     /// Run any trigger bodies queued by the last DML (with definer/admin rights),
     /// depth-guarded against runaway recursion.
+    ///
+    /// What a trigger's statements raise is not the statement's that fired
+    /// it: as in MySQL, once they succeed the diagnostics area is as it was.
     async fn fire_triggers(&self, sess: &Session) -> Result<()> {
         let pending = sess.take_triggers();
         if pending.is_empty() {
@@ -1812,16 +1237,22 @@ impl Engine {
         }
         sess.enter_call()?;
         let _definer = sess.as_definer();
+        let area = sess.diagnostics().snapshot();
+        let row_count = sess.row_count();
         let mut result = Ok(());
-        for (sql, sql_mode) in pending {
+        for queued in pending {
             // Under the trigger's own sql_mode; the statement's comes back after.
-            let _sql_mode = sess.switch_sql_mode(&sql_mode);
-            if let Err(e) = Box::pin(self.execute_as(&sql, Privilege::Admin, "", sess)).await {
-                result = Err(e);
+            let _sql_mode = sess.switch_sql_mode(queued.sql_mode());
+            result = Box::pin(queued.run(self, sess)).await;
+            if result.is_err() {
                 break;
             }
         }
         sess.leave_call();
+        if result.is_ok() {
+            sess.diagnostics().restore(area);
+            sess.set_row_count(row_count);
+        }
         result
     }
 
@@ -2049,7 +1480,27 @@ impl Engine {
         if diag::in_scope() {
             return body.await;
         }
+        // Only what this statement leaves behind when it fails.
+        sess.take_partial_results();
         let diagnostics = sess.diagnostics().clone();
+        // `GET DIAGNOSTICS` reads the area, and a `RESIGNAL` outside a handler
+        // adds its error to it. Any other error of theirs replaces what the
+        // area had, but for the one of having no handler to read from.
+        if signal::keeps_area(sql) {
+            diagnostics.begin(true);
+            let result = diag::scope(diagnostics.clone(), body).await;
+            if let Err(error) = &result {
+                match error.mysql_code() {
+                    diag::GET_STACKED_WITHOUT_HANDLER => {}
+                    signal::RESIGNAL_WITHOUT_HANDLER => diagnostics.push_error(error),
+                    _ => {
+                        diagnostics.clear();
+                        diagnostics.push_error(error);
+                    }
+                }
+            }
+            return result;
+        }
         // A SHOW the recogniser does not read but the parser reads as SHOW
         // WARNINGS or SHOW ERRORS reads the area too: it is not cleared.
         diagnostics.begin(diag::starts_with_show(sql) && parses_as_show_warnings(sql));
@@ -2783,6 +2234,7 @@ impl Engine {
             t.name = exec::object_ident(sess, &trigger)?;
             let table = mysql_trigger_table(trimmed)?;
             t.table = exec::stored_table_ident(sess, &table)?;
+            trigger::check(sess, trimmed, &t).await?;
             // Its body runs under the mode it is created under, as in MySQL.
             t.sql_mode = Some(session::canonical_sql_mode(&sess.sql_mode()));
             if session::is_temp_table_name(&t.table) {
@@ -2879,20 +2331,20 @@ impl Engine {
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::CreateProcedure,
             )?;
-            let CreateProcedure {
-                def,
-                definition,
-                label,
-                if_not_exists,
-                ..
-            } = parse_create_procedure(trimmed)?;
-            // Parse the body now, not first at CALL. A body that cannot be
+            // The body is parsed now, not first at CALL. A body that cannot be
             // parsed should fail for the person who wrote it, with the statement
             // in front of them -- not for whoever calls the procedure later,
             // after it has been stored and has survived a restart. MySQL's
             // checks of what it declares and names are made here too.
-            let body = proc::parse(&def.body)?;
-            routine_check::check_procedure(&def.params, label.as_deref(), &body)?;
+            let CreateProcedure {
+                def,
+                definition,
+                label,
+                statements,
+                if_not_exists,
+                ..
+            } = parse_create_procedure(trimmed)?;
+            routine_check::check_procedure(&def.params, label.as_deref(), &statements)?;
             let procedure = mysql_named_object(trimmed, "procedure")?;
             let name = exec::object_ident(sess, &procedure)?;
             // An existing procedure is MySQL's 1304, a note with `IF NOT
@@ -3013,27 +2465,14 @@ impl Engine {
                 "CREATE FUNCTION (stored functions)".into(),
             ));
         }
-        // SIGNAL and RESIGNAL are not supported: MySQL's not-supported error
-        // (1235), not the syntax error (1064) they were.
-        for keyword in ["signal", "resignal"] {
-            let word = head.split(|c: char| !c.is_ascii_alphabetic()).next();
-            if word == Some(keyword) {
-                return Err(Error::Unsupported(keyword.to_ascii_uppercase()));
-            }
+        // SIGNAL, RESIGNAL and GET DIAGNOSTICS outside a stored program.
+        if signal::is_statement(trimmed) {
+            signal::run_statement(trimmed, sess)?;
+            return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("call ") {
             let call = trimmed[4..].trim().trim_end_matches(';');
-            let procedure = mysql_named_object(trimmed, "call")?;
-            let name = routine_ident(sess, &procedure, "PROCEDURE")?;
-            let def: proc::ProcDef = match sess.get(catalog::proc_key(&name)).await? {
-                Some(b) => bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
-                None => {
-                    return Err(Error::RoutineMissing(
-                        "PROCEDURE",
-                        format!("{}.{name}", sess.database()),
-                    ))
-                }
-            };
+            let (name, def) = load_called_procedure(trimmed, sess).await?;
             // Bind arguments to parameters (IN evaluated; OUT/INOUT bound to a
             // @user variable to write back).
             let mut env: std::collections::HashMap<String, Value> =
@@ -3095,7 +2534,7 @@ impl Engine {
             let definition = source.map(|source| source.definition);
             let _sql_mode = sess.switch_sql_mode(&sql_mode);
             let stmts = proc::parse(&def.body)?;
-            let mut ctx = proc::ProcCtx {
+            let ctx = proc::ProcCtx {
                 var_types: parameter_types(definition.as_deref().unwrap_or_default()),
                 ..Default::default()
             };
@@ -3110,12 +2549,30 @@ impl Engine {
                 }
             }
             sess.enter_procedure(&name)?;
+            let mut frame = procrun::Frame {
+                env,
+                ctx,
+                row: None,
+            };
             let r = {
                 let _definer = sess.as_definer();
-                Box::pin(self.run_proc(&stmts, &mut env, &mut ctx, privilege, user, sess)).await
+                let runner = procrun::Runner {
+                    engine: Some(self),
+                    sess,
+                    privilege,
+                    user,
+                };
+                runner.run(&stmts, &mut frame).await
             };
             sess.leave_procedure();
-            r?; // Flow::Exit from an EXIT handler is normal completion
+            let procrun::Frame { env, mut ctx, .. } = frame;
+            // Flow::Exit from an EXIT handler is normal completion.
+            if let Err(error) = r {
+                // The result sets it returned before it failed are the
+                // client's still, as in MySQL (see `take_partial_results`).
+                sess.put_partial_results(ctx.results);
+                return Err(error);
+            }
             for (pname, var) in writeback {
                 sess.set_user_var(&var, env.get(&pname).cloned().unwrap_or(Value::Null));
             }
@@ -3128,6 +2585,8 @@ impl Engine {
                 .map(|(schema, rows)| QueryResult::Rows(RowStream::literal(schema, rows)))
                 .collect();
             out.push(QueryResult::Affected(ctx.last_affected));
+            // The CALL's own OK has no -1, which a SELECT leaves.
+            sess.set_row_count(sess.row_count().max(0));
             return Ok(out);
         }
 
@@ -3139,7 +2598,7 @@ impl Engine {
             // with MySQL's missing-privilege errors.
             if self.node_read_only()
                 && granted < Privilege::Admin
-                && !users::is_show_grants(trimmed)
+                && !users::is_account_show(trimmed)
             {
                 return Err(Error::Query(
                     "access denied: user management requires ADMIN privilege".into(),
@@ -3199,10 +2658,14 @@ impl Engine {
         }
 
         let Frontend {
-            statements,
+            mut statements,
             update_modifiers,
             dml_limit,
         } = self.parse_frontend(sql, sess)?;
+        // A prepared statement run from its text, its values put in.
+        if let Some(names) = sess.take_parameter_names() {
+            sqlprepare::name_parameter_items(&mut statements, &names);
+        }
         self.run_statements(
             statements,
             privilege,
@@ -3333,8 +2796,8 @@ impl Engine {
             return None;
         }
         // `SELECT ... INTO @var` assigns, through a path of its own. `BINARY
-        // <operand>` is rewritten as text, and `?` is not an operand that
-        // rewrite takes.
+        // <operand>` is rewritten as text, which can lose an operand's
+        // parameter.
         if (head.starts_with("select") && split_select_into(sql.trim_start()).is_some())
             || contains_ci(sql, "binary")
         {
@@ -3377,9 +2840,11 @@ impl Engine {
         // every time.
         let columns_checked = (matches!(stmt, Statement::Query(_)) && !contains_ci(sql, "__cte_"))
             .then(std::sync::Arc::default);
+        let windows = !selectref::is_values_insert(stmt) && contains_ci(sql, "over");
         Some(PreparedPlan {
             frontend,
             params,
+            windows,
             ansi_quotes: sess.ansi_quotes(),
             writes: text_statement_writes(&head),
             columns_checked,
@@ -3455,6 +2920,9 @@ impl Engine {
                         values.get(k.checked_sub(1)?).cloned()
                     };
                     if parameters {
+                        if let Some(names) = sess.take_parameter_names() {
+                            sqlprepare::name_parameter_items(&mut statements, &names);
+                        }
                         selectref::bind_position_parameters(&mut statements, &value_of);
                         // A parameter an interval moves is typed by its value,
                         // not as the text literal it is bound as.
@@ -3472,6 +2940,9 @@ impl Engine {
                         }
                         std::ops::ControlFlow::<()>::Continue(())
                     });
+                    if plan.windows && !parameters {
+                        windowspec::check_grammar(&statements, false)?;
+                    }
                     // A select item named by its text names it with the
                     // values, as the query wrote them.
                     temporal::bind_item_names(&mut statements, &plan.item_names, &|k| {
@@ -3700,6 +3171,9 @@ impl Engine {
         if rows {
             rowcmp::lower(&mut statements)?;
         }
+        if !statements.iter().all(selectref::is_values_insert) && contains_ci(&subst_sql, "over") {
+            windowspec::check_grammar(&statements, pasted)?;
+        }
         // Values put into the text (`@v`, a parameter, a routine's variable)
         // are values, never positions: `GROUP BY @v`.
         if pasted {
@@ -3905,85 +3379,31 @@ impl Engine {
             // and a TIME read as a date is on CURDATE()'s date.
             let now = predicate::wall_micros();
             sess.diagnostics()
-                .set_today(now + i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
-            let rewrite = |stmt: &mut Statement| {
-                sessfn::rewrite(
-                    stmt,
-                    sess.last_insert_id(),
-                    sess.row_count(),
-                    &database,
-                    now,
-                    // The session offset: the local now-family and
-                    // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
-                    sess.time_zone_offset_minutes(),
-                );
-                if sessfn::resolves_identity(stmt) {
-                    sessfn::rewrite_identity(
-                        stmt,
-                        &sess.identity(),
-                        sess.definer(),
-                        &sess.current_role(),
-                    );
-                }
-                // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
-                nestjoin::flatten(stmt);
-                // `||` is OR or CONCAT by the session's mode, known here.
-                if !sess.pipes_as_concat() {
-                    rewrite_pipes(stmt, false);
-                } else if !runs_now(stmt) {
-                    rewrite_pipes(stmt, true);
-                }
-                rewrite_introducers(stmt);
-            };
-            // The rewrites replace expressions; the columns of a query, a view
-            // and a table created from a query keep the names it wrote, as
-            // MySQL's do. No other statement names columns by its expressions.
-            if matches!(
-                &*stmt,
-                Statement::Query(_)
-                    | Statement::CreateView { .. }
-                    | Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
-            ) {
-                sessfn::keeping_column_names(&mut *stmt, rewrite);
-            } else {
-                rewrite(&mut stmt);
-            }
+                .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
+            rewrite_session_functions(&mut stmt, sess, &database, now);
             // `ORDER BY c` where the select list has `'c'` and `c`: the item
             // MySQL means, or its 1052.
             selectref_resolve(sess, &mut stmt).await?;
             predicate::check_collations(&stmt)?;
-            let need = required_privilege(&stmt);
-            let effective = self
-                .effective_privilege(privilege, user, &stmt, sess)
-                .await?;
-            require_privilege(effective, PrivilegedAction::Statement(need)).map_err(|error| {
-                // A session with no account (the MCP server's) keeps the
-                // tier's message, MySQL's naming an account; so does a
-                // read-only node, whose cap is no missing privilege.
-                match statement_denial(&stmt) {
-                    Some((privileges, table)) if !user.is_empty() && !self.node_read_only() => {
-                        users::table_denied(sess, user, privileges, &table)
-                    }
-                    _ => error,
-                }
-            })?;
-            // Fine-grained write enforcement, before the reads as in MySQL
-            // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
-            // SELECT on `s`): within the write tier, require the
-            // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
-            // not merely "some write". Skipped for Admin/open-auth connections
-            // (full access) and for reads/DDL (handled by the tier/Admin gates).
-            self.authorize_writes(privilege, user, &stmt, sess).await?;
-            // Every table the statement reads, column grants included.
-            if !user.is_empty() {
-                self.authorize_reads(user, &stmt, sess).await?;
-            }
+            let need = self.check_privileges(&stmt, privilege, user, sess).await?;
             // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
             // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
             // A prepared statement was checked when it was prepared, under the
             // mode of then (see `Engine::prepared_group_check`).
             if !sess.take_group_checked_at_prepare() && sess.only_full_group_by() {
-                Box::pin(fullgroup::check(sess, &stmt)).await?;
+                if let Err(error) = Box::pin(fullgroup::check(sess, &stmt)).await {
+                    // MySQL resolves every name before it looks at the
+                    // groups: an unknown one is the error.
+                    if let Statement::Query(query) = &*stmt {
+                        let names = Box::pin(exec::validate_query_columns(sess, query)).await;
+                        if let Err(unknown) = names {
+                            if matches!(unknown.mysql_code(), 1054 | 1305) {
+                                return Err(unknown);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
             }
             fullgroup::strip_any_value_in(&mut stmt);
             // A statement after the first in one query string: the same implicit
@@ -4018,7 +3438,16 @@ impl Engine {
             // A conflict re-runs the statement on fresh data, as MySQL's row
             // lock would have made it wait for the first; only a statement that
             // keeps losing reports 1213.
-            let statement_transaction = !sess.in_txn() && reads_then_writes_rows(&stmt);
+            //
+            // So does one that fires triggers: a trigger that fails undoes
+            // the statement, and what the triggers before it wrote.
+            let fires = trigger::fired_by(sess, &stmt).await?;
+            let statement_transaction = !sess.in_txn() && (fires || reads_then_writes_rows(&stmt));
+            let undo = if fires && sess.in_txn() {
+                Some(sess.transaction_checkpoint()?)
+            } else {
+                None
+            };
             let mut attempt: u32 = 0;
             let mut retry_gates = Vec::new();
             let mut pending = Some(stmt);
@@ -4052,16 +3481,64 @@ impl Engine {
                             conflict_backoff(attempt).await;
                         }
                     }
-                    outcome => break outcome?,
+                    outcome => break outcome,
                 }
             };
             drop(retry_gates);
+            // In a transaction only the statement is undone. (A trigger that
+            // ended the transaction has left no checkpoint to go back to.)
+            if let Some(checkpoint) = undo {
+                let _ = match &r {
+                    Ok(_) => sess.release_transaction_checkpoint(checkpoint),
+                    Err(_) => sess.rollback_transaction_checkpoint(checkpoint),
+                };
+            }
+            let r = r?;
             // Track ROW_COUNT(): rows changed by DML, or -1 after a result set
             // (matches MySQL).
             sess.set_row_count(r.affected_rows().map_or(-1, |n| n as i64));
             out.push(r);
         }
         Ok(out)
+    }
+
+    /// What `stmt` needs `user` to hold, checked before it runs or is
+    /// prepared: its tier, the specific privileges on each table it writes,
+    /// and the reads. Returns the tier.
+    async fn check_privileges(
+        &self,
+        stmt: &Statement,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        let need = required_privilege(stmt);
+        let effective = self
+            .effective_privilege(privilege, user, stmt, sess)
+            .await?;
+        require_privilege(effective, PrivilegedAction::Statement(need)).map_err(|error| {
+            // A session with no account (the MCP server's) keeps the
+            // tier's message, MySQL's naming an account; so does a
+            // read-only node, whose cap is no missing privilege.
+            match statement_denial(stmt) {
+                Some((privileges, table)) if !user.is_empty() && !self.node_read_only() => {
+                    users::table_denied(sess, user, privileges, &table)
+                }
+                _ => error,
+            }
+        })?;
+        // Fine-grained write enforcement, before the reads as in MySQL
+        // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
+        // SELECT on `s`): within the write tier, require the
+        // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
+        // not merely "some write". Skipped for Admin/open-auth connections
+        // (full access) and for reads/DDL (handled by the tier/Admin gates).
+        self.authorize_writes(privilege, user, stmt, sess).await?;
+        // Every table the statement reads, column grants included.
+        if !user.is_empty() {
+            self.authorize_reads(user, stmt, sess).await?;
+        }
+        Ok(need)
     }
 
     /// One attempt at a statement, in its own transaction when
@@ -4820,6 +4297,10 @@ fn count_warnings(info: &mut String, warnings: u64) {
 pub struct PreparedPlan {
     frontend: Frontend,
     params: usize,
+    /// Whether it may have a window function, whose arguments MySQL's grammar
+    /// limits: checked with a query's own literals put in (`NTILE(2)` is one,
+    /// `NTILE('2')` a syntax error of the same plan).
+    windows: bool,
     ansi_quotes: bool,
     writes: bool,
     /// For a SELECT: when its column check last passed. Shared by the clones
@@ -6036,7 +5517,15 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
             collect_col_refs(expr, out) && collect_col_refs(pattern, out)
         }
         Function(f) => {
-            use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+            use sqlparser::ast::{
+                FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, WindowType,
+            };
+            // What a window sorts by shows in its values.
+            if let Some(WindowType::WindowSpec(spec)) = &f.over {
+                if !collect_window_refs(spec, out) {
+                    return false;
+                }
+            }
             if let FunctionArguments::List(list) = &f.args {
                 for a in &list.args {
                     match a {
@@ -6054,7 +5543,18 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
                         _ => return false,
                     }
                 }
-                true
+                // Nor does the order leave the values out: `GROUP_CONCAT(id
+                // ORDER BY secret)`.
+                list.clauses.iter().all(|clause| match clause {
+                    FunctionArgumentClause::OrderBy(order) => {
+                        order.iter().all(|o| collect_col_refs(&o.expr, out))
+                    }
+                    FunctionArgumentClause::Separator(_)
+                    | FunctionArgumentClause::IgnoreOrRespectNulls(_) => true,
+                    _ => false,
+                }) && f.filter.is_none()
+                    && f.within_group.is_empty()
+                    && matches!(f.parameters, FunctionArguments::None)
             } else {
                 false
             }
@@ -6087,6 +5587,14 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
         }
         _ => false, // unknown node: be conservative
     }
+}
+
+/// [`collect_col_refs`] of a window: its frame names no column.
+fn collect_window_refs(spec: &sqlparser::ast::WindowSpec, out: &mut Vec<String>) -> bool {
+    spec.partition_by
+        .iter()
+        .chain(spec.order_by.iter().map(|order| &order.expr))
+        .all(|expr| collect_col_refs(expr, out))
 }
 
 /// Allocation-free ASCII case-insensitive substring search.
@@ -6891,91 +6399,21 @@ fn stmt_targets(stmt: &Statement) -> Vec<String> {
 /// Parse `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON table
 /// FOR EACH ROW <body>`.
 fn parse_create_trigger(sql: &str) -> Result<catalog::TriggerDef> {
-    use catalog::TrigEvent;
-    let lower = sql.to_ascii_lowercase();
-    let after = lower
-        .find("trigger")
-        .map(|i| i + "trigger".len())
-        .ok_or_else(|| Error::Parse("malformed CREATE TRIGGER".into()))?;
-    // name is the first token after TRIGGER
-    let toks: Vec<&str> = sql[after..].split_whitespace().collect();
-    let name = toks
-        .first()
-        .map(|s| s.trim_matches(['`', '"']).to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires a name".into()))?;
-    // The timing/event clause lives before ` ON <table> `; restrict the search
-    // to the header so keywords inside the body (e.g. an INSERT statement) are
-    // not mistaken for the trigger event.
-    let on = lower
-        .find(" on ")
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires ON <table>".into()))?;
-    let header = &lower[..on];
-    let before = if header.contains(" before ") {
-        true
-    } else if header.contains(" after ") {
-        false
-    } else {
-        return Err(Error::Parse(
-            "CREATE TRIGGER requires BEFORE or AFTER".into(),
-        ));
-    };
-    let event = if header.contains("insert") {
-        TrigEvent::Insert
-    } else if header.contains("update") {
-        TrigEvent::Update
-    } else if header.contains("delete") {
-        TrigEvent::Delete
-    } else {
-        return Err(Error::Parse(
-            "CREATE TRIGGER requires INSERT, UPDATE or DELETE".into(),
-        ));
-    };
-    let table = sql[on + 4..]
-        .split_whitespace()
-        .next()
-        .map(|s| s.trim_matches(['`', '"']).to_string())
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires ON <table>".into()))?;
-    // body: everything after FOR EACH ROW
-    let fer = lower
-        .find("for each row")
-        .map(|i| i + "for each row".len())
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires FOR EACH ROW <body>".into()))?;
-    let body = sql[fer..].trim().trim_end_matches(';').trim().to_string();
-    if body.is_empty() {
-        return Err(Error::Parse("CREATE TRIGGER has an empty body".into()));
-    }
+    let header =
+        proc::trigger_header(&mut proc::Tokens::new(sql)).map_err(|fail| fail.into_error(sql))?;
     Ok(catalog::TriggerDef {
-        name,
-        table,
-        before,
-        event,
-        body,
+        // The caller names it and its table.
+        name: String::new(),
+        table: String::new(),
+        before: header.before,
+        event: header.event,
+        body: sql[header.body..]
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_string(),
         sql_mode: None,
     })
-}
-
-/// Whether `SET <name> = ...` in a procedure body sets the session's sql_mode:
-/// `@@sql_mode`, `@@session.sql_mode`, `SESSION sql_mode`, or a bare
-/// `sql_mode` that no parameter or local variable of that name hides -- as
-/// MySQL resolves the name.
-fn sets_session_sql_mode(name: &str, env: &std::collections::HashMap<String, Value>) -> bool {
-    let name = name.trim().to_ascii_lowercase();
-    let (scoped, var) = if let Some(rest) = name.strip_prefix("@@") {
-        let var = ["session.", "local."]
-            .iter()
-            .find_map(|scope| rest.strip_prefix(scope))
-            .unwrap_or(rest);
-        (true, var)
-    } else if let Some(rest) = ["session ", "local "]
-        .iter()
-        .find_map(|scope| name.strip_prefix(scope))
-    {
-        (true, rest.trim())
-    } else {
-        (false, name.as_str())
-    };
-    var == "sql_mode" && (scoped || !env.contains_key("sql_mode"))
 }
 
 /// The text of a `LOAD DATA` file, or MySQL's error for one it cannot read:
@@ -7085,10 +6523,26 @@ fn routine_ident(
     }
 }
 
+/// The stored procedure the `CALL` `sql` names, and its name.
+async fn load_called_procedure(sql: &str, sess: &Session) -> Result<(String, proc::ProcDef)> {
+    let procedure = mysql_named_object(sql, "call")?;
+    let name = routine_ident(sess, &procedure, "PROCEDURE")?;
+    match sess.get(catalog::proc_key(&name)).await? {
+        Some(b) => Ok((
+            name,
+            bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
+        )),
+        None => Err(Error::RoutineMissing(
+            "PROCEDURE",
+            format!("{}.{name}", sess.database()),
+        )),
+    }
+}
+
 /// MySQL's checks of a `CALL`'s arguments: as many as the procedure has
 /// parameters (1318), and a variable for each OUT or INOUT one (1414). In a
-/// procedure a local variable is one too, but the body's statements reach
-/// here with their locals already replaced by values; those are not checked.
+/// procedure a local variable is one too: it reaches here as a user variable
+/// (see `procrun::Runner::out_arguments`).
 fn check_call_arguments(
     sess: &Session,
     name: &str,
@@ -7105,9 +6559,6 @@ fn check_call_arguments(
                 args.len()
             ),
         ));
-    }
-    if sess.in_routine() {
-        return Ok(());
     }
     for (i, (arg, (_, mode))) in args.iter().zip(&def.params).enumerate() {
         let arg = arg.trim();
@@ -7131,15 +6582,14 @@ fn check_call_arguments(
     Ok(())
 }
 
-/// Parse `CREATE [OR REPLACE] PROCEDURE name(params) BEGIN <body> END` into the
-/// procedure name, its definition (parameter names + body), and the text after
+/// Parse `CREATE [OR REPLACE] PROCEDURE name(params) [characteristics] <body>`
+/// into the procedure name, its definition (parameter names + body), and the text after
 /// the name as written.
 fn parse_create_procedure(sql: &str) -> Result<CreateProcedure> {
     // A `LIMIT` in the body takes an integer or a local variable, not a
     // user variable: MySQL refuses `LIMIT @v` here (1064), not at CALL.
     sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
     let malformed = || Error::Parse("malformed CREATE PROCEDURE".into());
-    let no_body = || Error::Parse("CREATE PROCEDURE requires a BEGIN ... END body".into());
     let tokens = spanned_tokens(sql);
     let word = |i: usize, kw: &str| {
         tokens
@@ -7206,31 +6656,24 @@ fn parse_create_procedure(sql: &str) -> Result<CreateProcedure> {
         }
         after_params = close;
     }
-    // The body, `[label:] BEGIN ... END [label]`: the first BEGIN after the
-    // parameters and the last END, as words -- not inside a name such as
-    // `begin_date`, a string or a comment. Whitespace and comments may stand
-    // between the label, its colon and BEGIN, as in MySQL.
-    let begin = (0..tokens.len())
-        .find(|&i| tokens[i].1.start >= after_params && word(i, "begin"))
-        .ok_or_else(no_body)?;
-    let end = (begin + 1..tokens.len())
-        .rev()
-        .find(|&i| word(i, "end"))
-        .ok_or_else(no_body)?;
-    let body = sql[tokens[begin].1.end..tokens[end].1.start]
-        .trim()
-        .to_string();
-    let label = (begin >= 2
-        && matches!(tokens[begin - 1], (SpanTok::Punct(b':'), _))
-        && named(begin - 2)
-        && tokens[begin - 2].1.start >= after_params)
-        .then(|| unquoted(&tokens[begin - 2].1))
-        .filter(|label| !label.is_empty());
+    // The characteristics, then the body: one statement, a block or any
+    // other.
+    let mut t = proc::Tokens::at_byte(sql, after_params);
+    let failed = |fail: proc::Fail| fail.into_error(sql);
+    proc::Characteristics::parse(&mut t).map_err(failed)?;
+    let body = proc::parse_body(sql, t.at()).map_err(failed)?;
+    proc::Tokens::at_byte(sql, body.end)
+        .end_of_statement()
+        .map_err(failed)?;
     Ok(CreateProcedure {
         name,
-        def: proc::ProcDef { params, body },
+        def: proc::ProcDef {
+            params,
+            body: sql[body.stored].trim().to_string(),
+        },
         definition,
-        label,
+        label: body.label.filter(|label| !label.is_empty()),
+        statements: body.statements,
         if_not_exists,
     })
 }
@@ -7245,6 +6688,8 @@ struct CreateProcedure {
     definition: String,
     /// The label of the body's block (`label: BEGIN`), which LEAVE may name.
     label: Option<String>,
+    /// The body's statements: the block's, or the one that is the body.
+    statements: Vec<proc::ProcStmt>,
     if_not_exists: bool,
 }
 
@@ -7599,6 +7044,48 @@ fn depth_limits() -> DepthLimits {
 /// [`depth_limits`]), for a rewrite that makes one deeper than it was written.
 pub(crate) fn expression_depth_limit() -> usize {
     depth_limits().expr
+}
+
+/// Resolve what `stmt` reads of its session -- `NOW()`, `USER()`, `||` by the
+/// `sql_mode`, character set introducers -- as of `now`.
+fn rewrite_session_functions(stmt: &mut Statement, sess: &Session, database: &str, now: i64) {
+    let rewrite = |stmt: &mut Statement| {
+        sessfn::rewrite(
+            stmt,
+            sess.last_insert_id(),
+            sess.row_count(),
+            database,
+            now,
+            // The session offset: the local now-family and
+            // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
+            sess.time_zone_offset_minutes(),
+        );
+        if sessfn::resolves_identity(stmt) {
+            sessfn::rewrite_identity(stmt, &sess.identity(), sess.definer(), &sess.current_role());
+        }
+        // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
+        nestjoin::flatten(stmt);
+        // `||` is OR or CONCAT by the session's mode, known here.
+        if !sess.pipes_as_concat() {
+            rewrite_pipes(stmt, false);
+        } else if !runs_now(stmt) {
+            rewrite_pipes(stmt, true);
+        }
+        rewrite_introducers(stmt);
+    };
+    // The rewrites replace expressions; the columns of a query, a view
+    // and a table created from a query keep the names it wrote, as
+    // MySQL's do. No other statement names columns by its expressions.
+    if matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::CreateView { .. }
+            | Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
+    ) {
+        sessfn::keeping_column_names(stmt, rewrite);
+    } else {
+        rewrite(stmt);
+    }
 }
 
 /// [`selectref::resolve`] on `stmt`, with the FROM columns it needs read
@@ -8228,6 +7715,14 @@ fn rewrite_binary_operator(sql: &str) -> Option<String> {
         }
         if b == b'\'' || b == b'"' {
             return Some(quoted_end(i));
+        }
+        // A numbered parameter, `?1`, as a statement is read when prepared.
+        if b == b'?' {
+            let digits = bytes[i + 1..].iter().take_while(|c| c.is_ascii_digit());
+            return match digits.count() {
+                0 => None,
+                n => Some(i + 1 + n),
+            };
         }
         if b == b'@' && bytes.get(i + 1).is_some_and(|&c| word(c)) {
             let mut j = i + 1;
@@ -9881,11 +9376,26 @@ fn query_has_from(q: &sqlparser::ast::Query) -> bool {
                 || q.offset.is_some()
                 || select_has_subquery(s)
                 // `SELECT AVG(10)`, `SELECT COUNT(*)`: an aggregate over the
-                // one row a FROM-less SELECT has.
+                // one row a FROM-less SELECT has, or a window over it.
                 || crate::aggregate::projection_has_aggregate(&s.projection)
+                || has_window(q, s)
         }
         _ => true,
     }
+}
+
+/// Whether SELECT `s`, the body of `q`, computes a window function.
+fn has_window(q: &sqlparser::ast::Query, s: &sqlparser::ast::Select) -> bool {
+    use sqlparser::ast::SelectItem;
+    s.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            windowspec::has_window(e)
+        }
+        _ => false,
+    }) || q
+        .order_by
+        .as_ref()
+        .is_some_and(|o| o.exprs.iter().any(|o| windowspec::has_window(&o.expr)))
 }
 
 /// Whether a SELECT's projection or WHERE contains a subquery expression.
@@ -11268,7 +10778,7 @@ mod mysqldump_statement_tests {
         assert_eq!(
             recorded,
             "CREATE DEFINER=`root`@`%` PROCEDURE `Old_Proc`(IN a INT, OUT n INT, \
-             INOUT m DECIMAL(10,2)) BEGIN SELECT COUNT(*) INTO n FROM pc; SET m = m + a; END"
+             INOUT m DECIMAL(10,2))\nBEGIN SELECT COUNT(*) INTO n FROM pc; SET m = m + a; END"
         );
         s.commit_write(vec![], vec![catalog::procsrc_key("Old_Proc")])
             .await

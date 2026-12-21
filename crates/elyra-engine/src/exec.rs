@@ -6,6 +6,7 @@
 use crate::cexpr::CExpr;
 use crate::diag::{self, Level};
 use crate::session::Session;
+use crate::trigger;
 use crate::viewtype::ViewColumn;
 use elyra_core::{
     CatalogError, ColumnDef, ColumnType, DuplicateError, Error, Result, Schema, Value,
@@ -20,6 +21,7 @@ use sqlparser::ast::{
 use std::ops::ControlFlow;
 
 pub(crate) mod groups;
+mod windows;
 
 use crate::aggregate;
 use crate::aggregate::AggPlan;
@@ -2300,6 +2302,39 @@ pub(crate) struct ProcedureListing {
     pub sql_mode: String,
 }
 
+/// What `information_schema.routines` and `SHOW PROCEDURE STATUS` say of a
+/// procedure, read from its definition.
+struct RoutineAttributes {
+    /// The body as written: `BEGIN ... END`, or its one statement.
+    body: Option<String>,
+    data_access: &'static str,
+    security: &'static str,
+    comment: String,
+}
+
+impl RoutineAttributes {
+    fn of(procedure: &ProcedureListing) -> RoutineAttributes {
+        let parts = crate::proc::definition_parts(&procedure.definition);
+        let (about, body) = match parts {
+            Some((_, about, body)) => (about, Some(body.to_string())),
+            None => (crate::proc::Characteristics::default(), None),
+        };
+        // The comment is a string literal, read as any other.
+        let comment = about
+            .comment
+            .and_then(|literal| parse_scalar_expr(&literal).ok())
+            .and_then(|expr| predicate::eval_row(&expr, &Schema::new(vec![]), &[]).ok())
+            .and_then(|value| value.to_wire_string())
+            .unwrap_or_default();
+        RoutineAttributes {
+            body,
+            data_access: about.data_access.unwrap_or("CONTAINS SQL"),
+            security: if about.invoker { "INVOKER" } else { "DEFINER" },
+            comment,
+        }
+    }
+}
+
 /// Every stored procedure, by name.
 ///
 /// One created before its source was recorded ([`catalog::ProcSource`]) is
@@ -2381,6 +2416,7 @@ pub async fn show_routine_status(
     if procedures {
         for p in all_procedures(db).await? {
             let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+            let about = RoutineAttributes::of(&p);
             let mut row = vec![
                 Value::Text(db.database()),
                 Value::Text(p.name),
@@ -2389,8 +2425,8 @@ pub async fn show_routine_status(
                 Value::Text(crate::sessfn::DEFINER.into()),
                 created.clone(),
                 created,
-                Value::Text("DEFINER".into()),
-                Value::Text(String::new()),
+                Value::Text(about.security.into()),
+                Value::Text(about.comment),
             ];
             row.extend(object_charset_columns());
             rows.push(row);
@@ -2407,11 +2443,38 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
         .into_iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| Error::RoutineMissing("PROCEDURE", name.to_string()))?;
+    // As MySQL writes it: the parameters as they were given, then what
+    // differs from the defaults, each on a line, and the body.
+    let definition = match crate::proc::definition_parts(&procedure.definition) {
+        Some((params, about, body)) => {
+            let mut text = params.to_string();
+            if let Some(access) = about.data_access.filter(|a| *a != "CONTAINS SQL") {
+                text.push_str(&format!("\n    {access}"));
+            }
+            if about.deterministic {
+                text.push_str("\n    DETERMINISTIC");
+            }
+            if about.invoker {
+                text.push_str("\n    SQL SECURITY INVOKER");
+            }
+            let comment = RoutineAttributes::of(&procedure).comment;
+            if !comment.is_empty() {
+                let comment = comment
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\'', "''");
+                text.push_str(&format!("\n    COMMENT '{comment}'"));
+            }
+            text.push('\n');
+            text.push_str(body);
+            text
+        }
+        None => procedure.definition.clone(),
+    };
     let statement = format!(
-        "CREATE DEFINER={} PROCEDURE {}{}",
+        "CREATE DEFINER={} PROCEDURE {}{definition}",
         quoted_account(crate::sessfn::DEFINER),
         quoted_name(&procedure.name),
-        procedure.definition
     );
     let schema = text_schema(&[
         "Procedure",
@@ -4556,6 +4619,7 @@ async fn information_schema(
                 .into_iter()
                 .map(|p| {
                     let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+                    let about = RoutineAttributes::of(&p);
                     vec![
                         Value::Text(p.name.clone()),
                         Value::Text("def".into()),
@@ -4564,13 +4628,13 @@ async fn information_schema(
                         Value::Text("PROCEDURE".into()),
                         Value::Text(String::new()),
                         Value::Text("SQL".into()),
-                        Value::Null,
-                        Value::Text("CONTAINS SQL".into()),
-                        Value::Text("DEFINER".into()),
+                        about.body.map_or(Value::Null, Value::Text),
+                        Value::Text(about.data_access.into()),
+                        Value::Text(about.security.into()),
                         created.clone(),
                         created,
                         Value::Text(p.sql_mode),
-                        Value::Text(String::new()),
+                        Value::Text(about.comment),
                         Value::Text(crate::sessfn::DEFINER.into()),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -7658,16 +7722,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let binary_widths = binary_widths(db, &def).await?;
     let leniency = Leniency::load(db, &def, ignore).await?;
     let trigs = catalog::load_triggers(db, &name).await?;
-    let before_ins: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Insert)
-        .cloned()
-        .collect();
-    let after_ins: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Insert)
-        .cloned()
-        .collect();
+    let before_ins = trigger::of(&trigs, true, catalog::TrigEvent::Insert)?;
+    let after_ins = trigger::of(&trigs, false, catalog::TrigEvent::Insert)?;
+    let row_schema = trigger_schema(&trigs, &def);
     for (row_index, vals) in rows.into_iter().enumerate() {
         check_value_count(vals.len(), target.len(), row_index + 1)?;
 
@@ -7724,8 +7781,14 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             }
         }
 
-        for t in &before_ins {
-            apply_before_trigger(db, t, &def.schema, &mut row, None, row_index + 1)?;
+        if !before_ins.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut row),
+                old: None,
+                number: row_index + 1,
+            };
+            Box::pin(trigger::before(db, &before_ins, row)).await?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(&def, &mut row, row_index + 1, &target_columns, None);
@@ -7808,6 +7871,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // REPLACE deletes every row the new row collides with, as a DELETE would,
     // then writes it; it is resolved here, row by row, instead of in pass 2.
     let mut replaced = None;
+    let mut replaced_rows: Vec<Vec<Value>> = Vec::new();
     if replace {
         let children = referencing_children(db, &name).await?;
         let has_delete_triggers = trigs.iter().any(|t| t.event == catalog::TrigEvent::Delete);
@@ -7818,6 +7882,17 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             children.is_empty() && !has_delete_triggers,
         )
         .await?;
+        // Each row it deletes fires the DELETE triggers, as in MySQL.
+        before_delete(
+            db,
+            &trigs,
+            &def.schema,
+            plan.removed.iter().map(|(_, row)| row),
+        )
+        .await?;
+        if has_delete_triggers {
+            replaced_rows = plan.removed.iter().map(|(_, row)| row.clone()).collect();
+        }
         let mut cascade_puts = Vec::new();
         let mut wcounts = vec![name.clone()];
         if db.foreign_key_checks() && !plan.removed.is_empty() {
@@ -7912,7 +7987,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         if committed {
             if !after_ins.is_empty() {
                 for (_, row) in &built {
-                    queue_after(db, &after_ins, &def.schema, Some(row), None)?;
+                    trigger::queue_after(db, &after_ins, &row_schema, Some(row), None)?;
                 }
             }
             db.set_last_insert_id(first_generated_id);
@@ -8108,29 +8183,31 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         Some(id) => db.assign_last_insert_id(id),
         None => db.set_last_insert_id(first_generated_id),
     }
+    if !replaced_rows.is_empty() {
+        let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
+        for row in &replaced_rows {
+            trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
+        }
+    }
     match upsert_after {
         // Each new row fires AFTER INSERT and each updated row, changed or
         // not, AFTER UPDATE, in the statement's order.
         Some(after) => {
-            let after_upd: Vec<catalog::TriggerDef> = trigs
-                .iter()
-                .filter(|t| !t.before && t.event == catalog::TrigEvent::Update)
-                .cloned()
-                .collect();
+            let after_upd = trigger::of(&trigs, false, catalog::TrigEvent::Update)?;
             for row in &after {
                 match row {
                     UpsertAfter::Inserted(new) => {
-                        queue_after(db, &after_ins, &def.schema, Some(new), None)?
+                        trigger::queue_after(db, &after_ins, &row_schema, Some(new), None)?
                     }
                     UpsertAfter::Updated(old, new) => {
-                        queue_after(db, &after_upd, &def.schema, Some(new), Some(old))?
+                        trigger::queue_after(db, &after_upd, &row_schema, Some(new), Some(old))?
                     }
                 }
             }
         }
         None if !after_ins.is_empty() => {
             for (_, row) in &batch {
-                queue_after(db, &after_ins, &def.schema, Some(row), None)?;
+                trigger::queue_after(db, &after_ins, &row_schema, Some(row), None)?;
             }
         }
         None => {}
@@ -8390,11 +8467,7 @@ async fn resolve_upserts(
     // `'a'` and `X'610000'` are one key, as they are one value.
     let binary_widths = binary_widths(db, def).await?;
     let leniency = Leniency::load(db, def, ignore).await?;
-    let before_upd: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
+    let before_upd = trigger::of(trigs, true, catalog::TrigEvent::Update)?;
 
     let mut state = UpsertState {
         rows: Default::default(),
@@ -8471,8 +8544,14 @@ async fn resolve_upserts(
             let v = predicate::eval_row(ge, &def.schema, &new)?;
             new[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore, row_index + 1)?;
         }
-        for t in &before_upd {
-            apply_before_trigger(db, t, &def.schema, &mut new, Some(&old), row_index + 1)?;
+        if !before_upd.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut new),
+                old: Some(&old),
+                number: row_index + 1,
+            };
+            Box::pin(trigger::before(db, &before_upd, row)).await?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new, row_index + 1, &[], Some(&old));
@@ -9349,7 +9428,7 @@ fn value_sql_literal_bare(v: &Value) -> String {
 }
 
 /// Strip an optional `BEGIN ... END` wrapper from a trigger body.
-fn strip_begin_end(body: &str) -> String {
+pub(crate) fn strip_begin_end(body: &str) -> String {
     let t = body.trim().trim_end_matches(';').trim();
     let low = t.to_ascii_lowercase();
     if low.starts_with("begin") && low.ends_with("end") {
@@ -9360,159 +9439,89 @@ fn strip_begin_end(body: &str) -> String {
 }
 
 /// Replace `NEW.col` / `OLD.col` references with SQL literals of the row values,
-/// leaving string literals untouched.
-fn substitute_newold(
+/// leaving string literals, comments and quoted names untouched.
+pub(crate) fn substitute_newold(
     body: &str,
     schema: &Schema,
     new: Option<&[Value]>,
     old: Option<&[Value]>,
 ) -> Result<String> {
-    let lookup = |is_new: bool, col: &str| -> Result<String> {
-        let row = if is_new { new } else { old };
-        let row = row.ok_or_else(|| {
+    use crate::SpanTok;
+    let tokens = crate::spanned_tokens(body);
+    let mut out = String::with_capacity(body.len());
+    let mut copied = 0;
+    for (i, window) in tokens.windows(3).enumerate() {
+        let [(SpanTok::Word, row), (SpanTok::Punct(b'.'), _), (SpanTok::Word | SpanTok::Quoted, name)] =
+            window
+        else {
+            continue;
+        };
+        let is_new = body[row.clone()].eq_ignore_ascii_case("new");
+        let qualified = i > 0 && matches!(tokens[i - 1], (SpanTok::Punct(b'.' | b'@'), _));
+        if qualified || !(is_new || body[row.clone()].eq_ignore_ascii_case("old")) {
+            continue;
+        }
+        let col = body[name.clone()].trim_matches('`').replace("``", "`");
+        let row_name = if is_new { "NEW" } else { "OLD" };
+        let values = if is_new { new } else { old }.ok_or_else(|| {
             Error::Query(format!(
-                "trigger references {}.{} which is not available for this event",
-                if is_new { "NEW" } else { "OLD" },
-                col
+                "trigger references {row_name}.{col} which is not available for this event"
             ))
         })?;
-        let i = schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, col))
-            .ok_or_else(|| Error::Query(format!("trigger references unknown column: {col}")))?;
-        Ok(typed_sql_literal(row.get(i).unwrap_or(&Value::Null)))
-    };
-    let cs: Vec<char> = body.chars().collect();
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if c == '\'' {
-            out.push(c);
-            i += 1;
-            while i < cs.len() {
-                out.push(cs[i]);
-                if cs[i] == '\'' {
-                    if i + 1 < cs.len() && cs[i + 1] == '\'' {
-                        out.push(cs[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_') {
-                i += 1;
-            }
-            let word: String = cs[start..i].iter().collect();
-            let is_new = word.eq_ignore_ascii_case("new");
-            let is_old = word.eq_ignore_ascii_case("old");
-            if (is_new || is_old) && i < cs.len() && cs[i] == '.' {
-                let cstart = i + 1;
-                let mut j = cstart;
-                while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                    j += 1;
-                }
-                let col: String = cs[cstart..j].iter().collect();
-                out.push_str(&lookup(is_new, &col)?);
-                i = j;
-            } else {
-                out.push_str(&word);
-            }
-            continue;
-        }
-        out.push(c);
-        i += 1;
+        let at = trigger_column(schema, &col, row_name)?;
+        out.push_str(&body[copied..row.start]);
+        out.push_str(&typed_sql_literal(values.get(at).unwrap_or(&Value::Null)));
+        copied = name.end;
     }
+    out.push_str(&body[copied..]);
     Ok(out)
 }
 
-/// Apply a BEFORE trigger (supports `SET NEW.col = expr` statements) to `row`.
-///
-/// The body is split on top-level `;` and each `SET` on top-level `,`, so a
-/// separator inside a string or a call is text, not syntax. The assignments of
-/// `SET NEW.a = x, NEW.b = y` run in order, each seeing the ones before it, as
-/// in MySQL. Only the first used to be applied and the rest dropped without an
-/// error; and a `;` inside a string literal broke every statement that fired
-/// the trigger.
-fn apply_before_trigger(
+/// The column `name` of a trigger's `row`, `NEW` or `OLD`; MySQL's 1054 when
+/// the table has none.
+pub(crate) fn trigger_column(schema: &Schema, name: &str, row: &str) -> Result<usize> {
+    schema
+        .columns
+        .iter()
+        .position(|c| predicate::identifier_eq(&c.name, name))
+        .ok_or_else(|| Error::Raised(1054, format!("Unknown column '{name}' in '{row}'")))
+}
+
+/// `SET NEW.column = expr` in a BEFORE trigger that has only such statements.
+/// Each sees the ones before it, as in MySQL.
+pub(crate) fn assign_new_column(
     db: &Session,
-    t: &catalog::TriggerDef,
     schema: &Schema,
     row: &mut [Value],
     old: Option<&[Value]>,
+    column: &str,
+    expr: &str,
     row_number: usize,
 ) -> Result<()> {
-    let empty = Schema::new(vec![]);
-    // Under the trigger's own sql_mode, the statement's back afterwards.
-    let _sql_mode = db.switch_sql_mode(t.sql_mode());
-    for stmt in crate::sqllex::split_top_level(&strip_begin_end(&t.body), ';') {
-        let s = stmt.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if !crate::sqllex::keyword_at(s, 0, "set") {
-            return Err(Error::Unsupported(
-                "BEFORE triggers support only SET NEW.col = expr".into(),
-            ));
-        }
-        for assignment in crate::sqllex::split_top_level(&s[3..], ',') {
-            let eq = crate::sqllex::find_top_level(&assignment, |_, c| c.byte == b'=')
-                .ok_or_else(|| Error::Parse("malformed SET in trigger".into()))?;
-            // `NEW.col := expr` is the same assignment.
-            let lhs = assignment[..eq].trim().trim_end_matches(':').trim();
-            let col = lhs
-                .to_ascii_lowercase()
-                .strip_prefix("new.")
-                .map(|_| lhs[4..].trim_matches('`').to_string())
-                .ok_or_else(|| {
-                    Error::Unsupported("BEFORE trigger SET target must be NEW.col".into())
-                })?;
-            let ci = schema
-                .columns
-                .iter()
-                .position(|c| predicate::identifier_eq(&c.name, &col))
-                .ok_or_else(|| Error::Query(format!("unknown column in trigger: {col}")))?;
-            let sub = substitute_newold(assignment[eq + 1..].trim(), schema, Some(row), old)?;
-            let mut expr = parse_scalar_expr(&sub)?;
-            // A trigger runs as its definer.
-            // Its definer, root, has no roles: CURRENT_ROLE() is NONE, as
-            // MySQL answers a definer's default roles.
-            crate::sessfn::rewrite_identity(
-                &mut expr,
-                &db.identity(),
-                Some(crate::sessfn::DEFINER),
-                "NONE",
-            );
-            let val = predicate::eval_row(&expr, &empty, &[])?;
-            // Strict as the trigger's mode is: `SET NEW.i = 'abc'` is 0 in a
-            // trigger created outside strict mode, as in MySQL, whatever the
-            // statement's mode; in strict mode 1292 names the row.
-            row[ci] = coerce_assigned(db, val, &schema.columns[ci], false, row_number)?;
-        }
-    }
-    Ok(())
+    let expr = substitute_newold(expr, schema, Some(row), old)?;
+    let value = if expr.contains('@') {
+        let no_locals = std::collections::HashMap::new();
+        eval_scalar_as(db, &crate::subst_proc(&expr, &no_locals, db))?
+    } else {
+        eval_scalar_as(db, &expr)?
+    };
+    set_new_column(db, schema, row, column, value, row_number)
 }
 
-/// Queue AFTER-trigger bodies (rendered to concrete SQL) for a set of rows.
-fn queue_after(
+/// Store `value` in a trigger's `NEW.column`. Strict as the trigger's mode
+/// is: `SET NEW.i = 'abc'` is 0 in a trigger created outside strict mode, as
+/// in MySQL, whatever the statement's mode; in strict mode 1292 names the
+/// row.
+pub(crate) fn set_new_column(
     db: &Session,
-    trigs: &[catalog::TriggerDef],
     schema: &Schema,
-    new: Option<&[Value]>,
-    old: Option<&[Value]>,
+    row: &mut [Value],
+    column: &str,
+    value: Value,
+    row_number: usize,
 ) -> Result<()> {
-    for t in trigs {
-        let sql = substitute_newold(&strip_begin_end(&t.body), schema, new, old)?;
-        db.queue_trigger(sql, t.sql_mode().to_string());
-    }
+    let at = trigger_column(schema, column, "NEW")?;
+    row[at] = coerce_assigned(db, value, &schema.columns[at], false, row_number)?;
     Ok(())
 }
 
@@ -11031,7 +11040,7 @@ async fn select_inner(
                     .unwrap_or_else(|| e.to_string()),
                 _ => format!("col{ci}"),
             };
-            cols.push(ColumnDef {
+            let mut column = ColumnDef {
                 name,
                 ty: match &v {
                     // `'2024-01-31' + INTERVAL 1 DAY` is text.
@@ -11047,8 +11056,11 @@ async fn select_inner(
                 collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
                 result_metadata: expression_metadata(&e, &|_| None),
-            });
-            vals.push(v);
+            };
+            let mut values = [vec![v]];
+            crate::hybrid::settle(&mut column, &e, &|_| None, &mut values, 0);
+            cols.push(column);
+            vals.append(&mut values[0]);
         }
         let mut rows = if pass { vec![vals] } else { Vec::new() };
         apply_offset_limit(&mut rows, offset, limit);
@@ -11189,6 +11201,13 @@ async fn select_inner(
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
             _ => unreachable!(),
         };
+        if projection_has_window(&select.projection)
+            || order_exprs.iter().any(|(e, _)| expr_has_window(e))
+        {
+            return Err(Error::Unsupported(
+                "HYBRID beside a window function; compute the ranking in a derived table".into(),
+            ));
+        }
         let (tcol, tq, vcol, vexpr) = hybrid_call(e).unwrap();
         return hybrid_select(
             db,
@@ -12127,7 +12146,11 @@ async fn streaming_nlj_select(
             let matches = if key.is_null() {
                 Vec::new()
             } else {
-                lookup_rows_by_eq(db, &pdef, pcol, &key).await?
+                match join_key(&key, &pdef.schema.columns[pcol].ty) {
+                    IndexKey::Key(key) => lookup_rows_by_eq(db, &pdef, pcol, &key).await?,
+                    IndexKey::NoRow => Vec::new(),
+                    IndexKey::Compare => return Ok(None),
+                }
             };
             let matched = !matches.is_empty();
             for m in matches {
@@ -14344,6 +14367,9 @@ async fn join_correlated_select(
             out_rows.iter().map(|row| &row[index]),
             &column_of,
         );
+        if column_of(expr).is_none() {
+            crate::hybrid::settle(&mut outcols[index], expr, &column_of, &mut out_rows, index);
+        }
     }
     Ok(QueryResult::Rows(RowStream::literal(
         Schema::with_tables(outcols, outtables),
@@ -14491,7 +14517,135 @@ fn qualify_columns(schema: &Schema, qualifier: &ObjectName) -> Vec<ColumnDef> {
 /// join (probe the partner per row) over materialising the whole partner.
 const NLJ_MAX_DRIVING: usize = 2048;
 
-/// Fetch partner rows where `col == value` via PK/point or secondary index.
+/// What `value` is as a key of an indexed column.
+enum IndexKey {
+    /// The one key of the rows equal to it.
+    Key(Value),
+    /// No row of the column can be equal to it: 1.5 for an INT.
+    NoRow,
+    /// Keys do not tell: `'01' = 1` and `'1' = 1` are two keys of a text
+    /// column. The rows are compared instead.
+    Compare,
+}
+
+/// `value`, which a join compares with a column of type `ty`, as a key of it.
+/// A key's bytes are its type's: the BIGINT UNSIGNED 1 (a `ROW_NUMBER()`), the
+/// text `'1'` or a DATE beside a DATETIME found no row by an index, and the
+/// join answered with none.
+fn join_key(value: &Value, ty: &ColumnType) -> IndexKey {
+    // Up to here a DOUBLE holds every integer.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    const DAY: i64 = 86_400_000_000;
+    let key = |found: Option<Value>| found.map_or(IndexKey::NoRow, IndexKey::Key);
+    let numeric = matches!(
+        ty,
+        ColumnType::Int | ColumnType::UInt | ColumnType::Decimal(..) | ColumnType::Float
+    );
+    let double;
+    let value = match value {
+        // A number is compared with text as the DOUBLE it starts with. The
+        // digits of an id are kept: '9007199254740993' is that BIGINT.
+        Value::Text(text) if numeric => {
+            double = if let Ok(n) = text.parse::<i64>() {
+                Value::Int(n)
+            } else if let Ok(n) = text.parse::<u64>() {
+                Value::UInt(n)
+            } else {
+                match value.as_mysql_f64() {
+                    Some(n) => Value::Float(n),
+                    None => return IndexKey::Compare,
+                }
+            };
+            &double
+        }
+        value => value,
+    };
+    let (units, scale) = match (value, ty) {
+        (Value::Int(n), _) if numeric => (i128::from(*n), 0),
+        (Value::UInt(n), _) if numeric => (i128::from(*n), 0),
+        (Value::Decimal(units, scale), _) if numeric => (*units, *scale),
+        (Value::Float(_), ColumnType::Float) => return IndexKey::Key(value.clone()),
+        (Value::Float(n), ColumnType::Int | ColumnType::UInt) if n.abs() < EXACT => {
+            if n.fract() != 0.0 {
+                return IndexKey::NoRow;
+            }
+            (*n as i128, 0)
+        }
+        // The only DECIMAL that can be this DOUBLE.
+        (Value::Float(n), ColumnType::Decimal(_, scale)) => {
+            let by = 10f64.powi(i32::from(*scale));
+            let units = (n * by).round();
+            if units.abs() >= EXACT {
+                return IndexKey::Compare;
+            }
+            let same = units / by == *n;
+            return key(same.then_some(Value::Decimal(units as i128, *scale)));
+        }
+        (Value::Text(_), ColumnType::Text)
+        | (Value::Bytes(_), ColumnType::Bytes)
+        | (Value::Json(_), ColumnType::Json)
+        | (Value::Bool(_), ColumnType::Bool)
+        | (Value::Date(_), ColumnType::Date)
+        | (Value::DateTime(_), ColumnType::DateTime)
+        | (Value::Time(_), ColumnType::Time) => return IndexKey::Key(value.clone()),
+        (Value::Date(day), ColumnType::DateTime) => {
+            return key(i64::from(*day).checked_mul(DAY).map(Value::DateTime))
+        }
+        (Value::DateTime(at), ColumnType::Date) => {
+            let day = i32::try_from(at.div_euclid(DAY)).ok();
+            return key(day.filter(|_| at.rem_euclid(DAY) == 0).map(Value::Date));
+        }
+        _ => return IndexKey::Compare,
+    };
+    // Exactly, or not at all: 1.5 is no INT.
+    let at_scale = |to: u8| {
+        if to >= scale {
+            10i128
+                .checked_pow(u32::from(to - scale))?
+                .checked_mul(units)
+        } else {
+            let by = 10i128.checked_pow(u32::from(scale - to))?;
+            (units % by == 0).then_some(units / by)
+        }
+    };
+    key(match ty {
+        ColumnType::Int => at_scale(0)
+            .and_then(|n| i64::try_from(n).ok())
+            .map(Value::Int),
+        ColumnType::UInt => at_scale(0)
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Value::UInt),
+        ColumnType::Decimal(_, to) => at_scale(*to).map(|units| Value::Decimal(units, *to)),
+        _ => value.as_mysql_f64().map(Value::Float),
+    })
+}
+
+/// The key of each of `rows` for a lookup in a column of type `ty`, `None`
+/// for a row that joins none. `None` when some row has no key: the join then
+/// compares the rows.
+fn join_keys(
+    driving_key: &Expr,
+    schema: &Schema,
+    rows: &[Vec<Value>],
+    ty: &ColumnType,
+) -> Result<Option<Vec<Option<Value>>>> {
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        let value = predicate::eval_row(driving_key, schema, row)?;
+        keys.push(match value {
+            Value::Null => None,
+            value => match join_key(&value, ty) {
+                IndexKey::Key(key) => Some(key),
+                IndexKey::NoRow => None,
+                IndexKey::Compare => return Ok(None),
+            },
+        });
+    }
+    Ok(Some(keys))
+}
+
+/// Fetch partner rows where `col == value` via PK/point or secondary index;
+/// `value` is a key of the column (see [`join_key`]).
 async fn lookup_rows_by_eq(
     db: &Session,
     def: &TableDef,
@@ -15285,18 +15439,24 @@ async fn build_from(
             } else {
                 None
             };
+            let nlj = match nlj {
+                Some((driving_key, pcol, pdef, pcols)) => {
+                    let ty = &pdef.schema.columns[pcol].ty;
+                    join_keys(&driving_key, &driving_schema, &cur_rows, ty)?
+                        .map(|keys| (keys, pcol, pdef, pcols))
+                }
+                None => None,
+            };
 
-            if let Some((driving_key, pcol, pdef, pcols)) = nlj {
+            if let Some((keys, pcol, pdef, pcols)) = nlj {
                 let plen = pcols.len();
                 let mut out = Vec::new();
                 let mut check = db.cancel_check();
-                for l in &cur_rows {
+                for (l, key) in cur_rows.iter().zip(&keys) {
                     check.tick()?;
-                    let v = predicate::eval_row(&driving_key, &driving_schema, l)?;
-                    let matches = if v.is_null() {
-                        Vec::new()
-                    } else {
-                        lookup_rows_by_eq(db, &pdef, pcol, &v).await?
+                    let matches = match key {
+                        Some(key) => lookup_rows_by_eq(db, &pdef, pcol, key).await?,
+                        None => Vec::new(),
                     };
                     let mut matched = false;
                     for m in matches {
@@ -16016,9 +16176,26 @@ pub(crate) async fn guaranteed_indexed_join_access(
         (false, true) => (right_schema, left_schema, right_def.name.clone(), left_def),
         _ => return Ok(None),
     };
-    let Some((_, partner_col)) = equi_nlj(&on, &driver_schema, &partner_schema) else {
+    let Some((driving_key, partner_col)) = equi_nlj(&on, &driver_schema, &partner_schema) else {
         return Ok(None);
     };
+    // Whether another type's values have keys depends on the values.
+    let driver_column = match &driving_key {
+        Expr::Identifier(name) => {
+            predicate::resolve_index_parts(std::slice::from_ref(name), &driver_schema).ok()
+        }
+        Expr::CompoundIdentifier(parts) => {
+            predicate::resolve_index_parts(parts, &driver_schema).ok()
+        }
+        _ => None,
+    };
+    let same_type = driver_column.is_some_and(|at| {
+        std::mem::discriminant(&driver_schema.columns[at].ty)
+            == std::mem::discriminant(&partner_schema.columns[partner_col].ty)
+    });
+    if !same_type {
+        return Ok(None);
+    }
     if partner_def.pk_cols == [partner_col] {
         return Ok(Some(GuaranteedIndexedJoinAccess {
             driver_table,
@@ -16155,19 +16332,22 @@ async fn build_inner_join_reordered(
         // pushdowns, and the full WHERE is still evaluated after the join.
         if cur_rows.len() <= NLJ_MAX_DRIVING {
             if let Some((driving_key, partner_col)) = equi_nlj(&pred, &left_schema, &right_schema) {
-                if candidate.def.pk_cols == [partner_col]
-                    || index::index_on(&candidate.def, partner_col).is_some()
-                {
+                let indexed = candidate.def.pk_cols == [partner_col]
+                    || index::index_on(&candidate.def, partner_col).is_some();
+                let keys = if indexed {
+                    let ty = &candidate.def.schema.columns[partner_col].ty;
+                    join_keys(&driving_key, &left_schema, &cur_rows, ty)?
+                } else {
+                    None
+                };
+                if let Some(keys) = keys {
                     let mut out = Vec::new();
                     let mut check = db.cancel_check();
-                    for left in &cur_rows {
+                    for (left, key) in cur_rows.iter().zip(&keys) {
                         check.tick()?;
-                        let key = predicate::eval_row(&driving_key, &left_schema, left)?;
-                        if key.is_null() {
-                            continue;
-                        }
+                        let Some(key) = key else { continue };
                         let matches =
-                            lookup_rows_by_eq(db, &candidate.def, partner_col, &key).await?;
+                            lookup_rows_by_eq(db, &candidate.def, partner_col, key).await?;
                         for partner in apply_pushdown(matches, &candidate.cols, conjuncts)? {
                             let mut combined = Vec::with_capacity(left.len() + partner.len());
                             combined.extend_from_slice(left);
@@ -16392,10 +16572,7 @@ fn find_logical_column(schema: &Schema, name: &str, side: &str) -> Result<usize>
         .collect();
     match matches.as_slice() {
         [index] => Ok(*index),
-        [] => Err(Error::Catalog(
-            CatalogError::UnknownColumn,
-            format!("unknown column '{name}' in {side} relation of USING/NATURAL join"),
-        )),
+        [] => Err(Error::UnknownColumnIn(name.to_string(), "from clause")),
         _ => Err(Error::Query(format!(
             "ambiguous column '{name}' in {side} relation of USING/NATURAL join"
         ))),
@@ -19321,7 +19498,7 @@ pub async fn update(
     }
     db.commit_write(writes.puts, writes.deletes).await?;
     for (triggers, schema, old_row, new_row) in &writes.after {
-        queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
+        trigger::queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
     }
     Ok(update_result(db, writes.matched, writes.affected))
 }
@@ -19743,7 +19920,12 @@ struct UpdateWrites {
 
 /// AFTER UPDATE triggers to queue for one changed row: the triggers, the
 /// table's schema, the old row and the new row.
-type AfterUpdate = (Vec<catalog::TriggerDef>, Schema, Vec<Value>, Vec<Value>);
+type AfterUpdate = (
+    trigger::RowTriggers,
+    std::sync::Arc<Schema>,
+    Vec<Value>,
+    Vec<Value>,
+);
 
 /// Validate the updates of one table and add them to `writes`, as MySQL
 /// applies them: row by row, in order. Each row has its generated columns
@@ -19783,16 +19965,8 @@ async fn stage_row_updates(
     let binary_widths = binary_widths(db, def).await?;
     let leniency = Leniency::load(db, def, ignore).await?;
     let utrigs = catalog::load_triggers(db, &def.name).await?;
-    let before_upd: Vec<catalog::TriggerDef> = utrigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
-    let after_upd: Vec<catalog::TriggerDef> = utrigs
-        .iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
+    let before_upd = trigger::of(&utrigs, true, catalog::TrigEvent::Update)?;
+    let after_upd = trigger::of(&utrigs, false, catalog::TrigEvent::Update)?;
 
     let mut staged: Vec<StagedUpdate> = Vec::with_capacity(changes.len());
     for (row_index, change) in changes.into_iter().enumerate() {
@@ -19806,15 +19980,14 @@ async fn stage_row_updates(
             let col = &def.schema.columns[*i];
             new_row[*i] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
         }
-        for t in &before_upd {
-            apply_before_trigger(
-                db,
-                t,
-                &def.schema,
-                &mut new_row,
-                Some(&old_row),
-                row_index + 1,
-            )?;
+        if !before_upd.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut new_row),
+                old: Some(&old_row),
+                number: row_index + 1,
+            };
+            Box::pin(trigger::before(db, &before_upd, row)).await?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new_row, row_index + 1, &[], Some(&old_row));
@@ -19948,10 +20121,11 @@ async fn stage_row_updates(
         .await?;
     }
     if !after_upd.is_empty() {
+        let schema = std::sync::Arc::new(def.schema.clone());
         for (old_row, new_row) in fk_parent_changes {
             writes
                 .after
-                .push((after_upd.clone(), def.schema.clone(), old_row, new_row));
+                .push((after_upd.clone(), schema.clone(), old_row, new_row));
         }
     }
     Ok(())
@@ -20249,6 +20423,8 @@ pub async fn delete(
     let matches =
         mutation_matches(db, vindex, &def, &qualifier, del.selection.as_ref(), limit).await?;
     let affected = matches.len() as u64;
+    let trigs = catalog::load_triggers(db, &name).await?;
+    before_delete(db, &trigs, &def.schema, matches.iter().map(|(_, row)| row)).await?;
 
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
@@ -20268,11 +20444,7 @@ pub async fn delete(
         .await?;
     }
 
-    let after_del: Vec<catalog::TriggerDef> = catalog::load_triggers(db, &name)
-        .await?
-        .into_iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Delete)
-        .collect();
+    let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
     let mut deleted_rows: Vec<Vec<Value>> = Vec::new();
     for (key, row) in matches {
         if !after_del.is_empty() {
@@ -20285,10 +20457,45 @@ pub async fn delete(
         puts.push(bump_wcount(db, &t).await?);
     }
     db.commit_write(puts, deletes).await?;
+    let row_schema = trigger_schema(&trigs, &def);
     for row in &deleted_rows {
-        queue_after(db, &after_del, &def.schema, None, Some(row))?;
+        trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
     }
     Ok(QueryResult::Affected(affected))
+}
+
+/// Run a table's BEFORE DELETE triggers for `rows`, which the statement is
+/// about to delete.
+async fn before_delete(
+    db: &Session,
+    trigs: &[catalog::TriggerDef],
+    schema: &Schema,
+    rows: impl Iterator<Item = &Vec<Value>>,
+) -> Result<()> {
+    let before = trigger::of(trigs, true, catalog::TrigEvent::Delete)?;
+    if before.is_empty() {
+        return Ok(());
+    }
+    for (index, old) in rows.enumerate() {
+        let row = trigger::Row {
+            schema,
+            new: None,
+            old: Some(old),
+            number: index + 1,
+        };
+        Box::pin(trigger::before(db, &before, row)).await?;
+    }
+    Ok(())
+}
+
+/// The schema of `def`'s rows for its triggers to share; an empty one, not
+/// copied, for a table without any.
+fn trigger_schema(trigs: &[catalog::TriggerDef], def: &TableDef) -> std::sync::Arc<Schema> {
+    std::sync::Arc::new(if trigs.is_empty() {
+        Schema::new(Vec::new())
+    } else {
+        def.schema.clone()
+    })
 }
 
 /// Tables that declare a foreign key referencing `parent`, **including `parent`
@@ -20875,7 +21082,7 @@ async fn multi_update(
     }
     db.commit_write(writes.puts, writes.deletes).await?;
     for (triggers, schema, old_row, new_row) in &writes.after {
-        queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
+        trigger::queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
     }
     Ok(update_result(db, writes.matched, writes.affected))
 }
@@ -20919,7 +21126,12 @@ async fn multi_delete(
     };
     let mut del_quals = requested_quals
         .iter()
-        .map(|qualifier| resolve_target_qualifier(&targets, qualifier, "DELETE"))
+        .map(|qualifier| {
+            resolve_target_qualifier(&targets, qualifier, "DELETE").map_err(|error| match error {
+                Error::UnknownTable(_) => no_delete_target(qualifier),
+                error => error,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     del_quals.sort();
     del_quals.dedup();
@@ -20965,7 +21177,11 @@ async fn multi_delete(
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
     let mut wcounts: Vec<String> = Vec::new();
-    let mut after_work: Vec<(Vec<catalog::TriggerDef>, Schema, Vec<Vec<Value>>)> = Vec::new();
+    let mut after_work: Vec<(
+        trigger::RowTriggers,
+        std::sync::Arc<Schema>,
+        Vec<Vec<Value>>,
+    )> = Vec::new();
     for q in &del_quals {
         let Some(rowsmap) = per_table.get(q) else {
             continue;
@@ -20979,6 +21195,14 @@ async fn multi_delete(
         if matches.is_empty() {
             continue;
         }
+        let trigs = catalog::load_triggers(db, &info.name).await?;
+        before_delete(
+            db,
+            &trigs,
+            &info.def.schema,
+            matches.iter().map(|(_, row)| row),
+        )
+        .await?;
         if db.foreign_key_checks() {
             cascade_parent_delete(
                 db,
@@ -20992,11 +21216,7 @@ async fn multi_delete(
             .await?;
         }
 
-        let after_del = catalog::load_triggers(db, &info.name)
-            .await?
-            .into_iter()
-            .filter(|trigger| !trigger.before && trigger.event == catalog::TrigEvent::Delete)
-            .collect::<Vec<_>>();
+        let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
         let mut deleted_rows = Vec::new();
         for (pk_key, base) in matches {
             if !after_del.is_empty() {
@@ -21007,7 +21227,8 @@ async fn multi_delete(
         }
         wcounts.push(info.name.clone());
         if !after_del.is_empty() {
-            after_work.push((after_del, info.def.schema.clone(), deleted_rows));
+            let schema = std::sync::Arc::new(info.def.schema.clone());
+            after_work.push((after_del, schema, deleted_rows));
         }
     }
     wcounts.sort_by_key(|name| name.to_ascii_lowercase());
@@ -21018,7 +21239,7 @@ async fn multi_delete(
     db.commit_write(puts, deletes).await?;
     for (triggers, schema, rows) in after_work {
         for row in rows {
-            queue_after(db, &triggers, &schema, None, Some(&row))?;
+            trigger::queue_after(db, &triggers, &schema, None, Some(&row))?;
         }
     }
     Ok(QueryResult::Affected(affected))
@@ -21513,9 +21734,7 @@ fn project_exprs(
                     }
                 }
                 if !matched {
-                    return Err(Error::Unsupported(format!(
-                        "unknown table qualifier in `{qualifier}.*`"
-                    )));
+                    return Err(Error::BadTable(qualifier));
                 }
             }
             SelectItem::UnnamedExpr(e) => {
@@ -21625,6 +21844,12 @@ fn project_exprs(
                 (None, Proj::Col(_)) => Default::default(),
             },
         });
+        if let (None, Proj::Expr(e)) = (source_column, p) {
+            let column_of = |arg: &Expr| direct_column(arg).map(|i| schema.columns[i].clone());
+            if let Some(column) = cols.last_mut() {
+                crate::hybrid::settle(column, e, &column_of, &mut out_rows, ci);
+            }
+        }
     }
 
     Ok((Schema::with_tables(cols, tables), out_rows))
@@ -21988,6 +22213,10 @@ async fn ungrouped_having(
     if !matches!(&outer.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
         || aggregate::projection_has_aggregate(&outer.projection)
         || projection_has_window(&outer.projection)
+        || query
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| order_by.exprs.iter().any(|o| expr_has_window(&o.expr)))
     {
         return Ok(None);
     }
@@ -22679,29 +22908,7 @@ fn projection_has_window(projection: &[sqlparser::ast::SelectItem]) -> bool {
 }
 
 fn expr_has_window(e: &Expr) -> bool {
-    let found = std::cell::Cell::new(false);
-    let _ = map_expr(e, &|x| {
-        if let Expr::Function(f) = x {
-            if f.over.is_some() {
-                found.set(true);
-            }
-        }
-        None
-    });
-    found.get()
-}
-
-fn collect_window_exprs(e: &Expr, out: &mut Vec<Expr>) {
-    let acc = std::cell::RefCell::new(Vec::new());
-    let _ = map_expr(e, &|x| {
-        if let Expr::Function(f) = x {
-            if f.over.is_some() {
-                acc.borrow_mut().push(x.clone());
-            }
-        }
-        None
-    });
-    out.extend(acc.into_inner());
+    crate::windowspec::has_window(e)
 }
 
 /// Execute a query with window functions in its projection. Materialises the
@@ -22717,39 +22924,26 @@ async fn window_select(
     offset: usize,
     limit: Option<usize>,
 ) -> Result<QueryResult> {
-    // Resolve any named windows (`WINDOW w AS (...)` + `OVER w`) into inline
-    // window specs, so the rest of the pipeline only sees WindowSpecs.
-    // `ORDER BY ROW_NUMBER() OVER w` names one too.
-    let resolved = resolve_named_windows(select)?;
-    let order_exprs = order_with_named_windows(select, order_exprs)?;
+    // Named windows (`WINDOW w AS (...)`, `OVER w`) become specifications.
+    let mut order_exprs = order_exprs.to_vec();
+    let resolved = crate::windowspec::inline_named_windows(
+        select,
+        order_exprs.iter_mut().map(|(expr, _)| expr),
+    )?;
     let rows = scan_rows(db, def, filter).await?;
     let default_table = single_relation_alias(&resolved);
-    window_rows(
-        &resolved,
-        rows,
-        &def.schema,
-        default_table,
-        &order_exprs,
-        offset,
-        limit,
-    )
-}
-
-/// `order` with the named windows of `select` (`OVER w`) put in as their
-/// specifications.
-fn order_with_named_windows(select: &Select, order: &[(Expr, bool)]) -> Result<Vec<(Expr, bool)>> {
-    let mut out = order.to_vec();
-    if select.named_window.is_empty() {
-        return Ok(out);
-    }
-    let mut defs: WindowDefs = std::collections::HashMap::new();
-    for window in &select.named_window {
-        defs.insert(window.0.value.to_ascii_lowercase(), window.1.clone());
-    }
-    for (expr, _) in &mut out {
-        resolve_over_in_expr(expr, &defs)?;
-    }
-    Ok(out)
+    cpu_bound(|| {
+        windows::window_rows(
+            &db.cancel_token(),
+            &resolved,
+            rows,
+            &def.schema,
+            default_table,
+            &order_exprs,
+            offset,
+            limit,
+        )
+    })
 }
 
 /// Whether `expr` is a call of an aggregate over the group (not over a
@@ -22776,516 +22970,6 @@ fn is_subquery_node(expr: &Expr) -> bool {
     )
 }
 
-/// The window functions of `select`'s projection (its named windows already
-/// inline) over `rows` of `schema`, then its `ORDER BY` and its page: the
-/// tail of [`window_select`], shared with [`groups::over_groups`], whose rows
-/// are the groups.
-/// `default_table` names the source table of the columns `schema` does not.
-fn window_rows(
-    select: &Select,
-    rows: Vec<Vec<Value>>,
-    schema: &Schema,
-    default_table: Option<String>,
-    order_exprs: &[(Expr, bool)],
-    offset: usize,
-    limit: Option<usize>,
-) -> Result<QueryResult> {
-    use sqlparser::ast::SelectItem;
-
-    // Precompute each window function's value per row.
-    let mut win_exprs: Vec<Expr> = Vec::new();
-    for item in &select.projection {
-        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
-            collect_window_exprs(e, &mut win_exprs);
-        }
-    }
-    // A window in `ORDER BY` is computed over the same rows.
-    for (e, _) in order_exprs {
-        collect_window_exprs(e, &mut win_exprs);
-    }
-    let mut win_values: Vec<(Expr, Vec<Value>)> = Vec::new();
-    for we in &win_exprs {
-        if win_values.iter().any(|(seen, _)| seen == we) {
-            continue;
-        }
-        let vals = compute_window(&rows, schema, we)?;
-        win_values.push((we.clone(), vals));
-    }
-
-    // Classify each projection item once, instead of rebuilding its expression for
-    // every row.
-    //
-    // The original code called `map_expr` per row per item, which cloned the whole
-    // expression tree, searched the window list by *deep* `Expr` equality, and
-    // allocated a literal node from the value -- then re-interpreted the result. For
-    // the ordinary shapes (`SELECT id, ROW_NUMBER() OVER (...) FROM t`) none of that
-    // is needed: the item either *is* a window expression, whose value is already
-    // computed per row, or contains none at all.
-    enum Out<'a> {
-        /// A source column expanded from `*` or `relation.*`.
-        Column(usize),
-        /// The item is exactly window expression `k`: take the precomputed value.
-        Window(usize),
-        /// The item contains no window function: evaluate it against the row.
-        Plain(&'a Expr),
-        /// A window function nested inside a larger expression (e.g. `rn + 1`):
-        /// substitute and evaluate, as before.
-        Mixed(&'a Expr),
-    }
-    struct PlannedOut<'a> {
-        name: String,
-        source_column: Option<usize>,
-        evaluator: Out<'a>,
-    }
-    let direct_column = |expr: &Expr| match expr {
-        Expr::Identifier(identifier) => {
-            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
-        }
-        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
-        _ => None,
-    };
-    let mut plan: Vec<PlannedOut<'_>> = Vec::with_capacity(select.projection.len());
-    for item in &select.projection {
-        match item {
-            SelectItem::Wildcard(_) => {
-                plan.extend(
-                    schema
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .map(|(index, column)| PlannedOut {
-                            name: column_name(column).to_owned(),
-                            source_column: Some(index),
-                            evaluator: Out::Column(index),
-                        }),
-                );
-                continue;
-            }
-            SelectItem::QualifiedWildcard(object, _) => {
-                let relation_matches = select.from.len() == 1 && select.from[0].joins.is_empty();
-                if !relation_matches {
-                    return Err(Error::Unsupported(format!(
-                        "qualified wildcard {object}.* matched no relation"
-                    )));
-                }
-                plan.extend(
-                    schema
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .map(|(index, column)| PlannedOut {
-                            name: column_name(column).to_owned(),
-                            source_column: Some(index),
-                            evaluator: Out::Column(index),
-                        }),
-                );
-                continue;
-            }
-            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {}
-        }
-        let expr = match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => unreachable!(),
-        };
-        let evaluator = if let Some(k) = win_values.iter().position(|(we, _)| we == expr) {
-            Out::Window(k)
-        } else {
-            let mut nested = Vec::new();
-            collect_window_exprs(expr, &mut nested);
-            if nested.is_empty() {
-                Out::Plain(expr)
-            } else {
-                Out::Mixed(expr)
-            }
-        };
-        let name = match item {
-            SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
-            SelectItem::UnnamedExpr(expr) => ident_name(expr)
-                .map(str::to_owned)
-                .unwrap_or_else(|| expr.to_string()),
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => unreachable!(),
-        };
-        plan.push(PlannedOut {
-            name,
-            source_column: direct_column(expr),
-            evaluator,
-        });
-    }
-
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
-        let mut vals = Vec::with_capacity(plan.len());
-        for planned in &plan {
-            vals.push(match &planned.evaluator {
-                Out::Column(index) => row[*index].clone(),
-                Out::Window(k) => win_values[*k].1[i].clone(),
-                Out::Plain(e) => predicate::eval_row(e, schema, row)?,
-                Out::Mixed(e) => {
-                    let subst = |x: &Expr| -> Option<Expr> {
-                        win_values
-                            .iter()
-                            .find(|(we, _)| we == x)
-                            .map(|(_, vs)| value_to_expr(&vs[i]))
-                    };
-                    predicate::eval_row(&map_expr(e, &subst), schema, row)?
-                }
-            });
-        }
-        out_rows.push(vals);
-    }
-
-    // Output schema (names + inferred types).
-    let mut cols = Vec::with_capacity(plan.len());
-    // Result metadata: a column that came straight from a relation keeps that
-    // relation's name; a window value or an expression has no source table.
-    let mut tables: Vec<String> = Vec::with_capacity(plan.len());
-    for (column_index, planned) in plan.iter().enumerate() {
-        let source = planned
-            .source_column
-            .and_then(|index| schema.columns.get(index));
-        tables.push(
-            source
-                .and_then(column_table)
-                .or(default_table.as_deref())
-                .unwrap_or_default()
-                .to_owned(),
-        );
-        // `v + INTERVAL 1 DAY` over a VARCHAR is text: beside a window, a
-        // VARCHAR(29), as MySQL's temporary table makes it.
-        let interval_text = source.is_none()
-            && matches!(&planned.evaluator, Out::Plain(e) if predicate::is_interval_text(e, &|arg| {
-                direct_column(arg).and_then(|i| schema.columns.get(i).cloned())
-            }));
-        let ty = source.map(|column| column.ty.clone()).unwrap_or_else(|| {
-            if interval_text {
-                return ColumnType::Text;
-            }
-            out_rows
-                .iter()
-                .map(|row| &row[column_index])
-                .find(|value| !value.is_null())
-                .map(infer_val)
-                .unwrap_or(ColumnType::Text)
-        });
-        cols.push(ColumnDef {
-            name: planned.name.clone(),
-            ty,
-            nullable: source.is_none_or(|column| column.nullable),
-            collation: source.map_or_else(
-                || match &planned.evaluator {
-                    Out::Plain(e) | Out::Mixed(e) => {
-                        predicate::explicit_collation(e).unwrap_or(elyra_core::Collation::Ci)
-                    }
-                    _ => elyra_core::Collation::Ci,
-                },
-                |column| column.collation,
-            ),
-            qualifier: Vec::new(),
-            result_metadata: match source {
-                Some(column) => column.result_metadata,
-                None if interval_text => predicate::stored_interval_text(Default::default()),
-                None => Default::default(),
-            },
-        });
-    }
-    let out_schema = Schema::with_tables(cols, tables);
-
-    // ORDER BY may reference an output column *or* a base-table column that is not
-    // projected -- MySQL allows both, and rejecting the latter made queries like
-    // `SELECT amt, RANK() OVER (...) FROM t ORDER BY id` fail here while succeeding
-    // without the window function. Sort a permutation so a key can be taken from
-    // either side: the base rows and the output rows are still index-aligned.
-    if !order_exprs.is_empty() {
-        let mut perm: Vec<usize> = (0..out_rows.len()).collect();
-        let mut keys: Vec<Vec<Value>> = Vec::with_capacity(out_rows.len());
-        let windowed: Vec<bool> = order_exprs
-            .iter()
-            .map(|(e, _)| expr_has_window(e))
-            .collect();
-        // Whether each key sorts by an interval's text, decided once: as an
-        // expression of the output columns, else of the base row.
-        let text: Vec<bool> = order_exprs
-            .iter()
-            .map(|(e, _)| {
-                predicate::is_interval_text_key(e, &out_schema)
-                    || predicate::is_interval_text_key(e, schema)
-            })
-            .collect();
-        let text_keys = text.contains(&true).then_some(text);
-        for (i, orow) in out_rows.iter().enumerate() {
-            let mut k = Vec::with_capacity(order_exprs.len());
-            for (at, (e, _)) in order_exprs.iter().enumerate() {
-                // A window in the key: its value for this row.
-                let substituted;
-                let e = if windowed[at] {
-                    substituted = map_expr(e, &|x: &Expr| {
-                        win_values
-                            .iter()
-                            .find(|(we, _)| we == x)
-                            .map(|(_, vs)| value_to_expr(&vs[i]))
-                    });
-                    &substituted
-                } else {
-                    e
-                };
-                // Prefer the output column (so an alias or a projected expression
-                // wins, as elsewhere), then fall back to the base row.
-                // `ORDER BY 2` is the second output column, as everywhere
-                // else; here it was the number 2, the same for every row, so
-                // it did not order at all.
-                let position = match e {
-                    Expr::Value(sqlparser::ast::Value::Number(n, _)) if !windowed[at] => n
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|n| n.checked_sub(1))
-                        .filter(|&at| at < orow.len()),
-                    _ => None,
-                };
-                let v = match position {
-                    Some(column) => {
-                        let mut v = orow[column].clone();
-                        let column = &out_schema.columns[column];
-                        if column.ty == ColumnType::Text
-                            && column.result_metadata.interval_text.is_some()
-                        {
-                            interval_text_value(&mut v);
-                        }
-                        v
-                    }
-                    None => match predicate::eval_row(e, &out_schema, orow) {
-                        Ok(v) => predicate::text_key(text_keys.as_deref(), at, v),
-                        Err(_) => {
-                            let v = predicate::eval_row(e, schema, &rows[i])?;
-                            predicate::text_key(text_keys.as_deref(), at, v)
-                        }
-                    },
-                };
-                k.push(v);
-            }
-            keys.push(k);
-        }
-        let collations: Vec<elyra_core::Collation> = order_exprs
-            .iter()
-            .map(|(e, _)| {
-                // `ORDER BY 2`: the second output column's.
-                if let Expr::Value(sqlparser::ast::Value::Number(n, _)) = e {
-                    if let Some(column) = n
-                        .parse::<usize>()
-                        .ok()
-                        .and_then(|n| n.checked_sub(1))
-                        .and_then(|i| out_schema.columns.get(i))
-                    {
-                        return column.collation;
-                    }
-                }
-                let out = expr_collation(e, &out_schema);
-                if out.is_bin() {
-                    out
-                } else {
-                    expr_collation(e, schema)
-                }
-            })
-            .collect();
-        perm.sort_by(|&a, &b| cmp_order_keys(&keys[a], &keys[b], order_exprs, &collations));
-        let mut sorted = Vec::with_capacity(out_rows.len());
-        for i in perm {
-            sorted.push(std::mem::take(&mut out_rows[i]));
-        }
-        out_rows = sorted;
-    }
-    apply_offset_limit(&mut out_rows, offset, limit);
-    Ok(QueryResult::Rows(RowStream::literal(out_schema, out_rows)))
-}
-
-/// Replace `OVER w` / `OVER (w ...)` named-window references in a SELECT's
-/// projection with inline window specs from its `WINDOW` clause.
-fn resolve_named_windows(select: &Select) -> Result<Select> {
-    if select.named_window.is_empty() {
-        return Ok(select.clone());
-    }
-    // Build name -> definition, following NamedWindow chains (bounded).
-    let mut defs: WindowDefs = std::collections::HashMap::new();
-    for nw in &select.named_window {
-        defs.insert(nw.0.value.to_ascii_lowercase(), nw.1.clone());
-    }
-    use sqlparser::ast::SelectItem;
-    let mut out = select.clone();
-    for item in out.projection.iter_mut() {
-        match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                resolve_over_in_expr(e, &defs)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-type WindowDefs = std::collections::HashMap<String, sqlparser::ast::NamedWindowExpr>;
-
-/// Resolve a named window to a concrete spec, following NamedWindow chains.
-fn resolve_window_spec(
-    name: &str,
-    defs: &WindowDefs,
-    depth: u32,
-) -> Result<sqlparser::ast::WindowSpec> {
-    use sqlparser::ast::NamedWindowExpr;
-    if depth > 16 {
-        return Err(Error::Query("named window reference cycle".into()));
-    }
-    match defs.get(&name.to_ascii_lowercase()) {
-        Some(NamedWindowExpr::WindowSpec(s)) => Ok(s.clone()),
-        Some(NamedWindowExpr::NamedWindow(other)) => {
-            resolve_window_spec(&other.value, defs, depth + 1)
-        }
-        None => Err(Error::Query(format!("undefined window: {name}"))),
-    }
-}
-
-/// Rewrite window-function `.over` references (named windows) to inline specs.
-fn resolve_over_in_expr(e: &mut Expr, defs: &WindowDefs) -> Result<()> {
-    use sqlparser::ast::WindowType;
-    match e {
-        Expr::Function(f) => {
-            match &f.over {
-                Some(WindowType::NamedWindow(name)) => {
-                    let spec = resolve_window_spec(&name.value, defs, 0)?;
-                    f.over = Some(WindowType::WindowSpec(spec));
-                }
-                Some(WindowType::WindowSpec(s)) if s.window_name.is_some() => {
-                    // `OVER (w ...)`: inherit the base window, add local clauses.
-                    let base =
-                        resolve_window_spec(&s.window_name.as_ref().unwrap().value, defs, 0)?;
-                    let merged = sqlparser::ast::WindowSpec {
-                        window_name: None,
-                        partition_by: base.partition_by,
-                        order_by: if s.order_by.is_empty() {
-                            base.order_by
-                        } else {
-                            s.order_by.clone()
-                        },
-                        window_frame: s.window_frame.clone().or(base.window_frame),
-                    };
-                    f.over = Some(WindowType::WindowSpec(merged));
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            resolve_over_in_expr(left, defs)?;
-            resolve_over_in_expr(right, defs)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Nested(expr)
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => resolve_over_in_expr(expr, defs),
-        _ => Ok(()),
-    }
-}
-
-/// Compute a window function's value for every input row (indexed by original
-/// position). Supports ROW_NUMBER/RANK/DENSE_RANK, SUM/COUNT/AVG/MIN/MAX (as
-/// running aggregates when ordered, else over the whole partition), and
-/// LAG/LEAD.
-fn compute_window(rows: &[Vec<Value>], schema: &Schema, func: &Expr) -> Result<Vec<Value>> {
-    let Expr::Function(f) = func else {
-        return Err(Error::Unsupported("expected a window function".into()));
-    };
-    let name = f
-        .name
-        .0
-        .last()
-        .map(|i| i.value.to_ascii_lowercase())
-        .unwrap_or_default();
-    validate_window_function_arity(&name, function_argument_count(f)?)?;
-    let spec = match &f.over {
-        Some(sqlparser::ast::WindowType::WindowSpec(s)) => s,
-        _ => return Err(Error::Unsupported("named windows are not supported".into())),
-    };
-    let args = fn_arg_exprs(f);
-
-    // Partition rows (preserving first-seen order), then sort each partition.
-    //
-    // Keys are raw collation-key bytes. They used to be built as a `String` by
-    // mapping each byte through `as char`, which re-encodes every byte >= 0x80 as a
-    // multi-byte UTF-8 sequence, and the key was cloned once per row for the map
-    // lookup.
-    let mut partitions: Vec<Vec<usize>> = Vec::new();
-    if spec.partition_by.is_empty() {
-        // No PARTITION BY: one partition over every row, so skip the hashing
-        // entirely -- this is the shape `OVER (ORDER BY ...)` takes.
-        partitions.push((0..rows.len()).collect());
-    } else {
-        let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
-        let mut key = Vec::new();
-        let partition_collations: Vec<elyra_core::Collation> = spec
-            .partition_by
-            .iter()
-            .map(|p| expr_collation(p, schema))
-            .collect();
-        for (i, row) in rows.iter().enumerate() {
-            key.clear();
-            for (p, coll) in spec.partition_by.iter().zip(&partition_collations) {
-                // Under the expression's collation: a `_bin` column's 'a' and
-                // 'A' are two partitions (they were one).
-                predicate::eval_row(p, schema, row)?.push_collation_key_coll(&mut key, *coll);
-                key.push(1);
-            }
-            match index.get(key.as_slice()) {
-                // Existing partition: no allocation on the hot path.
-                Some(&slot) => partitions[slot].push(i),
-                None => {
-                    index.insert(key.clone(), partitions.len());
-                    partitions.push(vec![i]);
-                }
-            }
-        }
-    }
-
-    let order: Vec<(Expr, bool)> = spec
-        .order_by
-        .iter()
-        .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
-        .collect();
-    let ordered = !order.is_empty();
-
-    let mut result = vec![Value::Null; rows.len()];
-    for mut idxs in partitions {
-        if ordered {
-            let key_of = |i: usize| -> Result<Vec<Value>> {
-                order
-                    .iter()
-                    .map(|(e, _)| predicate::eval_row(e, schema, &rows[i]))
-                    .collect()
-            };
-            let mut keyed: Vec<(Vec<Value>, usize)> = idxs
-                .iter()
-                .map(|&i| Ok((key_of(i)?, i)))
-                .collect::<Result<_>>()?;
-            let collations: Vec<elyra_core::Collation> = order
-                .iter()
-                .map(|(e, _)| expr_collation(e, schema))
-                .collect();
-            keyed.sort_by(|a, b| cmp_order_keys(&a.0, &b.0, &order, &collations));
-            idxs = keyed.iter().map(|(_, i)| *i).collect();
-        }
-
-        compute_partition(
-            &name,
-            &args,
-            rows,
-            schema,
-            &idxs,
-            ordered,
-            &order,
-            spec.window_frame.as_ref(),
-            &mut result,
-        )?;
-    }
-    Ok(result)
-}
-
 /// Order two rows' keys, each key under its expression's collation: a
 /// `_bin` column's `'A'` before `'a'`. They were compared case-insensitively,
 /// so the window path's ORDER BY and `OVER (ORDER BY ...)` ignored `_bin`.
@@ -23306,1092 +22990,8 @@ fn cmp_order_keys(
     std::cmp::Ordering::Equal
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_partition(
-    name: &str,
-    args: &[&Expr],
-    rows: &[Vec<Value>],
-    schema: &Schema,
-    idxs: &[usize],
-    ordered: bool,
-    order: &[(Expr, bool)],
-    frame: Option<&sqlparser::ast::WindowFrame>,
-    result: &mut [Value],
-) -> Result<()> {
-    let order_key = |i: usize| -> Result<Vec<Value>> {
-        order
-            .iter()
-            .map(|(e, _)| predicate::eval_row(e, schema, &rows[i]))
-            .collect()
-    };
-    let arg_val = |i: usize| -> Result<Value> {
-        match args.first() {
-            Some(e) => predicate::eval_row(e, schema, &rows[i]),
-            None => Ok(Value::Null),
-        }
-    };
-
-    match name {
-        "row_number" => {
-            for (pos, &i) in idxs.iter().enumerate() {
-                result[i] = Value::Int(pos as i64 + 1);
-            }
-        }
-        "rank" | "dense_rank" => {
-            let dense = name == "dense_rank";
-            let mut rank = 0i64;
-            let mut prev: Option<Vec<Value>> = None;
-            for (pos, &i) in idxs.iter().enumerate() {
-                let key = order_key(i)?;
-                if prev.as_ref() != Some(&key) {
-                    rank = if dense { rank + 1 } else { pos as i64 + 1 };
-                    prev = Some(key);
-                }
-                result[i] = Value::Int(rank);
-            }
-        }
-        "lag" | "lead" => {
-            let off = args
-                .get(1)
-                .and_then(|e| predicate::eval_row(e, schema, &rows[idxs[0]]).ok())
-                .and_then(|v| v.as_mysql_f64())
-                .unwrap_or(1.0) as isize;
-            let default = match args.get(2) {
-                Some(e) => predicate::eval_row(e, schema, &rows[idxs[0]])?,
-                None => Value::Null,
-            };
-            for (pos, &i) in idxs.iter().enumerate() {
-                let target = if name == "lag" {
-                    pos as isize - off
-                } else {
-                    pos as isize + off
-                };
-                result[i] = if target >= 0 && (target as usize) < idxs.len() {
-                    arg_val(idxs[target as usize])?
-                } else {
-                    default.clone()
-                };
-            }
-        }
-        "sum" | "count" | "avg" | "min" | "max" | "json_arrayagg" => {
-            let count_star = name == "count" && args.is_empty();
-            let arg0 = args.first().copied();
-            let n = idxs.len();
-            let aggregate = WindowAggregate::new(name, count_star, arg0, rows, schema, idxs)?;
-
-            match frame_mode(frame, ordered)? {
-                FrameMode::Rows => {
-                    let f = frame.expect("rows frame present");
-                    for (p, &i) in idxs.iter().enumerate() {
-                        let (lo, hi) = rows_bounds(f, p, n, schema, rows, idxs)?;
-                        result[i] = aggregate.evaluate(lo, hi, idxs, rows, schema)?;
-                    }
-                }
-                FrameMode::Whole => {
-                    let agg = aggregate.evaluate(0, n.saturating_sub(1), idxs, rows, schema)?;
-                    for &i in idxs {
-                        result[i] = agg.clone();
-                    }
-                }
-                FrameMode::PeerRunning => {
-                    let mut p = 0;
-                    while p < n {
-                        let key = order_key(idxs[p])?;
-                        let mut q = p;
-                        while q < n && order_key(idxs[q])? == key {
-                            q += 1;
-                        }
-                        let agg = aggregate.evaluate(0, q - 1, idxs, rows, schema)?;
-                        for &i in &idxs[p..q] {
-                            result[i] = agg.clone();
-                        }
-                        p = q;
-                    }
-                }
-                FrameMode::Range => {
-                    let f = frame.expect("range frame present");
-                    if order.len() != 1 {
-                        return Err(Error::Unsupported(
-                            "RANGE offset frames require exactly one numeric ORDER BY expression"
-                                .into(),
-                        ));
-                    }
-                    let keys: Vec<Value> = idxs
-                        .iter()
-                        .map(|&i| predicate::eval_row(&order[0].0, schema, &rows[i]))
-                        .collect::<Result<_>>()?;
-                    let numeric_keys = keys
-                        .iter()
-                        .map(|key| {
-                            if key.is_null() {
-                                Ok(None)
-                            } else {
-                                RangeNumeric::from_value(key).map(Some)
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let (peer_lows, peer_highs) = peer_bounds(&keys);
-                    let start_offset = frame_offset_value(&f.start_bound, schema, rows, idxs)?;
-                    let end_offset = f
-                        .end_bound
-                        .as_ref()
-                        .map(|bound| frame_offset_value(bound, schema, rows, idxs))
-                        .transpose()?
-                        .flatten();
-                    let bounds = WindowRangeBounds {
-                        frame: f,
-                        keys: &keys,
-                        numeric_keys: &numeric_keys,
-                        peer_lows: &peer_lows,
-                        peer_highs: &peer_highs,
-                        ascending: order[0].1,
-                        start_offset: start_offset.as_ref(),
-                        end_offset: end_offset.as_ref(),
-                    };
-                    for (p, &i) in idxs.iter().enumerate() {
-                        let (lo, hi) = window_range_bounds(&bounds, p)?;
-                        result[i] = aggregate.evaluate(lo, hi, idxs, rows, schema)?;
-                    }
-                }
-                FrameMode::Groups => {
-                    let f = frame.expect("groups frame present");
-                    let keys: Vec<Vec<Value>> =
-                        idxs.iter().map(|&i| order_key(i)).collect::<Result<_>>()?;
-                    let (group_starts, row_groups) = peer_groups(&keys);
-                    for (p, &i) in idxs.iter().enumerate() {
-                        let (lo, hi) =
-                            groups_bounds(f, row_groups[p], &group_starts, n, schema, rows, idxs)?;
-                        result[i] = aggregate.evaluate(lo, hi, idxs, rows, schema)?;
-                    }
-                }
-            }
-        }
-        "ntile" => {
-            let buckets = args
-                .first()
-                .and_then(|e| predicate::eval_row(e, schema, &rows[idxs[0]]).ok())
-                .and_then(|v| v.as_mysql_f64())
-                .unwrap_or(1.0)
-                .max(1.0) as usize;
-            let n = idxs.len();
-            // Distribute n rows into `buckets` groups; the first (n % buckets)
-            // groups get one extra row (MySQL semantics).
-            //
-            // Computed per row (O(rows)), never per bucket: `buckets` comes from
-            // the query, so iterating it would let `NTILE(1e12)` spin a CPU core
-            // regardless of table size. Buckets beyond the row count are simply
-            // empty, which is also what MySQL reports.
-            let base = n / buckets; // rows in a "small" bucket
-            let rem = n % buckets; // number of "large" buckets (base + 1 rows)
-            let big = rem * (base + 1); // rows covered by the large buckets
-            for (i, &row) in idxs.iter().enumerate() {
-                let bucket = if i < big {
-                    i / (base + 1)
-                } else {
-                    // `base == 0` implies `big == n`, so this branch is only
-                    // reached with a non-zero divisor; `checked_div` keeps that
-                    // panic-free without relying on the reasoning.
-                    (i - big).checked_div(base).map_or(i, |q| rem + q)
-                };
-                result[row] = Value::Int(bucket as i64 + 1);
-            }
-        }
-        "first_value" => {
-            // Frame starts at the partition start by default, so this is the
-            // first ordered row's value.
-            let v = if idxs.is_empty() {
-                Value::Null
-            } else {
-                arg_val(idxs[0])?
-            };
-            for &i in idxs {
-                result[i] = v.clone();
-            }
-        }
-        "last_value" => {
-            // Whole-partition last value (the common intent); explicit frames are
-            // not applied to LAST_VALUE here.
-            let v = match idxs.last() {
-                Some(&last) => arg_val(last)?,
-                None => Value::Null,
-            };
-            for &i in idxs {
-                result[i] = v.clone();
-            }
-        }
-        "nth_value" => {
-            let nth = args
-                .get(1)
-                .and_then(|e| predicate::eval_row(e, schema, &rows[idxs[0]]).ok())
-                .and_then(|v| v.as_mysql_f64())
-                .unwrap_or(1.0) as usize;
-            let v = if nth >= 1 && nth <= idxs.len() {
-                arg_val(idxs[nth - 1])?
-            } else {
-                Value::Null
-            };
-            for &i in idxs {
-                result[i] = v.clone();
-            }
-        }
-        other => {
-            return Err(Error::Unsupported(format!(
-                "window function not supported: {other}"
-            )))
-        }
-    }
-    Ok(())
-}
-
-enum FrameMode {
-    Rows,
-    Whole,
-    PeerRunning,
-    Range,
-    Groups,
-}
-
-/// Decide how to evaluate a framed aggregate. Explicit `ROWS` frames use
-/// physical offsets; `RANGE` supports whole-partition and running (peer) forms;
-/// the default frame is running when ordered, else whole partition.
-fn frame_mode(frame: Option<&sqlparser::ast::WindowFrame>, ordered: bool) -> Result<FrameMode> {
-    use sqlparser::ast::{WindowFrameBound as B, WindowFrameUnits as U};
-    let Some(f) = frame else {
-        return Ok(if ordered {
-            FrameMode::PeerRunning
-        } else {
-            FrameMode::Whole
-        });
-    };
-    match f.units {
-        U::Rows => Ok(FrameMode::Rows),
-        U::Range | U::Groups => {
-            let whole = matches!(f.start_bound, B::Preceding(None))
-                && matches!(f.end_bound, Some(B::Following(None)));
-            let running = matches!(f.start_bound, B::Preceding(None))
-                && matches!(f.end_bound, None | Some(B::CurrentRow));
-            if whole {
-                Ok(FrameMode::Whole)
-            } else if running && ordered {
-                Ok(FrameMode::PeerRunning)
-            } else if running {
-                Ok(FrameMode::Whole)
-            } else if matches!(f.units, U::Range) {
-                if ordered {
-                    Ok(FrameMode::Range)
-                } else {
-                    Err(Error::Unsupported(
-                        "RANGE offset frames require exactly one numeric ORDER BY expression"
-                            .into(),
-                    ))
-                }
-            } else {
-                Ok(FrameMode::Groups)
-            }
-        }
-    }
-}
-
-fn frame_offset_value(
-    bound: &sqlparser::ast::WindowFrameBound,
-    schema: &Schema,
-    rows: &[Vec<Value>],
-    idxs: &[usize],
-) -> Result<Option<Value>> {
-    use sqlparser::ast::WindowFrameBound as B;
-    use sqlparser::ast::{Visit, Visitor};
-    use std::ops::ControlFlow;
-
-    struct NonConstantFinder;
-    impl Visitor for NonConstantFinder {
-        type Break = ();
-
-        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            if matches!(
-                expr,
-                Expr::Identifier(_)
-                    | Expr::CompoundIdentifier(_)
-                    | Expr::Function(_)
-                    | Expr::Subquery(_)
-                    | Expr::Exists { .. }
-            ) {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        }
-    }
-
-    let expr = match bound {
-        B::Preceding(Some(expr)) | B::Following(Some(expr)) => expr,
-        _ => return Ok(None),
-    };
-    if expr.visit(&mut NonConstantFinder).is_break() {
-        return Err(Error::Query(
-            "window frame offsets must be constant expressions".into(),
-        ));
-    }
-    let value = predicate::eval_row(expr, schema, &rows[idxs[0]])?;
-    Ok(Some(value))
-}
-
-#[derive(Clone, Copy)]
-struct FixedNumeric {
-    raw: i128,
-    scale: u8,
-}
-
-#[derive(Clone, Copy)]
-enum RangeNumeric {
-    Fixed(FixedNumeric),
-    Float(f64),
-}
-
-impl RangeNumeric {
-    fn from_value(value: &Value) -> Result<Self> {
-        match value {
-            Value::Int(value) => Ok(Self::Fixed(FixedNumeric {
-                raw: i128::from(*value),
-                scale: 0,
-            })),
-            Value::UInt(value) => Ok(Self::Fixed(FixedNumeric {
-                raw: i128::from(*value),
-                scale: 0,
-            })),
-            Value::Decimal(raw, scale) => Ok(Self::Fixed(FixedNumeric {
-                raw: *raw,
-                scale: *scale,
-            })),
-            Value::Float(value) if value.is_finite() => Ok(Self::Float(*value)),
-            _ => Err(Error::Unsupported(
-                "RANGE offset frames require numeric ORDER BY values and offsets; temporal offsets are not supported"
-                    .into(),
-            )),
-        }
-    }
-
-    fn non_negative(self) -> bool {
-        match self {
-            Self::Fixed(value) => value.raw >= 0,
-            Self::Float(value) => value >= 0.0,
-        }
-    }
-
-    fn shifted(self, offset: Self, add: bool) -> Result<Self> {
-        match (self, offset) {
-            (Self::Fixed(left), Self::Fixed(right)) => {
-                let scale = left.scale.max(right.scale);
-                let left = scale_fixed(left, scale)?;
-                let right = scale_fixed(right, scale)?;
-                let raw = if add {
-                    left.checked_add(right)
-                } else {
-                    left.checked_sub(right)
-                }
-                .ok_or_else(|| Error::Unsupported("RANGE numeric boundary overflow".into()))?;
-                Ok(Self::Fixed(FixedNumeric { raw, scale }))
-            }
-            (Self::Float(left), Self::Float(right)) => Ok(Self::Float(if add {
-                left + right
-            } else {
-                left - right
-            })),
-            (Self::Float(left), Self::Fixed(right)) => {
-                let divisor = 10f64.powi(i32::from(right.scale));
-                Ok(Self::Float(if add {
-                    left + right.raw as f64 / divisor
-                } else {
-                    left - right.raw as f64 / divisor
-                }))
-            }
-            (Self::Fixed(_), Self::Float(_)) => Err(Error::Unsupported(
-                "floating RANGE offsets are not supported for exact integer or DECIMAL ordering keys"
-                    .into(),
-            )),
-        }
-    }
-
-    fn compare(self, other: Self) -> Result<std::cmp::Ordering> {
-        match (self, other) {
-            (Self::Fixed(left), Self::Fixed(right)) => {
-                let scale = left.scale.max(right.scale);
-                Ok(scale_fixed(left, scale)?.cmp(&scale_fixed(right, scale)?))
-            }
-            (Self::Float(left), Self::Float(right)) => Ok(left.total_cmp(&right)),
-            (Self::Float(left), Self::Fixed(right)) => {
-                Ok(left.total_cmp(&(right.raw as f64 / 10f64.powi(i32::from(right.scale)))))
-            }
-            (Self::Fixed(_), Self::Float(_)) => Err(Error::Unsupported(
-                "mixed floating and exact RANGE ordering values are not supported".into(),
-            )),
-        }
-    }
-}
-
-fn scale_fixed(value: FixedNumeric, scale: u8) -> Result<i128> {
-    let factor = 10_i128
-        .checked_pow(u32::from(scale - value.scale))
-        .ok_or_else(|| Error::Unsupported("RANGE decimal scale overflow".into()))?;
-    value
-        .raw
-        .checked_mul(factor)
-        .ok_or_else(|| Error::Unsupported("RANGE decimal value overflow".into()))
-}
-
-#[derive(Clone, Copy)]
-struct WindowRangeBounds<'a> {
-    frame: &'a sqlparser::ast::WindowFrame,
-    keys: &'a [Value],
-    numeric_keys: &'a [Option<RangeNumeric>],
-    peer_lows: &'a [usize],
-    peer_highs: &'a [usize],
-    ascending: bool,
-    start_offset: Option<&'a Value>,
-    end_offset: Option<&'a Value>,
-}
-
-fn window_range_bounds(bounds: &WindowRangeBounds<'_>, p: usize) -> Result<(usize, usize)> {
-    use sqlparser::ast::WindowFrameBound as B;
-    let WindowRangeBounds {
-        frame,
-        keys,
-        numeric_keys,
-        peer_lows,
-        peer_highs,
-        ascending,
-        start_offset,
-        end_offset,
-    } = *bounds;
-    for offset in [start_offset, end_offset].into_iter().flatten() {
-        if !RangeNumeric::from_value(offset)?.non_negative() {
-            return Err(Error::Query(
-                "window frame offsets must be non-negative numeric constants".into(),
-            ));
-        }
-    }
-    let current = &keys[p];
-    if current.is_null() {
-        let (peer_lo, peer_hi) = (peer_lows[p], peer_highs[p]);
-        let null_boundary = |bound: &B, start: bool| match bound {
-            B::Preceding(None) => 0,
-            B::Following(None) => keys.len().saturating_sub(1),
-            B::CurrentRow | B::Preceding(Some(_)) | B::Following(Some(_)) => {
-                if start {
-                    peer_lo
-                } else {
-                    peer_hi
-                }
-            }
-        };
-        return Ok((
-            null_boundary(&frame.start_bound, true),
-            null_boundary(frame.end_bound.as_ref().unwrap_or(&B::CurrentRow), false),
-        ));
-    }
-    let current = RangeNumeric::from_value(current)?;
-    let boundary = |bound: &B, offset: Option<&Value>, start: bool| -> Result<usize> {
-        match bound {
-            B::Preceding(None) => Ok(0),
-            B::Following(None) => Ok(keys.len().saturating_sub(1)),
-            B::CurrentRow => Ok(if start { peer_lows[p] } else { peer_highs[p] }),
-            B::Preceding(Some(_)) | B::Following(Some(_)) => {
-                let offset = RangeNumeric::from_value(
-                    offset.ok_or_else(|| Error::Query("window frame offset is missing".into()))?,
-                )?;
-                let add = matches!(bound, B::Following(_)) == ascending;
-                let target = current.shifted(offset, add)?;
-                if start {
-                    range_lower_bound(numeric_keys, target, ascending)
-                } else {
-                    range_upper_bound(numeric_keys, target, ascending)
-                }
-            }
-        }
-    };
-    let lo = boundary(&frame.start_bound, start_offset, true)?;
-    let hi = boundary(
-        frame.end_bound.as_ref().unwrap_or(&B::CurrentRow),
-        end_offset,
-        false,
-    )?;
-    if hi == usize::MAX {
-        return Ok((1, 0));
-    }
-    Ok((lo, hi))
-}
-
-fn peer_bounds<T: PartialEq>(keys: &[T]) -> (Vec<usize>, Vec<usize>) {
-    let mut lows = vec![0; keys.len()];
-    let mut highs = vec![0; keys.len()];
-    let mut start = 0;
-    while start < keys.len() {
-        let mut end = start + 1;
-        while end < keys.len() && keys[end] == keys[start] {
-            end += 1;
-        }
-        for position in start..end {
-            lows[position] = start;
-            highs[position] = end - 1;
-        }
-        start = end;
-    }
-    (lows, highs)
-}
-
-fn range_lower_bound(
-    keys: &[Option<RangeNumeric>],
-    target: RangeNumeric,
-    ascending: bool,
-) -> Result<usize> {
-    let mut lo = 0;
-    let mut hi = keys.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let before = match keys[mid] {
-            None => ascending,
-            Some(value) => {
-                let ordering = value.compare(target)?;
-                if ascending {
-                    ordering.is_lt()
-                } else {
-                    ordering.is_gt()
-                }
-            }
-        };
-        if before {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(lo)
-}
-
-fn range_upper_bound(
-    keys: &[Option<RangeNumeric>],
-    target: RangeNumeric,
-    ascending: bool,
-) -> Result<usize> {
-    let mut lo = 0;
-    let mut hi = keys.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let after = match keys[mid] {
-            None => !ascending,
-            Some(value) => {
-                let ordering = value.compare(target)?;
-                if ascending {
-                    ordering.is_gt()
-                } else {
-                    ordering.is_lt()
-                }
-            }
-        };
-        if after {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    Ok(lo.checked_sub(1).unwrap_or(usize::MAX))
-}
-
-fn peer_groups<T: PartialEq>(keys: &[T]) -> (Vec<usize>, Vec<usize>) {
-    let mut starts = Vec::new();
-    let mut row_groups = Vec::with_capacity(keys.len());
-    for (p, key) in keys.iter().enumerate() {
-        if p == 0 || key != &keys[p - 1] {
-            starts.push(p);
-        }
-        row_groups.push(starts.len() - 1);
-    }
-    (starts, row_groups)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn groups_bounds(
-    frame: &sqlparser::ast::WindowFrame,
-    group: usize,
-    starts: &[usize],
-    row_count: usize,
-    schema: &Schema,
-    rows: &[Vec<Value>],
-    idxs: &[usize],
-) -> Result<(usize, usize)> {
-    use sqlparser::ast::WindowFrameBound as B;
-    let group_count = starts.len();
-    let boundary_group = |bound: &B| -> Result<isize> {
-        let offset = match frame_offset_value(bound, schema, rows, idxs)? {
-            None => Some(0),
-            Some(Value::Int(value)) => isize::try_from(value).ok().filter(|v| *v >= 0),
-            Some(Value::UInt(value)) => isize::try_from(value).ok(),
-            Some(Value::Decimal(raw, scale)) => {
-                let divisor = 10_i128.checked_pow(u32::from(scale));
-                divisor
-                    .filter(|divisor| raw >= 0 && raw % divisor == 0)
-                    .and_then(|divisor| isize::try_from(raw / divisor).ok())
-            }
-            Some(_) => None,
-        }
-        .ok_or_else(|| {
-            Error::Query("GROUPS frame offsets must be exact non-negative integers".into())
-        })?;
-        Ok(match bound {
-            B::Preceding(None) => 0,
-            B::Following(None) => group_count as isize - 1,
-            B::CurrentRow => group as isize,
-            B::Preceding(Some(_)) => (group as isize).checked_sub(offset).unwrap_or(isize::MIN),
-            B::Following(Some(_)) => (group as isize).checked_add(offset).unwrap_or(isize::MAX),
-        })
-    };
-    let lo_group = boundary_group(&frame.start_bound)?.max(0) as usize;
-    let hi_group = boundary_group(frame.end_bound.as_ref().unwrap_or(&B::CurrentRow))?
-        .min(group_count as isize - 1);
-    if hi_group < 0 || lo_group as isize > hi_group || lo_group >= group_count {
-        return Ok((1, 0));
-    }
-    let hi_group = hi_group as usize;
-    let hi = starts.get(hi_group + 1).copied().unwrap_or(row_count) - 1;
-    Ok((starts[lo_group], hi))
-}
-
-/// Physical `[lo, hi]` bounds (inclusive, clamped) for a `ROWS` frame at sorted
-/// position `p`. Returns `lo > hi` for an empty frame.
-fn rows_bounds(
-    frame: &sqlparser::ast::WindowFrame,
-    p: usize,
-    n: usize,
-    schema: &Schema,
-    rows: &[Vec<Value>],
-    idxs: &[usize],
-) -> Result<(usize, usize)> {
-    use sqlparser::ast::WindowFrameBound as B;
-    let off = |b: &B| -> Result<isize> {
-        Ok(match b {
-            B::CurrentRow => p as isize,
-            B::Preceding(None) => 0,
-            B::Preceding(Some(e)) => p as isize - const_isize(e, schema, rows, idxs)?,
-            B::Following(None) => n as isize - 1,
-            B::Following(Some(e)) => p as isize + const_isize(e, schema, rows, idxs)?,
-        })
-    };
-    let lo = off(&frame.start_bound)?.max(0) as usize;
-    let hi_raw = match frame.end_bound.as_ref() {
-        Some(b) => off(b)?,
-        None => p as isize,
-    };
-    let hi = hi_raw.min(n as isize - 1);
-    if hi < 0 || lo as isize > hi {
-        return Ok((1, 0)); // empty
-    }
-    Ok((lo, hi as usize))
-}
-
-fn const_isize(e: &Expr, schema: &Schema, rows: &[Vec<Value>], idxs: &[usize]) -> Result<isize> {
-    let v = predicate::eval_row(e, schema, &rows[idxs[0]])?;
-    Ok(v.as_mysql_f64().unwrap_or(0.0) as isize)
-}
-
-struct WindowAggregate<'a> {
-    name: &'a str,
-    count_star: bool,
-    arg: Option<&'a Expr>,
-    values: Vec<Value>,
-    non_null_count: Vec<usize>,
-    numeric_count: Vec<usize>,
-    non_integer_count: Vec<usize>,
-    integer_sums: Vec<i128>,
-    /// Common scale when every non-NULL value is exact (DECIMAL or integer),
-    /// and `None` as soon as one is not. `Some(0)` means plain integers, which
-    /// the integer prefix already handles.
-    exact_scale: Option<u8>,
-    /// Prefix sums of the unscaled units at `exact_scale`.
-    exact_sums: Vec<i128>,
-    numeric_sums: NumericRangeSums,
-}
-
-struct NumericRangeSums {
-    leaf_count: usize,
-    tree: Vec<f64>,
-}
-
-impl NumericRangeSums {
-    fn new(values: &[Value]) -> Self {
-        let leaf_count = values.len().next_power_of_two().max(1);
-        let mut tree = vec![0.0; leaf_count * 2];
-        for (index, value) in values.iter().enumerate() {
-            tree[leaf_count + index] = value.as_mysql_f64().unwrap_or(0.0);
-        }
-        for index in (1..leaf_count).rev() {
-            tree[index] = tree[index * 2] + tree[index * 2 + 1];
-        }
-        Self { leaf_count, tree }
-    }
-
-    fn sum(&self, mut start: usize, mut end: usize) -> f64 {
-        start += self.leaf_count;
-        end += self.leaf_count;
-        let mut left_sum = 0.0;
-        let mut right_sum = 0.0;
-        while start < end {
-            if start % 2 == 1 {
-                left_sum += self.tree[start];
-                start += 1;
-            }
-            if end % 2 == 1 {
-                end -= 1;
-                right_sum += self.tree[end];
-            }
-            start /= 2;
-            end /= 2;
-        }
-        left_sum + right_sum
-    }
-}
-
 fn window_aggregate_is_incremental(name: &str) -> bool {
     matches!(name, "sum" | "count" | "avg")
-}
-
-impl<'a> WindowAggregate<'a> {
-    fn new(
-        name: &'a str,
-        count_star: bool,
-        arg: Option<&'a Expr>,
-        rows: &[Vec<Value>],
-        schema: &Schema,
-        idxs: &[usize],
-    ) -> Result<Self> {
-        // A predicate's TRUE/FALSE is the integer 1/0, as in MySQL, so
-        // `SUM(status = 'paid') OVER ()` stays an exact integer sum.
-        let values = match arg {
-            Some(expr) => idxs
-                .iter()
-                .map(|&index| {
-                    predicate::eval_row(expr, schema, &rows[index]).map(|v| match v {
-                        Value::Bool(b) => Value::Int(i64::from(b)),
-                        other => other,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            None => vec![Value::Null; idxs.len()],
-        };
-        let mut non_null_count = Vec::with_capacity(values.len() + 1);
-        let mut numeric_count = Vec::with_capacity(values.len() + 1);
-        let mut non_integer_count = Vec::with_capacity(values.len() + 1);
-        let mut integer_sums: Vec<i128> = Vec::with_capacity(values.len() + 1);
-        // A DECIMAL window sum must stay exact: accumulating through f64 made
-        // SUM(p) OVER () over 10.05 + 20.10 + 0.15 - 5.25 answer
-        // 25.050000000000004 instead of 25.05.
-        let exact_scale = values.iter().try_fold(0u8, |widest, value| match value {
-            Value::Decimal(_, scale) => Some(widest.max(*scale)),
-            Value::Int(_) | Value::Null => Some(widest),
-            _ => None,
-        });
-        let mut exact_sums: Vec<i128> = Vec::with_capacity(values.len() + 1);
-        exact_sums.push(0);
-        non_null_count.push(0);
-        numeric_count.push(0);
-        non_integer_count.push(0);
-        integer_sums.push(0);
-        for value in &values {
-            non_null_count.push(
-                non_null_count.last().copied().unwrap_or_default() + usize::from(!value.is_null()),
-            );
-            numeric_count.push(
-                numeric_count.last().copied().unwrap_or_default()
-                    + usize::from(value.as_mysql_f64().is_some()),
-            );
-            non_integer_count.push(
-                non_integer_count.last().copied().unwrap_or_default()
-                    + usize::from(!matches!(value, Value::Int(_) | Value::Null)),
-            );
-            let integer = match value {
-                Value::Int(value) => i128::from(*value),
-                _ => 0,
-            };
-            if let Some(scale) = exact_scale {
-                let units = match value {
-                    Value::Decimal(units, s) => 10i128
-                        .checked_pow(u32::from(scale - *s))
-                        .and_then(|f| units.checked_mul(f)),
-                    Value::Int(i) => 10i128
-                        .checked_pow(u32::from(scale))
-                        .and_then(|f| i128::from(*i).checked_mul(f)),
-                    _ => Some(0),
-                };
-                let running = exact_sums.last().copied().unwrap_or_default();
-                exact_sums.push(
-                    units
-                        .and_then(|u| running.checked_add(u))
-                        .ok_or_else(|| Error::OutOfRange("window DECIMAL sum overflowed".into()))?,
-                );
-            }
-            integer_sums.push(
-                integer_sums
-                    .last()
-                    .copied()
-                    .unwrap_or_default()
-                    .checked_add(integer)
-                    .ok_or_else(|| Error::Query("window integer sum overflowed".into()))?,
-            );
-        }
-        let numeric_sums = NumericRangeSums::new(&values);
-        Ok(Self {
-            name,
-            count_star,
-            arg,
-            values,
-            non_null_count,
-            numeric_count,
-            non_integer_count,
-            integer_sums,
-            exact_scale,
-            exact_sums,
-            numeric_sums,
-        })
-    }
-
-    fn evaluate(
-        &self,
-        lo: usize,
-        hi: usize,
-        idxs: &[usize],
-        rows: &[Vec<Value>],
-        schema: &Schema,
-    ) -> Result<Value> {
-        if lo > hi || lo >= self.values.len() {
-            return Ok(if self.name == "count" {
-                Value::Int(0)
-            } else {
-                Value::Null
-            });
-        }
-        let end = hi.min(self.values.len() - 1) + 1;
-        let len = end - lo;
-        if self.count_star {
-            return Ok(Value::Int(len as i64));
-        }
-        if !window_aggregate_is_incremental(self.name) {
-            return window_agg(self.name, false, &idxs[lo..end], self.arg, rows, schema);
-        }
-        match self.name {
-            "count" => Ok(Value::Int(
-                (self.non_null_count[end] - self.non_null_count[lo]) as i64,
-            )),
-            "sum" | "avg" => {
-                let count = self.numeric_count[end] - self.numeric_count[lo];
-                if count == 0 {
-                    return Ok(Value::Null);
-                }
-                // Exact DECIMAL frame: keep it exact, and give AVG the
-                // division rule's scale, as the non-window aggregate does.
-                if let Some(scale) = self.exact_scale.filter(|s| *s > 0) {
-                    let units = self.exact_sums[end] - self.exact_sums[lo];
-                    return Ok(if self.name == "avg" {
-                        let scaled = 10i128
-                            .checked_pow(u32::from(elyra_core::DIV_SCALE_INCREMENT))
-                            .and_then(|f| units.checked_mul(f))
-                            .and_then(|n| elyra_core::div_round_half_away(n, count as i128))
-                            .ok_or_else(|| {
-                                Error::OutOfRange("window DECIMAL average overflowed".into())
-                            })?;
-                        Value::Decimal(
-                            scaled,
-                            scale.saturating_add(elyra_core::DIV_SCALE_INCREMENT),
-                        )
-                    } else {
-                        Value::Decimal(units, scale)
-                    });
-                }
-                if self.non_integer_count[end] != self.non_integer_count[lo] {
-                    let sum = self.numeric_sums.sum(lo, end);
-                    return Ok(if self.name == "avg" {
-                        Value::Float(sum / count as f64)
-                    } else {
-                        Value::Float(sum)
-                    });
-                }
-                let integer_sum = self.integer_sums[end] - self.integer_sums[lo];
-                if self.name == "avg" {
-                    // Exact, at scale `div_precision_increment`, as the
-                    // non-window AVG over integers: 5.0000, not 5.
-                    Ok(elyra_olap::exact_avg(integer_sum, 0, count as i64)
-                        .unwrap_or(Value::Float(integer_sum as f64 / count as f64)))
-                } else {
-                    // DECIMAL at scale 0, matching the non-window SUM: MySQL
-                    // widens an integer sum rather than risking the column's
-                    // range, so it never needs to fit in an i64.
-                    Ok(Value::Decimal(integer_sum, 0))
-                }
-            }
-            _ => unreachable!("incremental window aggregate helper and dispatcher diverged"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod window_incremental_tests {
-    use super::*;
-
-    fn fixture() -> (Schema, Vec<Vec<Value>>, Expr, Vec<usize>) {
-        let schema = Schema::new(vec![ColumnDef::new("v", ColumnType::Int, true)]);
-        let rows = vec![
-            vec![Value::Int(2)],
-            vec![Value::Null],
-            vec![Value::Int(5)],
-            vec![Value::Int(-1)],
-        ];
-        let expression = Expr::Identifier(Ident::new("v"));
-        (schema, rows, expression, vec![0, 1, 2, 3])
-    }
-
-    #[test]
-    fn prefix_aggregates_preserve_null_and_empty_frame_semantics() {
-        let (schema, rows, expression, idxs) = fixture();
-        let sum =
-            WindowAggregate::new("sum", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-        let count =
-            WindowAggregate::new("count", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-        let avg =
-            WindowAggregate::new("avg", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-
-        // DECIMAL at scale 0, not BIGINT: MySQL widens an integer SUM because
-        // the total can exceed the column's own range.
-        assert_eq!(
-            sum.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(4, 0)
-        );
-        assert_eq!(
-            count.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
-            Value::Int(2)
-        );
-        // Exact at scale 4, as MySQL's AVG over integers: 2.0000.
-        assert_eq!(
-            avg.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(20000, 4)
-        );
-        assert_eq!(
-            sum.evaluate(2, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Null
-        );
-        assert_eq!(
-            count.evaluate(2, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Int(0)
-        );
-    }
-
-    #[test]
-    fn integer_prefix_subtraction_is_exact_above_f64_precision() {
-        let schema = Schema::new(vec![ColumnDef::new("v", ColumnType::Int, false)]);
-        let rows = vec![vec![Value::Int(9_007_199_254_740_992)], vec![Value::Int(1)]];
-        let expression = Expr::Identifier(Ident::new("v"));
-        let idxs = vec![0, 1];
-        let sum =
-            WindowAggregate::new("sum", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-
-        // The point of the test is the exactness of the prefix subtraction past
-        // 2^53, where an f64 accumulator loses the 1. The result is now reported
-        // as DECIMAL, but it must still be exactly 1.
-        assert_eq!(
-            sum.evaluate(1, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(1, 0)
-        );
-        // And the whole frame still sums exactly, which is what an f64 could
-        // not do: 9007199254740992 + 1 is not representable there.
-        assert_eq!(
-            sum.evaluate(0, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(9_007_199_254_740_993, 0)
-        );
-    }
-
-    #[test]
-    fn floating_range_sum_avoids_prefix_cancellation() {
-        let schema = Schema::new(vec![ColumnDef::new("v", ColumnType::Float, false)]);
-        let rows = vec![
-            vec![Value::Float(9_007_199_254_740_992.0)],
-            vec![Value::Float(1.0)],
-        ];
-        let expression = Expr::Identifier(Ident::new("v"));
-        let idxs = vec![0, 1];
-        let sum =
-            WindowAggregate::new("sum", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-
-        assert_eq!(
-            sum.evaluate(1, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Float(1.0)
-        );
-    }
-}
-
-/// Aggregate `name` over the given member rows (evaluating `arg` per row).
-fn window_agg(
-    name: &str,
-    count_star: bool,
-    members: &[usize],
-    arg: Option<&Expr>,
-    rows: &[Vec<Value>],
-    schema: &Schema,
-) -> Result<Value> {
-    if count_star {
-        return Ok(Value::Int(members.len() as i64));
-    }
-    let vals: Vec<Value> = match arg {
-        Some(e) => members
-            .iter()
-            .map(|&i| predicate::eval_row(e, schema, &rows[i]))
-            .collect::<Result<_>>()?,
-        None => Vec::new(),
-    };
-    Ok(agg_over(name, &vals, members.len()))
-}
-
-fn agg_over(name: &str, vals: &[Value], count_star: usize) -> Value {
-    match name {
-        "count" => Value::Int(vals.iter().filter(|v| !v.is_null()).count() as i64),
-        "sum" | "avg" => {
-            let nums: Vec<f64> = vals.iter().filter_map(Value::as_mysql_f64).collect();
-            if nums.is_empty() {
-                return Value::Null;
-            }
-            let sum: f64 = nums.iter().sum();
-            if name == "avg" {
-                Value::Float(sum / nums.len() as f64)
-            } else if vals
-                .iter()
-                .all(|v| matches!(v, Value::Int(_) | Value::Null))
-            {
-                Value::Int(sum as i64)
-            } else {
-                Value::Float(sum)
-            }
-        }
-        "min" => vals
-            .iter()
-            .filter(|v| !v.is_null())
-            .min_by(|a, b| a.total_cmp(b))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "max" => vals
-            .iter()
-            .filter(|v| !v.is_null())
-            .max_by(|a, b| a.total_cmp(b))
-            .cloned()
-            .unwrap_or(Value::Null),
-        // NULLs included, as the aggregate keeps them; no rows is NULL.
-        "json_arrayagg" if !vals.is_empty() => Value::Json(
-            elyra_core::json::Json::Arr(
-                vals.iter()
-                    .map(elyra_core::json::Json::from_value)
-                    .collect(),
-            )
-            .to_json_string(),
-        ),
-        _ => {
-            let _ = count_star;
-            Value::Null
-        }
-    }
 }
 
 fn virtual_relation_name(name: &ObjectName) -> Option<String> {
@@ -24913,39 +23513,34 @@ fn aggregate_function(name: &str) -> bool {
     )
 }
 
-fn window_function(name: &str) -> bool {
+/// The functions that are nothing without `OVER`: a syntax error in MySQL.
+fn window_only_function(name: &str) -> bool {
     matches!(
         name,
         "row_number"
             | "rank"
             | "dense_rank"
+            | "percent_rank"
+            | "cume_dist"
+            | "ntile"
             | "lag"
             | "lead"
-            | "sum"
-            | "count"
-            | "avg"
-            | "min"
-            | "max"
-            | "ntile"
             | "first_value"
             | "last_value"
             | "nth_value"
-            | "json_arrayagg"
     )
 }
 
 fn validate_window_function_arity(name: &str, arity: usize) -> Result<()> {
     let valid = match name {
-        "row_number" | "rank" | "dense_rank" => arity == 0,
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => arity == 0,
         "lag" | "lead" => (1..=3).contains(&arity),
+        "nth_value" | "json_objectagg" => arity == 2,
         "sum" | "count" | "avg" | "min" | "max" | "ntile" | "first_value" | "last_value"
-        | "json_arrayagg" => arity == 1,
-        "nth_value" => arity == 2,
-        _ => {
-            return Err(Error::Unsupported(format!(
-                "unknown window function: {name}"
-            )))
-        }
+        | "json_arrayagg" | "bit_and" | "bit_or" | "bit_xor" | "std" | "stddev" | "stddev_pop"
+        | "stddev_samp" | "variance" | "var_pop" | "var_samp" => arity == 1,
+        // `UPPER(s) OVER ()`: no OVER in MySQL's grammar.
+        _ => return Err(Error::Parse(format!("near 'OVER': {name} takes no window"))),
     };
     if valid {
         Ok(())
@@ -25009,17 +23604,13 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
 
     if function.over.is_some() {
         if !context.windows {
-            return Err(Error::Query(format!(
-                "window function {name} is not allowed in {}",
-                context.clause
-            )));
+            return Err(crate::windowspec::misplaced(&name));
         }
-        if !window_function(&name) {
-            return Err(Error::Unsupported(format!(
-                "unknown window function: {name}"
-            )));
-        }
+        crate::windowspec::check_call(function)?;
         return validate_window_function_arity(&name, arity);
+    }
+    if window_only_function(&name) {
+        return Err(Error::Parse(format!("near '{function}': no OVER clause")));
     }
     if aggregate_function(&name) {
         if !context.aggregates {
@@ -25077,7 +23668,7 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         }
         return predicate::validate_scalar_function_arity(&name, arity);
     }
-    Err(Error::Unsupported(format!("unknown function: {name}")))
+    Err(crate::unknownfn::error(&function.name))
 }
 
 struct FunctionValidator<'a> {
@@ -25145,9 +23736,7 @@ impl sqlparser::ast::Visitor for FunctionValidator<'_> {
             return std::ops::ControlFlow::Break(());
         }
         if window && (self.aggregate_depth != 0 || self.window_depth != 0) {
-            self.error = Some(Error::Query(
-                "aggregate and window functions cannot be nested".into(),
-            ));
+            self.error = Some(crate::windowspec::misplaced(&name));
             return std::ops::ControlFlow::Break(());
         }
         let checked = if aggregate && !context.aggregates && (self.outer_aggregate)(expression) {
@@ -25390,6 +23979,31 @@ async fn static_select_schema(
         source = combined_join_schema(&source, &schema);
     }
 
+    // A window reads the FROM's columns, not the select list's names, and one
+    // of the `WINDOW` clause is read whether used or not.
+    let mut windows: Vec<(&Expr, &'static str)> = Vec::new();
+    for sqlparser::ast::NamedWindowDefinition(_, window) in &select.named_window {
+        if let sqlparser::ast::NamedWindowExpr::WindowSpec(spec) = window {
+            windows.extend(spec.partition_by.iter().map(|e| (e, "window partition by")));
+            windows.extend(spec.order_by.iter().map(|o| (&o.expr, "window order by")));
+        }
+    }
+    for (expression, clause) in windows {
+        Box::pin(validate_expression_columns(
+            db,
+            expression,
+            &source,
+            outer,
+            ctes,
+            AGGREGATE_FUNCTIONS,
+        ))
+        .await
+        .map_err(|error| match error {
+            Error::UnknownColumn(name) => Error::UnknownColumn(format!("'{name}' in '{clause}'")),
+            error => ambiguous_in(clause)(error),
+        })?;
+    }
+
     // The select list first, then WHERE, as MySQL reads them: a name two
     // relations have is 1052 for the first clause that has it.
     for item in &select.projection {
@@ -25495,13 +24109,21 @@ async fn static_select_schema(
 }
 
 /// A name two columns in scope have, read in `clause`: MySQL's 1052, which
-/// says where. The resolver reports it as a query error without the clause.
+/// says where, as does its 1054 for a name none has. The resolver reports
+/// them without the clause.
 fn ambiguous_in(clause: &'static str) -> impl Fn(Error) -> Error {
     move |error| match &error {
         Error::Query(message) => match message.strip_prefix("ambiguous column: ") {
             Some(name) => Error::AmbiguousColumnIn(name.to_string(), clause),
             None => error,
         },
+        Error::UnknownColumn(name) => Error::UnknownColumnIn(name.clone(), clause),
+        Error::Catalog(CatalogError::UnknownColumn, message) => {
+            match message.strip_prefix("unknown column: ") {
+                Some(name) => Error::UnknownColumnIn(name.to_string(), clause),
+                None => error,
+            }
+        }
         _ => error,
     }
 }
@@ -25877,8 +24499,389 @@ async fn stored_tables_only(
 }
 
 pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Result<()> {
-    let normalized = qualifiers_normalized(query, &db.database())?;
-    static_query_schema(db, &normalized, None).await.map(|_| ())
+    let normalized = qualifiers_normalized(query, &db.database()).map_err(|error| {
+        let Error::Catalog(CatalogError::UnknownColumn, message) = &error else {
+            return error;
+        };
+        match message
+            .strip_prefix("unknown column: ")
+            .and_then(|name| Some((name, clause_naming(query, name)?)))
+        {
+            Some((name, clause)) => Error::UnknownColumnIn(name.to_string(), clause),
+            None => error,
+        }
+    })?;
+    match static_query_schema(db, &normalized, None).await {
+        Ok(_) => Ok(()),
+        // `t.nope`, as the query wrote it, not with the database it is read in.
+        Err(Error::UnknownColumnIn(name, clause)) => {
+            let prefix = format!("{}.", db.database());
+            let name = match name.strip_prefix(&prefix) {
+                Some(short) if short.contains('.') && !names_database(query, &prefix) => {
+                    short.to_string()
+                }
+                _ => name,
+            };
+            Err(Error::UnknownColumnIn(name, clause))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The clause of the innermost query in `query` that names the qualified
+/// column `name`, as MySQL's 1054 calls it.
+fn clause_naming(query: &SqlQuery, name: &str) -> Option<&'static str> {
+    use sqlparser::ast::{GroupByExpr, Visit, Visitor};
+    fn names<T: Visit>(node: &T, name: &str) -> bool {
+        sqlparser::ast::visit_expressions(node, |e| match e {
+            Expr::CompoundIdentifier(parts) if predicate::dotted(parts) == name => {
+                std::ops::ControlFlow::Break(())
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        })
+        .is_break()
+    }
+    fn in_body(body: &SetExpr, name: &str) -> Option<&'static str> {
+        match body {
+            SetExpr::Select(select) => {
+                if names(&select.projection, name) {
+                    Some("field list")
+                } else if names(&select.from, name) {
+                    Some("on clause")
+                } else if names(&select.selection, name) {
+                    Some("where clause")
+                } else if matches!(&select.group_by, GroupByExpr::Expressions(by, _) if names(by, name))
+                {
+                    Some("group statement")
+                } else if names(&select.having, name) {
+                    Some("having clause")
+                } else {
+                    None
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                in_body(left, name).or_else(|| in_body(right, name))
+            }
+            _ => None,
+        }
+    }
+    struct Find<'a>(&'a str);
+    impl Visitor for Find<'_> {
+        type Break = &'static str;
+        fn post_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<&'static str> {
+            let clause = in_body(&query.body, self.0)
+                .or_else(|| names(&query.order_by, self.0).then_some("order clause"));
+            match clause {
+                Some(clause) => ControlFlow::Break(clause),
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+    match query.visit(&mut Find(name)) {
+        ControlFlow::Break(clause) => Some(clause),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
+/// Whether `query` writes a column with its database, `prefix`.
+fn names_database(query: &SqlQuery, prefix: &str) -> bool {
+    sqlparser::ast::visit_expressions(query, |e| match e {
+        Expr::CompoundIdentifier(parts)
+            if parts.len() == 3
+                && prefix
+                    .strip_suffix('.')
+                    .is_some_and(|name| parts[0].value.eq_ignore_ascii_case(name)) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The names `stmt` uses -- tables, columns, functions -- without running it:
+/// what MySQL checks when it prepares a statement. The errors are those the
+/// statement's execution gives. A part this does not read passes.
+///
+/// `order_by` is an UPDATE's, which the parser does not keep in it.
+pub(crate) async fn check_statement_names(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+    order_by: &[OrderByExpr],
+) -> Result<()> {
+    use sqlparser::ast::Statement;
+    match stmt {
+        Statement::Query(q) => check_query_names(db, q).await,
+        Statement::CreateView { query: q, .. } => {
+            let mut q = q.clone();
+            crate::sessfn::call_current_user(&mut *q);
+            check_query_names(db, &q).await
+        }
+        Statement::CreateTable(create) => {
+            if let Some(like) = &create.like {
+                let like = stored_table_ident(db, like)?;
+                return catalog::load(db, &like).await.map(|_| ());
+            }
+            match &create.query {
+                Some(q) => check_query_names(db, q).await,
+                None => Ok(()),
+            }
+        }
+        Statement::Explain { statement, .. } => {
+            Box::pin(check_statement_names(db, statement, order_by)).await
+        }
+        Statement::Insert(insert) => check_insert_names(db, insert).await,
+        Statement::Update {
+            table,
+            assignments,
+            from: None,
+            selection,
+            ..
+        } => {
+            let none = std::collections::HashMap::new();
+            let schema = target_schema(db, std::slice::from_ref(table)).await?;
+            for assignment in assignments {
+                check_assignment(db, assignment, &schema, &schema).await?;
+            }
+            if let Some(selection) = selection {
+                validate_expression_columns(db, selection, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("where clause"))?;
+            }
+            for order in order_by {
+                validate_expression_columns(db, &order.expr, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("order clause"))?;
+            }
+            Ok(())
+        }
+        Statement::Delete(delete) => {
+            let none = std::collections::HashMap::new();
+            let (sqlparser::ast::FromTable::WithFromKeyword(from)
+            | sqlparser::ast::FromTable::WithoutKeyword(from)) = &delete.from;
+            // `DELETE FROM a USING a JOIN b`: the tables read are `USING`'s.
+            let read = delete.using.as_ref().unwrap_or(from);
+            let schema = target_schema(db, read).await?;
+            let relations: Option<Vec<ObjectName>> = read
+                .iter()
+                .flat_map(|t| {
+                    std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))
+                })
+                .map(|factor| factor_qualifier_object(db, factor))
+                .collect();
+            let parts = |name: &ObjectName| -> Vec<String> {
+                name.0.iter().map(|part| part.value.clone()).collect()
+            };
+            if let Some(relations) = relations {
+                for table in &delete.tables {
+                    let table = parts(table);
+                    if !relations
+                        .iter()
+                        .any(|relation| qualifier_component_suffix(&parts(relation), &table))
+                    {
+                        return Err(no_delete_target(&table));
+                    }
+                }
+            }
+            if let Some(selection) = &delete.selection {
+                validate_expression_columns(db, selection, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("where clause"))?;
+            }
+            for order in &delete.order_by {
+                validate_expression_columns(db, &order.expr, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("order clause"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn check_query_names(db: &Session, query: &SqlQuery) -> Result<()> {
+    // `ai_embed('text')` is the vector by the time names are checked.
+    let embeds = sqlparser::ast::visit_expressions(query, |e| match e {
+        Expr::Function(f) if function_name(f) == "ai_embed" => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break();
+    if embeds {
+        return Ok(());
+    }
+    Box::pin(validate_query_columns(db, query)).await
+}
+
+/// `DELETE zz FROM t JOIN u ...`, where `zz` is neither.
+fn no_delete_target(table: &[String]) -> Error {
+    Error::Raised(
+        1109,
+        format!("Unknown table '{}' in MULTI DELETE", table.join(".")),
+    )
+}
+
+/// The columns of the tables an UPDATE or DELETE names, by their aliases.
+async fn target_schema(db: &Session, tables: &[TableWithJoins]) -> Result<Schema> {
+    let none = std::collections::HashMap::new();
+    let mut schema = Schema::new(Vec::new());
+    for table in tables {
+        let joined = Box::pin(static_table_with_joins_schema(db, table, None, &none)).await?;
+        schema = combined_join_schema(&schema, &joined);
+    }
+    Ok(schema)
+}
+
+/// `column = value` of an UPDATE or an upsert: a column of `targets`, and a
+/// value over `source`.
+async fn check_assignment(
+    db: &Session,
+    assignment: &sqlparser::ast::Assignment,
+    targets: &Schema,
+    source: &Schema,
+) -> Result<()> {
+    let sqlparser::ast::AssignmentTarget::ColumnName(name) = &assignment.target else {
+        return Ok(());
+    };
+    let target = match name.0.as_slice() {
+        [column] => Expr::Identifier(column.clone()),
+        parts => Expr::CompoundIdentifier(parts.to_vec()),
+    };
+    let none = std::collections::HashMap::new();
+    for (expression, schema) in [(&target, targets), (&assignment.value, source)] {
+        // `SET c = DEFAULT`.
+        if std::ptr::eq(expression, &assignment.value) && is_default_keyword(expression) {
+            continue;
+        }
+        Box::pin(validate_expression_columns(
+            db,
+            expression,
+            schema,
+            None,
+            &none,
+            ROW_FUNCTIONS,
+        ))
+        .await
+        .map_err(ambiguous_in("field list"))?;
+    }
+    Ok(())
+}
+
+/// The names of an INSERT or REPLACE: its table, its column list, how many
+/// values each row has, and what they and an `ON DUPLICATE KEY UPDATE` read.
+async fn check_insert_names(db: &Session, insert: &sqlparser::ast::Insert) -> Result<()> {
+    let table = stored_table_ident(db, &insert.table_name)?;
+    if catalog::load_view(db, &table).await?.is_some() {
+        return Ok(());
+    }
+    let def = catalog::load(db, &table).await?;
+    // The table's columns, as `t.c` and `c` name them.
+    let relation = vec![insert
+        .table_name
+        .0
+        .last()
+        .map_or_else(String::new, |name| name.value.clone())];
+    let mut schema = def.schema.clone();
+    for column in &mut schema.columns {
+        column.name = format!("{}.{}", relation[0], column.name);
+        column.qualifier = relation.clone();
+    }
+    for column in &insert.columns {
+        if !def
+            .schema
+            .columns
+            .iter()
+            .any(|c| predicate::identifier_eq(&c.name, &column.value))
+        {
+            return Err(Error::UnknownColumnIn(column.value.clone(), "field list"));
+        }
+    }
+    let width = if insert.columns.is_empty() {
+        schema.columns.len()
+    } else {
+        insert.columns.len()
+    };
+    let count = |given: usize, row: usize| {
+        if given == width {
+            return Ok(());
+        }
+        Err(Error::Raised(
+            1136,
+            format!("Column count doesn't match value count at row {row}"),
+        ))
+    };
+    let none = std::collections::HashMap::new();
+    let mut from_values = false;
+    if let Some(source) = insert.source.as_deref() {
+        match source.body.as_ref() {
+            SetExpr::Values(values) => {
+                from_values = true;
+                for (row, values) in values.rows.iter().enumerate() {
+                    // `VALUES ()` is every column's default.
+                    if !(values.is_empty() && insert.columns.is_empty()) {
+                        count(values.len(), row + 1)?;
+                    }
+                }
+                for value in values.rows.iter().flatten() {
+                    // Literals and parameters, nearly always.
+                    if matches!(value, Expr::Value(_)) || is_default_keyword(value) {
+                        continue;
+                    }
+                    Box::pin(validate_expression_columns(
+                        db,
+                        value,
+                        &schema,
+                        None,
+                        &none,
+                        ROW_FUNCTIONS,
+                    ))
+                    .await
+                    .map_err(ambiguous_in("field list"))?;
+                }
+            }
+            _ => {
+                let normalized = qualifiers_normalized(source, &db.database())?;
+                let selected = static_query_schema(db, &normalized, None).await?;
+                count(selected.columns.len(), 1)?;
+            }
+        }
+    }
+    // Over a query or a row alias, an update reads more than the table: only
+    // the columns it sets are checked.
+    if let Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(assignments)) = &insert.on {
+        let plain = from_values && insert.insert_alias.is_none();
+        for assignment in assignments {
+            let mut assignment = assignment.clone();
+            if plain {
+                // `VALUES(c)` is the value for `c`.
+                let _ = sqlparser::ast::visit_expressions_mut(&mut assignment.value, |e| {
+                    let column = match &*e {
+                        Expr::Function(f) if function_name(f) == "values" => {
+                            predicate::function_arg_exprs(f)
+                                .ok()
+                                .filter(|args| args.len() == 1)
+                                .map(|args| args[0].clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(column) = column {
+                        *e = column;
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
+            if !plain {
+                assignment.value = Expr::Value(sqlparser::ast::Value::Null);
+            }
+            check_assignment(db, &assignment, &schema, &schema).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The bare word `DEFAULT`, which the parser reads as a name.
+fn is_default_keyword(e: &Expr) -> bool {
+    matches!(e, Expr::Identifier(name)
+        if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("default"))
 }
 
 /// Give the columns of a view's query the names of the view's column list:
@@ -25972,11 +24975,12 @@ pub async fn create_view(
             format!("view already exists: {name}"),
         ));
     }
-    validated_query_relations(db, query, Some(&name)).await?;
-    validate_query_columns(db, query).await?;
+    let mut q = query.clone();
+    crate::sessfn::keeping_column_names(&mut q, crate::sessfn::call_current_user);
+    validated_query_relations(db, &q, Some(&name)).await?;
+    validate_query_columns(db, &q).await?;
 
     // Apply an explicit column list by aliasing the projection.
-    let mut q = query.clone();
     if !columns.is_empty() {
         name_view_columns(db, &mut q, columns).await?;
     }
@@ -26133,6 +25137,8 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
             let security = view_security(db, &table).await?;
             let definer = if security.invoker {
                 db.definer().map(str::to_string)
+            } else if crate::contains_ci(&sql, "current_user") {
+                Some(crate::users::matched_definer(db, security.definer).await?)
             } else {
                 Some(security.definer)
             };
@@ -26585,12 +25591,33 @@ fn split_recursive(body: &SqlQuery, cname: &str) -> Result<(bool, SqlQuery, SqlQ
     };
     let left_rec = setexpr_refs_table(left, cname);
     let right_rec = setexpr_refs_table(right, cname);
+    if (left_rec && body_has_window(left)) || (right_rec && body_has_window(right)) {
+        return Err(Error::Raised(
+            3575,
+            format!(
+                "Recursive Common Table Expression '{cname}' can contain neither aggregation nor \
+                 window functions in recursive query block"
+            ),
+        ));
+    }
     match (left_rec, right_rec) {
         (false, true) => Ok((distinct, wrap(left), wrap(right))),
         (true, false) => Ok((distinct, wrap(right), wrap(left))),
         _ => Err(Error::Unsupported(
             "recursive CTE must have exactly one self-referencing branch".into(),
         )),
+    }
+}
+
+/// Whether a SELECT of `body`, other than a parenthesized one, computes a
+/// window function.
+fn body_has_window(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => projection_has_window(&select.projection),
+        SetExpr::SetOperation { left, right, .. } => {
+            body_has_window(left) || body_has_window(right)
+        }
+        _ => false,
     }
 }
 
@@ -27485,13 +26512,18 @@ async fn correlated_select(
                     };
                     index.ok().map(|i| def.schema.columns[i].clone())
                 };
-                cols.push(per_row_column(
+                let source = column_of(expr);
+                let mut column = per_row_column(
                     name,
                     expr,
-                    column_of(expr).as_ref(),
+                    source.as_ref(),
                     out_rows.iter().filter_map(|r| r.get(ci)),
                     &column_of,
-                ));
+                );
+                if source.is_none() {
+                    crate::hybrid::settle(&mut column, expr, &column_of, &mut out_rows, ci);
+                }
+                cols.push(column);
             }
         }
     }

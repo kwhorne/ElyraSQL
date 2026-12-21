@@ -7,7 +7,7 @@
 //! `ai_embed` pre-pass -- keeps evaluation stateless and works wherever the
 //! function appears (projection, `WHERE`, `VALUES`, `SET`, `ORDER BY`).
 
-use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue};
+use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue, VisitMut};
 
 /// Who a connection is: what `USER()`, `CURRENT_USER()` and `CONNECTION_ID()`
 /// answer. Set by the server once the client has authenticated.
@@ -88,18 +88,17 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     definer: Option<&str>,
     current_role: &str,
 ) {
-    use std::ops::ControlFlow;
     let user = id.client();
     let account = id.account();
     let current = definer.unwrap_or(&account);
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let replace = |e: &mut Expr| {
         // `CURRENT_USER` without parentheses is the same function in MySQL
         // (a reserved word, never a column); the parser reads it as a name.
         if let Expr::Identifier(ident) = e {
             if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_user") {
                 *e = str_lit(current);
             }
-            return ControlFlow::<()>::Continue(());
+            return;
         }
         if let Some(name) = niladic_name(e) {
             let lit = match name.as_str() {
@@ -118,7 +117,35 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
                 *e = lit;
             }
         }
-        ControlFlow::<()>::Continue(())
+    };
+    let _ = node.visit(&mut Rewrite(replace));
+}
+
+/// Write `CURRENT_USER` without parentheses in a view's query as the call it
+/// is, for the view to resolve when it is read: left as the parser reads it,
+/// a name, `CREATE VIEW v AS SELECT CURRENT_USER` was 1054.
+pub fn call_current_user<V: sqlparser::ast::VisitMut>(node: &mut V) {
+    use sqlparser::ast::{Function, FunctionArgumentList, FunctionArguments, ObjectName};
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if let Expr::Identifier(ident) = e {
+            if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_user") {
+                *e = Expr::Function(Function {
+                    name: ObjectName(vec![ident.clone()]),
+                    uses_odbc_syntax: false,
+                    parameters: FunctionArguments::None,
+                    args: FunctionArguments::List(FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args: Vec::new(),
+                        clauses: Vec::new(),
+                    }),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: Vec::new(),
+                });
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
     });
 }
 
@@ -296,10 +323,25 @@ pub fn rewrite(
             | Statement::Update { .. }
             | Statement::Delete(_)
     ) {
-        let _ = sqlparser::ast::visit_expressions_mut(stmt, |e| {
-            ctx.node(e);
-            std::ops::ControlFlow::<()>::Continue(())
-        });
+        let _ = stmt.visit(&mut Rewrite(|e: &mut Expr| ctx.node(e)));
+    }
+}
+
+/// A rewrite of each expression, its arguments first; but `COLLATION(x)` and
+/// its kin before their argument, which they describe as it is written.
+struct Rewrite<F>(F);
+
+impl<F: FnMut(&mut Expr)> sqlparser::ast::VisitorMut for Rewrite<F> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> std::ops::ControlFlow<()> {
+        crate::collationfn::resolve(e);
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> std::ops::ControlFlow<()> {
+        (self.0)(e);
+        std::ops::ControlFlow::Continue(())
     }
 }
 
@@ -386,10 +428,17 @@ impl Ctx<'_> {
                 &f.args,
                 sqlparser::ast::FunctionArguments::List(l) if l.args.is_empty()
             );
-        if !empty {
+        let name = f.name.0.last()?.value.to_ascii_lowercase();
+        // `NOW(6)` is as frozen as `NOW()`; it was read anew on every row, and
+        // in UTC whatever `time_zone` said. A precision past 6 is left for the
+        // evaluator to refuse.
+        let digits = if empty { Some(0) } else { clock_precision(f) };
+        if !empty && !(digits.is_some() && takes_precision(&name)) {
             return None;
         }
-        let name = f.name.0.last()?.value.to_ascii_lowercase();
+        let digits = digits.unwrap_or(0);
+        let precision = (digits > 0).then_some(u64::from(digits));
+        let cut = |micros| crate::predicate::cut_fraction(micros, digits);
         let value = match name.as_str() {
             "last_insert_id" => {
                 Expr::Value(SqlValue::Number(self.last_insert_id.to_string(), false))
@@ -407,12 +456,12 @@ impl Ctx<'_> {
             // deliberately absent: MySQL leaves it live, so it falls through to
             // the evaluator.
             "now" | "current_timestamp" | "localtime" | "localtimestamp" => frozen_temporal(
-                elyra_core::datetime::format_datetime(self.local_micros()),
-                datetime_type(),
+                elyra_core::datetime::format_datetime_digits(cut(self.local_micros()), digits),
+                sqlparser::ast::DataType::Datetime(precision),
             ),
             "utc_timestamp" => frozen_temporal(
-                elyra_core::datetime::format_datetime(self.now_micros),
-                datetime_type(),
+                elyra_core::datetime::format_datetime_digits(cut(self.now_micros), digits),
+                sqlparser::ast::DataType::Datetime(precision),
             ),
             "curdate" | "current_date" => {
                 let days = self.local_micros().div_euclid(86_400_000_000) as i32;
@@ -431,15 +480,15 @@ impl Ctx<'_> {
             "curtime" | "current_time" => {
                 let tod = self.local_micros().rem_euclid(86_400_000_000);
                 frozen_temporal(
-                    elyra_core::datetime::format_time(tod),
-                    sqlparser::ast::DataType::Time(None, sqlparser::ast::TimezoneInfo::None),
+                    elyra_core::datetime::format_time_digits(cut(tod), digits),
+                    sqlparser::ast::DataType::Time(precision, sqlparser::ast::TimezoneInfo::None),
                 )
             }
             "utc_time" => {
                 let tod = self.now_micros.rem_euclid(86_400_000_000);
                 frozen_temporal(
-                    elyra_core::datetime::format_time(tod),
-                    sqlparser::ast::DataType::Time(None, sqlparser::ast::TimezoneInfo::None),
+                    elyra_core::datetime::format_time_digits(cut(tod), digits),
+                    sqlparser::ast::DataType::Time(precision, sqlparser::ast::TimezoneInfo::None),
                 )
             }
             // UNIX_TIMESTAMP() with no argument is the frozen epoch seconds --
@@ -528,8 +577,27 @@ fn render_offset(minutes: i32) -> String {
 }
 
 /// `DATETIME` target type for a frozen NOW() literal.
-fn datetime_type() -> sqlparser::ast::DataType {
-    sqlparser::ast::DataType::Datetime(None)
+/// The now-family functions that take a number of fractional digits.
+fn takes_precision(name: &str) -> bool {
+    matches!(
+        name,
+        "now"
+            | "current_timestamp"
+            | "localtime"
+            | "localtimestamp"
+            | "utc_timestamp"
+            | "curtime"
+            | "current_time"
+            | "utc_time"
+    )
+}
+
+/// The `n` of `NOW(n)`, 0 to 6; `None` for anything else.
+fn clock_precision(f: &sqlparser::ast::Function) -> Option<u8> {
+    match fn_call_args(f)?.as_slice() {
+        [Expr::Value(SqlValue::Number(n, _))] => n.parse().ok().filter(|n| *n <= 6),
+        _ => None,
+    }
 }
 
 /// Wrap a rendered temporal string in `CAST(... AS <type>)`, so the evaluator

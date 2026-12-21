@@ -1040,6 +1040,7 @@ pub fn cache_tag() -> CacheTag {
 
 const FEATURE_MATVIEWS: u8 = 0;
 const FEATURE_COLGRANTS: u8 = 1;
+const FEATURE_TRIGGERS: u8 = 2;
 
 #[allow(clippy::type_complexity)]
 fn feature_cache() -> &'static std::sync::RwLock<std::collections::HashMap<(u64, u8), (u64, bool)>>
@@ -1081,6 +1082,11 @@ async fn feature_exists(sess: &Session, feature: u8, prefix: &[u8]) -> bool {
 /// Whether any materialized view exists.
 pub async fn matviews_exist(sess: &Session) -> bool {
     feature_exists(sess, FEATURE_MATVIEWS, b"matview::").await
+}
+
+/// Whether any trigger exists.
+pub async fn triggers_exist(sess: &Session) -> bool {
+    feature_exists(sess, FEATURE_TRIGGERS, b"sys::trigger::").await
 }
 
 /// Whether any per-column grant exists.
