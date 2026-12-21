@@ -10015,7 +10015,11 @@ mod deep_statement_small_stack_tests {
                 let mut allowed = 0;
                 for depth in 1usize..=2000 {
                     let sql = format!("SELECT 1{}", "+1".repeat(depth));
-                    if engine.execute(&sql, Privilege::Admin, &session).await.is_err() {
+                    if engine
+                        .execute(&sql, Privilege::Admin, &session)
+                        .await
+                        .is_err()
+                    {
                         return (allowed, Some(depth));
                     }
                     allowed = depth;
@@ -10024,7 +10028,10 @@ mod deep_statement_small_stack_tests {
             })
         });
         assert!(allowed >= 1, "depth 1 should run");
-        assert!(refused.is_some(), "a 1 MiB stack refuses some depth up to 2000");
+        assert!(
+            refused.is_some(),
+            "a 1 MiB stack refuses some depth up to 2000"
+        );
     }
 
     /// The refusal is the guard's clean error, not a panic, and names the cause.
