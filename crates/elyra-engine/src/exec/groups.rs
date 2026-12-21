@@ -1095,6 +1095,27 @@ pub(super) async fn over_groups(
                     found.set(true);
                 }
             }
+            // `HAVING t.name` of a column `GROUP BY` names that is not an
+            // item of the select list as written (`SELECT COUNT(*) ... GROUP
+            // BY t.c HAVING t.c > 1`).
+            if let Expr::CompoundIdentifier(parts) = candidate {
+                let same = |item: &&Expr| match item {
+                    Expr::CompoundIdentifier(item) => {
+                        item.len() == parts.len()
+                            && item
+                                .iter()
+                                .zip(parts)
+                                .all(|(a, b)| predicate::identifier_eq(&a.value, &b.value))
+                    }
+                    _ => false,
+                };
+                let grouped = parts
+                    .last()
+                    .is_some_and(|last| group_column_named(&last.value));
+                if grouped && !items.iter().any(same) {
+                    found.set(true);
+                }
+            }
             if is_subquery_node(candidate) || is_group_aggregate(candidate) {
                 return Some(candidate.clone());
             }

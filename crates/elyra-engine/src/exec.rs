@@ -4396,22 +4396,26 @@ async fn information_schema(
                     break;
                 }
                 for (k, v) in &batch {
-                    let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
+                    let id = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
+                    let name = elyra_core::users::id_name(&id).to_string();
                     let tier = elyra_core::users::decode_user(v)
                         .map(|u| u.privilege)
                         .unwrap_or(elyra_core::Privilege::Read);
                     let y = |on: bool| Value::Text(if on { "Y" } else { "N" }.into());
                     let write = tier >= elyra_core::Privilege::Write;
                     let admin = tier >= elyra_core::Privilege::Admin;
-                    // A role has its own host and, as in MySQL, is a locked
-                    // account; a user is host-independent: `%`.
-                    let role_host = db
-                        .get(elyra_core::users::role_flag_key(&name))
+                    // Each account with its host; a role is, as in MySQL, a
+                    // locked account, and so is one with `ACCOUNT LOCK`.
+                    let locked = db
+                        .get(elyra_core::users::role_flag_key(&id))
                         .await?
-                        .map(|v| elyra_core::users::decode_role_host(&v));
-                    let locked = role_host.is_some();
+                        .is_some()
+                        || db
+                            .get(elyra_core::users::account_lock_key(&id))
+                            .await?
+                            .is_some();
                     rows.push(vec![
-                        Value::Text(role_host.unwrap_or_else(|| "%".into())),
+                        Value::Text(crate::users::stored_host(db, &id).await?),
                         Value::Text(name),
                         y(true),
                         y(write),
@@ -4465,10 +4469,12 @@ async fn information_schema(
                     {
                         continue;
                     }
-                    let user_host = db
-                        .get(elyra_core::users::role_flag_key(user))
-                        .await?
-                        .map_or_else(|| "%".into(), |v| elyra_core::users::decode_role_host(&v));
+                    let user_host = crate::users::stored_host(db, user).await?;
+                    // Shown by name: `user` and `role` are ids.
+                    let (user, role) = (
+                        elyra_core::users::id_name(user),
+                        elyra_core::users::id_name(role),
+                    );
                     rows.push(if edges {
                         vec![
                             Value::Text(role_host),
@@ -4491,6 +4497,15 @@ async fn information_schema(
                     break;
                 }
             }
+            // In the order of MySQL's primary key, its columns in order.
+            rows.sort_by(|a, b| {
+                let text = |row: &[Value]| -> Vec<String> {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_default())
+                        .collect()
+                };
+                text(a).cmp(&text(b))
+            });
             Ok((schema, rows))
         }
         "engines" => {
@@ -4678,7 +4693,8 @@ async fn run_virtual_select(
         )?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -9954,7 +9970,7 @@ async fn execute_rollup(
     // is selected, `GROUPING(region)` -- is carried as a hidden projection column
     // that every level computes (and rewrites) like any other, then dropped.
     let (mut order_exprs, unmatched) =
-        order_by_output_position(order_exprs, &base_select.projection);
+        order_by_output_position(order_exprs, &base_select.projection, None);
     let mut hidden_items: Vec<SelectItem> = Vec::new();
     for i in unmatched {
         let name = format!("__rollup_order_{}", hidden_items.len());
@@ -10040,6 +10056,23 @@ async fn execute_rollup(
             //    reads NULL on the subtotal row exactly as MySQL's does;
             //  * `GROUPING(...)` becomes the integer its bits spell at this level.
             let dropped: Vec<String> = group_texts[k..].to_vec();
+            // A rolled-away column item keeps its name, for `HAVING` to read
+            // it by (`SELECT t.a ... GROUP BY t.a WITH ROLLUP HAVING a = 1`).
+            for item in &mut s.projection {
+                if let SelectItem::UnnamedExpr(e) = item {
+                    let name = match e {
+                        Expr::Identifier(ident) => Some(ident.clone()),
+                        Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+                        _ => None,
+                    };
+                    if let Some(name) = name.filter(|_| dropped.contains(&e.to_string())) {
+                        *item = SelectItem::ExprWithAlias {
+                            alias: name,
+                            expr: e.clone(),
+                        };
+                    }
+                }
+            }
             for alias_group in alias_groups[k..].iter().flatten() {
                 for item in &mut s.projection {
                     if let SelectItem::ExprWithAlias { expr, alias } = item {
@@ -11055,7 +11088,8 @@ async fn select_inner(
         // `proj` is the projection plus the hidden HAVING/ORDER BY columns, so
         // every ORDER BY expression is either positional here or genuinely
         // unresolvable; the by-name fallback in `order_output_rows` reports it.
-        let (order_positions, _) = order_by_output_position(&order_exprs, proj);
+        let (order_positions, _) =
+            order_by_output_position(&order_exprs, proj, Some(schema.columns.len()));
         order_output_rows(&mut out_rows, &schema, &order_positions)?;
         truncate_hidden_columns(&mut schema, &mut out_rows, hidden);
         apply_offset_limit(&mut out_rows, offset, limit);
@@ -11704,7 +11738,8 @@ fn finish_materialized_select(
             aggregate::run(&schema, &projection, group_by, rows, group_concat_max_len)?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -12658,10 +12693,19 @@ async fn streaming_join_aggregate(
     // The grouped output holds only the projection; an ORDER BY key outside it
     // (`ORDER BY x.id` beside a projected `y.id`) needs join_select's hidden
     // columns.
-    let (order_positions, unmatched) = order_by_output_position(order_exprs, &select.projection);
+    let (order_positions, unmatched) =
+        order_by_output_position(order_exprs, &select.projection, None);
     if !unmatched.is_empty() {
         return Ok(None);
     }
+    // HAVING's aggregates the select list does not have (`HAVING MAX(t2.b) >
+    // 3`), computed as hidden columns after it and dropped after HAVING.
+    let mut projection = select.projection.clone();
+    projection.extend(having_hidden_items(
+        &select.projection,
+        select.having.as_ref(),
+    ));
+    let hidden = projection.len() - select.projection.len();
     // A two-table RIGHT join is streamed by rewriting it to `B LEFT JOIN A` and
     // reordering the output columns back to (A, B) below.
     let swapped = rewrite_right_join(&select.from[0]);
@@ -12680,22 +12724,14 @@ async fn streaming_join_aggregate(
         if !pruned {
             return None;
         }
-        let plan = aggregate::build_plan(combined, &select.projection, group_by).ok()?;
+        let plan = aggregate::build_plan(combined, &projection, group_by).ok()?;
         let direct: Vec<usize> = plan
             .group_cols()
             .iter()
             .copied()
             .chain(plan.agg_input_cols())
             .collect();
-        join_needed_mask(
-            combined,
-            filter,
-            &select.projection,
-            group_by,
-            None,
-            &[],
-            &direct,
-        )
+        join_needed_mask(combined, filter, &projection, group_by, None, &[], &direct)
     };
     // Build the (left-deep) join chain: each partner into a hash table, driving
     // streamed. Handles two or more tables.
@@ -12723,7 +12759,7 @@ async fn streaming_join_aggregate(
     // Build the aggregation plan; if it isn't a plain aggregate/group plan we can
     // stream, fall back to join_select (which is the authoritative path and will
     // reproduce any real error).
-    let mut plan = match aggregate::build_plan(&schema, &select.projection, group_by) {
+    let mut plan = match aggregate::build_plan(&schema, &projection, group_by) {
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
@@ -12800,8 +12836,9 @@ async fn streaming_join_aggregate(
 
     // Finalise, then HAVING / ORDER BY / OFFSET-LIMIT over the (small) grouped
     // output -- exactly as join_select's aggregation branch does.
-    let (osch, orows) = sa.finalize()?;
-    let mut orows = apply_having(select.having.as_ref(), &select.projection, &osch, orows)?;
+    let (mut osch, orows) = sa.finalize()?;
+    let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
+    truncate_hidden_columns(&mut osch, &mut orows, hidden);
     order_output_rows(&mut orows, &osch, &order_positions)?;
     apply_offset_limit(&mut orows, offset, limit);
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, orows))))
@@ -13858,19 +13895,22 @@ async fn join_correlated_select(
     }
 
     if aggregating {
-        let (out_schema, out_rows) = aggregate::run(
-            &schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut out_schema, out_rows) = aggregate::run(
+            &schema,
+            &projection,
             &group_by,
             kept,
             db.group_concat_max_len(),
         )?;
-        let mut out_rows = apply_having(
-            select.having.as_ref(),
-            &select.projection,
-            &out_schema,
-            out_rows,
-        )?;
+        let mut out_rows =
+            apply_having(select.having.as_ref(), &projection, &out_schema, out_rows)?;
+        truncate_hidden_columns(&mut out_schema, &mut out_rows, hidden);
         let output_order =
             resolve_output_order_expressions(&order_exprs, &select.projection, &out_schema);
         order_output_rows(&mut out_rows, &out_schema, &output_order)?;
@@ -16033,7 +16073,7 @@ fn find_logical_column(schema: &Schema, name: &str, side: &str) -> Result<usize>
     }
 }
 
-fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+pub(crate) fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
     match operator {
         JoinOperator::Inner(constraint)
         | JoinOperator::LeftOuter(constraint)
@@ -20416,7 +20456,7 @@ async fn multi_update(
     let mut per_target: Vec<TargetRows> = Vec::new();
     for joined in rows {
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
@@ -20552,7 +20592,7 @@ async fn multi_delete(
     > = std::collections::HashMap::new();
     for joined in rows {
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
@@ -21033,8 +21073,11 @@ fn resolve_output_order_expressions(
                     _ => return None,
                 };
                 (projected_expr == order_expr)
-                    .then(|| output_schema.columns.get(index))
+                    .then(|| {
+                        item_output_position(projection, index, Some(output_schema.columns.len()))
+                    })
                     .flatten()
+                    .and_then(|at| output_schema.columns.get(at))
                     .map(|column| column.name.clone())
             });
             match output_name {
@@ -21374,9 +21417,36 @@ fn aggregate_projection_with_hidden(
 ///
 /// Returns the rewritten list and the indices of entries that are neither
 /// positional nor matched, so a caller can append those as hidden columns.
+/// The output column of the select-list item `index`. A `*` before it stands
+/// for any number of columns: the item is then counted from the end of the
+/// output, `width` columns wide (`SELECT t.*, COUNT(*) AS n, <hidden t.id>`),
+/// and is not known where `width` is not, or where a `*` follows it too.
+fn item_output_position(
+    projection: &[sqlparser::ast::SelectItem],
+    index: usize,
+    width: Option<usize>,
+) -> Option<usize> {
+    use sqlparser::ast::SelectItem;
+    let star = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    if !projection[..index].iter().any(star) {
+        return Some(index);
+    }
+    if projection[index..].iter().any(star) {
+        return None;
+    }
+    width?.checked_sub(projection.len() - index)
+}
+
 fn order_by_output_position(
     order: &[(Expr, bool)],
     projection: &[sqlparser::ast::SelectItem],
+    // The output's width, when it is known: see [`item_output_position`].
+    width: Option<usize>,
 ) -> (Vec<(Expr, bool)>, Vec<usize>) {
     use sqlparser::ast::SelectItem;
     let mut unmatched = Vec::new();
@@ -21390,13 +21460,16 @@ fn order_by_output_position(
             let bare = matches!(e, Expr::Identifier(_))
                 .then(|| ident_name(e))
                 .flatten();
-            let position = projection.iter().position(|item| match item {
-                SelectItem::UnnamedExpr(expr) => expr == e,
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
-                }
-                _ => false,
-            });
+            let position = projection
+                .iter()
+                .position(|item| match item {
+                    SelectItem::UnnamedExpr(expr) => expr == e,
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
+                    }
+                    _ => false,
+                })
+                .and_then(|index| item_output_position(projection, index, width));
             match position {
                 Some(pos) => (
                     Expr::Value(sqlparser::ast::Value::Number((pos + 1).to_string(), false)),
@@ -21702,6 +21775,17 @@ fn having_over_output(
         })
         .flatten();
     let resolve = |parts: &[Ident]| -> Result<Expr> {
+        // A qualified name an item is as written, aliased or not (`SELECT
+        // t.c AS x ... HAVING t.c > 1`).
+        if parts.len() > 1 {
+            let written = Expr::CompoundIdentifier(parts.to_vec()).to_string();
+            let item = items
+                .as_ref()
+                .and_then(|items| items.iter().position(|item| *item == written));
+            if let Some(at) = item {
+                return Ok(Expr::Identifier(Ident::new(format!("__elyra_having_{at}"))));
+            }
+        }
         let last = parts.last().map(|p| p.value.as_str()).unwrap_or_default();
         let qualifier = parts.len().checked_sub(2).map(|i| parts[i].value.as_str());
         let hits: Vec<usize> = schema
@@ -24903,7 +24987,8 @@ async fn static_table_with_joins_schema(
                 ctes,
                 ROW_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("on clause"))?;
         }
         schema = match using_keys {
             Some(keys) => {
@@ -24927,17 +25012,8 @@ async fn static_select_schema(
         source = combined_join_schema(&source, &schema);
     }
 
-    if let Some(selection) = &select.selection {
-        Box::pin(validate_expression_columns(
-            db,
-            selection,
-            &source,
-            outer,
-            ctes,
-            ROW_FUNCTIONS,
-        ))
-        .await?;
-    }
+    // The select list first, then WHERE, as MySQL reads them: a name two
+    // relations have is 1052 for the first clause that has it.
     for item in &select.projection {
         if let sqlparser::ast::SelectItem::UnnamedExpr(expression)
         | sqlparser::ast::SelectItem::ExprWithAlias {
@@ -24952,8 +25028,21 @@ async fn static_select_schema(
                 ctes,
                 PROJECTION_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("field list"))?;
         }
+    }
+    if let Some(selection) = &select.selection {
+        Box::pin(validate_expression_columns(
+            db,
+            selection,
+            &source,
+            outer,
+            ctes,
+            ROW_FUNCTIONS,
+        ))
+        .await
+        .map_err(ambiguous_in("where clause"))?;
     }
     let default_table = single_relation_alias(select);
     let output = project_exprs(&select.projection, &source, &[], default_table.as_deref())
@@ -25329,12 +25418,19 @@ async fn query_sources(
                     }
                 }
             }
-            let columns = known.then(|| {
-                source
-                    .columns
-                    .iter()
+            // Read only for `HAVING`'s warning (see `selectref::Source`).
+            let tables = known
+                && select.having.is_some()
+                && Box::pin(stored_tables_only(db, select, &ctes)).await;
+            let columns = known.then(|| crate::selectref::Source {
+                // The columns a bare name can be: not the two a `USING` or
+                // `NATURAL` join made one of.
+                columns: source
+                    .unqualified_indices()
+                    .map(|at| &source.columns[at])
                     .map(|column| (column.qualifier.clone(), column_name(column).to_owned()))
-                    .collect::<Vec<_>>()
+                    .collect(),
+                tables,
             });
             // Two FROMs written alike in different scopes (a CTE's name
             // shadowed) are known only when they agree.
@@ -25353,6 +25449,43 @@ async fn query_sources(
             Box::pin(query_sources(db, &child, &ctes, want, sources)).await;
         }
     }
+}
+
+/// Whether every relation of the FROM of `select` is a stored table: not a
+/// view, a CTE (of `ctes`), a derived table or an `INFORMATION_SCHEMA` one.
+async fn stored_tables_only(
+    db: &Session,
+    select: &Select,
+    ctes: &std::collections::HashMap<String, Schema>,
+) -> bool {
+    let mut factors: Vec<&TableFactor> = Vec::new();
+    for from in &select.from {
+        factors.push(&from.relation);
+        factors.extend(from.joins.iter().map(|join| &join.relation));
+    }
+    for factor in factors {
+        let TableFactor::Table { name, .. } = factor else {
+            return false;
+        };
+        if let [relation] = name.0.as_slice() {
+            if ctes.contains_key(&relation.value.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        if information_schema_view(factor).is_some() {
+            return false;
+        }
+        if local_relation(db, factor).is_some() {
+            continue;
+        }
+        let Ok(table) = stored_table_ident(db, name) else {
+            return false;
+        };
+        if !matches!(catalog::load_view(db, &table).await, Ok(None)) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Result<()> {
@@ -25419,9 +25552,7 @@ pub async fn create_view(
     // Who the view runs as: the `DEFINER` clause, or whoever creates it.
     let clauses = db.take_view_clauses().unwrap_or_default();
     let security = crate::definer::ViewSecurity {
-        definer: clauses
-            .definer
-            .unwrap_or_else(|| format!("{}@%", db.identity().user)),
+        definer: clauses.definer.unwrap_or_else(|| db.identity().account()),
         invoker: clauses.invoker,
     };
     db.commit_write(
@@ -26812,14 +26943,21 @@ async fn correlated_select(
     }
 
     if !group_by.is_empty() || aggregate::projection_has_aggregate(&select.projection) {
-        let (schema, out) = aggregate::run(
-            &def.schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut schema, out) = aggregate::run(
+            &def.schema,
+            &projection,
             group_by,
             matched,
             db.group_concat_max_len(),
         )?;
-        let mut out = apply_having(select.having.as_ref(), &select.projection, &schema, out)?;
+        let mut out = apply_having(select.having.as_ref(), &projection, &schema, out)?;
+        truncate_hidden_columns(&mut schema, &mut out, hidden);
         order_output_rows(&mut out, &schema, order_exprs)?;
         apply_offset_limit(&mut out, offset, limit);
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));

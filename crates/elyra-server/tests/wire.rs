@@ -856,7 +856,7 @@ async fn session_setup_statements_need_no_privilege() {
     // MySQL's 1142, its text; the host is the client's, as USER() gives it.
     assert!(
         matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
-            && e.message == "CREATE command denied to user 'reader'@'127.0.0.1' for table 'nope'"),
+            && e.message == "CREATE command denied to user 'reader'@'localhost' for table 'nope'"),
         "{denied:?}"
     );
 }
@@ -16818,7 +16818,7 @@ async fn change_user_authenticates_the_new_user() {
     let denied = c.query_drop("INSERT INTO cu VALUES (1)").await.unwrap_err();
     assert!(
         matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
-            && e.message == "INSERT command denied to user 'reader'@'127.0.0.1' for table 'cu'"),
+            && e.message == "INSERT command denied to user 'reader'@'localhost' for table 'cu'"),
         "the reader's privileges apply: {denied:?}"
     );
 
@@ -21550,4 +21550,123 @@ async fn limit_operands_on_both_protocols() {
     }
     let left: Option<i64> = c.query_first("SELECT COUNT(*) FROM lim").await.unwrap();
     assert_eq!(left, Some(3));
+}
+
+/// `ONLY_FULL_GROUP_BY` on the binary protocol, as MySQL 8.4.3 answers it:
+/// `COM_STMT_PREPARE` itself returns the 1055 / 1140 / 3065 (a `?` is no
+/// constant: `WHERE b = ?` determines no `b`). A statement prepared without
+/// the mode runs after it is set, until a table it reads is changed: then it
+/// is prepared again, under the sql_mode of that execution.
+#[tokio::test]
+async fn only_full_group_by_at_prepare() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE fg (a INT, b INT, c INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO fg VALUES (1,2,1),(1,3,2),(2,4,3)")
+        .await
+        .unwrap();
+    let not_grouped = |n: usize, column: &str| {
+        format!(
+            "Expression #{n} of SELECT list is not in GROUP BY clause and contains \
+             nonaggregated column 'elyra.fg.{column}' which is not functionally dependent on \
+             columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
+        )
+    };
+    for (sql, code, message) in [
+        ("SELECT a, b FROM fg GROUP BY a", 1055, not_grouped(2, "b")),
+        (
+            "SELECT SUM(a), b FROM fg",
+            1140,
+            "In aggregated query without GROUP BY, expression #2 of SELECT list contains \
+             nonaggregated column 'elyra.fg.b'; this is incompatible with \
+             sql_mode=only_full_group_by"
+                .to_string(),
+        ),
+        (
+            "SELECT DISTINCT a FROM fg ORDER BY b",
+            3065,
+            "Expression #1 of ORDER BY clause is not in SELECT list, references column \
+             'elyra.fg.b' which is not in SELECT list; this is incompatible with DISTINCT"
+                .to_string(),
+        ),
+        ("SELECT a, b FROM fg GROUP BY ?", 1055, not_grouped(1, "a")),
+        (
+            "SELECT a, b FROM fg WHERE b = ? GROUP BY a",
+            1055,
+            not_grouped(2, "b"),
+        ),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => {
+                assert_eq!((error.code, error.message), (code, message), "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let rows: Vec<(i64, i64)> = c
+        .exec("SELECT a, ? FROM fg GROUP BY a ORDER BY a", (7,))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 7), (2, 7)]);
+
+    c.query_drop("SET sql_mode = ''").await.unwrap();
+    let loose = c.prep("SELECT a, b FROM fg GROUP BY a").await.unwrap();
+    c.query_drop("SET sql_mode = DEFAULT").await.unwrap();
+    for _ in 0..2 {
+        let rows: Vec<(i64, i64)> = c.exec(&loose, ()).await.unwrap();
+        assert_eq!(rows, vec![(1, 2), (2, 4)]);
+    }
+    c.query_drop("ALTER TABLE fg ADD COLUMN z INT")
+        .await
+        .unwrap();
+    match c.exec_drop(&loose, ()).await {
+        Err(mysql_async::Error::Server(error)) => {
+            assert_eq!((error.code, error.message), (1055, not_grouped(2, "b")));
+        }
+        other => panic!("{other:?}"),
+    }
+    c.query_drop("SET sql_mode = ''").await.unwrap();
+    let rows: Vec<(i64, i64)> = c.exec(&loose, ()).await.unwrap();
+    assert_eq!(rows, vec![(1, 2), (2, 4)]);
+}
+
+/// A binary-protocol statement that does not group, over a name that is
+/// later a view that groups (a table replaced, or a name that did not exist
+/// at prepare), is refused at execution (1055), as MySQL refuses the
+/// statement it prepares again.
+#[tokio::test]
+async fn only_full_group_by_after_a_name_becomes_a_view() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE fv (a INT, b INT)",
+        "INSERT INTO fv VALUES (1,2),(1,3),(2,4)",
+        "CREATE TABLE w (a INT, b INT)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let over_table = c.prep("SELECT * FROM w").await.unwrap();
+    let over_missing = c.prep("SELECT * FROM v1").await.unwrap();
+    let rows: Vec<(i64, i64)> = c.exec(&over_table, ()).await.unwrap();
+    assert!(rows.is_empty());
+    for sql in [
+        "DROP TABLE w",
+        "SET sql_mode = ''",
+        "CREATE VIEW w AS SELECT a, b FROM fv GROUP BY a",
+        "CREATE VIEW v1 AS SELECT a, b FROM fv GROUP BY a",
+        "SET sql_mode = DEFAULT",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for stmt in [&over_table, &over_missing] {
+        match c.exec_drop(stmt, ()).await {
+            Err(mysql_async::Error::Server(error)) => {
+                assert_eq!(error.code, 1055, "{}", error.message);
+                assert!(error.message.contains("'elyra.fv.b'"), "{}", error.message);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }

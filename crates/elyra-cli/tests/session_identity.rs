@@ -80,12 +80,12 @@ async fn identity_functions_answer_for_the_connection() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(user, "alice@127.0.0.1");
+    assert_eq!(user, "alice@localhost");
     assert_eq!(current, "alice@%");
 
     // A prepared statement (binary protocol) answers the same.
     let prepared: Option<String> = alice.exec_first("SELECT USER()", ()).await.unwrap();
-    assert_eq!(prepared.as_deref(), Some("alice@127.0.0.1"));
+    assert_eq!(prepared.as_deref(), Some("alice@localhost"));
 
     let mine: Vec<i64> = alice.query("SELECT id FROM my_docs").await.unwrap();
     assert_eq!(mine, vec![1], "the view must show alice her own rows");

@@ -23,6 +23,312 @@ pub struct UserRecord {
     pub privilege: Privilege,
 }
 
+/// What separates an account's name from its host in the id it is stored
+/// under ([`account_id`]). A NUL ends the user name in MySQL's handshake, so
+/// no login and no older ElyraSQL can name an id that holds one.
+pub const HOST_SEPARATOR: char = '\0';
+
+/// What a `:` in a host (`'u'@'::1'`) is stored as inside an id: keys are
+/// split at `::`, so an id never holds one.
+const HOST_COLON: char = '\u{1}';
+
+/// The id an account `name`@`host` is stored under: its `sys::user::`,
+/// grant and role keys all use it in place of a name.
+///
+/// `'u'@'%'` is `u`, as every account was stored before accounts had hosts:
+/// an account from before reads as `'u'@'%'`, with no file conversion, and
+/// one stored now reads the same in an older version. Any other host is
+/// appended after [`HOST_SEPARATOR`]. An older version sees such an account
+/// as a name no client can send, so it can neither log in nor be mistaken
+/// for `'u'@'%'` there.
+///
+/// One exception, from 1.13.35, when roles had a host and users did not: a
+/// role created then with another host than `%` is stored under its bare
+/// name, its host in its role marker. Resolving an account checks for it
+/// (`users::resolve_account` in the engine).
+pub fn account_id(name: &str, host: &str) -> String {
+    if host == "%" {
+        return name.to_string();
+    }
+    let mut id = String::with_capacity(name.len() + host.len() + 1);
+    id.push_str(name);
+    id.push(HOST_SEPARATOR);
+    id.extend(host.chars().map(|c| if c == ':' { HOST_COLON } else { c }));
+    id
+}
+
+/// The name part of an account id ([`account_id`]).
+pub fn id_name(id: &str) -> &str {
+    id.split_once(HOST_SEPARATOR).map_or(id, |(name, _)| name)
+}
+
+/// The host an account id names: `%` for a bare name. (A role from 1.13.35
+/// stored under its bare name has its host in its role marker instead.)
+pub fn id_host(id: &str) -> String {
+    match id.split_once(HOST_SEPARATOR) {
+        Some((_, host)) => host
+            .chars()
+            .map(|c| if c == HOST_COLON { ':' } else { c })
+            .collect(),
+        None => "%".into(),
+    }
+}
+
+/// Whether `part` can be an account's name or host: the characters ids are
+/// built with are refused.
+pub fn valid_account_part(part: &str) -> bool {
+    !part.contains([HOST_SEPARATOR, HOST_COLON])
+}
+
+/// A client as login matching sees it: its address, and the host name it
+/// goes by. ElyraSQL resolves no names: a loopback address is `localhost`,
+/// as MySQL resolves it, and any other client has its address alone, as
+/// with MySQL's `skip_name_resolve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientHost {
+    /// The address, as `127.0.0.1` (an IPv4-mapped IPv6 address in its IPv4
+    /// form).
+    pub ip: String,
+    /// `localhost` for a loopback address, else none.
+    pub name: Option<String>,
+}
+
+impl ClientHost {
+    /// The client at `ip`.
+    pub fn from_ip(ip: std::net::IpAddr) -> Self {
+        let ip = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            v4 => v4,
+        };
+        ClientHost {
+            ip: ip.to_string(),
+            name: ip.is_loopback().then(|| "localhost".to_string()),
+        }
+    }
+
+    /// The client at `addr` (an IP address), or, if it is none, the client
+    /// known by that name.
+    pub fn parse(addr: &str) -> Self {
+        match addr.parse::<std::net::IpAddr>() {
+            Ok(ip) => Self::from_ip(ip),
+            Err(_) => ClientHost {
+                ip: String::new(),
+                name: Some(addr.to_ascii_lowercase()),
+            },
+        }
+    }
+
+    /// A view definer's host, as MySQL matches it to an account: a client
+    /// known by that name, and by that address when it is an IPv4 one.
+    /// Unlike a login's, `127.0.0.1` is no `localhost` here (MySQL compares
+    /// the definer's host as it is written).
+    pub fn definer(host: &str) -> Self {
+        ClientHost {
+            ip: host
+                .parse::<std::net::Ipv4Addr>()
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
+            name: Some(host.to_lowercase()),
+        }
+    }
+
+    /// What `USER()` shows as the client's host: its name, else its address.
+    pub fn shown(&self) -> String {
+        self.name.clone().unwrap_or_else(|| self.ip.clone())
+    }
+}
+
+/// A host that is an IPv4 address, as `(address, mask)`: an
+/// `address/netmask` (`'u'@'10.0.0.0/255.255.255.0'`, or the CIDR form
+/// `10.0.0.0/24`), or one address, whose mask is all ones. As in MySQL, the
+/// address must have no bits outside the mask: otherwise it is no address,
+/// and matches only as a name, which no client has.
+fn ip_host(host: &str) -> Option<(u32, u32)> {
+    let Some((addr, mask)) = host.split_once('/') else {
+        return host
+            .parse::<std::net::Ipv4Addr>()
+            .ok()
+            .map(|addr| (u32::from(addr), u32::MAX));
+    };
+    let addr: std::net::Ipv4Addr = addr.parse().ok()?;
+    let mask = match mask.parse::<std::net::Ipv4Addr>() {
+        Ok(mask) => u32::from(mask),
+        Err(_) => {
+            let bits: u32 = mask.parse().ok().filter(|b| *b <= 32)?;
+            if mask.starts_with('+') || mask.len() > 2 {
+                return None;
+            }
+            u32::MAX.checked_shl(32 - bits).unwrap_or(0)
+        }
+    };
+    // A netmask is ones then zeros.
+    if mask.leading_ones() + mask.trailing_zeros() != 32 {
+        return None;
+    }
+    let addr = u32::from(addr);
+    (addr & mask == addr).then_some((addr, mask))
+}
+
+/// MySQL's `wild_compare`: `pattern` with `%` (any run), `_` (one
+/// character) and `\` (the next character as it is), against `text`;
+/// case-insensitive when `fold`.
+fn wild_match(text: &str, pattern: &str, fold: bool) -> bool {
+    enum Tok {
+        Any,
+        One,
+        Lit(char),
+    }
+    let mut toks = Vec::new();
+    let mut chars = pattern.chars().peekable();
+    while let Some(c) = chars.next() {
+        toks.push(match c {
+            '%' => Tok::Any,
+            '_' => Tok::One,
+            '\\' if chars.peek().is_some() => Tok::Lit(chars.next().unwrap_or('\\')),
+            c => Tok::Lit(c),
+        });
+    }
+    let text: Vec<char> = text.chars().collect();
+    let eq = |a: char, b: char| {
+        if fold {
+            a.to_lowercase().eq(b.to_lowercase())
+        } else {
+            a == b
+        }
+    };
+    // Greedy, going back to the last `%`: linear in each, no recursion.
+    let (mut t, mut p) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while t < text.len() {
+        match toks.get(p) {
+            Some(Tok::Any) => {
+                star = Some((p, t));
+                p += 1;
+            }
+            Some(Tok::One) => {
+                t += 1;
+                p += 1;
+            }
+            Some(Tok::Lit(c)) if eq(text[t], *c) => {
+                t += 1;
+                p += 1;
+            }
+            _ => match star {
+                Some((sp, st)) => {
+                    p = sp + 1;
+                    t = st + 1;
+                    star = Some((sp, st + 1));
+                }
+                None => return false,
+            },
+        }
+    }
+    toks[p..].iter().all(|tok| matches!(tok, Tok::Any))
+}
+
+/// Whether an account's `host` matches `client`, as MySQL compares them at
+/// login: an empty host matches any client; an IPv4 address or netmask the
+/// client's IPv4 address within it; any other host, as a pattern, the
+/// client's name (case-insensitively) or its address.
+pub fn host_matches(host: &str, client: &ClientHost) -> bool {
+    if host.is_empty() {
+        return true;
+    }
+    if let Some((addr, mask)) = ip_host(host) {
+        return client
+            .ip
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| u32::from(ip) & mask == addr);
+    }
+    client
+        .name
+        .as_ref()
+        .is_some_and(|name| wild_match(name, host, true))
+        || (!client.ip.is_empty() && wild_match(&client.ip, host, false))
+}
+
+/// MySQL's `get_sort` for one string: 128 for one without wildcards, 0 for
+/// the empty string, else how far in its first wildcard is (a later one is
+/// more specific; `%` alone is 1).
+fn wild_sort(s: &str) -> u32 {
+    let chars: Vec<char> = s.chars().collect();
+    let mut seen = 0;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            i += 2;
+            seen = 128;
+            continue;
+        }
+        if c == '%' || c == '_' {
+            let mut pos = i as u32 + 1;
+            if !(pos == 1 && c == '%' && i + 1 == chars.len()) {
+                pos += 1;
+            }
+            return pos.min(127);
+        }
+        seen = 128;
+        i += 1;
+    }
+    seen
+}
+
+/// The order MySQL tries accounts in at login, most specific first: IPv4
+/// hosts first -- an address, then netmasks, the wider mask later -- then by
+/// host -- a name, then patterns by how late their first wildcard is, `%`,
+/// the empty host last -- then by user (a named account before an anonymous
+/// one), then by host text. `a` and `b` are `(user, host)`.
+///
+/// Measured on MySQL 8.4.3, from `127.0.0.1`: `127.0.0.1` before
+/// `127.0.0.0/255.0.0.0` before `localhost` and `127.0.0.%`; `127.0.0.0/24`
+/// before `%`; `127.0.0.%` before `local%` and `127.%`; `%` before the empty
+/// host.
+pub fn login_order(a: (&str, &str), b: (&str, &str)) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (ip_host(a.1), ip_host(b.1)) {
+        (Some((_, ma)), Some((_, mb))) if ma != mb => return mb.cmp(&ma),
+        (Some(_), Some(_)) => {
+            return a
+                .1
+                .as_bytes()
+                .cmp(b.1.as_bytes())
+                .then_with(|| b.0.as_bytes().cmp(a.0.as_bytes()))
+        }
+        (Some(_), None) => return Ordering::Less,
+        (None, Some(_)) => return Ordering::Greater,
+        (None, None) => {}
+    }
+    let sort = |(user, host): (&str, &str)| (wild_sort(host) << 8) | wild_sort(user);
+    sort(b)
+        .cmp(&sort(a))
+        .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+        .then_with(|| b.0.as_bytes().cmp(a.0.as_bytes()))
+}
+
+/// Which of `accounts` -- `(user, host)`, the user empty for an anonymous
+/// account -- a login as `user` from `client` uses, by MySQL's rules: the
+/// first in [`login_order`] whose user is `user` or anonymous and whose host
+/// matches the client. Its index, or `None` when none matches.
+///
+/// Only that one is tried: a wrong password for it is refused, even if a
+/// less specific account would have taken the password, as in MySQL.
+pub fn pick_login(accounts: &[(String, String)], user: &str, client: &ClientHost) -> Option<usize> {
+    let mut order: Vec<usize> = (0..accounts.len()).collect();
+    order.sort_by(|&a, &b| {
+        login_order(
+            (&accounts[a].0, &accounts[a].1),
+            (&accounts[b].0, &accounts[b].1),
+        )
+    });
+    order.into_iter().find(|&i| {
+        let (name, host) = &accounts[i];
+        (name.is_empty() || name == user) && host_matches(host, client)
+    })
+}
+
 /// Storage key for a user record.
 pub fn user_key(name: &str) -> Vec<u8> {
     let mut k = USER_PREFIX.to_vec();
@@ -76,6 +382,37 @@ pub fn default_role_key(user: &str, role: &str) -> Vec<u8> {
 /// Its value is the role's host ([`encode_role_host`]).
 pub fn role_flag_key(role: &str) -> Vec<u8> {
     format!("sys::role::{role}").into_bytes()
+}
+
+/// The marker of a locked account (`ACCOUNT LOCK`): it exists while the
+/// account is locked. A role is locked without one, as in MySQL. Versions
+/// that predate account locking do not read it: there a locked account logs
+/// in.
+pub fn account_lock_key(id: &str) -> Vec<u8> {
+    format!("sys::acctlock::{id}").into_bytes()
+}
+
+/// The instance of an account: a value written when it is created, under
+/// its id, and deleted with it. An account dropped and created again under
+/// the same id is another instance, and a session logged in as the first
+/// holds nothing of the second. An account created before instances were
+/// recorded has none ([`LEGACY_INSTANCE`]). Versions that predate it do not
+/// read it.
+pub fn account_instance_key(id: &str) -> Vec<u8> {
+    format!("sys::acctinst::{id}").into_bytes()
+}
+
+/// The instance of an account stored with none: created by a version that
+/// recorded none. A recorded instance is never this.
+pub const LEGACY_INSTANCE: u64 = 0;
+
+/// A recorded instance ([`account_instance_key`]); a malformed one reads as
+/// [`LEGACY_INSTANCE`], which matches no recorded instance.
+pub fn decode_instance(bytes: &[u8]) -> u64 {
+    bytes
+        .try_into()
+        .map(u64::from_le_bytes)
+        .unwrap_or(LEGACY_INSTANCE)
 }
 
 /// The value of a role's marker: its host part, as MySQL's `'r'@'host'`.
@@ -305,6 +642,139 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The host of the account a login as `user` from `client` uses, among
+    /// accounts named `user` at `hosts`.
+    fn picked(user: &str, hosts: &[&str], client: &str) -> Option<String> {
+        let accounts: Vec<(String, String)> = hosts
+            .iter()
+            .map(|h| (user.to_string(), h.to_string()))
+            .collect();
+        pick_login(&accounts, user, &ClientHost::parse(client)).map(|i| accounts[i].1.clone())
+    }
+
+    /// Which account a TCP login from `127.0.0.1` uses, as measured on MySQL
+    /// 8.4.3 with each set of accounts (`CURRENT_USER()` after the login).
+    #[test]
+    fn a_login_uses_the_account_mysql_picks() {
+        for (hosts, expected) in [
+            (&["localhost", "%"][..], Some("localhost")),
+            (&["%", "127.0.0.%", "127.%"], Some("127.0.0.%")),
+            (&["%", "127.0.0.1", "localhost"], Some("127.0.0.1")),
+            (&["%", ""], Some("%")),
+            (&["", "127.0.0._"], Some("127.0.0._")),
+            (&["127.0.0.%", "local%"], Some("127.0.0.%")),
+            // Host bits outside the mask: no netmask, so no match.
+            (&["%", "127.0.0.1/255.255.255.0"], Some("%")),
+            (&["127.0.0.1"], Some("127.0.0.1")),
+            (&["localhost"], Some("localhost")),
+            (&["192.168.%", "10.0.0.1", "example.com"], None),
+            (
+                &["127.0.0.0/255.0.0.0", "127.0.0.1", "localhost"],
+                Some("127.0.0.1"),
+            ),
+            (&["127.0.0.0/24", "%"], Some("127.0.0.0/24")),
+            (
+                &["127.0.0.0/255.0.0.0", "127.0.0.0/255.255.255.0"],
+                Some("127.0.0.0/255.255.255.0"),
+            ),
+            (&["10.0.0.0/255.0.0.0", "%"], Some("%")),
+            (&["127.0.0.%", "127.0.0.1"], Some("127.0.0.1")),
+            (&["localhos_", "%"], Some("localhos_")),
+            (
+                &["localhost", "127.0.0.0/255.0.0.0"],
+                Some("127.0.0.0/255.0.0.0"),
+            ),
+            (
+                &["127.0.0.%", "127.0.0.0/255.0.0.0"],
+                Some("127.0.0.0/255.0.0.0"),
+            ),
+            (&["127.0.0.1", "127.0.0.1/32"], Some("127.0.0.1")),
+            (&["localhost", "127.0.0.1"], Some("127.0.0.1")),
+        ] {
+            assert_eq!(
+                picked("u", hosts, "127.0.0.1").as_deref(),
+                expected,
+                "{hosts:?}"
+            );
+        }
+    }
+
+    /// A client that is not on the loopback has no name: `localhost` and
+    /// name patterns match only a loopback client, as MySQL resolves it.
+    #[test]
+    fn only_a_loopback_client_is_localhost() {
+        assert_eq!(picked("u", &["localhost"], "10.1.2.3"), None);
+        assert_eq!(
+            picked("u", &["localhost"], "::1").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            picked("u", &["localhost"], "::ffff:127.0.0.1").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            picked("u", &["10.1.%", "%"], "::ffff:10.1.2.3").as_deref(),
+            Some("10.1.%")
+        );
+        assert_eq!(picked("u", &["%.example.com"], "10.1.2.3"), None);
+        assert_eq!(ClientHost::parse("127.0.0.1").shown(), "localhost");
+        assert_eq!(ClientHost::parse("10.1.2.3").shown(), "10.1.2.3");
+    }
+
+    /// An anonymous account sorts after a named one at the same host, and
+    /// before a named one at a less specific host, as MySQL orders them (the
+    /// login refuses it; see the server's `Auth`).
+    #[test]
+    fn an_anonymous_account_sorts_after_a_named_one_at_its_host() {
+        let accounts = vec![
+            ("u".to_string(), "%".to_string()),
+            (String::new(), "localhost".to_string()),
+            ("u".to_string(), "localhost".to_string()),
+        ];
+        let client = ClientHost::parse("127.0.0.1");
+        assert_eq!(pick_login(&accounts, "u", &client), Some(2));
+        assert_eq!(pick_login(&accounts[..2], "u", &client), Some(1));
+        assert_eq!(pick_login(&accounts[..1], "v", &client), None);
+    }
+
+    #[test]
+    fn host_patterns_match_as_mysql_compares_them() {
+        let local = ClientHost::parse("127.0.0.1");
+        for (host, matches) in [
+            ("%", true),
+            ("", true),
+            ("LOCALHOST", true),
+            ("local%", true),
+            ("l_calhost", true),
+            ("127.0.0._", true),
+            ("127.0.0.1_", false),
+            ("127.0.0.10", false),
+            ("12%1", true),
+            ("%%%%%%%%%%%%x", false),
+            ("127\\.0.0.1", true),
+            ("127.0.0\\_1", false),
+            ("127.0.0.0/8", true),
+            ("127.0.0.0/7", false),
+            ("127.0.0.0/33", false),
+            ("::1", false),
+        ] {
+            assert_eq!(host_matches(host, &local), matches, "{host}");
+        }
+    }
+
+    #[test]
+    fn account_ids_keep_name_and_host_apart() {
+        assert_eq!(account_id("u", "%"), "u");
+        let id = account_id("u", "::1");
+        assert!(!id.contains("::"));
+        assert_eq!((id_name(&id), id_host(&id).as_str()), ("u", "::1"));
+        assert_eq!((id_name("u"), id_host("u").as_str()), ("u", "%"));
+        assert_ne!(account_id("u", "localhost"), account_id("u", "%"));
+        assert!(!valid_account_part("a\0b"));
+        assert!(!valid_account_part("a\u{1}b"));
+        assert!(valid_account_part("a@b:c"));
+    }
 
     #[test]
     fn actions_map_to_levels() {

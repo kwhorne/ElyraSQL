@@ -1,8 +1,7 @@
 //! A role's host: `CREATE ROLE 'r'@'localhost'` makes `` `r`@`localhost` ``,
 //! and every statement that names the role must name that host. The expected
-//! answers are MySQL 8.4.3's, measured on it. ElyraSQL holds one account per
-//! name, so where MySQL would hold `'r'@'%'` and `'r'@'localhost'` side by
-//! side, ElyraSQL refuses the second `CREATE ROLE` with 1396.
+//! answers are MySQL 8.4.3's, measured on it. `'r'@'%'` and `'r'@'localhost'`
+//! are two roles, as in MySQL (see `account_host_tests`).
 
 use super::{Engine, Privilege, QueryResult, Session};
 
@@ -254,13 +253,6 @@ async fn a_role_named_with_another_host_is_no_role() {
             1396,
             "Operation CREATE ROLE failed for 'rl'@'localhost'",
         ),
-        // MySQL would make a second role, `rl`@`%`; ElyraSQL has one
-        // account per name.
-        (
-            "CREATE ROLE rl",
-            1396,
-            "Operation CREATE ROLE failed for 'rl'@'%'",
-        ),
     ] {
         assert_eq!(
             admin_refused(&e, &s, sql).await,
@@ -279,9 +271,11 @@ async fn a_role_named_with_another_host_is_no_role() {
     assert_eq!(current_role(&e, &u, "u").await, "`rl`@`localhost`");
     assert!(run(&e, &u, "u", "SELECT * FROM t").await.is_ok());
 
-    // A user has no host of its own: any host names it, as before.
-    admin(&e, &s, "GRANT rp TO 'u'@'localhost'").await;
-    admin(&e, &s, "REVOKE rp FROM 'u'@'%'").await;
+    // A user has a host too: `'u'@'localhost'` is no `'u'@'%'`.
+    assert_eq!(
+        admin_refused(&e, &s, "GRANT rp TO 'u'@'localhost'").await,
+        (3523, "Unknown authorization ID `u`@`localhost`".into())
+    );
 
     // Named with its host, it goes.
     admin(&e, &s, "REVOKE 'rl'@'localhost' FROM u").await;
@@ -311,7 +305,7 @@ async fn a_privilege_grant_to_a_quoted_host_is_no_syntax_error() {
     let (e, s) = accounts().await;
     for sql in [
         "GRANT INSERT ON t TO 'u'@'%'",
-        "GRANT SELECT ON *.* TO `u`@`localhost`",
+        "GRANT SELECT ON *.* TO `u`@`%`",
         "GRANT UPDATE ON elyra.* TO \"u\"@\"%\"",
         "REVOKE SELECT ON *.* FROM 'u'@'%'",
         "GRANT SELECT ON t2 TO 'rl'@'localhost'",
