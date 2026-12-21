@@ -120,6 +120,20 @@ impl ClientHost {
         }
     }
 
+    /// A view definer's host, as MySQL matches it to an account: a client
+    /// known by that name, and by that address when it is an IPv4 one.
+    /// Unlike a login's, `127.0.0.1` is no `localhost` here (MySQL compares
+    /// the definer's host as it is written).
+    pub fn definer(host: &str) -> Self {
+        ClientHost {
+            ip: host
+                .parse::<std::net::Ipv4Addr>()
+                .map(|ip| ip.to_string())
+                .unwrap_or_default(),
+            name: Some(host.to_lowercase()),
+        }
+    }
+
     /// What `USER()` shows as the client's host: its name, else its address.
     pub fn shown(&self) -> String {
         self.name.clone().unwrap_or_else(|| self.ip.clone())
@@ -368,6 +382,14 @@ pub fn default_role_key(user: &str, role: &str) -> Vec<u8> {
 /// Its value is the role's host ([`encode_role_host`]).
 pub fn role_flag_key(role: &str) -> Vec<u8> {
     format!("sys::role::{role}").into_bytes()
+}
+
+/// The marker of a locked account (`ACCOUNT LOCK`): it exists while the
+/// account is locked. A role is locked without one, as in MySQL. Versions
+/// that predate account locking do not read it: there a locked account logs
+/// in.
+pub fn account_lock_key(id: &str) -> Vec<u8> {
+    format!("sys::acctlock::{id}").into_bytes()
 }
 
 /// The value of a role's marker: its host part, as MySQL's `'r'@'host'`.

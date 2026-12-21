@@ -216,6 +216,12 @@ pub struct ElyraShim {
     conn_id: u32,
     /// Authenticated user name (for per-table grant checks).
     user: std::sync::Mutex<String>,
+    /// Whether an authentication set the account (`on_auth_success`). A
+    /// session without one would run as no account -- as the server itself,
+    /// which reads everything -- so `post_auth_check` refuses it.
+    logged_in: std::sync::atomic::AtomicBool,
+    /// Why the last authentication was refused, when not MySQL's 1045.
+    refusal: std::sync::Mutex<Option<(ErrorKind, String)>>,
     /// True when this connection took the administrator-reserved slot above
     /// `max_connections`; only an `Admin` account may use it.
     on_reserved_slot: bool,
@@ -245,6 +251,36 @@ impl ElyraShim {
     /// `account` is the account the login matched (its id, as
     /// `elyra_core::users::account_id` builds it, and its own tier): the one
     /// statements run as, and `CURRENT_USER()`'s.
+    /// What a verification found: the account the session runs as, or why
+    /// the login is refused (MySQL's 3118 for a locked account, kept for
+    /// `login_refusal`). Only a verified account is ever set.
+    async fn on_verified(
+        &self,
+        username: &[u8],
+        account: Result<(String, elyra_core::Privilege), auth::Refusal>,
+    ) -> bool {
+        match account {
+            Ok(account) => {
+                self.on_auth_success(account);
+                self.session.activate_login_roles().await;
+                true
+            }
+            Err(refusal) => {
+                *self.refusal.lock().unwrap() = (refusal == auth::Refusal::Locked).then(|| {
+                    (
+                        ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED,
+                        format!(
+                            "Access denied for user '{}'@'{}'. Account is locked.",
+                            String::from_utf8_lossy(username),
+                            self.client_host().shown()
+                        ),
+                    )
+                });
+                false
+            }
+        }
+    }
+
     fn on_auth_success(&self, account: (String, elyra_core::Privilege)) {
         let (id, privilege) = account;
         *self.privilege.lock().unwrap() = privilege;
@@ -255,6 +291,8 @@ impl ElyraShim {
             connection_id: u64::from(self.conn_id),
         });
         self.procs.set_user(self.conn_id, id);
+        self.logged_in
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// The client as login matching sees it: its address, `localhost` for a
@@ -293,6 +331,8 @@ impl ElyraShim {
             procs,
             conn_id,
             user: std::sync::Mutex::new(String::new()),
+            logged_in: std::sync::atomic::AtomicBool::new(false),
+            refusal: std::sync::Mutex::new(None),
             on_reserved_slot,
             read_only,
             audit,
@@ -681,12 +721,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         let account = self
             .auth
             .verify(username, &self.client_host(), salt, auth_data);
-        let ok = account.is_some();
-        if let Some(account) = account {
-            self.on_auth_success(account);
-            self.session.activate_login_roles().await;
-        }
-        ok
+        self.on_verified(username, account).await
     }
 
     /// Enforce the administrator-reserved connection slot.
@@ -697,7 +732,24 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     /// sessions on a saturated server. Anyone else is told the truth (1040, too many
     /// connections) rather than an authentication error, which would be misleading
     /// since their credentials were fine.
-    async fn post_auth_check(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+    async fn post_auth_check(&self, username: &[u8]) -> Option<(ErrorKind, String)> {
+        // Defence in depth: whatever the protocol layer concluded, a session
+        // is only ever built for the account an authentication set -- never
+        // for no account, which would read everything.
+        if !self.logged_in.load(std::sync::atomic::Ordering::SeqCst) {
+            warn!(
+                user = %String::from_utf8_lossy(username),
+                "login accepted without an account; refused"
+            );
+            return Some((
+                ErrorKind::ER_ACCESS_DENIED_ERROR,
+                format!(
+                    "Access denied for user '{}'@'{}' (using password: YES)",
+                    String::from_utf8_lossy(username),
+                    self.client_host().shown()
+                ),
+            ));
+        }
         if !self.on_reserved_slot {
             return None;
         }
@@ -730,12 +782,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         let account = self
             .auth
             .verify_cleartext(username, &self.client_host(), password);
-        let ok = account.is_some();
-        if let Some(account) = account {
-            self.on_auth_success(account);
-            self.session.activate_login_roles().await;
-        }
-        ok
+        self.on_verified(username, account).await
+    }
+
+    async fn login_refusal(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+        self.refusal.lock().unwrap().clone()
     }
 
     fn caching_sha2_public_key(&self) -> Vec<u8> {
@@ -990,6 +1041,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         self.stmts.clear();
         let old = std::mem::replace(&mut self.session, self.engine.session());
         if change_user {
+            self.logged_in
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             *self.privilege.lock().unwrap() = elyra_core::Privilege::Read;
             self.user.lock().unwrap().clear();
         } else {
@@ -1851,6 +1904,19 @@ pub async fn serve(config: ServerConfig, engine: Engine) -> std::io::Result<()> 
 
 /// [`serve`] on a listener the caller has bound already -- a test that binds
 /// port 0 learns its port without the race of picking a free one first.
+/// Accounts stored by an earlier version whose name has `::` in it or ends
+/// in `:` (no longer created): their grants are stored under keys another
+/// account's can read as its own. Logged, so an operator renames them.
+async fn warn_ambiguous_account_names(engine: &Engine) {
+    for name in engine.ambiguous_account_names().await.unwrap_or_default() {
+        warn!(
+            account = %name,
+            "account name has '::' in it or ends in ':': its grants can be read as another \
+             account's; drop it and create it under another name"
+        );
+    }
+}
+
 pub async fn serve_on(
     listener: TcpListener,
     config: ServerConfig,
@@ -1868,6 +1934,16 @@ pub async fn serve_on(
     // materialized view there.
     let engine = Arc::new(engine.with_node_read_only(config.read_only.clone()));
     let auth = config.auth;
+    // The accounts configured at startup, which are stored nowhere: a view
+    // they define reads everything, and only they (or, on a server without
+    // accounts, anyone) are definers that need no stored account.
+    {
+        let auth = auth.clone();
+        engine.set_startup_accounts(Arc::new(move |name: &str| {
+            auth.is_startup_account(name) || auth.is_open()
+        }));
+    }
+    warn_ambiguous_account_names(&engine).await;
     let tls = config.tls;
     let metrics = Arc::new(Metrics::new(config.slow_query_ms));
     let procs = Arc::new(ProcRegistry::new());
@@ -2263,5 +2339,77 @@ mod guard_tests {
         drop(held);
         assert_eq!(ConnPermit::live(), before);
         assert!(ConnPermit::acquire().is_some_and(|p| !p.reserved));
+    }
+}
+
+#[cfg(test)]
+mod login_gate_tests {
+    //! A session is only ever built for the account an authentication set.
+    //! No MySQL value is involved: this pins ElyraSQL's own defence.
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn shim(auth: Auth) -> ElyraShim {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let auth = Arc::new(auth.with_db(db.clone()));
+        ElyraShim::new(
+            Engine::new(db),
+            auth,
+            Arc::new(Metrics::new(0)),
+            Arc::new(ProcRegistry::new()),
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+        )
+    }
+
+    /// Without an authentication that set an account, the session is
+    /// refused (1045): it would have run as no account, reading everything.
+    #[tokio::test]
+    async fn a_session_without_an_account_is_refused() {
+        let shim = shim(Auth::single("root", "rootpw"));
+        let refused = <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root").await;
+        assert!(
+            matches!(refused, Some((ErrorKind::ER_ACCESS_DENIED_ERROR, _))),
+            "{refused:?}"
+        );
+        // A failed verification sets none either.
+        assert!(
+            !<ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"x")
+                .await
+        );
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_some()
+        );
+        // One that succeeds does.
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"rootpw")
+                .await
+        );
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_none()
+        );
+    }
+
+    /// A change of user starts with no account until its authentication
+    /// sets one.
+    #[tokio::test]
+    async fn a_change_of_user_clears_the_account() {
+        let mut shim = shim(Auth::single("root", "rootpw"));
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"rootpw")
+                .await
+        );
+        <ElyraShim as AsyncMysqlShim<Vec<u8>>>::on_reset(&mut shim, true).await;
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_some()
+        );
     }
 }

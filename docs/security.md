@@ -173,12 +173,37 @@ Notes and current limitations:
   loopback (`127.0.0.0/8`, `::1`), as MySQL resolves it, and only its
   address otherwise -- ElyraSQL does no DNS lookups, as with MySQL's
   `skip_name_resolve`, so a name pattern such as `%.example.com` matches
-  no remote client. If the account picked is a role (a locked account in
-  MySQL, 3118) or anonymous, the login is refused with 1045 -- never tried
-  as another account. ElyraSQL creates no anonymous accounts (`CREATE USER
-  ''`); a client sending an empty user name is always refused. An account
-  configured at startup (`--user`, `--auth`) matches any host and is
-  looked up first.
+  no remote client. **A proxy or tunnel on the server's machine** (an SSH
+  tunnel, a local connection pooler, a sidecar) makes every client it
+  forwards connect from the loopback: they all match `'u'@'localhost'`
+  accounts, whatever their real address. Do not give `localhost` accounts
+  more than such clients may have. If the account picked is locked
+  (`ACCOUNT LOCK`, or a role), its password is checked and the right one
+  refused with 3118, as in MySQL; if it is anonymous, the login is refused
+  with 1045 -- never tried as another account. ElyraSQL creates no
+  anonymous accounts (`CREATE USER ''`); a client sending an empty user
+  name is always refused, and so are `--user ''` and `--auth ':pw'`. An
+  account configured at startup (`--user`, `--auth`) matches any host and
+  is looked up first.
+- A session only ever runs as the account its login verified: the server
+  refuses (1045) a connection whose authentication set no account, whatever
+  the protocol layer concluded.
+- A view runs as the account its definer matches, as MySQL finds it: the
+  account of the definer's name that a login from the definer's host would
+  use. A definer that matches no account -- dropped, or never created --
+  is refused (1449, or 1045 for an account that is no administrator), as in
+  MySQL. Only a definer that is an account configured at startup, or
+  `root` when no stored account matches it (ElyraSQL's own administrator,
+  which procedures and triggers run as), reads everything.
+- Account names with `::` in them, or ending in `:`, cannot be created:
+  their grants would be stored under keys another account's can be read
+  as. The server logs a warning at start for any such account an earlier
+  version created.
+- Downgrading below the version that introduced accounts with hosts is
+  unsafe once an account at a host other than `%`, a locked account, or a
+  view whose definer is such an account exists: older versions ignore
+  locks and read such a view as having no stored definer, which reads
+  everything.
 - An account holds its own privileges only. MySQL also applies database,
   table and column grants by user name and client host, so its
   `'u'@'localhost'` reads a table granted to `'u'@'%'`; ElyraSQL does not.

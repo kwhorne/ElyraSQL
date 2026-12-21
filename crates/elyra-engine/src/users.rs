@@ -93,6 +93,216 @@ fn anonymous_refused() -> Error {
     Error::Query("anonymous accounts (an empty user name) are not supported".into())
 }
 
+/// A name a new account cannot have. An account's grants are stored under
+/// keys that join its name and a table or role name with `::`, so a name
+/// with `::` in it, or one that ends in `:`, would make another account's
+/// keys its own (`'k::b'`'s grant on `secret` read as `'k'`'s on
+/// `b::secret`). MySQL allows such names; ElyraSQL refuses to create them.
+fn name_refused(name: &str) -> Option<Error> {
+    if name.is_empty() {
+        return Some(anonymous_refused());
+    }
+    (name.contains("::") || name.ends_with(':')).then(|| {
+        Error::Unsupported(format!(
+            "an account name with '::' in it or ending in ':' ('{name}')"
+        ))
+    })
+}
+
+/// How an account statement sets an account's password.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Credential {
+    /// A password in the clear (`IDENTIFIED BY 'pw'`), held to the policy.
+    Password(String),
+    /// `SHA1(SHA1(password))`, as `IDENTIFIED WITH mysql_native_password AS
+    /// '*...'` gives it: the digest ElyraSQL stores, so it is kept as it is.
+    Digest([u8; 20]),
+}
+
+impl Credential {
+    /// The digest to store, the password policy applied to a password.
+    fn digest(&self) -> Result<[u8; 20]> {
+        match self {
+            Credential::Password(pw) => {
+                check_password_policy(pw)?;
+                Ok(password_digest(pw.as_bytes()))
+            }
+            Credential::Digest(d) => Ok(*d),
+        }
+    }
+}
+
+/// An account clause ElyraSQL does not carry out: refused (1235) rather than
+/// accepted without its effect.
+fn not_supported(what: &str) -> Error {
+    Error::Unsupported(format!("{what} is not supported"))
+}
+
+/// MySQL's 1064 at token `i`.
+fn syntax_near(toks: &[Tok], i: usize) -> Error {
+    Error::Parse(format!(
+        "near '{}'",
+        toks.get(i).map(|t| t.text()).unwrap_or_default()
+    ))
+}
+
+/// `mysql_native_password`'s stored form, `*` and 40 hex digits of
+/// `SHA1(SHA1(password))`, or `''` for no password; anything else is
+/// MySQL's 1827.
+fn native_hash(hash: &str) -> Result<Credential> {
+    if hash.is_empty() {
+        return Ok(Credential::Digest(password_digest(b"")));
+    }
+    let hex = hash
+        .strip_prefix('*')
+        .filter(|h| h.len() == 40)
+        .ok_or(Error::PasswordHashFormat)?;
+    let mut digest = [0u8; 20];
+    for (k, byte) in digest.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(hex.get(2 * k..2 * k + 2).unwrap_or("x"), 16)
+            .map_err(|_| Error::PasswordHashFormat)?;
+    }
+    Ok(Credential::Digest(digest))
+}
+
+/// `IDENTIFIED ...` at `i`, after an account in `CREATE USER` or `ALTER
+/// USER`: what it sets (`None` without one) and the index after it.
+///
+/// `BY 'pw'`; `WITH mysql_native_password | caching_sha2_password [BY 'pw'
+/// | AS 'hash']`, the hash only `mysql_native_password`'s (mysqldump writes
+/// it), whose digest ElyraSQL stores as it is. `BY RANDOM PASSWORD`,
+/// `REPLACE`, `RETAIN CURRENT PASSWORD`, other plugins and a
+/// `caching_sha2_password` hash are refused (1235); `BY` alone and MySQL
+/// 5.7's `BY PASSWORD 'hash'` are syntax errors, as in MySQL 8.4. They all
+/// used to be accepted with the wrong password: `''`, `RANDOM`, `PASSWORD`.
+fn parse_identified(toks: &[Tok], i: usize) -> Result<(Option<Credential>, usize)> {
+    let word = |i: usize, kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
+    if !word(i, "identified") {
+        return Ok((None, i));
+    }
+    let mut j = i + 1;
+    let mut native = false;
+    if word(j, "with") {
+        let plugin = match toks.get(j + 1) {
+            Some(Tok::Word(p) | Tok::Str(p)) => p.to_ascii_lowercase(),
+            _ => return Err(syntax_near(toks, j + 1)),
+        };
+        match plugin.as_str() {
+            "mysql_native_password" => native = true,
+            "caching_sha2_password" => {}
+            _ => return Err(not_supported(&format!("the plugin '{plugin}'"))),
+        }
+        j += 2;
+        if !word(j, "by") && !word(j, "as") {
+            // `IDENTIFIED WITH plugin` alone: no password, as in MySQL.
+            return Ok((Some(Credential::Password(String::new())), j));
+        }
+        if word(j, "as") {
+            let Some(Tok::Str(hash)) = toks.get(j + 1) else {
+                return Err(syntax_near(toks, j + 1));
+            };
+            if !native {
+                return Err(not_supported("a caching_sha2_password hash (AS '...')"));
+            }
+            return Ok((Some(native_hash(hash)?), j + 2));
+        }
+    }
+    if !word(j, "by") {
+        return Err(syntax_near(toks, j));
+    }
+    match toks.get(j + 1) {
+        Some(Tok::Str(pw)) => {
+            if word(j + 2, "replace") || word(j + 2, "retain") {
+                return Err(not_supported("REPLACE or RETAIN CURRENT PASSWORD"));
+            }
+            Ok((Some(Credential::Password(pw.clone())), j + 2))
+        }
+        Some(t) if t.is_word("random") => Err(not_supported("IDENTIFIED BY RANDOM PASSWORD")),
+        _ => Err(syntax_near(toks, j + 1)),
+    }
+}
+
+/// The options after the accounts of `CREATE USER` / `ALTER USER`, from
+/// `i` to the end: `ACCOUNT LOCK` (`Some(true)`) or `ACCOUNT UNLOCK`
+/// (`Some(false)`), else `None`.
+///
+/// An option whose value is what ElyraSQL does anyway is accepted -- the
+/// defaults `SHOW CREATE USER` writes (`REQUIRE NONE`, `PASSWORD EXPIRE
+/// DEFAULT`, `PASSWORD HISTORY DEFAULT`, ...), `PASSWORD EXPIRE NEVER`, a
+/// zero limit. Any other is refused (1235): `PASSWORD EXPIRE` and
+/// `ACCOUNT LOCK` used to be accepted and ignored, so the account still
+/// logged in.
+fn parse_account_options(toks: &[Tok], mut i: usize) -> Result<Option<bool>> {
+    let word = |i: usize, kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
+    let zero = |i: usize| word(i, "0");
+    let mut lock = None;
+    while i < toks.len() {
+        if word(i, "account") && word(i + 1, "lock") {
+            lock = Some(true);
+            i += 2;
+        } else if word(i, "account") && word(i + 1, "unlock") {
+            lock = Some(false);
+            i += 2;
+        } else if word(i, "require") {
+            if !word(i + 1, "none") {
+                return Err(not_supported("REQUIRE"));
+            }
+            i += 2;
+        } else if word(i, "password") && word(i + 1, "expire") {
+            if !word(i + 2, "default") && !word(i + 2, "never") {
+                return Err(not_supported("PASSWORD EXPIRE"));
+            }
+            i += 3;
+        } else if word(i, "password") && word(i + 1, "history") {
+            if !word(i + 2, "default") {
+                return Err(not_supported("PASSWORD HISTORY"));
+            }
+            i += 3;
+        } else if word(i, "password") && word(i + 1, "reuse") && word(i + 2, "interval") {
+            if !word(i + 3, "default") {
+                return Err(not_supported("PASSWORD REUSE INTERVAL"));
+            }
+            i += 4;
+        } else if word(i, "password") && word(i + 1, "require") && word(i + 2, "current") {
+            if !word(i + 3, "default") && !word(i + 3, "optional") {
+                return Err(not_supported("PASSWORD REQUIRE CURRENT"));
+            }
+            i += 4;
+        } else if word(i, "failed_login_attempts") || word(i, "password_lock_time") {
+            if !zero(i + 1) {
+                return Err(not_supported(
+                    "FAILED_LOGIN_ATTEMPTS and PASSWORD_LOCK_TIME",
+                ));
+            }
+            i += 2;
+        } else if word(i, "with") {
+            i += 1;
+            let limits = [
+                "max_queries_per_hour",
+                "max_updates_per_hour",
+                "max_connections_per_hour",
+                "max_user_connections",
+            ];
+            if !limits.iter().any(|k| word(i, k)) {
+                return Err(syntax_near(toks, i));
+            }
+            while limits.iter().any(|k| word(i, k)) {
+                if !zero(i + 1) {
+                    return Err(not_supported("a resource limit"));
+                }
+                i += 2;
+            }
+        } else if word(i, "default") && word(i + 1, "role") {
+            return Err(not_supported("DEFAULT ROLE in CREATE USER and ALTER USER"));
+        } else if word(i, "comment") || word(i, "attribute") {
+            return Err(not_supported("COMMENT and ATTRIBUTE"));
+        } else {
+            return Err(syntax_near(toks, i));
+        }
+    }
+    Ok(lock)
+}
+
 /// Whether `name`@`host` can be created: neither that account nor anything
 /// else is stored under its id. `'r'@'%'` cannot be while a role from
 /// 1.13.35 with another host holds the bare name `r`.
@@ -101,43 +311,82 @@ async fn account_free(sess: &Session, name: &str, host: &str) -> Result<bool> {
         && resolve_account(sess, name, host).await?.is_none())
 }
 
+/// The name of [`crate::sessfn::DEFINER`], `root`.
+const ROOT_DEFINER: &str = "root";
+
 /// Whom a view's definer, `name@host`, names.
 pub(crate) enum Definer {
-    /// The stored account with this id.
+    /// The stored account it matches, by its id.
     Account(String),
-    /// No stored account has the name: `root@%`, or an account configured
-    /// at startup, which read everything.
-    Unstored,
-    /// Accounts of that name are stored, none of them at that host.
+    /// An account configured at startup by that name (see
+    /// `Engine::set_startup_accounts`): it reads everything, as it always
+    /// has.
+    Startup,
+    /// No account matches it: MySQL's 1449.
     Missing,
 }
 
-/// The account a view's definer `name@host` names.
+/// The account a view's definer `name@host` runs as, found as MySQL finds
+/// it: of the accounts named `name`, the one a login from a client known by
+/// `host` would use ([`elyra_core::users::pick_login`]). Measured on MySQL
+/// 8.4.3: a definer `'app'@'localhost'` runs as `'app'@'localhost'`, or,
+/// when there is none (it was dropped, or never created), as `'app'@'%'`;
+/// `'g'@'10.0.0.1'` as `'g'@'10.%'`; `'g'@'%'` matches no `'g'@'10.%'`
+/// (1449). A view from before accounts had hosts, whose definer was
+/// recorded with a host its account did not have, runs as that account,
+/// now at `%`, as it did.
 ///
-/// Before accounts had hosts, the host was not looked at: `DEFINER =
-/// 'app'@'localhost'` -- as mysqldump writes it -- named the account `app`,
-/// which is now `'app'@'%'`. A view with a definer at a host no account of
-/// that name has keeps running as that account; MySQL would refuse it (1449,
-/// its definer does not exist). A name stored only at other hosts is never
-/// one that reads everything.
-pub(crate) async fn definer_account(sess: &Session, definer: &str) -> Result<Definer> {
+/// An account configured at startup comes first, as at login. A definer
+/// that matches no account is [`Definer::Missing`]: a view whose definer
+/// was dropped reads nothing. It used to read everything, as a definer
+/// with no stored account. The one exception is `root`, ElyraSQL's own
+/// administrator, when no stored account matches it.
+pub(crate) async fn definer_account(
+    sess: &Session,
+    definer: &str,
+    startup: &(dyn Fn(&str) -> bool + Send + Sync),
+) -> Result<Definer> {
     let (name, host) = definer.rsplit_once('@').unwrap_or((definer, "%"));
     let host = host.to_lowercase();
     // A name or host that holds an id's separator could name an id itself.
-    if !valid_account_part(name) || !valid_account_part(&host) {
+    if name.is_empty() || !valid_account_part(name) || !valid_account_part(&host) {
         return Ok(Definer::Missing);
     }
-    if let Some(id) = resolve_account(sess, name, &host).await? {
-        return Ok(Definer::Account(id));
+    if startup(name) {
+        return Ok(Definer::Startup);
     }
+    // (host, id) of every account named `name`.
+    let mut found: Vec<(String, String)> = Vec::new();
     if sess.get(user_key(name)).await?.is_some() {
-        return Ok(Definer::Account(name.to_string()));
+        found.push((stored_host(sess, name).await?, name.to_string()));
     }
-    let hosts = user_key(&format!("{name}{}", elyra_core::users::HOST_SEPARATOR));
-    if !sess.scan_batch(hosts.clone(), None, 1).await?.is_empty() {
-        return Ok(Definer::Missing);
+    let prefix = user_key(&format!("{name}{}", elyra_core::users::HOST_SEPARATOR));
+    let mut after = None;
+    loop {
+        let batch = sess.scan_batch(prefix.clone(), after, 512).await?;
+        for (key, _) in &batch {
+            let id = String::from_utf8_lossy(&key[USER_PREFIX.len()..]).to_string();
+            found.push((stored_host(sess, &id).await?, id));
+        }
+        if batch.len() < 512 {
+            break;
+        }
+        after = batch.last().map(|(k, _)| k.clone());
     }
-    Ok(Definer::Unstored)
+    let pairs: Vec<(String, String)> = found
+        .iter()
+        .map(|(host, _)| (name.to_string(), host.clone()))
+        .collect();
+    let client = elyra_core::users::ClientHost::definer(&host);
+    Ok(match elyra_core::users::pick_login(&pairs, name, &client) {
+        Some(i) => Definer::Account(found[i].1.clone()),
+        // `root` with no stored account to match is ElyraSQL's own
+        // administrator, the definer procedures and triggers run as
+        // (`crate::sessfn::DEFINER`) -- on a server started without
+        // accounts, the one its first views were created by.
+        None if name == ROOT_DEFINER => Definer::Startup,
+        None => Definer::Missing,
+    })
 }
 
 /// An account id as MySQL shows the account: `` `name`@`host` ``.
@@ -486,6 +735,7 @@ async fn account_keys(sess: &Session, name: &str) -> Result<Vec<Vec<u8>>> {
         user_key(name),
         role_flag_key(name),
         elyra_core::users::ugrant_key(name),
+        elyra_core::users::account_lock_key(name),
     ];
     for prefix in [
         table_grant_prefix(name),
@@ -650,11 +900,6 @@ pub async fn execute(
     privilege: Privilege,
 ) -> Result<QueryResult> {
     let toks = tokenize(sql);
-    let w = |i: usize| {
-        toks.get(i)
-            .map(|t| t.text().to_string())
-            .unwrap_or_default()
-    };
 
     // SHOW GRANTS [FOR user] — readable; others require Admin.
     if toks.first().map(|t| t.is_word("show")).unwrap_or(false) {
@@ -688,8 +933,8 @@ pub async fn execute(
             // is an account already created by this statement: `CREATE ROLE
             // r, r` is MySQL's 1396 too. `'r'@'localhost'` and `'r'@'%'` are
             // two roles.
-            if name.is_empty() {
-                return Err(anonymous_refused());
+            if let Some(refused) = name_refused(&name) {
+                return Err(refused);
             }
             let id = account_id(&name, &host);
             if queued.contains(&id) || !account_free(sess, &name, &host).await? {
@@ -768,30 +1013,18 @@ pub async fn execute(
         // used to be read: `CREATE USER a ..., b ...` answered OK without
         // creating `b`.
         loop {
-            let (name, host, mut j) = parse_account(&toks, i)
+            let (name, host, j) = parse_account(&toks, i)
                 .ok_or_else(|| Error::Parse("CREATE USER: expected a user name".into()))?;
-            // IDENTIFIED [WITH plugin] [BY 'pw' | AS 'hash'] (none → empty
-            // password), read up to this account's end: the scan for BY used
-            // to run on into the next account's.
-            let mut password = String::new();
-            if toks.get(j).is_some_and(|t| t.is_word("identified")) {
-                j += 1;
-                if toks.get(j).is_some_and(|t| t.is_word("with")) {
-                    j += 2; // the plugin
-                }
-                if toks.get(j).is_some_and(|t| t.is_word("by")) {
-                    password = w(j + 1);
-                    j += 2;
-                } else if toks.get(j).is_some_and(|t| t.is_word("as")) {
-                    j += 2;
-                }
-            }
+            // IDENTIFIED ... (none: no password), read up to this account's
+            // end: the scan for BY used to run on into the next account's.
+            let (credential, j) = parse_identified(&toks, j)?;
+            let credential = credential.unwrap_or(Credential::Password(String::new()));
             i = j;
             // All or nothing, as in MySQL: an existing account, or one this
             // statement already names (`CREATE USER u, u`: 1396), writes none.
             // `'u'@'localhost'` and `'u'@'%'` are two accounts.
-            if name.is_empty() {
-                return Err(anonymous_refused());
+            if let Some(refused) = name_refused(&name) {
+                return Err(refused);
             }
             let id = account_id(&name, &host);
             if queued.contains(&id) || !account_free(sess, &name, &host).await? {
@@ -802,9 +1035,8 @@ pub async fn execute(
                 skipped.push((name, host));
             } else {
                 let name = id;
-                check_password_policy(&password)?;
                 let rec = UserRecord {
-                    digest: password_digest(password.as_bytes()),
+                    digest: credential.digest()?,
                     privilege: Privilege::Read,
                 };
                 // A new account has no privileges until granted some (MySQL's
@@ -828,6 +1060,12 @@ pub async fn execute(
                 break;
             }
         }
+        // The options apply to every account the statement creates.
+        if parse_account_options(&toks, i)? == Some(true) {
+            for id in &queued {
+                puts.push((elyra_core::users::account_lock_key(id), vec![1]));
+            }
+        }
         sess.commit_write(puts, deletes).await?;
         skipped_notes(3163, "already exists", &skipped);
         return Ok(QueryResult::Affected(0));
@@ -838,11 +1076,13 @@ pub async fn execute(
         return drop_accounts(&toks, sess, "DROP USER").await;
     }
 
-    // ALTER USER spec IDENTIFIED BY 'pw'  |  SET PASSWORD [FOR spec] = 'pw'
-    if toks.first().map(|t| t.is_word("alter")).unwrap_or(false)
-        || toks.first().map(|t| t.is_word("set")).unwrap_or(false)
-    {
-        return set_password(&toks, sess, &w).await;
+    // ALTER USER spec [IDENTIFIED ...] [, spec ...] [options]
+    if toks.first().map(|t| t.is_word("alter")).unwrap_or(false) {
+        return alter_user(&toks, sess).await;
+    }
+    // SET PASSWORD FOR spec = 'pw'
+    if toks.first().map(|t| t.is_word("set")).unwrap_or(false) {
+        return set_password(&toks, sess).await;
     }
 
     // GRANT / REVOKE
@@ -910,76 +1150,95 @@ async fn drop_accounts(toks: &[Tok], sess: &Session, op: &'static str) -> Result
     Ok(QueryResult::Affected(0))
 }
 
-async fn set_password(
-    toks: &[Tok],
-    sess: &Session,
-    w: &impl Fn(usize) -> String,
-) -> Result<QueryResult> {
-    // Locate the target user and the new password.
-    let alter = toks[0].is_word("alter");
-    let mut if_exists = false;
-    let (name, host, pw) = if alter {
-        let mut i = 2;
-        if toks.get(i).is_some_and(|t| t.is_word("if"))
-            && toks.get(i + 1).is_some_and(|t| t.is_word("exists"))
-        {
-            if_exists = true;
-            i += 2;
-        }
-        let (name, host, mut j) = parse_account(toks, i)
+/// `ALTER USER [IF EXISTS] spec [IDENTIFIED ...] [, spec ...] [options]`:
+/// each account's password, and `ACCOUNT LOCK` / `UNLOCK` for all of them.
+/// All or nothing, as in MySQL: an account that does not exist is 1396 and
+/// changes none (`IF EXISTS`: note 3162, and the others change). Only the
+/// first account used to change.
+async fn alter_user(toks: &[Tok], sess: &Session) -> Result<QueryResult> {
+    let mut i = 2;
+    let if_exists = toks.get(i).is_some_and(|t| t.is_word("if"))
+        && toks.get(i + 1).is_some_and(|t| t.is_word("exists"));
+    if if_exists {
+        i += 2;
+    }
+    let mut specs = Vec::new();
+    loop {
+        let (name, host, j) = parse_account(toks, i)
             .ok_or_else(|| Error::Parse("ALTER USER: expected a user name".into()))?;
-        while j < toks.len() && !toks[j].is_word("by") {
-            j += 1;
-        }
-        // Without `IDENTIFIED BY` there is no password to set: an `ALTER
-        // USER u ACCOUNT LOCK` used to set the empty one.
-        if j >= toks.len() {
-            return Err(Error::Unsupported(
-                "ALTER USER: only IDENTIFIED BY 'password' is supported".into(),
-            ));
-        }
-        (name, host, w(j + 1))
-    } else {
-        // SET PASSWORD [FOR spec] = 'pw'
-        let mut i = 2; // after SET PASSWORD
-        let (name, host) = if toks.get(i).map(|t| t.is_word("for")).unwrap_or(false) {
-            let (n, h, j) = parse_account(toks, i + 1)
-                .ok_or_else(|| Error::Parse("SET PASSWORD FOR: expected a user name".into()))?;
-            i = j;
-            (n, h)
-        } else {
-            return Err(Error::Query(
-                "SET PASSWORD without FOR is not supported (specify FOR '<user>')".into(),
-            ));
-        };
-        // expect = 'pw'   (PASSWORD('pw') form: the quoted arg is the value)
-        while i < toks.len() && !matches!(toks[i], Tok::Sym('=')) {
+        let (credential, j) = parse_identified(toks, j)?;
+        specs.push((name, host, credential));
+        i = j;
+        if matches!(toks.get(i), Some(Tok::Sym(','))) {
             i += 1;
-        }
-        // find the first string token after '='
-        let mut pw = String::new();
-        for t in toks.iter().skip(i + 1) {
-            if let Tok::Str(s) = t {
-                pw = s.clone();
-                break;
-            }
-        }
-        (name, host, pw)
-    };
-
-    // An account that does not exist is MySQL's 1396 for ALTER USER, 1133
-    // for SET PASSWORD.
-    // `ALTER USER IF EXISTS` notes it (3162).
-    let Some(id) = resolve_account(sess, &name, &host).await? else {
-        if if_exists {
-            skipped_notes(3162, "does not exist", &[(name, host)]);
-            return Ok(QueryResult::Affected(0));
-        }
-        return Err(if alter {
-            Error::AccountOperation("ALTER USER", name, host)
         } else {
-            Error::NoMatchingUser
-        });
+            break;
+        }
+    }
+    let lock = parse_account_options(toks, i)?;
+    let mut puts = Vec::new();
+    let mut deletes = Vec::new();
+    let mut skipped = Vec::new();
+    for (name, host, credential) in specs {
+        let Some(id) = resolve_account(sess, &name, &host).await? else {
+            if if_exists {
+                skipped.push((name, host));
+                continue;
+            }
+            return Err(Error::AccountOperation("ALTER USER", name, host));
+        };
+        if let Some(credential) = credential {
+            let bytes = sess
+                .get(user_key(&id))
+                .await?
+                .ok_or_else(|| Error::Storage("corrupt user record".into()))?;
+            let mut rec =
+                decode_user(&bytes).ok_or_else(|| Error::Storage("corrupt user record".into()))?;
+            rec.digest = credential.digest()?;
+            puts.push((user_key(&id), encode_user(&rec)));
+        }
+        match lock {
+            Some(true) => puts.push((elyra_core::users::account_lock_key(&id), vec![1])),
+            Some(false) => deletes.push(elyra_core::users::account_lock_key(&id)),
+            None => {}
+        }
+    }
+    sess.commit_write(puts, deletes).await?;
+    skipped_notes(3162, "does not exist", &skipped);
+    Ok(QueryResult::Affected(0))
+}
+
+/// `SET PASSWORD FOR spec = 'pw'`. `TO RANDOM`, `REPLACE` and `RETAIN
+/// CURRENT PASSWORD` are refused (1235); MySQL 5.7's `= PASSWORD('pw')` is
+/// a syntax error, as in MySQL 8.4. They used to set the empty password, or
+/// the first string anywhere after `=`.
+async fn set_password(toks: &[Tok], sess: &Session) -> Result<QueryResult> {
+    let word = |i: usize, kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
+    if !word(2, "for") {
+        return Err(Error::Query(
+            "SET PASSWORD without FOR is not supported (specify FOR '<user>')".into(),
+        ));
+    }
+    let (name, host, i) = parse_account(toks, 3)
+        .ok_or_else(|| Error::Parse("SET PASSWORD FOR: expected a user name".into()))?;
+    if word(i, "to") && word(i + 1, "random") {
+        return Err(not_supported("SET PASSWORD ... TO RANDOM"));
+    }
+    if !matches!(toks.get(i), Some(Tok::Sym('='))) {
+        return Err(syntax_near(toks, i));
+    }
+    let Some(Tok::Str(pw)) = toks.get(i + 1) else {
+        return Err(syntax_near(toks, i + 1));
+    };
+    if word(i + 2, "replace") || word(i + 2, "retain") {
+        return Err(not_supported("REPLACE or RETAIN CURRENT PASSWORD"));
+    }
+    if toks.len() > i + 2 {
+        return Err(syntax_near(toks, i + 2));
+    }
+    // An account that does not exist is MySQL's 1133.
+    let Some(id) = resolve_account(sess, &name, &host).await? else {
+        return Err(Error::NoMatchingUser);
     };
     let bytes = sess
         .get(user_key(&id))
@@ -987,8 +1246,7 @@ async fn set_password(
         .ok_or_else(|| Error::Storage("corrupt user record".into()))?;
     let mut rec =
         decode_user(&bytes).ok_or_else(|| Error::Storage("corrupt user record".into()))?;
-    check_password_policy(&pw)?;
-    rec.digest = password_digest(pw.as_bytes());
+    rec.digest = Credential::Password(pw.clone()).digest()?;
     sess.commit_write(vec![(user_key(&id), encode_user(&rec))], vec![])
         .await?;
     Ok(QueryResult::Affected(0))

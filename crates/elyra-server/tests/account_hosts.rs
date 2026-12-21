@@ -207,3 +207,59 @@ async fn the_process_list_shows_the_user_name() {
     second.disconnect().await.unwrap();
     first.disconnect().await.unwrap();
 }
+
+/// A locked account checks its password, as MySQL 8.4.3 does (measured):
+/// the right one is 3118 `Access denied for user 'hx_lk'@'localhost'.
+/// Account is locked.`, a wrong one 1045; a role logged in as with its
+/// password (none) is 3118 too. A locked `'u'@'localhost'` is not passed
+/// over for `'u'@'%'`. `ACCOUNT LOCK` used to be ignored.
+#[tokio::test]
+async fn a_locked_account_is_refused_with_3118() {
+    let srv = server().await;
+    admin(
+        &srv,
+        &[
+            "CREATE USER hx_lk IDENTIFIED BY 'pw_lk111' ACCOUNT LOCK",
+            "CREATE USER 'hx_lk3'@'localhost' IDENTIFIED BY 'pw_lk444' ACCOUNT LOCK",
+            "CREATE USER 'hx_lk3'@'%' IDENTIFIED BY 'pw_lk444'",
+            "CREATE ROLE hx_rl",
+        ],
+    )
+    .await;
+    let locked = |user: &str| {
+        Err((
+            3118,
+            format!("Access denied for user '{user}'@'localhost'. Account is locked."),
+        ))
+    };
+    assert_eq!(login(&srv, "hx_lk", "pw_lk111").await, locked("hx_lk"));
+    assert_eq!(login(&srv, "hx_lk", "wrong-pw").await, denied("hx_lk"));
+    assert_eq!(login(&srv, "hx_lk3", "pw_lk444").await, locked("hx_lk3"));
+    assert_eq!(login(&srv, "hx_rl", "").await, locked("hx_rl"));
+    admin(&srv, &["ALTER USER hx_lk ACCOUNT UNLOCK"]).await;
+    assert_eq!(
+        login(&srv, "hx_lk", "pw_lk111").await,
+        Ok("hx_lk@localhost hx_lk@%".into())
+    );
+}
+
+/// An account restored from mysqldump's `IDENTIFIED WITH
+/// mysql_native_password AS '*hash'` logs in with its password: the hash
+/// was ignored and the password set to `''`.
+#[tokio::test]
+async fn a_native_password_hash_logs_in() {
+    let srv = server().await;
+    admin(
+        &srv,
+        &["CREATE USER hx_n1 IDENTIFIED WITH mysql_native_password AS '*2470C0C06DEE42FD1618BB99005ADCA2EC9D1E19'"],
+    )
+    .await;
+    assert_eq!(
+        login(&srv, "hx_n1", "password").await,
+        Ok("hx_n1@localhost hx_n1@%".into())
+    );
+    assert_eq!(
+        connect(&srv, "hx_n1", "").await.err().map(|(code, _)| code),
+        Some(1045)
+    );
+}

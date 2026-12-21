@@ -561,12 +561,77 @@ async fn a_view_reads_as_its_definer_at_its_host() {
         as_account(&e, &reader, "reader", "SELECT * FROM v_local").await,
         Err(refused)
     );
-    // A definer whose name is stored only at other hosts reads nothing.
+    // A definer whose name is stored only at other hosts matches no
+    // account: 1449 to an administrator (this session is `root`'s).
     assert_eq!(
-        as_account(&e, &reader, "reader", "SELECT * FROM v_none")
-            .await
-            .map_err(|(code, _)| code),
-        Err(1356)
+        as_account(&e, &reader, "reader", "SELECT * FROM v_none").await,
+        Err((
+            1449,
+            "The user specified as a definer ('hx_g'@'%') does not exist".to_string()
+        ))
+    );
+}
+
+/// A view whose definer was dropped reads nothing; it used to read
+/// everything, as if its definer were an account configured at startup.
+/// Measured on MySQL 8.4.3: `SELECT` from a view whose definer `'rep'@'%'`
+/// was dropped is 1449 for root and, for an account without SUPER, 1045
+/// naming that account (`Access denied for user 'hx_bob'@'%' (using
+/// password: YES)`). A view whose definer `'app'@'localhost'` was dropped
+/// while `'app'@'%'` exists runs as `'app'@'%'`, as a login from
+/// `localhost` would pick it.
+#[tokio::test]
+async fn a_dropped_definer_reads_nothing() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE USER 'app'@'%' IDENTIFIED BY 'pw_app11'",
+        "GRANT SELECT ON t TO 'app'@'%'",
+        "CREATE USER 'app'@'localhost' IDENTIFIED BY 'pw_app22'",
+        "CREATE DEFINER='app'@'localhost' VIEW vapp AS SELECT v FROM t",
+        "CREATE USER 'rep'@'%' IDENTIFIED BY 'pw_rep11'",
+        "GRANT SELECT ON t TO 'rep'@'%'",
+        "CREATE DEFINER='rep'@'%' VIEW vrep AS SELECT v FROM t",
+        "CREATE USER bob IDENTIFIED BY 'pw_bob11'",
+        "GRANT SELECT ON vapp TO bob",
+        "GRANT SELECT ON vrep TO bob",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    let (bob, bob_id) = login(&e, "bob", "%").await;
+    let denied = (
+        1356,
+        "View 'elyra.vapp' references invalid table(s) or column(s) or function(s) \
+         or definer/invoker of view lack rights to use them"
+            .to_string(),
+    );
+    assert_eq!(
+        as_account(&e, &bob, &bob_id, "SELECT * FROM vapp").await,
+        Err(denied)
+    );
+    assert_eq!(
+        as_account(&e, &bob, &bob_id, "SELECT * FROM vrep").await,
+        Ok(vec!["10".to_string()])
+    );
+    ok(&e, &s, "DROP USER 'app'@'localhost'").await;
+    ok(&e, &s, "DROP USER 'rep'@'%'").await;
+    assert_eq!(
+        as_account(&e, &bob, &bob_id, "SELECT * FROM vapp").await,
+        Ok(vec!["10".to_string()])
+    );
+    assert_eq!(
+        as_account(&e, &bob, &bob_id, "SELECT * FROM vrep").await,
+        Err((
+            1045,
+            "Access denied for user 'bob'@'%' (using password: YES)".to_string()
+        ))
+    );
+    // `root`, an account configured at startup (an embedded session's).
+    assert_eq!(
+        as_account(&e, &e.session(), "root", "SELECT * FROM vrep").await,
+        Err((
+            1449,
+            "The user specified as a definer ('rep'@'%') does not exist".to_string()
+        ))
     );
 }
 
@@ -655,8 +720,8 @@ async fn accounts_stored_without_a_host_are_at_percent() {
 /// A view whose definer names a host no account of that name has -- as
 /// mysqldump writes `DEFINER=`app`@`localhost`` for a database whose
 /// account was created without a host -- reads as the account at `%`, as it
-/// did before accounts had hosts. (ElyraSQL's compatibility rule: MySQL
-/// would refuse it, its definer not existing.)
+/// did before accounts had hosts, and as MySQL 8.4.3 does (measured: a
+/// definer `'hx_app'@'10.0.0.1'` runs as `'hx_app'@'%'`).
 #[tokio::test]
 async fn a_view_from_before_keeps_its_definer() {
     let (e, s) = engine().await;

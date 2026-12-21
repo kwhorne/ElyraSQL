@@ -17,7 +17,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use elyra_core::users::UserRecord;
 use elyra_core::users::{
-    decode_role_host, decode_user, id_host, pick_login, role_flag_key, user_key,
+    account_lock_key, decode_role_host, decode_user, id_host, pick_login, role_flag_key, user_key,
     valid_account_part, ClientHost, HOST_SEPARATOR, USER_PREFIX,
 };
 use elyra_core::Privilege;
@@ -32,6 +32,18 @@ pub struct Login {
     pub id: String,
     digest: [u8; 20],
     pub privilege: Privilege,
+    /// A role, or an account with `ACCOUNT LOCK`: its password is checked,
+    /// and a right one is refused with MySQL's 3118.
+    pub locked: bool,
+}
+
+/// Why a login is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// MySQL's 1045: no account, or a wrong password.
+    Denied,
+    /// MySQL's 3118: the right password for a locked account (or a role).
+    Locked,
 }
 
 /// Failed-login tracking for one account (brute-force lockout).
@@ -129,9 +141,9 @@ impl Auth {
     /// rules ([`elyra_core::users::pick_login`]): of the accounts named
     /// `user` and the anonymous ones, the one with the most specific host
     /// that matches the client. `None` when none matches -- and when the one
-    /// that does is a role (a locked account in MySQL) or anonymous, which
-    /// ElyraSQL does not log in as: a less specific account is never tried
-    /// in its place.
+    /// that does is anonymous, which ElyraSQL does not log in as: a less
+    /// specific account is never tried in its place. A role is returned
+    /// locked, as MySQL's are, and so is an account with `ACCOUNT LOCK`.
     fn persistent(&self, user: &str, client: &ClientHost) -> Option<Login> {
         if user.is_empty() || !valid_account_part(user) {
             return None;
@@ -164,14 +176,16 @@ impl Auth {
             .map(|(name, host, _, _)| (name.clone(), host.clone()))
             .collect();
         let (name, _, id, role) = &found[pick_login(&pairs, user, client)?];
-        if name.is_empty() || *role {
+        if name.is_empty() {
             return None;
         }
         let rec = decode_user(&snap.get(&user_key(id)).ok()??)?;
+        let locked = *role || snap.get(&account_lock_key(id)).ok()?.is_some();
         Some(Login {
             id: id.clone(),
             digest: rec.digest,
             privilege: rec.privilege,
+            locked,
         })
     }
 
@@ -199,6 +213,7 @@ impl Auth {
                 id: user.to_string(),
                 digest: *d,
                 privilege: *p,
+                locked: false,
             });
         }
         self.persistent(user, client)
@@ -222,17 +237,34 @@ impl Auth {
         client: &ClientHost,
         salt: &[u8],
         auth_data: &[u8],
-    ) -> Option<(String, Privilege)> {
-        let user = std::str::from_utf8(username).ok()?;
+    ) -> Result<(String, Privilege), Refusal> {
+        self.check(username, client, |digest| {
+            native_matches(digest, salt, auth_data)
+        })
+    }
+
+    /// A login as `username` from `client`, `matches` checking what the
+    /// client sent against the account's digest. As in MySQL, a locked
+    /// account's password is checked first: a wrong one is 1045, a right one
+    /// 3118.
+    fn check(
+        &self,
+        username: &[u8],
+        client: &ClientHost,
+        matches: impl Fn(&[u8; 20]) -> bool,
+    ) -> Result<(String, Privilege), Refusal> {
+        let user = std::str::from_utf8(username).map_err(|_| Refusal::Denied)?;
         if self.is_open() {
-            return Some((user.to_string(), Privilege::Admin));
+            return Ok((user.to_string(), Privilege::Admin));
         }
         let account = self.login(user, client);
-        let ok = account
-            .as_ref()
-            .is_some_and(|a| native_matches(&a.digest, salt, auth_data));
+        let ok = account.as_ref().is_some_and(|a| matches(&a.digest));
         self.count_failure(account.as_ref(), ok);
-        account.filter(|_| ok).map(|a| (a.id, a.privilege))
+        match account {
+            Some(a) if ok && a.locked => Err(Refusal::Locked),
+            Some(a) if ok => Ok((a.id, a.privilege)),
+            _ => Err(Refusal::Denied),
+        }
     }
 
     /// Brute-force accounting for one login attempt at `account`: only known
@@ -284,17 +316,15 @@ impl Auth {
         username: &[u8],
         client: &ClientHost,
         password: &[u8],
-    ) -> Option<(String, Privilege)> {
-        let user = std::str::from_utf8(username).ok()?;
-        if self.is_open() {
-            return Some((user.to_string(), Privilege::Admin));
-        }
-        let account = self.login(user, client);
-        let ok = account
-            .as_ref()
-            .is_some_and(|a| ct_eq(&double_sha1(password), &a.digest));
-        self.count_failure(account.as_ref(), ok);
-        account.filter(|_| ok).map(|a| (a.id, a.privilege))
+    ) -> Result<(String, Privilege), Refusal> {
+        let digest = double_sha1(password);
+        self.check(username, client, |stored| ct_eq(&digest, stored))
+    }
+
+    /// Whether `name` is an account configured at startup (`--user`,
+    /// `--auth`).
+    pub fn is_startup_account(&self, name: &str) -> bool {
+        self.bootstrap.contains_key(name)
     }
 
     /// PEM (SPKI) of the RSA public key clients use to encrypt the password for
@@ -403,7 +433,7 @@ mod tests {
     fn open_mode_accepts_all() {
         assert!(Auth::open()
             .verify(b"anyone", &local(), b"salt................", b"")
-            .is_some());
+            .is_ok());
     }
 
     #[test]
@@ -421,9 +451,9 @@ mod tests {
             resp[i] = stage1[i] ^ token[i];
         }
         let auth = Auth::single("root", "s3cret");
-        assert!(auth.verify(b"root", &local(), &salt, &resp).is_some());
-        assert!(auth.verify(b"root", &local(), &salt, &[0u8; 20]).is_none());
-        assert!(auth.verify(b"nobody", &local(), &salt, &resp).is_none());
+        assert!(auth.verify(b"root", &local(), &salt, &resp).is_ok());
+        assert!(auth.verify(b"root", &local(), &salt, &[0u8; 20]).is_err());
+        assert!(auth.verify(b"nobody", &local(), &salt, &resp).is_err());
     }
 
     #[test]
@@ -452,8 +482,8 @@ mod tests {
         assert!(!auth.is_open());
         assert!(auth
             .verify(b"reporting", &local(), &generate_salt(), b"")
-            .is_none());
-        assert!(auth.verify_cleartext(b"reporting", &local(), b"").is_none());
+            .is_err());
+        assert!(auth.verify_cleartext(b"reporting", &local(), b"").is_err());
     }
 
     /// Store `(name, host, password, role)` accounts as the engine does.
@@ -484,6 +514,7 @@ mod tests {
             &ClientHost::parse(client),
             password.as_bytes(),
         )
+        .ok()
         .map(|(id, _)| id)
     }
 
@@ -538,6 +569,17 @@ mod tests {
         .await;
         assert_eq!(login_id(&auth, "r", "127.0.0.1", "pw-1"), None);
         assert_eq!(login_id(&auth, "r", "127.0.0.1", ""), None);
+        // As in MySQL 8.4.3 (measured): the role's own password -- none --
+        // is 3118, another 1045.
+        let local = ClientHost::parse("127.0.0.1");
+        assert_eq!(
+            auth.verify_cleartext(b"r", &local, b""),
+            Err(Refusal::Locked)
+        );
+        assert_eq!(
+            auth.verify_cleartext(b"r", &local, b"pw-1"),
+            Err(Refusal::Denied)
+        );
         assert_eq!(login_id(&auth, "r", "10.0.0.1", "pw-1"), Some("r".into()));
         // MySQL would log `x` in from localhost as ''@'localhost'.
         assert_eq!(login_id(&auth, "x", "127.0.0.1", "pw-1"), None);
@@ -556,7 +598,7 @@ mod tests {
         assert_eq!(login_id(&auth, "", "10.0.0.1", ""), None);
         assert!(auth
             .verify(b"", &ClientHost::parse("127.0.0.1"), &generate_salt(), b"")
-            .is_none());
+            .is_err());
         assert_eq!(login_id(&auth, "nobody", "10.0.0.1", ""), None);
     }
 
@@ -566,5 +608,40 @@ mod tests {
     async fn a_user_name_with_a_nul_is_refused() {
         let auth = stored(&[("u", "localhost", "pw-1", false)]).await;
         assert_eq!(login_id(&auth, "u\0localhost", "10.0.0.1", "pw-1"), None);
+    }
+
+    /// A locked account (`ACCOUNT LOCK`) checks its password, as MySQL
+    /// 8.4.3 does (measured): the right one is 3118, a wrong one 1045; and
+    /// a locked `'u'@'localhost'` is not passed over for `'u'@'%'`.
+    #[tokio::test]
+    async fn a_locked_account_is_refused_after_its_password() {
+        let auth = stored(&[
+            ("lk", "localhost", "pw-lk-1", false),
+            ("lk", "%", "pw-lk-1", false),
+        ])
+        .await;
+        let db = auth.db.clone().unwrap();
+        db.commit(
+            vec![(
+                account_lock_key(&elyra_core::users::account_id("lk", "localhost")),
+                vec![1],
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let local = ClientHost::parse("127.0.0.1");
+        assert_eq!(
+            auth.verify_cleartext(b"lk", &local, b"pw-lk-1"),
+            Err(Refusal::Locked)
+        );
+        assert_eq!(
+            auth.verify_cleartext(b"lk", &local, b"wrong"),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(
+            login_id(&auth, "lk", "10.0.0.1", "pw-lk-1"),
+            Some("lk".into())
+        );
     }
 }

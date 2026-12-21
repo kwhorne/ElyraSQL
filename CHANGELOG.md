@@ -18,13 +18,45 @@ All notable changes to ElyraSQL are documented here. The format is based on
   reach `'u'@'%'`; they now name `'u'@'localhost'`, which must exist
   (1410, 1396, 1141, 1133 otherwise, as in MySQL).
 - A loopback client is `localhost`, as MySQL resolves it: `USER()` and the
-  1142/1143 errors say `u@localhost` where they said `u@127.0.0.1`.
-- A view whose `DEFINER` names a host no account of that name has (as
-  mysqldump writes `` DEFINER=`app`@`localhost` ``) keeps running as
-  `'app'@'%'`, as before.
-- An older version still opens the file. There, an account created at a
-  host other than `%` can neither log in nor be named; accounts at `%` work
-  as before.
+  1142/1143 errors say `u@localhost` where they said `u@127.0.0.1`. A
+  client that reaches the server through a proxy or tunnel on the same
+  machine connects from the loopback, so it matches `'u'@'localhost'`
+  accounts whatever its real address.
+- A view runs as the account its `DEFINER` matches, as in MySQL: the
+  account of that name a login from the definer's host would use, so
+  `` DEFINER=`app`@`localhost` `` (as mysqldump writes it) runs as
+  `'app'@'localhost'`, or as `'app'@'%'` when there is none. **A view whose
+  definer matches no account -- dropped, or never created -- is refused**:
+  1449 for an administrator, 1045 for anyone else, as in MySQL. It used to
+  read everything. A view whose definer is an account configured at
+  startup (`--user`, `--auth`), or `root` when no stored account matches
+  it (ElyraSQL's own administrator, which procedures and triggers run as),
+  reads everything, as before. Recreate a view whose definer you dropped,
+  with `DEFINER` naming an account that exists.
+- `CREATE USER`, `ALTER USER` and `SET PASSWORD` refuse the clauses
+  ElyraSQL does not carry out (1235) where they used to be accepted and
+  ignored, or worse: `PASSWORD EXPIRE`, `REQUIRE SSL`, resource limits,
+  `FAILED_LOGIN_ATTEMPTS`, `COMMENT`, `DEFAULT ROLE`, `IDENTIFIED BY RANDOM
+  PASSWORD`, `TO RANDOM`, plugins other than `mysql_native_password` and
+  `caching_sha2_password`. MySQL 5.7's `IDENTIFIED BY PASSWORD '*hash'`
+  and `= PASSWORD('pw')`, and `IDENTIFIED BY` with no password, are syntax
+  errors (1064), as in MySQL 8.4. A script that used them needs editing.
+  The defaults `SHOW CREATE USER` writes (`REQUIRE NONE PASSWORD EXPIRE
+  DEFAULT ACCOUNT UNLOCK ...`) are accepted.
+- `CREATE USER` and `CREATE ROLE` refuse a name with `::` in it or ending
+  in `:` (1235). An account an earlier version created with such a name
+  keeps working, and the server logs a warning for it at start: its grants
+  are stored under keys another account can read as its own. Drop it and
+  create it under another name.
+- `--user ''` and `--auth ':password'` are refused at start.
+- **Downgrading below this version is unsupported, and unsafe**, once an
+  account at a host other than `%`, a locked account, or a view whose
+  definer names such an account exists. An older version opens the file,
+  but it ignores account locks, and it reads a view whose definer is
+  `'rep'@'localhost'` as having no stored account -- so that view reads
+  every table. Accounts at `%` and their views are stored exactly as
+  before. To downgrade, first drop the accounts at other hosts and the
+  views they define, and unlock the locked accounts.
 
 ### Added
 
@@ -45,20 +77,58 @@ All notable changes to ElyraSQL are documented here. The format is based on
   is `u@localhost` for that account; 1044, 1045 and 3530 name the account,
   1142 and 1143 the client, as in MySQL. A refused login is
   `Access denied for user 'u'@'localhost' (using password: YES)`.
-- `ALTER USER IF EXISTS` (note 3162 for an account that does not exist).
+- **`ACCOUNT LOCK` and `ACCOUNT UNLOCK`** on `CREATE USER` and `ALTER
+  USER`. A locked account's login is refused after its password is checked,
+  as in MySQL: the right password is 3118 (`Access denied for user
+  'u'@'localhost'. Account is locked.`), a wrong one 1045.
+  `mysql.user.account_locked` shows it. A role is a locked account: logging
+  in as one is 3118 too, where it was 1045.
+- `IDENTIFIED WITH mysql_native_password AS '*...'`, as mysqldump writes an
+  account, keeps its password: ElyraSQL stores the same digest. A hash of
+  another form is MySQL's 1827. `IDENTIFIED WITH caching_sha2_password BY
+  'pw'` sets the password.
+- `ALTER USER a IDENTIFIED BY ..., b IDENTIFIED BY ...` changes every
+  account named, or none (1396). `ALTER USER IF EXISTS` (note 3162 for an
+  account that does not exist).
 
 ### Fixed
 
+- **Security: a `caching_sha2_password` login could get a session with no
+  account, which reads everything** (since 0.9.9, with
+  `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`). A login with no password
+  to an account that had none was let in if the password check failed but
+  an earlier look had found the account needed no password: given a
+  password, or dropped, in between, the login answered OK without setting
+  an account, and the session read every table (`CURRENT_USER()` was
+  `root@%`). `COM_CHANGE_USER` took the same path. Only a password check
+  that succeeds lets a client in now, and a session is never built without
+  the account its login set: the server refuses it (1045) whatever the
+  protocol layer concluded.
+- **Security: a view whose definer was dropped read every table** (since
+  1.12.7). Its definer was no stored account, which was taken for an
+  account configured at startup. It is 1449 or 1045 now, as in MySQL.
+- **Security: account names with `::` shared their grants** (since 0.5.0).
+  `CREATE USER 'k::b'` and a grant to it on `secret` let `'k'` read a table
+  named `b::secret`, and `DROP USER 'k'` deleted `'k::b'`'s grants. Such
+  names are refused now (see Upgrading).
 - **Security: an empty user name logged in as the server itself.** With an
   anonymous account stored (`CREATE USER ''`, accepted until now), a client
   that sent an empty user name and that account's password was let in, and
   its session ran with no account: it read every table, whatever its
   grants. ElyraSQL no longer creates anonymous accounts and never logs in
-  as one: when the account MySQL would pick is anonymous, or a role, the
-  login is refused (1045) rather than tried as a less specific account.
-- `ALTER USER u` without `IDENTIFIED BY` (`ALTER USER u ACCOUNT LOCK`) set
-  the empty password when the password policy was off. It is refused
-  (1235).
+  as one: when the account MySQL would pick is anonymous, the login is
+  refused (1045) rather than tried as a less specific account. `--user ''`
+  and `--auth ':pw'` configured such an administrator at startup; they are
+  refused.
+- **Account clauses that did something else.** `ACCOUNT LOCK` and
+  `PASSWORD EXPIRE` were ignored, so the account still logged in;
+  `IDENTIFIED BY RANDOM PASSWORD` set the password `RANDOM`, `IDENTIFIED BY
+  PASSWORD '*hash'` the password `PASSWORD`, `IDENTIFIED WITH
+  mysql_native_password AS '*hash'` and `SET PASSWORD ... TO RANDOM` the
+  empty password, `= PASSWORD(CONCAT('a','b'))` the password `a`, and
+  `ALTER USER u IDENTIFIED BY` (nothing after) or `ALTER USER u ACCOUNT
+  LOCK` the empty password; `ALTER USER a ..., b ...` changed only `a`.
+  Each is carried out or refused now (see Added and Upgrading).
 - `GRANT ... TO` an account that does not exist is 1410, `REVOKE ... FROM`
   one 1141, `ALTER USER` 1396 and `SET PASSWORD FOR` 1133, with MySQL's
   text; they were 1105. 1141 has MySQL's SQLSTATE, 42000.

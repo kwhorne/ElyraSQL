@@ -4405,11 +4405,15 @@ async fn information_schema(
                     let write = tier >= elyra_core::Privilege::Write;
                     let admin = tier >= elyra_core::Privilege::Admin;
                     // Each account with its host; a role is, as in MySQL, a
-                    // locked account.
+                    // locked account, and so is one with `ACCOUNT LOCK`.
                     let locked = db
                         .get(elyra_core::users::role_flag_key(&id))
                         .await?
-                        .is_some();
+                        .is_some()
+                        || db
+                            .get(elyra_core::users::account_lock_key(&id))
+                            .await?
+                            .is_some();
                     rows.push(vec![
                         Value::Text(crate::users::stored_host(db, &id).await?),
                         Value::Text(name),

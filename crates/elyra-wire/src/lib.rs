@@ -227,6 +227,13 @@ pub trait AsyncMysqlShim<W: Send> {
         None
     }
 
+    /// The error for a refused authentication, when it is not MySQL's plain
+    /// 1045: a locked account whose password was right is 3118, as in MySQL.
+    /// Asked only after the authentication failed; it never lets a client in.
+    async fn login_refusal(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+        None
+    }
+
     /// `caching_sha2_password`: whether this account needs a password, so the
     /// full-authentication exchange must run (false for open mode / no-password
     /// accounts, which succeed immediately).
@@ -499,13 +506,14 @@ where
             )
             .await?;
         if !authenticated {
-            let msg = access_denied(&change.username, self.shim.login_host(), true);
-            writers::write_err(
-                ErrorKind::ER_ACCESS_DENIED_ERROR,
-                msg.as_bytes(),
-                &mut self.writer,
-            )
-            .await?;
+            let (kind, msg) = match self.shim.login_refusal(&change.username).await {
+                Some(refusal) => refusal,
+                None => (
+                    ErrorKind::ER_ACCESS_DENIED_ERROR,
+                    access_denied(&change.username, self.shim.login_host(), true),
+                ),
+            };
+            writers::write_err(kind, msg.as_bytes(), &mut self.writer).await?;
             self.writer.flush_all().await?;
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg).into());
         }
@@ -626,9 +634,12 @@ where
                 return Ok(false);
             }
             // No password: skip fast_auth_success and let the caller send OK
-            // directly (the writer is already positioned at seq+1).
-            let ok = self.shim.caching_sha2_verify(username, b"").await || !requires;
-            return Ok(ok);
+            // directly (the writer is already positioned at seq+1). Only the
+            // verification lets the client in: `requires` was read before
+            // it, and the account may have got a password, or gone, since.
+            // It used to count as success on its own (`|| !requires`), and
+            // such a login ran with no account at all, which reads everything.
+            return Ok(self.shim.caching_sha2_verify(username, b"").await);
         }
 
         // Request full authentication.
@@ -920,7 +931,19 @@ where
             }
 
             self.client_capabilities = handshake.capabilities;
-            if let Some(username) = &handshake.username {
+            // A handshake without a user name is never let in unauthenticated.
+            let Some(username) = &handshake.username else {
+                let msg = access_denied(b"", self.shim.login_host(), false);
+                writers::write_err(
+                    ErrorKind::ER_ACCESS_DENIED_ERROR,
+                    msg.as_bytes(),
+                    &mut self.writer,
+                )
+                .await?;
+                self.writer.flush_all().await?;
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg).into());
+            };
+            {
                 let authenticated = self
                     .authenticate_client(
                         username,
@@ -934,17 +957,18 @@ where
                     // MySQL's 1045. It was 1698, MySQL's error for an
                     // account that logs in without a password (`auth_socket`),
                     // which clients do not take for a wrong password.
-                    let err_msg = access_denied(
-                        username,
-                        self.shim.login_host(),
-                        !handshake.auth_response.is_empty(),
-                    );
-                    writers::write_err(
-                        ErrorKind::ER_ACCESS_DENIED_ERROR,
-                        err_msg.as_bytes(),
-                        &mut self.writer,
-                    )
-                    .await?;
+                    let (kind, err_msg) = match self.shim.login_refusal(username).await {
+                        Some(refusal) => refusal,
+                        None => (
+                            ErrorKind::ER_ACCESS_DENIED_ERROR,
+                            access_denied(
+                                username,
+                                self.shim.login_host(),
+                                !handshake.auth_response.is_empty(),
+                            ),
+                        ),
+                    };
+                    writers::write_err(kind, err_msg.as_bytes(), &mut self.writer).await?;
                     self.writer.flush_all().await?;
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, err_msg).into());
                 }
@@ -1456,5 +1480,111 @@ mod auth_switch_tests {
         assert!(!needs_auth_switch(native, b"", false));
         assert!(needs_auth_switch(sha2, b"", true));
         assert!(!needs_auth_switch("", sha2.as_bytes(), true));
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    //! What a login gets when the shim's answers disagree. No MySQL value is
+    //! involved: these pin that only a successful verification lets a client in.
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A `caching_sha2_password` shim whose account needed no password when
+    /// asked (`requires` false) but whose verification then fails: the account
+    /// got a password, or was dropped, between the two calls.
+    struct Raced;
+
+    #[async_trait]
+    impl<W: AsyncWrite + Send + Unpin + 'static> AsyncMysqlShim<W> for Raced {
+        type Error = io::Error;
+        fn default_auth_plugin(&self) -> &str {
+            CACHING_SHA2_PASSWORD
+        }
+        async fn auth_plugin_for_username(&self, _user: &[u8]) -> &str {
+            CACHING_SHA2_PASSWORD
+        }
+        async fn caching_sha2_requires_password(&self, _username: &[u8]) -> bool {
+            false
+        }
+        async fn caching_sha2_verify(&self, _username: &[u8], _password: &[u8]) -> bool {
+            false
+        }
+        async fn on_prepare<'a>(
+            &'a mut self,
+            _query: &'a str,
+            _info: StatementMetaWriter<'a, W>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        async fn on_execute<'a>(
+            &'a mut self,
+            _id: u32,
+            _params: ParamParser<'a>,
+            _results: QueryResultWriter<'a, W>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        async fn on_close<'a>(&'a mut self, _stmt: u32)
+        where
+            W: 'async_trait,
+        {
+        }
+        async fn on_query<'a>(
+            &'a mut self,
+            _query: &'a str,
+            results: QueryResultWriter<'a, W>,
+        ) -> io::Result<()> {
+            results.completed(OkResponse::default()).await
+        }
+    }
+
+    async fn read_packet(r: &mut (impl AsyncReadExt + Unpin)) -> Vec<u8> {
+        let mut head = [0u8; 4];
+        r.read_exact(&mut head).await.unwrap();
+        let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        r.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    /// The handshake response of a client that logs in as `user` with
+    /// `caching_sha2_password` and no password.
+    fn handshake_response(user: &[u8]) -> Vec<u8> {
+        let caps = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH
+            | CapabilityFlags::CLIENT_LONG_PASSWORD;
+        let mut p = Vec::new();
+        p.extend_from_slice(&caps.bits().to_le_bytes());
+        p.extend_from_slice(&16_777_216u32.to_le_bytes());
+        p.push(255);
+        p.extend_from_slice(&[0u8; 23]);
+        p.extend_from_slice(user);
+        p.push(0);
+        p.push(0); // no auth response
+        p.extend_from_slice(CACHING_SHA2_PASSWORD.as_bytes());
+        p.push(0);
+        let mut packet = (p.len() as u32).to_le_bytes()[..3].to_vec();
+        packet.push(1);
+        packet.extend(p);
+        packet
+    }
+
+    /// A failed verification is a refused login, whatever `requires` said.
+    /// It used to be let in, as no account: the session read every table.
+    #[tokio::test]
+    async fn a_login_whose_verification_fails_is_refused() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server);
+        let task = tokio::spawn(AsyncMysqlIntermediary::run_on(Raced, sr, sw));
+        let (mut cr, mut cw) = tokio::io::split(client);
+        read_packet(&mut cr).await; // the server's handshake
+        cw.write_all(&handshake_response(b"e")).await.unwrap();
+        let answer = read_packet(&mut cr).await;
+        assert_eq!(answer.first(), Some(&0xff), "{answer:?}");
+        assert_eq!(u16::from_le_bytes([answer[1], answer[2]]), 1045);
+        drop(cw);
+        let _ = task.await;
     }
 }

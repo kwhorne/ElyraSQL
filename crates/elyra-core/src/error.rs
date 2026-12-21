@@ -256,6 +256,16 @@ pub enum Error {
     #[error("You are not allowed to create a user with GRANT")]
     GrantCreatesUser,
 
+    /// `IDENTIFIED WITH mysql_native_password AS 'hash'` whose hash is not
+    /// `*` and 40 hex digits. MySQL 1827 (`ER_PASSWORD_FORMAT`), its text.
+    #[error("The password hash doesn't have the expected format.")]
+    PasswordHashFormat,
+
+    /// A view whose definer matches no account. MySQL 1449
+    /// (`ER_NO_SUCH_USER`), its text: `(name, host)`.
+    #[error("The user specified as a definer ('{0}'@'{1}') does not exist")]
+    NoSuchDefiner(String, String),
+
     /// `SET PASSWORD FOR` an account that does not exist. MySQL 1133
     /// (`ER_PASSWORD_NO_MATCH`), with its text.
     #[error("Can't find any matching row in the user table")]
@@ -641,6 +651,8 @@ impl Error {
             Error::NoSuchGrant(..) => 1141, // ER_NONEXISTING_GRANT
             Error::GrantCreatesUser => 1410, // ER_CANT_CREATE_USER_WITH_GRANT
             Error::NoMatchingUser => 1133, // ER_PASSWORD_NO_MATCH
+            Error::PasswordHashFormat => 1827, // ER_PASSWORD_FORMAT
+            Error::NoSuchDefiner(..) => 1449, // ER_NO_SUCH_USER
             Error::TableAccessDenied(..) => 1142, // ER_TABLEACCESS_DENIED_ERROR
             Error::ColumnAccessDenied(..) => 1143, // ER_COLUMNACCESS_DENIED_ERROR
             Error::DbAccessDenied(..) => 1044, // ER_DBACCESS_DENIED_ERROR

@@ -330,15 +330,29 @@ gaps:
   MySQL resolves it, so `USER()` is `u@localhost`. Differences: ElyraSQL
   resolves no host names (a remote client matches by address only, as with
   `skip_name_resolve`); anonymous accounts (`''@'host'`) are refused, and a
-  login MySQL would give one is refused (1045); a login whose account is a
-  role is 1045 where MySQL says 3118; an account holds only its own
-  privileges, where MySQL also applies database, table and column grants
-  made to another account of the same name whose host matches the client;
-  a view whose definer names a host no account of that name has runs as
-  `'name'@'%'` if that exists (as before accounts had hosts), where MySQL
-  refuses it; `RENAME USER` is not supported; a role created by 1.13.35 at
-  a host other than `%` keeps its bare name, so `'r'@'%'` cannot be
-  created beside it until it is dropped and created again.
+  login MySQL would give one is refused (1045); an account holds only its
+  own privileges, where MySQL also applies database, table and column
+  grants made to another account of the same name whose host matches the
+  client; inside a view whose definer matched another host's account
+  (`'app'@'localhost'` running as `'app'@'%'`), `CURRENT_USER()` is the
+  definer as written, where MySQL gives the account; `RENAME USER` is not
+  supported; names with `::` in them or ending in `:` are refused (1235);
+  a role created by 1.13.35 at a host other than `%` keeps its bare name,
+  so `'r'@'%'` cannot be created beside it until it is dropped and created
+  again.
+- **Account clauses.** `ACCOUNT LOCK` / `UNLOCK` (3118 at login, as in
+  MySQL), `IDENTIFIED BY 'pw'`, `IDENTIFIED WITH mysql_native_password |
+  caching_sha2_password [BY 'pw' | AS '*hash']` (a `mysql_native_password`
+  hash only; MySQL 8.4 has that plugin off by default and answers 1524),
+  several accounts in one `ALTER USER`, and the defaults `SHOW CREATE USER`
+  writes (`REQUIRE NONE`, `PASSWORD EXPIRE DEFAULT | NEVER`, `PASSWORD
+  HISTORY DEFAULT`, zero limits, ...). Refused with 1235: `PASSWORD EXPIRE`
+  and its intervals, `REQUIRE` anything but `NONE`, non-zero resource
+  limits and `FAILED_LOGIN_ATTEMPTS`, `COMMENT`, `ATTRIBUTE`, `DEFAULT
+  ROLE` in `CREATE`/`ALTER USER`, random passwords (`IDENTIFIED BY RANDOM
+  PASSWORD`, `TO RANDOM`), `REPLACE` / `RETAIN CURRENT PASSWORD`, other
+  plugins, a `caching_sha2_password` hash. Not supported: `SHOW CREATE
+  USER`.
 - Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
   statements), 1044 and 1045 (`GRANT` on `db.*` and `*.*`), with MySQL's
   text. The host in 1142/1143 is `USER()`'s (`localhost` for a loopback

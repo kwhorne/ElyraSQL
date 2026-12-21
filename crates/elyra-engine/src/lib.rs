@@ -7,6 +7,8 @@
 //! under high traffic.
 
 #[cfg(test)]
+mod account_clause_tests;
+#[cfg(test)]
 mod account_host_tests;
 #[cfg(test)]
 mod account_statement_tests;
@@ -192,7 +194,13 @@ pub struct Engine {
     /// Set while this node only serves reads -- a replica, or a cluster node
     /// that is not the leader (see [`Engine::with_node_read_only`]).
     node_read_only: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Which names are accounts configured at startup (see
+    /// [`Engine::set_startup_accounts`]).
+    startup_accounts: std::sync::Arc<std::sync::RwLock<StartupAccounts>>,
 }
+
+/// Whether a name is an account configured at startup.
+pub type StartupAccounts = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// One queue per table for autocommit statements re-run after losing a write
 /// conflict (see [`Engine::acquire_retry_gates`]).
@@ -210,7 +218,60 @@ impl Engine {
             retry_gates: RetryGates::default(),
             plans: std::sync::Arc::new(plancache::PlanCache::new()),
             node_read_only: None,
+            startup_accounts: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(
+                |name: &str| name == "root",
+            ))),
         }
+    }
+
+    /// Tell the engine which names are accounts configured at startup --
+    /// the server's `--user` and `--auth` accounts, or any name while it
+    /// has no accounts at all. Such an account is stored nowhere and reads
+    /// everything: a view whose definer it is runs with no checks, and a
+    /// view whose definer matches no account and is none of these is
+    /// refused (1449), as in MySQL. Until this is called, `root` is the one
+    /// such account: an embedded session's (`CURRENT_USER()` is
+    /// `root@%`).
+    pub fn set_startup_accounts(&self, accounts: StartupAccounts) {
+        *self
+            .startup_accounts
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = accounts;
+    }
+
+    /// The stored accounts whose name has `::` in it or ends in `:` --
+    /// created by an earlier version, and no longer: their grants' keys can
+    /// be read as another account's (`'k::b'`'s grant on `secret` as
+    /// `'k'`'s on `b::secret`).
+    pub async fn ambiguous_account_names(&self) -> elyra_core::Result<Vec<String>> {
+        let sess = self.session();
+        let prefix = elyra_core::users::USER_PREFIX.to_vec();
+        let mut names = Vec::new();
+        let mut after = None;
+        loop {
+            let batch = sess.scan_batch(prefix.clone(), after, 512).await?;
+            for (key, _) in &batch {
+                let id = String::from_utf8_lossy(&key[prefix.len()..]).to_string();
+                let name = elyra_core::users::id_name(&id);
+                if name.contains("::") || name.ends_with(':') {
+                    names.push(name.to_string());
+                }
+            }
+            if batch.len() < 512 {
+                break;
+            }
+            after = batch.last().map(|(k, _)| k.clone());
+        }
+        Ok(names)
+    }
+
+    fn is_startup_account(&self, name: &str) -> bool {
+        let accounts = self
+            .startup_accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        accounts(name)
     }
 
     /// Tell the engine when its node serves reads only: the flag a server
@@ -934,11 +995,11 @@ impl Engine {
         }
         // What a view reads, it reads with its definer's privileges -- or,
         // `SQL SECURITY INVOKER`, with the querying user's -- as in MySQL. Both
-        // are checked here, a view inside a view included. A definer that is no
-        // stored account (`root@%`, an account configured at startup) is an
-        // administrator and reads everything; every view created before
-        // definers were recorded is one. A refusal names the view, not the
-        // table behind it.
+        // are checked here, a view inside a view included. A definer that is
+        // an account configured at startup reads everything; every view
+        // created before definers were recorded is one (`root@%`). A definer
+        // that matches no account is refused (1449). A refusal names the
+        // view, not the table behind it.
         for t in &tables {
             if catalog::load_view(sess, t).await?.is_some() {
                 Box::pin(self.authorize_view_body(user, t, sess, depth)).await?;
@@ -971,6 +1032,25 @@ impl Engine {
         }
     }
 
+    /// A view whose definer matches no account, as MySQL 8.4.3 answers it
+    /// (measured): 1449 naming the definer to an administrator, and to
+    /// anyone else 1045 naming their own account, which does not tell them
+    /// the definer.
+    async fn missing_definer(&self, sess: &Session, definer: &str) -> Result<Error> {
+        let (name, host) = definer.rsplit_once('@').unwrap_or((definer, "%"));
+        let caller = sess.identity().user;
+        let caller_name = elyra_core::users::id_name(&caller).to_string();
+        if self.is_startup_account(&caller)
+            || users::effective_global(sess, &caller).await? >= Privilege::Admin
+        {
+            return Ok(Error::NoSuchDefiner(name.to_string(), host.to_lowercase()));
+        }
+        Ok(Error::AccessDeniedGlobalGrant(
+            caller_name,
+            users::stored_host(sess, &caller).await?,
+        ))
+    }
+
     async fn authorize_view_body(
         &self,
         user: &str,
@@ -994,11 +1074,12 @@ impl Engine {
         let reader = if security.invoker {
             user.to_string()
         } else {
-            match users::definer_account(sess, &security.definer).await? {
+            let startup = |name: &str| self.is_startup_account(name);
+            match users::definer_account(sess, &security.definer, &startup).await? {
                 users::Definer::Account(id) => id,
-                users::Definer::Unstored => return Ok(()),
+                users::Definer::Startup => return Ok(()),
                 users::Definer::Missing => {
-                    return Err(Error::ViewRights(format!("{}.{view}", sess.database())))
+                    return Err(Box::pin(self.missing_definer(sess, &security.definer)).await?)
                 }
             }
         };
