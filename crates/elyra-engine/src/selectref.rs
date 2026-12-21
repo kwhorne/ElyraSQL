@@ -30,9 +30,29 @@
 //! item by a name -- where the executor, which reads the select list by
 //! output name, found more than one and refused -- and rewrites the reference
 //! to the item it means: a position for `ORDER BY`, the table's column for
-//! `GROUP BY`, the item's expression for `HAVING`. Every other reference is
-//! left as it was. A select list with a `*` is left alone: its names are not
-//! known before the tables are read.
+//! `GROUP BY`, the item's expression for `HAVING`.
+//!
+//! It applies them too where one item goes by a name that the FROM decides
+//! (see [`resolve_named`]): where two relations of a join have a column by
+//! it, which the executor, reading the tables first, refused (1105) or
+//! `ONLY_FULL_GROUP_BY` read as no column (1055), and where one relation's
+//! column is taken over the item, which MySQL warns of. MySQL's rules there:
+//!
+//! * `GROUP BY name` is the item, or 1056 for an aggregate, when the item
+//!   goes by the name itself (not when its column has it behind an alias:
+//!   that, and no item, is 1052). So it is where the two columns are the one
+//!   a `USING` or `NATURAL` join makes of them.
+//! * `GROUP BY` or `ORDER BY` with the name inside an expression: an item
+//!   that is the same expression, names read as MySQL compares them before
+//!   it resolves them (`c + 1` is `t1.c + 1`), is that item; else 1052.
+//!   Inside an aggregate the name is always the FROM's: 1052 there too.
+//! * `HAVING name` (outside an aggregate) is read against the select list
+//!   and the columns `GROUP BY` names, never the FROM: two different columns
+//!   in `GROUP BY` by it are 1052, nothing by it is 1054.
+//! * A name in parentheses is the name: `GROUP BY (c)` is `GROUP BY c`.
+//!
+//! Every other reference is left as it was. A select list with a `*` is left
+//! alone: its names are not known before the tables are read.
 //!
 //! Positions too are read here, as MySQL reads them: an unsigned integer
 //! literal, in parentheses or not, alone as an item. `GROUP BY 1` was a
@@ -47,17 +67,30 @@ use std::ops::ControlFlow;
 use std::collections::HashMap;
 
 use sqlparser::ast::{
-    Expr, Function, GroupByExpr, Ident, NamedWindowDefinition, NamedWindowExpr, OrderBy,
-    OrderByExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor, UnaryOperator,
-    Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
+    Expr, Function, GroupByExpr, Ident, JoinConstraint, NamedWindowDefinition, NamedWindowExpr,
+    OrderBy, OrderByExpr, Query, Select, SelectItem, SetExpr, Statement, TableFactor,
+    UnaryOperator, Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
 use elyra_core::{Error, Result};
 
-/// The columns of the FROM of a SELECT, by [`from_key`]: each column's
-/// relation qualifier and name, or `None` when they could not be known before
-/// the query runs. A SELECT that is not here is read without them.
-pub(crate) type Sources = HashMap<String, Option<Vec<(Vec<String>, String)>>>;
+/// The FROMs of SELECTs, by [`from_key`], or `None` for one whose columns
+/// could not be known before the query runs. A SELECT that is not here is
+/// read without them.
+pub(crate) type Sources = HashMap<String, Option<Source>>;
+
+/// What a SELECT's FROM is known to have.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Source {
+    /// Each column a bare name can be, by its relation qualifier (none for
+    /// the one column a `USING` or `NATURAL` join makes of two) and name.
+    pub(crate) columns: Vec<(Vec<String>, String)>,
+    /// Whether every relation is a stored table -- no view, CTE or derived
+    /// table, which MySQL may merge into the query, a column of one then
+    /// reading as the select list's alias over it (see `exec::groups`): where
+    /// MySQL is known to take a table's column over an item.
+    pub(crate) tables: bool,
+}
 
 /// The key [`Sources`] knows a SELECT by: its FROM as written.
 pub(crate) fn from_key(select: &Select) -> String {
@@ -124,34 +157,86 @@ fn for_each_select(body: &SetExpr, each: &mut dyn FnMut(&Select)) {
 /// Whether the table's columns decide something in `select`: a name the
 /// select list has more than one item by, alone in `GROUP BY`, or inside an
 /// expression of `GROUP BY` or `ORDER BY` (`order_by`, the query's when the
-/// query is this SELECT).
+/// query is this SELECT). With a join, also any name in `GROUP BY` or
+/// `HAVING` and any inside an expression of `ORDER BY`: two relations can
+/// have it ([`resolve_named`]). Without one, a `GROUP BY` name an item takes
+/// for something else, which the table's column may be taken over.
 pub(crate) fn needs_sources(select: &Select, order_by: Option<&OrderBy>) -> bool {
     let groups = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty());
-    if !groups && order_by.is_none() {
+    if !groups && order_by.is_none() && select.having.is_none() {
         return false;
     }
     let Some(items) = items(&select.projection) else {
         return false;
     };
+    let joined = joins(select);
     let mut needs = false;
     let mut check = |expr: &Expr| {
         let mut expr = expr.clone();
         replace_names(&mut expr, &mut |name| {
-            needs |= contested(&items, name);
+            needs |= joined || contested(&items, name);
             None
         });
+        needs |= joined && has_aggregated_name(&expr);
     };
+    let mut named = false;
     if let GroupByExpr::Expressions(expressions, _) = &select.group_by {
-        expressions.iter().for_each(&mut check);
+        for expression in expressions {
+            match bare_name(unparenthesized(expression)) {
+                Some(name) => named |= joined || renamed(&items, name),
+                None => check(expression),
+            }
+        }
     }
     if let Some(order_by) = order_by {
         for order in &order_by.exprs {
-            if bare_name(&order.expr).is_none() {
+            if bare_name(unparenthesized(&order.expr)).is_none() {
                 check(&order.expr);
             }
         }
     }
-    needs
+    if joined {
+        if let Some(having) = &select.having {
+            check(having);
+        }
+    }
+    needs || named
+}
+
+/// Whether the FROM of `select` has more than one relation, which can have
+/// a column by the same name.
+fn joins(select: &Select) -> bool {
+    select.from.len() > 1 || select.from.iter().any(|from| !from.joins.is_empty())
+}
+
+/// Whether an item goes by `name` that is not the column `name`: a `GROUP
+/// BY` by the name is the table's column when it has one.
+fn renamed(items: &[Item], name: &str) -> bool {
+    items.iter().any(|item| match item {
+        Item::Column { name: by, parts } => {
+            same_name(by, name)
+                && !parts
+                    .last()
+                    .is_some_and(|last| same_name(&last.value, name))
+        }
+        Item::Other { name: by } => same_name(by, name),
+    })
+}
+
+/// `expr` without the parentheses around it.
+fn unparenthesized(expr: &Expr) -> &Expr {
+    match expr {
+        Expr::Nested(inner) => unparenthesized(inner),
+        other => other,
+    }
+}
+
+/// A column reference in parentheses, as itself: MySQL reads `GROUP BY (c)`
+/// and `ORDER BY (c)` as the name.
+fn strip_parentheses(expr: &mut Expr) {
+    if matches!(expr, Expr::Nested(_)) && column_parts(unparenthesized(expr)).is_some() {
+        *expr = unparenthesized(expr).clone();
+    }
 }
 
 /// Apply MySQL's select-list lookup to every query of `stmt` (see the module
@@ -469,6 +554,12 @@ fn resolve_select(
     let mut order_by = order_by;
     if let Some(order_by) = order_by.as_mut() {
         order_positions(&mut order_by.exprs, count)?;
+        for order in &mut order_by.exprs {
+            strip_parentheses(&mut order.expr);
+        }
+    }
+    if let GroupByExpr::Expressions(expressions, _) = &mut select.group_by {
+        expressions.iter_mut().for_each(strip_parentheses);
     }
     let from_position = group_positions(select)?;
     let Some(items) = items(&select.projection) else {
@@ -478,6 +569,12 @@ fn resolve_select(
     if let Some(order_by) = order_by {
         for order in &mut order_by.exprs {
             let Some(name) = bare_name(&order.expr) else {
+                // An expression that is an item's is that item, as MySQL
+                // compares them before it reads the names.
+                if let Some(index) = same_as_item(&order.expr, &select.projection, &from) {
+                    order.expr = position(index);
+                    continue;
+                }
                 // Inside an expression a name is the table's column
                 // first, as in WHERE; the select list only after.
                 qualify_columns(
@@ -500,7 +597,7 @@ fn resolve_select(
         }
     }
     resolve_group_by(select, &items, &from, &from_position)?;
-    resolve_having(select, &items)?;
+    resolve_having(select, &items, &from)?;
     Ok(())
 }
 
@@ -671,6 +768,11 @@ fn first_select(body: &SetExpr) -> Option<&Select> {
 struct FromColumns<'a> {
     /// The FROM's columns, when they are known.
     columns: Option<&'a [(Vec<String>, String)]>,
+    /// Whether its relations are all stored tables ([`Source::tables`]).
+    tables: bool,
+    /// Whether a join of the FROM is `USING` or `NATURAL`, whose columns
+    /// joined on are one column each, unqualified, in the join's result.
+    coalescing: bool,
     /// The name of the FROM's one relation, when it has one: the fallback
     /// when its columns are not known.
     qualifier: Option<Vec<Ident>>,
@@ -682,6 +784,10 @@ enum InFrom {
     Column(Vec<Ident>),
     /// Two relations have a column by it.
     Ambiguous,
+    /// The one column a `USING` or `NATURAL` join makes of two by it. To
+    /// `GROUP BY name` MySQL takes an item by the name over it, as over an
+    /// ambiguous one.
+    Coalesced,
     /// No column has it.
     Nothing,
     /// The FROM's columns are not known.
@@ -690,11 +796,21 @@ enum InFrom {
 
 impl<'a> FromColumns<'a> {
     fn new(select: &Select, sources: &'a Sources) -> Self {
-        let columns = sources
+        let source = sources
             .get(&from_key(select))
-            .and_then(|columns| columns.as_deref());
+            .and_then(|source| source.as_ref());
+        let columns = source.map(|source| &source.columns[..]);
+        let tables = source.is_some_and(|source| source.tables);
+        let coalescing = select.from.iter().flat_map(|from| &from.joins).any(|join| {
+            matches!(
+                crate::exec::join_constraint(&join.join_operator),
+                Some(JoinConstraint::Using(_) | JoinConstraint::Natural)
+            )
+        });
         FromColumns {
             columns,
+            tables,
+            coalescing,
             qualifier: single_relation(select),
         }
     }
@@ -711,6 +827,10 @@ impl<'a> FromColumns<'a> {
             return InFrom::Ambiguous;
         }
         if qualifier.is_empty() {
+            // A join's column joined on, which no relation qualifies.
+            if self.coalescing {
+                return InFrom::Coalesced;
+            }
             return InFrom::Unknown;
         }
         InFrom::Column(
@@ -765,6 +885,15 @@ fn resolve_group_by(
             continue;
         }
         let Some(name) = bare_name(expression) else {
+            // An expression that is an item's is that item, as MySQL
+            // compares them before it reads the names.
+            let item = same_as_item(expression, &select.projection, from)
+                .and_then(|index| item_expr(&select.projection, index))
+                .filter(|expr| !has_aggregate_or_window(expr));
+            if let Some(item) = item {
+                *expression = item;
+                continue;
+            }
             qualify_columns(
                 expression,
                 &select.projection,
@@ -775,6 +904,9 @@ fn resolve_group_by(
             continue;
         };
         if !contested(items, name) {
+            if let Some(replacement) = resolve_named(&select.projection, items, from, name)? {
+                *expression = replacement;
+            }
             continue;
         }
         let index = match find(items, name) {
@@ -783,21 +915,17 @@ fn resolve_group_by(
             Found::Nothing => None,
         };
         let replacement = match from.lookup(name) {
-            InFrom::Column(parts) => Some(Expr::CompoundIdentifier(parts)),
-            InFrom::Ambiguous | InFrom::Nothing => match index {
-                Some(index) => {
-                    let Some(expr) = item_expr(&select.projection, index) else {
-                        continue;
-                    };
-                    if has_aggregate_or_window(&expr) {
-                        return Err(Error::CantGroupOn(name.to_string()));
-                    }
-                    Some(match position_literal(&expr) {
-                        // A number here would be read as a position.
-                        Some((text, _)) => Expr::Value(SqlValue::SingleQuotedString(text.into())),
-                        None => expr,
-                    })
+            InFrom::Column(parts) => {
+                if index.is_some_and(|index| !is_column(&items[index], &parts)) {
+                    warn_ambiguous(name, "group statement");
                 }
+                Some(Expr::CompoundIdentifier(parts))
+            }
+            InFrom::Ambiguous | InFrom::Coalesced | InFrom::Nothing => match index {
+                Some(index) => match group_item(&select.projection, index, name)? {
+                    Some(item) => Some(item),
+                    None => continue,
+                },
                 None => None,
             },
             InFrom::Unknown => table_column(items, name, from.qualifier.as_deref()),
@@ -807,6 +935,108 @@ fn resolve_group_by(
         }
     }
     Ok(())
+}
+
+/// `GROUP BY name` where at most one item goes by the name, when the FROM
+/// decides what it is: two relations with a column by it make it the item
+/// that goes by it -- 1052 when none does, its column having the name
+/// behind an alias not counting -- and so does the one column a `USING` or
+/// `NATURAL` join makes of two. One relation's column is left to the
+/// executor, which reads it as MySQL does; MySQL warns 1052 where the item
+/// by the name is not that column. `None` where the name is left as it is.
+fn resolve_named(
+    projection: &[SelectItem],
+    items: &[Item],
+    from: &FromColumns,
+    name: &str,
+) -> Result<Option<Expr>> {
+    let by_name = items.iter().position(|item| same_name(item.name(), name));
+    match (by_name, from.lookup(name)) {
+        (Some(index), InFrom::Ambiguous | InFrom::Coalesced) => group_item(projection, index, name),
+        (Some(index), InFrom::Column(parts)) => {
+            // The executor takes the table's column, or over a merged view
+            // or derived table the item, as MySQL does, which warns either
+            // way.
+            if !is_column(&items[index], &parts) {
+                warn_ambiguous(name, "group statement");
+            }
+            Ok(None)
+        }
+        (None, InFrom::Ambiguous) => Err(ambiguous(name, "group statement")),
+        _ => Ok(None),
+    }
+}
+
+/// The select list's item `index` as the expression `GROUP BY name` groups
+/// by: 1056 for an aggregate or a window function, a number as a constant.
+fn group_item(projection: &[SelectItem], index: usize, name: &str) -> Result<Option<Expr>> {
+    let Some(expr) = item_expr(projection, index) else {
+        return Ok(None);
+    };
+    if has_aggregate_or_window(&expr) {
+        return Err(Error::CantGroupOn(name.to_string()));
+    }
+    Ok(Some(match position_literal(&expr) {
+        // A number here would be read as a position.
+        Some((text, _)) => Expr::Value(SqlValue::SingleQuotedString(text.into())),
+        None => expr,
+    }))
+}
+
+/// Whether `item` is the column `parts` names.
+fn is_column(item: &Item, parts: &[Ident]) -> bool {
+    matches!(item, Item::Column { parts: own, .. } if same_column(own, parts))
+}
+
+/// MySQL's warning 1052 that a column of the FROM was taken over the item
+/// the select list has by `name`.
+fn warn_ambiguous(name: &str, clause: &'static str) {
+    crate::diag::warning(1052, || ambiguous(name, clause).to_string());
+}
+
+/// The first item of `projection` that `expr` -- an expression of `GROUP BY`
+/// or `ORDER BY`, not a name -- is, as MySQL's `Item::eq` compares an
+/// unresolved expression with a resolved one: the same expression, a name
+/// the same column as the item's where their names agree and their tables,
+/// where both say one. Looked for only where it decides something, a name in
+/// `expr` that two relations have: elsewhere the name is the same column
+/// either way.
+fn same_as_item(expr: &Expr, projection: &[SelectItem], from: &FromColumns) -> Option<usize> {
+    let mut decides = false;
+    replace_names(&mut expr.clone(), &mut |name| {
+        decides |= matches!(from.lookup(name), InFrom::Ambiguous);
+        None
+    });
+    if !decides {
+        return None;
+    }
+    /// `expr` with each column reference a placeholder, and the references.
+    fn shape(expr: &Expr) -> (String, Vec<Vec<Ident>>) {
+        let mut expr = expr.clone();
+        let mut columns = Vec::new();
+        let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+            if let Some(parts) = column_parts(e) {
+                columns.push(parts);
+                *e = Expr::Identifier(Ident::new("\u{0}"));
+            }
+            ControlFlow::<()>::Continue(())
+        });
+        (expr.to_string(), columns)
+    }
+    let (written, names) = shape(expr);
+    projection.iter().position(|item| {
+        let (SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }) = item
+        else {
+            return false;
+        };
+        if column_parts(item).is_some() {
+            return false;
+        }
+        let (shape, columns) = shape(item);
+        shape == written
+            && columns.len() == names.len()
+            && names.iter().zip(&columns).all(|(a, b)| same_column(a, b))
+    })
 }
 
 /// The table's column `name` is, when the select list has it, qualified so
@@ -837,6 +1067,8 @@ fn table_column(items: &[Item], name: &str, qualifier: Option<&[Ident]>) -> Opti
 /// list has more than one item by: inside an expression, `ORDER BY` and
 /// `GROUP BY` read a name against the tables first -- a column two of them
 /// have is 1052 -- and against the select list only when no table has it.
+/// A name two tables have is 1052 too where one item or none goes by it, and
+/// inside an aggregate, which reads only the tables.
 fn qualify_columns(
     expr: &mut Expr,
     projection: &[SelectItem],
@@ -844,13 +1076,22 @@ fn qualify_columns(
     from: &FromColumns,
     clause: &'static str,
 ) -> Result<()> {
+    check_aggregated(expr, from, clause)?;
     let mut failure = None;
     replace_names(expr, &mut |name| {
-        if failure.is_some() || !contested(items, name) {
+        if failure.is_some() {
+            return None;
+        }
+        if !contested(items, name) {
+            if matches!(from.lookup(name), InFrom::Ambiguous) {
+                failure = Some(ambiguous(name, clause));
+            }
             return None;
         }
         match from.lookup(name) {
             InFrom::Column(parts) => Some(Expr::CompoundIdentifier(parts)),
+            // The join's one column: the executor reads it so.
+            InFrom::Coalesced => None,
             InFrom::Ambiguous => {
                 failure = Some(ambiguous(name, clause));
                 None
@@ -870,6 +1111,74 @@ fn qualify_columns(
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// 1052 for a name inside an aggregate or a window function of `expr`
+/// (outside subqueries) that two relations of the FROM have: there a name is
+/// the tables' only.
+fn check_aggregated(expr: &Expr, from: &FromColumns, clause: &'static str) -> Result<()> {
+    let mut failure = None;
+    for_each_aggregated_name(expr, &mut |name| {
+        if failure.is_none() && matches!(from.lookup(name), InFrom::Ambiguous) {
+            failure = Some(ambiguous(name, clause));
+        }
+    });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Whether `expr` has a bare name inside an aggregate or a window function.
+fn has_aggregated_name(expr: &Expr) -> bool {
+    let mut found = false;
+    for_each_aggregated_name(expr, &mut |_| found = true);
+    found
+}
+
+/// Call `with` on each bare name inside an aggregate or a window function of
+/// `expr`, outside subqueries.
+fn for_each_aggregated_name(expr: &Expr, with: &mut dyn FnMut(&str)) {
+    struct Names<'a> {
+        with: &'a mut dyn FnMut(&str),
+        // Depth inside aggregate calls.
+        inside: usize,
+        // Depth inside subqueries.
+        skip: usize,
+    }
+    impl Visitor for Names<'_> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_subquery(expr) {
+                self.skip += 1;
+            } else if is_aggregate_or_window(expr) {
+                self.inside += 1;
+            } else if self.inside > 0 && self.skip == 0 {
+                if let Some(name) = bare_name(expr) {
+                    (self.with)(name);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_subquery(expr) {
+                self.skip -= 1;
+            } else if is_aggregate_or_window(expr) {
+                self.inside -= 1;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = Visit::visit(
+        expr,
+        &mut Names {
+            with,
+            inside: 0,
+            skip: 0,
+        },
+    );
 }
 
 /// The name a lone relation in FROM goes by, for qualifying its columns.
@@ -892,10 +1201,18 @@ fn single_relation(select: &Select) -> Option<Vec<Ident>> {
     }
 }
 
-/// `HAVING ... name ...` outside an aggregate's argument: the item the
-/// select list gives by the name. Where `GROUP BY` names a different column
-/// by it, MySQL takes that column; that case is left as it was.
-fn resolve_having(select: &mut Select, items: &[Item]) -> Result<()> {
+/// `HAVING ... name ...` outside an aggregate's argument, as MySQL's
+/// `resolve_ref_in_select_and_group` reads it: against the select list and
+/// the columns `GROUP BY` names, not the FROM. Two different columns of
+/// `GROUP BY` by the name are 1052. One known to be a stored table's (see
+/// `table_column`) and not the item the select list has by the name, is
+/// taken over the item,
+/// as the executor does, with MySQL's warning 1052. Else the item the select
+/// list has by the name, where it has more than one; where it has none, and
+/// `GROUP BY` none, and two relations have a column by it, the name is
+/// unknown: 1054.
+/// Inside an aggregate a name is the FROM's (see [`check_aggregated`]).
+fn resolve_having(select: &mut Select, items: &[Item], from: &FromColumns) -> Result<()> {
     let Some(having) = select.having.as_mut() else {
         return Ok(());
     };
@@ -905,28 +1222,60 @@ fn resolve_having(select: &mut Select, items: &[Item]) -> Result<()> {
         }
         GroupByExpr::All(_) => Vec::new(),
     };
+    check_aggregated(having, from, "having clause")?;
     let projection = &select.projection;
     let mut failure = None;
     replace_names(having, &mut |name| {
-        if failure.is_some() || !contested(items, name) {
+        if failure.is_some() {
             return None;
         }
+        let mut by_name = group_columns.iter().filter(|parts| {
+            parts
+                .last()
+                .is_some_and(|last| same_name(&last.value, name))
+        });
+        let group_column = by_name.next();
+        if let Some(first) = group_column {
+            if by_name.any(|other| !same_column(first, other)) {
+                failure = Some(ambiguous(name, "having clause"));
+                return None;
+            }
+        }
+        // A column `GROUP BY` names that is known to be a table's: qualified,
+        // or the one the FROM has by the name.
+        let table_column =
+            group_column
+                .filter(|_| from.tables)
+                .and_then(|parts| match parts.len() {
+                    1 => match from.lookup(name) {
+                        InFrom::Column(column) => Some(column),
+                        _ => None,
+                    },
+                    _ => Some(parts.clone()),
+                });
         let index = match find(items, name) {
             Found::Item(index) => index,
             Found::Ambiguous => {
                 failure = Some(ambiguous(name, "having clause"));
                 return None;
             }
-            Found::Nothing => return None,
+            Found::Nothing => {
+                if group_column.is_none() && matches!(from.lookup(name), InFrom::Ambiguous) {
+                    failure = Some(Error::UnknownColumnIn(name.to_string(), "having clause"));
+                }
+                return None;
+            }
         };
-        let group_column = group_columns.iter().find(|parts| {
-            parts
-                .last()
-                .is_some_and(|last| same_name(&last.value, name))
-        });
+        // The executor reads the name as the column `GROUP BY` names.
+        if table_column.is_some_and(|column| !is_column(&items[index], &column)) {
+            warn_ambiguous(name, "having clause");
+            return None;
+        }
+        if !contested(items, name) {
+            return None;
+        }
         if let Some(group_column) = group_column {
-            let same = matches!(&items[index], Item::Column { parts, .. } if same_column(parts, group_column));
-            if !same {
+            if !is_column(&items[index], group_column) {
                 return None;
             }
         }

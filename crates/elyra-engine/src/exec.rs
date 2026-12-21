@@ -15942,7 +15942,7 @@ fn find_logical_column(schema: &Schema, name: &str, side: &str) -> Result<usize>
     }
 }
 
-fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+pub(crate) fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
     match operator {
         JoinOperator::Inner(constraint)
         | JoinOperator::LeftOuter(constraint)
@@ -25186,12 +25186,16 @@ async fn query_sources(
                     }
                 }
             }
-            let columns = known.then(|| {
-                source
-                    .columns
-                    .iter()
+            let tables = known && Box::pin(stored_tables_only(db, select, &ctes)).await;
+            let columns = known.then(|| crate::selectref::Source {
+                // The columns a bare name can be: not the two a `USING` or
+                // `NATURAL` join made one of.
+                columns: source
+                    .unqualified_indices()
+                    .map(|at| &source.columns[at])
                     .map(|column| (column.qualifier.clone(), column_name(column).to_owned()))
-                    .collect::<Vec<_>>()
+                    .collect(),
+                tables,
             });
             // Two FROMs written alike in different scopes (a CTE's name
             // shadowed) are known only when they agree.
@@ -25210,6 +25214,43 @@ async fn query_sources(
             Box::pin(query_sources(db, &child, &ctes, want, sources)).await;
         }
     }
+}
+
+/// Whether every relation of the FROM of `select` is a stored table: not a
+/// view, a CTE (of `ctes`), a derived table or an `INFORMATION_SCHEMA` one.
+async fn stored_tables_only(
+    db: &Session,
+    select: &Select,
+    ctes: &std::collections::HashMap<String, Schema>,
+) -> bool {
+    let mut factors: Vec<&TableFactor> = Vec::new();
+    for from in &select.from {
+        factors.push(&from.relation);
+        factors.extend(from.joins.iter().map(|join| &join.relation));
+    }
+    for factor in factors {
+        let TableFactor::Table { name, .. } = factor else {
+            return false;
+        };
+        if let [relation] = name.0.as_slice() {
+            if ctes.contains_key(&relation.value.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        if information_schema_view(factor).is_some() {
+            return false;
+        }
+        if local_relation(db, factor).is_some() {
+            continue;
+        }
+        let Ok(table) = stored_table_ident(db, name) else {
+            return false;
+        };
+        if !matches!(catalog::load_view(db, &table).await, Ok(None)) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Result<()> {

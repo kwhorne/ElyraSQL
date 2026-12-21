@@ -6,6 +6,28 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- `GROUP BY c`, where `c` is a select-list item's name and a column of two
+  relations of a join (`SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ...
+  GROUP BY c`), failed with 1105 (`ambiguous column`), or 1055 under
+  `ONLY_FULL_GROUP_BY`. It groups by the item, as in MySQL: an aggregate
+  there is 1056, and with no item by the name (or only a column with it
+  behind an alias) it is 1052, `Column 'c' in group statement is
+  ambiguous`. The one column a `USING` or `NATURAL` join makes of two is
+  read the same way, where the join's column used to be taken. Inside an
+  expression of `GROUP BY` or `ORDER BY` (`c + 1`, `SUM(c)`), and inside an
+  aggregate in `HAVING`, such a name is 1052 for the clause instead of
+  1105 (1235 in `HAVING`), unless the expression is a select-list item's
+  (`SELECT t1.c + 1 ... GROUP BY c + 1`), which it then is, as in MySQL. `HAVING c` with two
+  different columns `c` in `GROUP BY` is 1052 where it ran, and with
+  nothing by the name in the select list or `GROUP BY`, two relations
+  having it, 1054 instead of 1052. `GROUP BY (c)` and `ORDER BY (c)` read
+  the name as `GROUP BY c` and `ORDER BY c` do (`SELECT a AS c FROM t
+  ORDER BY (c)` sorted by the column `c`). Where the table's column is
+  taken over an item by its name (`SELECT t2.b AS a ... GROUP BY a`),
+  MySQL's warning 1052 is given, in `group statement` or `having clause`.
+
 ## [1.13.36] - 2026-12-21
 
 One wrong join result fixed: a column comparison written with the right
