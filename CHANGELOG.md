@@ -6,6 +6,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.38] - 2026-12-21
+
+Window functions over any FROM, comparisons of rows, `GROUP BY` a subquery,
+`RENAME USER` and `SHOW CREATE USER`, and `CASE`, `SIGNAL` and `GET
+DIAGNOSTICS` in procedures and triggers. One security fix, for accounts with
+column grants, and three silent wrong results: index joins over different
+types that lost rows, aggregates that ran without their `OVER`, and `OUT`
+arguments that never reached a local variable. `COALESCE`, `IF`, `CASE`,
+`GREATEST` and `LEAST` have one type for mixed arguments.
+
 ### Upgrading
 
 - `NOW(n)`, `CURTIME(n)`, `SYSDATE()` and column defaults of
