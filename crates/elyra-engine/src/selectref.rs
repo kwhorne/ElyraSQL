@@ -167,7 +167,12 @@ pub(crate) fn needs_sources(select: &Select, order_by: Option<&OrderBy>) -> bool
         return false;
     }
     let Some(items) = items(&select.projection) else {
-        return false;
+        // `t.*` and a qualified name in `HAVING` ([`resolve_select`]).
+        let mut qualified = false;
+        if let (Some(having), Some(_)) = (&select.having, qualified_wildcards(&select.projection)) {
+            for_each_column(having, &mut |parts| qualified |= parts.len() > 1);
+        }
+        return qualified;
     };
     let joined = joins(select);
     let mut needs = false;
@@ -195,10 +200,21 @@ pub(crate) fn needs_sources(select: &Select, order_by: Option<&OrderBy>) -> bool
             }
         }
     }
-    if joined {
-        if let Some(having) = &select.having {
+    if let Some(having) = &select.having {
+        if joined {
             check(having);
         }
+        // A name of `HAVING` the select list does not have, or a qualified
+        // one: whether the FROM has the column, which `GROUP BY` or the
+        // select list must have then ([`resolve_having`]).
+        for_each_column(having, &mut |parts| {
+            needs |= match parts {
+                [ident] => {
+                    ident.quote_style != Some('"') && find(&items, &ident.value) == Found::Nothing
+                }
+                _ => true,
+            };
+        });
     }
     needs || named
 }
@@ -321,30 +337,47 @@ impl Item {
 
 /// The items of `projection`, or `None` when it has a `*`.
 fn items(projection: &[SelectItem]) -> Option<Vec<Item>> {
-    projection
-        .iter()
-        .map(|item| match item {
-            SelectItem::UnnamedExpr(expr) => Some(match column_parts(expr) {
-                Some(parts) => Item::Column {
-                    name: parts.last()?.value.clone(),
-                    parts,
-                },
-                None => Item::Other {
-                    name: written_name(expr),
-                },
-            }),
-            SelectItem::ExprWithAlias { expr, alias } => Some(match column_parts(expr) {
-                Some(parts) => Item::Column {
-                    name: alias.value.clone(),
-                    parts,
-                },
-                None => Item::Other {
-                    name: alias.value.clone(),
-                },
-            }),
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => None,
-        })
-        .collect()
+    projection.iter().map(item).collect()
+}
+
+/// A select-list item, or `None` for a `*`.
+fn item(item: &SelectItem) -> Option<Item> {
+    match item {
+        SelectItem::UnnamedExpr(expr) => Some(match column_parts(expr) {
+            Some(parts) => Item::Column {
+                name: parts.last()?.value.clone(),
+                parts,
+            },
+            None => Item::Other {
+                name: written_name(expr),
+            },
+        }),
+        SelectItem::ExprWithAlias { expr, alias } => Some(match column_parts(expr) {
+            Some(parts) => Item::Column {
+                name: alias.value.clone(),
+                parts,
+            },
+            None => Item::Other {
+                name: alias.value.clone(),
+            },
+        }),
+        SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => None,
+    }
+}
+
+/// The relations a select list has every column of by `t.*`, and its other
+/// items; `None` when it has a `*`, which has every column.
+fn qualified_wildcards(projection: &[SelectItem]) -> Option<(Vec<Ident>, Vec<Item>)> {
+    let mut tables = Vec::new();
+    let mut others = Vec::new();
+    for select_item in projection {
+        match select_item {
+            SelectItem::Wildcard(_) => return None,
+            SelectItem::QualifiedWildcard(name, _) => tables.push(name.0.last()?.clone()),
+            other => others.push(item(other)?),
+        }
+    }
+    Some((tables, others))
 }
 
 /// The parts of a column reference. A double-quoted name is a string to
@@ -563,6 +596,14 @@ fn resolve_select(
     }
     let from_position = group_positions(select)?;
     let Some(items) = items(&select.projection) else {
+        // `t.*` beside the other items: `HAVING` reads the relation's
+        // columns, and no other relation's.
+        if let (Some(having), Some((wildcards, items))) =
+            (&select.having, qualified_wildcards(&select.projection))
+        {
+            let from = FromColumns::new(select, sources);
+            check_qualified_having(having, &items, &wildcards, &group_columns(select), &from)?;
+        }
         return Ok(());
     };
     let from = FromColumns::new(select, sources);
@@ -1213,16 +1254,13 @@ fn single_relation(select: &Select) -> Option<Vec<Ident>> {
 /// unknown: 1054.
 /// Inside an aggregate a name is the FROM's (see [`check_aggregated`]).
 fn resolve_having(select: &mut Select, items: &[Item], from: &FromColumns) -> Result<()> {
-    let Some(having) = select.having.as_mut() else {
+    if select.having.is_none() {
         return Ok(());
-    };
-    let group_columns: Vec<Vec<Ident>> = match &select.group_by {
-        GroupByExpr::Expressions(expressions, _) => {
-            expressions.iter().filter_map(column_parts).collect()
-        }
-        GroupByExpr::All(_) => Vec::new(),
-    };
+    }
+    let group_columns = group_columns(select);
+    let having = select.having.as_mut().expect("checked above");
     check_aggregated(having, from, "having clause")?;
+    check_qualified_having(having, items, &[], &group_columns, from)?;
     let projection = &select.projection;
     let mut failure = None;
     replace_names(having, &mut |name| {
@@ -1260,10 +1298,19 @@ fn resolve_having(select: &mut Select, items: &[Item], from: &FromColumns) -> Re
                 return None;
             }
             Found::Nothing => {
-                if group_column.is_none() && matches!(from.lookup(name), InFrom::Ambiguous) {
-                    failure = Some(Error::UnknownColumnIn(name.to_string(), "having clause"));
-                }
-                return None;
+                return match (group_column, from.lookup(name)) {
+                    // The column `GROUP BY` names, where two relations have
+                    // one by the name: qualified, so it is that one.
+                    (Some(column), InFrom::Ambiguous) if column.len() > 1 => {
+                        Some(Expr::CompoundIdentifier(column.clone()))
+                    }
+                    // Neither the select list nor `GROUP BY` has it.
+                    (None, InFrom::Ambiguous | InFrom::Column(_)) => {
+                        failure = Some(Error::UnknownColumnIn(name.to_string(), "having clause"));
+                        None
+                    }
+                    _ => None,
+                };
             }
         };
         // The executor reads the name as the column `GROUP BY` names.
@@ -1292,6 +1339,127 @@ fn resolve_having(select: &mut Select, items: &[Item], from: &FromColumns) -> Re
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+/// The columns `GROUP BY` names, as written.
+fn group_columns(select: &Select) -> Vec<Vec<Ident>> {
+    match &select.group_by {
+        GroupByExpr::Expressions(expressions, _) => {
+            expressions.iter().filter_map(column_parts).collect()
+        }
+        GroupByExpr::All(_) => Vec::new(),
+    }
+}
+
+/// 1054 for a qualified name in `HAVING` (outside aggregates and
+/// subqueries) of a column of the FROM that neither the select list nor
+/// `GROUP BY` has: MySQL reads `HAVING t.c` against those only, with
+/// `ONLY_FULL_GROUP_BY` or without. A qualifier the FROM does not have (an
+/// outer query's) is left alone, as is a FROM with a `USING` or `NATURAL`
+/// join, whose columns joined on this does not tell apart.
+fn check_qualified_having(
+    having: &Expr,
+    items: &[Item],
+    wildcards: &[Ident],
+    group_columns: &[Vec<Ident>],
+    from: &FromColumns,
+) -> Result<()> {
+    let Some(columns) = from.columns else {
+        return Ok(());
+    };
+    if from.coalescing {
+        return Ok(());
+    }
+    // A column reference as the FROM's qualifier and name.
+    let resolved = |parts: &[Ident]| -> Option<(String, String)> {
+        let (name, qualifier) = parts.split_last()?;
+        match qualifier.last() {
+            Some(table) => Some((table.value.clone(), name.value.clone())),
+            None => match from.lookup(&name.value) {
+                InFrom::Column(column) => {
+                    let (name, qualifier) = column.split_last()?;
+                    Some((qualifier.last()?.value.clone(), name.value.clone()))
+                }
+                _ => None,
+            },
+        }
+    };
+    let same = |a: &(String, String), b: &(String, String)| {
+        a.0.eq_ignore_ascii_case(&b.0) && same_name(&a.1, &b.1)
+    };
+    let mut failure = None;
+    for_each_column(having, &mut |parts| {
+        if failure.is_some() || parts.len() < 2 {
+            return;
+        }
+        let Some(wanted) = resolved(parts) else {
+            return;
+        };
+        let in_from = columns.iter().any(|(qualifier, name)| {
+            qualifier
+                .last()
+                .is_some_and(|table| same(&(table.clone(), name.clone()), &wanted))
+        });
+        if !in_from {
+            return;
+        }
+        let grouped = group_columns
+            .iter()
+            .filter_map(|column| resolved(column))
+            .any(|column| same(&column, &wanted));
+        let selected = items.iter().any(|item| match item {
+            Item::Column { parts, .. } => {
+                resolved(parts).is_some_and(|column| same(&column, &wanted))
+            }
+            Item::Other { .. } => false,
+        }) || wildcards
+            .iter()
+            .any(|table| table.value.eq_ignore_ascii_case(&wanted.0));
+        if !grouped && !selected {
+            let written = parts
+                .iter()
+                .map(|part| part.value.as_str())
+                .collect::<Vec<_>>()
+                .join(".");
+            failure = Some(Error::UnknownColumnIn(written, "having clause"));
+        }
+    });
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+/// Call `with` on the parts of each column reference of `expr`, bare or
+/// qualified, outside aggregates, window functions and subqueries.
+fn for_each_column(expr: &Expr, with: &mut dyn FnMut(&[Ident])) {
+    struct Columns<'a> {
+        with: &'a mut dyn FnMut(&[Ident]),
+        // Depth inside aggregate calls and subqueries.
+        skip: usize,
+    }
+    impl Visitor for Columns<'_> {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_aggregate_or_window(expr) || is_subquery(expr) {
+                self.skip += 1;
+            } else if self.skip == 0 {
+                if let Some(parts) = column_parts(expr) {
+                    (self.with)(&parts);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_aggregate_or_window(expr) || is_subquery(expr) {
+                self.skip -= 1;
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = Visit::visit(expr, &mut Columns { with, skip: 0 });
 }
 
 /// Replace the bare identifiers of `expr` that `with` gives an expression

@@ -291,6 +291,11 @@ async fn having_reads_a_name_against_the_select_list_and_group_by() {
                 &[],
             ),
             (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
                 "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.a HAVING c > 1",
                 Err((1054, "Unknown column 'c' in 'having clause'")),
                 &[],
@@ -637,6 +642,530 @@ async fn joined_columns_views_and_derived_tables() {
             (
                 "SELECT t1.a AS c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY c HAVING c > 10 ORDER BY c + 0",
                 Err((1052, "Column 'c' in order clause is ambiguous")),
+                &[],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// `HAVING t.name` of a column `GROUP BY` names, which the select list
+/// does not have (or has under an alias): that column, over one table, a
+/// join, a view or a derived table. And `HAVING name` where two relations
+/// have the name and `GROUP BY` names one of the columns: that one.
+#[tokio::test]
+async fn having_reads_a_grouped_column_by_its_qualified_name() {
+    check(
+        &[FULL, NOT_FULL],
+        &[
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY t1.c HAVING t1.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 AS x GROUP BY x.c HAVING x.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY c HAVING t1.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY t1.c HAVING c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING t1.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c, t2.b HAVING t2.b > 100 AND t1.c = 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM v1 GROUP BY v1.c HAVING v1.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM (SELECT * FROM t1) d GROUP BY d.c HAVING d.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN (SELECT id, b FROM t2) d ON t1.id = d.id GROUP BY d.b HAVING d.b > 100",
+                Ok(&["1", "1"]),
+                &[],
+            ),
+            (
+                "SELECT SUM(t1.a) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING t1.c + 1 > 2",
+                Ok(&["10"]),
+                &[],
+            ),
+            (
+                "SELECT t1.id, (SELECT COUNT(*) FROM t2 GROUP BY t2.c HAVING t2.c > t1.c LIMIT 1) AS s FROM t1 ORDER BY t1.id",
+                Ok(&["1 2", "2 2", "3 2"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c AS x, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING t1.c > 1",
+                Ok(&["2 1"]),
+                &[],
+            ),
+            (
+                "SELECT * FROM t1 GROUP BY id HAVING t1.a > 15",
+                Ok(&["1 1 30", "2 1 20"]),
+                &[],
+            ),
+            (
+                "SELECT t1.*, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.id HAVING t1.a > 15",
+                Ok(&["1 1 30 1", "2 1 20 1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t2.c HAVING c > 5",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING c + n > 2",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM v1 JOIN t2 ON v1.id = t2.id GROUP BY v1.c HAVING c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM (SELECT id, c FROM t1) d JOIN t2 ON d.id = t2.id GROUP BY d.c HAVING c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING t1.c > 1 AND c < 5",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT t1.id FROM t1 WHERE EXISTS (SELECT 1 FROM t2 GROUP BY t2.c HAVING t2.c > t1.c) ORDER BY t1.id",
+                Ok(&["1", "2", "3"]),
+                &[],
+            ),
+            (
+                "SELECT t1.id, (SELECT COUNT(*) FROM t2 GROUP BY t2.c HAVING t1.a > 15 LIMIT 1) AS s FROM t1 ORDER BY t1.id",
+                Ok(&["1 2", "2 2", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c AS x FROM t1 HAVING t1.c > 1",
+                Ok(&["2"]),
+                &[],
+            ),
+            (
+                "SELECT c FROM t1 HAVING t1.c > 1",
+                Ok(&["2"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c FROM t1 HAVING c > 1",
+                Ok(&["2"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 AS x GROUP BY c HAVING x.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY c HAVING c > 1 AND t1.c < 5",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c, COUNT(*) FROM t1 GROUP BY t1.c WITH ROLLUP HAVING t1.c > 1",
+                Ok(&["2 1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY t1.c WITH ROLLUP HAVING t1.c > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY t1.c HAVING t1.c > 1 ORDER BY t1.c",
+                Ok(&["1"]),
+                &[],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// An aggregate in `HAVING` that the select list does not have, over a
+/// join as over one table: computed over the group.
+#[tokio::test]
+async fn having_computes_aggregates_the_select_list_does_not_have() {
+    check(
+        &[FULL, NOT_FULL],
+        &[
+            (
+                "SELECT t1.c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING MAX(t2.b) > 150",
+                Ok(&["1 2", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING MAX(t1.c) > 1",
+                Ok(&["2 1"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING SUM(t1.a + t2.b) > 200",
+                Ok(&["1 2", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING MAX(t1.a) > 15",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING COUNT(t2.b) > 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING MIN(b) < 150",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT c FROM t1 GROUP BY c HAVING MAX(t1.a) > 15",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT c FROM t1 GROUP BY c HAVING MAX(a) > 15",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT c FROM v1 GROUP BY c HAVING MAX(v1.a) > 15",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT d.c FROM (SELECT * FROM t1) d JOIN t2 ON d.id = t2.id GROUP BY d.c HAVING MAX(t2.b) > 150",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id HAVING MAX(t2.b) > 150",
+                Ok(&["3"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING MAX(c) > 1",
+                Err((1052, "Column 'c' in having clause is ambiguous")),
+                &[],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A column in `HAVING`, outside an aggregate, that neither the select list
+/// nor `GROUP BY` has, qualified or not: 1054, with `ONLY_FULL_GROUP_BY` or
+/// without, where a relation of the query has it. A column the select list
+/// has, by any of its names, is read; whether the select list may have it
+/// is `ONLY_FULL_GROUP_BY`'s to say (1055).
+#[tokio::test]
+async fn having_refuses_a_column_neither_selected_nor_grouped() {
+    check(
+        &[FULL, NOT_FULL],
+        &[
+            (
+                "SELECT t1.c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING t2.c > 1",
+                Err((1054, "Unknown column 't2.c' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT t1.c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING c > 1",
+                Ok(&["2 1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY c HAVING a > 1",
+                Err((1054, "Unknown column 'a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT c, COUNT(*) FROM t1 GROUP BY c HAVING t1.a > 1",
+                Err((1054, "Unknown column 't1.a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY id HAVING t1.a > 1",
+                Err((1054, "Unknown column 't1.a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY id HAVING a > 1",
+                Err((1054, "Unknown column 'a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 HAVING a > 1",
+                Err((1054, "Unknown column 'a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT a FROM t1 HAVING a > 15",
+                Ok(&["20", "30"]),
+                &[],
+            ),
+            (
+                "SELECT t1.c FROM t1 JOIN t2 ON t1.id = t2.id HAVING t2.c > 5",
+                Err((1054, "Unknown column 't2.c' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM v1 GROUP BY c HAVING v1.a > 1",
+                Err((1054, "Unknown column 'v1.a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM (SELECT * FROM t1) d GROUP BY d.c HAVING d.a > 1",
+                Err((1054, "Unknown column 'd.a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT t1.c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING t1.a > 1",
+                Err((1054, "Unknown column 't1.a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY c + 1 HAVING c > 1",
+                Err((1054, "Unknown column 'c' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY c + 1 HAVING t1.c > 1",
+                Err((1054, "Unknown column 't1.c' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 GROUP BY c HAVING SUM(a) > 1 AND a > 0",
+                Err((1054, "Unknown column 'a' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT * FROM t1 GROUP BY id HAVING a > 15",
+                Ok(&["1 1 30", "2 1 20"]),
+                &[],
+            ),
+            (
+                "SELECT t1.*, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.id HAVING t2.c > 1",
+                Err((1054, "Unknown column 't2.c' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY t1.c HAVING t2.c > 1",
+                Err((1054, "Unknown column 't2.c' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 USING (c) GROUP BY c HAVING c > 0",
+                Ok(&[]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 USING (id) GROUP BY t1.id HAVING id > 1",
+                Ok(&["1", "1"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM t1 JOIN t2 USING (id) GROUP BY id HAVING t1.id > 1",
+                Ok(&["1", "1"]),
+                &[],
+            ),
+        ],
+    )
+    .await;
+    // The select-list columns `GROUP BY` does not name: 1055 with
+    // `ONLY_FULL_GROUP_BY`, read by `HAVING` without it.
+    check(
+        &[FULL],
+        &[
+            (
+                "SELECT t1.a AS x, COUNT(*) FROM t1 GROUP BY t1.c HAVING t1.a > 15",
+                Err((1055, "Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'elyra.t1.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by")),
+                &[],
+            ),
+            (
+                "SELECT a, COUNT(*) FROM t1 GROUP BY c HAVING t1.a > 15",
+                Err((1055, "Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'elyra.t1.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by")),
+                &[],
+            ),
+            (
+                "SELECT t1.a, COUNT(*) FROM t1 GROUP BY c HAVING a > 15",
+                Err((1055, "Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'elyra.t1.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by")),
+                &[],
+            ),
+            (
+                "SELECT a AS x, COUNT(*) FROM t1 GROUP BY c HAVING a > 15",
+                Err((1055, "Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'elyra.t1.a' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by")),
+                &[],
+            ),
+        ],
+    )
+    .await;
+    check(
+        &[NOT_FULL],
+        &[
+            (
+                "SELECT t1.a AS x, COUNT(*) FROM t1 GROUP BY t1.c HAVING t1.a > 15",
+                Ok(&["30 2"]),
+                &[],
+            ),
+            (
+                "SELECT a, COUNT(*) FROM t1 GROUP BY c HAVING t1.a > 15",
+                Ok(&["30 2"]),
+                &[],
+            ),
+            (
+                "SELECT t1.a, COUNT(*) FROM t1 GROUP BY c HAVING a > 15",
+                Ok(&["30 2"]),
+                &[],
+            ),
+            (
+                "SELECT a AS x, COUNT(*) FROM t1 GROUP BY c HAVING a > 15",
+                Ok(&["30 2"]),
+                &[],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A name two relations have, in the select list, `WHERE` or `ON`: 1052
+/// for that clause, as for `GROUP BY`, `HAVING` and `ORDER BY`; in multi-table
+/// `UPDATE` and `DELETE` too. A subquery reads the name against its own FROM
+/// first.
+#[tokio::test]
+async fn where_on_and_the_select_list_name_the_clause_of_an_ambiguous_name() {
+    check(
+        &[FULL, NOT_FULL],
+        &[
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 0",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1, t2 WHERE t1.id = t2.id AND c > 0",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN (SELECT id, c FROM t2) d ON t1.id = d.id WHERE c > 0",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN v1 ON t1.id = v1.id WHERE c > 0",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON c = 1",
+                Err((1052, "Column 'c' in on clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 USING (id) WHERE c > 0",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 USING (c) WHERE c > 0",
+                Ok(&[]),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.id IN (SELECT id FROM t2 WHERE c > 0)",
+                Ok(&["10", "20", "30"]),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 WHERE EXISTS (SELECT 1 FROM t2 WHERE c > 0)",
+                Ok(&["10", "20", "30"]),
+                &[],
+            ),
+            (
+                "SELECT c FROM t1 JOIN t2 ON t1.id = t2.id",
+                Err((1052, "Column 'c' in field list is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT c FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 0",
+                Err((1052, "Column 'c' in field list is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id JOIN t1 AS t3 ON t3.id = t1.id WHERE a > 0",
+                Err((1052, "Column 'a' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON t2.id = c JOIN (SELECT 1 AS z) q ON 1 = 1",
+                Err((1052, "Column 'c' in on clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE c IS NOT NULL AND t1.a > 0",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a + c FROM t1 JOIN t2 ON t1.id = t2.id",
+                Err((1052, "Column 'c' in field list is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT COUNT(c) FROM t1 JOIN t2 ON t1.id = t2.id",
+                Err((1052, "Column 'c' in field list is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE t1.a IN (SELECT a FROM t1 x WHERE x.id = id)",
+                Ok(&["10", "20", "30"]),
+                &[],
+            ),
+            (
+                "SELECT (SELECT c FROM t1 JOIN t2 ON t1.id = t2.id LIMIT 1)",
+                Err((1052, "Column 'c' in field list is ambiguous")),
+                &[],
+            ),
+            (
+                "UPDATE t1 JOIN t2 ON t1.id = t2.id SET t1.a = t1.a WHERE c > 100",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "DELETE t1 FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 100",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 0 UNION SELECT 1",
+                Err((1052, "Column 'c' in where clause is ambiguous")),
                 &[],
             ),
         ],

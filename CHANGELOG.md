@@ -27,6 +27,27 @@ All notable changes to ElyraSQL are documented here. The format is based on
   ORDER BY (c)` sorted by the column `c`). Where the table's column is
   taken over an item by its name (`SELECT t2.b AS a ... GROUP BY a`),
   MySQL's warning 1052 is given, in `group statement` or `having clause`.
+- `HAVING t1.c > 1` of a column `GROUP BY` names that the select list does
+  not have (`SELECT COUNT(*) FROM t1 GROUP BY t1.c HAVING t1.c > 1`) failed
+  with 1054 over a table, a join, a view or a derived table; and `HAVING c`
+  where two relations of a join have `c` and `GROUP BY` names one of them
+  was 1052. Both read that column, as in MySQL.
+- An aggregate in `HAVING` that the select list does not have, over a join
+  (`SELECT t1.c FROM t1 JOIN t2 ... GROUP BY t1.c HAVING MAX(t2.b) > 150`),
+  failed with 1235 (`unknown function: max`) or 1054. It is computed over
+  the group, as over one table.
+- A column in `HAVING`, outside an aggregate, that neither the select list
+  nor `GROUP BY` has is 1054, `Unknown column 't2.c' in 'having clause'`,
+  as in MySQL with `ONLY_FULL_GROUP_BY` or without. `SELECT t1.c, COUNT(*)
+  FROM t1 JOIN t2 ... GROUP BY t1.c HAVING t2.c > 1` returned rows, read
+  from the select list's `t1.c`; others gave the 1054 with another text.
+  `SELECT t1.c AS x FROM t1 HAVING t1.c > 1` reads the item, where it was
+  1054.
+- A name two relations have in the select list, in `WHERE` or in `ON`
+  (`SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 0`) is 1052,
+  `Column 'c' in where clause is ambiguous` (`field list`, `on clause`),
+  as in MySQL, where it was 1105; in the `WHERE` of a multi-table `UPDATE`
+  or `DELETE` too.
 
 ## [1.13.36] - 2026-12-21
 

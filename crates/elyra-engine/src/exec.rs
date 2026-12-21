@@ -12581,6 +12581,14 @@ async fn streaming_join_aggregate(
     if !unmatched.is_empty() {
         return Ok(None);
     }
+    // HAVING's aggregates the select list does not have (`HAVING MAX(t2.b) >
+    // 3`), computed as hidden columns after it and dropped after HAVING.
+    let mut projection = select.projection.clone();
+    projection.extend(having_hidden_items(
+        &select.projection,
+        select.having.as_ref(),
+    ));
+    let hidden = projection.len() - select.projection.len();
     // A two-table RIGHT join is streamed by rewriting it to `B LEFT JOIN A` and
     // reordering the output columns back to (A, B) below.
     let swapped = rewrite_right_join(&select.from[0]);
@@ -12599,22 +12607,14 @@ async fn streaming_join_aggregate(
         if !pruned {
             return None;
         }
-        let plan = aggregate::build_plan(combined, &select.projection, group_by).ok()?;
+        let plan = aggregate::build_plan(combined, &projection, group_by).ok()?;
         let direct: Vec<usize> = plan
             .group_cols()
             .iter()
             .copied()
             .chain(plan.agg_input_cols())
             .collect();
-        join_needed_mask(
-            combined,
-            filter,
-            &select.projection,
-            group_by,
-            None,
-            &[],
-            &direct,
-        )
+        join_needed_mask(combined, filter, &projection, group_by, None, &[], &direct)
     };
     // Build the (left-deep) join chain: each partner into a hash table, driving
     // streamed. Handles two or more tables.
@@ -12642,7 +12642,7 @@ async fn streaming_join_aggregate(
     // Build the aggregation plan; if it isn't a plain aggregate/group plan we can
     // stream, fall back to join_select (which is the authoritative path and will
     // reproduce any real error).
-    let mut plan = match aggregate::build_plan(&schema, &select.projection, group_by) {
+    let mut plan = match aggregate::build_plan(&schema, &projection, group_by) {
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
@@ -12719,8 +12719,9 @@ async fn streaming_join_aggregate(
 
     // Finalise, then HAVING / ORDER BY / OFFSET-LIMIT over the (small) grouped
     // output -- exactly as join_select's aggregation branch does.
-    let (osch, orows) = sa.finalize()?;
-    let mut orows = apply_having(select.having.as_ref(), &select.projection, &osch, orows)?;
+    let (mut osch, orows) = sa.finalize()?;
+    let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
+    truncate_hidden_columns(&mut osch, &mut orows, hidden);
     order_output_rows(&mut orows, &osch, &order_positions)?;
     apply_offset_limit(&mut orows, offset, limit);
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, orows))))
@@ -13770,19 +13771,22 @@ async fn join_correlated_select(
     }
 
     if aggregating {
-        let (out_schema, out_rows) = aggregate::run(
-            &schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut out_schema, out_rows) = aggregate::run(
+            &schema,
+            &projection,
             &group_by,
             kept,
             db.group_concat_max_len(),
         )?;
-        let mut out_rows = apply_having(
-            select.having.as_ref(),
-            &select.projection,
-            &out_schema,
-            out_rows,
-        )?;
+        let mut out_rows =
+            apply_having(select.having.as_ref(), &projection, &out_schema, out_rows)?;
+        truncate_hidden_columns(&mut out_schema, &mut out_rows, hidden);
         let output_order =
             resolve_output_order_expressions(&order_exprs, &select.projection, &out_schema);
         order_output_rows(&mut out_rows, &out_schema, &output_order)?;
@@ -20325,7 +20329,7 @@ async fn multi_update(
     let mut per_target: Vec<TargetRows> = Vec::new();
     for joined in rows {
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
@@ -20461,7 +20465,7 @@ async fn multi_delete(
     > = std::collections::HashMap::new();
     for joined in rows {
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
@@ -21594,6 +21598,17 @@ fn having_over_output(
         })
         .flatten();
     let resolve = |parts: &[Ident]| -> Result<Expr> {
+        // A qualified name an item is as written, aliased or not (`SELECT
+        // t.c AS x ... HAVING t.c > 1`).
+        if parts.len() > 1 {
+            let written = Expr::CompoundIdentifier(parts.to_vec()).to_string();
+            let item = items
+                .as_ref()
+                .and_then(|items| items.iter().position(|item| *item == written));
+            if let Some(at) = item {
+                return Ok(Expr::Identifier(Ident::new(format!("__elyra_having_{at}"))));
+            }
+        }
         let last = parts.last().map(|p| p.value.as_str()).unwrap_or_default();
         let qualifier = parts.len().checked_sub(2).map(|i| parts[i].value.as_str());
         let hits: Vec<usize> = schema
@@ -24760,7 +24775,8 @@ async fn static_table_with_joins_schema(
                 ctes,
                 ROW_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("on clause"))?;
         }
         schema = match using_keys {
             Some(keys) => {
@@ -24784,17 +24800,8 @@ async fn static_select_schema(
         source = combined_join_schema(&source, &schema);
     }
 
-    if let Some(selection) = &select.selection {
-        Box::pin(validate_expression_columns(
-            db,
-            selection,
-            &source,
-            outer,
-            ctes,
-            ROW_FUNCTIONS,
-        ))
-        .await?;
-    }
+    // The select list first, then WHERE, as MySQL reads them: a name two
+    // relations have is 1052 for the first clause that has it.
     for item in &select.projection {
         if let sqlparser::ast::SelectItem::UnnamedExpr(expression)
         | sqlparser::ast::SelectItem::ExprWithAlias {
@@ -24809,8 +24816,21 @@ async fn static_select_schema(
                 ctes,
                 PROJECTION_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("field list"))?;
         }
+    }
+    if let Some(selection) = &select.selection {
+        Box::pin(validate_expression_columns(
+            db,
+            selection,
+            &source,
+            outer,
+            ctes,
+            ROW_FUNCTIONS,
+        ))
+        .await
+        .map_err(ambiguous_in("where clause"))?;
     }
     let default_table = single_relation_alias(select);
     let output = project_exprs(&select.projection, &source, &[], default_table.as_deref())
@@ -26710,14 +26730,21 @@ async fn correlated_select(
     }
 
     if !group_by.is_empty() || aggregate::projection_has_aggregate(&select.projection) {
-        let (schema, out) = aggregate::run(
-            &def.schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut schema, out) = aggregate::run(
+            &def.schema,
+            &projection,
             group_by,
             matched,
             db.group_concat_max_len(),
         )?;
-        let mut out = apply_having(select.having.as_ref(), &select.projection, &schema, out)?;
+        let mut out = apply_having(select.having.as_ref(), &projection, &schema, out)?;
+        truncate_hidden_columns(&mut schema, &mut out, hidden);
         order_output_rows(&mut out, &schema, order_exprs)?;
         apply_offset_limit(&mut out, offset, limit);
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
