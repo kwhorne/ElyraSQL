@@ -6,6 +6,61 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- **`CREATE PROCEDURE` and `CREATE TRIGGER` refuse what MySQL refuses** in a
+  body: a syntax error (1064), a `SET` of a name that is neither declared nor
+  a system variable (1193), an undefined condition (1319), and in a trigger
+  `NEW` or `OLD` where the event has no such row or the table no such column
+  (1363, 1362, 1054). What is stored already still runs as it did. A
+  statement MySQL has and ElyraSQL does not is no error at `CREATE`; it
+  fails when it runs, as before.
+- **A `SET` of a system variable in a procedure takes effect** on the
+  session, as in MySQL (`SET foreign_key_checks = 0`). It set a local variable
+  of that name, so nothing happened. One ElyraSQL does not support is 1235
+  there, as outside a procedure.
+- **BEFORE DELETE triggers fire.** They were stored and never ran. `REPLACE`
+  fires the DELETE triggers for the rows it replaces.
+- A trigger's event is the word after its timing. It was looked for in the
+  whole text before `ON`, so a trigger named `log_insert` was read as one on
+  INSERT whatever it was on. **A trigger created that way keeps the event it
+  was stored with**: check `SHOW TRIGGERS`, and recreate it if it is wrong.
+- `FOLLOWS` and `PRECEDES` in `CREATE TRIGGER` are 1235. The words were taken
+  into the body, and every write to the table failed.
+- The file format is unchanged. A procedure or trigger whose body uses the
+  new statements fails when it runs on an earlier version.
+
+### Added
+
+- The `CASE` statement in stored programs, simple and searched, with 1339
+  when no branch is true.
+- `SIGNAL` and `RESIGNAL`, with MySQL's `SET` items, conditions, defaults and
+  errors. A BEFORE trigger that signals refuses the write. `SIGNAL` works
+  outside a stored program too.
+- `GET [CURRENT|STACKED] DIAGNOSTICS`, for the statement and its conditions.
+- Variables, control flow and handlers in triggers, and subqueries in the
+  `SET`, `IF` and other expressions of a procedure or an AFTER trigger.
+- `CREATE PROCEDURE p() <statement>`, without `BEGIN ... END`.
+- `information_schema.ROUTINES` has `ROUTINE_DEFINITION`, `SQL_DATA_ACCESS`,
+  `SECURITY_TYPE` and `ROUTINE_COMMENT` as they were given, and `SHOW
+  PROCEDURE STATUS` the last two.
+
+### Fixed
+
+- A `CALL` that fails returns the result sets of the statements before, and
+  then the error, as MySQL does, over both protocols. It returned the error
+  alone.
+- An AFTER trigger that fails undoes the statement that fired it, and what
+  the triggers before it wrote. The rows stayed.
+- Handlers are chosen as in MySQL: by the innermost block, and in it an error
+  code before an SQLSTATE before a class. A warning of a statement that
+  succeeds, and an error in an `IF`, `WHILE` or `CASE` condition, reach them.
+- `ROW_COUNT()` between a procedure's statements and after a `CALL` is
+  MySQL's.
+- `SHOW CREATE PROCEDURE` writes the characteristics as MySQL does.
+- A statement after a `CREATE PROCEDURE` or `CREATE TRIGGER` in one query
+  runs. The whole text was taken as the routine's.
+
 ## [1.13.37] - 2026-12-21
 
 Accounts with hosts, as in MySQL, and five security fixes for released

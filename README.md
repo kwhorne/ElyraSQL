@@ -109,8 +109,8 @@ workload — served over the protocol your stack already knows.
 - **Backup** — hot, consistent `BACKUP TO '<path>'` while serving, plus offline
   `elyrasql backup`/`restore` CLI commands.
 - **Programmability** — row-level triggers (`BEFORE`/`AFTER` with `NEW`/`OLD`),
-  stored procedures with parameters, variables and `IF`/`WHILE`, and full-text
-  `MATCH ... AGAINST`.
+  stored procedures with parameters, variables, `IF`/`CASE`/`WHILE`, cursors,
+  handlers and `SIGNAL`, and full-text `MATCH ... AGAINST`.
 - **Users & access control** — persistent accounts via `CREATE USER`/`DROP USER`,
   `GRANT`/`REVOKE`, `SET PASSWORD`, `SHOW GRANTS`; coarse `read`/`write`/`admin`
   privileges; `mysql_native_password` auth; optional TLS.
