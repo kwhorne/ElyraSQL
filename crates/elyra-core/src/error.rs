@@ -124,7 +124,7 @@ pub enum Error {
     #[error("catalog error: {1}")]
     Catalog(CatalogError, String),
 
-    #[error("unknown database: {0}")]
+    #[error("Unknown database '{0}'")]
     UnknownDatabase(String),
 
     #[error("unknown table: {0}")]

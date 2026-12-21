@@ -260,7 +260,7 @@ fn set_role_as_definer(sql: &str) -> Result<()> {
 
 /// `user`'s default roles that are still granted to it, as `(id, host)`,
 /// sorted.
-async fn default_roles(sess: &Session, user: &str) -> Result<Vec<(String, String)>> {
+pub(crate) async fn default_roles(sess: &Session, user: &str) -> Result<Vec<(String, String)>> {
     let prefix = default_role_prefix(user);
     let defaults: Vec<String> = crate::schemacache::keys(sess, &prefix)
         .await?

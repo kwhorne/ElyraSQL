@@ -11,6 +11,8 @@ mod account_clause_tests;
 #[cfg(test)]
 mod account_host_tests;
 #[cfg(test)]
+mod account_rename_tests;
+#[cfg(test)]
 mod account_session_tests;
 #[cfg(test)]
 mod account_statement_tests;
@@ -20,6 +22,7 @@ mod aiembed;
 mod catalog;
 mod cexpr;
 mod colcache;
+mod collationfn;
 pub mod collmig;
 mod convert;
 mod cpred;
@@ -31,6 +34,8 @@ mod eval;
 mod exec;
 mod ft;
 mod fullgroup;
+#[cfg(test)]
+mod function_compat_tests;
 #[cfg(test)]
 mod group_alias_tests;
 #[cfg(test)]
@@ -61,11 +66,14 @@ mod pasted_mark_tests;
 mod plancache;
 mod predicate;
 #[cfg(test)]
+mod prepare_check_tests;
+#[cfg(test)]
 mod prepared_full_group_by_tests;
 #[cfg(test)]
 mod privilege_error_tests;
 mod proc;
 mod procrun;
+mod renameuser;
 #[cfg(test)]
 mod role_host_tests;
 mod roles;
@@ -103,6 +111,7 @@ mod stream;
 mod sysvars;
 mod tableopts;
 mod trigger;
+mod unknownfn;
 mod users;
 mod viewtype;
 mod vindex;
@@ -223,7 +232,7 @@ pub struct Engine {
     globals: std::sync::Arc<session::GlobalVars>,
     /// Which names are accounts configured at startup (see
     /// [`Engine::set_startup_accounts`]).
-    startup_accounts: std::sync::Arc<std::sync::RwLock<StartupAccounts>>,
+    startup_accounts: SharedStartupAccounts,
 }
 
 /// The accounts a server has that are stored nowhere: those configured at
@@ -256,6 +265,9 @@ impl Default for StartupAccounts {
         }
     }
 }
+
+/// An engine's [`StartupAccounts`], shared with its sessions.
+pub(crate) type SharedStartupAccounts = std::sync::Arc<std::sync::RwLock<StartupAccounts>>;
 
 /// One queue per table for autocommit statements re-run after losing a write
 /// conflict (see [`Engine::acquire_retry_gates`]).
@@ -537,7 +549,9 @@ impl Engine {
     }
 
     pub fn session(&self) -> Session {
-        Session::new(self.db.clone(), self.locks.clone()).with_globals(self.globals.clone())
+        Session::new(self.db.clone(), self.locks.clone())
+            .with_globals(self.globals.clone())
+            .with_startup_accounts(self.startup_accounts.clone())
     }
 
     /// Drop every temporary table left in the database by a run that ended
@@ -2540,7 +2554,7 @@ impl Engine {
             // with MySQL's missing-privilege errors.
             if self.node_read_only()
                 && granted < Privilege::Admin
-                && !users::is_show_grants(trimmed)
+                && !users::is_account_show(trimmed)
             {
                 return Err(Error::Query(
                     "access denied: user management requires ADMIN privilege".into(),
@@ -2600,10 +2614,14 @@ impl Engine {
         }
 
         let Frontend {
-            statements,
+            mut statements,
             update_modifiers,
             dml_limit,
         } = self.parse_frontend(sql, sess)?;
+        // A prepared statement run from its text, its values put in.
+        if let Some(names) = sess.take_parameter_names() {
+            sqlprepare::name_parameter_items(&mut statements, &names);
+        }
         self.run_statements(
             statements,
             privilege,
@@ -2734,8 +2752,8 @@ impl Engine {
             return None;
         }
         // `SELECT ... INTO @var` assigns, through a path of its own. `BINARY
-        // <operand>` is rewritten as text, and `?` is not an operand that
-        // rewrite takes.
+        // <operand>` is rewritten as text, which can lose an operand's
+        // parameter.
         if (head.starts_with("select") && split_select_into(sql.trim_start()).is_some())
             || contains_ci(sql, "binary")
         {
@@ -2858,6 +2876,9 @@ impl Engine {
                         values.get(k.checked_sub(1)?).cloned()
                     };
                     if parameters {
+                        if let Some(names) = sess.take_parameter_names() {
+                            sqlprepare::name_parameter_items(&mut statements, &names);
+                        }
                         selectref::bind_position_parameters(&mut statements, &value_of);
                         // A parameter an interval moves is typed by its value,
                         // not as the text literal it is bound as.
@@ -3311,113 +3332,30 @@ impl Engine {
             let now = predicate::wall_micros();
             sess.diagnostics()
                 .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
-            let rewrite = |stmt: &mut Statement| {
-                sessfn::rewrite(
-                    stmt,
-                    sess.last_insert_id(),
-                    sess.row_count(),
-                    &database,
-                    now,
-                    // The session offset: the local now-family and
-                    // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
-                    sess.time_zone_offset_minutes(),
-                );
-                if sessfn::resolves_identity(stmt) {
-                    sessfn::rewrite_identity(
-                        stmt,
-                        &sess.identity(),
-                        sess.definer(),
-                        &sess.current_role(),
-                    );
-                }
-                // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
-                nestjoin::flatten(stmt);
-                // `||` is OR or CONCAT by the session's mode, known here.
-                if !sess.pipes_as_concat() {
-                    rewrite_pipes(stmt, false);
-                } else if !runs_now(stmt) {
-                    rewrite_pipes(stmt, true);
-                }
-                rewrite_introducers(stmt);
-            };
-            // The rewrites replace expressions; the columns of a query, a view
-            // and a table created from a query keep the names it wrote, as
-            // MySQL's do. No other statement names columns by its expressions.
-            if matches!(
-                &*stmt,
-                Statement::Query(_)
-                    | Statement::CreateView { .. }
-                    | Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
-            ) {
-                sessfn::keeping_column_names(&mut *stmt, rewrite);
-            } else {
-                rewrite(&mut stmt);
-            }
+            rewrite_session_functions(&mut stmt, sess, &database, now);
             // `ORDER BY c` where the select list has `'c'` and `c`: the item
             // MySQL means, or its 1052.
             selectref_resolve(sess, &mut stmt).await?;
             predicate::check_collations(&stmt)?;
-            let need = required_privilege(&stmt);
-            let effective = self
-                .effective_privilege(privilege, user, &stmt, sess)
-                .await?;
-            require_privilege(effective, PrivilegedAction::Statement(need)).map_err(|error| {
-                // A session with no account (the MCP server's) keeps the
-                // tier's message, MySQL's naming an account; so does a
-                // read-only node, whose cap is no missing privilege.
-                match statement_denial(&stmt) {
-                    Some((privileges, table)) if !user.is_empty() && !self.node_read_only() => {
-                        users::table_denied(sess, user, privileges, &table)
-                    }
-                    _ => error,
-                }
-            })?;
-            // Fine-grained write enforcement, before the reads as in MySQL
-            // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
-            // SELECT on `s`): within the write tier, require the
-            // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
-            // not merely "some write". Skipped for Admin/open-auth connections
-            // (full access) and for reads/DDL (handled by the tier/Admin gates).
-            let need_bits = required_privset(&stmt);
-            // Only a stored account (CREATE USER) has grants to check. An account
-            // configured at startup (`--auth user:pass:write`, `--user`) has no
-            // record; its configured tier, already enforced above, is all it
-            // has. Checking it against grants found none and fell back to read,
-            // so a `write` account could not INSERT, UPDATE or DELETE at all.
-            if need_bits != 0
-                && privilege < Privilege::Admin
-                && !user.is_empty()
-                && users::is_stored_account(sess, user).await?
-            {
-                let targets = stmt_targets(&stmt);
-                if targets.is_empty() {
-                    let have = users::effective_global_privset(sess, user).await?;
-                    if have & need_bits != need_bits {
-                        let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{}'",
-                            elyra_core::users::id_name(user)
-                        )));
-                    }
-                }
-                for t in targets {
-                    let have = users::effective_table_privset(sess, user, &t).await?;
-                    if have & need_bits != need_bits {
-                        let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(users::table_denied(sess, user, &missing, &t));
-                    }
-                }
-            }
-            // Every table the statement reads, column grants included.
-            if !user.is_empty() {
-                self.authorize_reads(user, &stmt, sess).await?;
-            }
+            let need = self.check_privileges(&stmt, privilege, user, sess).await?;
             // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
             // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
             // A prepared statement was checked when it was prepared, under the
             // mode of then (see `Engine::prepared_group_check`).
             if !sess.take_group_checked_at_prepare() && sess.only_full_group_by() {
-                Box::pin(fullgroup::check(sess, &stmt)).await?;
+                if let Err(error) = Box::pin(fullgroup::check(sess, &stmt)).await {
+                    // MySQL resolves every name before it looks at the
+                    // groups: an unknown one is the error.
+                    if let Statement::Query(query) = &*stmt {
+                        let names = Box::pin(exec::validate_query_columns(sess, query)).await;
+                        if let Err(unknown) = names {
+                            if matches!(unknown.mysql_code(), 1054 | 1305) {
+                                return Err(unknown);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
             }
             fullgroup::strip_any_value_in(&mut stmt);
             // A statement after the first in one query string: the same implicit
@@ -3514,6 +3452,74 @@ impl Engine {
             out.push(r);
         }
         Ok(out)
+    }
+
+    /// What `stmt` needs `user` to hold, checked before it runs or is
+    /// prepared: its tier, the specific privileges on each table it writes,
+    /// and the reads. Returns the tier.
+    async fn check_privileges(
+        &self,
+        stmt: &Statement,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        let need = required_privilege(stmt);
+        let effective = self
+            .effective_privilege(privilege, user, stmt, sess)
+            .await?;
+        require_privilege(effective, PrivilegedAction::Statement(need)).map_err(|error| {
+            // A session with no account (the MCP server's) keeps the
+            // tier's message, MySQL's naming an account; so does a
+            // read-only node, whose cap is no missing privilege.
+            match statement_denial(stmt) {
+                Some((privileges, table)) if !user.is_empty() && !self.node_read_only() => {
+                    users::table_denied(sess, user, privileges, &table)
+                }
+                _ => error,
+            }
+        })?;
+        // Fine-grained write enforcement, before the reads as in MySQL
+        // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
+        // SELECT on `s`): within the write tier, require the
+        // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
+        // not merely "some write". Skipped for Admin/open-auth connections
+        // (full access) and for reads/DDL (handled by the tier/Admin gates).
+        let need_bits = required_privset(stmt);
+        // Only a stored account (CREATE USER) has grants to check. An account
+        // configured at startup (`--auth user:pass:write`, `--user`) has no
+        // record; its configured tier, already enforced above, is all it
+        // has. Checking it against grants found none and fell back to read,
+        // so a `write` account could not INSERT, UPDATE or DELETE at all.
+        if need_bits != 0
+            && privilege < Privilege::Admin
+            && !user.is_empty()
+            && users::is_stored_account(sess, user).await?
+        {
+            let targets = stmt_targets(stmt);
+            if targets.is_empty() {
+                let have = users::effective_global_privset(sess, user).await?;
+                if have & need_bits != need_bits {
+                    let missing = elyra_core::users::privset_to_names(need_bits & !have);
+                    return Err(Error::Query(format!(
+                        "access denied: {missing} command denied to user '{}'",
+                        elyra_core::users::id_name(user)
+                    )));
+                }
+            }
+            for t in targets {
+                let have = users::effective_table_privset(sess, user, &t).await?;
+                if have & need_bits != need_bits {
+                    let missing = elyra_core::users::privset_to_names(need_bits & !have);
+                    return Err(users::table_denied(sess, user, &missing, &t));
+                }
+            }
+        }
+        // Every table the statement reads, column grants included.
+        if !user.is_empty() {
+            self.authorize_reads(user, stmt, sess).await?;
+        }
+        Ok(need)
     }
 
     /// One attempt at a statement, in its own transaction when
@@ -7015,6 +7021,48 @@ fn depth_limits() -> DepthLimits {
     }
 }
 
+/// Resolve what `stmt` reads of its session -- `NOW()`, `USER()`, `||` by the
+/// `sql_mode`, character set introducers -- as of `now`.
+fn rewrite_session_functions(stmt: &mut Statement, sess: &Session, database: &str, now: i64) {
+    let rewrite = |stmt: &mut Statement| {
+        sessfn::rewrite(
+            stmt,
+            sess.last_insert_id(),
+            sess.row_count(),
+            database,
+            now,
+            // The session offset: the local now-family and
+            // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
+            sess.time_zone_offset_minutes(),
+        );
+        if sessfn::resolves_identity(stmt) {
+            sessfn::rewrite_identity(stmt, &sess.identity(), sess.definer(), &sess.current_role());
+        }
+        // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
+        nestjoin::flatten(stmt);
+        // `||` is OR or CONCAT by the session's mode, known here.
+        if !sess.pipes_as_concat() {
+            rewrite_pipes(stmt, false);
+        } else if !runs_now(stmt) {
+            rewrite_pipes(stmt, true);
+        }
+        rewrite_introducers(stmt);
+    };
+    // The rewrites replace expressions; the columns of a query, a view
+    // and a table created from a query keep the names it wrote, as
+    // MySQL's do. No other statement names columns by its expressions.
+    if matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::CreateView { .. }
+            | Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
+    ) {
+        sessfn::keeping_column_names(stmt, rewrite);
+    } else {
+        rewrite(stmt);
+    }
+}
+
 /// [`selectref::resolve`] on `stmt`, with the FROM columns it needs read
 /// from the catalog first.
 ///
@@ -7637,6 +7685,14 @@ fn rewrite_binary_operator(sql: &str) -> Option<String> {
         }
         if b == b'\'' || b == b'"' {
             return Some(quoted_end(i));
+        }
+        // A numbered parameter, `?1`, as a statement is read when prepared.
+        if b == b'?' {
+            let digits = bytes[i + 1..].iter().take_while(|c| c.is_ascii_digit());
+            return match digits.count() {
+                0 => None,
+                n => Some(i + 1 + n),
+            };
         }
         if b == b'@' && bytes.get(i + 1).is_some_and(|&c| word(c)) {
             let mut j = i + 1;

@@ -16326,10 +16326,7 @@ fn find_logical_column(schema: &Schema, name: &str, side: &str) -> Result<usize>
         .collect();
     match matches.as_slice() {
         [index] => Ok(*index),
-        [] => Err(Error::Catalog(
-            CatalogError::UnknownColumn,
-            format!("unknown column '{name}' in {side} relation of USING/NATURAL join"),
-        )),
+        [] => Err(Error::UnknownColumnIn(name.to_string(), "from clause")),
         _ => Err(Error::Query(format!(
             "ambiguous column '{name}' in {side} relation of USING/NATURAL join"
         ))),
@@ -20864,7 +20861,12 @@ async fn multi_delete(
     };
     let mut del_quals = requested_quals
         .iter()
-        .map(|qualifier| resolve_target_qualifier(&targets, qualifier, "DELETE"))
+        .map(|qualifier| {
+            resolve_target_qualifier(&targets, qualifier, "DELETE").map_err(|error| match error {
+                Error::UnknownTable(_) => no_delete_target(qualifier),
+                error => error,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
     del_quals.sort();
     del_quals.dedup();
@@ -21467,9 +21469,7 @@ fn project_exprs(
                     }
                 }
                 if !matched {
-                    return Err(Error::Unsupported(format!(
-                        "unknown table qualifier in `{qualifier}.*`"
-                    )));
+                    return Err(Error::BadTable(qualifier));
                 }
             }
             SelectItem::UnnamedExpr(e) => {
@@ -23373,7 +23373,7 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         }
         return predicate::validate_scalar_function_arity(&name, arity);
     }
-    Err(Error::Unsupported(format!("unknown function: {name}")))
+    Err(crate::unknownfn::error(&function.name))
 }
 
 struct FunctionValidator<'a> {
@@ -23804,13 +23804,21 @@ async fn static_select_schema(
 }
 
 /// A name two columns in scope have, read in `clause`: MySQL's 1052, which
-/// says where. The resolver reports it as a query error without the clause.
+/// says where, as does its 1054 for a name none has. The resolver reports
+/// them without the clause.
 fn ambiguous_in(clause: &'static str) -> impl Fn(Error) -> Error {
     move |error| match &error {
         Error::Query(message) => match message.strip_prefix("ambiguous column: ") {
             Some(name) => Error::AmbiguousColumnIn(name.to_string(), clause),
             None => error,
         },
+        Error::UnknownColumn(name) => Error::UnknownColumnIn(name.clone(), clause),
+        Error::Catalog(CatalogError::UnknownColumn, message) => {
+            match message.strip_prefix("unknown column: ") {
+                Some(name) => Error::UnknownColumnIn(name.to_string(), clause),
+                None => error,
+            }
+        }
         _ => error,
     }
 }
@@ -24186,8 +24194,389 @@ async fn stored_tables_only(
 }
 
 pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Result<()> {
-    let normalized = qualifiers_normalized(query, &db.database())?;
-    static_query_schema(db, &normalized, None).await.map(|_| ())
+    let normalized = qualifiers_normalized(query, &db.database()).map_err(|error| {
+        let Error::Catalog(CatalogError::UnknownColumn, message) = &error else {
+            return error;
+        };
+        match message
+            .strip_prefix("unknown column: ")
+            .and_then(|name| Some((name, clause_naming(query, name)?)))
+        {
+            Some((name, clause)) => Error::UnknownColumnIn(name.to_string(), clause),
+            None => error,
+        }
+    })?;
+    match static_query_schema(db, &normalized, None).await {
+        Ok(_) => Ok(()),
+        // `t.nope`, as the query wrote it, not with the database it is read in.
+        Err(Error::UnknownColumnIn(name, clause)) => {
+            let prefix = format!("{}.", db.database());
+            let name = match name.strip_prefix(&prefix) {
+                Some(short) if short.contains('.') && !names_database(query, &prefix) => {
+                    short.to_string()
+                }
+                _ => name,
+            };
+            Err(Error::UnknownColumnIn(name, clause))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The clause of the innermost query in `query` that names the qualified
+/// column `name`, as MySQL's 1054 calls it.
+fn clause_naming(query: &SqlQuery, name: &str) -> Option<&'static str> {
+    use sqlparser::ast::{GroupByExpr, Visit, Visitor};
+    fn names<T: Visit>(node: &T, name: &str) -> bool {
+        sqlparser::ast::visit_expressions(node, |e| match e {
+            Expr::CompoundIdentifier(parts) if predicate::dotted(parts) == name => {
+                std::ops::ControlFlow::Break(())
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        })
+        .is_break()
+    }
+    fn in_body(body: &SetExpr, name: &str) -> Option<&'static str> {
+        match body {
+            SetExpr::Select(select) => {
+                if names(&select.projection, name) {
+                    Some("field list")
+                } else if names(&select.from, name) {
+                    Some("on clause")
+                } else if names(&select.selection, name) {
+                    Some("where clause")
+                } else if matches!(&select.group_by, GroupByExpr::Expressions(by, _) if names(by, name))
+                {
+                    Some("group statement")
+                } else if names(&select.having, name) {
+                    Some("having clause")
+                } else {
+                    None
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                in_body(left, name).or_else(|| in_body(right, name))
+            }
+            _ => None,
+        }
+    }
+    struct Find<'a>(&'a str);
+    impl Visitor for Find<'_> {
+        type Break = &'static str;
+        fn post_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<&'static str> {
+            let clause = in_body(&query.body, self.0)
+                .or_else(|| names(&query.order_by, self.0).then_some("order clause"));
+            match clause {
+                Some(clause) => ControlFlow::Break(clause),
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+    match query.visit(&mut Find(name)) {
+        ControlFlow::Break(clause) => Some(clause),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
+/// Whether `query` writes a column with its database, `prefix`.
+fn names_database(query: &SqlQuery, prefix: &str) -> bool {
+    sqlparser::ast::visit_expressions(query, |e| match e {
+        Expr::CompoundIdentifier(parts)
+            if parts.len() == 3
+                && prefix
+                    .strip_suffix('.')
+                    .is_some_and(|name| parts[0].value.eq_ignore_ascii_case(name)) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The names `stmt` uses -- tables, columns, functions -- without running it:
+/// what MySQL checks when it prepares a statement. The errors are those the
+/// statement's execution gives. A part this does not read passes.
+///
+/// `order_by` is an UPDATE's, which the parser does not keep in it.
+pub(crate) async fn check_statement_names(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+    order_by: &[OrderByExpr],
+) -> Result<()> {
+    use sqlparser::ast::Statement;
+    match stmt {
+        Statement::Query(q) => check_query_names(db, q).await,
+        Statement::CreateView { query: q, .. } => {
+            let mut q = q.clone();
+            crate::sessfn::call_current_user(&mut *q);
+            check_query_names(db, &q).await
+        }
+        Statement::CreateTable(create) => {
+            if let Some(like) = &create.like {
+                let like = stored_table_ident(db, like)?;
+                return catalog::load(db, &like).await.map(|_| ());
+            }
+            match &create.query {
+                Some(q) => check_query_names(db, q).await,
+                None => Ok(()),
+            }
+        }
+        Statement::Explain { statement, .. } => {
+            Box::pin(check_statement_names(db, statement, order_by)).await
+        }
+        Statement::Insert(insert) => check_insert_names(db, insert).await,
+        Statement::Update {
+            table,
+            assignments,
+            from: None,
+            selection,
+            ..
+        } => {
+            let none = std::collections::HashMap::new();
+            let schema = target_schema(db, std::slice::from_ref(table)).await?;
+            for assignment in assignments {
+                check_assignment(db, assignment, &schema, &schema).await?;
+            }
+            if let Some(selection) = selection {
+                validate_expression_columns(db, selection, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("where clause"))?;
+            }
+            for order in order_by {
+                validate_expression_columns(db, &order.expr, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("order clause"))?;
+            }
+            Ok(())
+        }
+        Statement::Delete(delete) => {
+            let none = std::collections::HashMap::new();
+            let (sqlparser::ast::FromTable::WithFromKeyword(from)
+            | sqlparser::ast::FromTable::WithoutKeyword(from)) = &delete.from;
+            // `DELETE FROM a USING a JOIN b`: the tables read are `USING`'s.
+            let read = delete.using.as_ref().unwrap_or(from);
+            let schema = target_schema(db, read).await?;
+            let relations: Option<Vec<ObjectName>> = read
+                .iter()
+                .flat_map(|t| {
+                    std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))
+                })
+                .map(|factor| factor_qualifier_object(db, factor))
+                .collect();
+            let parts = |name: &ObjectName| -> Vec<String> {
+                name.0.iter().map(|part| part.value.clone()).collect()
+            };
+            if let Some(relations) = relations {
+                for table in &delete.tables {
+                    let table = parts(table);
+                    if !relations
+                        .iter()
+                        .any(|relation| qualifier_component_suffix(&parts(relation), &table))
+                    {
+                        return Err(no_delete_target(&table));
+                    }
+                }
+            }
+            if let Some(selection) = &delete.selection {
+                validate_expression_columns(db, selection, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("where clause"))?;
+            }
+            for order in &delete.order_by {
+                validate_expression_columns(db, &order.expr, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("order clause"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn check_query_names(db: &Session, query: &SqlQuery) -> Result<()> {
+    // `ai_embed('text')` is the vector by the time names are checked.
+    let embeds = sqlparser::ast::visit_expressions(query, |e| match e {
+        Expr::Function(f) if function_name(f) == "ai_embed" => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break();
+    if embeds {
+        return Ok(());
+    }
+    Box::pin(validate_query_columns(db, query)).await
+}
+
+/// `DELETE zz FROM t JOIN u ...`, where `zz` is neither.
+fn no_delete_target(table: &[String]) -> Error {
+    Error::Raised(
+        1109,
+        format!("Unknown table '{}' in MULTI DELETE", table.join(".")),
+    )
+}
+
+/// The columns of the tables an UPDATE or DELETE names, by their aliases.
+async fn target_schema(db: &Session, tables: &[TableWithJoins]) -> Result<Schema> {
+    let none = std::collections::HashMap::new();
+    let mut schema = Schema::new(Vec::new());
+    for table in tables {
+        let joined = Box::pin(static_table_with_joins_schema(db, table, None, &none)).await?;
+        schema = combined_join_schema(&schema, &joined);
+    }
+    Ok(schema)
+}
+
+/// `column = value` of an UPDATE or an upsert: a column of `targets`, and a
+/// value over `source`.
+async fn check_assignment(
+    db: &Session,
+    assignment: &sqlparser::ast::Assignment,
+    targets: &Schema,
+    source: &Schema,
+) -> Result<()> {
+    let sqlparser::ast::AssignmentTarget::ColumnName(name) = &assignment.target else {
+        return Ok(());
+    };
+    let target = match name.0.as_slice() {
+        [column] => Expr::Identifier(column.clone()),
+        parts => Expr::CompoundIdentifier(parts.to_vec()),
+    };
+    let none = std::collections::HashMap::new();
+    for (expression, schema) in [(&target, targets), (&assignment.value, source)] {
+        // `SET c = DEFAULT`.
+        if std::ptr::eq(expression, &assignment.value) && is_default_keyword(expression) {
+            continue;
+        }
+        Box::pin(validate_expression_columns(
+            db,
+            expression,
+            schema,
+            None,
+            &none,
+            ROW_FUNCTIONS,
+        ))
+        .await
+        .map_err(ambiguous_in("field list"))?;
+    }
+    Ok(())
+}
+
+/// The names of an INSERT or REPLACE: its table, its column list, how many
+/// values each row has, and what they and an `ON DUPLICATE KEY UPDATE` read.
+async fn check_insert_names(db: &Session, insert: &sqlparser::ast::Insert) -> Result<()> {
+    let table = stored_table_ident(db, &insert.table_name)?;
+    if catalog::load_view(db, &table).await?.is_some() {
+        return Ok(());
+    }
+    let def = catalog::load(db, &table).await?;
+    // The table's columns, as `t.c` and `c` name them.
+    let relation = vec![insert
+        .table_name
+        .0
+        .last()
+        .map_or_else(String::new, |name| name.value.clone())];
+    let mut schema = def.schema.clone();
+    for column in &mut schema.columns {
+        column.name = format!("{}.{}", relation[0], column.name);
+        column.qualifier = relation.clone();
+    }
+    for column in &insert.columns {
+        if !def
+            .schema
+            .columns
+            .iter()
+            .any(|c| predicate::identifier_eq(&c.name, &column.value))
+        {
+            return Err(Error::UnknownColumnIn(column.value.clone(), "field list"));
+        }
+    }
+    let width = if insert.columns.is_empty() {
+        schema.columns.len()
+    } else {
+        insert.columns.len()
+    };
+    let count = |given: usize, row: usize| {
+        if given == width {
+            return Ok(());
+        }
+        Err(Error::Raised(
+            1136,
+            format!("Column count doesn't match value count at row {row}"),
+        ))
+    };
+    let none = std::collections::HashMap::new();
+    let mut from_values = false;
+    if let Some(source) = insert.source.as_deref() {
+        match source.body.as_ref() {
+            SetExpr::Values(values) => {
+                from_values = true;
+                for (row, values) in values.rows.iter().enumerate() {
+                    // `VALUES ()` is every column's default.
+                    if !(values.is_empty() && insert.columns.is_empty()) {
+                        count(values.len(), row + 1)?;
+                    }
+                }
+                for value in values.rows.iter().flatten() {
+                    // Literals and parameters, nearly always.
+                    if matches!(value, Expr::Value(_)) || is_default_keyword(value) {
+                        continue;
+                    }
+                    Box::pin(validate_expression_columns(
+                        db,
+                        value,
+                        &schema,
+                        None,
+                        &none,
+                        ROW_FUNCTIONS,
+                    ))
+                    .await
+                    .map_err(ambiguous_in("field list"))?;
+                }
+            }
+            _ => {
+                let normalized = qualifiers_normalized(source, &db.database())?;
+                let selected = static_query_schema(db, &normalized, None).await?;
+                count(selected.columns.len(), 1)?;
+            }
+        }
+    }
+    // Over a query or a row alias, an update reads more than the table: only
+    // the columns it sets are checked.
+    if let Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(assignments)) = &insert.on {
+        let plain = from_values && insert.insert_alias.is_none();
+        for assignment in assignments {
+            let mut assignment = assignment.clone();
+            if plain {
+                // `VALUES(c)` is the value for `c`.
+                let _ = sqlparser::ast::visit_expressions_mut(&mut assignment.value, |e| {
+                    let column = match &*e {
+                        Expr::Function(f) if function_name(f) == "values" => {
+                            predicate::function_arg_exprs(f)
+                                .ok()
+                                .filter(|args| args.len() == 1)
+                                .map(|args| args[0].clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(column) = column {
+                        *e = column;
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
+            if !plain {
+                assignment.value = Expr::Value(sqlparser::ast::Value::Null);
+            }
+            check_assignment(db, &assignment, &schema, &schema).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The bare word `DEFAULT`, which the parser reads as a name.
+fn is_default_keyword(e: &Expr) -> bool {
+    matches!(e, Expr::Identifier(name)
+        if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("default"))
 }
 
 /// `CREATE VIEW name [(cols)] AS SELECT ...` — store the view's SELECT text.
@@ -24214,11 +24603,12 @@ pub async fn create_view(
             format!("view already exists: {name}"),
         ));
     }
-    validated_query_relations(db, query, Some(&name)).await?;
-    validate_query_columns(db, query).await?;
+    let mut q = query.clone();
+    crate::sessfn::keeping_column_names(&mut q, crate::sessfn::call_current_user);
+    validated_query_relations(db, &q, Some(&name)).await?;
+    validate_query_columns(db, &q).await?;
 
     // Apply an explicit column list by aliasing the projection.
-    let mut q = query.clone();
     if !columns.is_empty() {
         if let SetExpr::Select(select) = q.body.as_mut() {
             use sqlparser::ast::SelectItem;
@@ -24398,6 +24788,8 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
             let security = view_security(db, &table).await?;
             let definer = if security.invoker {
                 db.definer().map(str::to_string)
+            } else if crate::contains_ci(&sql, "current_user") {
+                Some(crate::users::matched_definer(db, security.definer).await?)
             } else {
                 Some(security.definer)
             };

@@ -914,6 +914,9 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             }
             return Ok(Value::Null);
         }
+        "collation" | "charset" | "coercibility" => {
+            return crate::collationfn::eval(f, schema);
+        }
         "greatest" | "least" if args_exprs.len() >= 2 => {
             let values = args_exprs
                 .iter()
@@ -1024,7 +1027,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         "vec_distance" | "vec_l2_distance" | "vec_distance_l2" => Metric::L2,
         "vec_cosine_distance" | "vec_distance_cosine" => Metric::Cosine,
         "vec_inner_product" | "vec_distance_ip" => Metric::InnerProduct,
-        other => return Err(Error::Unsupported(format!("unknown function: {other}"))),
+        _ => return Err(crate::unknownfn::error(&f.name)),
     };
 
     let args = function_arg_exprs(f)?;
@@ -2415,6 +2418,9 @@ pub(crate) fn scalar_function_supported(name: &str) -> bool {
             | "json_contains_path"
             | "json_search"
             | "coalesce"
+            | "collation"
+            | "charset"
+            | "coercibility"
             | "isnull"
             | "strcmp"
             | "ifnull"
@@ -2460,6 +2466,13 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "utc_date" => arity == 0,
         "convert_tz" => arity == 3,
         "addtime" | "subtime" | "timediff" => arity == 2,
+        // Their argument is the grammar's too: 1064.
+        "collation" | "charset" | "coercibility" if arity != 1 => {
+            return Err(Error::Parse(format!(
+                "{} takes one argument, not {arity}",
+                name.to_ascii_uppercase()
+            )))
+        }
         // MySQL's grammar has TIMESTAMP with one or two arguments, so any
         // other count is a syntax error, not a wrong count.
         "timestamp" if !(1..=2).contains(&arity) => {
@@ -5325,7 +5338,7 @@ pub fn resolve_index_parts(parts: &[sqlparser::ast::Ident], schema: &Schema) -> 
 }
 
 /// The dotted form of a qualified reference, for error messages only.
-fn dotted(parts: &[sqlparser::ast::Ident]) -> String {
+pub(crate) fn dotted(parts: &[sqlparser::ast::Ident]) -> String {
     parts
         .iter()
         .map(|i| i.value.as_str())
@@ -6331,6 +6344,10 @@ impl sqlparser::ast::Visitor for CollateNames<'_> {
                     return std::ops::ControlFlow::Break(());
                 }
             }
+        }
+        if let Err(error) = crate::collationfn::check(e) {
+            *self.0 = Some(error);
+            return std::ops::ControlFlow::Break(());
         }
         // Two different explicit collations cannot be compared (MySQL 1267).
         let pairs: Vec<(&Expr, &Expr, String)> = match e {

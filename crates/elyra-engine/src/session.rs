@@ -339,6 +339,7 @@ pub struct PreparedGroupCheck<'a> {
 impl Drop for PreparedGroupCheck<'_> {
     fn drop(&mut self) {
         self.session.take_group_checked_at_prepare();
+        self.session.take_parameter_names();
     }
 }
 
@@ -374,6 +375,9 @@ pub struct Session {
     /// `ONLY_FULL_GROUP_BY` when it was prepared: see
     /// [`Session::prepared_group_check`].
     group_checked_at_prepare: std::sync::atomic::AtomicBool,
+    /// The names of the select items of the prepared statement being
+    /// executed that hold a parameter: see [`Session::prepared_group_check`].
+    parameter_names: Mutex<Option<crate::sqlprepare::ParameterNames>>,
     group_concat_max_len: std::sync::atomic::AtomicUsize,
     /// `@@cte_max_recursion_depth`: the iterations a recursive CTE may run.
     cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
@@ -386,6 +390,9 @@ pub struct Session {
     max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
     /// The server's global system variables, which `SET GLOBAL` changes.
     globals: Arc<GlobalVars>,
+    /// The server's accounts that are stored nowhere, for whom a view's
+    /// definer names.
+    startup_accounts: crate::SharedStartupAccounts,
     /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine,
     /// each with the sql_mode its trigger was created under.
     pending_triggers: Mutex<Vec<crate::trigger::Queued>>,
@@ -587,12 +594,14 @@ impl Session {
                     .any(|mode| mode == "ONLY_FULL_GROUP_BY"),
             ),
             group_checked_at_prepare: std::sync::atomic::AtomicBool::new(false),
+            parameter_names: Mutex::new(None),
             group_concat_max_len: std::sync::atomic::AtomicUsize::new(1024),
             cte_max_recursion_depth: std::sync::atomic::AtomicUsize::new(1000),
             call_depth: std::sync::atomic::AtomicUsize::new(0),
             procedures: Mutex::new(Vec::new()),
             max_sp_recursion_depth: std::sync::atomic::AtomicUsize::new(0),
             globals: Arc::new(GlobalVars::default()),
+            startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             partial_results: Mutex::default(),
             user_vars: Mutex::new(std::collections::HashMap::new()),
@@ -1020,9 +1029,18 @@ impl Session {
     /// the first statement to reach the check (the prepared one) skips it,
     /// and the statements it runs in turn (a trigger's, a function's) are
     /// checked as ever.
-    pub fn prepared_group_check(&self) -> PreparedGroupCheck<'_> {
+    ///
+    /// `names`: what the statement's columns that hold a parameter are named,
+    /// which the values put in for the parameters do not tell.
+    pub(crate) fn prepared_group_check(
+        &self,
+        names: Option<crate::sqlprepare::ParameterNames>,
+    ) -> PreparedGroupCheck<'_> {
         self.group_checked_at_prepare
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        if names.is_some() {
+            *self.parameter_names.lock().unwrap() = names;
+        }
         PreparedGroupCheck { session: self }
     }
 
@@ -1031,6 +1049,11 @@ impl Session {
     pub(crate) fn take_group_checked_at_prepare(&self) -> bool {
         self.group_checked_at_prepare
             .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The names for the statement about to run, once.
+    pub(crate) fn take_parameter_names(&self) -> Option<crate::sqlprepare::ParameterNames> {
+        self.parameter_names.lock().unwrap().take()
     }
 
     pub fn no_auto_value_on_zero(&self) -> bool {
@@ -1091,6 +1114,19 @@ impl Session {
     }
 
     /// The server's global system variables.
+    /// This session, of the engine whose startup accounts these are.
+    pub(crate) fn with_startup_accounts(mut self, accounts: crate::SharedStartupAccounts) -> Self {
+        self.startup_accounts = accounts;
+        self
+    }
+
+    pub(crate) fn startup_accounts(&self) -> crate::StartupAccounts {
+        self.startup_accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn globals(&self) -> &GlobalVars {
         &self.globals
     }

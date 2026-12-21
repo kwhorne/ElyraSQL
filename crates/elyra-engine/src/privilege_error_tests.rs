@@ -97,16 +97,9 @@ async fn the_mysql_grant_tables_take_global_select() {
     ] {
         assert_eq!(refused(&e, &v, "v", sql).await, denied(table), "{sql}");
     }
-    // A prepared statement is refused when it runs.
-    e.execute_as(
-        "PREPARE p FROM 'SELECT COUNT(*) FROM mysql.user'",
-        Privilege::Read,
-        "v",
-        &v,
-    )
-    .await
-    .unwrap();
-    assert_eq!(refused(&e, &v, "v", "EXECUTE p").await, denied("user"));
+    // A prepared statement is refused when it is prepared.
+    let prepare = "PREPARE p FROM 'SELECT COUNT(*) FROM mysql.user'";
+    assert_eq!(refused(&e, &v, "v", prepare).await, denied("user"));
 
     // Global SELECT through a role, while the role is active.
     admin(&e, &s, "GRANT SELECT ON *.* TO r").await;

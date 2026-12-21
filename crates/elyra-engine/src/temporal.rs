@@ -16,12 +16,21 @@
 //! MySQL does before the statement runs; the evaluator reports one that
 //! reaches it some other way through [`error`].
 
+//!
+//! ODBC writes the same values `{d 'str'}`, `{t 'str'}` and `{ts 'str'}`, and
+//! a function call `{fn NOW()}`. In MySQL `{name x}` is `x`, whatever the name;
+//! only a string after `d`, `t` or `ts` -- in lower case -- is a temporal
+//! literal, and one that is no value of its type is the string, not an error.
+//! [`parse_odbc`] reads it, and [`rewrite`] turns it into what it is.
+
 use elyra_core::datetime::{civil_from_days, days_from_civil};
 use elyra_core::{Error, Result};
 use sqlparser::ast::{
-    CastKind, DataType, Expr, Ident, Query, SelectItem, SetExpr, Statement, TimezoneInfo,
-    Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut,
+    CastKind, DataType, DictionaryField, Expr, Ident, Query, SelectItem, SetExpr, Statement,
+    TimezoneInfo, Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut,
 };
+use sqlparser::parser::{Parser, ParserError};
+use sqlparser::tokenizer::Token;
 use std::ops::ControlFlow;
 
 /// Which literal: MySQL names the value `DATE`, `TIME` or `DATETIME` in its
@@ -39,6 +48,16 @@ impl Kind {
             DataType::Date => Some(Kind::Date),
             DataType::Time(None, TimezoneInfo::None) => Some(Kind::Time),
             DataType::Timestamp(None, TimezoneInfo::None) => Some(Kind::DateTime),
+            _ => None,
+        }
+    }
+
+    /// The type of an ODBC escape's string, by the escape's name.
+    fn of_odbc(name: &str) -> Option<Kind> {
+        match name {
+            "d" => Some(Kind::Date),
+            "t" => Some(Kind::Time),
+            "ts" => Some(Kind::DateTime),
             _ => None,
         }
     }
@@ -353,6 +372,60 @@ fn fraction_text(micros: u64, digits: u8) -> String {
     format!(".{}", &all[..usize::from(digits)])
 }
 
+/// `{name x}`, kept as a dictionary of one entry -- which no MySQL statement
+/// has -- until [`rewrite`].
+pub(crate) fn parse_odbc(parser: &mut Parser) -> Option<std::result::Result<Expr, ParserError>> {
+    if parser.peek_token().token != Token::LBrace
+        || !matches!(parser.peek_nth_token(1).token, Token::Word(_))
+        || parser.peek_nth_token(2).token == Token::Colon
+    {
+        return None;
+    }
+    parser.next_token();
+    Some((|| {
+        let key = parser.parse_identifier(false)?;
+        let value = Box::new(parser.parse_expr()?);
+        parser.expect_token(&Token::RBrace)?;
+        Ok(Expr::Dictionary(vec![DictionaryField { key, value }]))
+    })())
+}
+
+/// The name and the value of an ODBC escape [`parse_odbc`] read.
+fn odbc(expr: &Expr) -> Option<(&Ident, &Expr)> {
+    match expr {
+        Expr::Dictionary(fields) => match fields.as_slice() {
+            [field] => Some((&field.key, &field.value)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The `CAST` an ODBC escape's valid literal is, or why it is none.
+fn odbc_literal(expr: &Expr) -> Option<std::result::Result<Expr, Refusal>> {
+    let (name, value) = odbc(expr)?;
+    let kind = Kind::of_odbc(&name.value)?;
+    let (Expr::Value(SqlValue::SingleQuotedString(text))
+    | Expr::Value(SqlValue::DoubleQuotedString(text))) = value
+    else {
+        return None;
+    };
+    Some(normalize(kind, text).map(|(normal, digits)| cast(kind, normal, digits)))
+}
+
+/// `expr`'s text as a column's name: an ODBC escape as it was written.
+fn item_name(expr: &Expr) -> String {
+    let mut named = expr.clone();
+    let _ = sqlparser::ast::visit_expressions_mut(&mut named, |e| {
+        if let Some((name, value)) = odbc(e) {
+            let written = format!("{{{name} {value}}}");
+            *e = Expr::Identifier(Ident::new(written));
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    named.to_string()
+}
+
 /// The `CAST` a valid literal becomes.
 fn cast(kind: Kind, normal: String, digits: u8) -> Expr {
     let precision = (digits > 0).then_some(u64::from(digits));
@@ -387,6 +460,36 @@ pub(crate) fn rewrite(statements: &mut [Statement]) {
                         *expr = cast(kind, normal, digits);
                     }
                 }
+                return ControlFlow::Continue(());
+            }
+            match odbc_literal(expr) {
+                Some(Ok(literal)) => *expr = literal,
+                // Its value depends on the session's time zone: left for
+                // [`check`] to refuse, as the `TIMESTAMP` it is.
+                Some(Err(Refusal::Offset)) => {
+                    if let Some((
+                        _,
+                        Expr::Value(
+                            SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text),
+                        ),
+                    )) = odbc(expr)
+                    {
+                        let value = text.clone();
+                        *expr = Expr::TypedString {
+                            data_type: DataType::Timestamp(None, TimezoneInfo::None),
+                            value,
+                        };
+                    }
+                }
+                Some(Err(Refusal::Invalid)) | None => {
+                    if let Expr::Dictionary(fields) = expr {
+                        if fields.len() == 1 {
+                            if let Some(field) = fields.pop() {
+                                *expr = *field.value;
+                            }
+                        }
+                    }
+                }
             }
             ControlFlow::Continue(())
         }
@@ -404,7 +507,7 @@ fn name_items(body: &mut SetExpr) {
             for item in &mut select.projection {
                 if let SelectItem::UnnamedExpr(expr) = item {
                     if has_literal(expr) {
-                        let name = expr.to_string();
+                        let name = item_name(expr);
                         if name.contains('?') {
                             RECORDED.with(|r| {
                                 if let Some(names) = r.borrow_mut().as_mut() {
@@ -554,7 +657,7 @@ pub(crate) fn recording_item_names<T>(parse: impl FnOnce() -> T) -> (T, Vec<Stri
 }
 
 /// `name` with each placeholder `?k` outside quotes replaced by `value(k)`.
-fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> String {
+pub(crate) fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> String {
     let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len());
     let mut quote: Option<char> = None;
@@ -597,6 +700,10 @@ fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> String {
 
 /// Whether `expr` holds a temporal literal [`rewrite`] will turn into a cast.
 fn has_literal(expr: &Expr) -> bool {
+    // `{d 'x'}` is `'x'`, and `{d ?}` is `?`, in name too.
+    if let Some((_, Expr::Value(_))) = odbc(expr) {
+        return matches!(odbc_literal(expr), Some(Ok(_)));
+    }
     struct Find(bool);
     impl Visitor for Find {
         type Break = ();
@@ -606,6 +713,10 @@ fn has_literal(expr: &Expr) -> bool {
                     self.0 = true;
                     return ControlFlow::Break(());
                 }
+            }
+            if odbc(expr).is_some() {
+                self.0 = true;
+                return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         }

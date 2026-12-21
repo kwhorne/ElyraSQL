@@ -46,6 +46,18 @@ All notable changes to ElyraSQL are documented here. The format is based on
   into the body, and every write to the table failed.
 - The file format is unchanged. A procedure or trigger whose body uses the
   new statements fails when it runs on an earlier version.
+- **A prepared statement is checked against the schema when it is prepared**,
+  by SQL `PREPARE` and `COM_STMT_PREPARE`, as in MySQL: one that names a table
+  or column that does not exist (1146, 1054), or a table the account may not
+  use (1142), is refused then, not at its first `EXECUTE`. Code that prepares
+  a statement before it creates the table must create the table first. DDL
+  and `SHOW` statements are prepared as before.
+- A result column that holds a parameter is named by its text, `?` in it, as
+  in MySQL (`SELECT ?` has a column `?`), not by the value sent. Code that
+  read such a column by the value's name should give it an alias.
+- A function that does not exist is error 1305 (was 1235). 1235 is now for a
+  function that MySQL has and ElyraSQL does not.
+- Nothing changes on disk.
 
 ### Added
 
@@ -71,6 +83,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `information_schema.ROUTINES` has `ROUTINE_DEFINITION`, `SQL_DATA_ACCESS`,
   `SECURITY_TYPE` and `ROUTINE_COMMENT` as they were given, and `SHOW
   PROCEDURE STATUS` the last two.
+- **`RENAME USER a TO b [, c TO d]`.** Password, lock, grants at every level,
+  roles and default roles follow the account, in one write that is replicated
+  like the other account statements. All pairs are renamed or none: 1396, or
+  3532 for a role that is granted to someone. An account configured at
+  startup is refused (1235). The renamed account's open sessions hold
+  nothing from their next statement, as after `DROP USER`, and a view keeps
+  the definer it was created with (warning 4005).
+- **`SHOW CREATE USER`**, for one's own account, and for others with a global
+  SELECT (1044 otherwise). The password hash is shown only to an account
+  that also has ADMIN; others see `<secret>`.
+- `COLLATION()`, `CHARSET()` and `COERCIBILITY()`.
+- The ODBC forms `{d '...'}`, `{t '...'}`, `{ts '...'}` and `{fn ...}`.
+- `PREPARE` of `SELECT ... INTO @v`, which was a syntax error.
 
 ### Fixed
 
@@ -134,6 +159,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `SHOW CREATE PROCEDURE` writes the characteristics as MySQL does.
 - A statement after a `CREATE PROCEDURE` or `CREATE TRIGGER` in one query
   runs. The whole text was taken as the routine's.
+- `PREPARE` and `COM_STMT_PREPARE` of a statement over a missing table or
+  column, or a table the account may not use, succeeded; see Upgrading. The
+  check costs a few microseconds for each prepare, and a `SELECT`'s first
+  execution does not repeat it.
+- `PREPARE` and `COM_STMT_PREPARE` refused (1055, since 1.13.37) a query over
+  a join that groups by a select alias which is also the name of a column of
+  two of its tables (`SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ON ... GROUP
+  BY c`). The same query ran when it was sent as text.
+- `CURRENT_USER()` in a view whose definer matched another host's account
+  (`'app'@'10.0.0.1'` running as `'app'@'%'`) is that account, not the
+  definer as written; and `CREATE VIEW` takes `CURRENT_USER` without
+  parentheses (it was 1054).
+- Names in errors as MySQL writes them: `Unknown column 't.nope' in 'field
+  list'` (had the database in it, or no clause), `Unknown database 'x'`,
+  1051 for `SELECT x.*` of an unknown table (was 1235), `Unknown table 'x' in
+  MULTI DELETE`. An unknown column or function is reported before 1055.
 
 ## [1.13.37] - 2026-12-21
 

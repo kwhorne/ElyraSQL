@@ -10,7 +10,8 @@
 //!
 //! It also parses MySQL 8's `v MEMBER OF (doc)` and `JSON_VALUE(... RETURNING
 //! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]), MySQL's
-//! `!x`, and the compound interval units (see [`crate::interval`]).
+//! `!x`, the compound interval units (see [`crate::interval`]) and the ODBC
+//! escape `{d '2024-01-15'}` (see [`crate::temporal`]).
 //!
 //! Every other behaviour is MySQL's dialect, delegated. [`Dialect::dialect`]
 //! reports sqlparser's `MySqlDialect`, so the parser's `dialect_of!` checks
@@ -104,6 +105,9 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
     // `INTERVAL '1:30' MINUTE_SECOND` and `EXTRACT(DAY_HOUR FROM d)`: MySQL's
     // compound units, which sqlparser does not know.
     if let Some(parsed) = crate::interval::parse_prefix(parser) {
+        return Some(parsed);
+    }
+    if let Some(parsed) = crate::temporal::parse_odbc(parser) {
         return Some(parsed);
     }
     // MySQL's `!x`: logical NOT, binding as tightly as unary minus, so

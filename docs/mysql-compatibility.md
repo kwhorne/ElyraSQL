@@ -25,6 +25,20 @@ drivers connect without modification.
   nested PREPARE). As in MySQL, statements are per connection and do not
   commit a transaction, and a SELECT, INSERT, REPLACE, UPDATE or DELETE is
   parsed at PREPARE; another statement's syntax is checked when it runs.
+  Both kinds of prepared statement are checked against the schema when they
+  are prepared (since the next version), as in MySQL and in its order: the
+  account's privileges (1142, 1143), tables (1146, 1049), columns (1054,
+  1052), functions (1305) and the number of values of an `INSERT` (1136),
+  in `SELECT`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `EXPLAIN`, `CREATE
+  TABLE ... SELECT` / `LIKE` and `CREATE VIEW`. Other DDL, `SHOW` and the
+  like are prepared whatever they name, and fail when they run. Not checked
+  until they run, where MySQL checks at PREPARE: `SET @v = (SELECT ...)`,
+  `CALL`, `VALUES ROW(...)`, an unknown `@@variable`; and `LOCK TABLES`,
+  `USE` and `LOAD DATA` can be prepared, where MySQL answers 1295. An
+  account without privileges that names a table that does not exist gets
+  1146, where MySQL answers 1142.
+  A column that holds a parameter is named by its text, `?` in it: `SELECT
+  ?` has a column `?`, whatever the value.
   A `?` is a parameter where MySQL's parser reads one: not in a string, a
   quoted name or a comment, but in a version comment that runs (since
   1.13.28, for both kinds of prepared statement).
@@ -374,10 +388,7 @@ gaps:
   login MySQL would give one is refused (1045); an account holds only its
   own privileges, where MySQL also applies database, table and column
   grants made to another account of the same name whose host matches the
-  client; inside a view whose definer matched another host's account
-  (`'app'@'localhost'` running as `'app'@'%'`), `CURRENT_USER()` is the
-  definer as written, where MySQL gives the account; `RENAME USER` is not
-  supported; names with `::` in them or ending in `:` are refused (1235);
+  client; names with `::` in them or ending in `:` are refused (1235);
   a role created by 1.13.35 at a host other than `%` keeps its bare name,
   so `'r'@'%'` cannot be created beside it until it is dropped and created
   again; the open sessions of a dropped account hold nothing from their
@@ -386,6 +397,27 @@ gaps:
   and gives them the new account's; `CREATE USER` and `CREATE ROLE` refuse
   the name of an account configured at startup (1235); with the password policy on, `IDENTIFIED WITH
   mysql_native_password AS ''` is refused as `IDENTIFIED BY ''` is.
+- **`RENAME USER a TO b [, c TO d]`** (since the next version) takes the
+  account's password, lock, grants at every level, granted roles and default
+  roles with it, in one write: the pairs are read in order, so accounts can
+  be swapped, and all are renamed or none (1396 names the old account of
+  each pair that cannot be). As in MySQL, an account that is granted to
+  another as a role is 3532, and a view keeps the definer it was created
+  with (warning 4005): it runs as whatever account that matches now, or is
+  refused. Differences: it needs ADMIN, as the other account statements do
+  (MySQL: `CREATE USER`); an account configured at startup is refused as the
+  old or the new name (1235), and so is `root` as the old name on a server
+  started without accounts; an open session of the renamed account holds
+  nothing from its next statement, where MySQL lets it keep its global
+  privileges until it ends.
+- **`SHOW CREATE USER {user | CURRENT_USER()}`** (since the next version)
+  writes what MySQL 8.4 writes, with ElyraSQL's own password form (`IDENTIFIED
+  WITH 'mysql_native_password' AS '*hash'`). An account may ask for itself;
+  for another it takes a global SELECT (1044 on `mysql` otherwise, whether
+  the account exists or not). The hash is shown only to an account that has
+  ADMIN too, `<secret>` to others; MySQL shows it to any account with that
+  SELECT. The `DEFAULT ROLE` clause it writes is not taken by ElyraSQL's
+  `CREATE USER`: use `SET DEFAULT ROLE`.
 - **Account clauses.** `ACCOUNT LOCK` / `UNLOCK` (3118 at login, as in
   MySQL), `IDENTIFIED BY 'pw'`, `IDENTIFIED WITH mysql_native_password |
   caching_sha2_password [BY 'pw' | AS '*hash']` (a `mysql_native_password`
@@ -397,8 +429,7 @@ gaps:
   limits and `FAILED_LOGIN_ATTEMPTS`, `COMMENT`, `ATTRIBUTE`, `DEFAULT
   ROLE` in `CREATE`/`ALTER USER`, random passwords (`IDENTIFIED BY RANDOM
   PASSWORD`, `TO RANDOM`), `REPLACE` / `RETAIN CURRENT PASSWORD`, other
-  plugins, a `caching_sha2_password` hash. Not supported: `SHOW CREATE
-  USER`.
+  plugins, a `caching_sha2_password` hash.
 - Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
   statements), 1044 and 1045 (`GRANT` on `db.*` and `*.*`), with MySQL's
   text. The host in 1142/1143 is `USER()`'s (`localhost` for a loopback
@@ -408,8 +439,6 @@ gaps:
   the row), a multi-table `UPDATE`/`DELETE` by an account with only table
   grants (refused: it takes the global privilege), stored routines, triggers, `LOCK TABLES`,
   `LOAD DATA`, `BACKUP`, `FLUSH`, and every refusal on a read-only node.
-  MySQL refuses a prepared statement over a table it may not read at
-  `PREPARE`; ElyraSQL at `EXECUTE`.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an
   atomic table recluster), **`ADD FOREIGN KEY`** and **`ADD CHECK`**. In strict
@@ -473,7 +502,7 @@ gaps:
   `GROUP BY`, `DISTINCT`, `LIKE` and `MIN`/`MAX` on it are case- and
   accent-sensitive. A column's collation outranks it (`doc->>'$.name' =
   name_col` compares under the column's), and so does an explicit
-  `COLLATE`. The `COLLATION()` function is not supported. Since the text form does
+  `COLLATE`. Since the text form does
   not record that a value was a date, `CAST(d AS JSON) = d` is 0 (MySQL: 1)
   and `JSON_TYPE` reports a DATE or DATETIME as `STRING` and a DECIMAL as
   `DOUBLE`. A BOOLEAN column is `true`/`false` in `JSON_ARRAY` and the
@@ -604,8 +633,23 @@ gaps:
   TIME's day prefix (`'1 10:30'`), and a fraction rounded to microseconds. An
   invalid one is error 1525 before the statement runs, as in MySQL. Not yet:
   a `TIMESTAMP` literal with a time zone offset (`'… 10:30:00+01:00'`) is
-  refused with 1235 (use `CONVERT_TZ`), and the ODBC forms `{d '…'}`,
-  `{t '…'}` and `{ts '…'}` are a syntax error.
+  refused with 1235 (use `CONVERT_TZ`), also in `{ts '…'}`.
+  The ODBC forms `{d '…'}`, `{t '…'}` and `{ts '…'}` are the same literals
+  (since the next version), but, as in MySQL, one that is no valid date or
+  time is the string itself, not an error; `{fn f()}` and any other
+  `{name expr}` is `expr`. Not yet: `{oj …}` around a join.
+- **`COLLATION()`, `CHARSET()` and `COERCIBILITY()`** (since the next
+  version) answer from the argument's type, as in MySQL, for columns,
+  literals, operators and functions. Differences: a column's collation is
+  the one ElyraSQL compares by, so a `latin1` or `utf8mb4_general_ci` column
+  answers `utf8mb4_0900_ai_ci`; `@v` and `@@v` answer as the literal of
+  their value (coercibility 4, 5 or 6, where MySQL has 2 or 3); `SET NAMES`
+  does not change the answer for a literal. Refused with 1235: a subquery, a
+  window function, `MIN`, `MAX` and `GROUP_CONCAT` as (part of) the argument.
+- **A function that does not exist** is MySQL's 1305, `FUNCTION elyra.f does
+  not exist` (since the next version). A function that MySQL has and ElyraSQL
+  lacks is 1235, `the function F()`. Functions only ElyraSQL has (`NVL`,
+  `MEDIAN`, the `VEC_*` functions) run, where MySQL answers 1305.
 - **Fractional seconds** work as in MySQL for columns (since 1.13.15): a
   `DATETIME(n)`, `TIMESTAMP(n)` or `TIME(n)` -- and a plain `DATETIME`, which
   is n = 0 -- rounds what is written to it to n digits and sends exactly n
