@@ -383,6 +383,9 @@ pub struct Session {
     max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
     /// The server's global system variables, which `SET GLOBAL` changes.
     globals: Arc<GlobalVars>,
+    /// The server's accounts that are stored nowhere, for whom a view's
+    /// definer names.
+    startup_accounts: crate::SharedStartupAccounts,
     /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine,
     /// each with the sql_mode its trigger was created under.
     pending_triggers: Mutex<Vec<(String, String)>>,
@@ -588,6 +591,7 @@ impl Session {
             procedures: Mutex::new(Vec::new()),
             max_sp_recursion_depth: std::sync::atomic::AtomicUsize::new(0),
             globals: Arc::new(GlobalVars::default()),
+            startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             user_vars: Mutex::new(std::collections::HashMap::new()),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
@@ -1085,6 +1089,19 @@ impl Session {
     }
 
     /// The server's global system variables.
+    /// This session, of the engine whose startup accounts these are.
+    pub(crate) fn with_startup_accounts(mut self, accounts: crate::SharedStartupAccounts) -> Self {
+        self.startup_accounts = accounts;
+        self
+    }
+
+    pub(crate) fn startup_accounts(&self) -> crate::StartupAccounts {
+        self.startup_accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn globals(&self) -> &GlobalVars {
         &self.globals
     }

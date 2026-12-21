@@ -64,6 +64,7 @@ mod prepared_full_group_by_tests;
 #[cfg(test)]
 mod privilege_error_tests;
 mod proc;
+mod renameuser;
 #[cfg(test)]
 mod role_host_tests;
 mod roles;
@@ -207,7 +208,7 @@ pub struct Engine {
     globals: std::sync::Arc<session::GlobalVars>,
     /// Which names are accounts configured at startup (see
     /// [`Engine::set_startup_accounts`]).
-    startup_accounts: std::sync::Arc<std::sync::RwLock<StartupAccounts>>,
+    startup_accounts: SharedStartupAccounts,
 }
 
 /// The accounts a server has that are stored nowhere: those configured at
@@ -240,6 +241,9 @@ impl Default for StartupAccounts {
         }
     }
 }
+
+/// An engine's [`StartupAccounts`], shared with its sessions.
+pub(crate) type SharedStartupAccounts = std::sync::Arc<std::sync::RwLock<StartupAccounts>>;
 
 /// One queue per table for autocommit statements re-run after losing a write
 /// conflict (see [`Engine::acquire_retry_gates`]).
@@ -521,7 +525,9 @@ impl Engine {
     }
 
     pub fn session(&self) -> Session {
-        Session::new(self.db.clone(), self.locks.clone()).with_globals(self.globals.clone())
+        Session::new(self.db.clone(), self.locks.clone())
+            .with_globals(self.globals.clone())
+            .with_startup_accounts(self.startup_accounts.clone())
     }
 
     /// Drop every temporary table left in the database by a run that ended
@@ -3095,7 +3101,7 @@ impl Engine {
             // with MySQL's missing-privilege errors.
             if self.node_read_only()
                 && granted < Privilege::Admin
-                && !users::is_show_grants(trimmed)
+                && !users::is_account_show(trimmed)
             {
                 return Err(Error::Query(
                     "access denied: user management requires ADMIN privilege".into(),

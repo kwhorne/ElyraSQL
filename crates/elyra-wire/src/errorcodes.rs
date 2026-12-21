@@ -1937,6 +1937,8 @@ pub enum ErrorKind {
     ER_UNKNOWN_AUTHID = 3523,
     /// `%s`@`%s` is not granted to `%s`@`%s`
     ER_ROLE_NOT_GRANTED = 3530,
+    /// `RENAME USER` of an account granted to another.
+    ER_RENAME_ROLE = 3532,
 
     /// Expression #%u of ORDER BY contains aggregate function and applies to
     /// the result of a non-aggregated query
@@ -2863,6 +2865,7 @@ impl From<u16> for ErrorKind {
             3118_u16 => ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED,
             3523_u16 => ErrorKind::ER_UNKNOWN_AUTHID,
             3530_u16 => ErrorKind::ER_ROLE_NOT_GRANTED,
+            3532_u16 => ErrorKind::ER_RENAME_ROLE,
             3065_u16 => ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT,
             3592_u16 => ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY,
             3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
@@ -3777,6 +3780,7 @@ impl ErrorKind {
             | ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED
             | ErrorKind::ER_UNKNOWN_AUTHID
             | ErrorKind::ER_ROLE_NOT_GRANTED
+            | ErrorKind::ER_RENAME_ROLE
             | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED
             | ErrorKind::EE_READ
             | ErrorKind::EE_FILENOTFOUND => b"HY000",

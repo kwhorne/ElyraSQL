@@ -25600,11 +25600,12 @@ pub async fn create_view(
             format!("view already exists: {name}"),
         ));
     }
-    validated_query_relations(db, query, Some(&name)).await?;
-    validate_query_columns(db, query).await?;
+    let mut q = query.clone();
+    crate::sessfn::keeping_column_names(&mut q, crate::sessfn::call_current_user);
+    validated_query_relations(db, &q, Some(&name)).await?;
+    validate_query_columns(db, &q).await?;
 
     // Apply an explicit column list by aliasing the projection.
-    let mut q = query.clone();
     if !columns.is_empty() {
         if let SetExpr::Select(select) = q.body.as_mut() {
             use sqlparser::ast::SelectItem;
@@ -25784,6 +25785,8 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
             let security = view_security(db, &table).await?;
             let definer = if security.invoker {
                 db.definer().map(str::to_string)
+            } else if crate::contains_ci(&sql, "current_user") {
+                Some(crate::users::matched_definer(db, security.definer).await?)
             } else {
                 Some(security.definer)
             };

@@ -122,6 +122,34 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     });
 }
 
+/// Write `CURRENT_USER` without parentheses in a view's query as the call it
+/// is, for the view to resolve when it is read: left as the parser reads it,
+/// a name, `CREATE VIEW v AS SELECT CURRENT_USER` was 1054.
+pub fn call_current_user<V: sqlparser::ast::VisitMut>(node: &mut V) {
+    use sqlparser::ast::{Function, FunctionArgumentList, FunctionArguments, ObjectName};
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if let Expr::Identifier(ident) = e {
+            if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_user") {
+                *e = Expr::Function(Function {
+                    name: ObjectName(vec![ident.clone()]),
+                    uses_odbc_syntax: false,
+                    parameters: FunctionArguments::None,
+                    args: FunctionArguments::List(FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args: Vec::new(),
+                        clauses: Vec::new(),
+                    }),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: Vec::new(),
+                });
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+}
+
 /// Statements whose expressions run now, so identity functions in them are
 /// resolved. DDL is left alone: a view, routine, trigger or column default
 /// stores its expressions and evaluates them later, as whoever runs them then.
