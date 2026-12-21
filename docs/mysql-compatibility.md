@@ -54,7 +54,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.37`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.38`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -831,7 +831,7 @@ gaps:
   none have it. Inside an expression (`ORDER BY c + 0`, `GROUP BY c + 0`)
   the name is the FROM's column, 1052 when two relations have it, and the
   select list's item when none has. A `UNION` sorted by a name two of its
-  columns share is 1052. Since the next release this holds beside a `*` too
+  columns share is 1052. Since 1.13.38 this holds beside a `*` too
   (`SELECT t.*, id + 1 AS id FROM t ORDER BY id` sorts by the item, `SELECT
   t.*, COUNT(*) AS id ... GROUP BY id` groups by the column, with MySQL's
   warning 1052), an alias can be part of an `ORDER BY` expression over a
@@ -848,7 +848,7 @@ gaps:
   nesting inside a table of the same name is 1054; `HAVING (SELECT ... =
   t.x)` of a column `t.x` that is not grouped is taken, where MySQL gives
   1054.
-- **Comparisons of rows** (since the next release): `(a, b) = (1, 2)`, `<>`,
+- **Comparisons of rows** (since 1.13.38): `(a, b) = (1, 2)`, `<>`,
   `<`, `<=`, `>`, `>=` and `<=>`, `ROW(a, b)`, rows of rows, and a row
   against a subquery's (`(a, b) = (SELECT x, y ...)`, on either side; NULL
   for no row, 1242 for several), wherever an expression may stand, as in
@@ -860,7 +860,7 @@ gaps:
   primary key. An ordering, and a comparison with a subquery's row, reads no
   index, as in MySQL. Not yet: `(SELECT 1, 2) IN (SELECT ...)` is 1235, and
   so are `> ANY`, `= ALL` and the other quantified comparisons.
-- **`GROUP BY` a subquery** (since the next release), correlated or not, by
+- **`GROUP BY` a subquery** (since 1.13.38), correlated or not, by
   its alias, its position or written out (`SELECT (SELECT MAX(n) FROM u
   WHERE u.t_id = t.id) m, COUNT(*) FROM t GROUP BY m`), with `HAVING`,
   `ORDER BY`, `DISTINCT`, `WITH ROLLUP` and over a join. A subquery written
@@ -869,7 +869,7 @@ gaps:
   SUM(t.b))`) is 1056. Not yet: beside one, a subquery inside another
   expression that reads the group by a bare name (`(SELECT ... WHERE z.k =
   n) * 2`) is 1235; written `t.n` it works.
-- **Column counts** (since the next release): `INSERT ... SELECT` with
+- **Column counts** (since 1.13.38): `INSERT ... SELECT` with
   another number of columns is 1136 whatever the query (a `UNION`, a CTE,
   `*`, a query of no row) and at `PREPARE`; a column named twice is 1110; a
   generated column in an `INSERT ... SELECT` is 3105. A column list of a
@@ -880,7 +880,7 @@ gaps:
   SELECT` with another number of columns than it declares is 1235, where
   MySQL adds the query's columns by name; a recursive CTE with a list of
   another length is 1353, where MySQL gives 1054.
-- **Window functions** (since the next release) run over any FROM -- a
+- **Window functions** (since 1.13.38) run over any FROM -- a
   derived table (a `UNION` too), a CTE, a view, a join, `information_schema`,
   none -- and give MySQL's values and column types. Over anything but one
   table, `COUNT(*) OVER ()` ran as `COUNT(*)` and gave one row, and
@@ -913,7 +913,7 @@ gaps:
   `ORDER BY`, `LIMIT` and `OFFSET`. `HAVING c` reads the column `GROUP BY`
   takes when the select list's `c` is another item (`SELECT n AS c ...
   GROUP BY c HAVING c > 1`), as MySQL does. An aggregate inside an aggregate
-  is 1111. Since the next release, a window function in the `ORDER BY` of
+  is 1111. Since 1.13.35, a window function in the `ORDER BY` of
   a grouped query (`ORDER BY ROW_NUMBER() OVER (...)`), a correlated
   subquery beside windows, in `HAVING` or `ORDER BY`, and a subquery inside
   `OVER (...)` run too (they were 1235), and so do a window beside a
@@ -931,8 +931,8 @@ gaps:
   defined `ALGORITHM=TEMPTABLE` is read as merged; the result
   columns name no source table; without `ONLY_FULL_GROUP_BY`, a window over
   a non-aggregated column that is not grouped reads one row of the group.
-- **An aggregate of the outer query inside a subquery** (since the next
-  release) is computed over the outer query's groups, as in MySQL: `SELECT
+- **An aggregate of the outer query inside a subquery** (since
+  1.13.35) is computed over the outer query's groups, as in MySQL: `SELECT
   a, (SELECT COUNT(*) FROM u WHERE u.x < SUM(t.b)) FROM t GROUP BY a`, the
   same in `HAVING` and `ORDER BY`, and `SELECT (SELECT SUM(t.b)) FROM t`
   (one row). MySQL's rule: an aggregate whose columns are all the outer
@@ -954,7 +954,7 @@ gaps:
   where MySQL gives 1111; a non-aggregated column beside such an aggregate
   without `GROUP BY` (`SELECT id, (SELECT SUM(t.b)) FROM t`) is NULL, where
   MySQL without `ONLY_FULL_GROUP_BY` gives the first row's.
-- **`LIMIT` operands** (since the next release) are what MySQL's grammar
+- **`LIMIT` operands** (since 1.13.35) are what MySQL's grammar
   takes: an unsigned integer literal (up to 18446744073709551615), a `?` of
   a prepared statement, or a routine's parameter or local variable. A user
   or system variable (`LIMIT @v`), an expression (`LIMIT 1+1`, `(2)`), a

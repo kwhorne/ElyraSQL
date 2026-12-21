@@ -17,6 +17,22 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.38"
+
+    A 1.13.37 database opens in 1.13.38 without conversion, and no
+    configuration changes are needed. This release fixes a security issue:
+    an account with SELECT on some columns of a table could learn the order
+    of the others through a window function or `GROUP_CONCAT(... ORDER BY)`;
+    upgrade promptly if you use column grants. **Look through `SHOW
+    TRIGGERS` before upgrading**: BEFORE DELETE triggers never ran and do
+    now, and one with an SQL statement in it refuses every DELETE from its
+    table (1235) -- make it AFTER DELETE or drop it. `REPLACE` fires DELETE
+    triggers. A trigger with `insert`, `update` or `delete` in its name may
+    be stored with the wrong event: recreate it. A failing AFTER trigger
+    undoes its statement. A statement over a missing table or column is
+    refused when it is prepared, not when it runs. See the changelog for the
+    full list.
+
 !!! note "Upgrading to 1.13.37"
 
     A 1.13.36 database opens in 1.13.37 without conversion, and no
@@ -1254,8 +1270,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.37   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.37
+docker pull ghcr.io/kwhorne/elyrasql:1.13.38   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.38
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
