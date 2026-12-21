@@ -65,6 +65,9 @@ struct TxnState {
     /// The transaction wrote a schema key: its own reads of the schema must
     /// see that write, which no cache holds.
     schema_writes: bool,
+    /// The transaction is one statement's own (see
+    /// [`Session::begin_statement`]), not the client's.
+    statement: bool,
 }
 
 /// A savepoint marker: positions into the undo log and range list rather than a
@@ -167,6 +170,25 @@ pub(crate) struct InternalStatements<'a>(&'a Session);
 /// created in it and never committed has nothing to drop. Without a runtime
 /// (or if the drop fails) the tables stay until the next start, which drops
 /// every temporary table (`Engine::drop_orphan_temp_tables`).
+/// The global system variables `SET GLOBAL` changes, shared by a server's
+/// sessions; a new session takes its own from them.
+#[derive(Debug, Default)]
+pub struct GlobalVars {
+    max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
+}
+
+impl GlobalVars {
+    pub fn max_sp_recursion_depth(&self) -> usize {
+        self.max_sp_recursion_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_max_sp_recursion_depth(&self, depth: usize) {
+        self.max_sp_recursion_depth
+            .store(depth, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
         let stored = self.take_temp_tables();
@@ -343,6 +365,8 @@ pub struct Session {
     /// `@@max_sp_recursion_depth`: how often a procedure may be running
     /// inside itself.
     max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
+    /// The server's global system variables, which `SET GLOBAL` changes.
+    globals: Arc<GlobalVars>,
     /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine,
     /// each with the sql_mode its trigger was created under.
     pending_triggers: Mutex<Vec<(String, String)>>,
@@ -357,6 +381,10 @@ pub struct Session {
     held_locks: Mutex<Vec<LockGuard>>,
     /// The held locks are `FLUSH TABLES WITH READ LOCK`'s, not `LOCK TABLES`'.
     global_read_lock: std::sync::atomic::AtomicBool,
+    /// `FLUSH TABLES WITH READ LOCK`'s locks while `LOCK TABLES ... READ`'s
+    /// are the held ones: MySQL keeps the global lock until `UNLOCK
+    /// TABLES`, and checks statements against the table locks.
+    kept_global_locks: Mutex<Vec<LockGuard>>,
     /// `LAST_INSERT_ID()` -- first auto-generated id of the last INSERT.
     last_insert_id: std::sync::atomic::AtomicI64,
     /// `ROW_COUNT()` -- rows changed by the last DML (-1 after a SELECT/DDL).
@@ -532,12 +560,14 @@ impl Session {
             call_depth: std::sync::atomic::AtomicUsize::new(0),
             procedures: Mutex::new(Vec::new()),
             max_sp_recursion_depth: std::sync::atomic::AtomicUsize::new(0),
+            globals: Arc::new(GlobalVars::default()),
             pending_triggers: Mutex::new(Vec::new()),
             user_vars: Mutex::new(std::collections::HashMap::new()),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
             locks,
             held_locks: Mutex::new(Vec::new()),
             global_read_lock: std::sync::atomic::AtomicBool::new(false),
+            kept_global_locks: Mutex::new(Vec::new()),
             last_insert_id: std::sync::atomic::AtomicI64::new(0),
             row_count: std::sync::atomic::AtomicI64::new(-1),
             client_found_rows: std::sync::atomic::AtomicBool::new(false),
@@ -979,6 +1009,19 @@ impl Session {
             .store(depth, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// This session, of a server whose global variables are `globals`: a
+    /// session's own start from them, as in MySQL.
+    pub(crate) fn with_globals(mut self, globals: Arc<GlobalVars>) -> Self {
+        self.set_max_sp_recursion_depth(globals.max_sp_recursion_depth());
+        self.globals = globals;
+        self
+    }
+
+    /// The server's global system variables.
+    pub(crate) fn globals(&self) -> &GlobalVars {
+        &self.globals
+    }
+
     pub fn cte_max_recursion_depth(&self) -> usize {
         self.cte_max_recursion_depth
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1071,10 +1114,55 @@ impl Session {
         !self.held_locks.lock().unwrap().is_empty() && !self.holds_global_read_lock()
     }
 
-    /// Whether this session holds `FLUSH TABLES WITH READ LOCK`.
+    /// Whether this session holds `FLUSH TABLES WITH READ LOCK`, and no
+    /// table locks of `LOCK TABLES` besides.
     pub fn holds_global_read_lock(&self) -> bool {
         self.global_read_lock
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether this session holds `FLUSH TABLES WITH READ LOCK`, with or
+    /// without table locks of `LOCK TABLES`.
+    pub fn under_global_read_lock(&self) -> bool {
+        self.holds_global_read_lock() || !self.kept_global_locks.lock().unwrap().is_empty()
+    }
+
+    /// `LOCK TABLES` under `FLUSH TABLES WITH READ LOCK`: the global lock is
+    /// kept until `UNLOCK TABLES`, and `locks` (READ ones) are the session's
+    /// table locks meanwhile, which its statements are checked against.
+    pub async fn lock_tables_under_global(&self, locks: &[(String, LockMode)]) -> Result<()> {
+        if self.holds_global_read_lock() {
+            let global = std::mem::take(&mut *self.held_locks.lock().unwrap());
+            *self.kept_global_locks.lock().unwrap() = global;
+            self.global_read_lock
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.held_locks.lock().unwrap().clear();
+        let mut guards = Vec::with_capacity(locks.len());
+        for (table, mode) in locks {
+            guards.push(
+                self.locks
+                    .acquire(table, *mode, true, std::time::Duration::from_secs(10))
+                    .await?,
+            );
+        }
+        *self.held_locks.lock().unwrap() = guards;
+        Ok(())
+    }
+
+    /// Release the table locks of `LOCK TABLES`, not a global read lock, as
+    /// a transaction's start does in MySQL.
+    pub fn release_table_locks(&self) {
+        let global = std::mem::take(&mut *self.kept_global_locks.lock().unwrap());
+        if global.is_empty() {
+            if !self.holds_global_read_lock() {
+                self.held_locks.lock().unwrap().clear();
+            }
+        } else {
+            *self.held_locks.lock().unwrap() = global;
+            self.global_read_lock
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     /// `LOCK TABLES` (or, `global`, `FLUSH TABLES WITH READ LOCK`): release
@@ -1100,6 +1188,7 @@ impl Session {
     /// Release all explicit locks held by this session (`UNLOCK TABLES`).
     pub fn unlock_tables(&self) {
         self.held_locks.lock().unwrap().clear();
+        self.kept_global_locks.lock().unwrap().clear();
         self.global_read_lock
             .store(false, std::sync::atomic::Ordering::Relaxed);
     }
@@ -1255,6 +1344,14 @@ impl Session {
             .insert(name.to_ascii_lowercase(), value);
     }
 
+    /// Forget a session user variable.
+    pub fn remove_user_var(&self, name: &str) {
+        self.user_vars
+            .lock()
+            .unwrap()
+            .remove(&name.to_ascii_lowercase());
+    }
+
     /// Get a session user variable (NULL if unset).
     pub fn user_var(&self, name: &str) -> elyra_core::Value {
         self.user_vars
@@ -1404,7 +1501,9 @@ impl Session {
             return match name {
                 "group_concat_max_len" => Value::Int(1024),
                 "cte_max_recursion_depth" => Value::Int(1000),
-                "max_sp_recursion_depth" => Value::Int(0),
+                "max_sp_recursion_depth" => {
+                    Value::Int(self.globals.max_sp_recursion_depth() as i64)
+                }
                 _ => crate::predicate::system_var(name),
             };
         }
@@ -1611,8 +1710,32 @@ impl Session {
             mem: 0,
             schema_tag,
             schema_writes: false,
+            statement: false,
         });
         Ok(())
+    }
+
+    /// Start the transaction an autocommit statement runs in by itself, to
+    /// notice a concurrent write to what it read.
+    pub fn begin_statement(&self) -> Result<()> {
+        self.begin()?;
+        if let Some(tx) = self.txn.lock().unwrap().as_mut() {
+            tx.statement = true;
+        }
+        Ok(())
+    }
+
+    /// Whether the open transaction is a statement's own and has nothing
+    /// to commit yet: a write committed by itself, atomically, is then the
+    /// same as one committed with the transaction.
+    pub fn in_empty_statement_txn(&self) -> bool {
+        self.txn.lock().unwrap().as_ref().is_some_and(|tx| {
+            tx.statement
+                && !tx.serializable
+                && tx.puts.is_empty()
+                && tx.deletes.is_empty()
+                && tx.locked.is_empty()
+        })
     }
 
     /// Record rows locked by SELECT ... FOR UPDATE (validated at commit). A
@@ -1773,6 +1896,7 @@ impl Session {
             undo_mem: _,
             schema_tag: _,
             schema_writes: _,
+            statement: _,
         } = tx;
         // Nothing written, nothing locked, no reads to validate: there is
         // nothing to commit. Such a COMMIT used to go through the write path

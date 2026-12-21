@@ -14,25 +14,40 @@ All notable changes to ElyraSQL are documented here. The format is based on
   (2 with `LOCAL`), a row of it with too few or too many fields warning
   1261 / 1262, an `INSERT` with the wrong number of values 1136. A client
   that matched 1105 for these sees the MySQL code.
+- Code that ran on 1.13.36 and now fails, as it does in MySQL:
+  - `CREATE PROCEDURE` of a name that exists is 1304; it replaced the
+    procedure. Drop it first, use `CREATE PROCEDURE IF NOT EXISTS` (a note
+    1304 when it exists), or `CREATE OR REPLACE`, which still replaces it.
+  - A procedure that calls itself, directly or through another, is 1456
+    unless `@@max_sp_recursion_depth` allows it: by default 0, so any
+    recursion is refused. Set it (up to 255) for the session, or with `SET
+    GLOBAL` for new sessions.
+  - A `FETCH` past the last row with no NOT FOUND handler is error 1329; the
+    procedure went on with its variables unchanged. A `SELECT ... INTO`
+    that finds no row stays warning 1329.
+  - A `SQLWARNING` handler no longer takes errors, and a handler `FOR 1062`
+    or `FOR SQLSTATE '23000'` no longer takes other errors: an error no
+    handler names ends the procedure. Name the condition, or use
+    `SQLEXCEPTION`.
 - `CREATE PROCEDURE` checks the body as MySQL does and refuses what MySQL
   refuses: a duplicate variable, cursor, condition, handler or parameter, a
   declaration out of order, an undefined cursor, condition or label,
   `RETURN`, and `LOCK TABLES`, `USE`, `LOAD DATA` or routine DDL in the
-  body. A procedure created before is not checked again. `CREATE PROCEDURE`
-  of a name that exists is 1304; it replaced the procedure (`CREATE OR
-  REPLACE` still does).
+  body. A procedure created before is not checked again.
 - `CALL` needs as many arguments as the procedure has parameters (1318) and
-  a variable for each OUT or INOUT one (1414). A procedure may run inside
-  itself `@@max_sp_recursion_depth` times, by default 0, as in MySQL (1456).
-- A handler takes only the conditions it names: one `FOR 1062` or `FOR
-  SQLSTATE '23000'` used to take any error, and `SQLWARNING` took errors.
-  A `FETCH` past the last row without a NOT FOUND handler is error 1329; it
-  went on.
+  a variable for each OUT or INOUT one (1414).
+- A nested `BEGIN ... END` in a procedure is a block, as in MySQL: what it
+  declares ends with it, `LEAVE label` and an EXIT handler declared in it end
+  it, not the procedure. It used to run as the statements `BEGIN` and `END`,
+  which started and committed a transaction. A handler's `BEGIN ... END`
+  action runs when the handler does; its statements used to run where the
+  handler was declared.
 - Under `LOCK TABLES`, `TRUNCATE`, `DROP TABLE`, `ALTER TABLE`, `CREATE` /
   `DROP INDEX` and `RENAME TABLE` need the table locked `WRITE` (1099,
   1100), `CREATE TABLE` is 1100 and `CREATE VIEW` 1192, and a procedure's
   statements use only the locked tables, as in MySQL; these ran. `START
-  TRANSACTION` releases the table locks.
+  TRANSACTION` releases the table locks (not `FLUSH TABLES WITH READ
+  LOCK`).
 - `LOAD DATA LOCAL` and `LOAD DATA ... IGNORE` make errors in the data
   warnings, and `REPLACE` replaces duplicates, as in MySQL; both keywords
   were ignored.
@@ -62,13 +77,38 @@ All notable changes to ElyraSQL are documented here. The format is based on
   '...'` and `SQLWARNING` (as its own condition) are read as in MySQL; a
   handler for a declared condition was a syntax error.
 - `CALL p(CONCAT('a', 'b'))` split its argument at the comma inside it.
+- A prepared `CALL` with `?` for an OUT or INOUT parameter returns the
+  parameter: `EXECUTE s USING @a, @b` writes `@b`, and over the binary
+  protocol the values come as a result set flagged `SERVER_PS_OUT_PARAMS`
+  before the final OK, as MySQL sends them. The value was lost.
+- `CREATE PROCEDURE IF NOT EXISTS p()` created a procedure named `IF`; it
+  creates `p`, and is note 1304 when `p` exists.
+- The label of a procedure's body is found when whitespace or a comment
+  stands between it, its colon and `BEGIN` (`proc : BEGIN`, `main: --
+  comment`), as in MySQL; `LEAVE proc` was 1308. A procedure or parameter
+  whose name starts with `begin` (`begin_date`) no longer cuts the body
+  there.
+- While a handler runs, only the handlers of its own block are off, as in
+  MySQL; an outer block's still take what the action raises.
+- A CASE expression in a procedure (`SET r = CASE WHEN a THEN 1 ELSE 2
+  END`, `SELECT CASE ... END INTO x`) was cut into pieces at its THEN, ELSE
+  and END, and the statement failed with 1064 at CALL; it runs. The CASE
+  statement is still not supported (1235).
+- A procedure as mysqldump writes it, `/*!50003 CREATE*/ /*!50020
+  DEFINER=...*/ /*!50003 PROCEDURE p() BEGIN ...; END */`, was split at the
+  `;` in its body and failed with 1064; it is created.
+- `SET GLOBAL max_sp_recursion_depth` (1064) and `SET max_sp_recursion_depth
+  = DEFAULT` (1105) work; a value out of 0 to 255 is clamped with warning
+  1292, `-1` too.
 - `SIGNAL`, `RESIGNAL`, the `CASE` statement and `CREATE FUNCTION` are not
   supported; they are MySQL's 1235, not a syntax error (1064).
 - `LOCK TABLES`: DDL on a table not locked `WRITE` ran (see Upgrading); a
   temporary table under `LOCK TABLES` was refused with 1100, and needs no
   lock, as in MySQL; `LOCK TABLES t READ, t AS a WRITE` was 1066; `LOCK
-  TABLES` under `FLUSH TABLES WITH READ LOCK` released the global lock, and
-  `WRITE` there is now 1223; `SELECT ... FOR UPDATE` of a table locked
+  TABLES ... READ` under `FLUSH TABLES WITH READ LOCK` released the global
+  lock, which is now kept until `UNLOCK TABLES` while statements are checked
+  against the table locks (1099, 1100), and `LOCK TABLES ... WRITE` or
+  `CREATE TABLE` there is 1223; `SELECT ... FOR UPDATE` of a table locked
   `READ` is 1099.
 - `LOAD DATA`: a file that cannot be opened is 29 (`File '...' not found
   (OS errno 2 - No such file or directory)`), with `LOCAL` 2 as the mysql
@@ -80,6 +120,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   n LINES`, so `IGNORE 1 LINES` after it loaded the header.
 - `INSERT` with another number of values than columns is 1136 (`Column
   count doesn't match value count at row 1`), not 1105.
+- `INSERT IGNORE` into a table with a primary key, `LOAD DATA LOCAL`
+  included, takes the bulk-insert path when no row collides; a collision
+  sends the rows the way they went before, which leaves it out.
 
 ## [1.13.36] - 2026-12-21
 

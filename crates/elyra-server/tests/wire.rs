@@ -21437,3 +21437,80 @@ async fn limit_operands_on_both_protocols() {
     let left: Option<i64> = c.query_first("SELECT COUNT(*) FROM lim").await.unwrap();
     assert_eq!(left, Some(3));
 }
+
+/// A prepared `CALL` with `?` for an OUT or INOUT parameter, over the binary
+/// protocol: the parameters come back as a result set of their own before
+/// the final OK, as MySQL 8.4.3 sends them (`b` = 30; `x` = 'ab!', `y` =
+/// 1.5 after the procedure's own result set). The values used to be pasted
+/// in, the OUT value was lost, and with the argument checks it was 1414.
+/// `CALL po(?, @o)` writes `@o`.
+#[tokio::test]
+async fn prepared_call_returns_out_parameters_over_the_binary_protocol() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE PROCEDURE po(IN a INT, OUT b INT) BEGIN SET b = a * 10; END")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE PROCEDURE pio(INOUT x VARCHAR(10), OUT y DECIMAL(5,2)) \
+         BEGIN SELECT 'rs' AS r; SET x = CONCAT(x, '!'); SET y = 1.5; END",
+    )
+    .await
+    .unwrap();
+
+    async fn result_sets(
+        c: &mut mysql_async::Conn,
+        sql: &str,
+        params: Vec<mysql_async::Value>,
+    ) -> Vec<(Vec<String>, Vec<Vec<mysql_async::Value>>)> {
+        let mut out = Vec::new();
+        let mut result = c.exec_iter(sql, params).await.unwrap();
+        loop {
+            let columns = result
+                .columns_ref()
+                .iter()
+                .map(|c| c.name_str().into_owned())
+                .collect::<Vec<_>>();
+            let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+            if !columns.is_empty() {
+                out.push((columns, rows.into_iter().map(|r| r.unwrap()).collect()));
+            }
+            if result.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    let sets = result_sets(
+        &mut c,
+        "CALL po(?, ?)",
+        vec![mysql_async::Value::Int(3), mysql_async::Value::NULL],
+    )
+    .await;
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0].0, ["b"]);
+    assert_eq!(sets[0].1, [vec![mysql_async::Value::Int(30)]]);
+
+    let sets = result_sets(
+        &mut c,
+        "CALL pio(?, ?)",
+        vec![
+            mysql_async::Value::Bytes(b"ab".to_vec()),
+            mysql_async::Value::NULL,
+        ],
+    )
+    .await;
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert_eq!(sets[0].0, ["r"]);
+    assert_eq!(sets[1].0, ["x", "y"]);
+    assert_eq!(sets[1].1[0][0], mysql_async::Value::Bytes(b"ab!".to_vec()));
+
+    let sets = result_sets(&mut c, "CALL po(?, @o)", vec![mysql_async::Value::Int(4)]).await;
+    assert!(sets.is_empty(), "{sets:?}");
+    let o: Option<i64> = c.query_first("SELECT @o").await.unwrap();
+    assert_eq!(o, Some(40));
+    // The variables that carried the parameters are gone.
+    let hidden: Option<Option<i64>> = c.query_first("SELECT @__elyra_ps_out_1").await.unwrap();
+    assert_eq!(hidden, Some(None));
+}

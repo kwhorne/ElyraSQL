@@ -489,7 +489,7 @@ async fn lock_tables_with_transactions_global_locks_and_aliases() {
         ok(&e, &s, "COMMIT").await;
     }
     // Under FLUSH TABLES WITH READ LOCK, nothing is locked for writing; a
-    // READ lock keeps the global lock.
+    // READ lock keeps the global lock, and its tables are checked.
     ok(&e, &s, "FLUSH TABLES WITH READ LOCK").await;
     ok(&e, &s, "LOCK TABLES lt2 READ").await;
     let conflict = "Can't execute the query because you have a conflicting read lock";
@@ -498,7 +498,13 @@ async fn lock_tables_with_transactions_global_locks_and_aliases() {
         &s,
         &[
             ("LOCK TABLES lt2 WRITE", 1223, b"HY000", conflict),
-            ("INSERT INTO lt2 VALUES (5, 5)", 1223, b"HY000", conflict),
+            // The table locks are checked first, as in MySQL.
+            (
+                "INSERT INTO lt2 VALUES (5, 5)",
+                1099,
+                b"HY000",
+                "Table 'lt2' was locked with a READ lock and can't be updated",
+            ),
             ("CREATE TABLE lt5 (id INT)", 1223, b"HY000", conflict),
         ],
     )
@@ -769,4 +775,311 @@ async fn insert_value_count_is_1136() {
         ],
     )
     .await;
+}
+
+// --- found in review ----------------------------------------------------
+
+/// While a handler runs, the handlers of its own block are not active; an
+/// outer block's are. An EXIT handler ends the block it is declared in, not
+/// the procedure. All handlers used to be off while one ran (n1 failed with
+/// 1062), and EXIT ended the procedure (n3 lost `after`).
+#[tokio::test]
+async fn a_running_handler_disables_only_its_own_block() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(5))",
+        "INSERT INTO t VALUES (1, 'a')",
+        "CREATE PROCEDURE n1() BEGIN \
+           DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'outer caught'; \
+           BEGIN \
+             DECLARE x INT; \
+             DECLARE CONTINUE HANDLER FOR NOT FOUND INSERT INTO t VALUES (1, 'dup'); \
+             SELECT id INTO x FROM t WHERE id = 99; \
+             SELECT 'inner after'; \
+           END; \
+           SELECT 'after'; \
+         END",
+        "CREATE PROCEDURE n2() BEGIN \
+           DECLARE x INT; \
+           DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SELECT 'same-block caught'; \
+           DECLARE CONTINUE HANDLER FOR NOT FOUND INSERT INTO t VALUES (1, 'dup'); \
+           SELECT id INTO x FROM t WHERE id = 99; \
+           SELECT 'after'; \
+         END",
+        "CREATE PROCEDURE n3() BEGIN \
+           DECLARE done INT DEFAULT 0; \
+           DECLARE a INT; \
+           DECLARE c CURSOR FOR SELECT id FROM t; \
+           DECLARE CONTINUE HANDLER FOR NOT FOUND SET done = 1; \
+           BEGIN \
+             DECLARE EXIT HANDLER FOR SQLEXCEPTION \
+             BEGIN \
+               SELECT id INTO a FROM t WHERE id = 99; \
+               SELECT 'handler done', done; \
+             END; \
+             INSERT INTO t VALUES (1, 'dup'); \
+           END; \
+           SELECT 'after', done; \
+         END",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    assert_eq!(
+        ok(&e, &s, "CALL n1()").await,
+        ["outer caught", "inner after", "after"]
+    );
+    fails(
+        &e,
+        &s,
+        &[(
+            "CALL n2()",
+            1062,
+            b"23000",
+            "Duplicate entry '1' for key 't.PRIMARY'",
+        )],
+    )
+    .await;
+    assert_eq!(ok(&e, &s, "CALL n3()").await, ["handler done 1", "after 1"]);
+}
+
+/// A label, its colon and BEGIN may have whitespace and comments between
+/// them, BEGIN in a name is no BEGIN, and `/*! ... */` is code: these were
+/// 1308 or 1064 at CREATE, or ran the wrong body.
+#[tokio::test]
+async fn the_body_label_is_read_as_mysql_reads_it() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE PROCEDURE lbl2(IN x INT) proc : BEGIN IF x IS NULL THEN SELECT 'null'; LEAVE proc; END IF; SELECT 'notnull'; END",
+        "CREATE PROCEDURE lbl3(IN x INT) proc:\nBEGIN IF x IS NULL THEN SELECT 'null'; LEAVE proc; END IF; SELECT 'notnull'; END",
+        "CREATE PROCEDURE p_lbl_cmt()\nmain: -- the body\nBEGIN\n  LEAVE main;\nEND",
+        "CREATE PROCEDURE p_tab()\nmain:\tBEGIN\n  LEAVE main;\nEND",
+        "CREATE PROCEDURE b2() `main`: BEGIN SELECT 'b2'; LEAVE main; END",
+        "CREATE PROCEDURE b3() COMMENT 'hello: there' main: BEGIN SELECT 'b3'; LEAVE main; END",
+        "CREATE PROCEDURE begin_x() BEGIN SELECT 'bx'; END",
+        "CREATE PROCEDURE px(IN begin_date DATE) BEGIN SELECT begin_date; END",
+        "CREATE PROCEDURE lbl4() BEGIN blk: BEGIN SELECT 'in blk'; LEAVE blk; SELECT 'not reached'; END blk; SELECT 'after blk'; END",
+        // As mysqldump writes it; MySQL runs the text of `/*! */`.
+        "/*!50003 CREATE*/ /*!50020 DEFINER=`root`@`localhost`*/ /*!50003 PROCEDURE `d3`() BEGIN SELECT 'd3'; END */;",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    assert_eq!(ok(&e, &s, "CALL lbl2(NULL)").await, ["null"]);
+    assert_eq!(ok(&e, &s, "CALL lbl3(1)").await, ["notnull"]);
+    assert!(ok(&e, &s, "CALL p_lbl_cmt()").await.is_empty());
+    assert!(ok(&e, &s, "CALL p_tab()").await.is_empty());
+    assert_eq!(ok(&e, &s, "CALL b2()").await, ["b2"]);
+    assert_eq!(ok(&e, &s, "CALL b3()").await, ["b3"]);
+    assert_eq!(ok(&e, &s, "CALL begin_x()").await, ["bx"]);
+    assert_eq!(ok(&e, &s, "CALL px('2020-01-01')").await, ["2020-01-01"]);
+    assert_eq!(ok(&e, &s, "CALL lbl4()").await, ["in blk", "after blk"]);
+    assert_eq!(ok(&e, &s, "CALL d3()").await, ["d3"]);
+}
+
+/// `EXECUTE ... USING @a, @b` of a prepared `CALL` binds the variables, so
+/// an OUT parameter is written back, as in MySQL. It used to bind their
+/// values: the OUT value was lost (and, with the argument checks, 1414).
+#[tokio::test]
+async fn execute_of_a_prepared_call_writes_out_parameters_back() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE log (i INT)",
+        "CREATE PROCEDURE po(IN a INT, OUT b INT) BEGIN INSERT INTO log VALUES (a); SET b = a * 10; END",
+        "PREPARE s FROM 'CALL po(?, ?)'",
+        "SET @a = 3, @b = NULL",
+        "EXECUTE s USING @a, @b",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    assert_eq!(ok(&e, &s, "SELECT @b").await, ["30"]);
+    ok(&e, &s, "PREPARE s2 FROM 'CALL po(?, @out)'").await;
+    ok(&e, &s, "EXECUTE s2 USING @a").await;
+    assert_eq!(ok(&e, &s, "SELECT @out").await, ["30"]);
+    assert_eq!(ok(&e, &s, "SELECT * FROM log").await, ["3", "3"]);
+}
+
+/// `CREATE PROCEDURE IF NOT EXISTS` creates the procedure, and of one that
+/// exists is note 1304. It used to create a procedure named `IF`.
+#[tokio::test]
+async fn create_procedure_if_not_exists() {
+    let (e, s) = engine().await;
+    ok(
+        &e,
+        &s,
+        "CREATE PROCEDURE IF NOT EXISTS d2() BEGIN SELECT 'd2'; END",
+    )
+    .await;
+    assert!(warnings(&e, &s).await.is_empty());
+    ok(
+        &e,
+        &s,
+        "CREATE PROCEDURE IF NOT EXISTS d2() BEGIN SELECT 'd2b'; END",
+    )
+    .await;
+    assert_eq!(warnings(&e, &s).await, ["1304 PROCEDURE d2 already exists"]);
+    assert_eq!(ok(&e, &s, "CALL d2()").await, ["d2"]);
+    assert_eq!(
+        run(&e, &s, "CALL `IF`()").await.unwrap_err().mysql_code(),
+        1305
+    );
+    ok(&e, &s, "DROP PROCEDURE IF EXISTS d2").await;
+    assert!(warnings(&e, &s).await.is_empty());
+    ok(&e, &s, "DROP PROCEDURE IF EXISTS d2").await;
+    assert_eq!(
+        warnings(&e, &s).await,
+        ["1305 PROCEDURE elyra.d2 does not exist"]
+    );
+}
+
+/// `LOCK TABLES ... READ` under `FLUSH TABLES WITH READ LOCK` takes its
+/// table locks, which statements are checked against, and keeps the global
+/// lock until `UNLOCK TABLES`.
+#[tokio::test]
+async fn lock_tables_read_under_a_global_read_lock_holds_its_tables() {
+    let (e, s) = engine().await;
+    ok(&e, &s, "CREATE TABLE lt1 (id INT PRIMARY KEY)").await;
+    ok(&e, &s, "CREATE TABLE lt2 (id INT PRIMARY KEY)").await;
+    ok(&e, &s, "FLUSH TABLES WITH READ LOCK").await;
+    ok(&e, &s, "LOCK TABLES lt1 READ").await;
+    fails(
+        &e,
+        &s,
+        &[
+            (
+                "INSERT INTO lt1 VALUES (1)",
+                1099,
+                b"HY000",
+                "Table 'lt1' was locked with a READ lock and can't be updated",
+            ),
+            (
+                "SELECT * FROM lt2",
+                1100,
+                b"HY000",
+                "Table 'lt2' was not locked with LOCK TABLES",
+            ),
+            (
+                "LOCK TABLES lt2 WRITE",
+                1223,
+                b"HY000",
+                "Can't execute the query because you have a conflicting read lock",
+            ),
+            (
+                "DROP TABLE lt1",
+                1099,
+                b"HY000",
+                "Table 'lt1' was locked with a READ lock and can't be updated",
+            ),
+            (
+                "CREATE TABLE lt5 (id INT)",
+                1223,
+                b"HY000",
+                "Can't execute the query because you have a conflicting read lock",
+            ),
+        ],
+    )
+    .await;
+    // A transaction's start releases the table locks, not the global one.
+    ok(&e, &s, "START TRANSACTION").await;
+    assert!(ok(&e, &s, "SELECT * FROM lt2").await.is_empty());
+    fails(
+        &e,
+        &s,
+        &[(
+            "INSERT INTO lt2 VALUES (1)",
+            1223,
+            b"HY000",
+            "Can't execute the query because you have a conflicting read lock",
+        )],
+    )
+    .await;
+    ok(&e, &s, "COMMIT").await;
+    ok(&e, &s, "LOCK TABLES lt1 READ").await;
+    // Another session cannot write meanwhile: the global lock is held.
+    assert!(s.under_global_read_lock());
+    ok(&e, &s, "UNLOCK TABLES").await;
+    assert!(!s.under_global_read_lock());
+    ok(&e, &s, "INSERT INTO lt1 VALUES (2)").await;
+    assert_eq!(ok(&e, &s, "SELECT * FROM lt1").await, ["2"]);
+}
+
+/// `SET GLOBAL max_sp_recursion_depth` sets the value new sessions start
+/// from; `DEFAULT` is the global value; a value out of 0..255 is clamped
+/// with warning 1292. These were 1064 and 1105.
+#[tokio::test]
+async fn max_sp_recursion_depth_global_default_and_range() {
+    let (e, s) = engine().await;
+    ok(&e, &s, "SET max_sp_recursion_depth = 300").await;
+    assert_eq!(
+        warnings(&e, &s).await,
+        ["1292 Truncated incorrect max_sp_recursion_depth value: '300'"]
+    );
+    assert_eq!(ok(&e, &s, "SELECT @@max_sp_recursion_depth").await, ["255"]);
+    ok(&e, &s, "SET max_sp_recursion_depth = -1").await;
+    assert_eq!(
+        warnings(&e, &s).await,
+        ["1292 Truncated incorrect max_sp_recursion_depth value: '-1'"]
+    );
+    assert_eq!(ok(&e, &s, "SELECT @@max_sp_recursion_depth").await, ["0"]);
+    ok(&e, &s, "SET max_sp_recursion_depth = 7").await;
+    ok(&e, &s, "SET max_sp_recursion_depth = DEFAULT").await;
+    assert_eq!(ok(&e, &s, "SELECT @@max_sp_recursion_depth").await, ["0"]);
+
+    ok(&e, &s, "SET GLOBAL max_sp_recursion_depth = 3").await;
+    assert_eq!(
+        ok(
+            &e,
+            &s,
+            "SELECT @@max_sp_recursion_depth, @@global.max_sp_recursion_depth"
+        )
+        .await,
+        ["0 3"]
+    );
+    ok(&e, &s, "SET max_sp_recursion_depth = DEFAULT").await;
+    assert_eq!(ok(&e, &s, "SELECT @@max_sp_recursion_depth").await, ["3"]);
+    let other = e.session();
+    assert_eq!(
+        ok(&e, &other, "SELECT @@session.max_sp_recursion_depth").await,
+        ["3"]
+    );
+    ok(&e, &s, "SET @@global.max_sp_recursion_depth = DEFAULT").await;
+    assert_eq!(
+        ok(&e, &s, "SELECT @@global.max_sp_recursion_depth").await,
+        ["0"]
+    );
+}
+
+/// A CASE expression's WHEN, THEN, ELSE and END in a procedure are the
+/// expression's: they cut the statement into pieces (1064 at CALL), and
+/// the END ended a nested block (1327 at CREATE). The CASE statement is
+/// still 1235.
+#[tokio::test]
+async fn case_expressions_in_a_procedure_are_expressions() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v VARCHAR(5))",
+        "INSERT INTO t VALUES (1, 'a'), (2, 'b')",
+        "CREATE PROCEDURE c1() BEGIN DECLARE r VARCHAR(5); \
+         SELECT CASE WHEN id = 1 THEN 'one' ELSE 'other' END INTO r FROM t WHERE id = 1; \
+         SELECT r; END",
+        "CREATE PROCEDURE c2() BEGIN DECLARE r VARCHAR(5); \
+         SET r = CASE WHEN 1 = 1 THEN 'yes' ELSE 'no' END; SELECT r; END",
+        "CREATE PROCEDURE c5() BEGIN BEGIN DECLARE y INT DEFAULT 0; \
+         UPDATE t SET v = CASE WHEN id = 1 THEN 'z' ELSE v END; \
+         SELECT COUNT(*) INTO y FROM t WHERE v = 'z'; SELECT y; END; END",
+        "CREATE PROCEDURE c8(IN x INT) BEGIN \
+         IF x > 0 THEN SELECT CASE x WHEN 1 THEN 'one' ELSE CASE WHEN x > 5 THEN 'big' END END; \
+         ELSE SELECT 'none'; END IF; END",
+        "CREATE PROCEDURE cs(IN x INT) BEGIN CASE x WHEN 1 THEN SELECT 'one'; ELSE SELECT 'other'; END CASE; END",
+    ] {
+        ok(&e, &s, sql).await;
+    }
+    assert_eq!(ok(&e, &s, "CALL c1()").await, ["one"]);
+    assert_eq!(ok(&e, &s, "CALL c2()").await, ["yes"]);
+    assert_eq!(ok(&e, &s, "CALL c5()").await, ["1"]);
+    assert_eq!(ok(&e, &s, "CALL c8(1)").await, ["one"]);
+    assert_eq!(ok(&e, &s, "CALL c8(7)").await, ["big"]);
+    assert_eq!(ok(&e, &s, "CALL c8(0)").await, ["none"]);
+    assert_eq!(
+        run(&e, &s, "CALL cs(1)").await.unwrap_err().mysql_code(),
+        1235
+    );
 }

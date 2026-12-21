@@ -188,7 +188,7 @@ fn invalid_hex_literal(hex: &str) -> Error {
     Error::Type(format!("invalid hex literal: X'{hex}'"))
 }
 
-fn infer_type(v: &Value) -> ColumnType {
+pub(crate) fn infer_type(v: &Value) -> ColumnType {
     match v {
         Value::Null => ColumnType::Text,
         // A comparison or `TRUE` is a BIGINT in MySQL, not a TINYINT(1):

@@ -5,9 +5,6 @@
 //! MySQL, and not first when it is called -- or, where ElyraSQL used to take
 //! it, never, as a duplicate handler.
 //!
-//! The procedural parser ([`crate::proc`]) keeps a nested `BEGIN ... END` as
-//! the statements `BEGIN` and `END` among the others; they open and close a
-//! block here.
 
 use std::collections::{HashMap, HashSet};
 
@@ -195,6 +192,10 @@ impl Checker {
                 // the handler's block.
                 self.action(&handler.action)?;
             }
+            ProcStmt::Block { label, body } => {
+                self.statement_starts();
+                self.nested_block(label.as_deref(), body)?;
+            }
             ProcStmt::Sql(sql) => self.sql(sql)?,
             ProcStmt::Set { .. } => self.statement_starts(),
             ProcStmt::If { branches, els } => {
@@ -262,9 +263,7 @@ impl Checker {
     /// is one.
     fn action(&mut self, action: &ProcStmt) -> Result<()> {
         match action {
-            ProcStmt::Sql(sql) if block_start(sql).is_some() => {
-                self.open_block(block_start(sql).flatten())
-            }
+            ProcStmt::Block { label, body } => self.nested_block(label.as_deref(), body),
             other => {
                 // Not a statement of the block the handler is declared in.
                 let phase = self.scope().phase;
@@ -275,7 +274,8 @@ impl Checker {
         }
     }
 
-    fn open_block(&mut self, written: Option<&str>) -> Result<()> {
+    /// A `BEGIN ... END` block, `written` its label: a scope of its own.
+    fn nested_block(&mut self, written: Option<&str>, body: &[ProcStmt]) -> Result<()> {
         let label = written.map(str::to_ascii_lowercase);
         if let (Some(l), Some(written)) = (&label, written) {
             if self.label_in_use(l) {
@@ -286,20 +286,12 @@ impl Checker {
             label,
             ..Scope::default()
         });
-        Ok(())
+        let checked = self.block(body);
+        self.scopes.pop();
+        checked
     }
 
     fn sql(&mut self, sql: &str) -> Result<()> {
-        if let Some(label) = block_start(sql) {
-            self.statement_starts();
-            return self.open_block(label);
-        }
-        if is_block_end(sql) {
-            if self.scopes.len() > 1 {
-                self.scopes.pop();
-            }
-            return Ok(());
-        }
         self.statement_starts();
         restricted_statement(sql)?;
         // `SIGNAL name` / `RESIGNAL name`: a declared condition (1319).
@@ -350,37 +342,6 @@ fn check_condition_value(cond: &Cond) -> Result<()> {
         Cond::Code(0) => Err(Error::WrongValue("Incorrect CONDITION value: '0'".into())),
         _ => Ok(()),
     }
-}
-
-/// Whether `sql` opens a block -- `BEGIN`, or `label: BEGIN` -- and its label.
-fn block_start(sql: &str) -> Option<Option<&str>> {
-    let sql = sql.trim();
-    if sql.eq_ignore_ascii_case("begin") {
-        return Some(None);
-    }
-    let (label, rest) = sql.split_once(':')?;
-    let label = label.trim();
-    let is_name = !label.is_empty()
-        && label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
-    (is_name && rest.trim().eq_ignore_ascii_case("begin")).then_some(Some(label))
-}
-
-/// Whether `sql` closes a block: `END`, or `END label`.
-fn is_block_end(sql: &str) -> bool {
-    let mut words = sql.split_whitespace();
-    words.next().is_some_and(|w| w.eq_ignore_ascii_case("end"))
-        && words.next().is_none_or(|label| {
-            let keyword = ["if", "loop", "while", "repeat", "case"]
-                .iter()
-                .any(|k| label.eq_ignore_ascii_case(k));
-            !keyword
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-        })
-        && words.next().is_none()
 }
 
 /// The statements MySQL refuses in a stored procedure, with its codes:

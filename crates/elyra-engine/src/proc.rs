@@ -33,8 +33,9 @@ pub enum Flow {
     Normal,
     Leave(String),
     Iterate(String),
-    /// An EXIT handler fired: unwind the whole procedure body.
-    Exit,
+    /// An EXIT handler declared in the block at this depth fired: unwind to
+    /// the end of that block (0, the procedure's own, ends the procedure).
+    Exit(usize),
 }
 
 /// A condition a handler responds to.
@@ -96,6 +97,9 @@ pub struct Handler {
     pub kind: HandlerKind,
     pub conds: Vec<Cond>,
     pub action: Box<ProcStmt>,
+    /// The depth of the block it is declared in, once declared (0 for the
+    /// procedure's own block).
+    pub depth: usize,
 }
 
 impl Handler {
@@ -134,6 +138,9 @@ pub struct ProcCtx {
     pub conditions: HashMap<String, Cond>,
     pub cursors: HashMap<String, Cursor>,
     pub handlers: Vec<Handler>,
+    /// How many `BEGIN ... END` blocks deep the running statement is: 0 in
+    /// the procedure's own.
+    pub depth: usize,
     /// The result set of every `SELECT` the body ran, in order -- including
     /// those of nested `CALL`s -- which the `CALL` sends to the client, as
     /// MySQL does. Read when the `SELECT` runs, so later statements in the
@@ -175,6 +182,11 @@ pub enum ProcStmt {
     },
     Leave(String),
     Iterate(String),
+    /// A nested `[label:] BEGIN ... END [label]` block, or a handler's.
+    Block {
+        label: Option<String>,
+        body: Vec<ProcStmt>,
+    },
     /// `DECLARE cur CURSOR FOR <select>`
     DeclareCursor {
         name: String,
@@ -346,6 +358,7 @@ fn parse_handler(part: &str) -> Result<ProcStmt> {
         kind,
         conds,
         action: Box::new(inline_stmt(action_text)),
+        depth: 0,
     }))
 }
 
@@ -470,6 +483,10 @@ fn normalize(body: &str) -> String {
     };
     let mut i = 0;
     let mut prev = String::new();
+    // How many CASE expressions (`SELECT CASE WHEN a THEN b ELSE c END`) are
+    // open: their WHEN, THEN, ELSE and END are not the statements'. A CASE
+    // that starts a statement is the CASE statement.
+    let mut case_depth = 0usize;
     while i < cs.len() {
         let c = cs[i];
         // A keyword in a string, a quoted name or a comment is no keyword: a
@@ -491,6 +508,27 @@ fn normalize(body: &str) -> String {
             }
             let word: String = cs[start..i].iter().collect();
             let low = word.to_ascii_lowercase();
+            if case_depth > 0 {
+                match low.as_str() {
+                    "case" => case_depth += 1,
+                    "end" => case_depth -= 1,
+                    _ => {}
+                }
+                out.push_str(&word);
+                prev = low;
+                continue;
+            }
+            if low == "case" && prev != "end" {
+                let before = out.trim_end();
+                let starts_statement =
+                    before.is_empty() || before.ends_with(';') || before.ends_with(':');
+                if !starts_statement {
+                    case_depth = 1;
+                    out.push_str(&word);
+                    prev = low;
+                    continue;
+                }
+            }
             if BEFORE.contains(&low.as_str()) && prev != "end" {
                 ensure_semi(&mut out);
                 out.push(' ');
@@ -538,13 +576,77 @@ pub fn parse(body: &str) -> Result<Vec<ProcStmt>> {
 
 /// Parse statements until one of `terminators` (e.g. `END IF`) is reached; the
 /// cursor is left on the terminator part.
+/// The terminator of [`parse_block`] that is a block's `END [label]`, which
+/// `END IF`, `END LOOP` and the like are not.
+const BLOCK_END: &str = "\0end";
+
+/// Whether `sql` opens a block -- `BEGIN`, or `label: BEGIN` -- and its label
+/// as written.
+pub(crate) fn block_start(sql: &str) -> Option<Option<&str>> {
+    let sql = sql.trim();
+    if sql.eq_ignore_ascii_case("begin") {
+        return Some(None);
+    }
+    let (label, rest) = sql.split_once(':')?;
+    let label = label.trim().trim_matches('`');
+    let is_name = !label.is_empty()
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$');
+    (is_name && rest.trim().eq_ignore_ascii_case("begin")).then_some(Some(label))
+}
+
+/// Whether `sql` closes a block: `END`, or `END label`.
+pub(crate) fn is_block_end(sql: &str) -> bool {
+    let mut words = sql.split_whitespace();
+    words.next().is_some_and(|w| w.eq_ignore_ascii_case("end"))
+        && words.next().is_none_or(|label| {
+            let keyword = ["if", "loop", "while", "repeat", "case"]
+                .iter()
+                .any(|k| label.eq_ignore_ascii_case(k));
+            !keyword
+                && label
+                    .trim_matches('`')
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+        })
+        && words.next().is_none()
+}
+
+/// The statements of a block whose `BEGIN` is the part before `*i`, up to
+/// its `END [label]`, which is consumed.
+fn parse_nested_block(parts: &[String], i: &mut usize, label: Option<String>) -> Result<ProcStmt> {
+    let body = parse_block(parts, i, &[BLOCK_END])?;
+    let Some(end) = parts.get(*i) else {
+        return Err(Error::Parse("BEGIN without END".into()));
+    };
+    end_label(end.trim()["end".len()..].trim().trim_matches('`'), &label)?;
+    *i += 1;
+    Ok(ProcStmt::Block { label, body })
+}
+
 fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<Vec<ProcStmt>> {
     let mut out = Vec::new();
     while *i < parts.len() {
         let part = parts[*i].clone();
         let low = part.to_ascii_lowercase();
-        if terminators.iter().any(|t| low.starts_with(t)) {
+        if terminators.iter().any(|t| {
+            if *t == BLOCK_END {
+                is_block_end(&part)
+            } else {
+                low.starts_with(t)
+            }
+        }) {
             return Ok(out);
+        }
+        // A nested `[label:] BEGIN ... END [label]`: a block of its own. It
+        // used to run as the statements `BEGIN` and `END` -- a transaction
+        // started and committed in the middle of the procedure.
+        if let Some(label) = block_start(&part) {
+            let label = label.map(str::to_string);
+            *i += 1;
+            out.push(parse_nested_block(parts, i, label)?);
+            continue;
         }
         // Optional statement label: `name: WHILE|LOOP|REPEAT ...`.
         let (label, part) = match part.find(':') {
@@ -648,8 +750,20 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
             out.push(ProcStmt::DeclareCursor { name, query });
             *i += 1;
         } else if kw_at(&part, "declare ") && low.contains(" handler ") {
-            out.push(parse_handler(&part)?);
+            let mut handler = parse_handler(&part)?;
             *i += 1;
+            // An action `BEGIN ... END` is the handler's block: the parts up
+            // to its END. They used to run where the handler was declared,
+            // and the action was the statement `BEGIN`.
+            if let ProcStmt::DeclareHandler(h) = &mut handler {
+                if let ProcStmt::Sql(action) = &*h.action {
+                    if let Some(label) = block_start(action) {
+                        let label = label.map(str::to_string);
+                        *h.action = parse_nested_block(parts, i, label)?;
+                    }
+                }
+            }
+            out.push(handler);
         } else if kw_at(&part, "open ") {
             out.push(ProcStmt::OpenCursor(part[5..].trim().to_string()));
             *i += 1;

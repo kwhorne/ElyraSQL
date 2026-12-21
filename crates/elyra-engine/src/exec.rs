@@ -7678,9 +7678,17 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             .filter_map(|(row, violation)| violation.is_none().then_some(row))
             .collect();
     }
+    // Fast path (below): a plain INSERT or INSERT IGNORE into a PK table,
+    // outside a transaction or as the first write of an INSERT IGNORE's own
+    // statement transaction, with no triggers.
+    let fast = !replace
+        && !on_dup
+        && has_pk
+        && (!db.in_txn() || (ignore && trigs.is_empty() && db.in_empty_statement_txn()));
     // INSERT IGNORE skips a row that collides on any unique key, not only the
-    // primary key: checking the primary key alone wrote the duplicate.
-    if ignore && !on_dup && index::has_unique(&def) {
+    // primary key: checking the primary key alone wrote the duplicate. The
+    // fast path finds a collision as it writes, and checks only then.
+    if ignore && !on_dup && !fast && index::has_unique(&def) {
         built = skip_unique_conflicts(db, &def, built).await?;
     }
     // REPLACE deletes every row the new row collides with, as a DELETE would,
@@ -7723,11 +7731,16 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         replaced = Some(cascade_puts);
     }
 
-    // Fast path: a plain INSERT (no IGNORE/REPLACE/ON DUPLICATE) into a PK
-    // table outside a transaction detects duplicates inside the write
-    // transaction itself (redb returns the previous value), avoiding any
-    // existence read. This is the bulk-load hot path.
-    if !replace && !on_dup && !ignore && has_pk && !db.in_txn() {
+    // Fast path: a plain INSERT (no REPLACE/ON DUPLICATE) into a PK table
+    // outside a transaction detects duplicates inside the write transaction
+    // itself (redb returns the previous value), avoiding any existence read.
+    // This is the bulk-load hot path. An INSERT IGNORE takes it too -- `LOAD
+    // DATA LOCAL` is one -- as the only write of its statement transaction:
+    // the write is atomic and refuses a taken key, so committing it by itself
+    // is committing the transaction. When a row collides, nothing is written
+    // and the rows go the way below, in the transaction, which leaves the
+    // colliding ones out.
+    if fast {
         check_widths_batch(db, &def, &built, &[]).await?;
         if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
             check_fk_batch(db, &def, &built).await?;
@@ -7764,37 +7777,47 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         };
         // Storage refuses a duplicate key without knowing whose it is; find
         // the row and key so the error names them, as MySQL's does.
-        if let Err(error) = db
+        let committed = match db
             .raw_db()
             .commit_insert(new_puts, aux_puts, Vec::new())
             .await
         {
-            return Err(match error {
-                Error::Duplicate(DuplicateError::Entry, _) => {
-                    insert_duplicate(db, &def, &built).await?.unwrap_or(error)
+            Ok(()) => true,
+            Err(Error::Duplicate(DuplicateError::Entry, _)) if ignore => false,
+            Err(error) => {
+                return Err(match error {
+                    Error::Duplicate(DuplicateError::Entry, _) => {
+                        insert_duplicate(db, &def, &built).await?.unwrap_or(error)
+                    }
+                    other => other,
+                })
+            }
+        };
+        if committed {
+            if !after_ins.is_empty() {
+                for (_, row) in &built {
+                    queue_after(db, &after_ins, &def.schema, Some(row), None)?;
                 }
-                other => other,
+            }
+            db.set_last_insert_id(first_generated_id);
+            return Ok(QueryResult::Insert {
+                affected_rows: affected,
+                last_insert_id: if first_generated_id != 0 {
+                    first_generated_id as u64
+                } else {
+                    built
+                        .iter()
+                        .rev()
+                        .find_map(|(_, row)| stored_auto_id(row))
+                        .unwrap_or(0)
+                },
+                info,
             });
         }
-        if !after_ins.is_empty() {
-            for (_, row) in &built {
-                queue_after(db, &after_ins, &def.schema, Some(row), None)?;
-            }
+        // A collision: the rows go the way below, the colliding ones left out.
+        if ignore && index::has_unique(&def) {
+            built = skip_unique_conflicts(db, &def, built).await?;
         }
-        db.set_last_insert_id(first_generated_id);
-        return Ok(QueryResult::Insert {
-            affected_rows: affected,
-            last_insert_id: if first_generated_id != 0 {
-                first_generated_id as u64
-            } else {
-                built
-                    .iter()
-                    .rev()
-                    .find_map(|(_, row)| stored_auto_id(row))
-                    .unwrap_or(0)
-            },
-            info,
-        });
     }
 
     // ON DUPLICATE KEY UPDATE runs row by row, each colliding row updated as

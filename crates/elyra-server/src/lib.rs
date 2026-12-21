@@ -900,6 +900,35 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             }
         };
 
+        // A `CALL`'s OUT and INOUT parameters bound to `?`: each goes through
+        // a variable of the connection's own, and their values come back as
+        // a result set of their own, flagged SERVER_PS_OUT_PARAMS, as MySQL
+        // sends them. The values used to be pasted in, and OUT was lost.
+        let mut out_parameters: Vec<(String, String)> = Vec::new();
+        let mut run_literals = literals.clone();
+        if is_call(&stmt.sql) {
+            let outs = self
+                .engine
+                .call_out_parameters(&stmt.sql, &self.session)
+                .await;
+            if outs.len() == literals.len() {
+                for (at, out) in outs.into_iter().enumerate() {
+                    let Some(parameter) = out else { continue };
+                    let variable = format!("__elyra_ps_out_{at}");
+                    if let Err(e) =
+                        self.engine
+                            .set_user_var_literal(&self.session, &variable, &literals[at])
+                    {
+                        return results
+                            .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                            .await;
+                    }
+                    run_literals[at] = format!("@{variable}");
+                    out_parameters.push((parameter, variable));
+                }
+            }
+        }
+
         let privilege = self.privilege();
         let user = self.user();
         self.session
@@ -910,6 +939,16 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // its tree -- or, when it has no plan or this execution can't use it,
         // the text with them substituted, as every execution used to run.
         let res = with_query_timeout(async {
+            if !out_parameters.is_empty() {
+                // The variables stand as they are written: a mark would hide
+                // them from the CALL.
+                let bound =
+                    prepared::bind(&stmt.sql, &run_literals).map_err(elyra_core::Error::Query)?;
+                return self
+                    .engine
+                    .execute_as(&bound, privilege, &user, &self.session)
+                    .await;
+            }
             if let Some(plan) = &stmt.plan {
                 if let Some(res) = self
                     .engine
@@ -928,19 +967,33 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 .await
         })
         .await;
+        let out_values: Vec<(String, elyra_core::Value)> = out_parameters
+            .into_iter()
+            .map(|(parameter, variable)| {
+                let value = self.session.user_var(&variable);
+                self.session.remove_user_var(&variable);
+                (parameter, value)
+            })
+            .collect();
         self.metrics.record(&sql, res.is_ok(), start.elapsed());
         self.procs.end_query(self.conn_id);
         if let Some(a) = &self.audit {
             a.record(self.conn_id, &user, &sql, res.is_ok());
         }
         match res {
-            Ok(outcomes) => {
-                write_outcomes(
+            Ok(mut outcomes) => {
+                let out_params_at = (!out_values.is_empty()).then(|| {
+                    let at = outcomes.len().saturating_sub(1);
+                    outcomes.insert(at, Engine::out_parameters_result(out_values));
+                    at
+                });
+                write_outcomes_with_out_params(
                     outcomes,
                     results,
                     session_status(&self.session),
                     self.session.diagnostics(),
                     is_call(&sql),
+                    out_params_at,
                 )
                 .await
             }
@@ -1218,17 +1271,32 @@ async fn stream_rows_noting<W: AsyncWrite + Send + Unpin>(
 }
 
 async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
-    mut outcomes: Vec<QueryResult>,
+    outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'_, W>,
     status: StatusFlags,
     diagnostics: &Diagnostics,
     call: bool,
 ) -> Result<(), std::io::Error> {
+    write_outcomes_with_out_params(outcomes, results, status, diagnostics, call, None).await
+}
+
+/// [`write_outcomes`], with the result set at `out_params_at` (of a `CALL`)
+/// the OUT parameters of a prepared statement's, flagged
+/// `SERVER_PS_OUT_PARAMS`.
+async fn write_outcomes_with_out_params<W: AsyncWrite + Send + Unpin>(
+    mut outcomes: Vec<QueryResult>,
+    results: QueryResultWriter<'_, W>,
+    status: StatusFlags,
+    diagnostics: &Diagnostics,
+    call: bool,
+    out_params_at: Option<usize>,
+) -> Result<(), std::io::Error> {
     // Report an open transaction in the OK status flags so clients can track
     // transaction state correctly.
     let status_flags = status;
     if call && outcomes.len() > 1 {
-        return write_call_outcomes(outcomes, results, status_flags, diagnostics).await;
+        return write_call_outcomes(outcomes, results, status_flags, diagnostics, out_params_at)
+            .await;
     }
     // Any other statement returns a single result.
     match outcomes.drain(..).next() {
@@ -1381,6 +1449,7 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
     results: QueryResultWriter<'_, W>,
     status_flags: StatusFlags,
     diagnostics: &Diagnostics,
+    out_params_at: Option<usize>,
 ) -> Result<(), std::io::Error> {
     if !results.client_multi_results() {
         return results
@@ -1402,7 +1471,7 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
         })
         .collect();
     let mut writer = results;
-    for (outcome, cols) in outcomes.into_iter().zip(&columns) {
+    for (at, (outcome, cols)) in outcomes.into_iter().zip(&columns).enumerate() {
         writer = match outcome {
             QueryResult::Rows(mut stream) => {
                 let mut rw = writer.start(cols).await?;
@@ -1410,7 +1479,11 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
                     let msg = client_error_text(&e).into_bytes();
                     return rw.finish_error(elyra_kind(&e), &msg).await;
                 }
-                rw.finish_one_with_status(status_flags).await?
+                let mut flags = status_flags;
+                if out_params_at == Some(at) {
+                    flags |= StatusFlags::SERVER_PS_OUT_PARAMS;
+                }
+                rw.finish_one_with_status(flags).await?
             }
             other => {
                 writer
