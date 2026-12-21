@@ -244,9 +244,18 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     }
                     continue;
                 }
-                temporal_against_constant(expr, &v, item, &rv)?;
-                if !compared_with_constant(expr, &v, item, &rv)? {
-                    crate::convert::check_comparison(&v, &rv)?;
+                let text;
+                let v = if matches!(rv, Value::Text(_))
+                    && matches!(v, Value::Date(_) | Value::DateTime(_))
+                {
+                    text = interval_text_against_text(expr, v.clone(), &rv, schema);
+                    &text
+                } else {
+                    &v
+                };
+                temporal_against_constant(expr, v, item, &rv)?;
+                if !compared_with_constant(expr, v, item, &rv)? {
+                    crate::convert::check_comparison(v, &rv)?;
                 }
                 if v.compare_sql(&rv, coll) == Some(std::cmp::Ordering::Equal) {
                     found = true;
@@ -278,6 +287,13 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         Expr::IsNotUnknown(e) => Ok(Value::Bool(!eval_row(e, schema, row)?.is_null())),
         Expr::UnaryOp { op, expr } => {
             let v = eval_row(expr, schema, row)?;
+            // `-e` of an ENUM is its index negated, as `e + 0` is its index.
+            let v = match op {
+                UnaryOperator::Minus if is_member_column(expr, schema) => {
+                    member_number(expr, v, &Value::Int(0), schema)
+                }
+                _ => v,
+            };
             match negated_constant(op, expr, &v) {
                 Some(negated) => Ok(negated),
                 None => unary_value(op, v),
@@ -296,6 +312,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = match (is_number(&lo), is_number(&hi)) {
                 (true, _) => member_number(expr, v, &lo, schema),
                 (false, true) => member_number(expr, v, &hi, schema),
+                // An interval's text between strings is compared as text.
+                _ if matches!(hi, Value::Text(_)) => {
+                    interval_text_against_text(expr, v, &lo, schema)
+                }
                 _ => v,
             };
             let coll = explicit_collation(low)
@@ -932,7 +952,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         // interval's, so `1.5` is two days and a NULL is NULL.
         "timestampadd" if args_exprs.len() == 3 => {
             let unit = timestamp_unit(args_exprs[0])?;
-            let n = eval_row(args_exprs[1], schema, row)?;
+            let n = interval_amount(args_exprs[1], schema, row)?;
             let base = eval_row(args_exprs[2], schema, row)?;
             return Ok(match crate::interval::single_step(unit, &n)? {
                 Some(step) => apply_interval(base, step)?,
@@ -944,7 +964,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             let sub = matches!(name.as_str(), "date_sub" | "subdate");
             let step = match args_exprs[1] {
                 Expr::Interval(iv) => interval_step(iv, schema, row)?,
-                days => crate::interval::single_step("DAY", &eval_row(days, schema, row)?)?,
+                days => crate::interval::single_step("DAY", &interval_amount(days, schema, row)?)?,
             };
             return Ok(match step {
                 Some(step) => apply_interval(base, if sub { step.negated() } else { step })?,
@@ -3121,9 +3141,164 @@ fn interval_result(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, Optio
     })
 }
 
+/// Whether `expr` is an interval MySQL types as text: one over an operand
+/// typed as neither a date nor a time (`'2024-01-31' + INTERVAL 1 DAY`,
+/// `DATE_ADD(varchar_col, ...)`, `ADDDATE(20240131, 1)`, `NULL + INTERVAL 1
+/// DAY`), which `Item_date_add_interval` makes a `VARCHAR(29)`. Its value is
+/// the date or datetime as before -- `+ 0` of it is `20240201`, as in MySQL
+/// -- and goes out as its text. `false` where the operand's type is not
+/// known here (a function, a column `column` does not know), whose value
+/// then types the column, as before.
+pub(crate) fn is_interval_text(expr: &Expr, column: ColumnOf<'_>) -> bool {
+    interval_call(expr).is_some_and(|(base, _, _)| not_temporal(base, column))
+}
+
+/// Whether `expr` is typed as neither a date nor a time before it runs, as
+/// MySQL types it: a literal, a user or system variable, a column of another
+/// type, arithmetic, a cast to another type, a string function, `MIN`/`MAX`
+/// of such, or an interval over such. A parenthesized literal is not: that
+/// is how a parameter is put in for its execution (see `Engine::run_plan`),
+/// and MySQL types a parameter there as a date or datetime.
+fn not_temporal(expr: &Expr, column: ColumnOf<'_>) -> bool {
+    use elyra_core::ColumnType as T;
+    use sqlparser::ast::DataType as D;
+    if interval_call(expr).is_some() {
+        return is_interval_text(expr, column);
+    }
+    match expr {
+        Expr::Value(value) => !matches!(value, SqlValue::Placeholder(_)),
+        Expr::Nested(e) => !matches!(e.as_ref(), Expr::Value(_)) && not_temporal(e, column),
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus | UnaryOperator::Plus,
+            expr,
+        } => not_temporal(expr, column),
+        Expr::Identifier(ident) if ident.value.starts_with('@') => true,
+        // A YEAR is a number to this: `y + INTERVAL 1 DAY` is text in MySQL.
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            column(expr).is_some_and(|c| !matches!(c.ty, T::Date | T::DateTime | T::Time))
+        }
+        Expr::BinaryOp { op, .. } => matches!(
+            op,
+            BinaryOperator::Plus
+                | BinaryOperator::Minus
+                | BinaryOperator::Multiply
+                | BinaryOperator::Divide
+                | BinaryOperator::Modulo
+                | BinaryOperator::MyIntegerDivide
+        ),
+        Expr::Cast { data_type, .. } => !matches!(
+            data_type,
+            D::Date | D::Datetime(_) | D::Timestamp(..) | D::Time(..) | D::Custom(..)
+        ),
+        Expr::Function(f) if f.name.0.len() == 1 => {
+            let name = f.name.0[0].value.to_ascii_lowercase();
+            match name.as_str() {
+                "min" | "max" => matches!(
+                    function_arg_exprs(f).ok().as_deref(),
+                    Some([arg]) if not_temporal(arg, column)
+                ),
+                "concat" | "concat_ws" | "substring" | "substr" | "mid" | "left" | "right"
+                | "trim" | "ltrim" | "rtrim" | "lower" | "upper" | "lcase" | "ucase"
+                | "replace" | "lpad" | "rpad" | "reverse" | "repeat" | "date_format"
+                | "time_format" | "format" => true,
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// MySQL's width for an interval's result as text, `MAX_DATETIME_FULL_WIDTH`:
+/// the `VARCHAR(29)` it describes `'2024-01-31' + INTERVAL 1 DAY` as.
+pub(crate) const INTERVAL_TEXT_WIDTH: u32 = 29;
+
+/// `metadata` for the result column of `expr`, marked as an interval's text
+/// when it is one (see [`is_interval_text`]): a `STRING` 29 characters wide
+/// on the wire, a `varchar(29)` in `CREATE TABLE ... AS SELECT`.
+pub(crate) fn with_interval_text(
+    expr: &Expr,
+    column: ColumnOf<'_>,
+    metadata: elyra_core::ResultColumnMetadata,
+) -> elyra_core::ResultColumnMetadata {
+    if !is_interval_text(expr, column) {
+        return metadata;
+    }
+    elyra_core::ResultColumnMetadata {
+        interval_text: Some(elyra_core::IntervalText::Item),
+        character_max_length: Some(INTERVAL_TEXT_WIDTH),
+        ..metadata
+    }
+}
+
+/// `metadata` for an interval's text MySQL has written to a temporary table
+/// (see [`elyra_core::IntervalText::Stored`]): a `VARCHAR(29)`.
+pub(crate) fn stored_interval_text(
+    metadata: elyra_core::ResultColumnMetadata,
+) -> elyra_core::ResultColumnMetadata {
+    elyra_core::ResultColumnMetadata {
+        interval_text: Some(elyra_core::IntervalText::Stored),
+        character_max_length: Some(INTERVAL_TEXT_WIDTH),
+        ..metadata
+    }
+}
+
+/// Put a parameter (`?k`) that is the operand of the interval `expr` in
+/// parentheses, so that once it is bound to a literal it is not typed as
+/// one (see [`not_temporal`]): MySQL types `? + INTERVAL 1 DAY` bound to
+/// `'2024-01-31'` as a DATE, and a literal written there as text.
+/// Whether it put one in parentheses.
+pub(crate) fn parenthesize_interval_parameter(expr: &mut Expr) -> bool {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    fn wrap(base: &mut Expr) -> bool {
+        let parameter = matches!(base, Expr::Value(SqlValue::Placeholder(_)));
+        if parameter {
+            *base = Expr::Nested(Box::new(base.clone()));
+        }
+        parameter
+    }
+    match expr {
+        Expr::BinaryOp { left, op, right }
+            if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus) =>
+        {
+            if matches!(right.as_ref(), Expr::Interval(_)) {
+                wrap(left)
+            } else if matches!(left.as_ref(), Expr::Interval(_))
+                && matches!(op, BinaryOperator::Plus)
+            {
+                wrap(right)
+            } else {
+                false
+            }
+        }
+        Expr::Function(f) if f.name.0.len() == 1 => {
+            let name = f.name.0[0].value.to_ascii_lowercase();
+            let at = match name.as_str() {
+                "date_add" | "adddate" | "date_sub" | "subdate" => 0,
+                "timestampadd" => 2,
+                _ => return false,
+            };
+            match &mut f.args {
+                FunctionArguments::List(list) => match list.args.get_mut(at) {
+                    Some(FunctionArg::Unnamed(FunctionArgExpr::Expr(base))) => wrap(base),
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is an interval: `d + INTERVAL ...`, `DATE_ADD`,
+/// `ADDDATE`, `TIMESTAMPADD` and the like.
+pub(crate) fn is_interval_expr(expr: &Expr) -> bool {
+    interval_call(expr).is_some()
+}
+
 /// The temporal type and digits `expr` has before it runs, where they are
 /// known: a typed literal or cast, a DATE, DATETIME or TIME column, an
-/// interval's result, or `TIMESTAMP()` / `ADDTIME()` of such.
+/// interval's result, `MIN()` / `MAX()` of such, or `TIMESTAMP()` /
+/// `ADDTIME()` of such.
 fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> {
     use elyra_core::ColumnType as T;
     use sqlparser::ast::DataType as D;
@@ -3155,6 +3330,44 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
             let (ty, digits) = interval_result(expr, column)?;
             Some((ty, digits?))
         }
+        // `MAX(d)` is a DATE, as `d` is: an interval over it is a DATE, not
+        // text. A grouped query types its columns before it runs.
+        Expr::Function(f)
+            if f.name.0.len() == 1
+                && matches!(
+                    f.name.0[0].value.to_ascii_lowercase().as_str(),
+                    "min" | "max"
+                ) =>
+        {
+            match function_arg_exprs(f).ok()?.as_slice() {
+                [arg] if plain_operand(arg) => static_temporal(arg, column),
+                _ => None,
+            }
+        }
+        // `DATE(MAX(dt))`, `LAST_DAY(d)`, `CURDATE()` are DATEs whatever
+        // their argument, `NOW()` a DATETIME and `CURTIME()` a TIME: an
+        // interval over one is that type in a grouped query too, which types
+        // its columns before it runs. `LAST_DAY(MAX(d)) + INTERVAL 1 DAY`
+        // was text.
+        Expr::Function(f) if f.name.0.len() == 1 && fixed_temporal(f).is_some() => {
+            fixed_temporal(f)
+        }
+        // `COALESCE(MAX(d), MIN(d))`: the type its arguments share, a
+        // DATETIME for dates and times mixed. Unknown if one is not typed.
+        Expr::Function(f)
+            if f.name.0.len() == 1
+                && matches!(
+                    f.name.0[0].value.to_ascii_lowercase().as_str(),
+                    "coalesce" | "ifnull" | "greatest" | "least"
+                ) =>
+        {
+            shared_temporal(function_arg_exprs(f).ok()?, column)
+        }
+        Expr::Case {
+            results,
+            else_result,
+            ..
+        } => shared_temporal(results.iter().chain(else_result.as_deref()), column),
         // `TIMESTAMP()` / `ADDTIME()` of values typed by themselves; over
         // other expressions the type is left to the value, for the same
         // reason.
@@ -3170,6 +3383,47 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
         }
         _ => None,
     }
+}
+
+/// The type of a function whose result is a date or time whatever its
+/// arguments: `DATE()`, `LAST_DAY()`, `CURDATE()`, `NOW()`, `CURTIME()`.
+fn fixed_temporal(f: &sqlparser::ast::Function) -> Option<(Temporal, u8)> {
+    // `NOW(3)`'s digits; none for `NOW()`.
+    let digits = || match function_arg_exprs(f).ok()?.as_slice() {
+        [] => Some(0),
+        [Expr::Value(SqlValue::Number(n, _))] => n.parse::<u8>().ok().filter(|n| *n <= 6),
+        _ => None,
+    };
+    Some(match f.name.0[0].value.to_ascii_lowercase().as_str() {
+        "date" | "last_day" | "curdate" | "current_date" | "utc_date" | "from_days"
+        | "makedate" => (Temporal::Date, 0),
+        "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate"
+        | "utc_timestamp" => (Temporal::DateTime, digits()?),
+        "curtime" | "current_time" | "utc_time" => (Temporal::Time, digits()?),
+        _ => return None,
+    })
+}
+
+/// The type `exprs` share as a date or time, skipping `NULL`s: their own
+/// when it is one, a DATETIME with the most digits when it is not. `None`
+/// when one is not known to be a date or time.
+fn shared_temporal<'e>(
+    exprs: impl IntoIterator<Item = &'e Expr>,
+    column: ColumnOf<'_>,
+) -> Option<(Temporal, u8)> {
+    let mut shared: Option<(Temporal, u8)> = None;
+    for e in exprs {
+        if matches!(e, Expr::Value(SqlValue::Null)) {
+            continue;
+        }
+        let (ty, digits) = static_temporal(e, column)?;
+        shared = Some(match shared {
+            None => (ty, digits),
+            Some((t, d)) if t == ty => (t, d.max(digits)),
+            Some((_, d)) => (Temporal::DateTime, d.max(digits)),
+        });
+    }
+    shared
 }
 
 /// A literal, a column or a cast of one: an operand whose type is known
@@ -4535,16 +4789,87 @@ fn interval_step(
     row: &[Value],
 ) -> Result<Option<crate::interval::Step>> {
     use crate::interval::Compound;
-    let value = eval_row(&iv.value, schema, row)?;
     if let Some(unit) = iv.leading_field.as_ref().and_then(Compound::of_field) {
-        return unit.step(&value);
+        // A compound unit reads its value as text: `0x313a32 MINUTE_SECOND`
+        // is `'1:2'`.
+        return unit.step(&eval_row(&iv.value, schema, row)?);
     }
     let unit = iv
         .leading_field
         .as_ref()
         .map(|u| u.to_string())
         .unwrap_or_else(|| "DAY".into());
-    crate::interval::single_step(&unit, &value)
+    crate::interval::single_step(&unit, &interval_amount(&iv.value, schema, row)?)
+}
+
+/// The amount `expr` of a single-unit interval, of `ADDDATE(d, n)` or of
+/// `TIMESTAMPADD(unit, n, d)`, as MySQL reads it. A hex literal (`0x10`,
+/// `X'10'`) is the number its bytes make, as `Item_hex_string::val_int`
+/// reads it: the last eight bytes when there are more, with warning 1292.
+/// It was its bytes, read as text, so `INTERVAL 0x10 DAY` moved nothing.
+/// `-0x10` is that number negated. Anything else is evaluated.
+fn interval_amount(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
+    match expr {
+        Expr::Nested(e) => interval_amount(e, schema, row),
+        Expr::Value(SqlValue::HexStringLiteral(hex)) => match hex_literal_number(hex)? {
+            Some(n) => Ok(Value::UInt(n)),
+            None => eval_row(expr, schema, row),
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr: inner,
+        } if is_hex_literal(inner) => match interval_amount(inner, schema, row)? {
+            Value::UInt(n) if i64::try_from(n).is_ok() => Ok(Value::Int(-(n as i64))),
+            _ => eval_row(expr, schema, row),
+        },
+        _ => eval_row(expr, schema, row),
+    }
+}
+
+/// Whether `expr` is a hex literal, in parentheses or not.
+fn is_hex_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => is_hex_literal(e),
+        e => matches!(e, Expr::Value(SqlValue::HexStringLiteral(_))),
+    }
+}
+
+/// The unsigned number of a hex literal's digits `hex` (an odd count has a
+/// leading zero). Leading zero bytes count for nothing; more than eight
+/// bytes after them are no number, 0 with warning 1292, as in MySQL:
+/// `INTERVAL 0x010000000000000010 DAY` moves nothing. `None` for a digit
+/// that is not hex.
+fn hex_literal_number(hex: &str) -> Result<Option<u64>> {
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(None);
+    }
+    let padded = if hex.len() % 2 == 1 {
+        format!("0{hex}")
+    } else {
+        hex.to_owned()
+    };
+    let mut significant = padded.as_str();
+    while let Some(rest) = significant.strip_prefix("00") {
+        significant = rest;
+    }
+    if significant.len() > 16 {
+        crate::diag::warn_or_fail(1292, || {
+            format!(
+                "Truncated incorrect BINARY value: 'x'{}''",
+                padded.to_ascii_lowercase()
+            )
+        })?;
+        return Ok(Some(0));
+    }
+    Ok(u64::from_str_radix(
+        if significant.is_empty() {
+            "0"
+        } else {
+            significant
+        },
+        16,
+    )
+    .ok())
 }
 
 /// The start of today in microseconds: the date a TIME is on when MySQL
@@ -4983,6 +5308,8 @@ fn eval_comparison(
     };
     let l = member_number(left, l, &r, schema);
     let r = member_number(right, r, &l, schema);
+    let l = interval_text_against_text(left, l, &r, schema);
+    let r = interval_text_against_text(right, r, &l, schema);
     // COALESCE, IFNULL, GREATEST and LEAST give a string MySQL reads as a
     // number without a warning.
     let l = quiet_number(left, l, &r);
@@ -5097,9 +5424,77 @@ pub(crate) fn is_temporal_column(e: &Expr, schema: &Schema) -> bool {
     })
 }
 
-/// Whether `e` is an ENUM or SET column.
+/// Whether `e` is an interval MySQL types as text (see [`is_interval_text`])
+/// over rows of `schema`.
+pub(crate) fn is_interval_text_in(e: &Expr, schema: &Schema) -> bool {
+    is_interval_text(e, &|arg| column_of(arg, schema).cloned())
+}
+
+/// The value `v` of `e`, an interval MySQL types as text (see
+/// [`is_interval_text`]), where it meets text (`other`): its text, which
+/// MySQL compares as text. `'2024-02-01 00:00:00' + INTERVAL 0 DAY` is not
+/// `'2024-02-01'`, and a date compared the two equal.
+fn interval_text_against_text(e: &Expr, v: Value, other: &Value, schema: &Schema) -> Value {
+    if !matches!(other, Value::Text(_))
+        || !matches!(v, Value::Date(_) | Value::DateTime(_))
+        || !is_interval_text_in(e, schema)
+    {
+        return v;
+    }
+    match v.to_wire_string() {
+        Some(text) => Value::Text(text),
+        None => v,
+    }
+}
+
+/// Whether the ORDER BY key `e` sorts by an interval's text: an interval
+/// MySQL types as text, or a column of one. MySQL sorts it as its text:
+/// `'2024-02-01 00:00:00' + INTERVAL 0 DAY` after `'2024-2-1' + INTERVAL 0
+/// DAY`, which is `2024-02-01`. As dates the two tied. Decided once per key,
+/// before the rows: a name lookup per row slowed every sort on a date.
+pub(crate) fn is_interval_text_key(e: &Expr, schema: &Schema) -> bool {
+    is_interval_text_in(e, schema)
+        || (is_column_ref(e)
+            && column_of(e, schema).is_some_and(|c| {
+                c.ty == elyra_core::ColumnType::Text && c.result_metadata.interval_text.is_some()
+            }))
+}
+
+/// [`is_interval_text_key`] for each of `order`'s keys, or `None` when none
+/// is, so a sort over ordinary keys does no more per row.
+pub(crate) fn interval_text_keys<'a>(
+    order: impl IntoIterator<Item = &'a Expr>,
+    schema: &Schema,
+) -> Option<Vec<bool>> {
+    let keys: Vec<bool> = order
+        .into_iter()
+        .map(|e| is_interval_text_key(e, schema))
+        .collect();
+    keys.contains(&true).then_some(keys)
+}
+
+/// The `at`th sort key `v`, as its text when [`interval_text_keys`] marked it.
+#[inline]
+pub(crate) fn text_key(text: Option<&[bool]>, at: usize, v: Value) -> Value {
+    match text {
+        Some(text) if text[at] && matches!(v, Value::Date(_) | Value::DateTime(_)) => {
+            match v.to_wire_string() {
+                Some(wire) => Value::Text(wire),
+                None => v,
+            }
+        }
+        _ => v,
+    }
+}
+
+/// Whether `e` is an ENUM or SET column, or one of an interval's text that
+/// is still the interval (see [`member_number`]).
 pub(crate) fn is_member_column(e: &Expr, schema: &Schema) -> bool {
-    is_column_ref(e) && column_of(e, schema).is_some_and(|c| c.result_metadata.members.is_some())
+    is_column_ref(e)
+        && column_of(e, schema).is_some_and(|c| {
+            c.result_metadata.members.is_some()
+                || c.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
+        })
 }
 
 fn is_number(v: &Value) -> bool {
@@ -5111,7 +5506,8 @@ fn is_number(v: &Value) -> bool {
 
 /// An ENUM or SET column's value (`v`, of `e`) where it meets a number
 /// (`other`): the number MySQL computes with -- an ENUM's position, a SET's
-/// bits -- not its text read as one. `WHERE e = 1` is the first member.
+/// bits -- not its text read as one. `WHERE e = 1` is the first member. An
+/// interval's text that is still the interval is its date or datetime.
 fn member_number(e: &Expr, v: Value, other: &Value, schema: &Schema) -> Value {
     let Value::Text(text) = &v else {
         return v;
@@ -5119,8 +5515,22 @@ fn member_number(e: &Expr, v: Value, other: &Value, schema: &Schema) -> Value {
     if !is_number(other) || !is_column_ref(e) {
         return v;
     }
-    match column_of(e, schema)
-        .and_then(|c| c.result_metadata.members)
+    let Some(column) = column_of(e, schema) else {
+        return v;
+    };
+    // A derived table's or a view's interval over text, which MySQL merges
+    // into the query: its value is still the date, and `x + 0` is
+    // `20240201`, as `(v + INTERVAL 1 DAY) + 0` is.
+    if column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item) {
+        let date = (text.len() == 10)
+            .then(|| elyra_core::datetime::parse_date(text).map(Value::Date))
+            .flatten()
+            .or_else(|| elyra_core::datetime::parse_datetime(text).map(Value::DateTime));
+        return date.unwrap_or(v);
+    }
+    match column
+        .result_metadata
+        .members
         .and_then(|members| members.number(text))
     {
         Some(n) => Value::UInt(n),

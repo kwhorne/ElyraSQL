@@ -192,6 +192,9 @@ struct Prepared {
     /// The statement parsed once at prepare time, when the engine can take it
     /// (see `Engine::prepare_plan`); `None` runs every execution as text.
     plan: Option<elyra_engine::PreparedPlan>,
+    /// Its `ONLY_FULL_GROUP_BY` check, made when it was prepared (see
+    /// `Engine::prepare_group_check`).
+    group_by: Option<elyra_engine::sqlprepare::PreparedGroupBy>,
     /// Holds this statement's slot in the global budget; released on drop.
     _permit: StmtPermit,
 }
@@ -216,6 +219,12 @@ pub struct ElyraShim {
     conn_id: u32,
     /// Authenticated user name (for per-table grant checks).
     user: std::sync::Mutex<String>,
+    /// Whether an authentication set the account (`on_auth_success`). A
+    /// session without one would run as no account -- as the server itself,
+    /// which reads everything -- so `post_auth_check` refuses it.
+    logged_in: std::sync::atomic::AtomicBool,
+    /// Why the last authentication was refused, when not MySQL's 1045.
+    refusal: std::sync::Mutex<Option<(ErrorKind, String)>>,
     /// True when this connection took the administrator-reserved slot above
     /// `max_connections`; only an `Admin` account may use it.
     on_reserved_slot: bool,
@@ -241,19 +250,73 @@ fn configured_auth_plugin() -> &'static str {
 impl ElyraShim {
     /// Record privilege + username on a successful authentication (shared by the
     /// native-password and caching_sha2 paths).
-    fn on_auth_success(&self, username: &[u8]) {
-        *self.privilege.lock().unwrap() = self.auth.privilege(username);
-        let name = String::from_utf8_lossy(username).into_owned();
-        *self.user.lock().unwrap() = name.clone();
+    ///
+    /// `account` is the account the login matched (its id, as
+    /// `elyra_core::users::account_id` builds it, and its own tier): the one
+    /// statements run as, and `CURRENT_USER()`'s.
+    /// What a verification found: the account the session runs as, or why
+    /// the login is refused (MySQL's 3118 for a locked account, kept for
+    /// `login_refusal`). Only a verified account is ever set.
+    async fn on_verified(
+        &self,
+        username: &[u8],
+        account: Result<auth::Verified, auth::Refusal>,
+    ) -> bool {
+        match account {
+            Ok(account) => {
+                self.on_auth_success(account);
+                self.session.activate_login_roles().await;
+                true
+            }
+            Err(refusal) => {
+                *self.refusal.lock().unwrap() = (refusal == auth::Refusal::Locked).then(|| {
+                    (
+                        ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED,
+                        format!(
+                            "Access denied for user '{}'@'{}'. Account is locked.",
+                            String::from_utf8_lossy(username),
+                            self.client_host().shown()
+                        ),
+                    )
+                });
+                false
+            }
+        }
+    }
+
+    fn on_auth_success(&self, account: auth::Verified) {
+        let (id, privilege, instance) = account;
+        *self.privilege.lock().unwrap() = privilege;
+        *self.user.lock().unwrap() = id.clone();
+        // An account stored nowhere: one configured at startup (every login
+        // by its name uses it), or any login while the server has no
+        // accounts. Asked after the verification: a server that gained its
+        // first account in between makes this a stored login, which holds
+        // nothing -- the safe side.
+        let configured = self.auth.is_startup_account(&id) || self.auth.is_open();
         self.session.set_identity(elyra_engine::Identity {
-            user: name.clone(),
-            host: self
+            user: id.clone(),
+            host: self.client_host().shown(),
+            connection_id: u64::from(self.conn_id),
+            configured,
+            // The stored account instance the login verified: a session holds
+            // nothing of an account created again under its id.
+            instance: (!configured).then_some(instance),
+        });
+        self.procs.set_user(self.conn_id, id);
+        self.logged_in
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The client as login matching sees it: its address, `localhost` for a
+    /// loopback one (`elyra_core::users::ClientHost`).
+    fn client_host(&self) -> elyra_core::users::ClientHost {
+        elyra_core::users::ClientHost::parse(
+            &self
                 .procs
                 .host(self.conn_id)
                 .unwrap_or_else(|| "localhost".into()),
-            connection_id: u64::from(self.conn_id),
-        });
-        self.procs.set_user(self.conn_id, name);
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -281,6 +344,8 @@ impl ElyraShim {
             procs,
             conn_id,
             user: std::sync::Mutex::new(String::new()),
+            logged_in: std::sync::atomic::AtomicBool::new(false),
+            refusal: std::sync::Mutex::new(None),
             on_reserved_slot,
             read_only,
             audit,
@@ -598,7 +663,18 @@ fn fraction_width(column: &elyra_core::ColumnDef) -> u32 {
     }
 }
 
+/// An interval's result as text, still the interval (see
+/// [`elyra_core::IntervalText::Item`]), which MySQL sends as a `STRING` with
+/// 31 decimals (`NOT_FIXED_DEC`).
+fn is_interval_text(column: &elyra_core::ColumnDef) -> bool {
+    column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
+        && matches!(column.ty, elyra_core::ColumnType::Text)
+}
+
 fn column_decimals(column: &elyra_core::ColumnDef) -> u8 {
+    if is_interval_text(column) {
+        return 31;
+    }
     match &column.ty {
         elyra_core::ColumnType::Float => 31,
         elyra_core::ColumnType::Decimal(_, scale) => *scale,
@@ -619,6 +695,8 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
             ColumnType::MYSQL_TYPE_YEAR
         } else if let Some(declared) = declared_int(column) {
             declared_int_type(declared)
+        } else if is_interval_text(column) {
+            ColumnType::MYSQL_TYPE_STRING
         } else {
             column_type(&column.ty)
         },
@@ -666,12 +744,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         salt: &[u8],
         auth_data: &[u8],
     ) -> bool {
-        let ok = self.auth.verify(username, salt, auth_data);
-        if ok {
-            self.on_auth_success(username);
-            self.session.activate_login_roles().await;
-        }
-        ok
+        let account = self
+            .auth
+            .verify(username, &self.client_host(), salt, auth_data);
+        self.on_verified(username, account).await
     }
 
     /// Enforce the administrator-reserved connection slot.
@@ -682,7 +758,24 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     /// sessions on a saturated server. Anyone else is told the truth (1040, too many
     /// connections) rather than an authentication error, which would be misleading
     /// since their credentials were fine.
-    async fn post_auth_check(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+    async fn post_auth_check(&self, username: &[u8]) -> Option<(ErrorKind, String)> {
+        // Defence in depth: whatever the protocol layer concluded, a session
+        // is only ever built for the account an authentication set -- never
+        // for no account, which would read everything.
+        if !self.logged_in.load(std::sync::atomic::Ordering::SeqCst) {
+            warn!(
+                user = %String::from_utf8_lossy(username),
+                "login accepted without an account; refused"
+            );
+            return Some((
+                ErrorKind::ER_ACCESS_DENIED_ERROR,
+                format!(
+                    "Access denied for user '{}'@'{}' (using password: YES)",
+                    String::from_utf8_lossy(username),
+                    self.client_host().shown()
+                ),
+            ));
+        }
         if !self.on_reserved_slot {
             return None;
         }
@@ -700,7 +793,11 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     }
 
     async fn caching_sha2_requires_password(&self, username: &[u8]) -> bool {
-        self.auth.requires_password(username)
+        self.auth.requires_password(username, &self.client_host())
+    }
+
+    fn login_host(&self) -> Option<String> {
+        Some(self.client_host().shown())
     }
 
     fn caching_sha2_open(&self) -> bool {
@@ -708,12 +805,14 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     }
 
     async fn caching_sha2_verify(&self, username: &[u8], password: &[u8]) -> bool {
-        let ok = self.auth.verify_cleartext(username, password);
-        if ok {
-            self.on_auth_success(username);
-            self.session.activate_login_roles().await;
-        }
-        ok
+        let account = self
+            .auth
+            .verify_cleartext(username, &self.client_host(), password);
+        self.on_verified(username, account).await
+    }
+
+    async fn login_refusal(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+        self.refusal.lock().unwrap().clone()
     }
 
     fn caching_sha2_public_key(&self) -> Vec<u8> {
@@ -769,13 +868,28 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 )
                 .await;
         };
+        let numbered = prepared::number_placeholders(query);
+        let plan = self
+            .engine
+            .prepare_plan(&numbered, param_count, &self.session);
+        // `ONLY_FULL_GROUP_BY` refuses the statement here, as MySQL's prepare
+        // does (1055, 1140, 3065), not at its first execution.
+        let privilege = self.privilege();
+        let user = self.user();
+        let group_by = match self
+            .engine
+            .prepare_group_check(&numbered, plan.as_ref(), privilege, &user, &self.session)
+            .await
+        {
+            Ok(group_by) => group_by,
+            Err(e) => {
+                return info
+                    .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                    .await
+            }
+        };
         let id = self.next_id;
         self.next_id += 1;
-        let plan = self.engine.prepare_plan(
-            &prepared::number_placeholders(query),
-            param_count,
-            &self.session,
-        );
         self.stmts.insert(
             id,
             Prepared {
@@ -783,6 +897,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 params: param_count,
                 limits: elyra_engine::sqllex::limit_placeholders(query),
                 plan,
+                group_by,
                 _permit: permit,
             },
         );
@@ -939,6 +1054,16 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // its tree -- or, when it has no plan or this execution can't use it,
         // the text with them substituted, as every execution used to run.
         let res = with_query_timeout(async {
+            // Prepared again when what it reads changed, as in MySQL: then
+            // checked under the sql_mode of now; else not checked again.
+            let _checked = match &stmt.group_by {
+                Some(group_by) => {
+                    self.engine
+                        .prepared_group_check(group_by, privilege, &user, &self.session)
+                        .await?
+                }
+                None => None,
+            };
             if !out_parameters.is_empty() {
                 // The variables stand as they are written: a mark would hide
                 // them from the CALL.
@@ -1044,6 +1169,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         self.stmts.clear();
         let old = std::mem::replace(&mut self.session, self.engine.session());
         if change_user {
+            self.logged_in
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             *self.privilege.lock().unwrap() = elyra_core::Privilege::Read;
             self.user.lock().unwrap().clear();
         } else {
@@ -1954,6 +2081,43 @@ pub async fn serve(config: ServerConfig, engine: Engine) -> std::io::Result<()> 
 
 /// [`serve`] on a listener the caller has bound already -- a test that binds
 /// port 0 learns its port without the race of picking a free one first.
+/// Accounts stored by an earlier version whose name has `::` in it or ends
+/// in `:` (no longer created): their grants are stored under keys another
+/// account's can read as its own. Logged, so an operator renames them.
+async fn warn_ambiguous_account_names(engine: &Engine, auth: &auth::Auth) {
+    for name in engine.ambiguous_account_names().await.unwrap_or_default() {
+        warn!(
+            account = %name,
+            "account name has '::' in it or ends in ':': its grants can be read as another \
+             account's; drop it and create it under another name"
+        );
+    }
+    for name in shadowed_account_names(engine, auth).await {
+        warn!(
+            account = %name,
+            "a stored user or role has the name of an account configured at startup, which \
+             every login by that name uses: a user by that name is never logged in to, and a \
+             role by it is granted to the startup account; drop it, or configure the startup \
+             account under another name"
+        );
+    }
+}
+
+/// The names of stored accounts that an account configured at startup
+/// shadows: every login by the name uses the startup one.
+async fn shadowed_account_names(engine: &Engine, auth: &auth::Auth) -> Vec<String> {
+    let mut names: Vec<String> = engine
+        .stored_account_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| auth.is_startup_account(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub async fn serve_on(
     listener: TcpListener,
     config: ServerConfig,
@@ -1971,6 +2135,19 @@ pub async fn serve_on(
     // materialized view there.
     let engine = Arc::new(engine.with_node_read_only(config.read_only.clone()));
     let auth = config.auth;
+    // The accounts configured at startup, which are stored nowhere: a view
+    // they define reads everything, and only they (or, on a server without
+    // accounts, anyone) are definers that need no stored account.
+    {
+        let auth = auth.clone();
+        let open = auth.clone();
+        engine.set_startup_accounts(elyra_engine::StartupAccounts {
+            root_is_admin: !auth.has_startup_accounts(),
+            configured: Arc::new(move |name: &str| auth.is_startup_account(name)),
+            open: Arc::new(move || open.is_open()),
+        });
+    }
+    warn_ambiguous_account_names(&engine, &auth).await;
     let tls = config.tls;
     let metrics = Arc::new(Metrics::new(config.slow_query_ms));
     let procs = Arc::new(ProcRegistry::new());
@@ -2238,6 +2415,7 @@ mod guard_tests {
                     params: 0,
                     limits: Vec::new(),
                     plan: None,
+                    group_by: None,
                     _permit: StmtPermit::acquire().expect("slot available"),
                 },
             );
@@ -2366,5 +2544,121 @@ mod guard_tests {
         drop(held);
         assert_eq!(ConnPermit::live(), before);
         assert!(ConnPermit::acquire().is_some_and(|p| !p.reserved));
+    }
+}
+
+#[cfg(test)]
+mod login_gate_tests {
+    //! A session is only ever built for the account an authentication set.
+    //! No MySQL value is involved: this pins ElyraSQL's own defence.
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn shim(auth: Auth) -> ElyraShim {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let auth = Arc::new(auth.with_db(db.clone()));
+        ElyraShim::new(
+            Engine::new(db),
+            auth,
+            Arc::new(Metrics::new(0)),
+            Arc::new(ProcRegistry::new()),
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+        )
+    }
+
+    /// Without an authentication that set an account, the session is
+    /// refused (1045): it would have run as no account, reading everything.
+    #[tokio::test]
+    async fn a_session_without_an_account_is_refused() {
+        let shim = shim(Auth::single("root", "rootpw"));
+        let refused = <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root").await;
+        assert!(
+            matches!(refused, Some((ErrorKind::ER_ACCESS_DENIED_ERROR, _))),
+            "{refused:?}"
+        );
+        // A failed verification sets none either.
+        assert!(
+            !<ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"x")
+                .await
+        );
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_some()
+        );
+        // One that succeeds does.
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"rootpw")
+                .await
+        );
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_none()
+        );
+    }
+
+    /// A change of user starts with no account until its authentication
+    /// sets one.
+    #[tokio::test]
+    async fn a_change_of_user_clears_the_account() {
+        let mut shim = shim(Auth::single("root", "rootpw"));
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"rootpw")
+                .await
+        );
+        <ElyraShim as AsyncMysqlShim<Vec<u8>>>::on_reset(&mut shim, true).await;
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod startup_account_tests {
+    //! The accounts configured at startup beside the stored ones. ElyraSQL's
+    //! own rules: MySQL has no accounts configured at startup.
+    use super::*;
+
+    /// A stored account by the name of one configured at startup is listed
+    /// for the warning at start: every login by that name uses the startup
+    /// account, so the stored one's grants and lock never apply.
+    #[tokio::test]
+    async fn a_stored_account_shadowed_by_a_startup_one_is_found() {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let engine = Engine::new(db.clone());
+        let sess = engine.session();
+        for sql in [
+            "CREATE USER 'boot'@'localhost' IDENTIFIED BY 'pw_boot1'",
+            "CREATE USER 'boot'@'%' IDENTIFIED BY 'pw_boot1'",
+            "CREATE USER other IDENTIFIED BY 'pw_other1'",
+        ] {
+            engine
+                .execute(sql, elyra_core::Privilege::Admin, &sess)
+                .await
+                .unwrap();
+        }
+        let auth = Auth::single("boot", "bootpw").with_db(db);
+        assert_eq!(shadowed_account_names(&engine, &auth).await, ["boot"]);
+    }
+
+    /// A stored role by a startup account's name is listed too: it is
+    /// granted to every login by that name.
+    #[tokio::test]
+    async fn a_role_shadowed_by_a_startup_account_is_found() {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let engine = Engine::new(db.clone());
+        let sess = engine.session();
+        engine
+            .execute("CREATE ROLE rboot", elyra_core::Privilege::Admin, &sess)
+            .await
+            .unwrap();
+        let auth = Auth::single("rboot", "bootpw").with_db(db);
+        assert_eq!(shadowed_account_names(&engine, &auth).await, ["rboot"]);
     }
 }

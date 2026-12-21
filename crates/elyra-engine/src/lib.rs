@@ -7,6 +7,12 @@
 //! under high traffic.
 
 #[cfg(test)]
+mod account_clause_tests;
+#[cfg(test)]
+mod account_host_tests;
+#[cfg(test)]
+mod account_session_tests;
+#[cfg(test)]
 mod account_statement_tests;
 mod aggregate;
 mod aggspill;
@@ -25,6 +31,8 @@ mod eval;
 mod exec;
 mod ft;
 mod fullgroup;
+#[cfg(test)]
+mod group_alias_tests;
 #[cfg(test)]
 mod group_subquery_tests;
 mod idalloc;
@@ -51,6 +59,8 @@ pub mod params;
 mod pasted_mark_tests;
 mod plancache;
 mod predicate;
+#[cfg(test)]
+mod prepared_full_group_by_tests;
 #[cfg(test)]
 mod privilege_error_tests;
 mod proc;
@@ -88,7 +98,7 @@ mod viewtype;
 mod vindex;
 mod zonemap;
 
-pub use session::{client_table_names, Isolation, Session};
+pub use session::{client_table_names, Isolation, PreparedGroupCheck, Session};
 pub use sort::cleanup_stale_tempfiles;
 
 use crate::dialect::MySqlDialect;
@@ -195,6 +205,40 @@ pub struct Engine {
     node_read_only: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// The global system variables `SET GLOBAL` changes.
     globals: std::sync::Arc<session::GlobalVars>,
+    /// Which names are accounts configured at startup (see
+    /// [`Engine::set_startup_accounts`]).
+    startup_accounts: std::sync::Arc<std::sync::RwLock<StartupAccounts>>,
+}
+
+/// The accounts a server has that are stored nowhere: those configured at
+/// startup, and, while it has no accounts at all, whoever logs in.
+#[derive(Clone)]
+pub struct StartupAccounts {
+    /// Whether a name is an account configured at startup (`--user`,
+    /// `--auth`). It matches every host, and every login by that name uses
+    /// it.
+    pub configured: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether the server has no accounts at all now: every login is its
+    /// administrator, by any name.
+    pub open: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether `root`, when no stored account matches it, is the server's
+    /// own administrator as a definer: on a server started with no account
+    /// configured, the one procedures and triggers run as
+    /// (`crate::sessfn::DEFINER`) and its first views were created by. Not
+    /// on a server with accounts configured, where `root` is a name like
+    /// any other.
+    pub root_is_admin: bool,
+}
+
+impl Default for StartupAccounts {
+    /// An embedded engine's: `root` (`CURRENT_USER()` is `root@%`).
+    fn default() -> Self {
+        Self {
+            configured: std::sync::Arc::new(|name: &str| name == "root"),
+            open: std::sync::Arc::new(|| false),
+            root_is_admin: true,
+        }
+    }
 }
 
 /// One queue per table for autocommit statements re-run after losing a write
@@ -214,7 +258,137 @@ impl Engine {
             plans: std::sync::Arc::new(plancache::PlanCache::new()),
             node_read_only: None,
             globals: std::sync::Arc::default(),
+            startup_accounts: std::sync::Arc::new(std::sync::RwLock::new(
+                StartupAccounts::default(),
+            )),
         }
+    }
+
+    /// Tell the engine which accounts are stored nowhere -- the server's
+    /// `--user` and `--auth` accounts, or any name while it has no accounts
+    /// at all. Such an account holds the tier it was configured with and
+    /// reads everything: a view whose definer it is runs with no checks. A
+    /// view whose definer matches no account and is none of these is
+    /// refused (1449), as in MySQL; a session whose account is none of
+    /// these and no longer stored holds nothing. Until this is called,
+    /// `root` is the one such account: an embedded session's
+    /// (`CURRENT_USER()` is `root@%`).
+    pub fn set_startup_accounts(&self, accounts: StartupAccounts) {
+        *self
+            .startup_accounts
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = accounts;
+    }
+
+    /// The stored accounts whose name has `::` in it or ends in `:` --
+    /// created by an earlier version, and no longer: their grants' keys can
+    /// be read as another account's (`'k::b'`'s grant on `secret` as
+    /// `'k'`'s on `b::secret`).
+    pub async fn ambiguous_account_names(&self) -> elyra_core::Result<Vec<String>> {
+        Ok(self
+            .stored_account_names()
+            .await?
+            .into_iter()
+            .filter(|name| name.contains("::") || name.ends_with(':'))
+            .collect())
+    }
+
+    /// The name of every stored account (users and roles), once per
+    /// account: a name stored at two hosts is listed twice.
+    pub async fn stored_account_names(&self) -> elyra_core::Result<Vec<String>> {
+        let sess = self.session();
+        let prefix = elyra_core::users::USER_PREFIX.to_vec();
+        let mut names = Vec::new();
+        let mut after = None;
+        loop {
+            let batch = sess.scan_batch(prefix.clone(), after, 512).await?;
+            for (key, _) in &batch {
+                let id = String::from_utf8_lossy(&key[prefix.len()..]).to_string();
+                names.push(elyra_core::users::id_name(&id).to_string());
+            }
+            if batch.len() < 512 {
+                break;
+            }
+            after = batch.last().map(|(k, _)| k.clone());
+        }
+        Ok(names)
+    }
+
+    fn startup_accounts(&self) -> StartupAccounts {
+        self.startup_accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether `name` is an account stored nowhere: configured at startup,
+    /// or anyone while the server has no accounts.
+    fn is_startup_account(&self, name: &str) -> bool {
+        let accounts = self.startup_accounts();
+        (accounts.configured)(name) || (accounts.open)()
+    }
+
+    /// Whether `user`, as `sess` runs statements, is an account the server
+    /// vouches for without a stored record: one stored nowhere
+    /// ([`Engine::is_startup_account`]), the one the session logged in as
+    /// while the server had no accounts ([`Identity::configured`]), or any
+    /// account an embedded session -- one no server logged in -- is told
+    /// to run as. It keeps the tier the connection was given.
+    fn configured_account(&self, user: &str, sess: &Session) -> bool {
+        if self.is_startup_account(user) || !sess.logged_in() {
+            return true;
+        }
+        let identity = sess.identity();
+        identity.configured && identity.user == user
+    }
+
+    /// Whether `user` reads every table by being a configured account that
+    /// is stored nowhere ([`Engine::configured_account`]), as such an
+    /// account always has. A stored one has its grants.
+    async fn reads_every_table(&self, user: &str, sess: &Session) -> Result<bool> {
+        Ok(self.configured_account(user, sess) && !users::is_stored_account(sess, user).await?)
+    }
+
+    /// The tier a connection's `privilege` is worth for its next statement:
+    /// as given, unless the connection's account is a stored one that is
+    /// stored no more -- dropped while the session was open, or dropped and
+    /// created again, which is another account ([`Identity::instance`]).
+    /// Such a session holds nothing past `Read`, and no grant (they went with
+    /// the account, and the new one's are not its), so it reads no table
+    /// either: an account without privileges. MySQL keeps a dropped
+    /// account's global privileges in its open sessions until they end, and
+    /// gives a session the privileges of an account created again under its
+    /// name; ElyraSQL does neither. The tier the connection was given at
+    /// login -- its global grants then -- used to stay, and with no record
+    /// the account read every table.
+    ///
+    /// One lookup in the schema cache per statement (the account's
+    /// instance), as the account's record was looked up before.
+    async fn login_privilege(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        if user.is_empty() || self.configured_account(user, sess) {
+            return Ok(privilege);
+        }
+        let current = match sess.login_instance(user) {
+            // A login bound to the instance it logged in to.
+            Some(instance) => {
+                !sess.account_gone(user)
+                    && users::stored_instance(sess, user).await? == Some(instance)
+            }
+            None => users::is_stored_account(sess, user).await?,
+        };
+        if current {
+            return Ok(privilege);
+        }
+        if sess.login_instance(user).is_some() {
+            // Every privilege read by its id answers as for no account now.
+            sess.set_account_gone();
+        }
+        Ok(Privilege::Read)
     }
 
     /// Tell the engine when its node serves reads only: the flag a server
@@ -254,6 +428,7 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Privilege> {
+        let privilege = self.login_privilege(privilege, user, sess).await?;
         if privilege >= Privilege::Admin || user.is_empty() {
             return Ok(privilege);
         }
@@ -475,7 +650,7 @@ impl Engine {
                 }
             }
             match stmt {
-                ProcStmt::Declare { name, default } => {
+                ProcStmt::Declare { name, default, ty } => {
                     // A local variable is stored as a column is: in strict
                     // mode, what would be a warning is an error (1441, 1365).
                     let _strict = diag::strict_write(sess.strict_sql_mode());
@@ -483,7 +658,17 @@ impl Engine {
                         Some(e) => exec::eval_scalar_as(sess, &subst_proc(e, env, sess))?,
                         None => Value::Null,
                     };
-                    env.insert(name.to_ascii_lowercase(), v);
+                    let key = name.to_ascii_lowercase();
+                    match ty {
+                        Some(ty) => {
+                            ctx.var_types.insert(key.clone(), ty.clone());
+                        }
+                        None => {
+                            ctx.var_types.remove(&key);
+                        }
+                    }
+                    let v = typed_variable(ctx, &key, v, sess)?;
+                    env.insert(key, v);
                 }
                 ProcStmt::Set { name, expr } if sets_session_sql_mode(name, env) => {
                     // The session's sql_mode, which the CALL puts back when it
@@ -503,7 +688,9 @@ impl Engine {
                     match name.strip_prefix('@') {
                         Some(uvar) if !uvar.starts_with('@') => sess.set_user_var(uvar, v),
                         _ => {
-                            env.insert(name.to_ascii_lowercase(), v);
+                            let key = name.to_ascii_lowercase();
+                            let v = typed_variable(ctx, &key, v, sess)?;
+                            env.insert(key, v);
                         }
                     }
                 }
@@ -651,7 +838,9 @@ impl Engine {
                                 }
                             }
                         }
-                        let query = exec::substitute_vars_pasted(&query, env);
+                        let query = exec::substitute_vars_pasted(&query, env, |name| {
+                            ctx.var_types.get(name).map(|(_, digits)| *digits)
+                        });
                         let (row, more) = self
                             .select_into_row(&query, targets.len(), privilege, user, sess)
                             .await?;
@@ -660,7 +849,9 @@ impl Engine {
                             match target {
                                 IntoTarget::User(name) => sess.set_user_var(name, value),
                                 IntoTarget::Local(name) => {
-                                    env.insert(name.to_ascii_lowercase(), value);
+                                    let key = name.to_ascii_lowercase();
+                                    let value = typed_variable(ctx, &key, value, sess)?;
+                                    env.insert(key, value);
                                 }
                             }
                         }
@@ -724,7 +915,9 @@ impl Engine {
                     return Err(Error::Unsupported("CASE statement".into()));
                 }
                 ProcStmt::Sql(s) => {
-                    let sql = exec::substitute_vars_pasted(s, env);
+                    let sql = exec::substitute_vars_pasted(s, env, |name| {
+                        ctx.var_types.get(name).map(|(_, digits)| *digits)
+                    });
                     match Box::pin(self.execute_as(&sql, privilege, user, sess)).await {
                         Ok(results) => {
                             for result in results {
@@ -820,7 +1013,11 @@ impl Engine {
                 Some(outer) => env.insert(v.name.clone(), outer.clone()),
                 None => env.remove(&v.name),
             };
-            inner_values.push(inner);
+            let inner_type = match &v.hidden_type {
+                Some(outer) => ctx.var_types.insert(v.name.clone(), outer.clone()),
+                None => ctx.var_types.remove(&v.name),
+            };
+            inner_values.push((inner, inner_type));
         }
         let ran = Box::pin(self.run_proc(
             std::slice::from_ref(&action),
@@ -838,9 +1035,14 @@ impl Engine {
             .zip(inner_values.into_iter().rev())
         {
             v.hidden = env.get(&v.name).cloned();
+            let (inner, inner_type) = inner;
             match inner {
                 Some(value) => env.insert(v.name.clone(), value),
                 None => env.remove(&v.name),
+            };
+            match inner_type {
+                Some(ty) => ctx.var_types.insert(v.name.clone(), ty),
+                None => ctx.var_types.remove(&v.name),
             };
         }
         ctx.depth = running_depth;
@@ -879,10 +1081,12 @@ impl Engine {
                 ProcStmt::Declare { name, .. } => {
                     let key = name.to_ascii_lowercase();
                     let hidden = env.get(&key).cloned();
+                    let hidden_type = ctx.var_types.get(&key).cloned();
                     ctx.shadowed.push(proc::Shadowed {
                         depth: ctx.depth + 1,
                         name: key,
                         hidden,
+                        hidden_type,
                     });
                 }
                 ProcStmt::DeclareCondition { name, .. } => {
@@ -905,6 +1109,10 @@ impl Engine {
         ctx.depth -= 1;
         ctx.handlers.truncate(handlers);
         for v in ctx.shadowed.drain(shadowed..).rev() {
+            match v.hidden_type {
+                Some(ty) => ctx.var_types.insert(v.name.clone(), ty),
+                None => ctx.var_types.remove(&v.name),
+            };
             match v.hidden {
                 Some(value) => env.insert(v.name, value),
                 None => env.remove(&v.name),
@@ -961,7 +1169,9 @@ impl Engine {
                         "Cursor is already open".into(),
                     ));
                 }
-                let sql = exec::substitute_vars_pasted(&query, env);
+                let sql = exec::substitute_vars_pasted(&query, env, |name| {
+                    ctx.var_types.get(name).map(|(_, digits)| *digits)
+                });
                 let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
                 ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
             }
@@ -992,7 +1202,9 @@ impl Engine {
                 }
                 cur.pos += 1;
                 for (v, val) in vars.iter().zip(row) {
-                    env.insert(v.to_ascii_lowercase(), val);
+                    let key = v.to_ascii_lowercase();
+                    let val = typed_variable(ctx, &key, val, sess)?;
+                    env.insert(key, val);
                 }
             }
             _ => unreachable!("not a cursor statement"),
@@ -1032,9 +1244,10 @@ impl Engine {
         // The `mysql` grant tables take global SELECT: ElyraSQL has no grants
         // on the `mysql` schema, which MySQL would also accept.
         if let Some(table) = grant_tables_read(stmt).first() {
-            let global_select = users::effective_global_privset(sess, user).await?
-                & elyra_core::users::priv_bits::SELECT
-                != 0;
+            let global_select = self.reads_every_table(user, sess).await?
+                || users::effective_global_privset(sess, user).await?
+                    & elyra_core::users::priv_bits::SELECT
+                    != 0;
             if !global_select {
                 return Err(users::table_denied(sess, user, "SELECT", table));
             }
@@ -1044,9 +1257,11 @@ impl Engine {
             return Ok(());
         }
         let restricted_possible = catalog::colgrants_exist(sess).await;
-        let global_select = users::effective_global_privset(sess, user).await?
-            & elyra_core::users::priv_bits::SELECT
-            != 0;
+        // An account stored nowhere reads every table; it has no grants.
+        let global_select = self.reads_every_table(user, sess).await?
+            || users::effective_global_privset(sess, user).await?
+                & elyra_core::users::priv_bits::SELECT
+                != 0;
         for t in &tables {
             let table_select = users::table_grant_privset(sess, user, t).await?
                 & elyra_core::users::priv_bits::SELECT
@@ -1148,7 +1363,7 @@ impl Engine {
                     }
                     return Err(Error::ColumnAccessDenied(Box::new([
                         "SELECT".into(),
-                        user.into(),
+                        elyra_core::users::id_name(user).into(),
                         users::client_host(sess, user),
                         r.clone(),
                         t.clone(),
@@ -1158,11 +1373,11 @@ impl Engine {
         }
         // What a view reads, it reads with its definer's privileges -- or,
         // `SQL SECURITY INVOKER`, with the querying user's -- as in MySQL. Both
-        // are checked here, a view inside a view included. A definer that is no
-        // stored account (`root@%`, an account configured at startup) is an
-        // administrator and reads everything; every view created before
-        // definers were recorded is one. A refusal names the view, not the
-        // table behind it.
+        // are checked here, a view inside a view included. A definer that is
+        // an account configured at startup reads everything; every view
+        // created before definers were recorded is one (`root@%`). A definer
+        // that matches no account is refused (1449). A refusal names the
+        // view, not the table behind it.
         for t in &tables {
             if catalog::load_view(sess, t).await?.is_some() {
                 Box::pin(self.authorize_view_body(user, t, sess, depth)).await?;
@@ -1195,6 +1410,25 @@ impl Engine {
         }
     }
 
+    /// A view whose definer matches no account, as MySQL 8.4.3 answers it
+    /// (measured): 1449 naming the definer to an administrator, and to
+    /// anyone else 1045 naming their own account, which does not tell them
+    /// the definer.
+    async fn missing_definer(&self, sess: &Session, definer: &str) -> Result<Error> {
+        let (name, host) = definer.rsplit_once('@').unwrap_or((definer, "%"));
+        let caller = sess.identity().user;
+        let caller_name = elyra_core::users::id_name(&caller).to_string();
+        if self.is_startup_account(&caller)
+            || users::effective_global(sess, &caller).await? >= Privilege::Admin
+        {
+            return Ok(Error::NoSuchDefiner(name.to_string(), host.to_lowercase()));
+        }
+        Ok(Error::AccessDeniedGlobalGrant(
+            caller_name,
+            users::stored_host(sess, &caller).await?,
+        ))
+    }
+
     async fn authorize_view_body(
         &self,
         user: &str,
@@ -1218,16 +1452,14 @@ impl Engine {
         let reader = if security.invoker {
             user.to_string()
         } else {
-            let definer = security
-                .definer
-                .split('@')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            if !users::is_stored_account(sess, &definer).await? {
-                return Ok(());
+            let accounts = self.startup_accounts();
+            match users::definer_account(sess, &security.definer, &accounts).await? {
+                users::Definer::Account(id) => id,
+                users::Definer::Startup => return Ok(()),
+                users::Definer::Missing => {
+                    return Err(Box::pin(self.missing_definer(sess, &security.definer)).await?)
+                }
             }
-            definer
         };
         let body = Statement::Query(Box::new(exec::parse_query(&sql)?));
         match Box::pin(self.authorize_reads_at(&reader, &body, sess, depth + 1)).await {
@@ -1814,6 +2046,9 @@ impl Engine {
         // Reject pathologically deep expressions before any parsing/evaluation so
         // a hostile query can't overflow the worker stack and abort the process.
         guard_sql_complexity(sql)?;
+        // A session whose account was dropped holds nothing more (its roles
+        // included, so this comes first).
+        let privilege = self.login_privilege(privilege, user, sess).await?;
         Box::pin(self.resolve_current_role(user, sess)).await?;
         // MySQL's version comments, `/*!50001 CREATE ... */`, are code up to
         // this server's version: mysqldump writes every view this way.
@@ -2807,14 +3042,29 @@ impl Engine {
             // and the caller's comes back when it ends, however it ends -- as
             // in MySQL. One from before modes were recorded runs under the
             // default it always ran under.
-            let sql_mode = catalog::load_proc_source(sess, &name)
-                .await?
+            let source = catalog::load_proc_source(sess, &name).await?;
+            let sql_mode = source
+                .as_ref()
                 .map_or(session::LEGACY_ROUTINE_SQL_MODE.to_string(), |source| {
                     source.sql_mode().to_string()
                 });
+            let definition = source.map(|source| source.definition);
             let _sql_mode = sess.switch_sql_mode(&sql_mode);
             let stmts = proc::parse(&def.body)?;
-            let mut ctx = proc::ProcCtx::default();
+            let mut ctx = proc::ProcCtx {
+                var_types: parameter_types(definition.as_deref().unwrap_or_default()),
+                ..Default::default()
+            };
+            // A DATE parameter's argument is a date, as MySQL converts it.
+            {
+                let _strict = diag::strict_write(sess.strict_sql_mode());
+                for (pname, _) in &def.params {
+                    if let Some(v) = env.remove(pname) {
+                        let v = typed_variable(&ctx, pname, v, sess)?;
+                        env.insert(pname.clone(), v);
+                    }
+                }
+            }
             sess.enter_procedure(&name)?;
             let r = {
                 let _definer = sess.as_definer();
@@ -2852,7 +3102,15 @@ impl Engine {
                 ));
             }
             return Ok(vec![
-                Box::pin(users::execute(sql, sess, user, granted)).await?,
+                Box::pin(users::execute(
+                    sql,
+                    sess,
+                    user,
+                    granted,
+                    self.reads_every_table(user, sess).await?,
+                    &self.startup_accounts(),
+                ))
+                .await?,
             ]);
         }
 
@@ -3118,6 +3376,12 @@ impl Engine {
         if literals.len() != plan.params || sess.ansi_quotes() != plan.ansi_quotes {
             return None;
         }
+        // A session whose account was dropped holds nothing more (its roles
+        // included, so this comes first).
+        let privilege = match self.login_privilege(privilege, user, sess).await {
+            Ok(privilege) => privilege,
+            Err(error) => return Some(Err(error)),
+        };
         if let Err(error) = Box::pin(self.resolve_current_role(user, sess)).await {
             return Some(Err(error));
         }
@@ -3148,6 +3412,9 @@ impl Engine {
                     };
                     if parameters {
                         selectref::bind_position_parameters(&mut statements, &value_of);
+                        // A parameter an interval moves is typed by its value,
+                        // not as the text literal it is bound as.
+                        temporal::parenthesize_interval_parameters(&mut statements);
                     }
                     let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
                         if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) =
@@ -3675,7 +3942,8 @@ impl Engine {
                     if have & need_bits != need_bits {
                         let missing = elyra_core::users::privset_to_names(need_bits & !have);
                         return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{user}'"
+                            "access denied: {missing} command denied to user '{}'",
+                            elyra_core::users::id_name(user)
                         )));
                     }
                 }
@@ -3693,7 +3961,9 @@ impl Engine {
             }
             // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
             // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
-            if sess.only_full_group_by() {
+            // A prepared statement was checked when it was prepared, under the
+            // mode of then (see `Engine::prepared_group_check`).
+            if !sess.take_group_checked_at_prepare() && sess.only_full_group_by() {
                 Box::pin(fullgroup::check(sess, &stmt)).await?;
             }
             fullgroup::strip_any_value_in(&mut stmt);
@@ -5460,6 +5730,60 @@ fn subst_proc(sql: &str, env: &std::collections::HashMap<String, Value>, sess: &
         sql
     };
     exec::substitute_vars(&sql, env)
+}
+
+/// `v` set to the procedure variable or parameter `name`: a date or time
+/// when it is declared as one (see [`proc::temporal_type`]), converted as a
+/// column of the type converts it; as it is otherwise.
+fn typed_variable(ctx: &proc::ProcCtx, name: &str, v: Value, sess: &Session) -> Result<Value> {
+    match ctx.var_types.get(name) {
+        Some((ty, digits)) => exec::typed_variable(name, v, ty, *digits, sess.strict_sql_mode()),
+        None => Ok(v),
+    }
+}
+
+/// The parameters of a procedure declared as a date or time, by name, from
+/// its `definition` (see [`catalog::ProcSource::definition`]).
+fn parameter_types(definition: &str) -> std::collections::HashMap<String, proc::VarType> {
+    procedure_parameters(definition)
+        .into_iter()
+        .filter_map(|(name, _, declared)| Some((name, proc::temporal_type(&declared)?)))
+        .collect()
+}
+
+/// The parameters in the list that starts `sql` (at its first `(`): each
+/// one's name, lowercased, its mode, and the text of its type.
+fn procedure_parameters(sql: &str) -> Vec<(String, proc::ParamMode, String)> {
+    let mut params = Vec::new();
+    let Some(open) = sql.find('(') else {
+        return params;
+    };
+    // The matching `)`, and the commas between parameters only: a type such
+    // as `DECIMAL(10,2)` has its own.
+    let Some(close) = crate::sqllex::matching_paren_end(sql, open) else {
+        return params;
+    };
+    for p in crate::sqllex::split_top_level(&sql[open + 1..close - 1], ',') {
+        // [IN|OUT|INOUT] name type
+        let toks: Vec<&str> = p.split_whitespace().collect();
+        let (mode, at) = match toks.as_slice() {
+            [] => continue,
+            [a, ..] => match a.to_ascii_lowercase().as_str() {
+                "out" if toks.len() > 1 => (proc::ParamMode::Out, 1),
+                "inout" if toks.len() > 1 => (proc::ParamMode::Inout, 1),
+                "in" if toks.len() > 1 => (proc::ParamMode::In, 1),
+                _ => (proc::ParamMode::In, 0),
+            },
+        };
+        let name = toks[at];
+        let declared = toks[at + 1..].join(" ");
+        params.push((
+            name.trim_matches(['`', '"']).to_ascii_lowercase(),
+            mode,
+            declared,
+        ));
+    }
+    params
 }
 
 fn object_name_last(name: &sqlparser::ast::ObjectName) -> Option<String> {

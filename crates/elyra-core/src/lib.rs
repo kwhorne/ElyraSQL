@@ -15,7 +15,8 @@ pub mod value;
 
 pub use error::{CatalogError, DuplicateError, Error, JsonError, Result};
 pub use types::{
-    Collation, ColumnDef, ColumnType, DeclaredInt, IntKind, Members, ResultColumnMetadata, Schema,
+    Collation, ColumnDef, ColumnType, DeclaredInt, IntKind, IntervalText, Members,
+    ResultColumnMetadata, Schema,
 };
 pub use value::{
     canonical_f64_bits, div_round_half_away, fold, Value, YearWarning, DIV_SCALE_INCREMENT,

@@ -153,6 +153,9 @@ pub struct ProcCtx {
     /// last: put back at a block's end, and while a handler of an outer
     /// block runs, so that its action sees the variables of its own scope.
     pub shadowed: Vec<Shadowed>,
+    /// The variables and parameters declared as a date or time, by name: a
+    /// value set to one is converted to its type (see [`temporal_type`]).
+    pub var_types: HashMap<String, VarType>,
 }
 
 /// A variable a block's `DECLARE` hides (see [`ProcCtx::shadowed`]).
@@ -163,6 +166,49 @@ pub struct Shadowed {
     pub name: String,
     /// The value of the variable it hides, or `None` when it hides none.
     pub hidden: Option<elyra_core::Value>,
+    /// The declared date or time type of the variable it hides, if any.
+    pub hidden_type: Option<VarType>,
+}
+
+/// A date or time type a variable or parameter is declared with: its column
+/// type and fractional-second digits.
+pub type VarType = (elyra_core::ColumnType, u8);
+
+/// The type `declared` -- the text after a variable's or parameter's name,
+/// `DATE`, `DATETIME(3) DEFAULT ...` -- when it is a date or time. MySQL
+/// keeps such a variable's value a date or time, as a column of the type
+/// keeps it: `d + 0` is `20240131`, and an interval over it a DATE.
+pub fn temporal_type(declared: &str) -> Option<VarType> {
+    let declared = declared.trim_start();
+    let word: String = declared
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let after = &declared[word.len()..];
+    // Followed by nothing a type name goes on with: `DATE_X` is no DATE.
+    if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let rest = after.trim_start();
+    let digits = || -> Option<u8> {
+        let Some(inner) = rest.strip_prefix('(') else {
+            return Some(0);
+        };
+        inner
+            .split(')')
+            .next()?
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|d| *d <= 6)
+    };
+    Some(match word.as_str() {
+        "date" => (elyra_core::ColumnType::Date, 0),
+        "datetime" | "timestamp" => (elyra_core::ColumnType::DateTime, digits()?),
+        "time" => (elyra_core::ColumnType::Time, digits()?),
+        _ => return None,
+    })
 }
 
 /// A parsed procedural statement.
@@ -171,6 +217,8 @@ pub enum ProcStmt {
     Declare {
         name: String,
         default: Option<String>,
+        /// Its type when it is a date or time (see [`temporal_type`]).
+        ty: Option<VarType>,
     },
     Set {
         name: String,
@@ -834,17 +882,24 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
         } else if kw_at(&part, "declare ") {
             // name [, name ...] type [DEFAULT expr]: each name a variable.
             // Only the first used to be declared, named `a,`.
-            let (names, _) = declared_names(&part[8..]);
+            let (names, after) = declared_names(&part[8..]);
             if names.is_empty() {
                 return Err(Error::Parse("DECLARE needs a name".into()));
             }
             let default = low
                 .find("default")
                 .map(|p| part[p + "default".len()..].trim().to_string());
+            // The type, between the names and any DEFAULT.
+            let end = after
+                .to_ascii_lowercase()
+                .find("default")
+                .unwrap_or(after.len());
+            let ty = after.get(..end).and_then(temporal_type);
             for name in names {
                 out.push(ProcStmt::Declare {
                     name,
                     default: default.clone(),
+                    ty: ty.clone(),
                 });
             }
             *i += 1;

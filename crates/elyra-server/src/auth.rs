@@ -14,11 +14,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use elyra_core::users::{decode_user, role_flag_key, user_key, UserRecord, USER_PREFIX};
+#[cfg(test)]
+use elyra_core::users::UserRecord;
+use elyra_core::users::{
+    account_instance_key, account_lock_key, decode_instance, decode_role_host, decode_user,
+    id_host, pick_login, role_flag_key, user_key, valid_account_part, ClientHost, HOST_SEPARATOR,
+    LEGACY_INSTANCE, USER_PREFIX,
+};
 use elyra_core::Privilege;
 use elyra_storage::Db;
 use sha1::{Digest, Sha1};
 use tracing::warn;
+
+/// The account a login uses: its id (`elyra_core::users::account_id`), its
+/// digest and its own privilege tier.
+#[derive(Debug, Clone)]
+pub struct Login {
+    pub id: String,
+    digest: [u8; 20],
+    pub privilege: Privilege,
+    /// A role, or an account with `ACCOUNT LOCK`: its password is checked,
+    /// and a right one is refused with MySQL's 3118.
+    pub locked: bool,
+    /// The stored account's instance, read with it
+    /// (`elyra_core::users::account_instance_key`; `LEGACY_INSTANCE` for
+    /// one stored with none, and for an account configured at startup).
+    pub instance: u64,
+}
+
+/// A verified login: the account's id, its own tier and its instance
+/// ([`Login::instance`]).
+pub type Verified = (String, Privilege, u64);
+
+/// Why a login is refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Refusal {
+    /// MySQL's 1045: no account, or a wrong password.
+    Denied,
+    /// MySQL's 3118: the right password for a locked account (or a role).
+    Locked,
+}
 
 /// Failed-login tracking for one account (brute-force lockout).
 #[derive(Default)]
@@ -111,16 +146,61 @@ impl Auth {
         self
     }
 
-    /// A persistent account, if one exists for `user`.
-    fn persistent(&self, user: &str) -> Option<UserRecord> {
-        let db = self.db.as_ref()?;
-        let snap = db.snapshot().ok()?;
-        let role_marker = snap.get(&role_flag_key(user)).ok()?;
-        if role_marker.is_some() {
+    /// The stored account a login as `user` from `client` uses, by MySQL's
+    /// rules ([`elyra_core::users::pick_login`]): of the accounts named
+    /// `user` and the anonymous ones, the one with the most specific host
+    /// that matches the client. `None` when none matches -- and when the one
+    /// that does is anonymous, which ElyraSQL does not log in as: a less
+    /// specific account is never tried in its place. A role is returned
+    /// locked, as MySQL's are, and so is an account with `ACCOUNT LOCK`.
+    fn persistent(&self, user: &str, client: &ClientHost) -> Option<Login> {
+        if user.is_empty() || !valid_account_part(user) {
             return None;
         }
-        let bytes = snap.get(&user_key(user)).ok()??;
-        decode_user(&bytes)
+        let db = self.db.as_ref()?;
+        let snap = db.snapshot().ok()?;
+        // (name, host, id), with whether it is a role.
+        let mut found: Vec<(String, String, String, bool)> = Vec::new();
+        for name in [user, ""] {
+            if snap.get(&user_key(name)).ok()?.is_some() {
+                let marker = snap.get(&role_flag_key(name)).ok()?;
+                let host = marker
+                    .as_deref()
+                    .map_or_else(|| "%".to_string(), decode_role_host);
+                found.push((name.into(), host, name.into(), marker.is_some()));
+            }
+            let start = user_key(&format!("{name}{HOST_SEPARATOR}"));
+            let mut end = start.clone();
+            if let Some(last) = end.last_mut() {
+                *last += 1;
+            }
+            for (key, _) in snap.scan_range(&start, Some(&end), 4096).ok()? {
+                let id = String::from_utf8(key[USER_PREFIX.len()..].to_vec()).ok()?;
+                let role = snap.get(&role_flag_key(&id)).ok()?.is_some();
+                found.push((name.into(), id_host(&id), id, role));
+            }
+        }
+        let pairs: Vec<(String, String)> = found
+            .iter()
+            .map(|(name, host, _, _)| (name.clone(), host.clone()))
+            .collect();
+        let (name, _, id, role) = &found[pick_login(&pairs, user, client)?];
+        if name.is_empty() {
+            return None;
+        }
+        let rec = decode_user(&snap.get(&user_key(id)).ok()??)?;
+        let locked = *role || snap.get(&account_lock_key(id)).ok()?.is_some();
+        let instance = snap
+            .get(&account_instance_key(id))
+            .ok()?
+            .map_or(LEGACY_INSTANCE, |v| decode_instance(&v));
+        Some(Login {
+            id: id.clone(),
+            digest: rec.digest,
+            privilege: rec.privilege,
+            locked,
+            instance,
+        })
     }
 
     /// Whether any persistent account exists (turns off dev open mode).
@@ -138,12 +218,20 @@ impl Auth {
             .unwrap_or(true)
     }
 
-    /// Look up an account's stored digest and privilege from either source.
-    fn lookup(&self, user: &str) -> Option<([u8; 20], Privilege)> {
+    /// The account a login as `user` from `client` uses: one configured at
+    /// startup by that name, which matches any host, or else a stored one
+    /// ([`Auth::persistent`]).
+    pub fn login(&self, user: &str, client: &ClientHost) -> Option<Login> {
         if let Some((d, p)) = self.bootstrap.get(user) {
-            return Some((*d, *p));
+            return Some(Login {
+                id: user.to_string(),
+                digest: *d,
+                privilege: *p,
+                locked: false,
+                instance: LEGACY_INSTANCE,
+            });
         }
-        self.persistent(user).map(|r| (r.digest, r.privilege))
+        self.persistent(user, client)
     }
 
     /// True when authentication is disabled (no accounts at all).
@@ -151,130 +239,112 @@ impl Auth {
         self.bootstrap.is_empty() && !self.any_persistent()
     }
 
-    /// Privilege granted to `username` (Admin in open mode; Read if unknown):
-    /// the account's own tier, the connection's baseline. Roles are left out
-    /// on purpose -- the engine adds them on every check
-    /// (`Engine::account_privilege`), read fresh, so revoking a role applies
-    /// to the next statement; folded in here, at login, it would not.
-    pub fn privilege(&self, username: &[u8]) -> Privilege {
-        if self.is_open() {
-            return Privilege::Admin;
-        }
-        std::str::from_utf8(username)
-            .ok()
-            .and_then(|u| self.lookup(u))
-            .map(|(_, p)| p)
-            .unwrap_or(Privilege::Read)
-    }
-
-    /// Verify a `mysql_native_password` handshake response.
+    /// Verify a `mysql_native_password` handshake response for `username`
+    /// from `client`, against the one account the login uses: that account
+    /// when the password is its, else `None`.
     ///
     /// The client sends `token = SHA1(pw) XOR SHA1(salt || SHA1(SHA1(pw)))`.
     /// We recover `SHA1(pw)` and confirm `SHA1(SHA1(pw))` matches the stored
     /// digest.
-    pub fn verify(&self, username: &[u8], salt: &[u8], auth_data: &[u8]) -> bool {
+    pub fn verify(
+        &self,
+        username: &[u8],
+        client: &ClientHost,
+        salt: &[u8],
+        auth_data: &[u8],
+    ) -> Result<Verified, Refusal> {
+        self.check(username, client, |digest| {
+            native_matches(digest, salt, auth_data)
+        })
+    }
+
+    /// A login as `username` from `client`, `matches` checking what the
+    /// client sent against the account's digest. As in MySQL, a locked
+    /// account's password is checked first: a wrong one is 1045, a right one
+    /// 3118.
+    fn check(
+        &self,
+        username: &[u8],
+        client: &ClientHost,
+        matches: impl Fn(&[u8; 20]) -> bool,
+    ) -> Result<Verified, Refusal> {
+        let user = std::str::from_utf8(username).map_err(|_| Refusal::Denied)?;
         if self.is_open() {
-            return true;
+            return Ok((user.to_string(), Privilege::Admin, LEGACY_INSTANCE));
         }
-        let Ok(user) = std::str::from_utf8(username) else {
-            return false;
-        };
+        let account = self.login(user, client);
+        let ok = account.as_ref().is_some_and(|a| matches(&a.digest));
+        self.count_failure(account.as_ref(), ok);
+        match account {
+            Some(a) if ok && a.locked => Err(Refusal::Locked),
+            Some(a) if ok => Ok((a.id, a.privilege, a.instance)),
+            _ => Err(Refusal::Denied),
+        }
+    }
 
+    /// Brute-force accounting for one login attempt at `account`: only known
+    /// accounts are tracked.
+    fn count_failure(&self, account: Option<&Login>, ok: bool) {
         let threshold = max_failures();
-        let known = self.lookup(user).is_some();
-        let ok = self.verify_raw(user, salt, auth_data);
-
-        if threshold > 0 && known {
-            let mut map = self.failures.lock().unwrap();
-            if ok {
-                map.remove(user);
+        let Some(account) = account else {
+            return;
+        };
+        if threshold == 0 {
+            return;
+        }
+        let user = elyra_core::users::id_name(&account.id);
+        let mut map = self.failures.lock().unwrap();
+        if ok {
+            map.remove(&account.id);
+        } else {
+            let f = map.entry(account.id.clone()).or_default();
+            f.fails += 1;
+            if f.fails >= threshold {
+                f.fails = 0;
+                warn!(user, "authentication failure threshold reached");
             } else {
-                let f = map.entry(user.to_string()).or_default();
-                f.fails += 1;
-                if f.fails >= threshold {
-                    f.fails = 0;
-                    warn!(user, "authentication failure threshold reached");
-                } else {
-                    warn!(user, fails = f.fails, "failed login");
-                }
+                warn!(user, fails = f.fails, "failed login");
             }
         }
-        ok
     }
 
-    /// The raw `mysql_native_password` challenge/response check.
-    fn verify_raw(&self, user: &str, salt: &[u8], auth_data: &[u8]) -> bool {
-        let Some((stored, _)) = self.lookup(user) else {
-            return false;
-        };
-        let stored = &stored;
-
-        if auth_data.is_empty() {
-            // Empty password path.
-            return ct_eq(stored, &double_sha1(b""));
-        }
-        if auth_data.len() != 20 {
-            return false;
-        }
-
-        let mut h = Sha1::new();
-        h.update(salt);
-        h.update(stored);
-        let token = h.finalize();
-
-        let mut stage1 = [0u8; 20];
-        for i in 0..20 {
-            stage1[i] = auth_data[i] ^ token[i];
-        }
-        ct_eq(&sha1(&stage1), stored)
-    }
-
-    /// Whether an account needs a password (so `caching_sha2_password` must run
-    /// full authentication). Open mode and empty-password accounts do not.
-    pub fn requires_password(&self, username: &[u8]) -> bool {
+    /// Whether the account a login uses needs a password (so
+    /// `caching_sha2_password` must run full authentication). Open mode and
+    /// empty-password accounts do not.
+    pub fn requires_password(&self, username: &[u8], client: &ClientHost) -> bool {
         if self.is_open() {
             return false;
         }
         match std::str::from_utf8(username)
             .ok()
-            .and_then(|u| self.lookup(u))
+            .and_then(|u| self.login(u, client))
         {
-            Some((stored, _)) => !ct_eq(&stored, &double_sha1(b"")),
+            Some(account) => !ct_eq(&account.digest, &double_sha1(b"")),
             None => true, // unknown user: force full auth (which then fails)
         }
     }
 
     /// Verify a cleartext password (the `caching_sha2_password` full-auth path),
     /// with the same brute-force lockout accounting as [`verify`].
-    pub fn verify_cleartext(&self, username: &[u8], password: &[u8]) -> bool {
-        if self.is_open() {
-            return true;
-        }
-        let Ok(user) = std::str::from_utf8(username) else {
-            return false;
-        };
-        let threshold = max_failures();
-        let account = self.lookup(user);
-        let ok = match &account {
-            Some((stored, _)) => ct_eq(&double_sha1(password), stored),
-            None => false,
-        };
-        if threshold > 0 && account.is_some() {
-            let mut map = self.failures.lock().unwrap();
-            if ok {
-                map.remove(user);
-            } else {
-                let f = map.entry(user.to_string()).or_default();
-                f.fails += 1;
-                if f.fails >= threshold {
-                    f.fails = 0;
-                    warn!(user, "authentication failure threshold reached");
-                } else {
-                    warn!(user, fails = f.fails, "failed login");
-                }
-            }
-        }
-        ok
+    pub fn verify_cleartext(
+        &self,
+        username: &[u8],
+        client: &ClientHost,
+        password: &[u8],
+    ) -> Result<Verified, Refusal> {
+        let digest = double_sha1(password);
+        self.check(username, client, |stored| ct_eq(&digest, stored))
+    }
+
+    /// Whether `name` is an account configured at startup (`--user`,
+    /// `--auth`).
+    pub fn is_startup_account(&self, name: &str) -> bool {
+        self.bootstrap.contains_key(name)
+    }
+
+    /// Whether any account is configured at startup (`--user`, `--auth`).
+    pub fn has_startup_accounts(&self) -> bool {
+        !self.bootstrap.is_empty()
     }
 
     /// PEM (SPKI) of the RSA public key clients use to encrypt the password for
@@ -290,6 +360,27 @@ impl Auth {
         let padding = rsa::Oaep::new::<sha1::Sha1>();
         key.private.decrypt(padding, ciphertext).ok()
     }
+}
+
+/// The raw `mysql_native_password` challenge/response check against
+/// `stored`, `SHA1(SHA1(pw))`.
+fn native_matches(stored: &[u8; 20], salt: &[u8], auth_data: &[u8]) -> bool {
+    if auth_data.is_empty() {
+        // Empty password path.
+        return ct_eq(stored, &double_sha1(b""));
+    }
+    if auth_data.len() != 20 {
+        return false;
+    }
+    let mut h = Sha1::new();
+    h.update(salt);
+    h.update(stored);
+    let token = h.finalize();
+    let mut stage1 = [0u8; 20];
+    for i in 0..20 {
+        stage1[i] = auth_data[i] ^ token[i];
+    }
+    ct_eq(&sha1(&stage1), stored)
 }
 
 /// Constant-time byte comparison (no early exit) to avoid password-hash timing
@@ -354,9 +445,15 @@ pub fn generate_salt() -> [u8; 20] {
 mod tests {
     use super::*;
 
+    fn local() -> ClientHost {
+        ClientHost::parse("127.0.0.1")
+    }
+
     #[test]
     fn open_mode_accepts_all() {
-        assert!(Auth::open().verify(b"anyone", b"salt................", b""));
+        assert!(Auth::open()
+            .verify(b"anyone", &local(), b"salt................", b"")
+            .is_ok());
     }
 
     #[test]
@@ -374,9 +471,9 @@ mod tests {
             resp[i] = stage1[i] ^ token[i];
         }
         let auth = Auth::single("root", "s3cret");
-        assert!(auth.verify(b"root", &salt, &resp));
-        assert!(!auth.verify(b"root", &salt, &[0u8; 20]));
-        assert!(!auth.verify(b"nobody", &salt, &resp));
+        assert!(auth.verify(b"root", &local(), &salt, &resp).is_ok());
+        assert!(auth.verify(b"root", &local(), &salt, &[0u8; 20]).is_err());
+        assert!(auth.verify(b"nobody", &local(), &salt, &resp).is_err());
     }
 
     #[test]
@@ -403,7 +500,168 @@ mod tests {
 
         let auth = Auth::open().with_db(db);
         assert!(!auth.is_open());
-        assert!(!auth.verify(b"reporting", &generate_salt(), b""));
-        assert!(!auth.verify_cleartext(b"reporting", b""));
+        assert!(auth
+            .verify(b"reporting", &local(), &generate_salt(), b"")
+            .is_err());
+        assert!(auth.verify_cleartext(b"reporting", &local(), b"").is_err());
+    }
+
+    /// Store `(name, host, password, role)` accounts as the engine does.
+    async fn stored(accounts: &[(&str, &str, &str, bool)]) -> Auth {
+        let db = Db::in_memory().expect("in-memory database");
+        let mut puts = Vec::new();
+        for (name, host, password, role) in accounts {
+            let id = elyra_core::users::account_id(name, host);
+            let rec = UserRecord {
+                digest: double_sha1(password.as_bytes()),
+                privilege: Privilege::Read,
+            };
+            puts.push((user_key(&id), elyra_core::users::encode_user(&rec)));
+            if *role {
+                puts.push((
+                    role_flag_key(&id),
+                    elyra_core::users::encode_role_host(host),
+                ));
+            }
+        }
+        db.commit(puts, vec![]).await.expect("store accounts");
+        Auth::open().with_db(db)
+    }
+
+    fn login_id(auth: &Auth, user: &str, client: &str, password: &str) -> Option<String> {
+        auth.verify_cleartext(
+            user.as_bytes(),
+            &ClientHost::parse(client),
+            password.as_bytes(),
+        )
+        .ok()
+        .map(|(id, _, _)| id)
+    }
+
+    /// `'u'@'localhost'` and `'u'@'%'` are two accounts: a loopback client
+    /// uses the first and only its password, as MySQL 8.4.3 does (measured:
+    /// the other's password is 1045); another client the second.
+    #[tokio::test]
+    async fn a_login_uses_the_most_specific_matching_account_only() {
+        let auth = stored(&[
+            ("u", "localhost", "pw-local-1", false),
+            ("u", "%", "pw-any-1", false),
+        ])
+        .await;
+        let local = elyra_core::users::account_id("u", "localhost");
+        assert_eq!(
+            login_id(&auth, "u", "127.0.0.1", "pw-local-1"),
+            Some(local.clone())
+        );
+        assert_eq!(login_id(&auth, "u", "::1", "pw-local-1"), Some(local));
+        assert_eq!(login_id(&auth, "u", "127.0.0.1", "pw-any-1"), None);
+        assert_eq!(
+            login_id(&auth, "u", "10.0.0.5", "pw-any-1"),
+            Some("u".into())
+        );
+        assert_eq!(login_id(&auth, "u", "10.0.0.5", "pw-local-1"), None);
+        assert_eq!(login_id(&auth, "U", "127.0.0.1", "pw-local-1"), None);
+    }
+
+    /// An account whose host does not match the client is no account for it.
+    #[tokio::test]
+    async fn an_account_at_another_host_is_refused() {
+        let auth = stored(&[("w", "10.0.0.%", "pw-1", false)]).await;
+        assert_eq!(login_id(&auth, "w", "127.0.0.1", "pw-1"), None);
+        assert!(auth.requires_password(b"w", &ClientHost::parse("127.0.0.1")));
+        assert_eq!(
+            login_id(&auth, "w", "10.0.0.7", "pw-1"),
+            Some(elyra_core::users::account_id("w", "10.0.0.%"))
+        );
+    }
+
+    /// When the account MySQL would pick is a role (a locked account in
+    /// MySQL: 3118) or anonymous, the login is refused: a less specific
+    /// account of that name is never used in its place.
+    #[tokio::test]
+    async fn a_role_or_an_anonymous_account_is_never_logged_in_as() {
+        let auth = stored(&[
+            ("r", "localhost", "", true),
+            ("r", "%", "pw-1", false),
+            ("", "localhost", "", false),
+            ("x", "%", "pw-1", false),
+        ])
+        .await;
+        assert_eq!(login_id(&auth, "r", "127.0.0.1", "pw-1"), None);
+        assert_eq!(login_id(&auth, "r", "127.0.0.1", ""), None);
+        // As in MySQL 8.4.3 (measured): the role's own password -- none --
+        // is 3118, another 1045.
+        let local = ClientHost::parse("127.0.0.1");
+        assert_eq!(
+            auth.verify_cleartext(b"r", &local, b""),
+            Err(Refusal::Locked)
+        );
+        assert_eq!(
+            auth.verify_cleartext(b"r", &local, b"pw-1"),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(login_id(&auth, "r", "10.0.0.1", "pw-1"), Some("r".into()));
+        // MySQL would log `x` in from localhost as ''@'localhost'.
+        assert_eq!(login_id(&auth, "x", "127.0.0.1", "pw-1"), None);
+        assert_eq!(login_id(&auth, "x", "127.0.0.1", ""), None);
+        assert_eq!(login_id(&auth, "x", "10.0.0.1", "pw-1"), Some("x".into()));
+        assert_eq!(login_id(&auth, "nobody", "127.0.0.1", ""), None);
+    }
+
+    /// An anonymous account stored by an earlier version (`CREATE USER ''`)
+    /// let a client that sent an empty user name in, and that session ran as
+    /// the server itself, which reads every table. It is refused now.
+    #[tokio::test]
+    async fn an_empty_user_name_never_logs_in() {
+        let auth = stored(&[("", "%", "", false), ("v", "%", "pw-1", false)]).await;
+        assert_eq!(login_id(&auth, "", "127.0.0.1", ""), None);
+        assert_eq!(login_id(&auth, "", "10.0.0.1", ""), None);
+        assert!(auth
+            .verify(b"", &ClientHost::parse("127.0.0.1"), &generate_salt(), b"")
+            .is_err());
+        assert_eq!(login_id(&auth, "nobody", "10.0.0.1", ""), None);
+    }
+
+    /// A name that holds the separator of account ids is refused before any
+    /// lookup: no login names an id.
+    #[tokio::test]
+    async fn a_user_name_with_a_nul_is_refused() {
+        let auth = stored(&[("u", "localhost", "pw-1", false)]).await;
+        assert_eq!(login_id(&auth, "u\0localhost", "10.0.0.1", "pw-1"), None);
+    }
+
+    /// A locked account (`ACCOUNT LOCK`) checks its password, as MySQL
+    /// 8.4.3 does (measured): the right one is 3118, a wrong one 1045; and
+    /// a locked `'u'@'localhost'` is not passed over for `'u'@'%'`.
+    #[tokio::test]
+    async fn a_locked_account_is_refused_after_its_password() {
+        let auth = stored(&[
+            ("lk", "localhost", "pw-lk-1", false),
+            ("lk", "%", "pw-lk-1", false),
+        ])
+        .await;
+        let db = auth.db.clone().unwrap();
+        db.commit(
+            vec![(
+                account_lock_key(&elyra_core::users::account_id("lk", "localhost")),
+                vec![1],
+            )],
+            vec![],
+        )
+        .await
+        .unwrap();
+        let local = ClientHost::parse("127.0.0.1");
+        assert_eq!(
+            auth.verify_cleartext(b"lk", &local, b"pw-lk-1"),
+            Err(Refusal::Locked)
+        );
+        assert_eq!(
+            auth.verify_cleartext(b"lk", &local, b"wrong"),
+            Err(Refusal::Denied)
+        );
+        assert_eq!(
+            login_id(&auth, "lk", "10.0.0.1", "pw-lk-1"),
+            Some("lk".into())
+        );
     }
 }

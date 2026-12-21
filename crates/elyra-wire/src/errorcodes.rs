@@ -1931,6 +1931,8 @@ pub enum ErrorKind {
     /// Recursive query aborted after %u iterations. Try increasing
     /// @@cte_max_recursion_depth to a larger value.
     ER_CTE_MAX_RECURSION_DEPTH = 3636,
+    /// Access denied for user '%s'@'%s'. Account is locked.
+    ER_ACCOUNT_HAS_BEEN_LOCKED = 3118,
     /// Unknown authorization ID `%s`@`%s`
     ER_UNKNOWN_AUTHID = 3523,
     /// `%s`@`%s` is not granted to `%s`@`%s`
@@ -2858,6 +2860,7 @@ impl From<u16> for ErrorKind {
             3154_u16 => ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG,
             3158_u16 => ErrorKind::ER_JSON_DOCUMENT_NULL_KEY,
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
+            3118_u16 => ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED,
             3523_u16 => ErrorKind::ER_UNKNOWN_AUTHID,
             3530_u16 => ErrorKind::ER_ROLE_NOT_GRANTED,
             3065_u16 => ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT,
@@ -3771,6 +3774,7 @@ impl ErrorKind {
             | ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT
             | ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY
             | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
+            | ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED
             | ErrorKind::ER_UNKNOWN_AUTHID
             | ErrorKind::ER_ROLE_NOT_GRANTED
             | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED

@@ -257,8 +257,9 @@ impl<'a> Scanner<'a> {
         }
         self.pos = at;
         let user = self.name()?;
+        // Lower-cased, as MySQL stores an account's host.
         let host = if self.symbol('@') {
-            self.name()?
+            self.name()?.to_lowercase()
         } else {
             "%".into()
         };

@@ -4398,22 +4398,26 @@ async fn information_schema(
                     break;
                 }
                 for (k, v) in &batch {
-                    let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
+                    let id = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
+                    let name = elyra_core::users::id_name(&id).to_string();
                     let tier = elyra_core::users::decode_user(v)
                         .map(|u| u.privilege)
                         .unwrap_or(elyra_core::Privilege::Read);
                     let y = |on: bool| Value::Text(if on { "Y" } else { "N" }.into());
                     let write = tier >= elyra_core::Privilege::Write;
                     let admin = tier >= elyra_core::Privilege::Admin;
-                    // A role has its own host and, as in MySQL, is a locked
-                    // account; a user is host-independent: `%`.
-                    let role_host = db
-                        .get(elyra_core::users::role_flag_key(&name))
+                    // Each account with its host; a role is, as in MySQL, a
+                    // locked account, and so is one with `ACCOUNT LOCK`.
+                    let locked = db
+                        .get(elyra_core::users::role_flag_key(&id))
                         .await?
-                        .map(|v| elyra_core::users::decode_role_host(&v));
-                    let locked = role_host.is_some();
+                        .is_some()
+                        || db
+                            .get(elyra_core::users::account_lock_key(&id))
+                            .await?
+                            .is_some();
                     rows.push(vec![
-                        Value::Text(role_host.unwrap_or_else(|| "%".into())),
+                        Value::Text(crate::users::stored_host(db, &id).await?),
                         Value::Text(name),
                         y(true),
                         y(write),
@@ -4467,10 +4471,12 @@ async fn information_schema(
                     {
                         continue;
                     }
-                    let user_host = db
-                        .get(elyra_core::users::role_flag_key(user))
-                        .await?
-                        .map_or_else(|| "%".into(), |v| elyra_core::users::decode_role_host(&v));
+                    let user_host = crate::users::stored_host(db, user).await?;
+                    // Shown by name: `user` and `role` are ids.
+                    let (user, role) = (
+                        elyra_core::users::id_name(user),
+                        elyra_core::users::id_name(role),
+                    );
                     rows.push(if edges {
                         vec![
                             Value::Text(role_host),
@@ -4493,6 +4499,15 @@ async fn information_schema(
                     break;
                 }
             }
+            // In the order of MySQL's primary key, its columns in order.
+            rows.sort_by(|a, b| {
+                let text = |row: &[Value]| -> Vec<String> {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_default())
+                        .collect()
+                };
+                text(a).cmp(&text(b))
+            });
             Ok((schema, rows))
         }
         "engines" => {
@@ -4680,7 +4695,8 @@ async fn run_virtual_select(
         )?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -4765,10 +4781,27 @@ async fn selected_declarations(
             }
             None => {
                 let mut declaration = declaration_from_storage_type(&column.ty);
-                if let (ColumnType::DateTime, Some(digits @ 1..)) =
-                    (&column.ty, column.result_metadata.fractional_digits)
-                {
-                    declaration.column_type = format!("datetime({digits})");
+                match (&column.ty, column.result_metadata.fractional_digits) {
+                    (ColumnType::DateTime, Some(digits @ 1..)) => {
+                        declaration.column_type = format!("datetime({digits})");
+                    }
+                    // `t + INTERVAL '1 1:1:1.5' DAY_MICROSECOND` is a TIME(6).
+                    (ColumnType::Time, Some(digits @ 1..)) => {
+                        declaration.column_type = format!("time({digits})");
+                    }
+                    _ => {}
+                }
+                // An interval's text is a `varchar(29)`, as MySQL declares
+                // it: `CREATE TABLE t AS SELECT v + INTERVAL 1 DAY ...`.
+                if column.ty == ColumnType::Text && column.result_metadata.interval_text.is_some() {
+                    let width = predicate::INTERVAL_TEXT_WIDTH;
+                    declaration = self::declaration(
+                        "varchar",
+                        format!("varchar({width})"),
+                        Some(u64::from(width)),
+                        None,
+                        None,
+                    );
                 }
                 declarations.push(declaration);
                 data_types.push(None);
@@ -8830,22 +8863,30 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
 /// Replace bare identifiers that name a procedure variable with the variable's
 /// SQL literal, leaving string literals and qualified names untouched.
 pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String, Value>) -> String {
-    substitute_vars_with(sql, env, value_sql_literal)
+    substitute_vars_with(sql, env, |_, v| typed_sql_literal(v))
 }
 
 /// [`substitute_vars`] for a statement that runs from its text: the values
-/// are marked as pasted ([`pasted_sql_literal`]).
+/// are marked as pasted ([`pasted_sql_literal`]). A variable declared with
+/// fractional digits (`digits`, by name) is put in with that many: a
+/// `DATETIME(3)` parameter is a DATETIME(3) to the statement, as in MySQL.
 pub(crate) fn substitute_vars_pasted(
     sql: &str,
     env: &std::collections::HashMap<String, Value>,
+    digits: impl Fn(&str) -> Option<u8>,
 ) -> String {
-    substitute_vars_with(sql, env, pasted_sql_literal)
+    substitute_vars_with(sql, env, |name, v| {
+        match typed_literal_digits(v, digits(name)) {
+            Some(literal) => literal,
+            None => pasted_sql_literal(v),
+        }
+    })
 }
 
 fn substitute_vars_with(
     sql: &str,
     env: &std::collections::HashMap<String, Value>,
-    literal: fn(&Value) -> String,
+    literal: impl Fn(&str, &Value) -> String,
 ) -> String {
     if env.is_empty() {
         return sql.to_string();
@@ -8887,9 +8928,9 @@ fn substitute_vars_with(
             if !prev_dot && !next_dot && !after_as && env.contains_key(&lw) {
                 match limit_operand_value(&env[&lw]) {
                     Some(count) if limit_names.contains(&byte_at[start]) => {
-                        out.push_str(&literal(&Value::UInt(count)))
+                        out.push_str(&literal(&lw, &Value::UInt(count)))
                     }
-                    _ => out.push_str(&literal(&env[&lw])),
+                    _ => out.push_str(&literal(&lw, &env[&lw])),
                 }
             } else {
                 out.push_str(&word);
@@ -9143,6 +9184,54 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
     }
 }
 
+/// A typed value `v` -- a procedure's variable, a trigger's `NEW.col` -- as
+/// a SQL literal (see [`value_sql_literal`]) of its type: a DATE, DATETIME or
+/// TIME as `DATE '…'`, `TIMESTAMP '…'` or `TIME '…'`. Quoted as text, a
+/// `DATE` variable was text: `d + INTERVAL 1 DAY` was the text MySQL makes
+/// of an interval over a VARCHAR, and `d + 0` was 2024.
+pub(crate) fn typed_sql_literal(v: &Value) -> String {
+    typed_literal(v).unwrap_or_else(|| value_sql_literal(v))
+}
+
+/// [`typed_sql_literal`] of a date or time; `None` for any other value, and
+/// for a date with a zero month or day, which no `DATE '…'` reads.
+fn typed_literal(v: &Value) -> Option<String> {
+    typed_literal_digits(v, None)
+}
+
+/// [`typed_literal`] with a DATETIME's or TIME's fraction written to
+/// `digits` places when given (`'10:00:00.123'` for 3), so the literal is
+/// typed with them; else as the value writes it.
+fn typed_literal_digits(v: &Value, digits: Option<u8>) -> Option<String> {
+    let keyword = match v {
+        Value::Date(_) => "DATE",
+        Value::DateTime(_) => "TIMESTAMP",
+        Value::Time(_) => "TIME",
+        _ => return None,
+    };
+    let mut text = v.to_wire_string()?;
+    if let (Some(digits), Value::DateTime(_) | Value::Time(_)) = (digits, v) {
+        let whole = text.find('.').unwrap_or(text.len());
+        let fraction: String = text[whole..].chars().skip(1).collect();
+        text.truncate(whole);
+        if digits > 0 {
+            let fraction: String = fraction
+                .chars()
+                .chain(std::iter::repeat('0'))
+                .take(usize::from(digits))
+                .collect();
+            text.push('.');
+            text.push_str(&fraction);
+        }
+    }
+    if !matches!(v, Value::Time(_))
+        && (text.get(5..7) == Some("00") || text.get(8..10) == Some("00"))
+    {
+        return None;
+    }
+    Some(format!("{keyword} '{text}'"))
+}
+
 /// [`value_sql_literal`], marked as a value put into the text
 /// ([`crate::params::mark_pasted`]): for a statement that is parsed next.
 pub(crate) fn pasted_sql_literal(v: &Value) -> String {
@@ -9223,7 +9312,7 @@ fn substitute_newold(
             .iter()
             .position(|c| predicate::identifier_eq(&c.name, col))
             .ok_or_else(|| Error::Query(format!("trigger references unknown column: {col}")))?;
-        Ok(value_sql_literal(row.get(i).unwrap_or(&Value::Null)))
+        Ok(typed_sql_literal(row.get(i).unwrap_or(&Value::Null)))
     };
     let cs: Vec<char> = body.chars().collect();
     let mut out = String::with_capacity(body.len());
@@ -9923,7 +10012,7 @@ async fn execute_rollup(
     // is selected, `GROUPING(region)` -- is carried as a hidden projection column
     // that every level computes (and rewrites) like any other, then dropped.
     let (mut order_exprs, unmatched) =
-        order_by_output_position(order_exprs, &base_select.projection);
+        order_by_output_position(order_exprs, &base_select.projection, None);
     let mut hidden_items: Vec<SelectItem> = Vec::new();
     for i in unmatched {
         let name = format!("__rollup_order_{}", hidden_items.len());
@@ -10009,6 +10098,23 @@ async fn execute_rollup(
             //    reads NULL on the subtotal row exactly as MySQL's does;
             //  * `GROUPING(...)` becomes the integer its bits spell at this level.
             let dropped: Vec<String> = group_texts[k..].to_vec();
+            // A rolled-away column item keeps its name, for `HAVING` to read
+            // it by (`SELECT t.a ... GROUP BY t.a WITH ROLLUP HAVING a = 1`).
+            for item in &mut s.projection {
+                if let SelectItem::UnnamedExpr(e) = item {
+                    let name = match e {
+                        Expr::Identifier(ident) => Some(ident.clone()),
+                        Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+                        _ => None,
+                    };
+                    if let Some(name) = name.filter(|_| dropped.contains(&e.to_string())) {
+                        *item = SelectItem::ExprWithAlias {
+                            alias: name,
+                            expr: e.clone(),
+                        };
+                    }
+                }
+            }
             for alias_group in alias_groups[k..].iter().flatten() {
                 for item in &mut s.projection {
                     if let SelectItem::ExprWithAlias { expr, alias } = item {
@@ -10407,6 +10513,9 @@ async fn select_inner(
                     }
                 }
             }
+            // An interval's text de-duplicated is a VARCHAR(29), as MySQL's
+            // temporary table makes it, no longer a STRING.
+            stored_interval_texts(&mut stream.schema);
             return Ok(QueryResult::Rows(
                 distinct_rows(stream, d_offset, d_limit, distinct_max(), db.cancel_token()).await?,
             ));
@@ -10727,6 +10836,8 @@ async fn select_inner(
             cols.push(ColumnDef {
                 name,
                 ty: match &v {
+                    // `'2024-01-31' + INTERVAL 1 DAY` is text.
+                    _ if predicate::is_interval_text(&e, &|_| None) => ColumnType::Text,
                     // `NULL = 1` is a NULL BIGINT.
                     Value::Null if crate::aggregate::is_predicate(&e) => ColumnType::Int,
                     Value::Null => {
@@ -10737,7 +10848,7 @@ async fn select_inner(
                 nullable: true,
                 collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
-                result_metadata: expression_metadata(&e),
+                result_metadata: expression_metadata(&e, &|_| None),
             });
             vals.push(v);
         }
@@ -11019,7 +11130,8 @@ async fn select_inner(
         // `proj` is the projection plus the hidden HAVING/ORDER BY columns, so
         // every ORDER BY expression is either positional here or genuinely
         // unresolvable; the by-name fallback in `order_output_rows` reports it.
-        let (order_positions, _) = order_by_output_position(&order_exprs, proj);
+        let (order_positions, _) =
+            order_by_output_position(&order_exprs, proj, Some(schema.columns.len()));
         order_output_rows(&mut out_rows, &schema, &order_positions)?;
         truncate_hidden_columns(&mut schema, &mut out_rows, hidden);
         apply_offset_limit(&mut out_rows, offset, limit);
@@ -11399,6 +11511,8 @@ async fn select_inner(
                 .iter()
                 .map(|(e, _)| expr_collation(e, &def.schema))
                 .collect();
+            let text_keys =
+                predicate::interval_text_keys(resolved.iter().map(|(e, _)| e), &def.schema);
             let mut sorter =
                 crate::sort::Sorter::new(asc, colls, offset, limit, crate::sort::sort_max_rows());
             // Late materialisation: with a small LIMIT nearly every scanned row
@@ -11436,8 +11550,9 @@ async fn select_inner(
                         }
                     }
                     keys.clear();
-                    for (e, _) in &resolved {
-                        keys.push(predicate::eval_row(e, &def.schema, &probe_buf)?);
+                    for (at, (e, _)) in resolved.iter().enumerate() {
+                        let v = predicate::eval_row(e, &def.schema, &probe_buf)?;
+                        keys.push(predicate::text_key(text_keys.as_deref(), at, v));
                     }
                     if !sorter.admits(&keys) {
                         continue;
@@ -11665,7 +11780,8 @@ fn finish_materialized_select(
             aggregate::run(&schema, &projection, group_by, rows, group_concat_max_len)?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -12619,10 +12735,19 @@ async fn streaming_join_aggregate(
     // The grouped output holds only the projection; an ORDER BY key outside it
     // (`ORDER BY x.id` beside a projected `y.id`) needs join_select's hidden
     // columns.
-    let (order_positions, unmatched) = order_by_output_position(order_exprs, &select.projection);
+    let (order_positions, unmatched) =
+        order_by_output_position(order_exprs, &select.projection, None);
     if !unmatched.is_empty() {
         return Ok(None);
     }
+    // HAVING's aggregates the select list does not have (`HAVING MAX(t2.b) >
+    // 3`), computed as hidden columns after it and dropped after HAVING.
+    let mut projection = select.projection.clone();
+    projection.extend(having_hidden_items(
+        &select.projection,
+        select.having.as_ref(),
+    ));
+    let hidden = projection.len() - select.projection.len();
     // A two-table RIGHT join is streamed by rewriting it to `B LEFT JOIN A` and
     // reordering the output columns back to (A, B) below.
     let swapped = rewrite_right_join(&select.from[0]);
@@ -12641,22 +12766,14 @@ async fn streaming_join_aggregate(
         if !pruned {
             return None;
         }
-        let plan = aggregate::build_plan(combined, &select.projection, group_by).ok()?;
+        let plan = aggregate::build_plan(combined, &projection, group_by).ok()?;
         let direct: Vec<usize> = plan
             .group_cols()
             .iter()
             .copied()
             .chain(plan.agg_input_cols())
             .collect();
-        join_needed_mask(
-            combined,
-            filter,
-            &select.projection,
-            group_by,
-            None,
-            &[],
-            &direct,
-        )
+        join_needed_mask(combined, filter, &projection, group_by, None, &[], &direct)
     };
     // Build the (left-deep) join chain: each partner into a hash table, driving
     // streamed. Handles two or more tables.
@@ -12684,7 +12801,7 @@ async fn streaming_join_aggregate(
     // Build the aggregation plan; if it isn't a plain aggregate/group plan we can
     // stream, fall back to join_select (which is the authoritative path and will
     // reproduce any real error).
-    let mut plan = match aggregate::build_plan(&schema, &select.projection, group_by) {
+    let mut plan = match aggregate::build_plan(&schema, &projection, group_by) {
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
@@ -12761,8 +12878,9 @@ async fn streaming_join_aggregate(
 
     // Finalise, then HAVING / ORDER BY / OFFSET-LIMIT over the (small) grouped
     // output -- exactly as join_select's aggregation branch does.
-    let (osch, orows) = sa.finalize()?;
-    let mut orows = apply_having(select.having.as_ref(), &select.projection, &osch, orows)?;
+    let (mut osch, orows) = sa.finalize()?;
+    let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
+    truncate_hidden_columns(&mut osch, &mut orows, hidden);
     order_output_rows(&mut orows, &osch, &order_positions)?;
     apply_offset_limit(&mut orows, offset, limit);
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, orows))))
@@ -12881,6 +12999,7 @@ async fn streaming_join_order(
     let prefix = ddef.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     let mut keybuf: Vec<Value> = Vec::with_capacity(resolved.len());
+    let text_keys = predicate::interval_text_keys(resolved.iter().map(|(e, _)| e), &schema);
     let selective = chain_is_selective(&steps);
     let mut bufs: Vec<ChainBuf> = (0..steps.len()).map(|_| ChainBuf::default()).collect();
     let mut permbuf: Vec<Value> = Vec::new();
@@ -12919,8 +13038,9 @@ async fn streaming_join_order(
                         // admission test first: under `LIMIT k` almost every joined
                         // row loses it, and a losing row should not be copied at all.
                         keybuf.clear();
-                        for (e, _) in &resolved {
-                            keybuf.push(predicate::eval_row(e, &schema, combined)?);
+                        for (at, (e, _)) in resolved.iter().enumerate() {
+                            let v = predicate::eval_row(e, &schema, combined)?;
+                            keybuf.push(predicate::text_key(text_keys.as_deref(), at, v));
                         }
                         if sorter.admits(&keybuf) {
                             sorter.push(std::mem::take(&mut keybuf), combined.to_vec())?;
@@ -13757,11 +13877,16 @@ fn per_row_column<'v>(
             ..source.clone()
         };
     }
-    let ty = values
-        .find(|v| !v.is_null())
-        .map(infer_val)
-        .or_else(|| predicate::time_arith_type(expr, column_of))
-        .unwrap_or(ColumnType::Text);
+    // `v + INTERVAL 1 DAY` over a VARCHAR is text, its dates sent as such.
+    let ty = if predicate::is_interval_text(expr, column_of) {
+        ColumnType::Text
+    } else {
+        values
+            .find(|v| !v.is_null())
+            .map(infer_val)
+            .or_else(|| predicate::time_arith_type(expr, column_of))
+            .unwrap_or(ColumnType::Text)
+    };
     ColumnDef {
         name,
         ty,
@@ -13770,7 +13895,7 @@ fn per_row_column<'v>(
         qualifier: Vec::new(),
         result_metadata: elyra_core::ResultColumnMetadata {
             fractional_digits: predicate::fractional_digits_with(expr, column_of),
-            ..expression_metadata(expr)
+            ..expression_metadata(expr, column_of)
         },
     }
 }
@@ -13812,19 +13937,22 @@ async fn join_correlated_select(
     }
 
     if aggregating {
-        let (out_schema, out_rows) = aggregate::run(
-            &schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut out_schema, out_rows) = aggregate::run(
+            &schema,
+            &projection,
             &group_by,
             kept,
             db.group_concat_max_len(),
         )?;
-        let mut out_rows = apply_having(
-            select.having.as_ref(),
-            &select.projection,
-            &out_schema,
-            out_rows,
-        )?;
+        let mut out_rows =
+            apply_having(select.having.as_ref(), &projection, &out_schema, out_rows)?;
+        truncate_hidden_columns(&mut out_schema, &mut out_rows, hidden);
         let output_order =
             resolve_output_order_expressions(&order_exprs, &select.projection, &out_schema);
         order_output_rows(&mut out_rows, &out_schema, &output_order)?;
@@ -14056,7 +14184,10 @@ async fn load_relation(
         let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| {
             Error::Query("a derived table (FROM (SELECT ...)) needs an alias".into())
         })?;
-        let (schema, rows) = run_subquery_schema(db, vindex, subquery).await?;
+        let (mut schema, rows) = run_subquery_schema(db, vindex, subquery).await?;
+        if !merged_by_mysql(subquery) {
+            stored_interval_texts(&mut schema);
+        }
         let schema = apply_col_aliases(schema, &alias_column_names(alias))?;
         let cols = qualify_columns(&schema, &qualifier);
         return Ok((cols, rows));
@@ -16025,7 +16156,7 @@ fn find_logical_column(schema: &Schema, name: &str, side: &str) -> Result<usize>
     }
 }
 
-fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+pub(crate) fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
     match operator {
         JoinOperator::Inner(constraint)
         | JoinOperator::LeftOuter(constraint)
@@ -20408,7 +20539,7 @@ async fn multi_update(
     let mut per_target: Vec<TargetRows> = Vec::new();
     for joined in rows {
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
@@ -20544,7 +20675,7 @@ async fn multi_delete(
     > = std::collections::HashMap::new();
     for joined in rows {
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
@@ -21025,8 +21156,11 @@ fn resolve_output_order_expressions(
                     _ => return None,
                 };
                 (projected_expr == order_expr)
-                    .then(|| output_schema.columns.get(index))
+                    .then(|| {
+                        item_output_position(projection, index, Some(output_schema.columns.len()))
+                    })
                     .flatten()
+                    .and_then(|at| output_schema.columns.get(at))
                     .map(|column| column.name.clone())
             });
             match output_name {
@@ -21167,19 +21301,26 @@ fn project_exprs(
                     schema.columns[idx].collation,
                 ),
                 None => (
-                    out_rows
-                        .iter()
-                        .map(|r| &r[ci])
-                        .find(|v| !v.is_null())
-                        .map(infer_val)
-                        .or_else(|| {
-                            predicate::time_arith_type(e, &|arg| {
-                                direct_column(arg).map(|i| schema.columns[i].clone())
-                            })
+                    // `v + INTERVAL 1 DAY` over a VARCHAR is text.
+                    (predicate::is_interval_text(e, &|arg| {
+                        direct_column(arg).map(|i| schema.columns[i].clone())
+                    }))
+                    .then_some(ColumnType::Text)
+                    .or_else(|| {
+                        out_rows
+                            .iter()
+                            .map(|r| &r[ci])
+                            .find(|v| !v.is_null())
+                            .map(infer_val)
+                    })
+                    .or_else(|| {
+                        predicate::time_arith_type(e, &|arg| {
+                            direct_column(arg).map(|i| schema.columns[i].clone())
                         })
-                        // A predicate over no rows, or only NULLs, is a BIGINT.
-                        .or_else(|| crate::aggregate::is_predicate(e).then_some(ColumnType::Int))
-                        .unwrap_or(ColumnType::Text),
+                    })
+                    // A predicate over no rows, or only NULLs, is a BIGINT.
+                    .or_else(|| crate::aggregate::is_predicate(e).then_some(ColumnType::Int))
+                    .unwrap_or(ColumnType::Text),
                     true,
                     // `x COLLATE utf8mb4_bin AS k` keeps its collation, so
                     // `DISTINCT` and `ORDER BY k` compare it that way.
@@ -21212,7 +21353,9 @@ fn project_exprs(
                     fractional_digits: predicate::fractional_digits_with(e, &|arg| {
                         direct_column(arg).map(|i| schema.columns[i].clone())
                     }),
-                    ..expression_metadata(e)
+                    ..expression_metadata(e, &|arg| {
+                        direct_column(arg).map(|i| schema.columns[i].clone())
+                    })
                 },
                 (None, Proj::Col(_)) => Default::default(),
             },
@@ -21241,14 +21384,22 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
 
 /// Result metadata an expression carries by itself: the fractional-second
 /// digits of `CAST(x AS DATETIME(n))` / `TIME(n)`, which is also what a
-/// `TIMESTAMP '… .25'` literal becomes, and of `ADDTIME()` over constants.
-fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
-    elyra_core::ResultColumnMetadata {
-        fractional_digits: predicate::cast_fractional_digits(expr),
-        year: predicate::is_year_expr(expr),
-        hybrid: predicate::is_hybrid_expr(expr),
-        ..Default::default()
-    }
+/// `TIMESTAMP '… .25'` literal becomes, and of `ADDTIME()` over constants;
+/// and an interval's mark as text (see [`predicate::with_interval_text`]).
+fn expression_metadata(
+    expr: &Expr,
+    column: predicate::ColumnOf<'_>,
+) -> elyra_core::ResultColumnMetadata {
+    predicate::with_interval_text(
+        expr,
+        column,
+        elyra_core::ResultColumnMetadata {
+            fractional_digits: predicate::cast_fractional_digits(expr),
+            year: predicate::is_year_expr(expr),
+            hybrid: predicate::is_hybrid_expr(expr),
+            ..Default::default()
+        },
+    )
 }
 
 fn infer_val(v: &Value) -> ColumnType {
@@ -21349,9 +21500,36 @@ fn aggregate_projection_with_hidden(
 ///
 /// Returns the rewritten list and the indices of entries that are neither
 /// positional nor matched, so a caller can append those as hidden columns.
+/// The output column of the select-list item `index`. A `*` before it stands
+/// for any number of columns: the item is then counted from the end of the
+/// output, `width` columns wide (`SELECT t.*, COUNT(*) AS n, <hidden t.id>`),
+/// and is not known where `width` is not, or where a `*` follows it too.
+fn item_output_position(
+    projection: &[sqlparser::ast::SelectItem],
+    index: usize,
+    width: Option<usize>,
+) -> Option<usize> {
+    use sqlparser::ast::SelectItem;
+    let star = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    if !projection[..index].iter().any(star) {
+        return Some(index);
+    }
+    if projection[index..].iter().any(star) {
+        return None;
+    }
+    width?.checked_sub(projection.len() - index)
+}
+
 fn order_by_output_position(
     order: &[(Expr, bool)],
     projection: &[sqlparser::ast::SelectItem],
+    // The output's width, when it is known: see [`item_output_position`].
+    width: Option<usize>,
 ) -> (Vec<(Expr, bool)>, Vec<usize>) {
     use sqlparser::ast::SelectItem;
     let mut unmatched = Vec::new();
@@ -21365,13 +21543,16 @@ fn order_by_output_position(
             let bare = matches!(e, Expr::Identifier(_))
                 .then(|| ident_name(e))
                 .flatten();
-            let position = projection.iter().position(|item| match item {
-                SelectItem::UnnamedExpr(expr) => expr == e,
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
-                }
-                _ => false,
-            });
+            let position = projection
+                .iter()
+                .position(|item| match item {
+                    SelectItem::UnnamedExpr(expr) => expr == e,
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
+                    }
+                    _ => false,
+                })
+                .and_then(|index| item_output_position(projection, index, width));
             match position {
                 Some(pos) => (
                     Expr::Value(sqlparser::ast::Value::Number((pos + 1).to_string(), false)),
@@ -21677,6 +21858,17 @@ fn having_over_output(
         })
         .flatten();
     let resolve = |parts: &[Ident]| -> Result<Expr> {
+        // A qualified name an item is as written, aliased or not (`SELECT
+        // t.c AS x ... HAVING t.c > 1`).
+        if parts.len() > 1 {
+            let written = Expr::CompoundIdentifier(parts.to_vec()).to_string();
+            let item = items
+                .as_ref()
+                .and_then(|items| items.iter().position(|item| *item == written));
+            if let Some(at) = item {
+                return Ok(Expr::Identifier(Ident::new(format!("__elyra_having_{at}"))));
+            }
+        }
         let last = parts.last().map(|p| p.value.as_str()).unwrap_or_default();
         let qualifier = parts.len().checked_sub(2).map(|i| parts[i].value.as_str());
         let hits: Vec<usize> = schema
@@ -22466,7 +22658,16 @@ fn window_rows(
                 .unwrap_or_default()
                 .to_owned(),
         );
+        // `v + INTERVAL 1 DAY` over a VARCHAR is text: beside a window, a
+        // VARCHAR(29), as MySQL's temporary table makes it.
+        let interval_text = source.is_none()
+            && matches!(&planned.evaluator, Out::Plain(e) if predicate::is_interval_text(e, &|arg| {
+                direct_column(arg).and_then(|i| schema.columns.get(i).cloned())
+            }));
         let ty = source.map(|column| column.ty.clone()).unwrap_or_else(|| {
+            if interval_text {
+                return ColumnType::Text;
+            }
             out_rows
                 .iter()
                 .map(|row| &row[column_index])
@@ -22488,7 +22689,11 @@ fn window_rows(
                 |column| column.collation,
             ),
             qualifier: Vec::new(),
-            result_metadata: source.map_or_else(Default::default, |column| column.result_metadata),
+            result_metadata: match source {
+                Some(column) => column.result_metadata,
+                None if interval_text => predicate::stored_interval_text(Default::default()),
+                None => Default::default(),
+            },
         });
     }
     let out_schema = Schema::with_tables(cols, tables);
@@ -22505,6 +22710,16 @@ fn window_rows(
             .iter()
             .map(|(e, _)| expr_has_window(e))
             .collect();
+        // Whether each key sorts by an interval's text, decided once: as an
+        // expression of the output columns, else of the base row.
+        let text: Vec<bool> = order_exprs
+            .iter()
+            .map(|(e, _)| {
+                predicate::is_interval_text_key(e, &out_schema)
+                    || predicate::is_interval_text_key(e, schema)
+            })
+            .collect();
+        let text_keys = text.contains(&true).then_some(text);
         for (i, orow) in out_rows.iter().enumerate() {
             let mut k = Vec::with_capacity(order_exprs.len());
             for (at, (e, _)) in order_exprs.iter().enumerate() {
@@ -22535,10 +22750,22 @@ fn window_rows(
                     _ => None,
                 };
                 let v = match position {
-                    Some(at) => orow[at].clone(),
+                    Some(column) => {
+                        let mut v = orow[column].clone();
+                        let column = &out_schema.columns[column];
+                        if column.ty == ColumnType::Text
+                            && column.result_metadata.interval_text.is_some()
+                        {
+                            interval_text_value(&mut v);
+                        }
+                        v
+                    }
                     None => match predicate::eval_row(e, &out_schema, orow) {
-                        Ok(v) => v,
-                        Err(_) => predicate::eval_row(e, schema, &rows[i])?,
+                        Ok(v) => predicate::text_key(text_keys.as_deref(), at, v),
+                        Err(_) => {
+                            let v = predicate::eval_row(e, schema, &rows[i])?;
+                            predicate::text_key(text_keys.as_deref(), at, v)
+                        }
                     },
                 };
                 k.push(v);
@@ -24843,7 +25070,8 @@ async fn static_table_with_joins_schema(
                 ctes,
                 ROW_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("on clause"))?;
         }
         schema = match using_keys {
             Some(keys) => {
@@ -24867,17 +25095,8 @@ async fn static_select_schema(
         source = combined_join_schema(&source, &schema);
     }
 
-    if let Some(selection) = &select.selection {
-        Box::pin(validate_expression_columns(
-            db,
-            selection,
-            &source,
-            outer,
-            ctes,
-            ROW_FUNCTIONS,
-        ))
-        .await?;
-    }
+    // The select list first, then WHERE, as MySQL reads them: a name two
+    // relations have is 1052 for the first clause that has it.
     for item in &select.projection {
         if let sqlparser::ast::SelectItem::UnnamedExpr(expression)
         | sqlparser::ast::SelectItem::ExprWithAlias {
@@ -24892,8 +25111,21 @@ async fn static_select_schema(
                 ctes,
                 PROJECTION_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("field list"))?;
         }
+    }
+    if let Some(selection) = &select.selection {
+        Box::pin(validate_expression_columns(
+            db,
+            selection,
+            &source,
+            outer,
+            ctes,
+            ROW_FUNCTIONS,
+        ))
+        .await
+        .map_err(ambiguous_in("where clause"))?;
     }
     let default_table = single_relation_alias(select);
     let output = project_exprs(&select.projection, &source, &[], default_table.as_deref())
@@ -25269,12 +25501,19 @@ async fn query_sources(
                     }
                 }
             }
-            let columns = known.then(|| {
-                source
-                    .columns
-                    .iter()
+            // Read only for `HAVING`'s warning (see `selectref::Source`).
+            let tables = known
+                && select.having.is_some()
+                && Box::pin(stored_tables_only(db, select, &ctes)).await;
+            let columns = known.then(|| crate::selectref::Source {
+                // The columns a bare name can be: not the two a `USING` or
+                // `NATURAL` join made one of.
+                columns: source
+                    .unqualified_indices()
+                    .map(|at| &source.columns[at])
                     .map(|column| (column.qualifier.clone(), column_name(column).to_owned()))
-                    .collect::<Vec<_>>()
+                    .collect(),
+                tables,
             });
             // Two FROMs written alike in different scopes (a CTE's name
             // shadowed) are known only when they agree.
@@ -25293,6 +25532,43 @@ async fn query_sources(
             Box::pin(query_sources(db, &child, &ctes, want, sources)).await;
         }
     }
+}
+
+/// Whether every relation of the FROM of `select` is a stored table: not a
+/// view, a CTE (of `ctes`), a derived table or an `INFORMATION_SCHEMA` one.
+async fn stored_tables_only(
+    db: &Session,
+    select: &Select,
+    ctes: &std::collections::HashMap<String, Schema>,
+) -> bool {
+    let mut factors: Vec<&TableFactor> = Vec::new();
+    for from in &select.from {
+        factors.push(&from.relation);
+        factors.extend(from.joins.iter().map(|join| &join.relation));
+    }
+    for factor in factors {
+        let TableFactor::Table { name, .. } = factor else {
+            return false;
+        };
+        if let [relation] = name.0.as_slice() {
+            if ctes.contains_key(&relation.value.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        if information_schema_view(factor).is_some() {
+            return false;
+        }
+        if local_relation(db, factor).is_some() {
+            continue;
+        }
+        let Ok(table) = stored_table_ident(db, name) else {
+            return false;
+        };
+        if !matches!(catalog::load_view(db, &table).await, Ok(None)) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Result<()> {
@@ -25359,9 +25635,7 @@ pub async fn create_view(
     // Who the view runs as: the `DEFINER` clause, or whoever creates it.
     let clauses = db.take_view_clauses().unwrap_or_default();
     let security = crate::definer::ViewSecurity {
-        definer: clauses
-            .definer
-            .unwrap_or_else(|| format!("{}@%", db.identity().user)),
+        definer: clauses.definer.unwrap_or_else(|| db.identity().account()),
         invoker: clauses.invoker,
     };
     db.commit_write(
@@ -26752,14 +27026,21 @@ async fn correlated_select(
     }
 
     if !group_by.is_empty() || aggregate::projection_has_aggregate(&select.projection) {
-        let (schema, out) = aggregate::run(
-            &def.schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut schema, out) = aggregate::run(
+            &def.schema,
+            &projection,
             group_by,
             matched,
             db.group_concat_max_len(),
         )?;
-        let mut out = apply_having(select.having.as_ref(), &select.projection, &schema, out)?;
+        let mut out = apply_having(select.having.as_ref(), &projection, &schema, out)?;
+        truncate_hidden_columns(&mut schema, &mut out, hidden);
         order_output_rows(&mut out, &schema, order_exprs)?;
         apply_offset_limit(&mut out, offset, limit);
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
@@ -27345,13 +27626,15 @@ async fn sort_rows_with_subqueries(
 ) -> Result<()> {
     let mut check = db.cancel_check();
     let mut keyed = Vec::with_capacity(rows.len());
+    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
     for (position, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
-        for (expr, _) in order {
+        for (at, (expr, _)) in order.iter().enumerate() {
             let bound = bind(expr, row)?;
             let resolved = resolve_subqueries_with_outer(db, vindex, bound, schema, row).await?;
-            keys.push(predicate::eval_row(&resolved, schema, row)?);
+            let v = predicate::eval_row(&resolved, schema, row)?;
+            keys.push(predicate::text_key(text_keys.as_deref(), at, v));
         }
         keyed.push((keys, position));
     }
@@ -27394,11 +27677,85 @@ async fn scalar_subquery_value(
     if rows.len() > 1 {
         return Err(Error::SubqueryRows);
     }
+    // `(SELECT v + INTERVAL 1 DAY ...) + 0` is 2024 in MySQL: the text.
+    interval_text_rows(&stream.schema, &mut rows);
     Ok(rows
         .into_iter()
         .next()
         .and_then(|row| row.into_iter().next())
         .unwrap_or(Value::Null))
+}
+
+/// The values of `rows` in each column of `schema` that is an interval's
+/// text (see [`elyra_core::IntervalText`]) made that text, as MySQL writes
+/// them to a temporary table: a derived table's, a set operation's branch's
+/// or a subquery's rows. An interval keeps its dates while it is computed,
+/// so that a number made of it is MySQL's (`+ 0` is `20240201`); a row
+/// passed on is compared, hashed, grouped and de-duplicated by its values,
+/// and the date 2024-02-01 and the text '2024-02-01' were two values: `v +
+/// INTERVAL 1 DAY ... UNION SELECT '2024-02-01'` was two rows, a join on the
+/// text found none.
+pub(crate) fn interval_text_rows(schema: &Schema, rows: &mut [Vec<Value>]) {
+    let columns: Vec<usize> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.ty == ColumnType::Text && c.result_metadata.interval_text.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if columns.is_empty() {
+        return;
+    }
+    for row in rows {
+        for &i in &columns {
+            if let Some(value) = row.get_mut(i) {
+                interval_text_value(value);
+            }
+        }
+    }
+}
+
+/// Whether MySQL merges the derived table `q` into the query that selects
+/// from it, rather than writing its rows to a temporary table: it has no
+/// `LIMIT`, aggregate, `HAVING` or set operation (`DISTINCT`, `GROUP BY` and
+/// windows mark their columns themselves), and reads a table: one without
+/// `FROM` is a row of constants MySQL writes out. Of one it merges, an
+/// interval's text is still the interval (see [`elyra_core::IntervalText`]).
+fn merged_by_mysql(q: &SqlQuery) -> bool {
+    let SetExpr::Select(select) = q.body.as_ref() else {
+        return false;
+    };
+    !select.from.is_empty()
+        && q.limit.is_none()
+        && q.offset.is_none()
+        && q.fetch.is_none()
+        && select.having.is_none()
+        && !select.projection.iter().any(|item| match item {
+            sqlparser::ast::SelectItem::UnnamedExpr(e)
+            | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                crate::aggregate::contains_aggregate(e)
+            }
+            _ => false,
+        })
+}
+
+/// The columns of `schema` that are an interval's text, as the text MySQL
+/// writes to a temporary table (see [`elyra_core::IntervalText::Stored`]).
+fn stored_interval_texts(schema: &mut Schema) {
+    for column in &mut schema.columns {
+        if column.result_metadata.interval_text.is_some() {
+            column.result_metadata = predicate::stored_interval_text(column.result_metadata);
+        }
+    }
+}
+
+/// `value`, of an interval's text, as that text (see [`interval_text_rows`]).
+fn interval_text_value(value: &mut Value) {
+    if matches!(value, Value::Date(_) | Value::DateTime(_) | Value::Time(_)) {
+        if let Some(text) = value.to_wire_string() {
+            *value = Value::Text(text);
+        }
+    }
 }
 
 /// Like [`run_subquery`] but errors fail-safe if the result exceeds `cap` rows,
@@ -27426,6 +27783,7 @@ async fn run_subquery_capped(
                     )));
                 }
             }
+            interval_text_rows(&stream.schema, &mut rows);
             Ok(rows)
         }
         QueryResult::Affected(_)
@@ -27892,6 +28250,7 @@ async fn materialize_query_result(result: QueryResult) -> Result<(Schema, Vec<Ve
                 }
                 rows.extend(batch);
             }
+            interval_text_rows(&schema, &mut rows);
             Ok((schema, rows))
         }
         QueryResult::Affected(_)
@@ -30527,11 +30886,13 @@ fn sort_full_rows(
     // expensive (any expression), so observe the deadline while doing it.
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
     for (i, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
-        for (e, _) in order {
-            keys.push(predicate::eval_row(e, schema, row)?);
+        for (at, (e, _)) in order.iter().enumerate() {
+            let v = predicate::eval_row(e, schema, row)?;
+            keys.push(predicate::text_key(text_keys.as_deref(), at, v));
         }
         keyed.push((keys, i));
     }
@@ -30549,11 +30910,16 @@ fn sort_mutation_matches(
 ) -> Result<()> {
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed = Vec::with_capacity(rows.len());
+    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
     for (position, (_, row)) in rows.iter().enumerate() {
         check.tick()?;
         let keys = order
             .iter()
-            .map(|(expr, _)| predicate::eval_row(expr, schema, row))
+            .enumerate()
+            .map(|(at, (expr, _))| {
+                let v = predicate::eval_row(expr, schema, row)?;
+                Ok(predicate::text_key(text_keys.as_deref(), at, v))
+            })
             .collect::<Result<Vec<_>>>()?;
         keyed.push((keys, position));
     }
@@ -30626,13 +30992,29 @@ fn order_output_rows(
             Key::Expr(e) => predicate::cmp_collation(e, e, schema),
         })
         .collect();
+    // Whether each key sorts by an interval's text, decided once.
+    let text: Vec<bool> = cols
+        .iter()
+        .map(|key| match key {
+            Key::Column(c) => {
+                let column = &schema.columns[*c];
+                column.ty == ColumnType::Text && column.result_metadata.interval_text.is_some()
+            }
+            Key::Expr(e) => predicate::is_interval_text_key(e, schema),
+        })
+        .collect();
+    let text_keys = text.contains(&true).then_some(text);
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         let key = cols
             .iter()
-            .map(|key| match key {
-                Key::Column(c) => Ok(row[*c].clone()),
-                Key::Expr(e) => predicate::eval_row(e, schema, row),
+            .enumerate()
+            .map(|(at, key)| {
+                let v = match key {
+                    Key::Column(c) => row[*c].clone(),
+                    Key::Expr(e) => predicate::eval_row(e, schema, row)?,
+                };
+                Ok(predicate::text_key(text_keys.as_deref(), at, v))
             })
             .collect::<Result<Vec<Value>>>()?;
         keyed.push((key, i));
@@ -30986,6 +31368,31 @@ fn coerce_default(v: Value, col: &ColumnDef) -> Result<Value> {
         }
         other => other,
     }
+}
+
+/// `v` set to the procedure variable `name` declared as the date or time
+/// `ty` with `digits` fractional digits: converted and rounded as a column of
+/// the type converts it, in strict SQL mode or not.
+pub(crate) fn typed_variable(
+    name: &str,
+    v: Value,
+    ty: &ColumnType,
+    digits: u8,
+    strict: bool,
+) -> Result<Value> {
+    // A zero month or day (`'2024-00-10'`) is kept where `NO_ZERO_IN_DATE`
+    // allows it, as MySQL keeps it; ElyraSQL's dates cannot hold one, and
+    // it was the zero date.
+    if matches!(ty, ColumnType::Date | ColumnType::DateTime)
+        && matches!(v, Value::Text(_))
+        && !diag::modes().no_zero_in_date
+        && stored_datetime_checked(&v) == Err(elyra_core::datetime::NotADate::ZeroInDate)
+    {
+        return Ok(v);
+    }
+    let mut column = ColumnDef::new(name, ty.clone(), true);
+    column.result_metadata.fractional_digits = Some(digits);
+    coerce_to_column(v, &column, strict)
 }
 
 /// `v` as written to `col`, in strict SQL mode or not: converted to its

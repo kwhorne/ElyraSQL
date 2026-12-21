@@ -383,9 +383,10 @@ fn parse_extract(parser: &mut Parser) -> Result<Expr, ParserError> {
 
 /// What a unit can move: a DATE stays a DATE for [`UnitKind::Date`] units
 /// (`YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, `YEAR_MONTH`), and a TIME stays
-/// a TIME for [`UnitKind::Time`] units (`HOUR` through `MICROSECOND`, and the
-/// compound units without a day). The `DAY_*` units are neither: either
-/// operand gives a DATETIME. This is how MySQL's `Item_date_add_interval`
+/// a TIME for [`UnitKind::Time`] units (`HOUR` through `MICROSECOND`, the
+/// compound units without a day, and `DAY_MICROSECOND`). `DAY_HOUR`,
+/// `DAY_MINUTE` and `DAY_SECOND` are neither: either operand gives a
+/// DATETIME. This is how MySQL's `Item_date_add_interval`
 /// types its result.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum UnitKind {
@@ -451,10 +452,12 @@ impl Compound {
     pub(crate) fn kind(self) -> UnitKind {
         match self {
             Compound::YearMonth => UnitKind::Date,
-            Compound::DayMicrosecond
-            | Compound::DaySecond
-            | Compound::DayMinute
-            | Compound::DayHour => UnitKind::DayTime,
+            // `DAY_MICROSECOND` keeps a TIME a TIME, unlike the other `DAY_*`
+            // units: MySQL tests for a time unit by its position in
+            // `interval_type`, and `DAY_MICROSECOND` sits among
+            // `HOUR_MINUTE` ... `SECOND_MICROSECOND` there. `TIME '10:00' +
+            // INTERVAL '1 1:1:1.5' DAY_MICROSECOND` is `35:01:01.500000`.
+            Compound::DaySecond | Compound::DayMinute | Compound::DayHour => UnitKind::DayTime,
             _ => UnitKind::Time,
         }
     }
@@ -578,6 +581,9 @@ pub(crate) fn interval_int(value: &Value) -> elyra_core::Result<Option<i64>> {
         }
         Value::Float(f) => Some(double_int(*f)),
         Value::Text(s) | Value::Json(s) => Some(text_int(s)?),
+        // A binary string is read as its text, as MySQL reads one: a
+        // VARBINARY `'2'` is 2. It was read as a DOUBLE, 0.
+        Value::Bytes(b) => Some(text_int(&String::from_utf8_lossy(b))?),
         Value::Date(_) | Value::DateTime(_) | Value::Time(_) => match value.temporal_number() {
             Some(number) => return interval_int(&number),
             None => None,
@@ -660,6 +666,10 @@ fn decimal_micros(value: &Value) -> elyra_core::Result<Option<i128>> {
         Value::Float(f) => {
             let (negative, digits, point, _) = read_decimal(&format!("{f}"));
             (negative, digits, point)
+        }
+        // A binary string is read as its text.
+        Value::Bytes(b) => {
+            return decimal_micros(&Value::Text(String::from_utf8_lossy(b).into_owned()))
         }
         Value::Text(s) | Value::Json(s) => {
             let (negative, digits, point, clean) = read_decimal(s);

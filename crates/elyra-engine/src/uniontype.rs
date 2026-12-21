@@ -162,6 +162,12 @@ fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultCol
         // and the binary protocol dropped the connection mid-result.
         metadata.year &= other.year;
         metadata.zerofill &= other.zerofill;
+        // An interval's text only when every branch's is, and then the
+        // text MySQL writes to the set operation's temporary table.
+        metadata.interval_text = metadata
+            .interval_text
+            .zip(other.interval_text)
+            .map(|_| elyra_core::IntervalText::Stored);
         // An INT and a SMALLINT are an INT, as MySQL widens them; with a
         // BIGINT, a BIGINT.
         metadata.declared_int = metadata

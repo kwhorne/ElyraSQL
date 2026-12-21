@@ -714,32 +714,47 @@ pub fn build_plan(
                 // `MAX(doc->>'$.s')` keeps the `_bin` of its argument.
                 collation: crate::predicate::derived_collation(expr).unwrap_or(ci),
                 qualifier: Vec::new(),
-                // `MAX(b)` over a `DATETIME(3)` is a `DATETIME(3)` too.
-                result_metadata: elyra_core::ResultColumnMetadata {
-                    fractional_digits: match func {
-                        AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
-                            ident_index(arg, schema)
-                                .and_then(|i| schema.columns[i].result_metadata.fractional_digits)
-                                .or_else(|| crate::predicate::cast_fractional_digits(arg))
-                        }),
-                        _ => None,
-                    },
-                    // `MIN(y)` over a YEAR is a YEAR.
-                    year: matches!(func, AggFunc::Min | AggFunc::Max)
-                        && agg_arg(f).0.is_some_and(|arg| {
-                            ident_index(arg, schema)
-                                .is_some_and(|i| schema.columns[i].result_metadata.year)
-                                || crate::predicate::is_year_expr(arg)
-                        }),
-                    // `MAX(t)` over a TINYINT or an INT is one too.
-                    declared_int: match func {
-                        AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
-                            ident_index(arg, schema)
-                                .and_then(|i| schema.columns[i].result_metadata.declared_int)
-                        }),
-                        _ => None,
-                    },
-                    ..Default::default()
+                // `MAX(b)` over a `DATETIME(3)` is a `DATETIME(3)` too, and
+                // `MAX(v + INTERVAL 1 DAY)` over a VARCHAR an interval's text.
+                result_metadata: {
+                    let metadata = elyra_core::ResultColumnMetadata {
+                        fractional_digits: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                                ident_index(arg, schema)
+                                    .and_then(|i| {
+                                        schema.columns[i].result_metadata.fractional_digits
+                                    })
+                                    .or_else(|| crate::predicate::cast_fractional_digits(arg))
+                            }),
+                            _ => None,
+                        },
+                        // `MIN(y)` over a YEAR is a YEAR.
+                        year: matches!(func, AggFunc::Min | AggFunc::Max)
+                            && agg_arg(f).0.is_some_and(|arg| {
+                                ident_index(arg, schema)
+                                    .is_some_and(|i| schema.columns[i].result_metadata.year)
+                                    || crate::predicate::is_year_expr(arg)
+                            }),
+                        // `MAX(t)` over a TINYINT or an INT is one too.
+                        declared_int: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                                ident_index(arg, schema)
+                                    .and_then(|i| schema.columns[i].result_metadata.declared_int)
+                            }),
+                            _ => None,
+                        },
+                        ..Default::default()
+                    };
+                    match (func, agg_arg(f).0) {
+                        (AggFunc::Min | AggFunc::Max, Some(arg)) => {
+                            crate::predicate::with_interval_text(
+                                arg,
+                                &|e| ident_index(e, schema).map(|i| schema.columns[i].clone()),
+                                metadata,
+                            )
+                        }
+                        _ => metadata,
+                    }
                 },
             });
             plan.push(OutCol::Agg(slot));
@@ -769,13 +784,25 @@ pub fn build_plan(
                         .unwrap_or(ci),
                     qualifier: Vec::new(),
                     // `YEAR(d)` here is an integer: grouped, MySQL sends it
-                    // as one, not as a YEAR.
-                    result_metadata: elyra_core::ResultColumnMetadata {
-                        hybrid: crate::predicate::is_hybrid_expr(expr),
-                        fractional_digits: crate::predicate::fractional_digits_with(expr, &|arg| {
+                    // as one, not as a YEAR. `v + INTERVAL 1 DAY` over a
+                    // grouped VARCHAR is a VARCHAR(29), as MySQL's temporary
+                    // table makes it, no longer the STRING.
+                    result_metadata: {
+                        let metadata = elyra_core::ResultColumnMetadata {
+                            hybrid: crate::predicate::is_hybrid_expr(expr),
+                            fractional_digits: crate::predicate::fractional_digits_with(
+                                expr,
+                                &|arg| ident_index(arg, schema).map(|i| schema.columns[i].clone()),
+                            ),
+                            ..Default::default()
+                        };
+                        if crate::predicate::is_interval_text(expr, &|arg| {
                             ident_index(arg, schema).map(|i| schema.columns[i].clone())
-                        }),
-                        ..Default::default()
+                        }) {
+                            crate::predicate::stored_interval_text(metadata)
+                        } else {
+                            metadata
+                        }
                     },
                 });
                 plan.push(OutCol::Computed(Box::new(expr.clone())));
@@ -802,7 +829,12 @@ pub fn build_plan(
                 .or_else(|| crate::predicate::derived_collation(expr))
                 .unwrap_or(ci),
             qualifier: Vec::new(),
-            result_metadata: Default::default(),
+            // `MAX(v) + INTERVAL 1 DAY` over a VARCHAR is an interval's text.
+            result_metadata: crate::predicate::with_interval_text(
+                expr,
+                &|arg| ident_index(arg, schema).map(|i| schema.columns[i].clone()),
+                Default::default(),
+            ),
         });
         plan.push(OutCol::Computed(Box::new(rewritten)));
     }
@@ -868,6 +900,52 @@ pub fn build_plan(
 /// Register an aggregate call, returning its slot in `aggs` (its type is pushed
 /// to `agg_types`). Shared by bare aggregates and aggregates nested in
 /// expressions.
+/// The argument a numeric aggregate reads in place of `e`, a column of an
+/// interval's text that is still the interval (a merged derived table's,
+/// view's or CTE's): its date's number, as MySQL's `SUM`, `AVG`, `STD`,
+/// `VAR_*` and `BIT_*` read the interval (`SUM(x)` over 2024-02-01 and
+/// 2024-02-29 05:06:07 is 20240249290808), a DOUBLE but for the bit
+/// aggregates. Its text's number was summed: 4048. `DISTINCT` reads the
+/// text MySQL wrote to a temporary table, as `MIN`/`MAX` return it.
+fn interval_number(func: AggFunc, distinct: bool, e: &Expr, schema: &Schema) -> Option<Expr> {
+    use sqlparser::ast::{BinaryOperator, CastKind, DataType, Value as SqlValue};
+    let numeric = matches!(
+        func,
+        AggFunc::Sum
+            | AggFunc::Avg
+            | AggFunc::StddevPop
+            | AggFunc::StddevSamp
+            | AggFunc::VarPop
+            | AggFunc::VarSamp
+    );
+    let bits = matches!(func, AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor);
+    let item = ident_index(e, schema).is_some_and(|ci| {
+        let column = &schema.columns[ci];
+        column.ty == ColumnType::Text
+            && column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
+    });
+    if distinct || !(numeric || bits) || !item {
+        return None;
+    }
+    // `x + 0` reads the text as the interval's date (see
+    // `predicate::member_number`).
+    let number = Expr::BinaryOp {
+        left: Box::new(e.clone()),
+        op: BinaryOperator::Plus,
+        right: Box::new(Expr::Value(SqlValue::Number("0".into(), false))),
+    };
+    Some(if bits {
+        number
+    } else {
+        Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(number),
+            data_type: DataType::Double,
+            format: None,
+        }
+    })
+}
+
 fn register_agg(
     mut func: AggFunc,
     f: &sqlparser::ast::Function,
@@ -891,6 +969,19 @@ fn register_agg(
     };
     validate_function_arity(&name, arity)?;
     let (arg_expr, distinct) = agg_arg(f);
+    let reread;
+    // A window's reads the text MySQL wrote to its temporary table.
+    let windowed = f.over.is_some();
+    let arg_expr = match arg_expr
+        .filter(|_| !windowed)
+        .and_then(|e| interval_number(func, distinct, e, schema))
+    {
+        Some(number) => {
+            reread = number;
+            Some(&reread)
+        }
+        None => arg_expr,
+    };
     // MySQL's grammar has no DISTINCT for the JSON aggregates (a 1064 there).
     if distinct && matches!(func, AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg) {
         return Err(Error::Parse(format!(
@@ -999,6 +1090,9 @@ fn register_agg(
             Some(ColumnType::Date) | Some(ColumnType::DateTime) | Some(ColumnType::Time) => {
                 ColumnType::Decimal(MAX_DECIMAL_PRECISION, temporal_digits)
             }
+            // Text sums as the numbers it reads as, a DOUBLE in MySQL. Typed
+            // as text, `SUM(v)` over a VARCHAR was sent as a string.
+            Some(ColumnType::Text) => ColumnType::Float,
             other => other.unwrap_or(ColumnType::Float),
         },
         // MIN and MAX return one of their values, so they are typed as the
@@ -1217,7 +1311,7 @@ fn operands_mut(expr: &mut Expr) -> Option<Vec<&mut Expr>> {
 }
 
 /// Does `expr` contain an aggregate function anywhere?
-fn contains_aggregate(expr: &Expr) -> bool {
+pub(crate) fn contains_aggregate(expr: &Expr) -> bool {
     agg_of(expr).is_some()
         || operands(expr).is_some_and(|ops| ops.into_iter().any(contains_aggregate))
 }
@@ -1662,6 +1756,13 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
         ident_index(arg, schema).map(|i| schema.columns[i].clone())
     }) {
         return ty;
+    }
+    // An interval not typed as a date or time by its operand is text: over
+    // a VARCHAR it is in MySQL. `MAX(v) + INTERVAL 1 DAY` was a DOUBLE, and
+    // its value, a date, could not be sent as one, which took the
+    // connection.
+    if crate::predicate::is_interval_expr(expr) {
+        return ColumnType::Text;
     }
     match expr {
         Expr::BinaryOp { op, .. } => {
