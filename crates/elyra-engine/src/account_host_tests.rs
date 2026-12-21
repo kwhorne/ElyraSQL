@@ -53,6 +53,7 @@ async fn login(e: &Engine, name: &str, host: &str) -> (Session, String) {
         user: id.clone(),
         host: if host == "%" { "10.0.0.5" } else { "localhost" }.into(),
         connection_id: 7,
+        configured: false,
     });
     s.activate_login_roles().await;
     (s, id)

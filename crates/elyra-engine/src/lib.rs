@@ -11,6 +11,8 @@ mod account_clause_tests;
 #[cfg(test)]
 mod account_host_tests;
 #[cfg(test)]
+mod account_session_tests;
+#[cfg(test)]
 mod account_statement_tests;
 mod aggregate;
 mod aggspill;
@@ -199,8 +201,36 @@ pub struct Engine {
     startup_accounts: std::sync::Arc<std::sync::RwLock<StartupAccounts>>,
 }
 
-/// Whether a name is an account configured at startup.
-pub type StartupAccounts = std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>;
+/// The accounts a server has that are stored nowhere: those configured at
+/// startup, and, while it has no accounts at all, whoever logs in.
+#[derive(Clone)]
+pub struct StartupAccounts {
+    /// Whether a name is an account configured at startup (`--user`,
+    /// `--auth`). It matches every host, and every login by that name uses
+    /// it.
+    pub configured: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether the server has no accounts at all now: every login is its
+    /// administrator, by any name.
+    pub open: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether `root`, when no stored account matches it, is the server's
+    /// own administrator as a definer: on a server started with no account
+    /// configured, the one procedures and triggers run as
+    /// (`crate::sessfn::DEFINER`) and its first views were created by. Not
+    /// on a server with accounts configured, where `root` is a name like
+    /// any other.
+    pub root_is_admin: bool,
+}
+
+impl Default for StartupAccounts {
+    /// An embedded engine's: `root` (`CURRENT_USER()` is `root@%`).
+    fn default() -> Self {
+        Self {
+            configured: std::sync::Arc::new(|name: &str| name == "root"),
+            open: std::sync::Arc::new(|| false),
+            root_is_admin: true,
+        }
+    }
+}
 
 /// One queue per table for autocommit statements re-run after losing a write
 /// conflict (see [`Engine::acquire_retry_gates`]).
@@ -218,20 +248,21 @@ impl Engine {
             retry_gates: RetryGates::default(),
             plans: std::sync::Arc::new(plancache::PlanCache::new()),
             node_read_only: None,
-            startup_accounts: std::sync::Arc::new(std::sync::RwLock::new(std::sync::Arc::new(
-                |name: &str| name == "root",
-            ))),
+            startup_accounts: std::sync::Arc::new(std::sync::RwLock::new(
+                StartupAccounts::default(),
+            )),
         }
     }
 
-    /// Tell the engine which names are accounts configured at startup --
-    /// the server's `--user` and `--auth` accounts, or any name while it
-    /// has no accounts at all. Such an account is stored nowhere and reads
-    /// everything: a view whose definer it is runs with no checks, and a
+    /// Tell the engine which accounts are stored nowhere -- the server's
+    /// `--user` and `--auth` accounts, or any name while it has no accounts
+    /// at all. Such an account holds the tier it was configured with and
+    /// reads everything: a view whose definer it is runs with no checks. A
     /// view whose definer matches no account and is none of these is
-    /// refused (1449), as in MySQL. Until this is called, `root` is the one
-    /// such account: an embedded session's (`CURRENT_USER()` is
-    /// `root@%`).
+    /// refused (1449), as in MySQL; a session whose account is none of
+    /// these and no longer stored holds nothing. Until this is called,
+    /// `root` is the one such account: an embedded session's
+    /// (`CURRENT_USER()` is `root@%`).
     pub fn set_startup_accounts(&self, accounts: StartupAccounts) {
         *self
             .startup_accounts
@@ -244,6 +275,17 @@ impl Engine {
     /// be read as another account's (`'k::b'`'s grant on `secret` as
     /// `'k'`'s on `b::secret`).
     pub async fn ambiguous_account_names(&self) -> elyra_core::Result<Vec<String>> {
+        Ok(self
+            .stored_account_names()
+            .await?
+            .into_iter()
+            .filter(|name| name.contains("::") || name.ends_with(':'))
+            .collect())
+    }
+
+    /// The name of every stored account (users and roles), once per
+    /// account: a name stored at two hosts is listed twice.
+    pub async fn stored_account_names(&self) -> elyra_core::Result<Vec<String>> {
         let sess = self.session();
         let prefix = elyra_core::users::USER_PREFIX.to_vec();
         let mut names = Vec::new();
@@ -252,10 +294,7 @@ impl Engine {
             let batch = sess.scan_batch(prefix.clone(), after, 512).await?;
             for (key, _) in &batch {
                 let id = String::from_utf8_lossy(&key[prefix.len()..]).to_string();
-                let name = elyra_core::users::id_name(&id);
-                if name.contains("::") || name.ends_with(':') {
-                    names.push(name.to_string());
-                }
+                names.push(elyra_core::users::id_name(&id).to_string());
             }
             if batch.len() < 512 {
                 break;
@@ -265,13 +304,64 @@ impl Engine {
         Ok(names)
     }
 
-    fn is_startup_account(&self, name: &str) -> bool {
-        let accounts = self
-            .startup_accounts
+    fn startup_accounts(&self) -> StartupAccounts {
+        self.startup_accounts
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        accounts(name)
+            .clone()
+    }
+
+    /// Whether `name` is an account stored nowhere: configured at startup,
+    /// or anyone while the server has no accounts.
+    fn is_startup_account(&self, name: &str) -> bool {
+        let accounts = self.startup_accounts();
+        (accounts.configured)(name) || (accounts.open)()
+    }
+
+    /// Whether `user`, as `sess` runs statements, is an account the server
+    /// vouches for without a stored record: one stored nowhere
+    /// ([`Engine::is_startup_account`]), the one the session logged in as
+    /// while the server had no accounts ([`Identity::configured`]), or any
+    /// account an embedded session -- one no server logged in -- is told
+    /// to run as. It keeps the tier the connection was given.
+    fn configured_account(&self, user: &str, sess: &Session) -> bool {
+        if self.is_startup_account(user) || !sess.logged_in() {
+            return true;
+        }
+        let identity = sess.identity();
+        identity.configured && identity.user == user
+    }
+
+    /// Whether `user` reads every table by being a configured account that
+    /// is stored nowhere ([`Engine::configured_account`]), as such an
+    /// account always has. A stored one has its grants.
+    async fn reads_every_table(&self, user: &str, sess: &Session) -> Result<bool> {
+        Ok(self.configured_account(user, sess) && !users::is_stored_account(sess, user).await?)
+    }
+
+    /// The tier a connection's `privilege` is worth for its next statement:
+    /// as given, unless the connection's account is a stored one that is
+    /// stored no more -- dropped while the session was open. Such a session
+    /// holds nothing past `Read`, and no grant (they went with the account),
+    /// so it reads no table either: an account without privileges. MySQL
+    /// keeps a dropped account's global privileges in its open sessions
+    /// until they end; ElyraSQL does not, and the tier the connection was
+    /// given at login -- its global grants then -- used to stay, and with no
+    /// record the account read every table.
+    async fn login_privilege(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        if user.is_empty()
+            || privilege <= Privilege::Read
+            || self.configured_account(user, sess)
+            || users::is_stored_account(sess, user).await?
+        {
+            return Ok(privilege);
+        }
+        Ok(Privilege::Read)
     }
 
     /// Tell the engine when its node serves reads only: the flag a server
@@ -311,6 +401,7 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Privilege> {
+        let privilege = self.login_privilege(privilege, user, sess).await?;
         if privilege >= Privilege::Admin || user.is_empty() {
             return Ok(privilege);
         }
@@ -869,9 +960,10 @@ impl Engine {
         // The `mysql` grant tables take global SELECT: ElyraSQL has no grants
         // on the `mysql` schema, which MySQL would also accept.
         if let Some(table) = grant_tables_read(stmt).first() {
-            let global_select = users::effective_global_privset(sess, user).await?
-                & elyra_core::users::priv_bits::SELECT
-                != 0;
+            let global_select = self.reads_every_table(user, sess).await?
+                || users::effective_global_privset(sess, user).await?
+                    & elyra_core::users::priv_bits::SELECT
+                    != 0;
             if !global_select {
                 return Err(users::table_denied(sess, user, "SELECT", table));
             }
@@ -881,9 +973,11 @@ impl Engine {
             return Ok(());
         }
         let restricted_possible = catalog::colgrants_exist(sess).await;
-        let global_select = users::effective_global_privset(sess, user).await?
-            & elyra_core::users::priv_bits::SELECT
-            != 0;
+        // An account stored nowhere reads every table; it has no grants.
+        let global_select = self.reads_every_table(user, sess).await?
+            || users::effective_global_privset(sess, user).await?
+                & elyra_core::users::priv_bits::SELECT
+                != 0;
         for t in &tables {
             let table_select = users::table_grant_privset(sess, user, t).await?
                 & elyra_core::users::priv_bits::SELECT
@@ -1074,8 +1168,8 @@ impl Engine {
         let reader = if security.invoker {
             user.to_string()
         } else {
-            let startup = |name: &str| self.is_startup_account(name);
-            match users::definer_account(sess, &security.definer, &startup).await? {
+            let accounts = self.startup_accounts();
+            match users::definer_account(sess, &security.definer, &accounts).await? {
                 users::Definer::Account(id) => id,
                 users::Definer::Startup => return Ok(()),
                 users::Definer::Missing => {
@@ -1669,6 +1763,8 @@ impl Engine {
         // a hostile query can't overflow the worker stack and abort the process.
         guard_sql_complexity(sql)?;
         Box::pin(self.resolve_current_role(user, sess)).await?;
+        // A session whose account was dropped holds nothing more.
+        let privilege = self.login_privilege(privilege, user, sess).await?;
         // MySQL's version comments, `/*!50001 CREATE ... */`, are code up to
         // this server's version: mysqldump writes every view this way.
         if let Some(expanded) = sqllex::expand_version_comments(sql, sqllex::mysql_version_id()) {
@@ -2588,7 +2684,15 @@ impl Engine {
                 ));
             }
             return Ok(vec![
-                Box::pin(users::execute(sql, sess, user, granted)).await?,
+                Box::pin(users::execute(
+                    sql,
+                    sess,
+                    user,
+                    granted,
+                    self.reads_every_table(user, sess).await?,
+                    &self.startup_accounts(),
+                ))
+                .await?,
             ]);
         }
 
@@ -2857,6 +2961,11 @@ impl Engine {
         if let Err(error) = Box::pin(self.resolve_current_role(user, sess)).await {
             return Some(Err(error));
         }
+        // A session whose account was dropped holds nothing more.
+        let privilege = match self.login_privilege(privilege, user, sess).await {
+            Ok(privilege) => privilege,
+            Err(error) => return Some(Err(error)),
+        };
         let mut values = Vec::with_capacity(literals.len());
         for literal in literals {
             values.push(literal_expr(literal.as_ref())?);

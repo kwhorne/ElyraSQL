@@ -327,6 +327,11 @@ impl Auth {
         self.bootstrap.contains_key(name)
     }
 
+    /// Whether any account is configured at startup (`--user`, `--auth`).
+    pub fn has_startup_accounts(&self) -> bool {
+        !self.bootstrap.is_empty()
+    }
+
     /// PEM (SPKI) of the RSA public key clients use to encrypt the password for
     /// `caching_sha2_password` full auth over a non-TLS connection.
     pub fn caching_sha2_public_key_pem(&self) -> String {

@@ -29,10 +29,30 @@ All notable changes to ElyraSQL are documented here. The format is based on
   definer matches no account -- dropped, or never created -- is refused**:
   1449 for an administrator, 1045 for anyone else, as in MySQL. It used to
   read everything. A view whose definer is an account configured at
-  startup (`--user`, `--auth`), or `root` when no stored account matches
-  it (ElyraSQL's own administrator, which procedures and triggers run as),
-  reads everything, as before. Recreate a view whose definer you dropped,
+  startup (`--user`, `--auth`) reads everything, as before, and so, on a
+  server started with no account configured, does one whose definer is
+  `root` when no stored account matches it (ElyraSQL's own administrator,
+  which procedures and triggers run as). On a server with `--user` or
+  `--auth`, `root` is a name like any other: **a view with `DEFINER=root`
+  and no stored `root` account to match is refused** there -- recreate it
+  with a definer that exists. Recreate a view whose definer you dropped,
   with `DEFINER` naming an account that exists.
+- **The open sessions of a dropped account hold nothing** from their next
+  statement: they read and write no table. MySQL keeps a dropped account's
+  global privileges in its open sessions until they end; ElyraSQL does
+  not. Sessions of accounts configured at startup, and of the
+  administrator of a server that had no accounts when they logged in,
+  keep their tier, as before.
+- `CREATE USER` refuses the name of an account configured at startup
+  (`--user`, `--auth`), at any host (1235): every login by that name uses
+  the startup account, so the stored one would never log in, and its
+  grants and lock would be the startup account's. The server logs a
+  warning at start for a stored account that already shares such a name;
+  drop it, or configure the startup account under another name.
+- With the password policy on (the default), `IDENTIFIED WITH
+  mysql_native_password AS ''` -- no password -- is refused as
+  `IDENTIFIED BY ''` is, and so is the hash of the empty password. The hash
+  of a weak but non-empty password cannot be checked, and is accepted.
 - `CREATE USER`, `ALTER USER` and `SET PASSWORD` refuse the clauses
   ElyraSQL does not carry out (1235) where they used to be accepted and
   ignored, or worse: `PASSWORD EXPIRE`, `REQUIRE SSL`, resource limits,
@@ -93,6 +113,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **Security: the open session of a dropped account read every table**
+  (since 1.12.0, through 1.13.36). An account dropped while connected kept
+  its session, and the session now found no stored record: a missing record
+  was taken for the `Read` tier with its global `SELECT`, so an account
+  with no grants read every table once dropped. One with a global write
+  privilege (`GRANT INSERT ON *.*`) kept its tier, and the per-privilege
+  check skipped it as an account configured at startup: it updated and
+  deleted rows in every table. Such a session now holds nothing (see
+  Upgrading), and a missing record grants nothing anywhere a privilege is
+  derived from one.
 - **Security: a `caching_sha2_password` login could get a session with no
   account, which reads everything** (since 0.9.9, with
   `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`). A login with no password
@@ -106,7 +136,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   protocol layer concluded.
 - **Security: a view whose definer was dropped read every table** (since
   1.12.7). Its definer was no stored account, which was taken for an
-  account configured at startup. It is 1449 or 1045 now, as in MySQL.
+  account configured at startup. It is 1449 or 1045 now, as in MySQL --
+  `DEFINER=root` included, on a server with `--user` or `--auth`.
 - **Security: account names with `::` shared their grants** (since 0.5.0).
   `CREATE USER 'k::b'` and a grant to it on `secret` let `'k'` read a table
   named `b::secret`, and `DROP USER 'k'` deleted `'k::b'`'s grants. Such

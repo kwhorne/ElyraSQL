@@ -367,6 +367,10 @@ pub struct Session {
     cancel: Arc<elyra_core::cancel::QueryCancel>,
     /// Who is connected, for `USER()`, `CURRENT_USER()` and `CONNECTION_ID()`.
     identity: Mutex<crate::sessfn::Identity>,
+    /// Whether a server logged a client in on this session
+    /// ([`Session::set_identity`]). One that never was -- an embedded
+    /// session -- runs as whatever account its caller names.
+    logged_in: std::sync::atomic::AtomicBool,
     /// The roles `SET ROLE` made active, with the account it was run for.
     /// `None` until then: every role granted to the account is active, as
     /// with MySQL's `activate_all_roles_on_login`.
@@ -536,6 +540,7 @@ impl Session {
             client_found_rows: std::sync::atomic::AtomicBool::new(false),
             cancel: Arc::new(elyra_core::cancel::QueryCancel::new()),
             identity: Mutex::new(crate::sessfn::Identity::default()),
+            logged_in: std::sync::atomic::AtomicBool::new(false),
             role_selection: Mutex::new(None),
             role_memo: Mutex::new(None),
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
@@ -1092,6 +1097,8 @@ impl Session {
     /// authenticated.
     pub fn set_identity(&self, identity: crate::sessfn::Identity) {
         *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = identity;
+        self.logged_in
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         // A new login: its roles are activated by `activate_login_roles`.
         *self
             .role_selection
@@ -1192,6 +1199,12 @@ impl Session {
             Some((who, selection)) if who == user => selection.clone(),
             _ => RoleSelection::All,
         }
+    }
+
+    /// Whether a server logged a client in on this session (see
+    /// [`Session::set_identity`]).
+    pub fn logged_in(&self) -> bool {
+        self.logged_in.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub fn identity(&self) -> crate::sessfn::Identity {

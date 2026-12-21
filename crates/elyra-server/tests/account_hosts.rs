@@ -263,3 +263,118 @@ async fn a_native_password_hash_logs_in() {
         Some(1045)
     );
 }
+
+/// The error `sql` ends in on `conn`, as `(code, text)`.
+async fn refused(conn: &mut mysql_async::Conn, sql: &str) -> (u16, String) {
+    match conn.query_drop(sql).await {
+        Err(mysql_async::Error::Server(e)) => (e.code, e.message),
+        other => panic!("{sql}: expected an error, got {other:?}"),
+    }
+}
+
+/// A session whose account is dropped holds nothing from its next
+/// statement: it reads and writes no table. Measured on MySQL 8.4.3, such
+/// a session stays open, `SELECT 1` runs, and table privileges are gone at
+/// once (1142); MySQL keeps the global ones until the session ends,
+/// ElyraSQL does not. The session of an account without grants used to
+/// read every table once the account was dropped, and one with a global
+/// INSERT kept writing.
+#[tokio::test]
+async fn a_dropped_account_holds_nothing_in_its_open_session() {
+    let srv = server().await;
+    admin(
+        &srv,
+        &[
+            "CREATE TABLE hx_secret (id INT PRIMARY KEY, v TEXT)",
+            "INSERT INTO hx_secret VALUES (1, 'top')",
+            "CREATE USER 'hx_d1'@'%' IDENTIFIED BY 'pw_d1111'",
+            "CREATE USER 'hx_d2'@'localhost' IDENTIFIED BY 'pw_d2222'",
+            "GRANT SELECT, INSERT ON *.* TO 'hx_d2'@'localhost'",
+        ],
+    )
+    .await;
+    let mut d1 = connect(&srv, "hx_d1", "pw_d1111").await.unwrap();
+    let mut d2 = connect(&srv, "hx_d2", "pw_d2222").await.unwrap();
+    assert_eq!(
+        refused(&mut d1, "SELECT v FROM hx_secret").await,
+        (
+            1142,
+            "SELECT command denied to user 'hx_d1'@'localhost' for table 'hx_secret'".into()
+        )
+    );
+    let v: Option<String> = d2.query_first("SELECT v FROM hx_secret").await.unwrap();
+    assert_eq!(v.as_deref(), Some("top"));
+    admin(
+        &srv,
+        &["DROP USER 'hx_d1'@'%'", "DROP USER 'hx_d2'@'localhost'"],
+    )
+    .await;
+    let one: Option<i64> = d1.query_first("SELECT 1").await.unwrap();
+    assert_eq!(one, Some(1));
+    for conn in [&mut d1, &mut d2] {
+        assert_eq!(refused(conn, "SELECT v FROM hx_secret").await.0, 1142);
+        refused(conn, "INSERT INTO hx_secret VALUES (9, 'w')").await;
+        refused(conn, "CREATE USER hx_z IDENTIFIED BY 'pw_z1234'").await;
+    }
+    let mut root = srv.conn_as("root", "rootpw").await;
+    let n: Option<i64> = root
+        .query_first("SELECT COUNT(*) FROM hx_secret")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(1));
+}
+
+/// On a server with accounts configured, `root` is a name like any other:
+/// a view whose definer `'root'@'10.9.9.9'` matches no account is 1045 to
+/// an account without SUPER, as in MySQL 8.4.3 (measured), and so is one
+/// whose definer `'root'@'localhost'` was dropped. Both used to read
+/// everything, whatever accounts the server had.
+#[tokio::test]
+async fn root_as_a_definer_is_no_administrator_on_a_server_with_accounts() {
+    let srv =
+        TestServer::start_with_tiers(&[("admin", "adminpw", elyra_core::Privilege::Admin)]).await;
+    let mut admin = srv.conn_as("admin", "adminpw").await;
+    for sql in [
+        "CREATE TABLE hx_secret (id INT PRIMARY KEY, v TEXT)",
+        "INSERT INTO hx_secret VALUES (1, 'top')",
+        "CREATE USER hx_bob IDENTIFIED BY 'pw_bob11'",
+        "CREATE USER 'root'@'localhost' IDENTIFIED BY 'pw_root11'",
+        "CREATE DEFINER='root'@'localhost' VIEW hx_v1 AS SELECT v FROM hx_secret",
+        "CREATE DEFINER='root'@'10.9.9.9' VIEW hx_v2 AS SELECT v FROM hx_secret",
+        "GRANT SELECT ON hx_v1 TO hx_bob",
+        "GRANT SELECT ON hx_v2 TO hx_bob",
+        "DROP USER 'root'@'localhost'",
+    ] {
+        admin
+            .query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    let mut bob = connect(&srv, "hx_bob", "pw_bob11").await.unwrap();
+    for view in ["hx_v1", "hx_v2"] {
+        assert_eq!(
+            refused(&mut bob, &format!("SELECT * FROM {view}")).await,
+            (
+                1045,
+                "Access denied for user 'hx_bob'@'%' (using password: YES)".into()
+            ),
+            "{view}"
+        );
+    }
+}
+
+/// A stored user cannot take the name of an account configured at startup,
+/// which every login by that name uses: its grants and lock would be the
+/// startup account's. ElyraSQL's own rule; MySQL has no such accounts.
+#[tokio::test]
+async fn a_startup_account_name_cannot_be_a_stored_user() {
+    let srv = server().await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    let (code, text) = refused(
+        &mut root,
+        "CREATE USER 'root'@'localhost' IDENTIFIED BY 'pw_root11'",
+    )
+    .await;
+    assert_eq!(code, 1235, "{text}");
+    assert!(text.contains("configured at startup"), "{text}");
+}

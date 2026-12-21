@@ -184,7 +184,9 @@ Notes and current limitations:
   anonymous accounts (`CREATE USER ''`); a client sending an empty user
   name is always refused, and so are `--user ''` and `--auth ':pw'`. An
   account configured at startup (`--user`, `--auth`) matches any host and
-  is looked up first.
+  is looked up first, so `CREATE USER` refuses its name (1235), and the
+  server logs a warning at start for a stored account an earlier version
+  let share it.
 - A session only ever runs as the account its login verified: the server
   refuses (1045) a connection whose authentication set no account, whatever
   the protocol layer concluded.
@@ -192,9 +194,21 @@ Notes and current limitations:
   account of the definer's name that a login from the definer's host would
   use. A definer that matches no account -- dropped, or never created --
   is refused (1449, or 1045 for an account that is no administrator), as in
-  MySQL. Only a definer that is an account configured at startup, or
+  MySQL. Only a definer that is an account configured at startup reads
+  everything -- and, on a server started with no account configured,
   `root` when no stored account matches it (ElyraSQL's own administrator,
-  which procedures and triggers run as), reads everything.
+  which procedures and triggers run as). On a server with `--user` or
+  `--auth`, `root` is a name like any other.
+- **A dropped account's open sessions hold nothing.** From their next
+  statement they read and write no table and run no privileged statement;
+  `SELECT 1` and `CURRENT_USER()` still answer. MySQL keeps a dropped
+  account's global privileges in its open sessions until they end;
+  ElyraSQL does not. (Until this version, such a session read every table,
+  and one whose account had a global write privilege wrote every table.)
+- With the password policy on, `IDENTIFIED WITH mysql_native_password AS
+  ''` (and the hash of the empty password) is refused as `IDENTIFIED BY ''`
+  is. The hash of a weak but non-empty password cannot be checked and is
+  accepted.
 - Account names with `::` in them, or ending in `:`, cannot be created:
   their grants would be stored under keys another account's can be read
   as. The server logs a warning at start for any such account an earlier
@@ -216,7 +230,8 @@ Notes and current limitations:
   as in MySQL. The tier the account itself
   had when it logged in (its own `ADMIN`, for instance) holds for that
   connection until it reconnects, as MySQL keeps global privileges for a
-  connected client.
+  connected client -- unless the account is dropped, which ends them at
+  once.
 - A user granted a role holds the role's privileges as their own -- in every
   statement (`CREATE PROCEDURE`, `RENAME TABLE`, `GRANT`, `BACKUP` included),
   for the connection slot reserved for administrators, and for `COM_DEBUG`.

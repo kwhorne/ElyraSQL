@@ -22,6 +22,12 @@ pub struct Identity {
     pub host: String,
     /// The connection's id, as `SHOW PROCESSLIST` lists it.
     pub connection_id: u64,
+    /// Whether the account is stored nowhere: one configured at startup, or
+    /// any name logged in while the server had no accounts (it stays the
+    /// administrator after the first is created). Its tier is the one the
+    /// server gave it, and no stored record is looked for. A stored account
+    /// is not: once it is dropped, the session holds nothing.
+    pub configured: bool,
 }
 
 impl Identity {
@@ -47,6 +53,7 @@ impl Default for Identity {
             user: "root".into(),
             host: "localhost".into(),
             connection_id: 1,
+            configured: true,
         }
     }
 }
@@ -680,6 +687,7 @@ mod identity_tests {
             user: "alice".into(),
             host: "10.0.0.7".into(),
             connection_id: 42,
+            configured: false,
         }
     }
 

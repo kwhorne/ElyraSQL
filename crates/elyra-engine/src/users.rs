@@ -127,6 +127,12 @@ impl Credential {
                 check_password_policy(pw)?;
                 Ok(password_digest(pw.as_bytes()))
             }
+            // No password, which the policy is there to refuse. A hash
+            // cannot be checked further: a weak password's passes.
+            Credential::Digest(d) if *d == password_digest(b"") => {
+                check_password_policy("")?;
+                Ok(*d)
+            }
             Credential::Digest(d) => Ok(*d),
         }
     }
@@ -340,11 +346,12 @@ pub(crate) enum Definer {
 /// that matches no account is [`Definer::Missing`]: a view whose definer
 /// was dropped reads nothing. It used to read everything, as a definer
 /// with no stored account. The one exception is `root`, ElyraSQL's own
-/// administrator, when no stored account matches it.
+/// administrator, when no stored account matches it on a server started
+/// without accounts ([`crate::StartupAccounts::root_is_admin`]).
 pub(crate) async fn definer_account(
     sess: &Session,
     definer: &str,
-    startup: &(dyn Fn(&str) -> bool + Send + Sync),
+    startup: &crate::StartupAccounts,
 ) -> Result<Definer> {
     let (name, host) = definer.rsplit_once('@').unwrap_or((definer, "%"));
     let host = host.to_lowercase();
@@ -352,7 +359,7 @@ pub(crate) async fn definer_account(
     if name.is_empty() || !valid_account_part(name) || !valid_account_part(&host) {
         return Ok(Definer::Missing);
     }
-    if startup(name) {
+    if (startup.configured)(name) || (startup.open)() {
         return Ok(Definer::Startup);
     }
     // (host, id) of every account named `name`.
@@ -383,8 +390,9 @@ pub(crate) async fn definer_account(
         // `root` with no stored account to match is ElyraSQL's own
         // administrator, the definer procedures and triggers run as
         // (`crate::sessfn::DEFINER`) -- on a server started without
-        // accounts, the one its first views were created by.
-        None if name == ROOT_DEFINER => Definer::Startup,
+        // accounts, the one its first views were created by. Not on a
+        // server with accounts configured, where it was every `root`.
+        None if name == ROOT_DEFINER && startup.root_is_admin => Definer::Startup,
         None => Definer::Missing,
     })
 }
@@ -788,12 +796,21 @@ async fn stale_account_keys(
         .collect())
 }
 
-/// A principal's own global privilege (`Read` if unknown).
-async fn own_privilege(sess: &Session, name: &str) -> Result<Privilege> {
+/// A principal's own global tier from its stored record: `None` without
+/// one -- an account configured at startup, or one that was dropped.
+async fn stored_privilege(sess: &Session, name: &str) -> Result<Option<Privilege>> {
     Ok(crate::schemacache::get(sess, user_key(name))
         .await?
         .and_then(|b| decode_user(&b))
-        .map(|r| r.privilege)
+        .map(|r| r.privilege))
+}
+
+/// A principal's own global privilege (`Read`, the lowest tier, if it has
+/// no record: what a tier of `Read` lets it read is its privilege set's
+/// SELECT, which it does not have).
+async fn own_privilege(sess: &Session, name: &str) -> Result<Privilege> {
+    Ok(stored_privilege(sess, name)
+        .await?
         .unwrap_or(Privilege::Read))
 }
 
@@ -839,13 +856,17 @@ pub async fn effective_table_grant(sess: &Session, user: &str, table: &str) -> R
 // closing the gap where any single write grant allowed every write action.
 
 /// A principal's own global privilege flag set (migrating a legacy account that
-/// only stored a coarse tier).
+/// only stored a coarse tier). Nothing without a stored record: the name of
+/// an account that was dropped -- or of one configured at startup, which
+/// reads everything by being one (`Engine::configured_account`), not by a
+/// grant. It used to be the global SELECT of a `Read` tier, so a session
+/// whose account was dropped read every table.
 async fn own_global_privset(sess: &Session, name: &str) -> Result<u32> {
     match crate::schemacache::get(sess, elyra_core::users::ugrant_key(name)).await? {
         Some(b) => Ok(elyra_core::users::decode_privset(&b)),
-        None => Ok(elyra_core::users::privset_from_tier(
-            own_privilege(sess, name).await?,
-        )),
+        None => Ok(stored_privilege(sess, name)
+            .await?
+            .map_or(0, elyra_core::users::privset_from_tier)),
     }
 }
 
@@ -893,17 +914,23 @@ pub async fn effective_table_privset(sess: &Session, user: &str, table: &str) ->
 
 /// Run one account statement for `caller` (empty: the server itself),
 /// holding `privilege`.
+///
+/// `reads_all`: the caller is an account stored nowhere, which reads every
+/// table (and so every account's grants). `startup`: the server's accounts
+/// that are stored nowhere, whose names no stored user may take.
 pub async fn execute(
     sql: &str,
     sess: &Session,
     caller: &str,
     privilege: Privilege,
+    reads_all: bool,
+    startup: &crate::StartupAccounts,
 ) -> Result<QueryResult> {
     let toks = tokenize(sql);
 
     // SHOW GRANTS [FOR user] — readable; others require Admin.
     if toks.first().map(|t| t.is_word("show")).unwrap_or(false) {
-        return Box::pin(show_grants(&toks, sess, caller, privilege)).await;
+        return Box::pin(show_grants(&toks, sess, caller, privilege, reads_all)).await;
     }
 
     if privilege < Privilege::Admin {
@@ -1025,6 +1052,16 @@ pub async fn execute(
             // `'u'@'localhost'` and `'u'@'%'` are two accounts.
             if let Some(refused) = name_refused(&name) {
                 return Err(refused);
+            }
+            // Every login by the name of an account configured at startup
+            // uses that account, on any host: a stored one by its name would
+            // never log in, and its grants and lock would be the startup
+            // account's. ElyraSQL's own; MySQL has no such accounts.
+            if (startup.configured)(&name) {
+                return Err(Error::Unsupported(format!(
+                    "CREATE USER '{name}': an account by that name is configured at \
+                     startup (--user or --auth), and every login as '{name}' uses it"
+                )));
             }
             let id = account_id(&name, &host);
             if queued.contains(&id) || !account_free(sess, &name, &host).await? {
@@ -1513,6 +1550,7 @@ async fn show_grants(
     sess: &Session,
     caller: &str,
     privilege: Privilege,
+    reads_all: bool,
 ) -> Result<QueryResult> {
     // The account asked for: its id, or the name and host of one that does
     // not exist.
@@ -1531,6 +1569,7 @@ async fn show_grants(
         };
     let privileged = caller.is_empty()
         || privilege >= Privilege::Admin
+        || reads_all
         || effective_global_privset(sess, caller).await? & elyra_core::users::priv_bits::SELECT
             != 0;
     if !privileged {

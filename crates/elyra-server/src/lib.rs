@@ -285,10 +285,17 @@ impl ElyraShim {
         let (id, privilege) = account;
         *self.privilege.lock().unwrap() = privilege;
         *self.user.lock().unwrap() = id.clone();
+        // An account stored nowhere: one configured at startup (every login
+        // by its name uses it), or any login while the server has no
+        // accounts. Asked after the verification: a server that gained its
+        // first account in between makes this a stored login, which holds
+        // nothing -- the safe side.
+        let configured = self.auth.is_startup_account(&id) || self.auth.is_open();
         self.session.set_identity(elyra_engine::Identity {
             user: id.clone(),
             host: self.client_host().shown(),
             connection_id: u64::from(self.conn_id),
+            configured,
         });
         self.procs.set_user(self.conn_id, id);
         self.logged_in
@@ -1907,7 +1914,7 @@ pub async fn serve(config: ServerConfig, engine: Engine) -> std::io::Result<()> 
 /// Accounts stored by an earlier version whose name has `::` in it or ends
 /// in `:` (no longer created): their grants are stored under keys another
 /// account's can read as its own. Logged, so an operator renames them.
-async fn warn_ambiguous_account_names(engine: &Engine) {
+async fn warn_ambiguous_account_names(engine: &Engine, auth: &auth::Auth) {
     for name in engine.ambiguous_account_names().await.unwrap_or_default() {
         warn!(
             account = %name,
@@ -1915,6 +1922,29 @@ async fn warn_ambiguous_account_names(engine: &Engine) {
              account's; drop it and create it under another name"
         );
     }
+    for name in shadowed_account_names(engine, auth).await {
+        warn!(
+            account = %name,
+            "a stored account has the name of an account configured at startup, which every \
+             login by that name uses: the stored one is never logged in to, and its grants \
+             and lock do not apply; drop it, or configure the startup account under another name"
+        );
+    }
+}
+
+/// The names of stored accounts that an account configured at startup
+/// shadows: every login by the name uses the startup one.
+async fn shadowed_account_names(engine: &Engine, auth: &auth::Auth) -> Vec<String> {
+    let mut names: Vec<String> = engine
+        .stored_account_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| auth.is_startup_account(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 pub async fn serve_on(
@@ -1939,11 +1969,14 @@ pub async fn serve_on(
     // accounts, anyone) are definers that need no stored account.
     {
         let auth = auth.clone();
-        engine.set_startup_accounts(Arc::new(move |name: &str| {
-            auth.is_startup_account(name) || auth.is_open()
-        }));
+        let open = auth.clone();
+        engine.set_startup_accounts(elyra_engine::StartupAccounts {
+            root_is_admin: !auth.has_startup_accounts(),
+            configured: Arc::new(move |name: &str| auth.is_startup_account(name)),
+            open: Arc::new(move || open.is_open()),
+        });
     }
-    warn_ambiguous_account_names(&engine).await;
+    warn_ambiguous_account_names(&engine, &auth).await;
     let tls = config.tls;
     let metrics = Arc::new(Metrics::new(config.slow_query_ms));
     let procs = Arc::new(ProcRegistry::new());
@@ -2411,5 +2444,34 @@ mod login_gate_tests {
                 .await
                 .is_some()
         );
+    }
+}
+
+#[cfg(test)]
+mod startup_account_tests {
+    //! The accounts configured at startup beside the stored ones. ElyraSQL's
+    //! own rules: MySQL has no accounts configured at startup.
+    use super::*;
+
+    /// A stored account by the name of one configured at startup is listed
+    /// for the warning at start: every login by that name uses the startup
+    /// account, so the stored one's grants and lock never apply.
+    #[tokio::test]
+    async fn a_stored_account_shadowed_by_a_startup_one_is_found() {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let engine = Engine::new(db.clone());
+        let sess = engine.session();
+        for sql in [
+            "CREATE USER 'boot'@'localhost' IDENTIFIED BY 'pw_boot1'",
+            "CREATE USER 'boot'@'%' IDENTIFIED BY 'pw_boot1'",
+            "CREATE USER other IDENTIFIED BY 'pw_other1'",
+        ] {
+            engine
+                .execute(sql, elyra_core::Privilege::Admin, &sess)
+                .await
+                .unwrap();
+        }
+        let auth = Auth::single("boot", "bootpw").with_db(db);
+        assert_eq!(shadowed_account_names(&engine, &auth).await, ["boot"]);
     }
 }
