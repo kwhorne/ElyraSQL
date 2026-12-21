@@ -371,6 +371,9 @@ pub struct Session {
     /// ([`Session::set_identity`]). One that never was -- an embedded
     /// session -- runs as whatever account its caller names.
     logged_in: std::sync::atomic::AtomicBool,
+    /// Set once the stored account the session logged in as is found gone
+    /// -- dropped, or dropped and created again ([`Session::account_gone`]).
+    account_gone: std::sync::atomic::AtomicBool,
     /// The roles `SET ROLE` made active, with the account it was run for.
     /// `None` until then: every role granted to the account is active, as
     /// with MySQL's `activate_all_roles_on_login`.
@@ -541,6 +544,7 @@ impl Session {
             cancel: Arc::new(elyra_core::cancel::QueryCancel::new()),
             identity: Mutex::new(crate::sessfn::Identity::default()),
             logged_in: std::sync::atomic::AtomicBool::new(false),
+            account_gone: std::sync::atomic::AtomicBool::new(false),
             role_selection: Mutex::new(None),
             role_memo: Mutex::new(None),
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
@@ -1099,6 +1103,8 @@ impl Session {
         *self.identity.lock().unwrap_or_else(|e| e.into_inner()) = identity;
         self.logged_in
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.account_gone
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         // A new login: its roles are activated by `activate_login_roles`.
         *self
             .role_selection
@@ -1199,6 +1205,32 @@ impl Session {
             Some((who, selection)) if who == user => selection.clone(),
             _ => RoleSelection::All,
         }
+    }
+
+    /// The instance the session's login is bound to, when it logged in as
+    /// `id` and is bound to one ([`crate::Identity::instance`]).
+    pub fn login_instance(&self, id: &str) -> Option<u64> {
+        let identity = self.identity.lock().unwrap_or_else(|e| e.into_inner());
+        if identity.user == id {
+            identity.instance
+        } else {
+            None
+        }
+    }
+
+    /// Record that the stored account the session logged in as is gone: it
+    /// holds nothing of an account stored under its id from now on, even
+    /// one created again (another instance).
+    pub fn set_account_gone(&self) {
+        self.account_gone
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether `id` is the account this session logged in as, found gone
+    /// ([`Session::set_account_gone`]).
+    pub fn account_gone(&self, id: &str) -> bool {
+        self.account_gone.load(std::sync::atomic::Ordering::SeqCst)
+            && self.identity.lock().unwrap_or_else(|e| e.into_inner()).user == id
     }
 
     /// Whether a server logged a client in on this session (see

@@ -17,8 +17,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use elyra_core::users::UserRecord;
 use elyra_core::users::{
-    account_lock_key, decode_role_host, decode_user, id_host, pick_login, role_flag_key, user_key,
-    valid_account_part, ClientHost, HOST_SEPARATOR, USER_PREFIX,
+    account_instance_key, account_lock_key, decode_instance, decode_role_host, decode_user,
+    id_host, pick_login, role_flag_key, user_key, valid_account_part, ClientHost, HOST_SEPARATOR,
+    LEGACY_INSTANCE, USER_PREFIX,
 };
 use elyra_core::Privilege;
 use elyra_storage::Db;
@@ -35,7 +36,15 @@ pub struct Login {
     /// A role, or an account with `ACCOUNT LOCK`: its password is checked,
     /// and a right one is refused with MySQL's 3118.
     pub locked: bool,
+    /// The stored account's instance, read with it
+    /// (`elyra_core::users::account_instance_key`; `LEGACY_INSTANCE` for
+    /// one stored with none, and for an account configured at startup).
+    pub instance: u64,
 }
+
+/// A verified login: the account's id, its own tier and its instance
+/// ([`Login::instance`]).
+pub type Verified = (String, Privilege, u64);
 
 /// Why a login is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,11 +190,16 @@ impl Auth {
         }
         let rec = decode_user(&snap.get(&user_key(id)).ok()??)?;
         let locked = *role || snap.get(&account_lock_key(id)).ok()?.is_some();
+        let instance = snap
+            .get(&account_instance_key(id))
+            .ok()?
+            .map_or(LEGACY_INSTANCE, |v| decode_instance(&v));
         Some(Login {
             id: id.clone(),
             digest: rec.digest,
             privilege: rec.privilege,
             locked,
+            instance,
         })
     }
 
@@ -214,6 +228,7 @@ impl Auth {
                 digest: *d,
                 privilege: *p,
                 locked: false,
+                instance: LEGACY_INSTANCE,
             });
         }
         self.persistent(user, client)
@@ -237,7 +252,7 @@ impl Auth {
         client: &ClientHost,
         salt: &[u8],
         auth_data: &[u8],
-    ) -> Result<(String, Privilege), Refusal> {
+    ) -> Result<Verified, Refusal> {
         self.check(username, client, |digest| {
             native_matches(digest, salt, auth_data)
         })
@@ -252,17 +267,17 @@ impl Auth {
         username: &[u8],
         client: &ClientHost,
         matches: impl Fn(&[u8; 20]) -> bool,
-    ) -> Result<(String, Privilege), Refusal> {
+    ) -> Result<Verified, Refusal> {
         let user = std::str::from_utf8(username).map_err(|_| Refusal::Denied)?;
         if self.is_open() {
-            return Ok((user.to_string(), Privilege::Admin));
+            return Ok((user.to_string(), Privilege::Admin, LEGACY_INSTANCE));
         }
         let account = self.login(user, client);
         let ok = account.as_ref().is_some_and(|a| matches(&a.digest));
         self.count_failure(account.as_ref(), ok);
         match account {
             Some(a) if ok && a.locked => Err(Refusal::Locked),
-            Some(a) if ok => Ok((a.id, a.privilege)),
+            Some(a) if ok => Ok((a.id, a.privilege, a.instance)),
             _ => Err(Refusal::Denied),
         }
     }
@@ -316,7 +331,7 @@ impl Auth {
         username: &[u8],
         client: &ClientHost,
         password: &[u8],
-    ) -> Result<(String, Privilege), Refusal> {
+    ) -> Result<Verified, Refusal> {
         let digest = double_sha1(password);
         self.check(username, client, |stored| ct_eq(&digest, stored))
     }
@@ -520,7 +535,7 @@ mod tests {
             password.as_bytes(),
         )
         .ok()
-        .map(|(id, _)| id)
+        .map(|(id, _, _)| id)
     }
 
     /// `'u'@'localhost'` and `'u'@'%'` are two accounts: a loopback client

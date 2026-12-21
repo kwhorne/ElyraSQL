@@ -57,6 +57,7 @@ async fn engine() -> (Engine, Session) {
         host: "localhost".into(),
         connection_id: 1,
         configured: true,
+        instance: None,
     });
     for sql in [
         "CREATE TABLE t (id INT PRIMARY KEY, v TEXT)",
@@ -67,15 +68,22 @@ async fn engine() -> (Engine, Session) {
     (e, s)
 }
 
-/// A session logged in as the stored account `id`, as the server logs one
-/// in: from 10.0.0.5, not an account configured at startup.
-fn login(e: &Engine, id: &str, configured: bool) -> Session {
+/// A session logged in as `id`, as the server logs one in: from 10.0.0.5,
+/// as an account configured at startup or, if not `configured`, as the
+/// instance of the stored account now.
+async fn login(e: &Engine, id: &str, configured: bool) -> Session {
     let s = e.session();
+    let instance = if configured {
+        None
+    } else {
+        crate::users::stored_instance(&s, id).await.unwrap()
+    };
     s.set_identity(Identity {
         user: id.into(),
         host: "10.0.0.5".into(),
         connection_id: 7,
         configured,
+        instance,
     });
     s
 }
@@ -152,7 +160,7 @@ async fn a_dropped_account_holds_nothing_in_its_open_session() {
     let mut sessions = Vec::new();
     for (name, tier) in accounts {
         let id = account_id(name, "%");
-        let session = login(&e, &id, false);
+        let session = login(&e, &id, false).await;
         session.activate_login_roles().await;
         let expected = if name == "hx_n" {
             Err(1142)
@@ -223,13 +231,13 @@ async fn a_dropped_account_holds_nothing_in_its_open_session() {
 #[tokio::test]
 async fn accounts_stored_nowhere_keep_their_tier() {
     let (e, s) = engine().await;
-    let reader = login(&e, "admin", true);
+    let reader = login(&e, "admin", true).await;
     assert_eq!(
         run(&e, &reader, Privilege::Read, "admin", "SELECT v FROM t").await,
         Ok(vec!["top".to_string()])
     );
     // A server that had no accounts: `x` logged in then, by any name.
-    let first = login(&e, "x", true);
+    let first = login(&e, "x", true).await;
     for sql in [
         "CREATE USER hx_new IDENTIFIED BY 'pw_n1234'",
         "GRANT SELECT ON t TO hx_new",
@@ -241,7 +249,7 @@ async fn accounts_stored_nowhere_keep_their_tier() {
         Ok(vec!["top".to_string()])
     );
     // The same name, but no such login: nothing.
-    let other = login(&e, "x", false);
+    let other = login(&e, "x", false).await;
     assert_eq!(
         code(run(&e, &other, Privilege::Admin, "x", "SELECT v FROM t").await),
         1142
@@ -270,7 +278,7 @@ async fn root_as_a_definer_is_the_administrator_only_without_accounts() {
     ] {
         run(&e, &s, Privilege::Admin, "admin", sql).await.unwrap();
     }
-    let bob = login(&e, "bob", false);
+    let bob = login(&e, "bob", false).await;
     let denied = Err((
         1045,
         "Access denied for user 'bob'@'%' (using password: YES)".to_string(),
@@ -358,10 +366,10 @@ async fn an_empty_native_hash_is_held_to_the_password_policy() {
     .await;
 }
 
-/// A stored user cannot take the name of an account configured at startup,
-/// at any host: every login by that name uses the startup account, which
-/// would take the stored one's grants and ignore its lock. Another name, and
-/// a role by that name, are created as before.
+/// A stored user or role cannot take the name of an account configured at
+/// startup, at any host: every login by that name uses the startup account,
+/// which would take the stored one's grants (a role's too) and ignore its
+/// lock. Another name is created as before.
 #[tokio::test]
 async fn a_startup_account_name_cannot_be_a_stored_user() {
     let (e, s) = engine().await;
@@ -369,6 +377,11 @@ async fn a_startup_account_name_cannot_be_a_stored_user() {
         "CREATE USER admin IDENTIFIED BY 'pw_adm1234'",
         "CREATE USER 'admin'@'localhost' IDENTIFIED BY 'pw_adm1234'",
         "CREATE USER hx_ok IDENTIFIED BY 'pw_ok1234', admin IDENTIFIED BY 'pw_adm1234'",
+        // A role by its name is granted to it: `GRANT ALL ON *.* TO admin`
+        // would raise a startup account, an empty role narrow one.
+        "CREATE ROLE admin",
+        "CREATE ROLE 'admin'@'localhost'",
+        "CREATE ROLE hx_ok, admin",
     ] {
         let error = error(&e, &s, sql).await;
         assert_eq!(error.mysql_code(), 1235, "{sql}");
@@ -390,4 +403,116 @@ async fn a_startup_account_name_cannot_be_a_stored_user() {
         Ok(vec!["0".to_string()])
     );
     ok(&e, &s, "CREATE USER hx_ok IDENTIFIED BY 'pw_ok1234'").await;
+}
+
+/// A session belongs to the account instance it logged in to. An account
+/// dropped and created again under the same name and host is another: the
+/// old session holds nothing of it -- not the tier its login gave it, nor
+/// the new account's grants -- whatever its tier. MySQL gives the old
+/// session the new account's privileges (and keeps the global ones it had);
+/// ElyraSQL does not. An account stored before instances were recorded is
+/// bound to having none, and so is another once dropped and created again.
+#[tokio::test]
+async fn a_session_holds_nothing_of_an_account_created_again() {
+    let (e, s) = engine().await;
+    for sql in [
+        "CREATE USER hx_ra IDENTIFIED BY 'pw_ra1234'",
+        "GRANT ALL ON *.* TO hx_ra",
+        "CREATE USER hx_rt IDENTIFIED BY 'pw_rt1234'",
+        "GRANT SELECT ON t TO hx_rt",
+    ] {
+        run(&e, &s, Privilege::Admin, "admin", sql).await.unwrap();
+    }
+    // An account from before instances: its record and grant alone.
+    s.commit_write(
+        vec![
+            (
+                elyra_core::users::user_key("hx_old"),
+                elyra_core::users::encode_user(&elyra_core::users::UserRecord {
+                    digest: elyra_core::users::password_digest(b"pw_old1234"),
+                    privilege: Privilege::Read,
+                }),
+            ),
+            (
+                elyra_core::users::table_grant_key("hx_old", "t"),
+                elyra_core::users::encode_privset(elyra_core::users::priv_bits::SELECT),
+            ),
+        ],
+        vec![],
+    )
+    .await
+    .unwrap();
+    let ra = login(&e, "hx_ra", false).await;
+    let rt = login(&e, "hx_rt", false).await;
+    let old = login(&e, "hx_old", false).await;
+    assert_eq!(
+        old.identity().instance,
+        Some(elyra_core::users::LEGACY_INSTANCE)
+    );
+    for (session, id, tier) in [
+        (&ra, "hx_ra", Privilege::Admin),
+        (&rt, "hx_rt", Privilege::Read),
+        (&old, "hx_old", Privilege::Read),
+    ] {
+        assert_eq!(
+            run(&e, session, tier, id, "SELECT v FROM t").await,
+            Ok(vec!["top".to_string()]),
+            "{id}"
+        );
+    }
+    run(
+        &e,
+        &ra,
+        Privilege::Admin,
+        "hx_ra",
+        "CREATE USER hx_x1 IDENTIFIED BY 'pw_x1234'",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "DROP USER hx_ra, hx_rt, hx_old",
+        "CREATE USER hx_ra IDENTIFIED BY 'pw_new1234'",
+        "CREATE USER hx_rt IDENTIFIED BY 'pw_new1234'",
+        "GRANT SELECT ON t TO hx_rt",
+        "CREATE USER hx_old IDENTIFIED BY 'pw_new1234'",
+        "GRANT SELECT ON t TO hx_old",
+    ] {
+        run(&e, &s, Privilege::Admin, "admin", sql).await.unwrap();
+    }
+    for (session, id, tier) in [
+        (&ra, "hx_ra", Privilege::Admin),
+        (&rt, "hx_rt", Privilege::Read),
+        (&old, "hx_old", Privilege::Read),
+    ] {
+        assert_eq!(
+            code(run(&e, session, tier, id, "SELECT v FROM t").await),
+            1142,
+            "{id}"
+        );
+        assert_ne!(
+            code(
+                run(
+                    &e,
+                    session,
+                    tier,
+                    id,
+                    "CREATE USER hx_x2 IDENTIFIED BY 'pw_x1234'"
+                )
+                .await
+            ),
+            0,
+            "{id}"
+        );
+    }
+    // Its own grants are none: MySQL's 1141, as for a dropped account.
+    assert_eq!(
+        code(run(&e, &rt, Privilege::Read, "hx_rt", "SHOW GRANTS").await),
+        1141
+    );
+    // A login to the new account holds its grants.
+    let rt2 = login(&e, "hx_rt", false).await;
+    assert_eq!(
+        run(&e, &rt2, Privilege::Read, "hx_rt", "SELECT v FROM t").await,
+        Ok(vec!["top".to_string()])
+    );
 }

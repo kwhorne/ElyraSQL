@@ -257,7 +257,7 @@ impl ElyraShim {
     async fn on_verified(
         &self,
         username: &[u8],
-        account: Result<(String, elyra_core::Privilege), auth::Refusal>,
+        account: Result<auth::Verified, auth::Refusal>,
     ) -> bool {
         match account {
             Ok(account) => {
@@ -281,8 +281,8 @@ impl ElyraShim {
         }
     }
 
-    fn on_auth_success(&self, account: (String, elyra_core::Privilege)) {
-        let (id, privilege) = account;
+    fn on_auth_success(&self, account: auth::Verified) {
+        let (id, privilege, instance) = account;
         *self.privilege.lock().unwrap() = privilege;
         *self.user.lock().unwrap() = id.clone();
         // An account stored nowhere: one configured at startup (every login
@@ -296,6 +296,9 @@ impl ElyraShim {
             host: self.client_host().shown(),
             connection_id: u64::from(self.conn_id),
             configured,
+            // The stored account instance the login verified: a session holds
+            // nothing of an account created again under its id.
+            instance: (!configured).then_some(instance),
         });
         self.procs.set_user(self.conn_id, id);
         self.logged_in
@@ -1925,9 +1928,10 @@ async fn warn_ambiguous_account_names(engine: &Engine, auth: &auth::Auth) {
     for name in shadowed_account_names(engine, auth).await {
         warn!(
             account = %name,
-            "a stored account has the name of an account configured at startup, which every \
-             login by that name uses: the stored one is never logged in to, and its grants \
-             and lock do not apply; drop it, or configure the startup account under another name"
+            "a stored user or role has the name of an account configured at startup, which \
+             every login by that name uses: a user by that name is never logged in to, and a \
+             role by it is granted to the startup account; drop it, or configure the startup \
+             account under another name"
         );
     }
 }
@@ -2473,5 +2477,20 @@ mod startup_account_tests {
         }
         let auth = Auth::single("boot", "bootpw").with_db(db);
         assert_eq!(shadowed_account_names(&engine, &auth).await, ["boot"]);
+    }
+
+    /// A stored role by a startup account's name is listed too: it is
+    /// granted to every login by that name.
+    #[tokio::test]
+    async fn a_role_shadowed_by_a_startup_account_is_found() {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let engine = Engine::new(db.clone());
+        let sess = engine.session();
+        engine
+            .execute("CREATE ROLE rboot", elyra_core::Privilege::Admin, &sess)
+            .await
+            .unwrap();
+        let auth = Auth::single("rboot", "bootpw").with_db(db);
+        assert_eq!(shadowed_account_names(&engine, &auth).await, ["rboot"]);
     }
 }

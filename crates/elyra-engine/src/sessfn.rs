@@ -28,6 +28,12 @@ pub struct Identity {
     /// server gave it, and no stored record is looked for. A stored account
     /// is not: once it is dropped, the session holds nothing.
     pub configured: bool,
+    /// The instance of the stored account the client logged in as
+    /// (`elyra_core::users::account_instance_key`), or `None` for one that is
+    /// not bound to an instance (configured, or embedded). Once the stored
+    /// account is another instance -- dropped and created again -- the
+    /// session holds nothing of it.
+    pub instance: Option<u64>,
 }
 
 impl Identity {
@@ -54,6 +60,7 @@ impl Default for Identity {
             host: "localhost".into(),
             connection_id: 1,
             configured: true,
+            instance: None,
         }
     }
 }
@@ -688,6 +695,7 @@ mod identity_tests {
             host: "10.0.0.7".into(),
             connection_id: 42,
             configured: false,
+            instance: None,
         }
     }
 

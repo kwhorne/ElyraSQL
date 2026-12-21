@@ -377,4 +377,72 @@ async fn a_startup_account_name_cannot_be_a_stored_user() {
     .await;
     assert_eq!(code, 1235, "{text}");
     assert!(text.contains("configured at startup"), "{text}");
+    // Nor a role: a role `root` would be granted to every `root` login.
+    let (code, text) = refused(&mut root, "CREATE ROLE 'root'@'%'").await;
+    assert_eq!(code, 1235, "{text}");
+    assert!(text.contains("configured at startup"), "{text}");
+}
+
+/// A role by the name of a read-only startup account would be granted to
+/// it: `CREATE ROLE 'boot'; GRANT ALL ON *.* TO 'boot'` let `boot` create
+/// tables. It is refused, and `boot` stays read-only.
+#[tokio::test]
+async fn a_startup_account_name_cannot_be_a_role() {
+    let srv = TestServer::start_with_tiers(&[
+        ("root", "rootpw", elyra_core::Privilege::Admin),
+        ("boot", "bootpw1", elyra_core::Privilege::Read),
+    ])
+    .await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    let (code, text) = refused(&mut root, "CREATE ROLE 'boot'").await;
+    assert_eq!(code, 1235, "{text}");
+    let mut boot = srv.conn_as("boot", "bootpw1").await;
+    assert_ne!(
+        refused(&mut boot, "CREATE TABLE hx_bootmade (id INT)")
+            .await
+            .0,
+        0
+    );
+}
+
+/// A session belongs to the account it logged in to: once that account is
+/// dropped and created again under the same name and host -- another
+/// account -- the session holds nothing, neither the tier it logged in with
+/// nor the new account's grants. MySQL gives the session the new account's
+/// privileges, and keeps the global ones it had; ElyraSQL does not. A
+/// dropped administrator created again as a plain user used to get its
+/// administrator's tier back in its old session.
+#[tokio::test]
+async fn a_session_holds_nothing_of_an_account_created_again() {
+    let srv = server().await;
+    admin(
+        &srv,
+        &[
+            "CREATE TABLE hx_secret (id INT PRIMARY KEY, v TEXT)",
+            "INSERT INTO hx_secret VALUES (1, 'top')",
+            "CREATE USER 'hx_ra'@'%' IDENTIFIED BY 'pw_ra1234'",
+            "GRANT ALL ON *.* TO 'hx_ra'@'%'",
+        ],
+    )
+    .await;
+    let mut ra = connect(&srv, "hx_ra", "pw_ra1234").await.unwrap();
+    ra.query_drop("CREATE USER hx_x1 IDENTIFIED BY 'pw_x1234'")
+        .await
+        .unwrap();
+    admin(
+        &srv,
+        &[
+            "DROP USER 'hx_ra'@'%'",
+            "CREATE USER 'hx_ra'@'%' IDENTIFIED BY 'pw_new1234'",
+            "GRANT SELECT ON hx_secret TO 'hx_ra'@'%'",
+        ],
+    )
+    .await;
+    refused(&mut ra, "CREATE USER hx_x2 IDENTIFIED BY 'pw_x1234'").await;
+    assert_eq!(refused(&mut ra, "SELECT v FROM hx_secret").await.0, 1142);
+    // A login to the new account holds its grants, and only them.
+    let mut ra2 = connect(&srv, "hx_ra", "pw_new1234").await.unwrap();
+    let v: Option<String> = ra2.query_first("SELECT v FROM hx_secret").await.unwrap();
+    assert_eq!(v.as_deref(), Some("top"));
+    refused(&mut ra2, "CREATE USER hx_x3 IDENTIFIED BY 'pw_x1234'").await;
 }

@@ -317,6 +317,58 @@ async fn account_free(sess: &Session, name: &str, host: &str) -> Result<bool> {
         && resolve_account(sess, name, host).await?.is_none())
 }
 
+/// `CREATE USER` or `CREATE ROLE` (`what`) of the name of an account
+/// configured at startup, refused at any host: every login by that name uses
+/// the startup account, so a stored user would never log in, and its grants
+/// and lock -- or a role's grants -- would be the startup account's.
+/// ElyraSQL's own; MySQL has no such accounts.
+fn startup_name_refused(what: &str, name: &str, startup: &crate::StartupAccounts) -> Option<Error> {
+    (startup.configured)(name).then(|| {
+        Error::Unsupported(format!(
+            "{what} '{name}': an account by that name is configured at startup \
+             (--user or --auth), and every login as '{name}' uses it"
+        ))
+    })
+}
+
+/// A new account's instance ([`elyra_core::users::account_instance_key`]):
+/// unique to it, never [`elyra_core::users::LEGACY_INSTANCE`].
+fn new_instance() -> Vec<u8> {
+    use std::hash::{BuildHasher, Hasher};
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u64(COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos()),
+    );
+    let instance = hasher.finish().max(1);
+    instance.to_le_bytes().to_vec()
+}
+
+/// Whether `id` is the account of a session that logged in as it and whose
+/// account has since been dropped -- and perhaps created again: another
+/// instance, of which the session holds nothing
+/// ([`Session::account_gone`]). Every privilege read by id answers as for
+/// an account that does not exist.
+fn gone(sess: &Session, id: &str) -> bool {
+    sess.account_gone(id)
+}
+
+/// The instance of the stored account `id`: `None` if there is none,
+/// [`elyra_core::users::LEGACY_INSTANCE`] if it was stored with none.
+pub(crate) async fn stored_instance(sess: &Session, id: &str) -> Result<Option<u64>> {
+    if let Some(v) =
+        crate::schemacache::get(sess, elyra_core::users::account_instance_key(id)).await?
+    {
+        return Ok(Some(elyra_core::users::decode_instance(&v)));
+    }
+    Ok(crate::schemacache::get(sess, user_key(id))
+        .await?
+        .map(|_| elyra_core::users::LEGACY_INSTANCE))
+}
+
 /// The name of [`crate::sessfn::DEFINER`], `root`.
 const ROOT_DEFINER: &str = "root";
 
@@ -650,6 +702,9 @@ pub fn is_user_stmt(sql: &str) -> bool {
 /// Whether `user` is a stored account (created with `CREATE USER`, or a role),
 /// rather than one configured at startup.
 pub async fn is_stored_account(sess: &Session, user: &str) -> Result<bool> {
+    if gone(sess, user) {
+        return Ok(false);
+    }
     Ok(crate::schemacache::get(sess, user_key(user))
         .await?
         .is_some())
@@ -659,7 +714,7 @@ pub async fn is_stored_account(sess: &Session, user: &str) -> Result<bool> {
 /// column-restricted on this table (no column grants); `Some(cols)` restricts
 /// reads to exactly those columns.
 pub async fn column_grants(sess: &Session, user: &str, table: &str) -> Result<Option<Vec<String>>> {
-    if user.is_empty() {
+    if user.is_empty() || gone(sess, user) {
         return Ok(None);
     }
     let prefix = elyra_core::users::col_grant_prefix(user, table);
@@ -715,6 +770,9 @@ pub async fn granted_roles(sess: &Session, user: &str) -> Result<Vec<String>> {
 /// The roles granted (directly) to `user`, as `(id, host)`, sorted: the
 /// role's id ([`account_id`]; its name is [`id_name`] of it) and its host.
 pub async fn granted_role_ids(sess: &Session, user: &str) -> Result<Vec<(String, String)>> {
+    if gone(sess, user) {
+        return Ok(Vec::new());
+    }
     let prefix = role_member_prefix(user);
     let mut roles = Vec::new();
     for key in crate::schemacache::keys(sess, &prefix).await?.iter() {
@@ -744,6 +802,7 @@ async fn account_keys(sess: &Session, name: &str) -> Result<Vec<Vec<u8>>> {
         role_flag_key(name),
         elyra_core::users::ugrant_key(name),
         elyra_core::users::account_lock_key(name),
+        elyra_core::users::account_instance_key(name),
     ];
     for prefix in [
         table_grant_prefix(name),
@@ -799,6 +858,9 @@ async fn stale_account_keys(
 /// A principal's own global tier from its stored record: `None` without
 /// one -- an account configured at startup, or one that was dropped.
 async fn stored_privilege(sess: &Session, name: &str) -> Result<Option<Privilege>> {
+    if gone(sess, name) {
+        return Ok(None);
+    }
     Ok(crate::schemacache::get(sess, user_key(name))
         .await?
         .and_then(|b| decode_user(&b))
@@ -828,6 +890,9 @@ pub async fn effective_global(sess: &Session, user: &str) -> Result<Privilege> {
 /// Per-table grants are now stored as a 4-byte flag set; a 1-byte value is a
 /// legacy tier encoding.
 async fn own_table_grant(sess: &Session, name: &str, table: &str) -> Result<Privilege> {
+    if gone(sess, name) {
+        return Ok(Privilege::Read);
+    }
     Ok(
         match crate::schemacache::get(sess, table_grant_key(name, table)).await? {
             Some(b) if b.len() == 4 => {
@@ -862,6 +927,9 @@ pub async fn effective_table_grant(sess: &Session, user: &str, table: &str) -> R
 /// grant. It used to be the global SELECT of a `Read` tier, so a session
 /// whose account was dropped read every table.
 async fn own_global_privset(sess: &Session, name: &str) -> Result<u32> {
+    if gone(sess, name) {
+        return Ok(0);
+    }
     match crate::schemacache::get(sess, elyra_core::users::ugrant_key(name)).await? {
         Some(b) => Ok(elyra_core::users::decode_privset(&b)),
         None => Ok(stored_privilege(sess, name)
@@ -873,6 +941,9 @@ async fn own_global_privset(sess: &Session, name: &str) -> Result<u32> {
 /// A principal's own per-table grant flag set (0 if none). Migrates the legacy
 /// single-byte tier encoding to a flag set.
 async fn own_table_privset(sess: &Session, name: &str, table: &str) -> Result<u32> {
+    if gone(sess, name) {
+        return Ok(0);
+    }
     match crate::schemacache::get(sess, table_grant_key(name, table)).await? {
         Some(b) if b.len() == 4 => Ok(elyra_core::users::decode_privset(&b)),
         Some(b) => Ok(elyra_core::users::privset_from_tier(
@@ -963,6 +1034,13 @@ pub async fn execute(
             if let Some(refused) = name_refused(&name) {
                 return Err(refused);
             }
+            // Every login by the name of an account configured at startup
+            // uses that account, and a role by its name is granted to it:
+            // `GRANT ALL ON *.* TO boot` would raise a read-only startup
+            // account `boot`, and an empty role `root` would narrow `root`.
+            if let Some(refused) = startup_name_refused("CREATE ROLE", &name, startup) {
+                return Err(refused);
+            }
             let id = account_id(&name, &host);
             if queued.contains(&id) || !account_free(sess, &name, &host).await? {
                 if !if_not_exists {
@@ -986,6 +1064,10 @@ pub async fn execute(
                     (
                         elyra_core::users::ugrant_key(&name),
                         elyra_core::users::encode_privset(0),
+                    ),
+                    (
+                        elyra_core::users::account_instance_key(&name),
+                        new_instance(),
                     ),
                 ];
                 deletes.extend(stale_account_keys(sess, &name, &role_puts).await?);
@@ -1057,11 +1139,8 @@ pub async fn execute(
             // uses that account, on any host: a stored one by its name would
             // never log in, and its grants and lock would be the startup
             // account's. ElyraSQL's own; MySQL has no such accounts.
-            if (startup.configured)(&name) {
-                return Err(Error::Unsupported(format!(
-                    "CREATE USER '{name}': an account by that name is configured at \
-                     startup (--user or --auth), and every login as '{name}' uses it"
-                )));
+            if let Some(refused) = startup_name_refused("CREATE USER", &name, startup) {
+                return Err(refused);
             }
             let id = account_id(&name, &host);
             if queued.contains(&id) || !account_free(sess, &name, &host).await? {
@@ -1085,6 +1164,10 @@ pub async fn execute(
                     (
                         elyra_core::users::ugrant_key(&name),
                         elyra_core::users::encode_privset(0),
+                    ),
+                    (
+                        elyra_core::users::account_instance_key(&name),
+                        new_instance(),
                     ),
                 ];
                 deletes.extend(stale_account_keys(sess, &name, &account_puts).await?);
@@ -1654,7 +1737,13 @@ async fn show_grants(
     match name {
         Some(Err((n, host))) => return Err(Error::NoSuchGrant(n, host)),
         Some(Ok(n)) => {
-            let bytes = sess.get(user_key(&n)).await?;
+            // A session's own account found gone is no account, as for a
+            // dropped one (MySQL's 1141): not the account created again.
+            let bytes = if gone(sess, &n) {
+                None
+            } else {
+                sess.get(user_key(&n)).await?
+            };
             let rec = match bytes.as_deref().and_then(decode_user) {
                 Some(rec) => rec,
                 None => {

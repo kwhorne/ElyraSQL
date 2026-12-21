@@ -54,6 +54,7 @@ async fn login(e: &Engine, name: &str, host: &str) -> (Session, String) {
         host: if host == "%" { "10.0.0.5" } else { "localhost" }.into(),
         connection_id: 7,
         configured: false,
+        instance: None,
     });
     s.activate_login_roles().await;
     (s, id)

@@ -38,17 +38,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
   with a definer that exists. Recreate a view whose definer you dropped,
   with `DEFINER` naming an account that exists.
 - **The open sessions of a dropped account hold nothing** from their next
-  statement: they read and write no table. MySQL keeps a dropped account's
-  global privileges in its open sessions until they end; ElyraSQL does
-  not. Sessions of accounts configured at startup, and of the
+  statement: they read and write no table -- also once an account of the
+  same name and host is created again, which is another account (each
+  account records an instance when it is created; a session is bound to
+  the one it logged in to). MySQL keeps a dropped account's global
+  privileges in its open sessions until they end, and gives them the
+  privileges of an account created again under the name; ElyraSQL does
+  neither. Sessions of accounts configured at startup, and of the
   administrator of a server that had no accounts when they logged in,
   keep their tier, as before.
-- `CREATE USER` refuses the name of an account configured at startup
-  (`--user`, `--auth`), at any host (1235): every login by that name uses
-  the startup account, so the stored one would never log in, and its
-  grants and lock would be the startup account's. The server logs a
-  warning at start for a stored account that already shares such a name;
-  drop it, or configure the startup account under another name.
+- `CREATE USER` and `CREATE ROLE` refuse the name of an account
+  configured at startup (`--user`, `--auth`), at any host (1235): every
+  login by that name uses the startup account, so a stored user would
+  never log in, its grants and lock would be the startup account's, and a
+  role's grants would reach it (`CREATE ROLE boot; GRANT ALL ON *.* TO
+  boot` gave a read-only startup account `boot` every privilege). The
+  server logs a warning at start for a stored user or role that already
+  shares such a name; drop it, or configure the startup account under
+  another name.
 - With the password policy on (the default), `IDENTIFIED WITH
   mysql_native_password AS ''` -- no password -- is refused as
   `IDENTIFIED BY ''` is, and so is the hash of the empty password. The hash
@@ -74,8 +81,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   definer names such an account exists. An older version opens the file,
   but it ignores account locks, and it reads a view whose definer is
   `'rep'@'localhost'` as having no stored account -- so that view reads
-  every table. Accounts at `%` and their views are stored exactly as
-  before. To downgrade, first drop the accounts at other hosts and the
+  every table. Accounts at `%` and their views are stored as before, with
+  one more key per account (its instance), which an older version ignores
+  and leaves behind when it drops the account. To downgrade, first drop the accounts at other hosts and the
   views they define, and unlock the locked accounts.
 
 ### Added
@@ -122,7 +130,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   check skipped it as an account configured at startup: it updated and
   deleted rows in every table. Such a session now holds nothing (see
   Upgrading), and a missing record grants nothing anywhere a privilege is
-  derived from one.
+  derived from one. Nor does an account created again under the same name
+  and host give an old session back what it had, or its own grants.
 - **Security: a `caching_sha2_password` login could get a session with no
   account, which reads everything** (since 0.9.9, with
   `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`). A login with no password

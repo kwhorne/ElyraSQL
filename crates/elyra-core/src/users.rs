@@ -392,6 +392,29 @@ pub fn account_lock_key(id: &str) -> Vec<u8> {
     format!("sys::acctlock::{id}").into_bytes()
 }
 
+/// The instance of an account: a value written when it is created, under
+/// its id, and deleted with it. An account dropped and created again under
+/// the same id is another instance, and a session logged in as the first
+/// holds nothing of the second. An account created before instances were
+/// recorded has none ([`LEGACY_INSTANCE`]). Versions that predate it do not
+/// read it.
+pub fn account_instance_key(id: &str) -> Vec<u8> {
+    format!("sys::acctinst::{id}").into_bytes()
+}
+
+/// The instance of an account stored with none: created by a version that
+/// recorded none. A recorded instance is never this.
+pub const LEGACY_INSTANCE: u64 = 0;
+
+/// A recorded instance ([`account_instance_key`]); a malformed one reads as
+/// [`LEGACY_INSTANCE`], which matches no recorded instance.
+pub fn decode_instance(bytes: &[u8]) -> u64 {
+    bytes
+        .try_into()
+        .map(u64::from_le_bytes)
+        .unwrap_or(LEGACY_INSTANCE)
+}
+
 /// The value of a role's marker: its host part, as MySQL's `'r'@'host'`.
 /// `%` -- the default, and every role stored before roles had hosts -- is
 /// the single byte `1` they were stored with; any other host is `@` and the

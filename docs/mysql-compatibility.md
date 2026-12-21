@@ -340,9 +340,10 @@ gaps:
   a role created by 1.13.35 at a host other than `%` keeps its bare name,
   so `'r'@'%'` cannot be created beside it until it is dropped and created
   again; the open sessions of a dropped account hold nothing from their
-  next statement, where MySQL keeps their global privileges until they
-  end; `CREATE USER` refuses the name of an account configured at startup
-  (1235); with the password policy on, `IDENTIFIED WITH
+  next statement, even once an account of the same name and host is
+  created again, where MySQL keeps their global privileges until they end
+  and gives them the new account's; `CREATE USER` and `CREATE ROLE` refuse
+  the name of an account configured at startup (1235); with the password policy on, `IDENTIFIED WITH
   mysql_native_password AS ''` is refused as `IDENTIFIED BY ''` is.
 - **Account clauses.** `ACCOUNT LOCK` / `UNLOCK` (3118 at login, as in
   MySQL), `IDENTIFIED BY 'pw'`, `IDENTIFIED WITH mysql_native_password |

@@ -403,6 +403,7 @@ async fn login(s: &Session, user: &str) {
         host: "localhost".into(),
         connection_id: 2,
         configured: false,
+        instance: None,
     });
     s.activate_login_roles().await;
 }

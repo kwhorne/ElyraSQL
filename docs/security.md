@@ -184,9 +184,10 @@ Notes and current limitations:
   anonymous accounts (`CREATE USER ''`); a client sending an empty user
   name is always refused, and so are `--user ''` and `--auth ':pw'`. An
   account configured at startup (`--user`, `--auth`) matches any host and
-  is looked up first, so `CREATE USER` refuses its name (1235), and the
-  server logs a warning at start for a stored account an earlier version
-  let share it.
+  is looked up first, so `CREATE USER` and `CREATE ROLE` refuse its name
+  (1235) -- a role by it would be granted to it -- and the server logs a
+  warning at start for a stored user or role an earlier version let share
+  it.
 - A session only ever runs as the account its login verified: the server
   refuses (1045) a connection whose authentication set no account, whatever
   the protocol layer concluded.
@@ -201,9 +202,12 @@ Notes and current limitations:
   `--auth`, `root` is a name like any other.
 - **A dropped account's open sessions hold nothing.** From their next
   statement they read and write no table and run no privileged statement;
-  `SELECT 1` and `CURRENT_USER()` still answer. MySQL keeps a dropped
-  account's global privileges in its open sessions until they end;
-  ElyraSQL does not. (Until this version, such a session read every table,
+  `SELECT 1` and `CURRENT_USER()` still answer. A session is bound to the
+  account it logged in to: an account created again under the same name
+  and host is another, and the old session holds nothing of it. MySQL
+  keeps a dropped account's global privileges in its open sessions until
+  they end, and gives them an account created again under the name;
+  ElyraSQL does neither. (Until this version, such a session read every table,
   and one whose account had a global write privilege wrote every table.)
 - With the password policy on, `IDENTIFIED WITH mysql_native_password AS
   ''` (and the hash of the empty password) is refused as `IDENTIFIED BY ''`

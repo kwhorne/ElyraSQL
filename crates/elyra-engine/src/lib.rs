@@ -341,25 +341,42 @@ impl Engine {
 
     /// The tier a connection's `privilege` is worth for its next statement:
     /// as given, unless the connection's account is a stored one that is
-    /// stored no more -- dropped while the session was open. Such a session
-    /// holds nothing past `Read`, and no grant (they went with the account),
-    /// so it reads no table either: an account without privileges. MySQL
-    /// keeps a dropped account's global privileges in its open sessions
-    /// until they end; ElyraSQL does not, and the tier the connection was
-    /// given at login -- its global grants then -- used to stay, and with no
-    /// record the account read every table.
+    /// stored no more -- dropped while the session was open, or dropped and
+    /// created again, which is another account ([`Identity::instance`]).
+    /// Such a session holds nothing past `Read`, and no grant (they went with
+    /// the account, and the new one's are not its), so it reads no table
+    /// either: an account without privileges. MySQL keeps a dropped
+    /// account's global privileges in its open sessions until they end, and
+    /// gives a session the privileges of an account created again under its
+    /// name; ElyraSQL does neither. The tier the connection was given at
+    /// login -- its global grants then -- used to stay, and with no record
+    /// the account read every table.
+    ///
+    /// One lookup in the schema cache per statement (the account's
+    /// instance), as the account's record was looked up before.
     async fn login_privilege(
         &self,
         privilege: Privilege,
         user: &str,
         sess: &Session,
     ) -> Result<Privilege> {
-        if user.is_empty()
-            || privilege <= Privilege::Read
-            || self.configured_account(user, sess)
-            || users::is_stored_account(sess, user).await?
-        {
+        if user.is_empty() || self.configured_account(user, sess) {
             return Ok(privilege);
+        }
+        let current = match sess.login_instance(user) {
+            // A login bound to the instance it logged in to.
+            Some(instance) => {
+                !sess.account_gone(user)
+                    && users::stored_instance(sess, user).await? == Some(instance)
+            }
+            None => users::is_stored_account(sess, user).await?,
+        };
+        if current {
+            return Ok(privilege);
+        }
+        if sess.login_instance(user).is_some() {
+            // Every privilege read by its id answers as for no account now.
+            sess.set_account_gone();
         }
         Ok(Privilege::Read)
     }
@@ -1762,9 +1779,10 @@ impl Engine {
         // Reject pathologically deep expressions before any parsing/evaluation so
         // a hostile query can't overflow the worker stack and abort the process.
         guard_sql_complexity(sql)?;
-        Box::pin(self.resolve_current_role(user, sess)).await?;
-        // A session whose account was dropped holds nothing more.
+        // A session whose account was dropped holds nothing more (its roles
+        // included, so this comes first).
         let privilege = self.login_privilege(privilege, user, sess).await?;
+        Box::pin(self.resolve_current_role(user, sess)).await?;
         // MySQL's version comments, `/*!50001 CREATE ... */`, are code up to
         // this server's version: mysqldump writes every view this way.
         if let Some(expanded) = sqllex::expand_version_comments(sql, sqllex::mysql_version_id()) {
@@ -2958,14 +2976,15 @@ impl Engine {
         if literals.len() != plan.params || sess.ansi_quotes() != plan.ansi_quotes {
             return None;
         }
-        if let Err(error) = Box::pin(self.resolve_current_role(user, sess)).await {
-            return Some(Err(error));
-        }
-        // A session whose account was dropped holds nothing more.
+        // A session whose account was dropped holds nothing more (its roles
+        // included, so this comes first).
         let privilege = match self.login_privilege(privilege, user, sess).await {
             Ok(privilege) => privilege,
             Err(error) => return Some(Err(error)),
         };
+        if let Err(error) = Box::pin(self.resolve_current_role(user, sess)).await {
+            return Some(Err(error));
+        }
         let mut values = Vec::with_capacity(literals.len());
         for literal in literals {
             values.push(literal_expr(literal.as_ref())?);
