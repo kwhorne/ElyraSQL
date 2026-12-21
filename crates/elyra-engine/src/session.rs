@@ -19,6 +19,9 @@ use elyra_storage::{Db, RangeSnapshot, Snapshot, Validation};
 
 use crate::lockmgr::{LockGuard, LockManager, LockMode};
 
+/// A result set a `CALL` returned: its columns and its rows.
+type PartialResult = (elyra_core::Schema, Vec<Vec<Value>>);
+
 /// Transaction isolation level.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {
@@ -392,7 +395,9 @@ pub struct Session {
     startup_accounts: crate::SharedStartupAccounts,
     /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine,
     /// each with the sql_mode its trigger was created under.
-    pending_triggers: Mutex<Vec<(String, String)>>,
+    pending_triggers: Mutex<Vec<crate::trigger::Queued>>,
+    /// See [`Session::take_results_before_error`].
+    partial_results: Mutex<Vec<PartialResult>>,
     /// Session user variables (`@name`).
     user_vars: Mutex<std::collections::HashMap<String, elyra_core::Value>>,
     /// Statements made by SQL-level `PREPARE`, by lowercased name.
@@ -598,6 +603,7 @@ impl Session {
             globals: Arc::new(GlobalVars::default()),
             startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
+            partial_results: Mutex::default(),
             user_vars: Mutex::new(std::collections::HashMap::new()),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
             locks,
@@ -1527,15 +1533,43 @@ impl Session {
         self.user_vars.lock().unwrap().clone()
     }
 
-    /// Queue a trigger body (already rendered to concrete SQL) to run after the
-    /// current DML statement, under `sql_mode`: the trigger's own.
-    pub fn queue_trigger(&self, sql: String, sql_mode: String) {
-        self.pending_triggers.lock().unwrap().push((sql, sql_mode));
+    /// Queue an AFTER trigger, for one row, to run after the current DML
+    /// statement.
+    pub(crate) fn queue_trigger(&self, trigger: crate::trigger::Queued) {
+        self.pending_triggers.lock().unwrap().push(trigger);
     }
 
-    /// Take and clear the queued trigger bodies, each with its sql_mode.
-    pub fn take_triggers(&self) -> Vec<(String, String)> {
+    /// Take and clear the queued triggers.
+    pub(crate) fn take_triggers(&self) -> Vec<crate::trigger::Queued> {
         std::mem::take(&mut *self.pending_triggers.lock().unwrap())
+    }
+
+    /// Keep the result sets a `CALL` returned before it failed.
+    pub(crate) fn put_partial_results(&self, results: Vec<PartialResult>) {
+        if !results.is_empty() {
+            *self
+                .partial_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = results;
+        }
+    }
+
+    pub(crate) fn take_partial_results(&self) -> Vec<PartialResult> {
+        std::mem::take(
+            &mut *self
+                .partial_results
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+
+    /// The result sets the last statement, a `CALL`, returned before it
+    /// failed, once: MySQL sends them to the client, and then the error.
+    pub fn take_results_before_error(&self) -> Vec<crate::QueryResult> {
+        self.take_partial_results()
+            .into_iter()
+            .map(|(schema, rows)| crate::QueryResult::Rows(crate::RowStream::literal(schema, rows)))
+            .collect()
     }
 
     /// Enter a `CALL`; errors if procedure recursion is too deep.

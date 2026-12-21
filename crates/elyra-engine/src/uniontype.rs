@@ -101,7 +101,7 @@ pub(crate) fn set_operation_schema(branches: &[(&Schema, Vec<bool>)]) -> Schema 
 /// One type for two branches' columns, as MySQL aggregates them: the wider
 /// number, a DATETIME for mixed dates and times, and text for anything that
 /// mixes a number or a date with text, or a JSON with anything but JSON.
-fn merge_types(a: &ColumnType, b: &ColumnType) -> ColumnType {
+pub(crate) fn merge_types(a: &ColumnType, b: &ColumnType) -> ColumnType {
     use ColumnType as T;
     if a == b {
         return a.clone();
@@ -210,7 +210,7 @@ pub(crate) fn convert_rows(rows: &mut [Vec<Value>], from: &Schema, to: &Schema) 
 }
 
 /// `v` as a value of `ty`. A value that is already one stays as it is.
-fn convert(v: Value, ty: &ColumnType) -> Value {
+pub(crate) fn convert(v: Value, ty: &ColumnType) -> Value {
     use ColumnType as T;
     match (ty, v) {
         (_, Value::Null) => Value::Null,

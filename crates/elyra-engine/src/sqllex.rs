@@ -607,11 +607,27 @@ pub fn split_top_level(sql: &str, sep: char) -> Vec<String> {
 /// Each statement runs on its own, as MySQL runs them: the text passes before
 /// the parse read a statement's head, so `SET a = 0; DROP TABLE x, y` was
 /// taken as one `SET` with the assignments `a = 0; DROP TABLE x` and `y`.
-/// A text that defines a procedure, function, trigger or event is left whole:
-/// its body has `;` of its own, inside `BEGIN ... END`.
+/// A procedure or trigger ends where its body does, whose own `;` end no
+/// statement; from the definition of a function or event on, or one with a
+/// syntax error in it, the text is left whole.
 pub fn split_statements(sql: &str) -> Option<Vec<String>> {
     if !sql.contains(';') {
         return None;
+    }
+    let spans = statement_spans(sql);
+    (spans.len() > 1).then(|| {
+        spans
+            .into_iter()
+            .map(|span| sql[span].to_string())
+            .collect()
+    })
+}
+
+/// Where the statements of `sql` are, each with the white space and comments
+/// before it (see [`split_statements`]).
+fn statement_spans(sql: &str) -> Vec<std::ops::Range<usize>> {
+    if !sql.contains(';') {
+        return std::iter::once(0..sql.len()).collect();
     }
     // A `;` inside a version comment that runs (`/*! ... */`) ends a
     // statement as one outside it does: MySQL reads the comment's body as
@@ -622,23 +638,47 @@ pub fn split_statements(sql: &str) -> Option<Vec<String>> {
     // syntax error; so is it here.
     let expanded = expand_version_comments(sql, mysql_version_id());
     let code = expanded.as_deref().unwrap_or(sql);
-    let mut statements: Vec<String> = Vec::new();
-    let mut routine = false;
+    let mut spans = Vec::new();
+    let mut routines: Option<crate::proc::RoutineEnds<'_>> = None;
     let mut offset = 0usize;
+    // The `;` before this byte are in a routine's body.
+    let mut inside = 0usize;
+    let mut start = 0usize;
     for part in split_top_level(code, ';') {
-        let written = &sql[offset..offset + part.len()];
-        offset += part.len() + 1;
-        if has_code(&part) {
-            // Read as code: mysqldump writes `/*!50003 CREATE*/ ...
-            // /*!50003 PROCEDURE p() BEGIN ...; END */`.
-            routine |= defines_routine(&part);
-            statements.push(written.to_string());
+        let end = offset + part.len();
+        // Read as code: mysqldump writes `/*!50003 CREATE*/ ...
+        // /*!50003 PROCEDURE p() BEGIN ...; END */`.
+        if offset == start && defines_routine(&part) {
+            let lead = code_bytes(&part)
+                .find(|c| !c.byte.is_ascii_whitespace())
+                .map_or(0, |c| c.index);
+            inside = routines
+                .get_or_insert_with(|| crate::proc::RoutineEnds::new(code))
+                .end_of(offset + lead)
+                .filter(|end| ends_there(code, *end))
+                .unwrap_or(code.len());
         }
+        offset = end + 1;
+        if end < inside {
+            continue;
+        }
+        if has_code(&code[start..end]) {
+            spans.push(start..end);
+        }
+        start = offset;
     }
-    if statements.len() < 2 || routine {
-        return None;
+    if start < code.len() && has_code(&code[start..]) {
+        spans.push(start..code.len());
     }
-    Some(statements)
+    spans
+}
+
+/// Whether nothing but white space and comments stands between byte `at` of
+/// `code` and the next `;`, or the end.
+fn ends_there(code: &str, at: usize) -> bool {
+    code_bytes(&code[at..])
+        .find(|c| !c.byte.is_ascii_whitespace())
+        .is_none_or(|c| c.byte == b';')
 }
 
 /// Where the second statement of a multi-statement text starts: the byte
@@ -646,25 +686,15 @@ pub fn split_statements(sql: &str) -> Option<Vec<String>> {
 /// (see [`split_statements`]). MySQL, with multi-statements off, reports its
 /// syntax error there.
 pub fn second_statement_start(sql: &str) -> Option<usize> {
+    let second = statement_spans(sql).into_iter().nth(1)?;
     // Version comments that run are code, as in [`split_statements`]; their
     // expansion keeps every offset.
     let expanded = expand_version_comments(sql, mysql_version_id());
-    let sql = expanded.as_deref().unwrap_or(sql);
-    let mut offset = 0usize;
-    let mut seen_first = false;
-    for part in split_top_level(sql, ';') {
-        if has_code(&part) {
-            if seen_first {
-                let lead = code_bytes(&part)
-                    .find(|c| !c.byte.is_ascii_whitespace())
-                    .map_or(0, |c| c.index);
-                return Some(offset + lead);
-            }
-            seen_first = true;
-        }
-        offset += part.len() + 1;
-    }
-    None
+    let code = &expanded.as_deref().unwrap_or(sql)[second.clone()];
+    let lead = code_bytes(code)
+        .find(|c| !c.byte.is_ascii_whitespace())
+        .map_or(0, |c| c.index);
+    Some(second.start + lead)
 }
 
 /// MySQL's 1064 for a text of several statements where one is allowed: near
@@ -673,10 +703,22 @@ pub fn second_statement_start(sql: &str) -> Option<usize> {
 /// the white space and `;` at its end, so the line counts from the first
 /// code and the near text stops before a final `;`.
 pub fn second_statement_error(query: &str) -> String {
+    let query = query.trim_start();
+    let end = query.trim_end_matches(|c: char| c == ';' || c.is_whitespace());
+    syntax_error_at(query, second_statement_start(end).unwrap_or(0))
+}
+
+/// MySQL's 1064 for the statement `query`, whose text from byte `at` on it
+/// cannot read (see [`second_statement_error`] for what the text shows).
+pub fn syntax_error_at(query: &str, at: usize) -> String {
+    let blank = query.len() - query.trim_start().len();
     let query = query
         .trim_start()
         .trim_end_matches(|c: char| c == ';' || c.is_whitespace());
-    let at = second_statement_start(query).unwrap_or(0);
+    let mut at = at.saturating_sub(blank).min(query.len());
+    while !query.is_char_boundary(at) {
+        at -= 1;
+    }
     let near: String = query[at..].chars().take(80).collect();
     let line = 1 + query[..at].matches('\n').count();
     format!(
@@ -755,60 +797,13 @@ pub fn check_limit_operands(sql: &str, written: bool) -> Result<(), LimitOperand
         .try_for_each(|statement| scan_limits(statement, written, None, &mut |_| {}))
 }
 
-/// The statements of `sql` as the `LIMIT` check reads them: split on the
-/// top-level `;`, where a routine's definition runs to the `END` of its
-/// `BEGIN` (its body's own `;` do not end it). [`split_statements`] leaves a
-/// text with a routine in it whole.
+/// The statements of `sql` as the `LIMIT` check reads them (see
+/// [`split_statements`]).
 fn limit_statements(sql: &str) -> Vec<&str> {
-    let expanded = expand_version_comments(sql, mysql_version_id());
-    let code = expanded.as_deref().unwrap_or(sql);
-    let mut statements = Vec::new();
-    let (mut start, mut offset) = (0usize, 0usize);
-    for part in split_top_level(code, ';') {
-        let end = offset + part.len();
-        offset = end + 1;
-        let statement = &code[start..end];
-        if defines_routine(statement) && block_depth(statement) > 0 {
-            continue;
-        }
-        statements.push(&sql[start..end]);
-        start = offset.min(sql.len());
-    }
-    if start < sql.len() {
-        statements.push(&sql[start..]);
-    }
-    statements
-}
-
-/// How many blocks a routine's text leaves open: a `BEGIN` or a `CASE`
-/// opens one, an `END` closes one (`END IF`, `END LOOP`, `END WHILE` and
-/// `END REPEAT` close what `IF`, `LOOP`, `WHILE`, `REPEAT` opened, which
-/// are not counted).
-fn block_depth(statement: &str) -> i64 {
-    let bytes = statement.as_bytes();
-    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$';
-    let mut depth = 0i64;
-    let mut previous: Option<usize> = None;
-    for code in code_bytes(statement) {
-        let at = code.index;
-        let starts = word(code.byte) && previous != Some(at.wrapping_sub(1));
-        previous = word(code.byte).then_some(at);
-        if !starts || (at > 0 && matches!(bytes[at - 1], b'.' | b'@')) {
-            continue;
-        }
-        if keyword_at(statement, at, "begin") || keyword_at(statement, at, "case") {
-            depth += 1;
-        } else if keyword_at(statement, at, "end") {
-            let next = skip_blank(statement, at + 3);
-            let closes_other = ["if", "loop", "while", "repeat"]
-                .iter()
-                .any(|kw| keyword_at(statement, next, kw));
-            if !closes_other {
-                depth -= 1;
-            }
-        }
-    }
-    depth
+    statement_spans(sql)
+        .into_iter()
+        .map(|span| &sql[span])
+        .collect()
 }
 
 /// Whether `limit` is anywhere in `sql`, in any case: the cheap test before

@@ -451,7 +451,6 @@ async fn a_function_that_does_not_exist_is_1305() {
         "SELECT ST_Buffer('a', 1)",
         "SELECT INET6_ATON('::1')",
         "SELECT WEIGHT_STRING('a')",
-        "SELECT ROW_NUMBER() OVER () FROM t a JOIN t b ON a.id = b.id",
         "SELECT DEFAULT(a) FROM t",
     ] {
         assert_eq!(error(&e, &s, sql).await.0, 1235, "{sql}");

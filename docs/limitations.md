@@ -9,7 +9,7 @@ judge fit before deploying.
 - Subqueries (`WHERE`, SELECT-list, `JOIN ... ON` and the `SET` of an
   `UPDATE`, uncorrelated **and** correlated, including over joins), derived
   tables, CTEs (`WITH`, including `WITH RECURSIVE`), `HAVING`, window
-  functions with explicit `ROWS`/`RANGE` frames, set operations, and
+  functions over any FROM with explicit `ROWS`/`RANGE` frames, set operations, and
   `FROM`-less `SELECT` are supported. A correlated subquery in a `JOIN ...
   ON` runs once per joined row pair. As in MySQL, a write may not read its
   own table in a subquery (1093, or 1443 through a view) except through a
@@ -17,13 +17,17 @@ judge fit before deploying.
 - Stored procedures support `IN`/`OUT`/`INOUT` parameters, session `@user`
   variables (`SET @x = ...`), local variables (`DECLARE`, `SET`, `SELECT ...
   INTO a, @b`, where no row raises `NOT FOUND` for a handler), and control
-  flow: `IF`/`ELSEIF`/`ELSE`, `WHILE`, `LOOP`, `REPEAT ... UNTIL`, with labeled
-  `LEAVE`/`ITERATE`. `OUT`/`INOUT` arguments must be `@user` variables (written
-  back on return). **Cursors** (`DECLARE ... CURSOR FOR`, `OPEN`, `FETCH ...
-  INTO`, `CLOSE`) and **condition handlers** (`DECLARE {CONTINUE|EXIT} HANDLER
-  FOR {NOT FOUND | SQLEXCEPTION | SQLSTATE '...' | <code>} <action>`) are
-  supported; a handler action is a single statement (not a `BEGIN ... END`
-  block), and handlers are scoped to the whole procedure body. **`OPEN` buffers
+  flow: `IF`/`ELSEIF`/`ELSE`, `CASE`, `WHILE`, `LOOP`, `REPEAT ... UNTIL`,
+  with labeled `LEAVE`/`ITERATE`. `OUT`/`INOUT` arguments must be `@user`
+  variables (written back on return). A local variable keeps a value as it
+  was assigned, converted to its declared type only when that is a date or
+  time: a `CHAR(3)` is not cut to three characters. **Cursors** (`DECLARE ...
+  CURSOR FOR`, `OPEN`, `FETCH ... INTO`, `CLOSE`), **condition handlers**
+  (`DECLARE {CONTINUE|EXIT} HANDLER FOR ...`), and `SIGNAL`, `RESIGNAL` and
+  `GET DIAGNOSTICS` are supported (see
+  [MySQL compatibility](mysql-compatibility.md#signal-and-handlers)).
+  Statements may be nested 64 deep. **Stored functions** (`CREATE FUNCTION`)
+  are refused (1235). **`OPEN` buffers
   the cursor's full result set in memory** (it is not a streaming server-side
   cursor), so cursors are intended for the modest result sets typical of
   procedural logic, not for iterating huge tables. **`CALL` returns every
@@ -34,10 +38,16 @@ judge fit before deploying.
   cursors -- a procedure is not the way to stream a huge table.
 - Row-level triggers are supported: `CREATE TRIGGER name {BEFORE|AFTER}
   {INSERT|UPDATE|DELETE} ON t FOR EACH ROW <body>`, with `NEW.col`/`OLD.col`.
-  BEFORE bodies support `SET NEW.col = expr`; AFTER bodies run arbitrary DML.
-  Firing is depth-guarded against runaway recursion. Triggers fire on
-  INSERT, UPDATE and DELETE, multi-table UPDATE and DELETE included (not on
-  the upsert variants REPLACE/ON DUPLICATE/INSERT IGNORE).
+  A body is a stored procedure's: a statement or a block with variables,
+  control flow, handlers and `SIGNAL`. A BEFORE trigger's may set
+  `NEW.col`, but not run SQL statements, `SELECT ... INTO` and subqueries
+  included: the write that fires it is refused (1235). AFTER bodies run
+  arbitrary DML. Firing is depth-guarded against runaway recursion. A trigger
+  that fails undoes the statement that fired it, and what the triggers
+  before it wrote. Triggers fire on INSERT, UPDATE and DELETE, multi-table
+  UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
+  and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` are refused
+  (1235).
 - **Materialized views**: `CREATE MATERIALIZED VIEW v AS <select>` stores the
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base
@@ -52,9 +62,9 @@ judge fit before deploying.
   views included; dropping one is the `DROP TABLE` it amounts to (`ADMIN`).
 - **Named windows** are supported: `... OVER w ... WINDOW w AS (PARTITION BY ...
   ORDER BY ...)`, including `OVER (w ...)` inheriting a named window.
-- Numeric value-offset `RANGE` frames and peer-offset `GROUPS` frames are
-  supported. Temporal `RANGE` offsets are not yet supported. Other gaps include
-  user-defined functions and events.
+- `RANGE` frames with a number or an `INTERVAL`, and `GROUPS` frames (which
+  MySQL refuses), are supported. Other gaps include user-defined functions and
+  events.
 - **A correlated subquery inside an aggregate expression** is not supported —
   `SUM(CASE WHEN t.col IN (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`,
   over one table or a join. It is refused while the statement is planned, so an
@@ -85,7 +95,7 @@ judge fit before deploying.
 - Supported beyond the basics: multi-table `UPDATE`/`DELETE` via `JOIN`,
   `INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `COUNT(DISTINCT ...)`,
   `UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE`, row/tuple `IN`, window
-  functions incl. `LAG`/`LEAD`/`NTILE`/`FIRST_VALUE`/`LAST_VALUE`/`NTH_VALUE`,
+  functions (all of MySQL's, incl. `PERCENT_RANK`, `CUME_DIST` and `NTILE`),
   the `<=>` null-safe operator, `IS [NOT] TRUE/FALSE/UNKNOWN`,
   `LAST_INSERT_ID()`/`ROW_COUNT()`, `@@`system variables, `CONVERT()`,
   `MD5`/`SHA*`/`SOUNDEX`/`REGEXP_REPLACE`, and statistical/bitwise aggregates.

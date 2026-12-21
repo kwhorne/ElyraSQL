@@ -1950,6 +1950,50 @@ pub enum ErrorKind {
     /// Window '%s': ORDER BY or PARTITION BY uses legacy position indication
     /// which is not supported, use expression.
     ER_WINDOW_ILLEGAL_ORDER_BY = 3592,
+    /// Expression #%u of ORDER BY contains aggregate function and applies to
+    /// a UNION, EXCEPT or INTERSECT
+    ER_AGGREGATE_ORDER_FOR_UNION = 3028,
+    /// Recursive Common Table Expression '%s' can contain neither aggregation
+    /// nor window functions in recursive query block
+    ER_CTE_RECURSIVE_FORBIDS_AGGREGATION = 3575,
+    /// Window name '%s' is not defined.
+    ER_WINDOW_NO_SUCH_WINDOW = 3579,
+    /// There is a circularity in the window dependency graph.
+    ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH = 3580,
+    /// A window which depends on another cannot define partitioning.
+    ER_WINDOW_NO_CHILD_PARTITIONING = 3581,
+    /// Window '%s' has a frame definition, so cannot be referenced by another
+    /// window.
+    ER_WINDOW_NO_INHERIT_FRAME = 3582,
+    /// Window '%s' cannot inherit '%s' since both contain an ORDER BY clause.
+    ER_WINDOW_NO_REDEFINE_ORDER_BY = 3583,
+    /// Window '%s': frame start cannot be UNBOUNDED FOLLOWING.
+    ER_WINDOW_FRAME_START_ILLEGAL = 3584,
+    /// Window '%s': frame end cannot be UNBOUNDED PRECEDING.
+    ER_WINDOW_FRAME_END_ILLEGAL = 3585,
+    /// Window '%s': frame start or end is negative, NULL or of non-integral
+    /// type
+    ER_WINDOW_FRAME_ILLEGAL = 3586,
+    /// Window '%s' with RANGE N PRECEDING/FOLLOWING frame requires exactly
+    /// one ORDER BY expression, of numeric or temporal type
+    ER_WINDOW_RANGE_FRAME_ORDER_TYPE = 3587,
+    /// Window '%s' with RANGE frame has ORDER BY expression of datetime type.
+    /// Only INTERVAL bound value allowed.
+    ER_WINDOW_RANGE_FRAME_TEMPORAL_TYPE = 3588,
+    /// Window '%s' with RANGE frame has ORDER BY expression of numeric type,
+    /// INTERVAL bound value not allowed.
+    ER_WINDOW_RANGE_FRAME_NUMERIC_TYPE = 3589,
+    /// Window '%s' is defined twice.
+    ER_WINDOW_DUPLICATE_NAME = 3591,
+    /// You cannot use the window function '%s' in this context.'
+    ER_WINDOW_INVALID_WINDOW_FUNC_USE = 3593,
+    /// You cannot use the alias '%s' of an expression containing a window
+    /// function in this context.'
+    ER_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE = 3594,
+    /// You cannot nest a window function in the specification of window '%s'.
+    ER_WINDOW_NESTED_WINDOW_FUNC_USE_IN_WINDOW_SPEC = 3595,
+    /// Window '%s': INTERVAL can only be used with RANGE frames.
+    ER_WINDOW_ROWS_INTERVAL_USE = 3596,
     /// Check constraint '%s' is violated.
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
     /// No value was found by '%s' on the specified path.
@@ -2868,6 +2912,24 @@ impl From<u16> for ErrorKind {
             3532_u16 => ErrorKind::ER_RENAME_ROLE,
             3065_u16 => ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT,
             3592_u16 => ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY,
+            3028_u16 => ErrorKind::ER_AGGREGATE_ORDER_FOR_UNION,
+            3575_u16 => ErrorKind::ER_CTE_RECURSIVE_FORBIDS_AGGREGATION,
+            3579_u16 => ErrorKind::ER_WINDOW_NO_SUCH_WINDOW,
+            3580_u16 => ErrorKind::ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH,
+            3581_u16 => ErrorKind::ER_WINDOW_NO_CHILD_PARTITIONING,
+            3582_u16 => ErrorKind::ER_WINDOW_NO_INHERIT_FRAME,
+            3583_u16 => ErrorKind::ER_WINDOW_NO_REDEFINE_ORDER_BY,
+            3584_u16 => ErrorKind::ER_WINDOW_FRAME_START_ILLEGAL,
+            3585_u16 => ErrorKind::ER_WINDOW_FRAME_END_ILLEGAL,
+            3586_u16 => ErrorKind::ER_WINDOW_FRAME_ILLEGAL,
+            3587_u16 => ErrorKind::ER_WINDOW_RANGE_FRAME_ORDER_TYPE,
+            3588_u16 => ErrorKind::ER_WINDOW_RANGE_FRAME_TEMPORAL_TYPE,
+            3589_u16 => ErrorKind::ER_WINDOW_RANGE_FRAME_NUMERIC_TYPE,
+            3591_u16 => ErrorKind::ER_WINDOW_DUPLICATE_NAME,
+            3593_u16 => ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_USE,
+            3594_u16 => ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE,
+            3595_u16 => ErrorKind::ER_WINDOW_NESTED_WINDOW_FUNC_USE_IN_WINDOW_SPEC,
+            3596_u16 => ErrorKind::ER_WINDOW_ROWS_INTERVAL_USE,
             3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
             3966_u16 => ErrorKind::ER_MISSING_JSON_VALUE,
@@ -3776,6 +3838,24 @@ impl ErrorKind {
             | ErrorKind::ER_AGGREGATE_ORDER_NON_AGG_QUERY
             | ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT
             | ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY
+            | ErrorKind::ER_AGGREGATE_ORDER_FOR_UNION
+            | ErrorKind::ER_CTE_RECURSIVE_FORBIDS_AGGREGATION
+            | ErrorKind::ER_WINDOW_NO_SUCH_WINDOW
+            | ErrorKind::ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH
+            | ErrorKind::ER_WINDOW_NO_CHILD_PARTITIONING
+            | ErrorKind::ER_WINDOW_NO_INHERIT_FRAME
+            | ErrorKind::ER_WINDOW_NO_REDEFINE_ORDER_BY
+            | ErrorKind::ER_WINDOW_FRAME_START_ILLEGAL
+            | ErrorKind::ER_WINDOW_FRAME_END_ILLEGAL
+            | ErrorKind::ER_WINDOW_FRAME_ILLEGAL
+            | ErrorKind::ER_WINDOW_RANGE_FRAME_ORDER_TYPE
+            | ErrorKind::ER_WINDOW_RANGE_FRAME_TEMPORAL_TYPE
+            | ErrorKind::ER_WINDOW_RANGE_FRAME_NUMERIC_TYPE
+            | ErrorKind::ER_WINDOW_DUPLICATE_NAME
+            | ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_USE
+            | ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE
+            | ErrorKind::ER_WINDOW_NESTED_WINDOW_FUNC_USE_IN_WINDOW_SPEC
+            | ErrorKind::ER_WINDOW_ROWS_INTERVAL_USE
             | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
             | ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED
             | ErrorKind::ER_UNKNOWN_AUTHID

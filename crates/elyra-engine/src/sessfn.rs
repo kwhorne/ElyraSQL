@@ -428,10 +428,17 @@ impl Ctx<'_> {
                 &f.args,
                 sqlparser::ast::FunctionArguments::List(l) if l.args.is_empty()
             );
-        if !empty {
+        let name = f.name.0.last()?.value.to_ascii_lowercase();
+        // `NOW(6)` is as frozen as `NOW()`; it was read anew on every row, and
+        // in UTC whatever `time_zone` said. A precision past 6 is left for the
+        // evaluator to refuse.
+        let digits = if empty { Some(0) } else { clock_precision(f) };
+        if !empty && !(digits.is_some() && takes_precision(&name)) {
             return None;
         }
-        let name = f.name.0.last()?.value.to_ascii_lowercase();
+        let digits = digits.unwrap_or(0);
+        let precision = (digits > 0).then_some(u64::from(digits));
+        let cut = |micros| crate::predicate::cut_fraction(micros, digits);
         let value = match name.as_str() {
             "last_insert_id" => {
                 Expr::Value(SqlValue::Number(self.last_insert_id.to_string(), false))
@@ -449,12 +456,12 @@ impl Ctx<'_> {
             // deliberately absent: MySQL leaves it live, so it falls through to
             // the evaluator.
             "now" | "current_timestamp" | "localtime" | "localtimestamp" => frozen_temporal(
-                elyra_core::datetime::format_datetime(self.local_micros()),
-                datetime_type(),
+                elyra_core::datetime::format_datetime_digits(cut(self.local_micros()), digits),
+                sqlparser::ast::DataType::Datetime(precision),
             ),
             "utc_timestamp" => frozen_temporal(
-                elyra_core::datetime::format_datetime(self.now_micros),
-                datetime_type(),
+                elyra_core::datetime::format_datetime_digits(cut(self.now_micros), digits),
+                sqlparser::ast::DataType::Datetime(precision),
             ),
             "curdate" | "current_date" => {
                 let days = self.local_micros().div_euclid(86_400_000_000) as i32;
@@ -473,15 +480,15 @@ impl Ctx<'_> {
             "curtime" | "current_time" => {
                 let tod = self.local_micros().rem_euclid(86_400_000_000);
                 frozen_temporal(
-                    elyra_core::datetime::format_time(tod),
-                    sqlparser::ast::DataType::Time(None, sqlparser::ast::TimezoneInfo::None),
+                    elyra_core::datetime::format_time_digits(cut(tod), digits),
+                    sqlparser::ast::DataType::Time(precision, sqlparser::ast::TimezoneInfo::None),
                 )
             }
             "utc_time" => {
                 let tod = self.now_micros.rem_euclid(86_400_000_000);
                 frozen_temporal(
-                    elyra_core::datetime::format_time(tod),
-                    sqlparser::ast::DataType::Time(None, sqlparser::ast::TimezoneInfo::None),
+                    elyra_core::datetime::format_time_digits(cut(tod), digits),
+                    sqlparser::ast::DataType::Time(precision, sqlparser::ast::TimezoneInfo::None),
                 )
             }
             // UNIX_TIMESTAMP() with no argument is the frozen epoch seconds --
@@ -570,8 +577,27 @@ fn render_offset(minutes: i32) -> String {
 }
 
 /// `DATETIME` target type for a frozen NOW() literal.
-fn datetime_type() -> sqlparser::ast::DataType {
-    sqlparser::ast::DataType::Datetime(None)
+/// The now-family functions that take a number of fractional digits.
+fn takes_precision(name: &str) -> bool {
+    matches!(
+        name,
+        "now"
+            | "current_timestamp"
+            | "localtime"
+            | "localtimestamp"
+            | "utc_timestamp"
+            | "curtime"
+            | "current_time"
+            | "utc_time"
+    )
+}
+
+/// The `n` of `NOW(n)`, 0 to 6; `None` for anything else.
+fn clock_precision(f: &sqlparser::ast::Function) -> Option<u8> {
+    match fn_call_args(f)?.as_slice() {
+        [Expr::Value(SqlValue::Number(n, _))] => n.parse().ok().filter(|n| *n <= 6),
+        _ => None,
+    }
 }
 
 /// Wrap a rendered temporal string in `CAST(... AS <type>)`, so the evaluator
