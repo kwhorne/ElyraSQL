@@ -16,6 +16,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
   difference.
 - A DOUBLE of `1e15` or more, or below `1e-15`, is written with an exponent,
   as MySQL writes it: `1e20` where it was `100000000000000000000`.
+- `ROW_NUMBER() OVER (...) - 2` over the first row is 1690, `BIGINT UNSIGNED
+  value is out of range`, as in MySQL: cast it to SIGNED where a negative
+  result is meant.
+- Without `ORDER BY`, a query with window functions returns its rows in the
+  order of the last window's sort, as MySQL does.
+
+### Added
+
+- **Window functions over any FROM**: a derived table (a `UNION` too), a CTE,
+  a view, a join, `information_schema` and none, with `WHERE`, grouping,
+  `HAVING`, `WITH ROLLUP`, `DISTINCT`, `ORDER BY`, `LIMIT`, named windows and
+  subqueries. `ROW_NUMBER()`, `RANK()`, `LAG()` and the rest were an unknown
+  function (1235) there.
+- `PERCENT_RANK` and `CUME_DIST`, and `BIT_AND`, `BIT_OR`, `BIT_XOR`, `STD`, `STDDEV`,
+  `STDDEV_POP`, `STDDEV_SAMP`, `VARIANCE`, `VAR_POP`, `VAR_SAMP` and
+  `JSON_OBJECTAGG` with `OVER`.
+- `RANGE` frames with an `INTERVAL` distance over a `DATE`, `DATETIME` or
+  `TIME`.
 
 ### Fixed
 
@@ -40,6 +58,29 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **A computed column over no rows** has its type, not VAR_STRING.
 - **`SUM(DISTINCT text)` and `AVG(DISTINCT text)`** count `'1'` and `'1.0'`
   once, as the same number.
+- **Wrong result**: an aggregate with `OVER` over anything but one table ran
+  without its `OVER`: `SELECT id, COUNT(*) OVER () FROM (SELECT * FROM t) q`
+  gave one row. No path reads an aggregate and leaves its window out any
+  more: it computes the window or refuses the statement.
+- **Wrong result**: a join that looks up a table's rows by an index lost those
+  whose key has another type than the column: `u.id = q.rn` where `u.id` is
+  an INT and `rn` a BIGINT UNSIGNED, a DECIMAL, a DOUBLE or a
+  `ROW_NUMBER()`, `u.id = t.s` where `s` is text, and a DATE beside a
+  DATETIME. An index is used where the value has one key in it (`'7'` for an
+  INT); the rows are compared otherwise.
+- **Security**: an account with SELECT on some columns of a table could sort
+  by the others in a window (`RANK() OVER (ORDER BY secret)`) or in
+  `GROUP_CONCAT(id ORDER BY secret)`, whose result gave their order away. It
+  is 1143, as in MySQL.
+- Window functions have MySQL's column types: `ROW_NUMBER`, `RANK`,
+  `DENSE_RANK` and `NTILE` are BIGINT UNSIGNED and never NULL, and `LAG` and
+  `LEAD` have the common type of the value and the default, also in a view.
+- A window function where MySQL allows none (`WHERE`, `GROUP BY`, `HAVING`,
+  `ON`, `UPDATE ... SET`, a generated column) is 3593, and a wrong window
+  definition has its own error (3579-3589, 3591, 3594-3596).
+- `NTILE(0)`, `NTH_VALUE(x, 0)` and a negative or NULL row count are 1210 or a
+  syntax error, as in MySQL; they were taken for another number. `DISTINCT`
+  and `IGNORE NULLS` in a window function, which were ignored, are 1235.
 
 ## [1.13.37] - 2026-12-21
 

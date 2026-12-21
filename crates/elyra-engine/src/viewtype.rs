@@ -251,7 +251,9 @@ fn char_length(c: &ViewColumn) -> u64 {
 /// The implicit default MySQL shows for a computed column that cannot be NULL.
 pub(crate) fn implicit_default(declaration: &ColumnDeclaration) -> Option<String> {
     Some(match declaration.data_type.as_str() {
-        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "year" => "0".into(),
+        "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "year" | "float" | "double" => {
+            "0".into()
+        }
         "decimal" => match declaration.numeric_scale.unwrap_or(0) {
             0 => "0".into(),
             scale => format!("0.{}", "0".repeat(scale as usize)),
@@ -723,7 +725,29 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         collation: c.collation,
         ..varchar(length, true)
     };
+    // A window function's INT is a BIGINT.
+    let widened = |c: ViewColumn| match numeric(&c) {
+        Some(Num::Int { unsigned: true, .. }) => bigint_unsigned(true),
+        Some(Num::Int { .. }) => bigint(true),
+        _ => ViewColumn {
+            nullable: true,
+            default: None,
+            ..c
+        },
+    };
     Some(match name.as_str() {
+        // Window functions.
+        "row_number" | "rank" | "dense_rank" | "ntile" => bigint_unsigned(false),
+        "percent_rank" | "cume_dist" => double(false),
+        "first_value" | "last_value" | "nth_value" => widened(arg(0)?),
+        "min" | "max" if f.over.is_some() => widened(arg(0)?),
+        "lag" | "lead" => {
+            let own = arg(0)?;
+            match args.get(2) {
+                Some(default) => widened(common(&[own, ty(default)?], true)?),
+                None => widened(own),
+            }
+        }
         // Aggregates.
         "count" => bigint(false),
         "sum" | "avg" if star => return None,

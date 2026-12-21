@@ -13634,7 +13634,9 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("exactly one numeric ORDER BY"));
+    assert!(err
+        .to_string()
+        .contains("requires exactly one ORDER BY expression"));
 
     let err = c
         .query_iter(
@@ -13644,7 +13646,10 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("constant expressions"));
+    assert!(
+        matches!(&err, mysql_async::Error::Server(e) if e.code == 1064),
+        "{err}"
+    );
 
     let err = c
         .query_iter(
@@ -13654,7 +13659,77 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("exact non-negative integers"));
+    assert!(err.to_string().contains("of non-integral type"));
+}
+
+/// A window's columns have MySQL's types over a derived table as over a
+/// table, by both protocols (MySQL 8.4.3's types and flags).
+#[tokio::test]
+async fn window_columns_have_mysqls_types_over_any_from() {
+    use MySqlColumnType::*;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE wt (id INT PRIMARY KEY, s VARCHAR(5), d DECIMAL(10,2), dt DATE)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO wt VALUES (1, 'a', 1.50, '2024-01-01'), (2, 'b', NULL, NULL)")
+        .await
+        .unwrap();
+    // Type, NOT NULL, UNSIGNED.
+    let want = [
+        (MYSQL_TYPE_LONGLONG, true, true),
+        (MYSQL_TYPE_DOUBLE, true, false),
+        (MYSQL_TYPE_LONGLONG, true, false),
+        (MYSQL_TYPE_NEWDECIMAL, false, false),
+        (MYSQL_TYPE_VAR_STRING, false, false),
+        (MYSQL_TYPE_DATE, false, false),
+        (MYSQL_TYPE_LONGLONG, false, false),
+        (MYSQL_TYPE_DOUBLE, false, false),
+    ];
+    for from in [
+        "wt",
+        "(SELECT * FROM wt) q",
+        "wt JOIN (SELECT 1) one",
+        "(SELECT * FROM wt UNION ALL SELECT * FROM wt WHERE id > 9) q",
+    ] {
+        let sql = format!(
+            "SELECT ROW_NUMBER() OVER w, PERCENT_RANK() OVER w, COUNT(*) OVER w, SUM(id) OVER w, \
+             LAG(s) OVER w, FIRST_VALUE(dt) OVER w, MAX(id) OVER w, STDDEV(d) OVER w \
+             FROM {from} WHERE id < ? WINDOW w AS (ORDER BY id)"
+        );
+        let mut text = c.query_iter(sql.replace('?', "5")).await.unwrap();
+        let text_columns = text.columns_ref().to_vec();
+        let text_rows: Vec<mysql_async::Row> = text.collect().await.unwrap();
+        drop(text);
+        let mut binary = c.exec_iter(sql.as_str(), (5,)).await.unwrap();
+        let binary_columns = binary.columns_ref().to_vec();
+        let binary_rows: Vec<mysql_async::Row> = binary.collect().await.unwrap();
+        drop(binary);
+        for columns in [&text_columns, &binary_columns] {
+            let got: Vec<_> = columns
+                .iter()
+                .map(|column| {
+                    let flags = column.flags();
+                    (
+                        column.column_type(),
+                        flags.contains(MySqlColumnFlags::NOT_NULL_FLAG),
+                        flags.contains(MySqlColumnFlags::UNSIGNED_FLAG),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{from}");
+        }
+        assert_eq!((text_rows.len(), binary_rows.len()), (2, 2), "{from}");
+        for rows in [text_rows, binary_rows] {
+            let [first, second] = <[_; 2]>::try_from(rows).unwrap();
+            assert_eq!(first.get::<Option<String>, _>(4).unwrap(), None, "{from}");
+            assert_eq!(second.get::<u64, _>(0).unwrap(), 2, "{from}");
+            assert_eq!(second.get::<f64, _>(1).unwrap(), 1.0, "{from}");
+            assert_eq!(second.get::<i64, _>(3).unwrap(), 3, "{from}");
+            assert_eq!(second.get::<String, _>(4).unwrap(), "a", "{from}");
+            assert_eq!(second.get::<i64, _>(6).unwrap(), 2, "{from}");
+        }
+    }
 }
 
 // Statements containing non-ASCII text must not panic the connection. The keyword
