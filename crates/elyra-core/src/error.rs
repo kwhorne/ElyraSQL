@@ -98,7 +98,7 @@ pub enum Error {
     #[error("catalog error: {1}")]
     Catalog(CatalogError, String),
 
-    #[error("unknown database: {0}")]
+    #[error("Unknown database '{0}'")]
     UnknownDatabase(String),
 
     #[error("unknown table: {0}")]
@@ -748,6 +748,7 @@ impl Error {
                 1265 | 1261 | 1262 => b"01000", // truncated; LOAD DATA's too few / many fields
                 1425..=1427 => b"42000",        // too big scale/precision, M < D
                 1136 => b"21S01",               // ER_WRONG_VALUE_COUNT_ON_ROW
+                1146 | 1109 => b"42S02",        // ER_NO_SUCH_TABLE, ER_UNKNOWN_TABLE
                 // Stored routines: ER_SP_ALREADY_EXISTS, ER_SP_LILABEL_MISMATCH,
                 // ER_SP_LABEL_REDEFINE, ER_SP_LABEL_MISMATCH, ER_SP_BADRETURN,
                 // ER_SP_WRONG_NO_OF_ARGS, ER_SP_COND_MISMATCH,

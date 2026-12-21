@@ -137,6 +137,11 @@ Notes and current limitations:
   readable, as in MySQL. With only a global `SELECT`, column grants still
   restrict `t` (stricter than MySQL, which would allow every column), because
   that is how accounts that had read access by default use them.
+- `RENAME USER old TO new` moves the account with its password, lock, grants
+  and roles, in one write. Its open sessions hold nothing from their next
+  statement, as after `DROP USER`: log in under the new name.
+- `SHOW CREATE USER` shows a password's hash only to an account with both
+  ADMIN and a global SELECT; an account sees its own as `<secret>`.
 - `DROP USER` purges the account's global, per-table, per-column, and role-
   membership grants, so recreating a user with the same name does not inherit
   stale privileges.

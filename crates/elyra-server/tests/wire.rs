@@ -21715,6 +21715,156 @@ async fn prepared_call_out_parameters_need_client_ps_multi_results() {
     }
 }
 
+/// `COM_STMT_PREPARE` names what is wrong with a statement's tables, columns
+/// and functions, as MySQL 8.4.3 does, with its codes and SQLSTATEs; it used
+/// to say that the statement was right. What MySQL prepares still is, and a
+/// column that holds a parameter is named by its `?`.
+#[tokio::test]
+async fn com_stmt_prepare_checks_names() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE pt (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO pt VALUES (1, 2)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, code, state, message) in [
+        (
+            "SELECT * FROM nope WHERE id = ?",
+            1146,
+            "42S02",
+            "Table 'elyra.nope' doesn't exist",
+        ),
+        (
+            "INSERT INTO nope VALUES (?)",
+            1146,
+            "42S02",
+            "Table 'elyra.nope' doesn't exist",
+        ),
+        (
+            "SELECT nope FROM pt",
+            1054,
+            "42S22",
+            "Unknown column 'nope' in 'field list'",
+        ),
+        (
+            "UPDATE pt SET a = ? WHERE nope = ?",
+            1054,
+            "42S22",
+            "Unknown column 'nope' in 'where clause'",
+        ),
+        (
+            "INSERT INTO pt VALUES (?)",
+            1136,
+            "21S01",
+            "Column count doesn't match value count at row 1",
+        ),
+        (
+            "SELECT nofunc(?)",
+            1305,
+            "42000",
+            "FUNCTION elyra.nofunc does not exist",
+        ),
+        (
+            "DELETE zz FROM pt JOIN pt b",
+            1109,
+            "42S02",
+            "Unknown table 'zz' in MULTI DELETE",
+        ),
+        ("SELECT zz.* FROM pt", 1051, "42S02", "Unknown table 'zz'"),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(
+                (error.code, &*error.state, &*error.message),
+                (code, state, message),
+                "{sql}"
+            ),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for sql in [
+        "DROP TABLE nope",
+        "ALTER TABLE nope ADD x INT",
+        "SHOW COLUMNS FROM nope",
+    ] {
+        c.prep(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A table made after a refused prepare is found, a temporary one too.
+    c.query_drop("CREATE TEMPORARY TABLE nope (id INT)")
+        .await
+        .unwrap();
+    c.exec_drop("INSERT INTO nope VALUES (?)", (7,))
+        .await
+        .unwrap();
+    let rows: Vec<i64> = c
+        .exec("SELECT * FROM nope WHERE id = ?", (7,))
+        .await
+        .unwrap();
+    assert_eq!(rows, [7]);
+
+    for (sql, names) in [
+        ("SELECT ?", vec!["?"]),
+        ("SELECT id, ? FROM pt", vec!["id", "?"]),
+        ("SELECT id, ? AS k FROM pt", vec!["id", "k"]),
+        ("SELECT * FROM (SELECT ?) d", vec!["?"]),
+    ] {
+        let mut result = c.exec_iter(sql, (5,)).await.unwrap();
+        let got: Vec<String> = result
+            .columns()
+            .unwrap()
+            .iter()
+            .map(|column| column.name_str().to_string())
+            .collect();
+        assert_eq!(got, names, "{sql}");
+        let row: mysql_async::Row = result.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64, _>(names.len() - 1), Some(5), "{sql}");
+        result.drop_result().await.unwrap();
+    }
+}
+
+/// `COM_STMT_PREPARE` refuses a table the account may not use (1142), before
+/// it names a column of it.
+#[tokio::test]
+async fn com_stmt_prepare_checks_privileges_first() {
+    let srv =
+        TestServer::start_with_tiers(&[("root", "rootpw", elyra_core::Privilege::Admin)]).await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE pt (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE ps (id INT PRIMARY KEY, z INT)",
+        "CREATE USER p IDENTIFIED BY 'Passw0rd1'",
+        "GRANT SELECT ON pt TO p",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut c = srv.conn_as("p", "Passw0rd1").await;
+    for (sql, command, table) in [
+        ("SELECT * FROM ps WHERE id = ?", "SELECT", "ps"),
+        ("SELECT nope FROM ps", "SELECT", "ps"),
+        (
+            "SELECT pt.id FROM pt JOIN ps ON ps.nope = 1",
+            "SELECT",
+            "ps",
+        ),
+        ("INSERT INTO pt VALUES (?, ?)", "INSERT", "pt"),
+        ("DELETE FROM pt WHERE nope = ?", "DELETE", "pt"),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(
+                (error.code, error.message),
+                (
+                    1142,
+                    format!("{command} command denied to user 'p'@'localhost' for table '{table}'")
+                ),
+                "{sql}"
+            ),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    c.prep("SELECT * FROM pt WHERE id = ?").await.unwrap();
+}
+
 /// `ONLY_FULL_GROUP_BY` on the binary protocol, as MySQL 8.4.3 answers it:
 /// `COM_STMT_PREPARE` itself returns the 1055 / 1140 / 3065 (a `?` is no
 /// constant: `WHERE b = ?` determines no `b`). A statement prepared without
@@ -21796,8 +21946,8 @@ async fn only_full_group_by_at_prepare() {
 }
 
 /// A binary-protocol statement that does not group, over a name that is
-/// later a view that groups (a table replaced, or a name that did not exist
-/// at prepare), is refused at execution (1055), as MySQL refuses the
+/// later a view that groups (two tables replaced, one of them before the
+/// statement first ran), is refused at execution (1055), as MySQL refuses the
 /// statement it prepares again.
 #[tokio::test]
 async fn only_full_group_by_after_a_name_becomes_a_view() {
@@ -21807,11 +21957,13 @@ async fn only_full_group_by_after_a_name_becomes_a_view() {
         "CREATE TABLE fv (a INT, b INT)",
         "INSERT INTO fv VALUES (1,2),(1,3),(2,4)",
         "CREATE TABLE w (a INT, b INT)",
+        "CREATE TABLE v1 (a INT, b INT)",
     ] {
         c.query_drop(sql).await.unwrap();
     }
     let over_table = c.prep("SELECT * FROM w").await.unwrap();
-    let over_missing = c.prep("SELECT * FROM v1").await.unwrap();
+    let over_dropped = c.prep("SELECT * FROM v1").await.unwrap();
+    c.query_drop("DROP TABLE v1").await.unwrap();
     let rows: Vec<(i64, i64)> = c.exec(&over_table, ()).await.unwrap();
     assert!(rows.is_empty());
     for sql in [
@@ -21823,7 +21975,7 @@ async fn only_full_group_by_after_a_name_becomes_a_view() {
     ] {
         c.query_drop(sql).await.unwrap();
     }
-    for stmt in [&over_table, &over_missing] {
+    for stmt in [&over_table, &over_dropped] {
         match c.exec_drop(stmt, ()).await {
             Err(mysql_async::Error::Server(error)) => {
                 assert_eq!(error.code, 1055, "{}", error.message);

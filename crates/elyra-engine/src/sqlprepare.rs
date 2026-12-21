@@ -11,6 +11,7 @@ use crate::dialect::MySqlDialect;
 use crate::{params, sqllex, Engine, Error, PreparedPlan, Privilege, QueryResult, Result, Session};
 use elyra_core::Value;
 use sqlparser::tokenizer::{Token, Tokenizer};
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Server-wide limit on live prepared statements, both kinds together, as
@@ -110,6 +111,116 @@ pub struct PreparedGroupBy {
     /// The statement as prepared, its markers `?1`..`?N`.
     stmt: Box<sqlparser::ast::Statement>,
     under: std::sync::Mutex<PreparedUnder>,
+    /// The names its parameters give its columns; `None` when they give none.
+    names: Option<ParameterNames>,
+}
+
+/// The name of each select item of a statement that holds a parameter, in
+/// the order the statement's queries are visited, `None` for the others.
+/// MySQL names it by its text, `?` in it: `SELECT ?` has a column `?`. The
+/// values are put into the statement before it runs, and named it (`5`).
+pub(crate) type ParameterNames = std::sync::Arc<[Option<String>]>;
+
+/// The [`ParameterNames`] of `stmt`, its parameters numbered `?1`..`?N`.
+fn parameter_names(stmt: &mut sqlparser::ast::Statement) -> Option<ParameterNames> {
+    use sqlparser::ast::{Expr, Value as SqlValue};
+    if !names_columns(stmt) {
+        return None;
+    }
+    let mut names = Vec::new();
+    for_each_item(stmt, &mut |item| {
+        let sqlparser::ast::SelectItem::UnnamedExpr(expr) = item else {
+            names.push(None);
+            return;
+        };
+        let holds = sqlparser::ast::visit_expressions(expr, |e| match e {
+            Expr::Value(SqlValue::Placeholder(_)) => std::ops::ControlFlow::Break(()),
+            _ => std::ops::ControlFlow::Continue(()),
+        })
+        .is_break();
+        names.push(holds.then(|| {
+            // `(?)` is `?` to MySQL.
+            let mut expr = &*expr;
+            while let Expr::Nested(inner) = expr {
+                match &**inner {
+                    Expr::Nested(_) | Expr::Value(SqlValue::Placeholder(_)) => expr = inner,
+                    _ => break,
+                }
+            }
+            crate::temporal::bind_name(&expr.to_string(), &|_| Some("?".into()))
+        }));
+    });
+    names.iter().any(Option::is_some).then(|| names.into())
+}
+
+/// Whether the columns of `stmt` are named by its expressions.
+fn names_columns(stmt: &sqlparser::ast::Statement) -> bool {
+    use sqlparser::ast::Statement;
+    matches!(stmt, Statement::Query(_))
+        || matches!(
+            stmt,
+            Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
+        )
+}
+
+/// Give the select items of `statements`, the statement `names` was made of,
+/// those names.
+pub(crate) fn name_parameter_items(
+    statements: &mut [sqlparser::ast::Statement],
+    names: &ParameterNames,
+) {
+    use sqlparser::ast::{Expr, Ident, SelectItem, Value as SqlValue};
+    let [stmt] = statements else { return };
+    if !names_columns(stmt) {
+        return;
+    }
+    let mut names = names.iter();
+    for_each_item(stmt, &mut |item| {
+        let Some(Some(name)) = names.next() else {
+            return;
+        };
+        if let SelectItem::UnnamedExpr(expr) = item {
+            let expr = std::mem::replace(expr, Expr::Value(SqlValue::Null));
+            *item = SelectItem::ExprWithAlias {
+                expr,
+                alias: Ident::with_quote('`', name.clone()),
+            };
+        }
+    });
+}
+
+/// Call `with` on each select item of each query of `stmt`, always in the
+/// same order.
+fn for_each_item(
+    stmt: &mut sqlparser::ast::Statement,
+    with: &mut dyn FnMut(&mut sqlparser::ast::SelectItem),
+) {
+    use sqlparser::ast::{Query, SelectItem, SetExpr, VisitMut, VisitorMut};
+    struct Items<'a>(&'a mut dyn FnMut(&mut SelectItem));
+    impl Items<'_> {
+        fn body(&mut self, body: &mut SetExpr) {
+            match body {
+                SetExpr::Select(select) => {
+                    for item in &mut select.projection {
+                        (self.0)(item);
+                    }
+                }
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.body(left);
+                    self.body(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl VisitorMut for Items<'_> {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> std::ops::ControlFlow<()> {
+            self.body(&mut query.body);
+            std::ops::ControlFlow::Continue(())
+        }
+    }
+    let _ = stmt.visit(&mut Items(with));
 }
 
 /// What a prepared statement was last (re)prepared against.
@@ -344,6 +455,69 @@ fn statement_text(value: Value) -> Result<String> {
     }
 }
 
+/// `fullgroup::check_prepared`, of `stmt` with its names as they were written.
+/// An execution reads `GROUP BY c` as the select item `c` where MySQL does,
+/// before it checks the groups; so what is refused as written is checked
+/// again as read. A statement that ran was refused here with 1055.
+async fn group_check(
+    sess: &Session,
+    stmt: &sqlparser::ast::Statement,
+    enforce: bool,
+) -> Result<bool> {
+    let refused = match Box::pin(crate::fullgroup::check_prepared(sess, stmt, enforce)).await {
+        Ok(refusable) => return Ok(refusable),
+        Err(error) => error,
+    };
+    let mut read = Box::new(stmt.clone());
+    let again = async {
+        crate::selectref_resolve(sess, &mut read).await.ok()?;
+        Some(Box::pin(crate::fullgroup::check_prepared(sess, &read, enforce)).await)
+    };
+    let again = crate::diag::scope(Default::default(), again).await;
+    again.unwrap_or(Err(refused))
+}
+
+/// `sql` as `execute_as` comes to parse it: its version comments code, `1--1`
+/// a subtraction, a view's `DEFINER` clause taken out.
+fn plain_text(sql: &str) -> Cow<'_, str> {
+    let mut text = Cow::Borrowed(sql);
+    if let Some(expanded) = sqllex::expand_version_comments(&text, sqllex::mysql_version_id()) {
+        text = Cow::Owned(expanded);
+    }
+    if let Some(spaced) = sqllex::separate_double_minus(&text) {
+        text = Cow::Owned(spaced);
+    }
+    if let Some((rewritten, _)) = crate::definer::strip(&text) {
+        text = Cow::Owned(rewritten);
+    }
+    text
+}
+
+/// `error` when MySQL gives it at `PREPARE`, with MySQL's text.
+fn prepare_error(error: Error) -> Option<Error> {
+    if let Error::Catalog(elyra_core::CatalogError::Missing, text) = &error {
+        return text.strip_prefix("no such table: ").map(|table| {
+            Error::Raised(
+                1146,
+                format!(
+                    "Table 'elyra.{}' doesn't exist",
+                    crate::client_table_names(table)
+                ),
+            )
+        });
+    }
+    matches!(
+        error.mysql_code(),
+        // Privileges, and views that lack them.
+        1044 | 1045 | 1142 | 1143 | 1227 | 1356 | 1449
+        // Names: a database, a column (missing, ambiguous), tables, a function.
+        | 1049 | 1051 | 1052 | 1054 | 1109 | 1305
+        // A row's or a UNION's number of values, a function's arguments.
+        | 1136 | 1222 | 1582
+    )
+    .then_some(error)
+}
+
 impl Engine {
     /// Run a PREPARE, EXECUTE or DEALLOCATE PREPARE (see [`is_command`]).
     pub(crate) async fn run_sql_prepare(
@@ -473,18 +647,76 @@ impl Engine {
         sess: &Session,
     ) -> Result<Option<PreparedGroupBy>> {
         use sqlparser::ast::Statement;
+        let mut into = false;
+        let mut order_by = Vec::new();
         let mut stmt = match plan {
             Some(plan) => match plan.frontend.statements.as_slice() {
-                [stmt] => stmt.clone(),
-                _ => return Ok(None),
-            },
-            None => match self.parse_frontend(numbered_sql, sess) {
-                Ok(frontend) if frontend.statements.len() == 1 => {
-                    frontend.statements.into_iter().next().unwrap()
+                [stmt] => {
+                    if let Some(modifiers) = &plan.frontend.update_modifiers {
+                        order_by.clone_from(&modifiers.order_by);
+                    }
+                    stmt.clone()
                 }
                 _ => return Ok(None),
             },
+            None => {
+                let text = plain_text(numbered_sql);
+                let text = match crate::split_select_into(&text) {
+                    Some(Ok((query, _))) => {
+                        into = true;
+                        Cow::Owned(query)
+                    }
+                    _ => text,
+                };
+                if crate::guard_sql_complexity(&text).is_err() {
+                    return Ok(None);
+                }
+                match self.parse_frontend(&text, sess) {
+                    Ok(mut frontend) if frontend.statements.len() == 1 => {
+                        if let Some(modifiers) = frontend.update_modifiers {
+                            order_by = modifiers.order_by;
+                        }
+                        frontend.statements.remove(0)
+                    }
+                    _ => return Ok(None),
+                }
+            }
         };
+        // MySQL reads no table when it prepares any other: it takes `DROP
+        // TABLE` of a table that is not there, or not the account's.
+        if !matches!(
+            stmt,
+            Statement::Query(_)
+                | Statement::Insert(_)
+                | Statement::Update { .. }
+                | Statement::Delete(_)
+                | Statement::CreateTable(_)
+                | Statement::CreateView {
+                    materialized: false,
+                    ..
+                }
+                | Statement::Explain { .. }
+        ) {
+            return Ok(None);
+        }
+        // The columns its parameters name: one a derived table gives is read
+        // outside it.
+        let names = parameter_names(&mut stmt);
+        if let Some(names) = &names {
+            name_parameter_items(std::slice::from_mut(&mut stmt), names);
+        }
+        let readable = Box::pin(self.check_prepared(
+            &stmt,
+            &order_by,
+            plan.and_then(|plan| plan.columns_checked.as_deref()),
+            privilege,
+            user,
+            sess,
+        ))
+        .await?;
+        if !readable || into {
+            return Ok(None);
+        }
         let checked = matches!(
             stmt,
             Statement::Query(_)
@@ -500,16 +732,8 @@ impl Engine {
         }
         // As the statement reaches the check when it runs.
         crate::nestjoin::flatten(&mut stmt);
-        if !self.may_read(&stmt, privilege, user, sess).await {
-            return Ok(None);
-        }
         let tag = PreparedTag::now(sess);
-        let refusable = Box::pin(crate::fullgroup::check_prepared(
-            sess,
-            &stmt,
-            sess.only_full_group_by(),
-        ))
-        .await?;
+        let refusable = group_check(sess, &stmt, sess.only_full_group_by()).await?;
         let digest = if refusable {
             Some(crate::fullgroup::definitions_digest(sess, &stmt).await)
         } else {
@@ -518,7 +742,78 @@ impl Engine {
         Ok(Some(PreparedGroupBy {
             stmt: Box::new(stmt),
             under: std::sync::Mutex::new(PreparedUnder { tag, digest }),
+            names,
         }))
+    }
+
+    /// What MySQL's prepare refuses of `stmt`, a statement being prepared:
+    /// 1142 for a table the account may not use, 1146 for one that does not
+    /// exist, 1054 for a column no table has, 1305 for a function, and so on
+    /// -- the errors its execution would give, given now. They came at the
+    /// first `EXECUTE`, so a client that prepares to see whether its statement
+    /// is right was told that it was.
+    ///
+    /// Only an error MySQL gives here too is one; anything else (a form this
+    /// does not read, a storage error) is left to the execution. Returns
+    /// whether the account may run it: `false` when its refusal is the
+    /// execution's to give. Privileges come first, as in MySQL: an error about
+    /// a column would tell the account of a table it may not read.
+    ///
+    /// `columns` is the plan's record of its column check, which the first
+    /// execution then does not repeat.
+    async fn check_prepared(
+        &self,
+        stmt: &sqlparser::ast::Statement,
+        order_by: &[sqlparser::ast::OrderByExpr],
+        columns: Option<&crate::ColumnsChecked>,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<bool> {
+        let checked = async {
+            let privilege = self.login_privilege(privilege, user, sess).await?;
+            self.resolve_current_role(user, sess).await?;
+            let mut stmt = Box::new(stmt.clone());
+            crate::rewrite_session_functions(
+                &mut stmt,
+                sess,
+                &sess.database(),
+                crate::predicate::wall_micros(),
+            );
+            let resolved = crate::selectref_resolve(sess, &mut stmt).await;
+            if let Err(error) = self.check_privileges(&stmt, privilege, user, sess).await {
+                return match prepare_error(error) {
+                    Some(error) => Err(error),
+                    None => Ok(false),
+                };
+            }
+            if let Err(error) = resolved {
+                return prepare_error(error).map_or(Ok(true), Err);
+            }
+            let tag = crate::catalog::cache_tag();
+            match crate::exec::check_statement_names(sess, &stmt, order_by).await {
+                Ok(()) => {
+                    if let (Some(columns), sqlparser::ast::Statement::Query(_)) = (columns, &*stmt)
+                    {
+                        columns.record(tag, sess);
+                    }
+                    Ok(true)
+                }
+                Err(error) => {
+                    // Read as the execution reads it, which is refused by the
+                    // groups first (see `run_statements`).
+                    if error.mysql_code() == 1052 && sess.only_full_group_by() {
+                        crate::nestjoin::flatten(&mut stmt);
+                        Box::pin(crate::fullgroup::check(sess, &stmt)).await?;
+                    }
+                    prepare_error(error).map_or(Ok(true), Err)
+                }
+            }
+        };
+        // Its warnings are the execution's to raise.
+        let diagnostics = crate::diag::Diagnostics::default();
+        diagnostics.set_modes(sess.diagnostics().modes());
+        crate::diag::scope(std::sync::Arc::new(diagnostics), checked).await
     }
 
     /// Whether the account may run `stmt` and read what it reads: what the
@@ -580,7 +875,7 @@ impl Engine {
                             return Ok(None);
                         }
                         if sess.only_full_group_by() {
-                            Box::pin(crate::fullgroup::check(sess, stmt)).await?;
+                            group_check(sess, stmt, true).await?;
                         }
                     }
                     Some(now)
@@ -595,7 +890,7 @@ impl Engine {
                             return Ok(None);
                         }
                         if sess.only_full_group_by() {
-                            Box::pin(crate::fullgroup::check(sess, stmt)).await?;
+                            group_check(sess, stmt, true).await?;
                         }
                         Some(crate::fullgroup::definitions_digest(sess, stmt).await)
                     } else {
@@ -605,7 +900,7 @@ impl Engine {
             };
             *under.lock().unwrap() = PreparedUnder { tag, digest };
         }
-        Ok(Some(sess.prepared_group_check()))
+        Ok(Some(sess.prepared_group_check(prepared.names.clone())))
     }
 
     /// Prepare `text` as `COM_STMT_PREPARE` does, for `PREPARE`.
@@ -644,13 +939,25 @@ impl Engine {
         if !STATEMENT_STARTS.contains(&first) {
             return Err(syntax(body));
         }
+        // `SELECT ... INTO @v` is read without its `INTO`, which the parser
+        // does not take.
+        let query = match crate::split_select_into(&text) {
+            Some(Ok((query, targets)))
+                if targets
+                    .iter()
+                    .all(|target| matches!(target, crate::IntoTarget::User(_))) =>
+            {
+                Cow::Owned(query)
+            }
+            _ => Cow::Borrowed(text.as_str()),
+        };
         if matches!(
             first,
             "select" | "with" | "insert" | "replace" | "update" | "delete"
         ) {
             let check = |value: &str| {
                 let sql =
-                    params::bind(&text, &vec![value.to_string(); count]).map_err(Error::Query)?;
+                    params::bind(&query, &vec![value.to_string(); count]).map_err(Error::Query)?;
                 self.parse_frontend(&sql, sess).map(|f| f.statements.len())
             };
             match check("0") {

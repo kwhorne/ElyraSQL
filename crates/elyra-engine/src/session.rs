@@ -336,6 +336,7 @@ pub struct PreparedGroupCheck<'a> {
 impl Drop for PreparedGroupCheck<'_> {
     fn drop(&mut self) {
         self.session.take_group_checked_at_prepare();
+        self.session.take_parameter_names();
     }
 }
 
@@ -371,6 +372,9 @@ pub struct Session {
     /// `ONLY_FULL_GROUP_BY` when it was prepared: see
     /// [`Session::prepared_group_check`].
     group_checked_at_prepare: std::sync::atomic::AtomicBool,
+    /// The names of the select items of the prepared statement being
+    /// executed that hold a parameter: see [`Session::prepared_group_check`].
+    parameter_names: Mutex<Option<crate::sqlprepare::ParameterNames>>,
     group_concat_max_len: std::sync::atomic::AtomicUsize,
     /// `@@cte_max_recursion_depth`: the iterations a recursive CTE may run.
     cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
@@ -585,6 +589,7 @@ impl Session {
                     .any(|mode| mode == "ONLY_FULL_GROUP_BY"),
             ),
             group_checked_at_prepare: std::sync::atomic::AtomicBool::new(false),
+            parameter_names: Mutex::new(None),
             group_concat_max_len: std::sync::atomic::AtomicUsize::new(1024),
             cte_max_recursion_depth: std::sync::atomic::AtomicUsize::new(1000),
             call_depth: std::sync::atomic::AtomicUsize::new(0),
@@ -1018,9 +1023,18 @@ impl Session {
     /// the first statement to reach the check (the prepared one) skips it,
     /// and the statements it runs in turn (a trigger's, a function's) are
     /// checked as ever.
-    pub fn prepared_group_check(&self) -> PreparedGroupCheck<'_> {
+    ///
+    /// `names`: what the statement's columns that hold a parameter are named,
+    /// which the values put in for the parameters do not tell.
+    pub(crate) fn prepared_group_check(
+        &self,
+        names: Option<crate::sqlprepare::ParameterNames>,
+    ) -> PreparedGroupCheck<'_> {
         self.group_checked_at_prepare
             .store(true, std::sync::atomic::Ordering::Relaxed);
+        if names.is_some() {
+            *self.parameter_names.lock().unwrap() = names;
+        }
         PreparedGroupCheck { session: self }
     }
 
@@ -1029,6 +1043,11 @@ impl Session {
     pub(crate) fn take_group_checked_at_prepare(&self) -> bool {
         self.group_checked_at_prepare
             .swap(false, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The names for the statement about to run, once.
+    pub(crate) fn take_parameter_names(&self) -> Option<crate::sqlprepare::ParameterNames> {
+        self.parameter_names.lock().unwrap().take()
     }
 
     pub fn no_auto_value_on_zero(&self) -> bool {

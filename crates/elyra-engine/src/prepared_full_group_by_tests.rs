@@ -337,7 +337,9 @@ async fn a_table_replaced_by_a_view_that_groups() {
     let (e, s) = engine().await;
     ok(&e, &s, "CREATE TABLE w (a INT, b INT)").await;
     ok(&e, &s, "PREPARE s FROM 'SELECT * FROM w'").await;
-    ok(&e, &s, "PREPARE m FROM 'SELECT * FROM v1'").await;
+    ok(&e, &s, "CREATE TABLE v1 (a INT, b INT)").await;
+    ok(&e, &s, "PREPARE m FROM 'SELECT a, b FROM v1'").await;
+    ok(&e, &s, "DROP TABLE v1").await;
     assert_eq!(ok(&e, &s, "EXECUTE s").await, Vec::<String>::new());
     ok(&e, &s, "DROP TABLE w").await;
     ok(&e, &s, "SET sql_mode = ''").await;
@@ -421,27 +423,51 @@ async fn in_a_routine() {
     assert_eq!(error(&e, &s, "EXECUTE ps").await.0, 1243);
 }
 
+/// `GROUP BY c` is the select item `c`, where two tables have a column `c`:
+/// the statement ran, and could not be prepared (1055).
+#[tokio::test]
+async fn a_select_alias_groups_a_prepared_join() {
+    let (e, s) = engine().await;
+    ok(&e, &s, "CREATE TABLE t1 (id INT, a INT, c INT)").await;
+    ok(&e, &s, "CREATE TABLE t2 (id INT, c INT)").await;
+    ok(&e, &s, "INSERT INTO t1 VALUES (1,7,3),(2,7,4)").await;
+    ok(&e, &s, "INSERT INTO t2 VALUES (1,5),(2,5)").await;
+    for (sql, rows) in [
+        (
+            "SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY c",
+            ["3|1", "4|1"].as_slice(),
+        ),
+        (
+            "SELECT t1.a AS c, COUNT(*) FROM t1 JOIN t2 ON t1.id = t2.id GROUP BY c",
+            &["7|2"],
+        ),
+    ] {
+        ok(&e, &s, &format!("PREPARE g FROM '{sql}'")).await;
+        assert_eq!(ok(&e, &s, "EXECUTE g").await, rows, "{sql}");
+        // Prepared again: a table it reads was changed.
+        ok(&e, &s, "ALTER TABLE t2 ADD COLUMN z INT").await;
+        assert_eq!(ok(&e, &s, "EXECUTE g").await, rows, "{sql}");
+        ok(&e, &s, "ALTER TABLE t2 DROP COLUMN z").await;
+    }
+}
+
 /// An account that may not read the table learns nothing of its columns at
-/// `PREPARE`: its privilege error (1142) comes before any 1055. MySQL gives
-/// that 1142 at `PREPARE`; this gives it at `EXECUTE`, as it did before
-/// (privileges are not checked at `PREPARE` here).
+/// `PREPARE`: its privilege error (1142) comes before any 1055, at `PREPARE`,
+/// as in MySQL.
 #[tokio::test]
 async fn a_statement_the_account_may_not_read_names_no_column() {
     let (e, s) = engine().await;
     ok(&e, &s, "CREATE USER u IDENTIFIED BY 'u-secret-1'").await;
     let u = e.session();
-    e.execute_as(
-        "PREPARE p FROM 'SELECT a, b FROM t GROUP BY a'",
-        Privilege::Read,
-        "u",
-        &u,
-    )
-    .await
-    .unwrap_or_else(|err| panic!("PREPARE: {err}"));
     let err = e
-        .execute_as("EXECUTE p", Privilege::Read, "u", &u)
+        .execute_as(
+            "PREPARE p FROM 'SELECT a, b FROM t GROUP BY a'",
+            Privilege::Read,
+            "u",
+            &u,
+        )
         .await
         .err()
-        .expect("EXECUTE was let through");
+        .expect("PREPARE was let through");
     assert_eq!(err.mysql_code(), 1142, "{err}");
 }

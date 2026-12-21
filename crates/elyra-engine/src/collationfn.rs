@@ -8,9 +8,7 @@
 //! is refused rather than guessed at.
 
 use elyra_core::{Collation, ColumnType, Error, Result, Schema, Value};
-use sqlparser::ast::{
-    BinaryOperator, DataType, Expr, Function, UnaryOperator, Value as SqlValue,
-};
+use sqlparser::ast::{BinaryOperator, DataType, Expr, Function, UnaryOperator, Value as SqlValue};
 
 use crate::predicate::function_arg_exprs;
 
@@ -60,7 +58,7 @@ impl Kind {
 
     /// The value as a string function reads it: a number is text of the
     /// connection's collation.
-    fn as_text(self) -> Kind {
+    fn into_text(self) -> Kind {
         match self {
             Kind::Number => text(DEFAULT, 4),
             Kind::JsonColumn => text(BIN, 2),
@@ -136,8 +134,16 @@ fn computed_apart(f: &Function) -> Apart {
             if crate::aggregate::is_aggregate_call(e) {
                 if !matches!(
                     function_name(f).as_str(),
-                    "count" | "sum" | "avg" | "std" | "stddev" | "stddev_pop" | "stddev_samp"
-                        | "variance" | "var_pop" | "var_samp"
+                    "count"
+                        | "sum"
+                        | "avg"
+                        | "std"
+                        | "stddev"
+                        | "stddev_pop"
+                        | "stddev_samp"
+                        | "variance"
+                        | "var_pop"
+                        | "var_samp"
                 ) {
                     self.0 = Apart::Yes;
                     return ControlFlow::Break(());
@@ -211,8 +217,7 @@ fn kind(e: &Expr, schema: Option<&Schema>) -> Result<Kind> {
     Ok(match e {
         // `CURRENT_USER` without parentheses is the function.
         Expr::Identifier(ident)
-            if ident.quote_style.is_none()
-                && ident.value.eq_ignore_ascii_case("current_user") =>
+            if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_user") =>
         {
             text(SYSTEM, 3)
         }
@@ -287,9 +292,7 @@ fn kind(e: &Expr, schema: Option<&Schema>) -> Result<Kind> {
             {
                 moved(of(left)?)
             }
-            BinaryOperator::Plus if matches!(left.as_ref(), Expr::Interval(_)) => {
-                moved(of(right)?)
-            }
+            BinaryOperator::Plus if matches!(left.as_ref(), Expr::Interval(_)) => moved(of(right)?),
             _ => Kind::Number,
         },
         Expr::Cast { data_type, .. } => cast(data_type, e)?,
@@ -317,7 +320,7 @@ fn kind(e: &Expr, schema: Option<&Schema>) -> Result<Kind> {
             }
             merged(kinds)?
         }
-        Expr::Substring { expr, .. } => of(expr)?.as_text(),
+        Expr::Substring { expr, .. } => of(expr)?.into_text(),
         Expr::Trim {
             expr, trim_what, ..
         } => {
@@ -410,7 +413,7 @@ fn function(f: &Function, schema: Option<&Schema>, e: &Expr) -> Result<Kind> {
         }
         "lower" | "lcase" | "upper" | "ucase" | "substring" | "substr" | "mid" | "left"
         | "right" | "trim" | "ltrim" | "rtrim" | "reverse" | "repeat" | "soundex" | "quote"
-        | "regexp_substr" => first()?.as_text(),
+        | "regexp_substr" => first()?.into_text(),
         // One of their arguments.
         "coalesce" | "ifnull" | "nvl" | "greatest" | "least" => merged(args()?)?,
         "if" => {
@@ -452,9 +455,19 @@ fn function(f: &Function, schema: Option<&Schema>, e: &Expr) -> Result<Kind> {
             other => other,
         },
         // JSON.
-        "json_extract" | "json_array" | "json_object" | "json_keys" | "json_set"
-        | "json_insert" | "json_replace" | "json_remove" | "json_merge_patch"
-        | "json_merge_preserve" | "json_merge" | "json_array_append" | "json_array_insert"
+        "json_extract"
+        | "json_array"
+        | "json_object"
+        | "json_keys"
+        | "json_set"
+        | "json_insert"
+        | "json_replace"
+        | "json_remove"
+        | "json_merge_patch"
+        | "json_merge_preserve"
+        | "json_merge"
+        | "json_array_append"
+        | "json_array_insert"
         | "json_search" => text(BIN, 2),
         "json_unquote" | "json_type" | "json_quote" | "json_pretty" => text(BIN, 4),
         // The server's own strings.
@@ -463,21 +476,21 @@ fn function(f: &Function, schema: Option<&Schema>, e: &Expr) -> Result<Kind> {
         "uuid" | "collation" | "charset" => text(SYSTEM, 4),
         // Numbers and temporal values.
         "coercibility" | "connection_id" | "last_insert_id" | "found_rows" | "row_count"
-        | "length" | "octet_length" | "char_length"
-        | "character_length" | "bit_length" | "ascii" | "ord" | "crc32" | "bit_count" | "abs"
-        | "ceil" | "ceiling" | "floor" | "round" | "truncate" | "sign" | "sqrt" | "exp" | "ln"
-        | "log" | "log2" | "log10" | "pow" | "power" | "mod" | "pi" | "rand" | "sin" | "cos"
-        | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "radians" | "degrees" | "isnull"
-        | "strcmp" | "interval" | "find_in_set" | "json_length" | "json_valid"
-        | "json_depth" | "json_contains" | "json_contains_path" | "json_overlaps" | "now"
-        | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate" | "utc_timestamp"
-        | "curdate" | "current_date" | "utc_date" | "curtime" | "current_time" | "utc_time"
-        | "date" | "time" | "timestamp" | "year" | "month" | "day" | "dayofmonth" | "hour"
-        | "minute" | "second" | "microsecond" | "quarter" | "week" | "weekofyear" | "yearweek"
-        | "weekday" | "dayofweek" | "dayofyear" | "last_day" | "makedate" | "maketime"
-        | "from_days" | "to_days" | "to_seconds" | "time_to_sec" | "sec_to_time" | "datediff"
-        | "timediff" | "timestampdiff" | "convert_tz" | "str_to_date" | "unix_timestamp"
-        | "period_add" | "period_diff" | "inet_aton" | "is_uuid" => Kind::Number,
+        | "length" | "octet_length" | "char_length" | "character_length" | "bit_length"
+        | "ascii" | "ord" | "crc32" | "bit_count" | "abs" | "ceil" | "ceiling" | "floor"
+        | "round" | "truncate" | "sign" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10"
+        | "pow" | "power" | "mod" | "pi" | "rand" | "sin" | "cos" | "tan" | "cot" | "asin"
+        | "acos" | "atan" | "atan2" | "radians" | "degrees" | "isnull" | "strcmp" | "interval"
+        | "find_in_set" | "json_length" | "json_valid" | "json_depth" | "json_contains"
+        | "json_contains_path" | "json_overlaps" | "now" | "current_timestamp" | "localtime"
+        | "localtimestamp" | "sysdate" | "utc_timestamp" | "curdate" | "current_date"
+        | "utc_date" | "curtime" | "current_time" | "utc_time" | "date" | "time" | "timestamp"
+        | "year" | "month" | "day" | "dayofmonth" | "hour" | "minute" | "second"
+        | "microsecond" | "quarter" | "week" | "weekofyear" | "yearweek" | "weekday"
+        | "dayofweek" | "dayofyear" | "last_day" | "makedate" | "maketime" | "from_days"
+        | "to_days" | "to_seconds" | "time_to_sec" | "sec_to_time" | "datediff" | "timediff"
+        | "timestampdiff" | "convert_tz" | "str_to_date" | "unix_timestamp" | "period_add"
+        | "period_diff" | "inet_aton" | "is_uuid" => Kind::Number,
         _ => return Err(unknown(e)),
     })
 }
@@ -485,7 +498,7 @@ fn function(f: &Function, schema: Option<&Schema>, e: &Expr) -> Result<Kind> {
 /// The collation of a string built from all of `kinds`, a number among them
 /// being text.
 fn joined(kinds: Vec<Kind>) -> Result<Kind> {
-    merged(kinds.into_iter().map(Kind::as_text).collect())
+    merged(kinds.into_iter().map(Kind::into_text).collect())
 }
 
 /// The collation of a value that is one of `kinds`: the strongest string's
@@ -504,7 +517,7 @@ fn merged(kinds: Vec<Kind>) -> Result<Kind> {
     }
     let mut strongest: Option<(String, i64)> = None;
     for kind in kinds {
-        let Kind::Text(name, level) = kind.as_text() else {
+        let Kind::Text(name, level) = kind.into_text() else {
             continue;
         };
         strongest = Some(match strongest.take() {

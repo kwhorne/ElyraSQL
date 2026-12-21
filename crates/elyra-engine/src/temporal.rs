@@ -657,7 +657,7 @@ pub(crate) fn recording_item_names<T>(parse: impl FnOnce() -> T) -> (T, Vec<Stri
 }
 
 /// `name` with each placeholder `?k` outside quotes replaced by `value(k)`.
-fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> String {
+pub(crate) fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> String {
     let chars: Vec<char> = name.chars().collect();
     let mut out = String::with_capacity(name.len());
     let mut quote: Option<char> = None;

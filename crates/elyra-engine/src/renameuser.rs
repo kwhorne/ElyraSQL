@@ -57,12 +57,10 @@ async fn current(
     (name, host): &(String, String),
 ) -> Result<Option<(String, String)>> {
     let id = account_id(name, host);
-    if let Some(source) = moved.get(&id) {
-        if let Some(source) = source {
-            return Ok(Some((id, source.clone())));
-        }
-        // Moved away -- but a role from 1.13.35 may have the name with this
-        // host under its bare name.
+    // Moved away, a role from 1.13.35 may still have the name with this host
+    // under its bare name.
+    if let Some(Some(source)) = moved.get(&id) {
+        return Ok(Some((id, source.clone())));
     }
     Ok(resolve_account(sess, name, host)
         .await?
@@ -219,11 +217,7 @@ async fn account(
 /// The keys of the stored account `source` as they are written under `id`:
 /// everything `account_keys` lists but what other accounts hold of it as a
 /// role, of which it has none (3532).
-async fn renamed_keys(
-    sess: &Session,
-    source: &str,
-    id: &str,
-) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+async fn renamed_keys(sess: &Session, source: &str, id: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     let mut puts = Vec::new();
     for key in [user_key, ugrant_key, account_lock_key] {
         if let Some(value) = sess.get(key(source)).await? {

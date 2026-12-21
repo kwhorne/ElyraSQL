@@ -37,10 +37,10 @@ const MYSQL_ONLY: &[&str] = &[
     "gtid_subset",
     "gtid_subtract",
     "icu_version",
-    "inet_aton",
-    "inet_ntoa",
     "inet6_aton",
     "inet6_ntoa",
+    "inet_aton",
+    "inet_ntoa",
     "is_free_lock",
     "is_ipv4",
     "is_ipv4_compat",
@@ -189,14 +189,40 @@ const MYSQL_ONLY: &[&str] = &[
     "weight_string",
 ];
 
+/// What MySQL's grammar, not its list of functions, takes a call of, and
+/// ElyraSQL does not where it comes here: a window function has its places
+/// (not over a join), `VALUES(c)` its clause.
+const GRAMMAR_ONLY: &[&str] = &[
+    "cume_dist",
+    "default",
+    "dense_rank",
+    "first_value",
+    "lag",
+    "last_value",
+    "lead",
+    "nth_value",
+    "ntile",
+    "percent_rank",
+    "rank",
+    "row",
+    "row_number",
+    "values",
+];
+
 /// The error for a call of `name`, which is no function here.
 pub(crate) fn error(name: &ObjectName) -> Error {
     let Some(function) = name.0.last() else {
         return Error::Unsupported("a function without a name".into());
     };
     let lower = function.value.to_ascii_lowercase();
-    if name.0.len() == 1 && MYSQL_ONLY.binary_search(&lower.as_str()).is_ok() {
-        return Error::Unsupported(format!("the function {}()", lower.to_ascii_uppercase()));
+    if name.0.len() == 1 {
+        let upper = lower.to_ascii_uppercase();
+        if MYSQL_ONLY.binary_search(&lower.as_str()).is_ok() {
+            return Error::Unsupported(format!("the function {upper}()"));
+        }
+        if GRAMMAR_ONLY.contains(&lower.as_str()) {
+            return Error::Unsupported(format!("{upper}() here"));
+        }
     }
     let database = match name.0.as_slice() {
         [.., database, _] => database.value.as_str(),

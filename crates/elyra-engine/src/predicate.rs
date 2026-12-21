@@ -5215,7 +5215,7 @@ pub fn resolve_index_parts(parts: &[sqlparser::ast::Ident], schema: &Schema) -> 
 }
 
 /// The dotted form of a qualified reference, for error messages only.
-fn dotted(parts: &[sqlparser::ast::Ident]) -> String {
+pub(crate) fn dotted(parts: &[sqlparser::ast::Ident]) -> String {
     parts
         .iter()
         .map(|i| i.value.as_str())

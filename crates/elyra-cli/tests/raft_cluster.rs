@@ -434,3 +434,55 @@ async fn a_cluster_node_takes_accounts() {
     );
     assert!(c.conn(1).await.is_none(), "any login was let in");
 }
+
+/// `RENAME USER` is one replicated write, as the other account statements
+/// are: every node has the account under its new name, with its grants, and
+/// nothing under the old one -- also a node that was down meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_replicates_a_renamed_account() {
+    let mut c = Cluster::new("rename_user", 3)
+        .with_env("ELYRASQL_USER", "root")
+        .with_env("ELYRASQL_PASSWORD", "");
+    c.start_all();
+    let write = async |c: &Cluster, sql: &str| {
+        c.write(sql, Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("{sql} was not accepted\n{}", c.logs()))
+    };
+    write(&c, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    write(&c, "CREATE USER a IDENTIFIED BY 'Passw0rd1'").await;
+    let leader = write(&c, "GRANT SELECT ON t TO a").await;
+    let down = (1..=3).find(|&id| id != leader).unwrap();
+    c.kill(down);
+    write(&c, "RENAME USER a TO 'b'@'localhost'").await;
+    c.start(down);
+    for id in 1..=3 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut grants: Vec<String> = Vec::new();
+            let mut old = None;
+            if let Some(mut conn) = c.conn(id).await {
+                grants = conn
+                    .query("SHOW GRANTS FOR 'b'@'localhost'")
+                    .await
+                    .unwrap_or_default();
+                old = match conn.query_drop("SHOW GRANTS FOR a").await {
+                    Err(mysql_async::Error::Server(e)) => Some(e.code),
+                    _ => None,
+                };
+            }
+            let select = grants
+                .iter()
+                .any(|g| g.contains("SELECT") && g.contains("`b`@`localhost`"));
+            if select && old == Some(1141) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {id}: {grants:?}, the old name {old:?}\n{}",
+                c.logs()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
