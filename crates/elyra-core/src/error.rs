@@ -551,9 +551,11 @@ pub enum Error {
     #[error("Invalid display width. Use YEAR instead.")]
     InvalidYearWidth,
 
-    /// A warning MySQL makes an error in a strict INSERT or UPDATE: its code
-    /// and MySQL's whole text (`Datetime function: datetime field overflow`,
-    /// 1441; `Division by 0`, 1365).
+    /// A MySQL error by its code, with MySQL's whole text: a warning MySQL
+    /// makes an error in a strict INSERT or UPDATE (`Datetime function:
+    /// datetime field overflow`, 1441; `Division by 0`, 1365), a stored
+    /// routine's (`Cursor is not open`, 1326), a `LOAD DATA` file's (`File
+    /// '/x' not found (OS errno 2 - No such file or directory)`, 29).
     #[error("{1}")]
     Raised(u16, String),
 
@@ -715,8 +717,31 @@ impl Error {
                 1365 => b"22012", // ER_DIVISION_BY_ZERO
                 1264 => b"22003",
                 1292 => b"22007",
-                1265 => b"01000",
-                1425..=1427 => b"42000", // too big scale/precision, M < D
+                1265 | 1261 | 1262 => b"01000", // truncated; LOAD DATA's too few / many fields
+                1425..=1427 => b"42000",        // too big scale/precision, M < D
+                1136 => b"21S01",               // ER_WRONG_VALUE_COUNT_ON_ROW
+                // Stored routines: ER_SP_ALREADY_EXISTS, ER_SP_LILABEL_MISMATCH,
+                // ER_SP_LABEL_REDEFINE, ER_SP_LABEL_MISMATCH, ER_SP_BADRETURN,
+                // ER_SP_WRONG_NO_OF_ARGS, ER_SP_COND_MISMATCH,
+                // ER_SP_CURSOR_MISMATCH, ER_SP_DUP_PARAM .. ER_SP_DUP_CURS,
+                // ER_SP_VARCOND_AFTER_CURSHNDLR, ER_SP_CURSOR_AFTER_HANDLER,
+                // ER_SP_BAD_SQLSTATE, ER_SP_DUP_HANDLER, ER_SP_NOT_VAR_ARG.
+                1304
+                | 1308..=1310
+                | 1313
+                | 1318
+                | 1319
+                | 1324
+                | 1330..=1333
+                | 1337
+                | 1338
+                | 1407
+                | 1413
+                | 1414 => b"42000",
+                1314 => b"0A000",        // ER_SP_BADSTATEMENT
+                1303 => b"2F003",        // ER_SP_NO_RECURSIVE_CREATE
+                1325 | 1326 => b"24000", // ER_SP_CURSOR_ALREADY_OPEN, _NOT_OPEN
+                1329 => b"02000",        // ER_SP_FETCH_NO_DATA
                 _ => b"HY000",
             },
             _ => b"HY000",

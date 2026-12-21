@@ -9070,15 +9070,17 @@ async fn qualifier_preflight_review_regressions() {
     c.query_drop("CREATE PROCEDURE local_procedure() BEGIN SELECT 1; END")
         .await
         .unwrap();
-    for sql in [
-        "DROP TRIGGER missing_database.local_trigger",
-        "DROP PROCEDURE missing_database.local_procedure",
-        "CALL missing_database.local_procedure()",
+    // A trigger of a missing database is 1049; a routine is 1305, as in
+    // MySQL 8.4.3.
+    for (sql, code) in [
+        ("DROP TRIGGER missing_database.local_trigger", 1049),
+        ("DROP PROCEDURE missing_database.local_procedure", 1305),
+        ("CALL missing_database.local_procedure()", 1305),
     ] {
         let error = c.query_drop(sql).await.unwrap_err();
         assert!(
-            matches!(error, mysql_async::Error::Server(ref error) if error.code == 1049),
-            "{sql}: expected 1049, got {error:?}"
+            matches!(error, mysql_async::Error::Server(ref error) if error.code == code),
+            "{sql}: expected {code}, got {error:?}"
         );
     }
     c.query_drop("INSERT INTO trigger_schema VALUES (7)")

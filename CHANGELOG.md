@@ -6,6 +6,81 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- Stored procedures, `LOCK TABLES` and `LOAD DATA` answer MySQL's error
+  codes where they answered 1105 (or a syntax error, or nothing): a
+  cursor that is not open is 1326, a `LOAD DATA` file that is missing 29
+  (2 with `LOCAL`), a row of it with too few or too many fields warning
+  1261 / 1262, an `INSERT` with the wrong number of values 1136. A client
+  that matched 1105 for these sees the MySQL code.
+- `CREATE PROCEDURE` checks the body as MySQL does and refuses what MySQL
+  refuses: a duplicate variable, cursor, condition, handler or parameter, a
+  declaration out of order, an undefined cursor, condition or label,
+  `RETURN`, and `LOCK TABLES`, `USE`, `LOAD DATA` or routine DDL in the
+  body. A procedure created before is not checked again. `CREATE PROCEDURE`
+  of a name that exists is 1304; it replaced the procedure (`CREATE OR
+  REPLACE` still does).
+- `CALL` needs as many arguments as the procedure has parameters (1318) and
+  a variable for each OUT or INOUT one (1414). A procedure may run inside
+  itself `@@max_sp_recursion_depth` times, by default 0, as in MySQL (1456).
+- A handler takes only the conditions it names: one `FOR 1062` or `FOR
+  SQLSTATE '23000'` used to take any error, and `SQLWARNING` took errors.
+  A `FETCH` past the last row without a NOT FOUND handler is error 1329; it
+  went on.
+- Under `LOCK TABLES`, `TRUNCATE`, `DROP TABLE`, `ALTER TABLE`, `CREATE` /
+  `DROP INDEX` and `RENAME TABLE` need the table locked `WRITE` (1099,
+  1100), `CREATE TABLE` is 1100 and `CREATE VIEW` 1192, and a procedure's
+  statements use only the locked tables, as in MySQL; these ran. `START
+  TRANSACTION` releases the table locks.
+- `LOAD DATA LOCAL` and `LOAD DATA ... IGNORE` make errors in the data
+  warnings, and `REPLACE` replaces duplicates, as in MySQL; both keywords
+  were ignored.
+
+### Fixed
+
+- **A procedure calling itself, or a handler whose action failed, aborted
+  the server.** Recursion went on until the stack overflowed; it is now
+  bounded by `@@max_sp_recursion_depth` (1456). A handler was active while
+  its own action ran, so an action that raised (`RESIGNAL`, a failing
+  statement) called itself without end; the action's error now goes to the
+  caller, as in MySQL.
+- Stored procedures, by MySQL's codes and texts: `CREATE PROCEDURE` of an
+  existing name 1304 (it replaced it); `CALL` with the wrong number of
+  arguments 1318 (it bound what it had, or failed reading a missing
+  parameter as a column); an OUT or INOUT argument that is no variable 1414
+  (it ran and wrote the value nowhere); a routine of another database 1305
+  (1049); `DROP PROCEDURE|FUNCTION IF EXISTS` of a missing one note 1305;
+  `ALTER PROCEDURE|FUNCTION` of a missing one 1305 (1064). Cursors: open
+  already 1325 (it started over), not open 1326 (1105 for FETCH, nothing
+  for CLOSE), a FETCH into another number of variables 1328 (it ran), past
+  the last row with no handler 1329 (it went on). At `CREATE PROCEDURE`:
+  1313, 1330 to 1333, 1337, 1338, 1413, 1324, 1308, 1309, 1310, 1319, 1407,
+  1327, 1314, 1303 and 1357 where MySQL raises them.
+- `DECLARE a, b INT` declared one variable, named `a,`. `DECLARE c
+  CONDITION FOR ...` and handlers for a named condition, `SQLSTATE VALUE
+  '...'` and `SQLWARNING` (as its own condition) are read as in MySQL; a
+  handler for a declared condition was a syntax error.
+- `CALL p(CONCAT('a', 'b'))` split its argument at the comma inside it.
+- `SIGNAL`, `RESIGNAL`, the `CASE` statement and `CREATE FUNCTION` are not
+  supported; they are MySQL's 1235, not a syntax error (1064).
+- `LOCK TABLES`: DDL on a table not locked `WRITE` ran (see Upgrading); a
+  temporary table under `LOCK TABLES` was refused with 1100, and needs no
+  lock, as in MySQL; `LOCK TABLES t READ, t AS a WRITE` was 1066; `LOCK
+  TABLES` under `FLUSH TABLES WITH READ LOCK` released the global lock, and
+  `WRITE` there is now 1223; `SELECT ... FOR UPDATE` of a table locked
+  `READ` is 1099.
+- `LOAD DATA`: a file that cannot be opened is 29 (`File '...' not found
+  (OS errno 2 - No such file or directory)`), with `LOCAL` 2 as the mysql
+  client reports it, and one that cannot be read 2; these were 1105. A row
+  with too few fields loads the rest of the columns' defaults with warning
+  1261 for each missing field, and one with too many drops the extra with
+  1262 -- errors in a strict load without `LOCAL` or `IGNORE` -- where the
+  load failed with 1105. `IGNORE` before `INTO TABLE` was taken for `IGNORE
+  n LINES`, so `IGNORE 1 LINES` after it loaded the header.
+- `INSERT` with another number of values than columns is 1136 (`Column
+  count doesn't match value count at row 1`), not 1105.
+
 ## [1.13.36] - 2026-12-21
 
 One wrong join result fixed: a column comparison written with the right

@@ -338,6 +338,11 @@ pub struct Session {
     cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
     /// Nested `CALL` depth (guards against runaway procedure recursion).
     call_depth: std::sync::atomic::AtomicUsize,
+    /// The procedures being called, outermost first.
+    procedures: Mutex<Vec<String>>,
+    /// `@@max_sp_recursion_depth`: how often a procedure may be running
+    /// inside itself.
+    max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
     /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine,
     /// each with the sql_mode its trigger was created under.
     pending_triggers: Mutex<Vec<(String, String)>>,
@@ -525,6 +530,8 @@ impl Session {
             group_concat_max_len: std::sync::atomic::AtomicUsize::new(1024),
             cte_max_recursion_depth: std::sync::atomic::AtomicUsize::new(1000),
             call_depth: std::sync::atomic::AtomicUsize::new(0),
+            procedures: Mutex::new(Vec::new()),
+            max_sp_recursion_depth: std::sync::atomic::AtomicUsize::new(0),
             pending_triggers: Mutex::new(Vec::new()),
             user_vars: Mutex::new(std::collections::HashMap::new()),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
@@ -962,6 +969,16 @@ impl Session {
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
+    pub fn max_sp_recursion_depth(&self) -> usize {
+        self.max_sp_recursion_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_max_sp_recursion_depth(&self, depth: usize) {
+        self.max_sp_recursion_depth
+            .store(depth, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn cte_max_recursion_depth(&self) -> usize {
         self.cte_max_recursion_depth
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1296,6 +1313,45 @@ impl Session {
         Ok(())
     }
 
+    /// Enter a `CALL` of procedure `name`. As in MySQL, a procedure may run
+    /// inside itself `@@max_sp_recursion_depth` times (by default not at
+    /// all), and one more is error 1456. Recursion used to go on until the
+    /// thread's stack ran out, which aborted the server.
+    pub fn enter_procedure(&self, name: &str) -> Result<()> {
+        let max = self.max_sp_recursion_depth();
+        let running = self
+            .procedures
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.eq_ignore_ascii_case(name))
+            .count();
+        if running > max {
+            return Err(Error::Raised(
+                1456,
+                format!(
+                    "Recursive limit {max} (as set by the max_sp_recursion_depth variable) was exceeded for routine {name}"
+                ),
+            ));
+        }
+        self.enter_call()?;
+        self.procedures.lock().unwrap().push(name.to_string());
+        Ok(())
+    }
+
+    /// Leave the `CALL` [`Session::enter_procedure`] entered.
+    pub fn leave_procedure(&self) {
+        self.procedures.lock().unwrap().pop();
+        self.leave_call();
+    }
+
+    /// Whether a trigger body is running (a procedure it calls included):
+    /// more routines are running than procedures.
+    pub fn in_trigger(&self) -> bool {
+        let depth = self.call_depth.load(std::sync::atomic::Ordering::SeqCst);
+        depth > self.procedures.lock().unwrap().len()
+    }
+
     /// Whether a trigger body or a procedure is running.
     pub fn in_routine(&self) -> bool {
         self.call_depth.load(std::sync::atomic::Ordering::SeqCst) > 0
@@ -1348,6 +1404,7 @@ impl Session {
             return match name {
                 "group_concat_max_len" => Value::Int(1024),
                 "cte_max_recursion_depth" => Value::Int(1000),
+                "max_sp_recursion_depth" => Value::Int(0),
                 _ => crate::predicate::system_var(name),
             };
         }
@@ -1361,6 +1418,7 @@ impl Session {
             "cte_max_recursion_depth" => {
                 Value::Int(i64::try_from(self.cte_max_recursion_depth()).unwrap_or(i64::MAX))
             }
+            "max_sp_recursion_depth" => Value::Int(self.max_sp_recursion_depth() as i64),
             "tx_isolation" | "transaction_isolation" => Value::Text(self.transaction_isolation()),
             // The session's mode -- neither a pending SET TRANSACTION one nor the
             // open transaction's, which MySQL does not report here either.

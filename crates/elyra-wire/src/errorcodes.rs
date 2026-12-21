@@ -1950,6 +1950,12 @@ pub enum ErrorKind {
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
     /// No value was found by '%s' on the specified path.
     ER_MISSING_JSON_VALUE = 3966,
+    /// Error reading file '%s' (OS errno %d - %s). A mysys error, as MySQL
+    /// reports a file `LOAD DATA` cannot read.
+    EE_READ = 2,
+    /// File '%s' not found (OS errno %d - %s). A mysys error, as MySQL
+    /// reports a file `LOAD DATA` cannot open.
+    EE_FILENOTFOUND = 29,
 }
 
 impl From<u16> for ErrorKind {
@@ -2859,6 +2865,8 @@ impl From<u16> for ErrorKind {
             3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
             3966_u16 => ErrorKind::ER_MISSING_JSON_VALUE,
+            2_u16 => ErrorKind::EE_READ,
+            29_u16 => ErrorKind::EE_FILENOTFOUND,
             // A code missing from this table is a server bug, but one that
             // must not cost the client its connection: this panicked, in the
             // connection's task, for any code not listed.
@@ -3765,7 +3773,9 @@ impl ErrorKind {
             | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
             | ErrorKind::ER_UNKNOWN_AUTHID
             | ErrorKind::ER_ROLE_NOT_GRANTED
-            | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED => b"HY000",
+            | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED
+            | ErrorKind::EE_READ
+            | ErrorKind::EE_FILENOTFOUND => b"HY000",
             ErrorKind::ER_XAER_NOTA => b"XAE04",
             ErrorKind::ER_XA_RBROLLBACK => b"XA100",
             ErrorKind::ER_DATA_TOO_LONG => b"22001",

@@ -1871,6 +1871,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("max_allowed_packet", "67108864".into()),
         ("max_connections", "151".into()),
         ("max_error_count", diag::DEFAULT_MAX_ERROR_COUNT.to_string()),
+        ("max_sp_recursion_depth", "0".into()),
         ("net_buffer_length", "16384".into()),
         ("net_read_timeout", "30".into()),
         ("net_write_timeout", "60".into()),
@@ -1986,6 +1987,7 @@ pub fn show_variables(
                 "foreign_key_checks" => if db.foreign_key_checks() { "ON" } else { "OFF" }.into(),
                 "group_concat_max_len" => db.group_concat_max_len().to_string(),
                 "cte_max_recursion_depth" => db.cte_max_recursion_depth().to_string(),
+                "max_sp_recursion_depth" => db.max_sp_recursion_depth().to_string(),
                 "sql_mode" => db.sql_mode(),
                 "max_error_count" => db.diagnostics().max_error_count().to_string(),
                 "sql_notes" => if db.diagnostics().sql_notes() {
@@ -7557,11 +7559,14 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         .collect();
     for (row_index, vals) in rows.into_iter().enumerate() {
         if vals.len() != target.len() {
-            return Err(Error::Query(format!(
-                "column count mismatch: {} values for {} columns",
-                vals.len(),
-                target.len()
-            )));
+            // MySQL's 1136, with its text; it was 1105.
+            return Err(Error::Raised(
+                1136,
+                format!(
+                    "Column count doesn't match value count at row {}",
+                    row_index + 1
+                ),
+            ));
         }
 
         let mut row = vec![Value::Null; def.schema.columns.len()];
@@ -15209,6 +15214,7 @@ pub async fn matview_is_stale(db: &Session, name: &str) -> Result<bool> {
 }
 
 /// A parsed `LOAD DATA INFILE` statement.
+#[derive(Clone)]
 pub struct LoadSpec {
     pub path: String,
     pub table: String,
@@ -15217,6 +15223,27 @@ pub struct LoadSpec {
     pub enclosed: Option<char>,
     pub line_term: String,
     pub ignore: usize,
+    /// `LOAD DATA LOCAL`: as in MySQL, errors in the data are warnings, as
+    /// with `IGNORE`.
+    pub local: bool,
+    /// `REPLACE` or `IGNORE` before `INTO TABLE`: what a duplicate key does.
+    pub duplicates: LoadDuplicates,
+}
+
+/// What `LOAD DATA` does with a row whose key is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadDuplicates {
+    Error,
+    Ignore,
+    Replace,
+}
+
+impl LoadSpec {
+    /// Whether errors in the data are warnings: `IGNORE`, or `LOCAL`, which
+    /// MySQL treats as `IGNORE`.
+    pub fn lenient(&self) -> bool {
+        self.local || self.duplicates == LoadDuplicates::Ignore
+    }
 }
 
 /// Parse `LOAD DATA [LOCAL] INFILE '<path>' INTO TABLE <t> [FIELDS TERMINATED BY
@@ -15277,12 +15304,21 @@ pub fn parse_load_data(sql: &str) -> Result<LoadSpec> {
         .find("lines terminated by")
         .and_then(|p| quoted(p + "lines terminated by".len()))
         .unwrap_or_else(|| "\n".to_string());
-    let ignore = lower.find("ignore").and_then(|p| {
+    // `IGNORE n LINES`: an `IGNORE` before `INTO TABLE` is the duplicate
+    // handling, and was read as this one, which made a file's header a row.
+    let ignore = lower.match_indices("ignore").find_map(|(p, _)| {
         sql[p + "ignore".len()..]
             .split_whitespace()
             .next()
             .and_then(|n| n.parse::<usize>().ok())
     });
+    let before_into: Vec<&str> = lower[..into].split_whitespace().collect();
+    let duplicates = match before_into.last() {
+        Some(&"replace") => LoadDuplicates::Replace,
+        Some(&"ignore") => LoadDuplicates::Ignore,
+        _ => LoadDuplicates::Error,
+    };
+    let local = lower[..infile].split_whitespace().any(|w| w == "local");
     // Optional explicit column list: the last `(...)` group.
     let cols = if let (Some(open), Some(close)) = (sql.rfind('('), sql.rfind(')')) {
         if open < close && open > into {
@@ -15305,6 +15341,8 @@ pub fn parse_load_data(sql: &str) -> Result<LoadSpec> {
         enclosed,
         line_term,
         ignore: ignore.unwrap_or(0),
+        local,
+        duplicates,
     })
 }
 
@@ -15354,8 +15392,14 @@ pub fn load_batches<'a>(
 /// The `INSERT` for one batch of [`load_batches`]: the statement a client would
 /// send (`INSERT INTO t (cols) VALUES ...`), built without printing the rows.
 pub fn load_insert(spec: &LoadSpec, rows: Vec<Vec<Expr>>) -> Result<sqlparser::ast::Statement> {
+    let verb = match spec.duplicates {
+        LoadDuplicates::Replace => "REPLACE",
+        // LOCAL is IGNORE, as in MySQL.
+        _ if spec.lenient() => "INSERT IGNORE",
+        _ => "INSERT",
+    };
     let sql = format!(
-        "INSERT INTO `{}`{} VALUES (NULL)",
+        "{verb} INTO `{}`{} VALUES (NULL)",
         spec.table,
         load_column_list(spec)
     );
@@ -15403,6 +15447,8 @@ mod load_data_tests {
             enclosed: None,
             line_term: "\n".into(),
             ignore: 0,
+            local: false,
+            duplicates: super::LoadDuplicates::Error,
         }
     }
 
