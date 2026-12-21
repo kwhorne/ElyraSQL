@@ -192,6 +192,9 @@ struct Prepared {
     /// The statement parsed once at prepare time, when the engine can take it
     /// (see `Engine::prepare_plan`); `None` runs every execution as text.
     plan: Option<elyra_engine::PreparedPlan>,
+    /// Its `ONLY_FULL_GROUP_BY` check, made when it was prepared (see
+    /// `Engine::prepare_group_check`).
+    group_by: Option<elyra_engine::sqlprepare::PreparedGroupBy>,
     /// Holds this statement's slot in the global budget; released on drop.
     _permit: StmtPermit,
 }
@@ -852,13 +855,28 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 )
                 .await;
         };
+        let numbered = prepared::number_placeholders(query);
+        let plan = self
+            .engine
+            .prepare_plan(&numbered, param_count, &self.session);
+        // `ONLY_FULL_GROUP_BY` refuses the statement here, as MySQL's prepare
+        // does (1055, 1140, 3065), not at its first execution.
+        let privilege = self.privilege();
+        let user = self.user();
+        let group_by = match self
+            .engine
+            .prepare_group_check(&numbered, plan.as_ref(), privilege, &user, &self.session)
+            .await
+        {
+            Ok(group_by) => group_by,
+            Err(e) => {
+                return info
+                    .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                    .await
+            }
+        };
         let id = self.next_id;
         self.next_id += 1;
-        let plan = self.engine.prepare_plan(
-            &prepared::number_placeholders(query),
-            param_count,
-            &self.session,
-        );
         self.stmts.insert(
             id,
             Prepared {
@@ -866,6 +884,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 params: param_count,
                 limits: elyra_engine::sqllex::limit_placeholders(query),
                 plan,
+                group_by,
                 _permit: permit,
             },
         );
@@ -993,6 +1012,16 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // its tree -- or, when it has no plan or this execution can't use it,
         // the text with them substituted, as every execution used to run.
         let res = with_query_timeout(async {
+            // Prepared again when what it reads changed, as in MySQL: then
+            // checked under the sql_mode of now; else not checked again.
+            let _checked = match &stmt.group_by {
+                Some(group_by) => {
+                    self.engine
+                        .prepared_group_check(group_by, privilege, &user, &self.session)
+                        .await?
+                }
+                None => None,
+            };
             if let Some(plan) = &stmt.plan {
                 if let Some(res) = self
                     .engine
@@ -2248,6 +2277,7 @@ mod guard_tests {
                     params: 0,
                     limits: Vec::new(),
                     plan: None,
+                    group_by: None,
                     _permit: StmtPermit::acquire().expect("slot available"),
                 },
             );

@@ -305,6 +305,18 @@ impl Drop for SqlModeGuard<'_> {
     }
 }
 
+/// Ends what [`Session::prepared_group_check`] began, whether or not the
+/// statement reached the check.
+pub struct PreparedGroupCheck<'a> {
+    session: &'a Session,
+}
+
+impl Drop for PreparedGroupCheck<'_> {
+    fn drop(&mut self) {
+        self.session.take_group_checked_at_prepare();
+    }
+}
+
 pub struct Session {
     db: Db,
     txn: Mutex<Option<TxnState>>,
@@ -333,6 +345,10 @@ pub struct Session {
     no_auto_value_on_zero: std::sync::atomic::AtomicBool,
     /// `ONLY_FULL_GROUP_BY` is in the sql_mode: see `crate::fullgroup`.
     only_full_group_by: std::sync::atomic::AtomicBool,
+    /// The statement about to run is a prepared statement's, checked for
+    /// `ONLY_FULL_GROUP_BY` when it was prepared: see
+    /// [`Session::prepared_group_check`].
+    group_checked_at_prepare: std::sync::atomic::AtomicBool,
     group_concat_max_len: std::sync::atomic::AtomicUsize,
     /// `@@cte_max_recursion_depth`: the iterations a recursive CTE may run.
     cte_max_recursion_depth: std::sync::atomic::AtomicUsize,
@@ -393,6 +409,9 @@ pub struct Session {
     /// This session's temporary tables: the name the client gives each, and
     /// the name it is stored under (see [`Session::temp_table`]).
     temp_tables: Mutex<std::collections::HashMap<String, String>>,
+    /// Moved on whenever `temp_tables` changes: a name may then stand for
+    /// another table (see [`Session::temp_tables_generation`]).
+    temp_tables_generation: std::sync::atomic::AtomicU64,
     /// The temporary tables created in the open transaction, as (name, stored
     /// name): a rollback takes their storage with it, so it forgets them.
     temp_created_in_txn: Mutex<Vec<(String, String)>>,
@@ -529,6 +548,7 @@ impl Session {
                     .split(',')
                     .any(|mode| mode == "ONLY_FULL_GROUP_BY"),
             ),
+            group_checked_at_prepare: std::sync::atomic::AtomicBool::new(false),
             group_concat_max_len: std::sync::atomic::AtomicUsize::new(1024),
             cte_max_recursion_depth: std::sync::atomic::AtomicUsize::new(1000),
             call_depth: std::sync::atomic::AtomicUsize::new(0),
@@ -551,6 +571,7 @@ impl Session {
             view_clauses: Mutex::new(None),
             local_relations: Mutex::new(std::collections::HashMap::new()),
             temp_tables: Mutex::new(std::collections::HashMap::new()),
+            temp_tables_generation: std::sync::atomic::AtomicU64::new(0),
             temp_created_in_txn: Mutex::new(Vec::new()),
             temp_dropped_in_txn: Mutex::new(Vec::new()),
             diagnostics: Arc::default(),
@@ -577,6 +598,19 @@ impl Session {
         !self.temp_tables.lock().unwrap().is_empty()
     }
 
+    /// A count of the changes to this session's set of temporary tables:
+    /// while it stays, every name resolves as it did (a temporary table's
+    /// own definition moves the catalog's tag, as any table's does).
+    pub(crate) fn temp_tables_generation(&self) -> u64 {
+        self.temp_tables_generation
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn temp_tables_changed(&self) {
+        self.temp_tables_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+
     /// A stored name for this session's new temporary table `name`; it is
     /// this session's once [`Session::register_temp_table`] records it.
     pub fn new_temp_table_name(&self, name: &str) -> String {
@@ -589,6 +623,7 @@ impl Session {
             .lock()
             .unwrap()
             .insert(name.to_string(), stored.to_string());
+        self.temp_tables_changed();
     }
 
     /// Record `stored`, just created, as this session's temporary table
@@ -605,7 +640,9 @@ impl Session {
 
     /// Forget this session's temporary table `name` (it was renamed).
     pub fn forget_temp_table(&self, name: &str) -> Option<String> {
-        self.temp_tables.lock().unwrap().remove(name)
+        let forgotten = self.temp_tables.lock().unwrap().remove(name);
+        self.temp_tables_changed();
+        forgotten
     }
 
     /// Forget this session's temporary table `name`, just dropped as
@@ -634,6 +671,8 @@ impl Session {
                 tables.remove(&name);
             }
         }
+        drop(tables);
+        self.temp_tables_changed();
     }
 
     /// This session's temporary tables, as (name, stored name).
@@ -654,6 +693,7 @@ impl Session {
         let mut stored: Vec<String> = std::mem::take(&mut *self.temp_tables.lock().unwrap())
             .into_values()
             .collect();
+        self.temp_tables_changed();
         stored.append(&mut self.temp_dropped_in_txn.lock().unwrap());
         stored
     }
@@ -930,6 +970,24 @@ impl Session {
     pub fn only_full_group_by(&self) -> bool {
         self.only_full_group_by
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Run a prepared statement whose `ONLY_FULL_GROUP_BY` check was made
+    /// when it was prepared, as MySQL makes it, until the guard is dropped:
+    /// the first statement to reach the check (the prepared one) skips it,
+    /// and the statements it runs in turn (a trigger's, a function's) are
+    /// checked as ever.
+    pub fn prepared_group_check(&self) -> PreparedGroupCheck<'_> {
+        self.group_checked_at_prepare
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        PreparedGroupCheck { session: self }
+    }
+
+    /// Whether the statement reaching the `ONLY_FULL_GROUP_BY` check was
+    /// checked when it was prepared; the next one is not.
+    pub(crate) fn take_group_checked_at_prepare(&self) -> bool {
+        self.group_checked_at_prepare
+            .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn no_auto_value_on_zero(&self) -> bool {
