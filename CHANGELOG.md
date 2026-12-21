@@ -6,6 +6,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.36] - 2026-12-21
+
+One wrong join result fixed: a column comparison written with the right
+side's column first.
+
+### Upgrading
+
+- A 1.13.35 database opens in 1.13.36 without conversion. No configuration
+  changes are needed.
+
 ### Fixed
 
 - A join whose condition compares a column of each side, written with the
