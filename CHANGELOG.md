@@ -25,12 +25,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
   without its `OVER`: `SELECT id, COUNT(*) OVER () FROM (SELECT * FROM t) q`
   gave one row. No path reads an aggregate and leaves its window out any
   more: it computes the window or refuses the statement.
-- **Wrong result**: a join that looks up a table's rows by a key found none
-  for a number of another type than the key's: `u.id = q.rn` where `u.id` is
-  an INT and `rn` a BIGINT UNSIGNED, a DECIMAL, a DOUBLE or a `ROW_NUMBER()`.
-- **Security**: an account with SELECT on some columns of a table could sort a
-  window by the others (`RANK() OVER (ORDER BY secret)`), whose order the
-  result gave away. It is 1143, as in MySQL.
+- **Wrong result**: a join that looks up a table's rows by an index lost those
+  whose key has another type than the column: `u.id = q.rn` where `u.id` is
+  an INT and `rn` a BIGINT UNSIGNED, a DECIMAL, a DOUBLE or a
+  `ROW_NUMBER()`, `u.id = t.s` where `s` is text, and a DATE beside a
+  DATETIME. An index is used where the value has one key in it (`'7'` for an
+  INT); the rows are compared otherwise.
+- **Security**: an account with SELECT on some columns of a table could sort
+  by the others in a window (`RANK() OVER (ORDER BY secret)`) or in
+  `GROUP_CONCAT(id ORDER BY secret)`, whose result gave their order away. It
+  is 1143, as in MySQL.
 - Window functions have MySQL's column types: `ROW_NUMBER`, `RANK`,
   `DENSE_RANK` and `NTILE` are BIGINT UNSIGNED and never NULL, and `LAG` and
   `LEAD` have the common type of the value and the default, also in a view.

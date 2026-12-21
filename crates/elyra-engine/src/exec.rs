@@ -11889,7 +11889,11 @@ async fn streaming_nlj_select(
             let matches = if key.is_null() {
                 Vec::new()
             } else {
-                lookup_rows_by_eq(db, &pdef, pcol, &key).await?
+                match join_key(&key, &pdef.schema.columns[pcol].ty) {
+                    IndexKey::Key(key) => lookup_rows_by_eq(db, &pdef, pcol, &key).await?,
+                    IndexKey::NoRow => Vec::new(),
+                    IndexKey::Compare => return Ok(None),
+                }
             };
             let matched = !matches.is_empty();
             for m in matches {
@@ -14253,24 +14257,85 @@ fn qualify_columns(schema: &Schema, qualifier: &ObjectName) -> Vec<ColumnDef> {
 /// join (probe the partner per row) over materialising the whole partner.
 const NLJ_MAX_DRIVING: usize = 2048;
 
-/// The number `value` as a key of a column of type `ty` holds it, or `None`
-/// when no such column holds it. A key's bytes are its type's: the BIGINT
-/// UNSIGNED 1 (a `ROW_NUMBER()`, a `BIGINT UNSIGNED` column) found no row by
-/// an INT key 1, and the join answered with none. Any other value is the key
-/// as it is.
-fn number_as_key(value: &Value, ty: &ColumnType) -> Option<Value> {
-    let (units, scale) = match value {
-        Value::Int(n) => (i128::from(*n), 0),
-        Value::UInt(n) => (i128::from(*n), 0),
-        Value::Decimal(units, scale) => (*units, *scale),
-        // Every integer key is within 2^64.
-        Value::Float(n) if matches!(ty, ColumnType::Int | ColumnType::UInt) => {
-            if n.fract() != 0.0 || n.abs() > 2f64.powi(64) {
-                return None;
+/// What `value` is as a key of an indexed column.
+enum IndexKey {
+    /// The one key of the rows equal to it.
+    Key(Value),
+    /// No row of the column can be equal to it: 1.5 for an INT.
+    NoRow,
+    /// Keys do not tell: `'01' = 1` and `'1' = 1` are two keys of a text
+    /// column. The rows are compared instead.
+    Compare,
+}
+
+/// `value`, which a join compares with a column of type `ty`, as a key of it.
+/// A key's bytes are its type's: the BIGINT UNSIGNED 1 (a `ROW_NUMBER()`), the
+/// text `'1'` or a DATE beside a DATETIME found no row by an index, and the
+/// join answered with none.
+fn join_key(value: &Value, ty: &ColumnType) -> IndexKey {
+    // Up to here a DOUBLE holds every integer.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    const DAY: i64 = 86_400_000_000;
+    let key = |found: Option<Value>| found.map_or(IndexKey::NoRow, IndexKey::Key);
+    let numeric = matches!(
+        ty,
+        ColumnType::Int | ColumnType::UInt | ColumnType::Decimal(..) | ColumnType::Float
+    );
+    let double;
+    let value = match value {
+        // A number is compared with text as the DOUBLE it starts with. The
+        // digits of an id are kept: '9007199254740993' is that BIGINT.
+        Value::Text(text) if numeric => {
+            double = if let Ok(n) = text.parse::<i64>() {
+                Value::Int(n)
+            } else if let Ok(n) = text.parse::<u64>() {
+                Value::UInt(n)
+            } else {
+                match value.as_mysql_f64() {
+                    Some(n) => Value::Float(n),
+                    None => return IndexKey::Compare,
+                }
+            };
+            &double
+        }
+        value => value,
+    };
+    let (units, scale) = match (value, ty) {
+        (Value::Int(n), _) if numeric => (i128::from(*n), 0),
+        (Value::UInt(n), _) if numeric => (i128::from(*n), 0),
+        (Value::Decimal(units, scale), _) if numeric => (*units, *scale),
+        (Value::Float(_), ColumnType::Float) => return IndexKey::Key(value.clone()),
+        (Value::Float(n), ColumnType::Int | ColumnType::UInt) if n.abs() < EXACT => {
+            if n.fract() != 0.0 {
+                return IndexKey::NoRow;
             }
             (*n as i128, 0)
         }
-        _ => return Some(value.clone()),
+        // The only DECIMAL that can be this DOUBLE.
+        (Value::Float(n), ColumnType::Decimal(_, scale)) => {
+            let by = 10f64.powi(i32::from(*scale));
+            let units = (n * by).round();
+            if units.abs() >= EXACT {
+                return IndexKey::Compare;
+            }
+            let same = units / by == *n;
+            return key(same.then_some(Value::Decimal(units as i128, *scale)));
+        }
+        (Value::Text(_), ColumnType::Text)
+        | (Value::Bytes(_), ColumnType::Bytes)
+        | (Value::Json(_), ColumnType::Json)
+        | (Value::Bool(_), ColumnType::Bool)
+        | (Value::Date(_), ColumnType::Date)
+        | (Value::DateTime(_), ColumnType::DateTime)
+        | (Value::Time(_), ColumnType::Time) => return IndexKey::Key(value.clone()),
+        (Value::Date(day), ColumnType::DateTime) => {
+            return key(i64::from(*day).checked_mul(DAY).map(Value::DateTime))
+        }
+        (Value::DateTime(at), ColumnType::Date) => {
+            let day = i32::try_from(at.div_euclid(DAY)).ok();
+            return key(day.filter(|_| at.rem_euclid(DAY) == 0).map(Value::Date));
+        }
+        _ => return IndexKey::Compare,
     };
     // Exactly, or not at all: 1.5 is no INT.
     let at_scale = |to: u8| {
@@ -14283,16 +14348,44 @@ fn number_as_key(value: &Value, ty: &ColumnType) -> Option<Value> {
             (units % by == 0).then_some(units / by)
         }
     };
-    match ty {
-        ColumnType::Int => i64::try_from(at_scale(0)?).ok().map(Value::Int),
-        ColumnType::UInt => u64::try_from(at_scale(0)?).ok().map(Value::UInt),
+    key(match ty {
+        ColumnType::Int => at_scale(0)
+            .and_then(|n| i64::try_from(n).ok())
+            .map(Value::Int),
+        ColumnType::UInt => at_scale(0)
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Value::UInt),
         ColumnType::Decimal(_, to) => at_scale(*to).map(|units| Value::Decimal(units, *to)),
-        ColumnType::Float => value.as_mysql_f64().map(Value::Float),
-        _ => Some(value.clone()),
-    }
+        _ => value.as_mysql_f64().map(Value::Float),
+    })
 }
 
-/// Fetch partner rows where `col == value` via PK/point or secondary index.
+/// The key of each of `rows` for a lookup in a column of type `ty`, `None`
+/// for a row that joins none. `None` when some row has no key: the join then
+/// compares the rows.
+fn join_keys(
+    driving_key: &Expr,
+    schema: &Schema,
+    rows: &[Vec<Value>],
+    ty: &ColumnType,
+) -> Result<Option<Vec<Option<Value>>>> {
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        let value = predicate::eval_row(driving_key, schema, row)?;
+        keys.push(match value {
+            Value::Null => None,
+            value => match join_key(&value, ty) {
+                IndexKey::Key(key) => Some(key),
+                IndexKey::NoRow => None,
+                IndexKey::Compare => return Ok(None),
+            },
+        });
+    }
+    Ok(Some(keys))
+}
+
+/// Fetch partner rows where `col == value` via PK/point or secondary index;
+/// `value` is a key of the column (see [`join_key`]).
 async fn lookup_rows_by_eq(
     db: &Session,
     def: &TableDef,
@@ -14300,9 +14393,6 @@ async fn lookup_rows_by_eq(
     value: &Value,
 ) -> Result<Vec<Vec<Value>>> {
     let deser = |b: Vec<u8>| -> Result<Vec<Value>> { rowdec::decode_row(&b) };
-    let Some(value) = &number_as_key(value, &def.schema.columns[col].ty) else {
-        return Ok(Vec::new());
-    };
     if def.pk_cols == [col] {
         let key = data_key(
             &def.storage_name(),
@@ -15089,18 +15179,24 @@ async fn build_from(
             } else {
                 None
             };
+            let nlj = match nlj {
+                Some((driving_key, pcol, pdef, pcols)) => {
+                    let ty = &pdef.schema.columns[pcol].ty;
+                    join_keys(&driving_key, &driving_schema, &cur_rows, ty)?
+                        .map(|keys| (keys, pcol, pdef, pcols))
+                }
+                None => None,
+            };
 
-            if let Some((driving_key, pcol, pdef, pcols)) = nlj {
+            if let Some((keys, pcol, pdef, pcols)) = nlj {
                 let plen = pcols.len();
                 let mut out = Vec::new();
                 let mut check = db.cancel_check();
-                for l in &cur_rows {
+                for (l, key) in cur_rows.iter().zip(&keys) {
                     check.tick()?;
-                    let v = predicate::eval_row(&driving_key, &driving_schema, l)?;
-                    let matches = if v.is_null() {
-                        Vec::new()
-                    } else {
-                        lookup_rows_by_eq(db, &pdef, pcol, &v).await?
+                    let matches = match key {
+                        Some(key) => lookup_rows_by_eq(db, &pdef, pcol, key).await?,
+                        None => Vec::new(),
                     };
                     let mut matched = false;
                     for m in matches {
@@ -15820,9 +15916,26 @@ pub(crate) async fn guaranteed_indexed_join_access(
         (false, true) => (right_schema, left_schema, right_def.name.clone(), left_def),
         _ => return Ok(None),
     };
-    let Some((_, partner_col)) = equi_nlj(&on, &driver_schema, &partner_schema) else {
+    let Some((driving_key, partner_col)) = equi_nlj(&on, &driver_schema, &partner_schema) else {
         return Ok(None);
     };
+    // Whether another type's values have keys depends on the values.
+    let driver_column = match &driving_key {
+        Expr::Identifier(name) => {
+            predicate::resolve_index_parts(std::slice::from_ref(name), &driver_schema).ok()
+        }
+        Expr::CompoundIdentifier(parts) => {
+            predicate::resolve_index_parts(parts, &driver_schema).ok()
+        }
+        _ => None,
+    };
+    let same_type = driver_column.is_some_and(|at| {
+        std::mem::discriminant(&driver_schema.columns[at].ty)
+            == std::mem::discriminant(&partner_schema.columns[partner_col].ty)
+    });
+    if !same_type {
+        return Ok(None);
+    }
     if partner_def.pk_cols == [partner_col] {
         return Ok(Some(GuaranteedIndexedJoinAccess {
             driver_table,
@@ -15959,19 +16072,22 @@ async fn build_inner_join_reordered(
         // pushdowns, and the full WHERE is still evaluated after the join.
         if cur_rows.len() <= NLJ_MAX_DRIVING {
             if let Some((driving_key, partner_col)) = equi_nlj(&pred, &left_schema, &right_schema) {
-                if candidate.def.pk_cols == [partner_col]
-                    || index::index_on(&candidate.def, partner_col).is_some()
-                {
+                let indexed = candidate.def.pk_cols == [partner_col]
+                    || index::index_on(&candidate.def, partner_col).is_some();
+                let keys = if indexed {
+                    let ty = &candidate.def.schema.columns[partner_col].ty;
+                    join_keys(&driving_key, &left_schema, &cur_rows, ty)?
+                } else {
+                    None
+                };
+                if let Some(keys) = keys {
                     let mut out = Vec::new();
                     let mut check = db.cancel_check();
-                    for left in &cur_rows {
+                    for (left, key) in cur_rows.iter().zip(&keys) {
                         check.tick()?;
-                        let key = predicate::eval_row(&driving_key, &left_schema, left)?;
-                        if key.is_null() {
-                            continue;
-                        }
+                        let Some(key) = key else { continue };
                         let matches =
-                            lookup_rows_by_eq(db, &candidate.def, partner_col, &key).await?;
+                            lookup_rows_by_eq(db, &candidate.def, partner_col, key).await?;
                         for partner in apply_pushdown(matches, &candidate.cols, conjuncts)? {
                             let mut combined = Vec::with_capacity(left.len() + partner.len());
                             combined.extend_from_slice(left);

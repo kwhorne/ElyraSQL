@@ -6037,7 +6037,9 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
             collect_col_refs(expr, out) && collect_col_refs(pattern, out)
         }
         Function(f) => {
-            use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments, WindowType};
+            use sqlparser::ast::{
+                FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, WindowType,
+            };
             // What a window sorts by shows in its values.
             if let Some(WindowType::WindowSpec(spec)) = &f.over {
                 if !collect_window_refs(spec, out) {
@@ -6061,7 +6063,18 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
                         _ => return false,
                     }
                 }
-                true
+                // Nor does the order leave the values out: `GROUP_CONCAT(id
+                // ORDER BY secret)`.
+                list.clauses.iter().all(|clause| match clause {
+                    FunctionArgumentClause::OrderBy(order) => {
+                        order.iter().all(|o| collect_col_refs(&o.expr, out))
+                    }
+                    FunctionArgumentClause::Separator(_)
+                    | FunctionArgumentClause::IgnoreOrRespectNulls(_) => true,
+                    _ => false,
+                }) && f.filter.is_none()
+                    && f.within_group.is_empty()
+                    && matches!(f.parameters, FunctionArguments::None)
             } else {
                 false
             }
