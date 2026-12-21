@@ -802,6 +802,11 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         .last()
         .map(|i| i.value.to_ascii_lowercase())
         .unwrap_or_default();
+    // A window's value is not one row's: a path that meets the call here has
+    // not computed it, and must not answer as if the `OVER` were not there.
+    if f.over.is_some() {
+        return Err(crate::windowspec::misplaced(&name));
+    }
     let signature_arity = function_arg_exprs(f)?.len();
     if scalar_function_supported(&name) {
         validate_scalar_function_arity(&name, signature_arity)?;
@@ -4800,6 +4805,18 @@ fn interval_step(
         .map(|u| u.to_string())
         .unwrap_or_else(|| "DAY".into());
     crate::interval::single_step(&unit, &interval_amount(&iv.value, schema, row)?)
+}
+
+/// The step of an interval that names no column: a window frame's distance.
+pub(crate) fn constant_interval_step(
+    interval: &sqlparser::ast::Interval,
+) -> Result<Option<crate::interval::Step>> {
+    interval_step(interval, &Schema::new(Vec::new()), &[])
+}
+
+/// The date, datetime or time `base` moved by `step` (see [`apply_interval`]).
+pub(crate) fn moved(base: Value, step: crate::interval::Step) -> Result<Value> {
+    apply_interval(base, step)
 }
 
 /// The amount `expr` of a single-unit interval, of `ADDDATE(d, n)` or of

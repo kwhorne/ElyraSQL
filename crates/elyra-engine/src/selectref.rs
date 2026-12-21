@@ -72,6 +72,7 @@ use sqlparser::ast::{
     UnaryOperator, Value as SqlValue, Visit, VisitMut, Visitor, VisitorMut, WindowSpec, WindowType,
 };
 
+use crate::windowspec;
 use elyra_core::{Error, Result};
 
 /// The FROMs of SELECTs, by [`from_key`], or `None` for one whose columns
@@ -319,25 +320,74 @@ fn strip_parentheses(expr: &mut Expr) {
 pub(crate) fn resolve(stmt: &mut Statement, sources: &Sources) -> Result<()> {
     // A bulk `INSERT ... VALUES` is not walked row by row for a select list
     // it does not have.
-    if let Statement::Insert(insert) = stmt {
-        if insert
-            .source
-            .as_ref()
-            .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_)))
-        {
-            return Ok(());
-        }
+    if is_values_insert(stmt) {
+        return Ok(());
     }
     let mut resolver = Resolver {
         sources,
         error: None,
         subqueries: 0,
         frames: Vec::new(),
+        windows: false,
     };
     let _ = VisitMut::visit(stmt, &mut resolver);
     match resolver.error {
         Some(error) => Err(error),
+        None if resolver.windows => refuse_windows(stmt),
         None => Ok(()),
+    }
+}
+
+/// Whether `stmt` is an `INSERT ... VALUES`, which can be of any size.
+pub(crate) fn is_values_insert(stmt: &Statement) -> bool {
+    matches!(stmt, Statement::Insert(insert) if insert
+        .source
+        .as_ref()
+        .is_some_and(|source| matches!(source.body.as_ref(), SetExpr::Values(_))))
+}
+
+/// The clauses of a statement that is no query take no window function
+/// (MySQL 3593): the values and conditions of an `UPDATE` or `DELETE`, a
+/// table's defaults, generated columns and checks. A query in it has its own.
+fn refuse_windows(stmt: &Statement) -> Result<()> {
+    struct Outside {
+        queries: usize,
+    }
+    impl Visitor for Outside {
+        type Break = Error;
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<Error> {
+            self.queries += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<Error> {
+            self.queries -= 1;
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Error> {
+            match expr {
+                Expr::Function(f) if self.queries == 0 && f.over.is_some() => {
+                    ControlFlow::Break(windowspec::misplaced(&windowspec::function_name(f)))
+                }
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    if !matches!(
+        stmt,
+        Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+            | Statement::CreateTable(_)
+            | Statement::AlterTable { .. }
+    ) {
+        return Ok(());
+    }
+    match Visit::visit(stmt, &mut Outside { queries: 0 }) {
+        ControlFlow::Break(error) => Err(error),
+        ControlFlow::Continue(()) => Ok(()),
     }
 }
 
@@ -354,6 +404,8 @@ struct Resolver<'a> {
     /// with the subquery depth it is at: a query sees those at a smaller
     /// depth (a derived table does not see the query whose FROM it is in).
     frames: Vec<(usize, FromColumns<'a>)>,
+    /// Whether the statement has a window function so far.
+    windows: bool,
 }
 
 impl VisitorMut for Resolver<'_> {
@@ -382,8 +434,14 @@ impl VisitorMut for Resolver<'_> {
         ControlFlow::Continue(())
     }
 
-    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
         self.frames.pop();
+        // After the query's expressions, which say whether it has any: a
+        // statement without a window is not walked again.
+        if let Err(error) = check_windows(query, self.windows) {
+            self.error = Some(error);
+            return ControlFlow::Break(());
+        }
         ControlFlow::Continue(())
     }
 
@@ -391,6 +449,7 @@ impl VisitorMut for Resolver<'_> {
         if is_subquery(expr) {
             self.subqueries += 1;
         }
+        self.windows |= windowspec::is_window(expr);
         if let Expr::Function(Function {
             over: Some(WindowType::WindowSpec(spec)),
             ..
@@ -947,6 +1006,44 @@ fn check_window(spec: &WindowSpec, name: &str) -> Result<()> {
         .any(|expr| position_literal(expr).is_some());
     if positional {
         return Err(Error::WindowPosition(name.to_string()));
+    }
+    Ok(())
+}
+
+/// The windows of `query`'s SELECTs, when the statement has a window function
+/// (`any`) or a `WINDOW` clause (see [`windowspec::check_select`]).
+fn check_windows(query: &Query, any: bool) -> Result<()> {
+    let order_by = query
+        .order_by
+        .as_ref()
+        .map_or(&[][..], |order_by| &order_by.exprs[..]);
+    if let SetExpr::Select(select) = query.body.as_ref() {
+        if any || !select.named_window.is_empty() {
+            return windowspec::check_select(select, order_by);
+        }
+        return Ok(());
+    }
+    let mut checked = Ok(());
+    for_each_select(&query.body, &mut |select| {
+        if checked.is_ok() && (any || !select.named_window.is_empty()) {
+            checked = windowspec::check_select(select, &[]);
+        }
+    });
+    checked?;
+    if any && matches!(query.body.as_ref(), SetExpr::SetOperation { .. }) {
+        if let Some(at) = order_by
+            .iter()
+            .position(|order| windowspec::has_window(&order.expr))
+        {
+            return Err(Error::Raised(
+                3028,
+                format!(
+                    "Expression #{} of ORDER BY contains aggregate function and applies to a \
+                     UNION, EXCEPT or INTERSECT",
+                    at + 1
+                ),
+            ));
+        }
     }
     Ok(())
 }

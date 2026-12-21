@@ -973,9 +973,12 @@ fn derived_has_column(relation: &TableFactor, name: &str) -> bool {
 /// aggregate, or an aggregate of it inside one of its subqueries) with
 /// window functions, with a subquery that reads the group, or with a name
 /// `GROUP BY` or `HAVING` reads otherwise than the grouped paths do; or a
-/// query with window functions and a subquery that reads its rows. MySQL
-/// computes the windows, the subqueries, `HAVING` and `ORDER BY` over the
-/// groups -- one row a group, after `HAVING` and `WITH ROLLUP`.
+/// query with window functions over anything but one stored table's rows (a
+/// join, a derived table, a view, a CTE, no FROM), or with a subquery or a
+/// `HAVING`. MySQL computes the windows, the subqueries, `HAVING` and `ORDER
+/// BY` over the groups -- one row a group, after `HAVING` and `WITH ROLLUP`
+/// -- or over the rows when there are none, which are read here as groups
+/// are: by a query of the columns the rest needs.
 ///
 /// `None` for any other query, which the other paths take.
 pub(super) async fn over_groups(
@@ -1132,6 +1135,17 @@ pub(super) async fn over_groups(
     if !windowed && !subqueries && !named {
         return Ok(None);
     }
+    // One stored table's rows, which `window_select` reads itself.
+    let stored_table = matches!(select.from.as_slice(), [table]
+        if table.joins.is_empty()
+            && matches!(table.relation, TableFactor::Table { .. })
+            && local_relation(db, &table.relation).is_none()
+            && information_schema_view(&table.relation).is_none());
+    let windows_over_rows = windowed
+        && (!stored_table
+            || subqueries
+            || select.having.is_some()
+            || select.selection.as_ref().is_some_and(expr_has_subquery));
     let aggregated = exprs
         .iter()
         .take(items.len() + usize::from(select.having.is_some()))
@@ -1146,7 +1160,7 @@ pub(super) async fn over_groups(
     if group_by.is_empty()
         && !aggregated
         && !maybe_outer_aggregate
-        && !(windowed && subqueries)
+        && !windows_over_rows
         && !order_subquery
     {
         return Ok(None);
@@ -1168,16 +1182,8 @@ pub(super) async fn over_groups(
             Err(_) => source = None,
         }
     }
-    let mut select = resolve_named_windows(select)?;
-    if !select.named_window.is_empty() {
-        let mut defs: WindowDefs = HashMap::new();
-        for window in &select.named_window {
-            defs.insert(window.0.value.to_ascii_lowercase(), window.1.clone());
-        }
-        for o in &mut order {
-            resolve_over_in_expr(&mut o.expr, &defs)?;
-        }
-    }
+    let mut select =
+        crate::windowspec::inline_named_windows(select, order.iter_mut().map(|o| &mut o.expr))?;
     let star = select.projection.iter().any(|item| {
         matches!(
             item,
@@ -1188,7 +1194,7 @@ pub(super) async fn over_groups(
         let Some(source) = &source else {
             if windowed {
                 return Err(Error::Unsupported(
-                    "a * in a grouped query with window functions over this FROM".into(),
+                    "a * in a query with window functions over this FROM".into(),
                 ));
             }
             return Ok(None);
@@ -1357,9 +1363,9 @@ pub(super) async fn over_groups(
     let taken = if grouped {
         windowed || correlated || alias_took_name || having_took_column || having_hidden_column
     } else if windowed {
-        // Without grouping: windows with a subquery, which the window path
-        // does not read inside a window or for each row.
-        !(select_nodes.is_empty() && other_nodes.is_empty())
+        // Without grouping: what the window path over a stored table does
+        // not read.
+        windows_over_rows
     } else {
         // An `ORDER BY` subquery that reads the row, where nothing else
         // does: the paths that run a subquery for each row are for those of
@@ -1400,6 +1406,13 @@ pub(super) async fn over_groups(
         hidden.len() - 1
     });
 
+    // `SELECT ROW_NUMBER() OVER () FROM t, u` reads no column, only rows.
+    if hidden.is_empty() {
+        hidden.push(Expr::Value(sqlparser::ast::Value::Number(
+            "1".into(),
+            false,
+        )));
+    }
     inner_select.projection = hidden
         .iter()
         .enumerate()
@@ -1480,7 +1493,19 @@ pub(super) async fn over_groups(
         rows = kept;
     }
     // The groups' columns say their table as a grouped query's do.
-    window_rows(&outer, rows, &schema, None, &order_exprs, offset, limit).map(Some)
+    cpu_bound(|| {
+        windows::window_rows(
+            &db.cancel_token(),
+            &outer,
+            rows,
+            &schema,
+            None,
+            &order_exprs,
+            offset,
+            limit,
+        )
+    })
+    .map(Some)
 }
 
 /// `COUNT(*)`.

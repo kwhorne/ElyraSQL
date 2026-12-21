@@ -309,6 +309,11 @@ impl AggPlan {
         Ok(())
     }
 
+    /// The columns the plan gives, whatever the rows are.
+    pub fn out_schema(&self) -> &Schema {
+        &self.out_schema
+    }
+
     /// Finalise an aggregator into output rows in projection order.
     pub fn finalize(&self, agg: GroupAggregator) -> Result<(Schema, Vec<Vec<Value>>)> {
         if agg.json_null_key() {
@@ -361,9 +366,15 @@ impl AggPlan {
     }
 }
 
-/// Recognise an aggregate function call.
+/// Recognise an aggregate function call. One with `OVER` is a window
+/// function, which is computed for each row (`exec::windows`) and never here:
+/// taken for the aggregate, `COUNT(*) OVER ()` over a derived table collapsed
+/// the rows to one.
 fn agg_of(expr: &Expr) -> Option<(AggFunc, &sqlparser::ast::Function)> {
     let Expr::Function(f) = expr else { return None };
+    if f.over.is_some() {
+        return None;
+    }
     let name = f.name.0.last()?.value.to_ascii_lowercase();
     let func = match name.as_str() {
         "count" => AggFunc::Count,
@@ -970,12 +981,7 @@ fn register_agg(
     validate_function_arity(&name, arity)?;
     let (arg_expr, distinct) = agg_arg(f);
     let reread;
-    // A window's reads the text MySQL wrote to its temporary table.
-    let windowed = f.over.is_some();
-    let arg_expr = match arg_expr
-        .filter(|_| !windowed)
-        .and_then(|e| interval_number(func, distinct, e, schema))
-    {
+    let arg_expr = match arg_expr.and_then(|e| interval_number(func, distinct, e, schema)) {
         Some(number) => {
             reread = number;
             Some(&reread)
