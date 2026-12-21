@@ -12,7 +12,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   body: a syntax error (1064), a `SET` of a name that is neither declared nor
   a system variable (1193), an undefined condition (1319), and in a trigger
   `NEW` or `OLD` where the event has no such row or the table no such column
-  (1363, 1362, 1054). What is stored already still runs as it did. A
+  (1363, 1362, 1054), and a statement that ends the transaction (1422) or
+  returns rows (1415). What is stored already still runs as it did. A
   statement MySQL has and ElyraSQL does not is no error at `CREATE`; it
   fails when it runs, as before.
 - **A `SET` of a system variable in a procedure takes effect** on the

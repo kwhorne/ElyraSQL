@@ -73,7 +73,8 @@ Since 1.13.38, measured against MySQL 8.4.3:
 - **Checked at `CREATE`**, as in MySQL: a body's syntax (1064 near the text
   MySQL names), a `SET` of a name that is neither declared nor a system
   variable (1193), and in a trigger `NEW` and `OLD` where there is no such
-  row or column (1363, 1362, 1054) and a statement that returns rows (1415).
+  row or column (1363, 1362, 1054), and a statement that returns rows
+  (1415), ends the transaction (1422, 1445) or is prepared (1336).
   A statement of MySQL's that ElyraSQL does not know is taken, so that a dump
   loads, and fails when it runs. A `SET` of a plugin's variable (as
   `rpl_semi_sync_source_enabled`) is taken whether or not MySQL has the

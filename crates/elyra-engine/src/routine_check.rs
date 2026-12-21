@@ -366,6 +366,15 @@ impl Checker {
         match target {
             SetTarget::User(_) => Ok(()),
             SetTarget::Name(name) if self.variable_declared(name) => Ok(()),
+            SetTarget::Name(name) | SetTarget::System(name)
+                if self.trigger.is_some()
+                    && system_name(name).eq_ignore_ascii_case("autocommit") =>
+            {
+                Err(sp_error(
+                    1445,
+                    "Not allowed to set autocommit from a stored function or trigger".into(),
+                ))
+            }
             SetTarget::Name(name) => system(name),
             SetTarget::System(written) => system(system_name(written)),
             SetTarget::New(column) => match self.trigger {
@@ -388,6 +397,9 @@ impl Checker {
     fn sql(&mut self, sql: &str) -> Result<()> {
         self.statement_starts();
         restricted_statement(sql)?;
+        if self.trigger.is_some() {
+            restricted_in_trigger(sql)?;
+        }
         let into = crate::split_select_into(sql);
         if self.trigger.is_some() && into.is_none() && returns_rows(sql) {
             return Err(sp_error(
@@ -434,7 +446,7 @@ fn returns_rows(sql: &str) -> bool {
         .next()
         .unwrap_or_default();
     [
-        "select", "show", "table", "values", "explain", "describe", "desc",
+        "select", "show", "table", "values", "explain", "describe", "desc", "analyze", "optimize",
     ]
     .iter()
     .any(|kw| word.eq_ignore_ascii_case(kw))
@@ -459,6 +471,42 @@ pub(crate) fn check_condition_value(cond: &Cond) -> Result<()> {
         Cond::Code(0) => Err(Error::WrongValue("Incorrect CONDITION value: '0'".into())),
         _ => Ok(()),
     }
+}
+
+/// The statements MySQL refuses in a trigger besides: what ends the
+/// transaction, on which undoing the statement depends (1422), `FLUSH` and
+/// prepared statements (1336).
+fn restricted_in_trigger(sql: &str) -> Result<()> {
+    let words = crate::sqllex::leading_words(sql, 3);
+    let word = |i: usize| {
+        words
+            .get(i)
+            .map(|w| w.to_ascii_lowercase())
+            .unwrap_or_default()
+    };
+    let not_allowed = |what: &str| {
+        Err(sp_error(
+            1336,
+            format!("{what} is not allowed in stored function or trigger"),
+        ))
+    };
+    let (first, second) = (word(0), word(1));
+    let commits = match first.as_str() {
+        "commit" | "alter" | "truncate" | "rename" | "grant" | "revoke" => true,
+        "rollback" => second != "to" && word(2) != "to",
+        "start" => second == "transaction",
+        "create" | "drop" => second != "temporary",
+        "flush" => return not_allowed("FLUSH"),
+        "prepare" | "execute" | "deallocate" => return not_allowed("Dynamic SQL"),
+        _ => false,
+    };
+    if commits {
+        return Err(sp_error(
+            1422,
+            "Explicit or implicit commit is not allowed in stored function or trigger.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// The statements MySQL refuses in a stored procedure, with its codes:
