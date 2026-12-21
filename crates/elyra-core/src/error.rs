@@ -246,9 +246,30 @@ pub enum Error {
 
     /// `SET ROLE` or `SET DEFAULT ROLE` naming a role the account was not
     /// granted (or no role at all). MySQL 3530 (`ER_ROLE_NOT_GRANTED`), its
-    /// text: `(role, role's host, account)`.
-    #[error("`{0}`@`{1}` is not granted to `{2}`@`%`")]
+    /// text: `(role, role's host, account)`, the account quoted as MySQL
+    /// shows it, `` `u`@`localhost` ``.
+    #[error("`{0}`@`{1}` is not granted to {2}")]
     RoleNotGranted(String, String, String),
+
+    /// `GRANT ... TO` an account that does not exist. MySQL 1410
+    /// (`ER_CANT_CREATE_USER_WITH_GRANT`), with its text.
+    #[error("You are not allowed to create a user with GRANT")]
+    GrantCreatesUser,
+
+    /// `IDENTIFIED WITH mysql_native_password AS 'hash'` whose hash is not
+    /// `*` and 40 hex digits. MySQL 1827 (`ER_PASSWORD_FORMAT`), its text.
+    #[error("The password hash doesn't have the expected format.")]
+    PasswordHashFormat,
+
+    /// A view whose definer matches no account. MySQL 1449
+    /// (`ER_NO_SUCH_USER`), its text: `(name, host)`.
+    #[error("The user specified as a definer ('{0}'@'{1}') does not exist")]
+    NoSuchDefiner(String, String),
+
+    /// `SET PASSWORD FOR` an account that does not exist. MySQL 1133
+    /// (`ER_PASSWORD_NO_MATCH`), with its text.
+    #[error("Can't find any matching row in the user table")]
+    NoMatchingUser,
 
     /// A role or account that does not exist, as `GRANT r TO u`, `REVOKE r
     /// FROM u` and `SET DEFAULT ROLE ALL TO u` name it. MySQL 3523
@@ -628,6 +649,10 @@ impl Error {
             Error::RoleNotGranted(..) => 3530, // ER_ROLE_NOT_GRANTED
             Error::UnknownAuthId(..) => 3523, // ER_UNKNOWN_AUTHID
             Error::NoSuchGrant(..) => 1141, // ER_NONEXISTING_GRANT
+            Error::GrantCreatesUser => 1410, // ER_CANT_CREATE_USER_WITH_GRANT
+            Error::NoMatchingUser => 1133, // ER_PASSWORD_NO_MATCH
+            Error::PasswordHashFormat => 1827, // ER_PASSWORD_FORMAT
+            Error::NoSuchDefiner(..) => 1449, // ER_NO_SUCH_USER
             Error::TableAccessDenied(..) => 1142, // ER_TABLEACCESS_DENIED_ERROR
             Error::ColumnAccessDenied(..) => 1143, // ER_COLUMNACCESS_DENIED_ERROR
             Error::DbAccessDenied(..) => 1044, // ER_DBACCESS_DENIED_ERROR
@@ -705,6 +730,9 @@ impl Error {
             | Error::TableAccessDenied(..)
             | Error::ColumnAccessDenied(..)
             | Error::DbAccessDenied(..)
+            | Error::NoSuchGrant(..)
+            | Error::GrantCreatesUser
+            | Error::NoMatchingUser
             | Error::EmptyQuery
             | Error::JsonKey(_)
             | Error::MultiplePrimaryKey

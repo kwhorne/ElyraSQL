@@ -4396,22 +4396,26 @@ async fn information_schema(
                     break;
                 }
                 for (k, v) in &batch {
-                    let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
+                    let id = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
+                    let name = elyra_core::users::id_name(&id).to_string();
                     let tier = elyra_core::users::decode_user(v)
                         .map(|u| u.privilege)
                         .unwrap_or(elyra_core::Privilege::Read);
                     let y = |on: bool| Value::Text(if on { "Y" } else { "N" }.into());
                     let write = tier >= elyra_core::Privilege::Write;
                     let admin = tier >= elyra_core::Privilege::Admin;
-                    // A role has its own host and, as in MySQL, is a locked
-                    // account; a user is host-independent: `%`.
-                    let role_host = db
-                        .get(elyra_core::users::role_flag_key(&name))
+                    // Each account with its host; a role is, as in MySQL, a
+                    // locked account, and so is one with `ACCOUNT LOCK`.
+                    let locked = db
+                        .get(elyra_core::users::role_flag_key(&id))
                         .await?
-                        .map(|v| elyra_core::users::decode_role_host(&v));
-                    let locked = role_host.is_some();
+                        .is_some()
+                        || db
+                            .get(elyra_core::users::account_lock_key(&id))
+                            .await?
+                            .is_some();
                     rows.push(vec![
-                        Value::Text(role_host.unwrap_or_else(|| "%".into())),
+                        Value::Text(crate::users::stored_host(db, &id).await?),
                         Value::Text(name),
                         y(true),
                         y(write),
@@ -4465,10 +4469,12 @@ async fn information_schema(
                     {
                         continue;
                     }
-                    let user_host = db
-                        .get(elyra_core::users::role_flag_key(user))
-                        .await?
-                        .map_or_else(|| "%".into(), |v| elyra_core::users::decode_role_host(&v));
+                    let user_host = crate::users::stored_host(db, user).await?;
+                    // Shown by name: `user` and `role` are ids.
+                    let (user, role) = (
+                        elyra_core::users::id_name(user),
+                        elyra_core::users::id_name(role),
+                    );
                     rows.push(if edges {
                         vec![
                             Value::Text(role_host),
@@ -4491,6 +4497,15 @@ async fn information_schema(
                     break;
                 }
             }
+            // In the order of MySQL's primary key, its columns in order.
+            rows.sort_by(|a, b| {
+                let text = |row: &[Value]| -> Vec<String> {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_default())
+                        .collect()
+                };
+                text(a).cmp(&text(b))
+            });
             Ok((schema, rows))
         }
         "engines" => {
@@ -25394,9 +25409,7 @@ pub async fn create_view(
     // Who the view runs as: the `DEFINER` clause, or whoever creates it.
     let clauses = db.take_view_clauses().unwrap_or_default();
     let security = crate::definer::ViewSecurity {
-        definer: clauses
-            .definer
-            .unwrap_or_else(|| format!("{}@%", db.identity().user)),
+        definer: clauses.definer.unwrap_or_else(|| db.identity().account()),
         invoker: clauses.invoker,
     };
     db.commit_write(

@@ -6,8 +6,187 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- Accounts are `'name'@'host'`, as in MySQL. Every existing account reads
+  as `'name'@'%'`, with no file conversion, and logs in from any host as
+  before; a role created by 1.13.35 keeps its host. An account created at
+  another host (`CREATE USER 'u'@'localhost'`) is a separate account, and a
+  login uses the most specific account whose host matches the client.
+  Statements that named a user with a host other than `%`
+  (`GRANT ... TO 'u'@'localhost'`, `DROP USER 'u'@'localhost'`) used to
+  reach `'u'@'%'`; they now name `'u'@'localhost'`, which must exist
+  (1410, 1396, 1141, 1133 otherwise, as in MySQL).
+- A loopback client is `localhost`, as MySQL resolves it: `USER()` and the
+  1142/1143 errors say `u@localhost` where they said `u@127.0.0.1`. A
+  client that reaches the server through a proxy or tunnel on the same
+  machine connects from the loopback, so it matches `'u'@'localhost'`
+  accounts whatever its real address.
+- A view runs as the account its `DEFINER` matches, as in MySQL: the
+  account of that name a login from the definer's host would use, so
+  `` DEFINER=`app`@`localhost` `` (as mysqldump writes it) runs as
+  `'app'@'localhost'`, or as `'app'@'%'` when there is none. **A view whose
+  definer matches no account -- dropped, or never created -- is refused**:
+  1449 for an administrator, 1045 for anyone else, as in MySQL. It used to
+  read everything. A view whose definer is an account configured at
+  startup (`--user`, `--auth`) reads everything, as before, and so, on a
+  server started with no account configured, does one whose definer is
+  `root` when no stored account matches it (ElyraSQL's own administrator,
+  which procedures and triggers run as). On a server with `--user` or
+  `--auth`, `root` is a name like any other: **a view with `DEFINER=root`
+  and no stored `root` account to match is refused** there -- recreate it
+  with a definer that exists. Recreate a view whose definer you dropped,
+  with `DEFINER` naming an account that exists.
+- **The open sessions of a dropped account hold nothing** from their next
+  statement: they read and write no table -- also once an account of the
+  same name and host is created again, which is another account (each
+  account records an instance when it is created; a session is bound to
+  the one it logged in to). MySQL keeps a dropped account's global
+  privileges in its open sessions until they end, and gives them the
+  privileges of an account created again under the name; ElyraSQL does
+  neither. Sessions of accounts configured at startup, and of the
+  administrator of a server that had no accounts when they logged in,
+  keep their tier, as before.
+- `CREATE USER` and `CREATE ROLE` refuse the name of an account
+  configured at startup (`--user`, `--auth`), at any host (1235): every
+  login by that name uses the startup account, so a stored user would
+  never log in, its grants and lock would be the startup account's, and a
+  role's grants would reach it (`CREATE ROLE boot; GRANT ALL ON *.* TO
+  boot` gave a read-only startup account `boot` every privilege). The
+  server logs a warning at start for a stored user or role that already
+  shares such a name; drop it, or configure the startup account under
+  another name.
+- With the password policy on (the default), `IDENTIFIED WITH
+  mysql_native_password AS ''` -- no password -- is refused as
+  `IDENTIFIED BY ''` is, and so is the hash of the empty password. The hash
+  of a weak but non-empty password cannot be checked, and is accepted.
+- `CREATE USER`, `ALTER USER` and `SET PASSWORD` refuse the clauses
+  ElyraSQL does not carry out (1235) where they used to be accepted and
+  ignored, or worse: `PASSWORD EXPIRE`, `REQUIRE SSL`, resource limits,
+  `FAILED_LOGIN_ATTEMPTS`, `COMMENT`, `DEFAULT ROLE`, `IDENTIFIED BY RANDOM
+  PASSWORD`, `TO RANDOM`, plugins other than `mysql_native_password` and
+  `caching_sha2_password`. MySQL 5.7's `IDENTIFIED BY PASSWORD '*hash'`
+  and `= PASSWORD('pw')`, and `IDENTIFIED BY` with no password, are syntax
+  errors (1064), as in MySQL 8.4. A script that used them needs editing.
+  The defaults `SHOW CREATE USER` writes (`REQUIRE NONE PASSWORD EXPIRE
+  DEFAULT ACCOUNT UNLOCK ...`) are accepted.
+- `CREATE USER` and `CREATE ROLE` refuse a name with `::` in it or ending
+  in `:` (1235). An account an earlier version created with such a name
+  keeps working, and the server logs a warning for it at start: its grants
+  are stored under keys another account can read as its own. Drop it and
+  create it under another name.
+- `--user ''` and `--auth ':password'` are refused at start.
+- **Downgrading below this version is unsupported, and unsafe**, once an
+  account at a host other than `%`, a locked account, or a view whose
+  definer names such an account exists. An older version opens the file,
+  but it ignores account locks, and it reads a view whose definer is
+  `'rep'@'localhost'` as having no stored account -- so that view reads
+  every table. Accounts at `%` and their views are stored as before, with
+  one more key per account (its instance), which an older version ignores
+  and leaves behind when it drops the account. To downgrade, first drop the accounts at other hosts and the
+  views they define, and unlock the locked accounts.
+
+### Added
+
+- **Accounts with hosts.** `CREATE USER`, `DROP USER`, `ALTER USER`,
+  `SET PASSWORD`, `GRANT`, `REVOKE`, `SHOW GRANTS`, `CREATE ROLE`,
+  `DROP ROLE`, `SET ROLE`, `SET DEFAULT ROLE`, `CURRENT_USER()`,
+  `mysql.user`, `mysql.role_edges`, `mysql.default_roles`, view definers
+  and the privilege errors name an account by name and host. `'u'@'%'` and
+  `'u'@'localhost'` are two accounts with their own passwords, privileges
+  and roles, and so are two roles of one name. A host is lower-cased, and a
+  missing host is `%`. A login picks the account as MySQL 8.4 does: of the
+  accounts with the user's name, the one with the most specific host that
+  matches the client -- an IPv4 address, then a netmask
+  (`10.0.0.0/255.0.0.0`, `10.0.0.0/8`), then a name, then patterns by how
+  late their first `%` or `_` comes, `%`, and the empty host -- and only its
+  password. The client is `localhost` when it connects over the loopback,
+  and otherwise its address (ElyraSQL resolves no names). `CURRENT_USER()`
+  is `u@localhost` for that account; 1044, 1045 and 3530 name the account,
+  1142 and 1143 the client, as in MySQL. A refused login is
+  `Access denied for user 'u'@'localhost' (using password: YES)`.
+- **`ACCOUNT LOCK` and `ACCOUNT UNLOCK`** on `CREATE USER` and `ALTER
+  USER`. A locked account's login is refused after its password is checked,
+  as in MySQL: the right password is 3118 (`Access denied for user
+  'u'@'localhost'. Account is locked.`), a wrong one 1045.
+  `mysql.user.account_locked` shows it. A role is a locked account: logging
+  in as one is 3118 too, where it was 1045.
+- `IDENTIFIED WITH mysql_native_password AS '*...'`, as mysqldump writes an
+  account, keeps its password: ElyraSQL stores the same digest. A hash of
+  another form is MySQL's 1827. `IDENTIFIED WITH caching_sha2_password BY
+  'pw'` sets the password.
+- `ALTER USER a IDENTIFIED BY ..., b IDENTIFIED BY ...` changes every
+  account named, or none (1396). `ALTER USER IF EXISTS` (note 3162 for an
+  account that does not exist).
+
 ### Fixed
 
+- **Security: the open session of a dropped account read every table**
+  (since 1.12.0, through 1.13.36). An account dropped while connected kept
+  its session, and the session now found no stored record: a missing record
+  was taken for the `Read` tier with its global `SELECT`, so an account
+  with no grants read every table once dropped. One with a global write
+  privilege (`GRANT INSERT ON *.*`) kept its tier, and the per-privilege
+  check skipped it as an account configured at startup: it updated and
+  deleted rows in every table. Such a session now holds nothing (see
+  Upgrading), and a missing record grants nothing anywhere a privilege is
+  derived from one. Nor does an account created again under the same name
+  and host give an old session back what it had, or its own grants.
+- **Security: a `caching_sha2_password` login could get a session with no
+  account, which reads everything** (since 0.9.9, with
+  `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`). A login with no password
+  to an account that had none was let in if the password check failed but
+  an earlier look had found the account needed no password: given a
+  password, or dropped, in between, the login answered OK without setting
+  an account, and the session read every table (`CURRENT_USER()` was
+  `root@%`). `COM_CHANGE_USER` took the same path. Only a password check
+  that succeeds lets a client in now, and a session is never built without
+  the account its login set: the server refuses it (1045) whatever the
+  protocol layer concluded.
+- **Security: a view whose definer was dropped read every table** (since
+  1.12.7). Its definer was no stored account, which was taken for an
+  account configured at startup. It is 1449 or 1045 now, as in MySQL --
+  `DEFINER=root` included, on a server with `--user` or `--auth`.
+- **Security: account names with `::` shared their grants** (since 0.5.0).
+  `CREATE USER 'k::b'` and a grant to it on `secret` let `'k'` read a table
+  named `b::secret`, and `DROP USER 'k'` deleted `'k::b'`'s grants. Such
+  names are refused now (see Upgrading).
+- **Security: an empty user name logged in as the server itself.** With an
+  anonymous account stored (`CREATE USER ''`, accepted until now), a client
+  that sent an empty user name and that account's password was let in, and
+  its session ran with no account: it read every table, whatever its
+  grants. ElyraSQL no longer creates anonymous accounts and never logs in
+  as one: when the account MySQL would pick is anonymous, the login is
+  refused (1045) rather than tried as a less specific account. `--user ''`
+  and `--auth ':pw'` configured such an administrator at startup; they are
+  refused.
+- **Account clauses that did something else.** `ACCOUNT LOCK` and
+  `PASSWORD EXPIRE` were ignored, so the account still logged in;
+  `IDENTIFIED BY RANDOM PASSWORD` set the password `RANDOM`, `IDENTIFIED BY
+  PASSWORD '*hash'` the password `PASSWORD`, `IDENTIFIED WITH
+  mysql_native_password AS '*hash'` and `SET PASSWORD ... TO RANDOM` the
+  empty password, `= PASSWORD(CONCAT('a','b'))` the password `a`, and
+  `ALTER USER u IDENTIFIED BY` (nothing after) or `ALTER USER u ACCOUNT
+  LOCK` the empty password; `ALTER USER a ..., b ...` changed only `a`.
+  Each is carried out or refused now (see Added and Upgrading).
+- `GRANT ... TO` an account that does not exist is 1410, `REVOKE ... FROM`
+  one 1141, `ALTER USER` 1396 and `SET PASSWORD FOR` 1133, with MySQL's
+  text; they were 1105. 1141 has MySQL's SQLSTATE, 42000.
+- `ONLY_FULL_GROUP_BY` checks a prepared statement when it is prepared, as
+  MySQL 8.4 does: `PREPARE s FROM 'SELECT a, b FROM t GROUP BY a'` and a
+  binary-protocol `COM_STMT_PREPARE` of the same text fail at once with
+  1055 (1140, 3065) and MySQL's text, where the statement used to be
+  prepared and refused only at `EXECUTE`. A `?` is no constant there, as in
+  MySQL: `WHERE b = ?` determines no `b`, and `GROUP BY ?` groups by no
+  column. A statement keeps the sql_mode it was prepared under: prepared
+  without the mode it runs after `SET sql_mode` turns it on (it was refused),
+  and it is checked again, under the mode of that `EXECUTE`, only when a
+  table or view it reads was changed (`ALTER TABLE`, `CREATE INDEX`, `CREATE
+  OR REPLACE VIEW`, a table dropped and a view created in its place, a
+  temporary table that hid it dropped), when MySQL prepares it again. A `PREPARE` in a stored
+  routine is checked under the routine's mode, and a handler for 1055 catches
+  it. An account that may not read the table still gets its privilege error
+  at `EXECUTE`, and no column name at `PREPARE`.
 - `GROUP BY c`, where `c` is a select-list item's name and a column of two
   relations of a join (`SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ...
   GROUP BY c`), failed with 1105 (`ambiguous column`), or 1055 under
