@@ -7540,25 +7540,30 @@ fn configured_max_expr_depth() -> usize {
 ///
 /// - **Expression nesting** (`1+1+1...`, nested parens/functions, boolean
 ///   chains) is evaluated by [`crate::predicate::eval_row`], whose frame is
-///   huge -- measured at ~18 KiB in debug, ~720 B in release. This is the acute
-///   overflow: ~90 levels exhaust a 2 MiB debug stack, so this ceiling is the one
-///   derived from the current thread's remaining stack.
+///   huge -- measured at ~33 KiB a level in debug, ~4.4 KiB in release (in
+///   1.13.37; it was ~18 KiB and ~720 B when this guard was written). This is
+///   the acute overflow: ~50 levels exhaust a 2 MiB debug stack, so this
+///   ceiling is the one derived from the current thread's remaining stack.
 /// - **Total AST depth**, which also counts `UNION`/`INTERSECT`/`EXCEPT` chains,
 ///   is kept at the configured ceiling. Set-operation execution is iterative (it
 ///   does not recurse per branch), so a chain is shallow to evaluate; its
 ///   behaviour is unchanged, and large chains are exercised against a running
 ///   server, where a worker's stack is generous, rather than in-process.
 fn depth_limits() -> DepthLimits {
-    // Per recursion level of the evaluator, over the measured frame, with
-    // headroom. A debug build's frames are ~25x a release build's.
+    // Per recursion level of the evaluator, over the measured frame (33,440 B
+    // in debug, 4,464 B in release), with headroom. The frame grows as the
+    // evaluator does: these were 24 KiB and 2 KiB, which a release build's
+    // 4.4 KiB frame outgrew -- a depth the guard let through could abort a
+    // small stack, or a server with ELYRASQL_MAX_EXPR_DEPTH set high.
     const EXPR_FRAME: usize = if cfg!(debug_assertions) {
-        24 * 1024
+        40 * 1024
     } else {
-        2 * 1024
+        6 * 1024
     };
     // Overhead on the stack when the evaluator runs but not here at the guard
-    // (the async execution frames between the two), plus a safety margin.
-    const RESERVE: usize = 384 * 1024;
+    // (the async execution frames between the two: 385,280 B in debug,
+    // 37,856 B in release), plus a safety margin.
+    const RESERVE: usize = 448 * 1024;
     let configured = configured_max_expr_depth();
     let expr = match stacker::remaining_stack() {
         Some(remaining) => configured.min(remaining.saturating_sub(RESERVE) / EXPR_FRAME),
@@ -9997,6 +10002,31 @@ mod deep_statement_small_stack_tests {
         );
     }
 
+    /// Every depth the guard lets through runs, up to the first it refuses:
+    /// its per-level estimate covers the evaluator's real frame. The fixed
+    /// depths above skipped the band where a release build's frame, grown past
+    /// the estimate, overflowed a depth the guard allowed.
+    #[test]
+    fn every_depth_the_guard_allows_runs_on_a_small_stack() {
+        let (allowed, refused) = on_small_stack(1024, || {
+            block_on(async {
+                let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+                let session = engine.session();
+                let mut allowed = 0;
+                for depth in 1usize..=2000 {
+                    let sql = format!("SELECT 1{}", "+1".repeat(depth));
+                    if engine.execute(&sql, Privilege::Admin, &session).await.is_err() {
+                        return (allowed, Some(depth));
+                    }
+                    allowed = depth;
+                }
+                (allowed, None)
+            })
+        });
+        assert!(allowed >= 1, "depth 1 should run");
+        assert!(refused.is_some(), "a 1 MiB stack refuses some depth up to 2000");
+    }
+
     /// The refusal is the guard's clean error, not a panic, and names the cause.
     #[test]
     fn the_refusal_is_a_clean_error() {
@@ -10037,9 +10067,11 @@ mod deep_statement_small_stack_tests {
                     .execute(&union, Privilege::Admin, &session)
                     .await
                     .is_ok();
-                // A 200-deep arithmetic expression is far shallower in the AST
-                // but recurses the evaluator 200 frames deep -- refused here.
-                let expr = format!("SELECT 1{}", "+1".repeat(200));
+                // A 400-deep arithmetic expression is far shallower in the AST
+                // but recurses the evaluator 400 frames deep -- refused here,
+                // in a debug build and a release one (whose ~4.4 KiB frame
+                // runs 200 levels on 2 MiB).
+                let expr = format!("SELECT 1{}", "+1".repeat(400));
                 let expr_ok = engine
                     .execute(&expr, Privilege::Admin, &session)
                     .await
@@ -10048,7 +10080,7 @@ mod deep_statement_small_stack_tests {
             })
         });
         assert!(union_ok, "a 100-branch UNION should run on a 2 MiB stack");
-        assert!(!expr_ok, "a 200-deep expression should be refused there");
+        assert!(!expr_ok, "a 400-deep expression should be refused there");
     }
 
     /// The limit follows the stack: a deep expression refused on a small stack
