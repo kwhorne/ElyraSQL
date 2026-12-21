@@ -766,10 +766,63 @@ impl Runner<'_> {
         Ok(())
     }
 
+    /// The `CALL` `sql` with a user variable of its own in place of each local
+    /// variable that is an OUT or INOUT argument, and which stands for which:
+    /// a statement's locals are replaced by their values before it runs, and
+    /// the called procedure had nothing to write to -- the local stayed as it
+    /// was. `None` when it has none.
+    async fn out_arguments(
+        &self,
+        sql: &str,
+        frame: &Frame<'_>,
+    ) -> Result<Option<(String, Vec<(String, String)>)>> {
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let (Some(open), Some(close)) = (sql.find('('), sql.rfind(')')) else {
+            return Ok(None);
+        };
+        // What is wrong with the call is the call's to say.
+        let Ok((_, def)) = crate::load_called_procedure(sql.trim_start(), self.sess).await else {
+            return Ok(None);
+        };
+        let mut args = crate::sqllex::split_top_level(&sql[open + 1..close], ',');
+        let mut locals = Vec::new();
+        for (arg, (_, mode)) in args.iter_mut().zip(&def.params) {
+            if *mode == crate::proc::ParamMode::In {
+                continue;
+            }
+            let name = crate::user_var_name(arg);
+            let Some(value) = frame.env.get(&name.to_ascii_lowercase()) else {
+                continue;
+            };
+            let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let variable = format!("__elyra_out_{call}");
+            self.sess.set_user_var(&variable, value.clone());
+            *arg = format!("@{variable}");
+            locals.push((name, variable));
+        }
+        let text = format!("{}{}{}", &sql[..=open], args.join(","), &sql[close..]);
+        Ok((!locals.is_empty()).then_some((text, locals)))
+    }
+
     async fn sql(&self, sql: &str, frame: &mut Frame<'_>) -> Result<()> {
         let engine = self.engine()?;
-        let sql = frame.with_variables(sql)?;
+        let outs = match crate::sqllex::keyword_at(sql.trim_start(), 0, "call") {
+            true => self.out_arguments(sql, frame).await?,
+            false => None,
+        };
+        let (text, locals) = match &outs {
+            Some((text, locals)) => (text.as_str(), locals.as_slice()),
+            None => (sql, &[][..]),
+        };
+        let sql = frame.with_variables(text)?;
         let ran = Box::pin(engine.execute_as(&sql, self.privilege, self.user, self.sess)).await;
+        for (local, variable) in locals {
+            let value = self.sess.user_var(variable);
+            self.sess.remove_user_var(variable);
+            if ran.is_ok() {
+                self.assign(local, value, frame)?;
+            }
+        }
         let results = match ran {
             Ok(results) => results,
             Err(error) => {

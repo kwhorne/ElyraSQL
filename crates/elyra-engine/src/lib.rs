@@ -2405,17 +2405,7 @@ impl Engine {
         }
         if head.starts_with("call ") {
             let call = trimmed[4..].trim().trim_end_matches(';');
-            let procedure = mysql_named_object(trimmed, "call")?;
-            let name = routine_ident(sess, &procedure, "PROCEDURE")?;
-            let def: proc::ProcDef = match sess.get(catalog::proc_key(&name)).await? {
-                Some(b) => bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
-                None => {
-                    return Err(Error::RoutineMissing(
-                        "PROCEDURE",
-                        format!("{}.{name}", sess.database()),
-                    ))
-                }
-            };
+            let (name, def) = load_called_procedure(trimmed, sess).await?;
             // Bind arguments to parameters (IN evaluated; OUT/INOUT bound to a
             // @user variable to write back).
             let mut env: std::collections::HashMap<String, Value> =
@@ -6460,10 +6450,26 @@ fn routine_ident(
     }
 }
 
+/// The stored procedure the `CALL` `sql` names, and its name.
+async fn load_called_procedure(sql: &str, sess: &Session) -> Result<(String, proc::ProcDef)> {
+    let procedure = mysql_named_object(sql, "call")?;
+    let name = routine_ident(sess, &procedure, "PROCEDURE")?;
+    match sess.get(catalog::proc_key(&name)).await? {
+        Some(b) => Ok((
+            name,
+            bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
+        )),
+        None => Err(Error::RoutineMissing(
+            "PROCEDURE",
+            format!("{}.{name}", sess.database()),
+        )),
+    }
+}
+
 /// MySQL's checks of a `CALL`'s arguments: as many as the procedure has
 /// parameters (1318), and a variable for each OUT or INOUT one (1414). In a
-/// procedure a local variable is one too, but the body's statements reach
-/// here with their locals already replaced by values; those are not checked.
+/// procedure a local variable is one too: it reaches here as a user variable
+/// (see `procrun::Runner::out_arguments`).
 fn check_call_arguments(
     sess: &Session,
     name: &str,
@@ -6480,9 +6486,6 @@ fn check_call_arguments(
                 args.len()
             ),
         ));
-    }
-    if sess.in_routine() {
-        return Ok(());
     }
     for (i, (arg, (_, mode))) in args.iter().zip(&def.params).enumerate() {
         let arg = arg.trim();

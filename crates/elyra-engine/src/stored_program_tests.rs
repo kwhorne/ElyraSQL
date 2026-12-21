@@ -528,3 +528,26 @@ fn a_stored_cursor_needs_a_name() {
     }
     assert!(crate::proc::parse("DECLARE c CURSOR FOR SELECT 1; OPEN c; CLOSE c;").is_ok());
 }
+
+/// A local variable that is an OUT or INOUT argument gets the value; it
+/// stayed as it was, and `@f` below was NULL. Measured on MySQL 8.4.3.
+#[tokio::test]
+async fn a_call_writes_its_out_arguments_to_local_variables() {
+    check(&[
+        ("CREATE PROCEDURE a1(IN i INT, OUT o INT, INOUT s VARCHAR(20)) BEGIN SET o = i + 1; SET s = CONCAT(s, '-', i); END", &[]),
+        ("CREATE PROCEDURE a2() BEGIN DECLARE x INT; DECLARE t VARCHAR(20) DEFAULT 'a,b)'; DECLARE n INT DEFAULT 0; WHILE n < 3 DO CALL a1(n, x, t); SET n = x; END WHILE; SELECT n, x, t; END", &[]),
+        ("CALL a2()", &["3\t3\ta,b)-0-1-2"]),
+        // An inner block's variable, not the outer one of its name.
+        ("CREATE PROCEDURE a3() BEGIN DECLARE x INT DEFAULT 1; BEGIN DECLARE x INT; CALL a1(4, x, @s); SELECT x; END; SELECT x; END", &[]),
+        ("CALL a3()", &["5", "1"]),
+        // Nothing is written when the call fails.
+        ("CREATE PROCEDURE a4(OUT o INT) BEGIN SET o = 3; SIGNAL SQLSTATE '45000'; END", &[]),
+        ("CREATE PROCEDURE a5() BEGIN DECLARE x INT DEFAULT 1; BEGIN DECLARE CONTINUE HANDLER FOR SQLEXCEPTION BEGIN END; CALL a4(x); END; SELECT x; END", &[]),
+        ("CALL a5()", &["1"]),
+        ("SET max_sp_recursion_depth = 20", &[]),
+        ("CREATE PROCEDURE rec(IN n INT, OUT f INT) BEGIN DECLARE g INT; IF n < 2 THEN SET f = 1; ELSE CALL rec(n - 1, g); SET f = n * g; END IF; END", &[]),
+        ("CALL rec(3, @f)", &[]),
+        ("SELECT @f", &["6"]),
+    ])
+    .await;
+}

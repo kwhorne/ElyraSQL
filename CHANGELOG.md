@@ -21,7 +21,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
   of that name, so nothing happened. One ElyraSQL does not support is 1235
   there, as outside a procedure.
 - **BEFORE DELETE triggers fire.** They were stored and never ran. `REPLACE`
-  fires the DELETE triggers for the rows it replaces.
+  fires the DELETE triggers for the rows it replaces. **One with an SQL
+  statement in it (`INSERT INTO log ...`) now refuses every DELETE from its
+  table with 1235**, as BEFORE INSERT and UPDATE triggers do: look for them in
+  `SHOW TRIGGERS` before upgrading, and make them AFTER DELETE or drop them.
 - A trigger's event is the word after its timing. It was looked for in the
   whole text before `ON`, so a trigger named `log_insert` was read as one on
   INSERT whatever it was on. **A trigger created that way keeps the event it
@@ -48,6 +51,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **Wrong result**: a procedure's local variable passed as an `OUT` or `INOUT`
+  argument (`DECLARE x INT; CALL p(x);`) gets the value. It stayed as it was,
+  without an error. Such an argument that is no variable is 1414 there too.
 - A `CALL` that fails returns the result sets of the statements before, and
   then the error, as MySQL does, over both protocols. It returned the error
   alone.
