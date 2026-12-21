@@ -19207,6 +19207,122 @@ async fn interval_results_match_mysql() {
         .await
         .unwrap();
     assert_eq!(name_of(&rows), ["n ?2", "TIME '10:00' + INTERVAL ? HOUR"]);
+
+    // An interval over an operand that is neither a date nor a time -- text,
+    // a VARCHAR, a number, NULL, a user variable -- is text in MySQL 8.4.3:
+    // a STRING 29 characters (116 bytes) wide with 31 decimals, in
+    // utf8mb4_0900_ai_ci, without the BINARY flag, whose text is a date's or
+    // a datetime's. It was a DATE or DATETIME, which a binary-protocol client
+    // read as a date. `MAX(v) + INTERVAL 1 DAY` was typed a DOUBLE, and its
+    // date took the connection. Grouped through a temporary table, as MySQL
+    // groups an unindexed column, it is a VAR_STRING with no decimals.
+    for sql in [
+        "CREATE TABLE tv (id INT PRIMARY KEY, v VARCHAR(30), vd VARCHAR(30), i INT, d DATE, t TIME)",
+        "INSERT INTO tv VALUES (1, '2024-01-31', '2024-01-31 10:00:00', 20240131, '2024-01-31', '10:00:00'), (2, NULL, NULL, NULL, NULL, NULL)",
+        "SET @u = '2024-01-31'",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    type Meta = (T, u32, u8, u16, u16);
+    let meta = |rows: &[mysql_async::Row]| -> Vec<Meta> {
+        rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| {
+                (
+                    c.column_type(),
+                    c.column_length(),
+                    c.decimals(),
+                    c.character_set(),
+                    c.flags().bits(),
+                )
+            })
+            .collect()
+    };
+    let text: Meta = (T::MYSQL_TYPE_STRING, 116, 31, 255, 0);
+    let varchar: Meta = (T::MYSQL_TYPE_VAR_STRING, 116, 0, 255, 0);
+    let date: Meta = (T::MYSQL_TYPE_DATE, 10, 0, 63, 128);
+    let cases: Vec<(&str, &str, Vec<Meta>)> = vec![
+        (
+            "SELECT '2024-01-31' + INTERVAL 1 DAY, '2024-01-31' + INTERVAL 1 HOUR, DATE_ADD(v, INTERVAL 1 MONTH), DATE_SUB(vd, INTERVAL 1 MICROSECOND), ADDDATE(i, 1), SUBDATE(@u, INTERVAL '1:1' MINUTE_SECOND), TIMESTAMPADD(SECOND, 1.5, v), NULL + INTERVAL 1 DAY, 'abc' + INTERVAL 1 DAY, d + INTERVAL 1 DAY, t + INTERVAL 1 HOUR FROM tv ORDER BY id",
+            "2024-02-01,2024-01-31 01:00:00,2024-02-29,2024-01-31 09:59:59.999999,2024-02-01,2024-01-30 23:58:59,2024-01-31 00:00:01.500000,NULL,NULL,2024-02-01,11:00:00;2024-02-01,2024-01-31 01:00:00,NULL,NULL,NULL,2024-01-30 23:58:59,NULL,NULL,NULL,NULL,NULL",
+            [
+                vec![text; 9],
+                vec![date, (T::MYSQL_TYPE_TIME, 10, 0, 63, 128)],
+            ]
+            .concat(),
+        ),
+        (
+            "SELECT MAX(v) + INTERVAL 1 DAY, MAX(d) + INTERVAL 1 DAY, MAX(v + INTERVAL 1 HOUR) FROM tv",
+            "2024-02-01,2024-02-01,2024-01-31 01:00:00",
+            vec![text, date, text],
+        ),
+        (
+            "SELECT v + INTERVAL 1 DAY FROM tv GROUP BY v ORDER BY v",
+            "NULL;2024-02-01",
+            vec![varchar],
+        ),
+    ];
+    for (sql, want, columns) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got_meta = meta(&rows);
+        assert_eq!(
+            (render(rows).0, got_meta),
+            (want.to_string(), columns),
+            "{sql}"
+        );
+    }
+    // Beside a window, through a temporary table too.
+    let sql = "SELECT ROW_NUMBER() OVER (ORDER BY id), v + INTERVAL 1 DAY FROM tv";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(meta(&rows)[1], varchar, "{sql}");
+    assert_eq!(render(rows).0, "1,2024-02-01;2,NULL", "{sql}");
+    // Over the binary protocol the text is sent as text; a parameter an
+    // interval moves is typed by its value, as MySQL types it there, a DATE.
+    let rows: Vec<mysql_async::Row> = c
+        .exec(
+            "SELECT v + INTERVAL ? DAY, '2024-01-31' + INTERVAL 1 HOUR, d + INTERVAL 1 DAY, ? + INTERVAL 1 DAY FROM tv WHERE id = ?",
+            (1, "2024-01-31", 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta(&rows), [text, text, date, date]);
+    // Named as MySQL names it, with `?` for the parameter.
+    assert_eq!(name_of(&rows)[3], "? + INTERVAL 1 DAY");
+    assert_eq!(
+        rows.into_iter().next().unwrap().unwrap(),
+        [
+            V::Bytes(b"2024-02-01".to_vec()),
+            V::Bytes(b"2024-01-31 01:00:00".to_vec()),
+            V::Date(2024, 2, 1, 0, 0, 0, 0),
+            V::Date(2024, 2, 1, 0, 0, 0, 0),
+        ]
+    );
+    // An interval over `LAST_DAY()` or `DATE()` of an aggregate is a DATE;
+    // it was text.
+    let sql = "SELECT LAST_DAY(MAX(d)) + INTERVAL 1 DAY, DATE(MAX(d)) + INTERVAL 1 DAY FROM tv";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(meta(&rows), [date, date], "{sql}");
+    assert_eq!(render(rows).0, "2024-02-01,2024-02-01", "{sql}");
+    // The text is one value with the same text from elsewhere: a UNION
+    // keeps one row, as MySQL does. It kept the date and the text.
+    let sql = "SELECT v + INTERVAL 1 DAY FROM tv WHERE id = 1 UNION SELECT '2024-02-01'";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(render(rows).0, "2024-02-01", "{sql}");
+    // A procedure's DATE parameter and variable are DATEs, and an interval
+    // over one is a DATE; they were put into the statement as text.
+    c.query_drop(
+        "CREATE PROCEDURE tvp(IN p DATE) BEGIN DECLARE d DATE DEFAULT '2024-01-31'; \
+         SELECT d + INTERVAL 1 DAY, p + INTERVAL 1 DAY, DATE_ADD(p, INTERVAL 1 MONTH); END",
+    )
+    .await
+    .unwrap();
+    let mut result = c.query_iter("CALL tvp('2024-03-31')").await.unwrap();
+    let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+    result.drop_result().await.unwrap();
+    assert_eq!(meta(&rows), [date, date, date]);
+    assert_eq!(render(rows).0, "2024-02-01,2024-04-01,2024-04-30");
 }
 
 #[tokio::test]

@@ -1,7 +1,10 @@
 //! A prepared plan runs a statement as the text path runs it with the
 //! parameters substituted as literals: the same result set (names, types,
 //! values), the same affected rows and insert id, the same error, the same
-//! warnings and the same data afterwards.
+//! warnings and the same data afterwards. The one exception is MySQL's own:
+//! a parameter an interval moves (`DATE_ADD(?, ...)`) is typed by its value,
+//! where a literal there is text (see
+//! `a_parameter_an_interval_moves_is_typed_by_its_value`).
 
 use super::{Engine, Privilege, QueryResult, Session};
 
@@ -148,7 +151,10 @@ const CASES: &[(&str, &[&str])] = &[
         "SELECT id FROM t WHERE at BETWEEN ? AND ?",
         &["'2000-01-01 00:00:00'", "'2020-12-31'"],
     ),
-    ("SELECT DATE_ADD(?, INTERVAL ? DAY)", &["'2020-02-28'", "2"]),
+    (
+        "SELECT DATE_ADD(born, INTERVAL ? DAY) FROM t WHERE ? - INTERVAL 1 DAY > born",
+        &["2", "'2020-02-28'"],
+    ),
     ("SELECT id FROM t ORDER BY id LIMIT ?", &["2"]),
     ("SELECT id FROM t ORDER BY id LIMIT ? OFFSET ?", &["2", "1"]),
     ("SELECT id FROM t ORDER BY id LIMIT ?, ?", &["1", "2"]),
@@ -291,6 +297,60 @@ async fn a_plan_runs_as_the_text_with_its_literals() {
     // slower, but the point is that they are not.
     let expected_text_only = ["SELECT id FROM t WHERE name LIKE ? ESCAPE ?", "SELECT ~?"];
     assert_eq!(text_only, expected_text_only);
+}
+
+#[tokio::test]
+async fn a_parameter_an_interval_moves_is_typed_by_its_value() {
+    // MySQL 8.4.3 types `DATE_ADD(?, INTERVAL ? DAY)` bound to '2020-02-28'
+    // and 2 as a DATE named `DATE_ADD(?, INTERVAL ? DAY)`, and the text with
+    // those literals as a VARCHAR(29): an interval over a string is text.
+    // The value is the same date.
+    use elyra_core::ColumnType;
+    let template = "SELECT DATE_ADD(?, INTERVAL ? DAY)";
+    let literals = ["'2020-02-28'", "2"];
+    let first = |results: super::Result<Vec<QueryResult>>| async {
+        let Some(QueryResult::Rows(mut rows)) = results.unwrap().pop() else {
+            panic!("no rows");
+        };
+        let column = rows.schema.columns[0].clone();
+        let value = rows.next_batch(1).await.unwrap().remove(0).remove(0);
+        (
+            column.name,
+            column.ty,
+            column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item),
+            value,
+        )
+    };
+    let (e, s) = engine().await;
+    let text = render(template, &literals, false);
+    let date = elyra_core::Value::Date(18_322);
+    assert_eq!(
+        first(e.execute(&text, Privilege::Admin, &s).await).await,
+        (
+            "DATE_ADD('2020-02-28', INTERVAL 2 DAY)".into(),
+            ColumnType::Text,
+            true,
+            date.clone()
+        )
+    );
+    let plan = e
+        .prepare_plan(&render(template, &literals, true), 2, &s)
+        .expect("a plan");
+    let literals: Vec<String> = literals.iter().map(|l| l.to_string()).collect();
+    assert_eq!(
+        first(
+            e.execute_plan(&plan, &literals, Privilege::Admin, "root", &s)
+                .await
+                .expect("the plan runs")
+        )
+        .await,
+        (
+            "DATE_ADD(?, INTERVAL ? DAY)".into(),
+            ColumnType::Date,
+            false,
+            date
+        )
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

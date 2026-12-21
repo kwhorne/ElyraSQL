@@ -85,6 +85,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
   one more key per account (its instance), which an older version ignores
   and leaves behind when it drops the account. To downgrade, first drop the accounts at other hosts and the
   views they define, and unlock the locked accounts.
+- A stored procedure's DATE, DATETIME, TIMESTAMP and TIME parameters and
+  variables now hold their type. In strict SQL mode an invalid value set to
+  one (`CALL p('2024-02-30')`, `SET d = 'garbage'`, a DEFAULT of
+  `'0000-00-00'` with `NO_ZERO_DATE`) fails with 1292, as in MySQL; it was
+  accepted as text. Without strict mode it is converted with a warning, as a
+  column converts it.
 
 ### Added
 
@@ -243,6 +249,56 @@ All notable changes to ElyraSQL are documented here. The format is based on
   t_id FROM x GROUP BY t_id HAVING COUNT(*) > id)` failed with 1054.
 - `SELECT t.status ... GROUP BY t.status WITH ROLLUP HAVING status = 1`
   failed with 1054: the rolled-up rows lost the item's name.
+- An interval over an operand that is neither a date nor a time
+  (`'2024-01-31' + INTERVAL 1 DAY`, `DATE_ADD(varchar_col, ...)`,
+  `ADDDATE(20240131, 1)`, `TIMESTAMPADD(MONTH, 1, @v)`, `NULL + INTERVAL 1
+  DAY`) is text, as in MySQL: a `STRING` column 29 characters wide with 31
+  decimals, sent as text over the binary protocol too, and a `varchar(29)` in
+  `CREATE TABLE ... AS SELECT`, grouped or `DISTINCT` too. It was a DATE or
+  DATETIME, so binary-protocol clients read a date where MySQL sends a
+  string. The text is the same as before, and in arithmetic the value is
+  still its number (`+ 0` is `20240201`), as in MySQL. Over a DATE,
+  DATETIME, TIMESTAMP or TIME column, and over a prepared statement's
+  parameter, the type is unchanged. Such a column (`SELECT DATE_ADD(?,
+  INTERVAL 1 DAY)`) is named as MySQL names it, with `?`; it was named with
+  the bound value.
+- The text is one value with the same text from elsewhere, as in MySQL:
+  `UNION`, `INTERSECT` and `EXCEPT` with `'2024-02-01'`, `GROUP BY`,
+  `DISTINCT` and `COUNT(DISTINCT)` over a derived table, a join on a derived
+  table's column, `IN (SELECT ...)` and a join on the interval find them
+  equal; they were a date and a text. Compared with text it is compared as
+  text (`'2024-02-01 00:00:00' + INTERVAL 0 DAY = '2024-02-01'`, `BETWEEN`,
+  `IN (...)` are false), and `ORDER BY` sorts it by its text. Out of a
+  derived table with `LIMIT`, or a scalar subquery, `+ 0` is `2024`, as
+  MySQL makes it of the text it wrote; out of a merged derived table it is
+  still `20240201`.
+- A stored procedure's DATE, DATETIME and TIME parameters and variables, and
+  a trigger's `NEW` and `OLD` values, keep their type: an interval over one
+  is a DATE, DATETIME or TIME, `CREATE TABLE ... AS SELECT` in a procedure
+  declares `datetime`, `d + 0` is `20240131` and `NEW.t + INTERVAL 1 HOUR`
+  is `11:00:00`. They were put into the statement as text. A
+  DATETIME(n) or TIME(n) keeps its `n` fractional digits, and where
+  `NO_ZERO_IN_DATE` is not set a DATE keeps a zero month or day
+  (`'2024-00-10'`), as in MySQL.
+- `SUM`, `AVG`, `STD`, `VAR_*` and `BIT_*` over an interval's text from a
+  derived table, view or CTE read the interval's number, as MySQL does:
+  `SUM(x)` over 2024-02-01 and 2024-02-29 05:06:07 is 20240249290808, a
+  DOUBLE. `SUM` over a VARCHAR is a DOUBLE, as in MySQL; it was sent as
+  text.
+- An interval over `LAST_DAY()`, `DATE()`, `COALESCE()` or `CASE` of dates
+  is a DATE in a grouped or aggregate query too (`LAST_DAY(MAX(d)) +
+  INTERVAL 1 DAY`); it was text.
+- `MAX(v) + INTERVAL 1 DAY` over a VARCHAR was typed DOUBLE, and its date
+  could not be sent as one: the connection was dropped.
+- A hex literal as an interval's amount (`INTERVAL 0x10 DAY`,
+  `ADDDATE(d, 0x10)`, `TIMESTAMPADD(DAY, X'10', d)`) is its number, 16, as in
+  MySQL; it was 0. Leading zero bytes count for nothing; more than eight
+  bytes after them are 0, with warning 1292. A binary string amount is read
+  as its text.
+- `TIME + INTERVAL ... DAY_MICROSECOND` is a TIME (`35:01:01.500000`), as in
+  MySQL; it was a DATETIME today.
+- `CREATE TABLE ... AS SELECT` declares a TIME expression with fractional
+  digits as `time(n)`; it was `time`.
 
 ## [1.13.36] - 2026-12-21
 

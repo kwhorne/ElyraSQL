@@ -486,6 +486,58 @@ pub(crate) fn bind_item_names(
     }
 }
 
+/// Put each parameter an interval moves (`? + INTERVAL 1 DAY`) in
+/// parentheses, before a prepared statement's parameters are bound (see
+/// [`crate::predicate::parenthesize_interval_parameter`]). A select item
+/// that holds one is named as MySQL names it, with `?` for the parameter:
+/// its text would show the parentheses and the bound value.
+pub(crate) fn parenthesize_interval_parameters(statements: &mut [Statement]) {
+    struct Name;
+    impl VisitorMut for Name {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+            name_parameter_items(&mut query.body);
+            ControlFlow::Continue(())
+        }
+    }
+    fn name_parameter_items(body: &mut SetExpr) {
+        match body {
+            SetExpr::Select(select) => {
+                for item in &mut select.projection {
+                    let SelectItem::UnnamedExpr(expr) = item else {
+                        continue;
+                    };
+                    let mut wrapped = expr.clone();
+                    let mut any = false;
+                    let _ = sqlparser::ast::visit_expressions_mut(&mut wrapped, |e| {
+                        any |= crate::predicate::parenthesize_interval_parameter(e);
+                        ControlFlow::<()>::Continue(())
+                    });
+                    if any {
+                        let name = bind_name(&expr.to_string(), &|_| Some("?".into()));
+                        *item = SelectItem::ExprWithAlias {
+                            expr: wrapped,
+                            alias: Ident::with_quote('`', name),
+                        };
+                    }
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                name_parameter_items(left);
+                name_parameter_items(right);
+            }
+            _ => {}
+        }
+    }
+    for statement in statements.iter_mut() {
+        let _ = statement.visit(&mut Name);
+        let _ = sqlparser::ast::visit_expressions_mut(statement, |e| {
+            crate::predicate::parenthesize_interval_parameter(e);
+            ControlFlow::<()>::Continue(())
+        });
+    }
+}
+
 std::thread_local! {
     /// The names [`name_items`] gives while [`recording_item_names`] runs.
     static RECORDED: std::cell::RefCell<Option<Vec<String>>> =
