@@ -46,6 +46,48 @@ drivers connect without modification.
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
   `information_schema` tables GUI tools read to build their schema tree).
 
+## SIGNAL and handlers
+
+Since 1.13.38, measured against MySQL 8.4.3:
+
+- **`CASE`**, simple and searched, as a statement. A `WHEN NULL` matches
+  nothing, the operand is evaluated once, and without a true branch and an
+  `ELSE` it is 1339 (`Case not found for CASE statement`, SQLSTATE 20000),
+  which a handler can take.
+- **`SIGNAL` and `RESIGNAL`** with an SQLSTATE or a condition declared for
+  one, and every `SET` item of MySQL, in procedures and triggers and, for
+  `SIGNAL`, outside them. The defaults are 1642 for a warning (class `01`),
+  1643 for not found (`02`) and 1644 for any other; 1407 is a bad SQLSTATE,
+  1645 a `RESIGNAL` outside a handler, 1646 a condition declared for an
+  error code, 1319 an undefined condition, 1641 an item given twice, 1231
+  and 1648 values an item does not take. Neither can be prepared (1295).
+- **Handlers** are chosen as in MySQL: the innermost block that has one, in
+  it an error code before an SQLSTATE before a class. A handler runs with
+  the diagnostics area as the condition left it; `RESIGNAL` puts it back.
+- **`GET [CURRENT|STACKED] DIAGNOSTICS`** reads the statement's `NUMBER` and
+  `ROW_COUNT` and a condition's items into user variables, local variables
+  and parameters. A condition number that is not there leaves error 1758 in
+  the area and is no error of the statement; `STACKED` outside a handler is
+  3004. The names of tables and columns are empty for the server's own
+  errors, as MySQL has them.
+- **Checked at `CREATE`**, as in MySQL: a body's syntax (1064 near the text
+  MySQL names), a `SET` of a name that is neither declared nor a system
+  variable (1193), and in a trigger `NEW` and `OLD` where there is no such
+  row or column (1363, 1362, 1054), and a statement that returns rows
+  (1415), ends the transaction (1422, 1445) or is prepared (1336).
+  A statement of MySQL's that ElyraSQL does not know is taken, so that a dump
+  loads, and fails when it runs. A `SET` of a plugin's variable (as
+  `rpl_semi_sync_source_enabled`) is taken whether or not MySQL has the
+  plugin.
+- **A body may be a single statement**: `CREATE PROCEDURE p() SELECT 1`.
+  `SHOW CREATE PROCEDURE` writes the characteristics as MySQL does, and
+  `information_schema.ROUTINES` has the definition, data access, security
+  type and comment.
+- **A `CALL` that fails** has sent the result sets of the statements before,
+  over both protocols; the error follows them.
+- **A `SET` of a system variable in a body** sets the session's, which keeps
+  it after the `CALL`, `sql_mode` excepted (it comes back).
+
 ## Warnings
 
 Since 1.13.34 each session has MySQL's diagnostics area, measured against
@@ -290,8 +332,9 @@ gaps:
   would hold more than `ELYRASQL_CTE_MAX_BYTES` (default 1 GiB) is refused
   with an error naming that setting.
 - Views, **materialized views**, row-level triggers, and stored procedures
-  (parameters, local and session variables, `IF`/`WHILE`/`LOOP`/`REPEAT`,
-  cursors, condition handlers) are supported; user-defined functions and
+  (parameters, local and session variables, `IF`/`CASE`/`WHILE`/`LOOP`/
+  `REPEAT`, cursors, condition handlers, `SIGNAL`, `RESIGNAL`, `GET
+  DIAGNOSTICS`) are supported; user-defined functions and
   scheduled events are not. A `WRITE` account may create and refresh a
   materialized view (MySQL has none), reading through it only what it may
   read itself. Its query must be a single `SELECT`.
@@ -700,8 +743,9 @@ gaps:
 - **Several statements in one query** (since 1.13.18) run one by one, each
   sending its own result flagged `SERVER_MORE_RESULTS_EXISTS`, as MySQL sends
   them; an error is the last result, and the statements after it do not run.
-  A `CREATE PROCEDURE`, `FUNCTION`, `TRIGGER` or `EVENT` keeps its body's
-  `;`. As in MySQL, only a client that asked for them may send several: one
+  A `CREATE PROCEDURE` or `TRIGGER` ends where its body does, and a
+  statement may follow it; a `FUNCTION` or `EVENT` keeps every `;` after it.
+  As in MySQL, only a client that asked for them may send several: one
   that set `CLIENT_MULTI_STATEMENTS` when it connected (the server offers it
   since 1.13.27), or turned them on with `COM_SET_OPTION` (since 1.13.25).
   For any other -- also one with only `CLIENT_MULTI_RESULTS` -- the query is

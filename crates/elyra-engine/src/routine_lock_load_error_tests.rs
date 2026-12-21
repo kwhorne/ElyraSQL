@@ -132,29 +132,14 @@ async fn create_drop_and_call_errors_have_mysqls_codes() {
     }
 }
 
-/// What ElyraSQL does not run is MySQL's not-supported error, 1235: these
-/// were syntax errors (1064).
+/// What ElyraSQL does not run is MySQL's not-supported error, 1235: this was
+/// a syntax error (1064).
 #[tokio::test]
-async fn unsupported_routine_statements_are_1235() {
+async fn stored_functions_are_1235() {
     let (e, s) = engine().await;
-    for sql in [
-        "CREATE FUNCTION f1() RETURNS INT DETERMINISTIC RETURN 1",
-        "SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'boom'",
-        "RESIGNAL",
-    ] {
-        let err = run(&e, &s, sql).await.unwrap_err();
-        assert_eq!(err.mysql_code(), 1235, "{sql}: {err}");
-    }
-    ok(
-        &e,
-        &s,
-        "CREATE PROCEDURE ps() BEGIN SIGNAL SQLSTATE '45000'; END",
-    )
-    .await;
-    assert_eq!(
-        run(&e, &s, "CALL ps()").await.unwrap_err().mysql_code(),
-        1235
-    );
+    let sql = "CREATE FUNCTION f1() RETURNS INT DETERMINISTIC RETURN 1";
+    let err = run(&e, &s, sql).await.unwrap_err();
+    assert_eq!(err.mysql_code(), 1235, "{err}");
 }
 
 /// MySQL checks what a body declares and names when the procedure is
@@ -352,10 +337,10 @@ async fn handlers_take_only_their_conditions() {
         )],
     )
     .await;
-    // RESIGNAL is not supported; it is an error, not a crash.
+    // RESIGNAL: the error the handler took.
     assert_eq!(
         run(&e, &s, "CALL h5()").await.unwrap_err().mysql_code(),
-        1235
+        1146
     );
     ok(&e, &s, "CALL h6()").await;
     assert_eq!(ok(&e, &s, "SELECT @h").await, ["caught"]);
@@ -1085,10 +1070,9 @@ async fn case_expressions_in_a_procedure_are_expressions() {
     assert_eq!(ok(&e, &s, "CALL caseexpr2(1)").await, ["pos", "3"]);
     assert_eq!(ok(&e, &s, "CALL caseexpr2(0)").await, ["zero", "3"]);
     assert_eq!(ok(&e, &s, "CALL caseexpr2(-1)").await, ["neg", "3"]);
-    assert_eq!(
-        run(&e, &s, "CALL cs(1)").await.unwrap_err().mysql_code(),
-        1235
-    );
+    // The statement: it was refused with 1235.
+    assert_eq!(ok(&e, &s, "CALL cs(1)").await, ["one"]);
+    assert_eq!(ok(&e, &s, "CALL cs(2)").await, ["other"]);
 }
 
 /// A handler's action sees the variables of the scope it was declared in:

@@ -624,7 +624,7 @@ impl Engine {
             .take(24)
             .collect::<String>()
             .to_ascii_lowercase();
-        if is_command(&head) {
+        if is_command(&head) || crate::signal::is_statement(body) {
             return Err(Error::UnsupportedPs);
         }
         // MySQL's grammar reads a `LIMIT` operand at PREPARE: `LIMIT ?` is

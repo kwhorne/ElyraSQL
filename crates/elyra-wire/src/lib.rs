@@ -126,6 +126,24 @@ pub struct OkResponse {
 }
 
 pub use crate::errorcodes::ErrorKind;
+
+/// What an ERR packet names its error by: a code and an SQLSTATE. One of
+/// MySQL's own errors ([`ErrorKind`]) has both; `SIGNAL` raises any code with
+/// any SQLSTATE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorCode {
+    pub code: u16,
+    pub sqlstate: [u8; 5],
+}
+
+impl From<ErrorKind> for ErrorCode {
+    fn from(kind: ErrorKind) -> Self {
+        ErrorCode {
+            code: kind as u16,
+            sqlstate: *kind.sqlstate(),
+        }
+    }
+}
 pub use crate::params::{ParamParser, ParamValue, Params};
 pub use crate::resultset::{InitWriter, QueryResultWriter, RowWriter, StatementMetaWriter};
 pub use crate::value::{decode::to_naive_datetime, ToMysqlValue, Value, ValueInner};

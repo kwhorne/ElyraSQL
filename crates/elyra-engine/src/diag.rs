@@ -21,10 +21,13 @@ use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use elyra_core::{Error, Result};
+use elyra_core::{ConditionItems, Error, Result, SignalCondition};
 
 /// MySQL's `@@max_error_count` default.
 pub const DEFAULT_MAX_ERROR_COUNT: usize = 1024;
+
+/// `GET STACKED DIAGNOSTICS` where no handler is active.
+pub const GET_STACKED_WITHOUT_HANDLER: u16 = 3004;
 
 /// A condition's level, as `SHOW WARNINGS` names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,12 +47,92 @@ impl Level {
     }
 }
 
-/// One row of `SHOW WARNINGS`.
+/// One row of `SHOW WARNINGS`, and one condition of `GET DIAGNOSTICS`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Condition {
     pub level: Level,
     pub code: u16,
     pub message: String,
+    pub sqlstate: [u8; 5],
+    /// What `SIGNAL` or `RESIGNAL` set beside the text; `None` for a
+    /// condition the server raised itself.
+    pub items: Option<Box<ConditionItems>>,
+    /// Raised before the handler now running was activated (see
+    /// [`Diagnostics::mark_old`]).
+    old: bool,
+}
+
+impl Condition {
+    /// The condition of `error`, as an error leaves it in the area.
+    pub fn of_error(error: &Error) -> Condition {
+        let items = match error {
+            Error::Signal(signal) => Some(Box::new(signal.items.clone())),
+            _ => None,
+        };
+        Condition {
+            level: Level::Error,
+            code: error.mysql_code(),
+            message: crate::client_table_names(&error.to_string()).into_owned(),
+            sqlstate: *error.sqlstate(),
+            items,
+            old: false,
+        }
+    }
+
+    /// A condition for `SIGNAL` to fill in.
+    pub fn signalled() -> Condition {
+        Condition {
+            level: Level::Error,
+            code: 1644,
+            message: String::new(),
+            sqlstate: *b"45000",
+            items: Some(Box::default()),
+            old: false,
+        }
+    }
+
+    /// This condition as the error `SIGNAL` or `RESIGNAL` fails with.
+    pub fn as_error(&self) -> Error {
+        Error::Signal(Box::new(SignalCondition {
+            code: self.code,
+            sqlstate: self.sqlstate,
+            message: self.message.clone(),
+            items: self.items_set(),
+        }))
+    }
+
+    /// Whether it was raised before the running handler was activated.
+    pub fn is_old(&self) -> bool {
+        self.old
+    }
+
+    /// The items beside the text. The server names the origin of its own
+    /// conditions' SQLSTATE as MySQL does: the class and subclass values the
+    /// standard reserves (starting with `0`-`4` or `A`-`H`) are `ISO 9075`'s.
+    pub fn items_set(&self) -> ConditionItems {
+        if let Some(items) = &self.items {
+            return (**items).clone();
+        }
+        let origin = if matches!(self.sqlstate[0], b'0'..=b'4' | b'A'..=b'H') {
+            "ISO 9075"
+        } else {
+            "MySQL"
+        };
+        ConditionItems {
+            class_origin: Some(origin.into()),
+            subclass_origin: Some(origin.into()),
+            ..ConditionItems::default()
+        }
+    }
+}
+
+/// A copy of what a diagnostics area holds: what a handler's `GET STACKED
+/// DIAGNOSTICS` and `RESIGNAL` read, and what a trigger puts back.
+#[derive(Debug, Clone, Default)]
+pub struct Area {
+    pub conditions: Vec<Condition>,
+    warnings: u64,
+    errors: u64,
 }
 
 /// A session's diagnostics area.
@@ -171,6 +254,22 @@ impl Diagnostics {
         if level == Level::Note && !self.sql_notes.load(Ordering::Relaxed) {
             return;
         }
+        self.count_and_keep(level, || Condition {
+            level,
+            code,
+            message: message(),
+            sqlstate: *elyra_core::sqlstate_of(code),
+            items: None,
+            old: false,
+        });
+    }
+
+    /// Raise `condition` as it is: `SIGNAL`'s, whose SQLSTATE is its own.
+    pub fn push_condition(&self, condition: Condition) {
+        self.count_and_keep(condition.level, || condition);
+    }
+
+    fn count_and_keep(&self, level: Level, condition: impl FnOnce() -> Condition) {
         self.warnings.fetch_add(1, Ordering::Relaxed);
         if level == Level::Error {
             self.errors.fetch_add(1, Ordering::Relaxed);
@@ -181,11 +280,7 @@ impl Diagnostics {
         let max = self.max_error_count.load(Ordering::Relaxed);
         let mut kept = self.kept();
         if kept.len() < max {
-            kept.push(Condition {
-                level,
-                code,
-                message: message(),
-            });
+            kept.push(condition());
         }
         if kept.len() >= max {
             self.full.store(true, Ordering::Relaxed);
@@ -193,12 +288,78 @@ impl Diagnostics {
     }
 
     /// The statement failed with `error`: it ends the area, as in MySQL.
+    /// Once: a procedure's statement, the `CALL` it runs in and the `CALL`
+    /// around that one all fail with the one error, and `SIGNAL` has put its
+    /// own there. `GET STACKED DIAGNOSTICS` outside a handler (3004) leaves
+    /// the area as it was, as in MySQL.
     pub fn push_error(&self, error: &Error) {
-        self.push(
-            Level::Error,
-            error.mysql_code(),
-            crate::client_table_names(&error.to_string()).into_owned(),
-        );
+        if error.mysql_code() == GET_STACKED_WITHOUT_HANDLER {
+            return;
+        }
+        let condition = Condition::of_error(error);
+        let recorded = self.kept().last().is_some_and(|last| {
+            last.level == Level::Error
+                && last.code == condition.code
+                && last.message == condition.message
+        });
+        if !recorded {
+            self.push_condition(condition);
+        }
+    }
+
+    /// What the area holds.
+    pub fn snapshot(&self) -> Area {
+        Area {
+            conditions: self.conditions(),
+            warnings: self.warning_count(),
+            errors: self.error_count(),
+        }
+    }
+
+    /// Put `area` back as what the area holds.
+    pub fn restore(&self, area: Area) {
+        let mut kept = self.kept();
+        self.warnings.store(area.warnings, Ordering::Relaxed);
+        self.errors.store(area.errors, Ordering::Relaxed);
+        let max = self.max_error_count.load(Ordering::Relaxed);
+        self.full
+            .store(area.conditions.len() >= max, Ordering::Relaxed);
+        *kept = area.conditions;
+    }
+
+    /// A handler starts: what the area holds is what activated it.
+    pub fn mark_old(&self) {
+        for condition in self.kept().iter_mut() {
+            condition.old = true;
+        }
+    }
+
+    /// The conditions here are the handler's own from now on: `RESIGNAL`
+    /// raised them again.
+    pub fn mark_new(&self) {
+        for condition in self.kept().iter_mut() {
+            condition.old = false;
+        }
+    }
+
+    /// The handler [`mark_old`](Self::mark_old) announced is done: as in
+    /// MySQL the area keeps only what the handler's own statements raised.
+    pub fn drop_old(&self) {
+        let mut kept = self.kept();
+        if !kept.iter().any(|condition| condition.old) {
+            return;
+        }
+        let errors = |kept: &[Condition]| kept.iter().filter(|c| c.level == Level::Error).count();
+        kept.retain(|condition| !condition.old);
+        self.warnings.store(kept.len() as u64, Ordering::Relaxed);
+        self.errors.store(errors(&kept) as u64, Ordering::Relaxed);
+        let max = self.max_error_count.load(Ordering::Relaxed);
+        self.full.store(kept.len() >= max, Ordering::Relaxed);
+    }
+
+    /// Whether anything was raised since the area was cleared.
+    pub fn is_empty(&self) -> bool {
+        self.warning_count() == 0
     }
 
     /// Every condition raised by the last statement: the warning count of

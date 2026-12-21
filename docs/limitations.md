@@ -17,13 +17,17 @@ judge fit before deploying.
 - Stored procedures support `IN`/`OUT`/`INOUT` parameters, session `@user`
   variables (`SET @x = ...`), local variables (`DECLARE`, `SET`, `SELECT ...
   INTO a, @b`, where no row raises `NOT FOUND` for a handler), and control
-  flow: `IF`/`ELSEIF`/`ELSE`, `WHILE`, `LOOP`, `REPEAT ... UNTIL`, with labeled
-  `LEAVE`/`ITERATE`. `OUT`/`INOUT` arguments must be `@user` variables (written
-  back on return). **Cursors** (`DECLARE ... CURSOR FOR`, `OPEN`, `FETCH ...
-  INTO`, `CLOSE`) and **condition handlers** (`DECLARE {CONTINUE|EXIT} HANDLER
-  FOR {NOT FOUND | SQLEXCEPTION | SQLSTATE '...' | <code>} <action>`) are
-  supported; a handler action is a single statement (not a `BEGIN ... END`
-  block), and handlers are scoped to the whole procedure body. **`OPEN` buffers
+  flow: `IF`/`ELSEIF`/`ELSE`, `CASE`, `WHILE`, `LOOP`, `REPEAT ... UNTIL`,
+  with labeled `LEAVE`/`ITERATE`. `OUT`/`INOUT` arguments must be `@user`
+  variables (written back on return). A local variable keeps a value as it
+  was assigned, converted to its declared type only when that is a date or
+  time: a `CHAR(3)` is not cut to three characters. **Cursors** (`DECLARE ...
+  CURSOR FOR`, `OPEN`, `FETCH ... INTO`, `CLOSE`), **condition handlers**
+  (`DECLARE {CONTINUE|EXIT} HANDLER FOR ...`), and `SIGNAL`, `RESIGNAL` and
+  `GET DIAGNOSTICS` are supported (see
+  [MySQL compatibility](mysql-compatibility.md#signal-and-handlers)).
+  Statements may be nested 64 deep. **Stored functions** (`CREATE FUNCTION`)
+  are refused (1235). **`OPEN` buffers
   the cursor's full result set in memory** (it is not a streaming server-side
   cursor), so cursors are intended for the modest result sets typical of
   procedural logic, not for iterating huge tables. **`CALL` returns every
@@ -34,10 +38,16 @@ judge fit before deploying.
   cursors -- a procedure is not the way to stream a huge table.
 - Row-level triggers are supported: `CREATE TRIGGER name {BEFORE|AFTER}
   {INSERT|UPDATE|DELETE} ON t FOR EACH ROW <body>`, with `NEW.col`/`OLD.col`.
-  BEFORE bodies support `SET NEW.col = expr`; AFTER bodies run arbitrary DML.
-  Firing is depth-guarded against runaway recursion. Triggers fire on
-  INSERT, UPDATE and DELETE, multi-table UPDATE and DELETE included (not on
-  the upsert variants REPLACE/ON DUPLICATE/INSERT IGNORE).
+  A body is a stored procedure's: a statement or a block with variables,
+  control flow, handlers and `SIGNAL`. A BEFORE trigger's may set
+  `NEW.col`, but not run SQL statements, `SELECT ... INTO` and subqueries
+  included: the write that fires it is refused (1235). AFTER bodies run
+  arbitrary DML. Firing is depth-guarded against runaway recursion. A trigger
+  that fails undoes the statement that fired it, and what the triggers
+  before it wrote. Triggers fire on INSERT, UPDATE and DELETE, multi-table
+  UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
+  and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` are refused
+  (1235).
 - **Materialized views**: `CREATE MATERIALIZED VIEW v AS <select>` stores the
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base

@@ -20,7 +20,7 @@ use crate::myc::constants::{CapabilityFlags, StatusFlags};
 use crate::myc::io::WriteMysqlExt;
 //use crate::packet::PacketWriter;
 use crate::packet_writer::PacketWriter;
-use crate::{Column, ErrorKind, OkResponse};
+use crate::{Column, ErrorCode, OkResponse};
 
 pub(crate) async fn write_eof_packet<W: AsyncWrite + Unpin>(
     w: &mut PacketWriter<W>,
@@ -85,14 +85,15 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
 }
 
 pub async fn write_err<W: AsyncWrite + Unpin>(
-    err: ErrorKind,
+    err: impl Into<ErrorCode>,
     msg: &[u8],
     w: &mut PacketWriter<W>,
 ) -> io::Result<()> {
+    let err = err.into();
     w.write_u8(0xFF)?;
-    w.write_u16::<LittleEndian>(err as u16)?;
+    w.write_u16::<LittleEndian>(err.code)?;
     w.write_u8(b'#')?;
-    w.write_all(err.sqlstate())?;
+    w.write_all(&err.sqlstate)?;
     w.write_all(msg)?;
     w.end_packet().await
 }

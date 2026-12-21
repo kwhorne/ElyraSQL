@@ -442,9 +442,8 @@ impl ElyraShim {
             let outcomes = match outcomes {
                 Ok(outcomes) => outcomes,
                 Err(e) => {
-                    return writer
-                        .error(elyra_kind(&e), client_error_text(&e).as_bytes())
-                        .await
+                    let text = client_error_text(&e);
+                    return self.write_error(statement, &e, &text, false, writer).await;
                 }
             };
             let status = session_status(&self.session);
@@ -461,6 +460,43 @@ impl ElyraShim {
             }
         }
         writer.no_more_results().await
+    }
+
+    /// A failed statement's error, after the result sets a `CALL` returned
+    /// before it failed: MySQL has sent those by then.
+    async fn write_error<W: AsyncWrite + Send + Unpin>(
+        &self,
+        sql: &str,
+        error: &elyra_core::Error,
+        text: &str,
+        prepared: bool,
+        results: QueryResultWriter<'_, W>,
+    ) -> Result<(), std::io::Error> {
+        let returned = self.session.take_results_before_error();
+        if returned.is_empty() || !is_call(sql) {
+            return results.error(elyra_kind(error), text.as_bytes()).await;
+        }
+        // The CALL of a client that cannot read them ends at the first.
+        let readable = if prepared {
+            results.client_multi_results_flag()
+        } else {
+            results.client_multi_results()
+        };
+        if !readable {
+            let message = format!(
+                "PROCEDURE {} can't return a result set in the given context",
+                called_routine_name(sql, &self.session)
+            );
+            return results
+                .error(ErrorKind::ER_SP_BADSELECT, message.as_bytes())
+                .await;
+        }
+        let status = session_status(&self.session);
+        let diagnostics = self.session.diagnostics();
+        match write_more_outcomes(returned, results, status, diagnostics, true).await? {
+            Some(writer) => writer.error(elyra_kind(error), text.as_bytes()).await,
+            None => Ok(()),
+        }
     }
 
     /// Intercept the observability queries (`SHOW STATUS` / `SHOW PROCESSLIST`)
@@ -509,8 +545,11 @@ fn client_error_text(e: &elyra_core::Error) -> String {
     elyra_engine::client_table_names(&e.to_string()).into_owned()
 }
 
-fn elyra_kind(e: &elyra_core::Error) -> ErrorKind {
-    ErrorKind::from(e.mysql_code())
+fn elyra_kind(e: &elyra_core::Error) -> elyra_wire::ErrorCode {
+    elyra_wire::ErrorCode {
+        code: e.mysql_code(),
+        sqlstate: *e.sqlstate(),
+    }
 }
 
 /// Whether to describe prepared-statement result columns at PREPARE time
@@ -851,6 +890,13 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             };
             return info.error(kind, message.as_bytes()).await;
         }
+        // SIGNAL, RESIGNAL and GET DIAGNOSTICS cannot be prepared (1295).
+        if elyra_engine::is_signal_statement(query) {
+            let e = elyra_core::Error::UnsupportedPs;
+            return info
+                .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                .await;
+        }
         let param_count = prepared::count_placeholders(query);
         // Reserve a slot in the server-wide budget first: without this an
         // authenticated client could prepare without ever closing and grow
@@ -1150,7 +1196,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 if !stmt.sql.contains(elyra_engine::params::PASTED) {
                     text = elyra_engine::params::unmark_text(&text).into_owned();
                 }
-                results.error(elyra_kind(&e), text.as_bytes()).await
+                self.write_error(&sql, &e, &text, true, results).await
             }
         }
     }
@@ -1284,9 +1330,8 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 .await
             }
             Err(e) => {
-                results
-                    .error(elyra_kind(&e), client_error_text(&e).as_bytes())
-                    .await
+                let text = client_error_text(&e);
+                self.write_error(query, &e, &text, false, results).await
             }
         }
     }

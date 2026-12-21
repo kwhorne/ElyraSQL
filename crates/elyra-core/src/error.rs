@@ -90,6 +90,32 @@ impl JsonError {
     }
 }
 
+/// What `SIGNAL` raises, beside its text: a code and an SQLSTATE that need
+/// not belong together, and the items `GET DIAGNOSTICS` reads back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignalCondition {
+    pub code: u16,
+    pub sqlstate: [u8; 5],
+    pub message: String,
+    pub items: ConditionItems,
+}
+
+/// The condition information items MySQL leaves empty but for `SIGNAL` and
+/// `RESIGNAL`, which set them.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConditionItems {
+    pub class_origin: Option<String>,
+    pub subclass_origin: Option<String>,
+    pub constraint_catalog: Option<String>,
+    pub constraint_schema: Option<String>,
+    pub constraint_name: Option<String>,
+    pub catalog_name: Option<String>,
+    pub schema_name: Option<String>,
+    pub table_name: Option<String>,
+    pub column_name: Option<String>,
+    pub cursor_name: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum Error {
     #[error("syntax error: {0}")]
@@ -580,6 +606,11 @@ pub enum Error {
     #[error("{1}")]
     Raised(u16, String),
 
+    /// A condition `SIGNAL` or `RESIGNAL` raised: whatever code, SQLSTATE and
+    /// text the statement gave it.
+    #[error("{}", .0.message)]
+    Signal(Box<SignalCondition>),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -685,94 +716,18 @@ impl Error {
             Error::EmptyQuery => 1065,    // ER_EMPTY_QUERY
             Error::InvalidYearWidth => 1818, // ER_INVALID_YEAR_COLUMN_LENGTH
             Error::Raised(code, _) => *code,
+            Error::Signal(condition) => condition.code,
             _ => 1105,
         }
     }
 
     /// MySQL SQLSTATE string.
-    pub fn sqlstate(&self) -> &'static [u8; 5] {
+    /// The SQLSTATE of the error: a signalled condition's own, else the one
+    /// MySQL has for the code (see [`crate::sqlstate_of`]).
+    pub fn sqlstate(&self) -> &[u8; 5] {
         match self {
-            Error::Parse(_) => b"42000",
-            Error::Catalog(kind, _) => match kind {
-                CatalogError::UnknownColumn => b"42S22",
-                CatalogError::Exists => b"42S01",
-                CatalogError::IndexExists | CatalogError::UnknownIndex => b"42000",
-                CatalogError::Missing => b"42S02",
-            },
-            Error::UnknownDatabase(_) => b"42000",
-            Error::UnknownTable(_) | Error::BadTable(_) => b"42S02",
-            Error::UnknownColumn(_) => b"42S22",
-            Error::OutOfRange(_) | Error::ValueOutOfRange(_) => b"22003",
-            Error::DataTooLong(_) => b"22001",
-            Error::Duplicate(DuplicateError::ColumnName, _) => b"42S21",
-            Error::Duplicate(DuplicateError::Entry, _)
-            | Error::ForeignKey(_)
-            | Error::ReferencedRow(_)
-            | Error::NotNull(_) => b"23000",
-            Error::DataTruncated(..) => b"01000",
-            Error::Json(kind, _) => kind.sqlstate(),
-            Error::InvalidNull => b"22004",
-            Error::IncorrectValue(_) => b"22007",
-            Error::ParamCount(_) => b"42000",
-            Error::ReadOnlyTransaction => b"25006",
-            Error::TransactionInProgress => b"25001",
-            Error::IntoColumnCount | Error::SubqueryRows | Error::OperandColumns(_) => b"21000",
-            Error::TooManyRows => b"42000",
-            Error::UndeclaredVariable(_) => b"42000",
-            Error::RoutineMissing(..) => b"42000",
-            Error::NotUniqueTable(_) => b"42000",
-            Error::AmbiguousColumn(_) | Error::AmbiguousColumnIn(..) => b"23000",
-            Error::UnknownColumnIn(..) => b"42S22",
-            Error::CantGroupOn(_) => b"42000",
-            Error::NotInGroupBy(..) | Error::NonAggregatedColumn(..) => b"42000",
-            Error::CollationCharset(_) => b"42000",
-            Error::AccessDeniedGlobalGrant(..) => b"28000",
-            Error::MaxPreparedStmts(_)
-            | Error::SpecificAccessDenied(_)
-            | Error::TableAccessDenied(..)
-            | Error::ColumnAccessDenied(..)
-            | Error::DbAccessDenied(..)
-            | Error::NoSuchGrant(..)
-            | Error::GrantCreatesUser
-            | Error::NoMatchingUser
-            | Error::EmptyQuery
-            | Error::JsonKey(_)
-            | Error::MultiplePrimaryKey
-            | Error::InvalidDefault(_)
-            | Error::WrongTableName(_) => b"42000",
-            Error::Raised(code, _) => match code {
-                1441 => b"22008", // ER_DATETIME_FUNCTION_OVERFLOW
-                1365 => b"22012", // ER_DIVISION_BY_ZERO
-                1264 => b"22003",
-                1292 => b"22007",
-                1265 | 1261 | 1262 => b"01000", // truncated; LOAD DATA's too few / many fields
-                1425..=1427 => b"42000",        // too big scale/precision, M < D
-                1136 => b"21S01",               // ER_WRONG_VALUE_COUNT_ON_ROW
-                // Stored routines: ER_SP_ALREADY_EXISTS, ER_SP_LILABEL_MISMATCH,
-                // ER_SP_LABEL_REDEFINE, ER_SP_LABEL_MISMATCH, ER_SP_BADRETURN,
-                // ER_SP_WRONG_NO_OF_ARGS, ER_SP_COND_MISMATCH,
-                // ER_SP_CURSOR_MISMATCH, ER_SP_DUP_PARAM .. ER_SP_DUP_CURS,
-                // ER_SP_VARCOND_AFTER_CURSHNDLR, ER_SP_CURSOR_AFTER_HANDLER,
-                // ER_SP_BAD_SQLSTATE, ER_SP_DUP_HANDLER, ER_SP_NOT_VAR_ARG.
-                1304
-                | 1308..=1310
-                | 1313
-                | 1318
-                | 1319
-                | 1324
-                | 1330..=1333
-                | 1337
-                | 1338
-                | 1407
-                | 1413
-                | 1414 => b"42000",
-                1314 => b"0A000",        // ER_SP_BADSTATEMENT
-                1303 => b"2F003",        // ER_SP_NO_RECURSIVE_CREATE
-                1325 | 1326 => b"24000", // ER_SP_CURSOR_ALREADY_OPEN, _NOT_OPEN
-                1329 => b"02000",        // ER_SP_FETCH_NO_DATA
-                _ => b"HY000",
-            },
-            _ => b"HY000",
+            Error::Signal(condition) => &condition.sqlstate,
+            other => crate::sqlstate_of(other.mysql_code()),
         }
     }
 }
