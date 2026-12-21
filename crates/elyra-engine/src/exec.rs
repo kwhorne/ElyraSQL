@@ -4678,7 +4678,8 @@ async fn run_virtual_select(
         )?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -9881,7 +9882,7 @@ async fn execute_rollup(
     // is selected, `GROUPING(region)` -- is carried as a hidden projection column
     // that every level computes (and rewrites) like any other, then dropped.
     let (mut order_exprs, unmatched) =
-        order_by_output_position(order_exprs, &base_select.projection);
+        order_by_output_position(order_exprs, &base_select.projection, None);
     let mut hidden_items: Vec<SelectItem> = Vec::new();
     for i in unmatched {
         let name = format!("__rollup_order_{}", hidden_items.len());
@@ -9967,6 +9968,23 @@ async fn execute_rollup(
             //    reads NULL on the subtotal row exactly as MySQL's does;
             //  * `GROUPING(...)` becomes the integer its bits spell at this level.
             let dropped: Vec<String> = group_texts[k..].to_vec();
+            // A rolled-away column item keeps its name, for `HAVING` to read
+            // it by (`SELECT t.a ... GROUP BY t.a WITH ROLLUP HAVING a = 1`).
+            for item in &mut s.projection {
+                if let SelectItem::UnnamedExpr(e) = item {
+                    let name = match e {
+                        Expr::Identifier(ident) => Some(ident.clone()),
+                        Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+                        _ => None,
+                    };
+                    if let Some(name) = name.filter(|_| dropped.contains(&e.to_string())) {
+                        *item = SelectItem::ExprWithAlias {
+                            alias: name,
+                            expr: e.clone(),
+                        };
+                    }
+                }
+            }
             for alias_group in alias_groups[k..].iter().flatten() {
                 for item in &mut s.projection {
                     if let SelectItem::ExprWithAlias { expr, alias } = item {
@@ -10977,7 +10995,8 @@ async fn select_inner(
         // `proj` is the projection plus the hidden HAVING/ORDER BY columns, so
         // every ORDER BY expression is either positional here or genuinely
         // unresolvable; the by-name fallback in `order_output_rows` reports it.
-        let (order_positions, _) = order_by_output_position(&order_exprs, proj);
+        let (order_positions, _) =
+            order_by_output_position(&order_exprs, proj, Some(schema.columns.len()));
         order_output_rows(&mut out_rows, &schema, &order_positions)?;
         truncate_hidden_columns(&mut schema, &mut out_rows, hidden);
         apply_offset_limit(&mut out_rows, offset, limit);
@@ -11623,7 +11642,8 @@ fn finish_materialized_select(
             aggregate::run(&schema, &projection, group_by, rows, group_concat_max_len)?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -12577,7 +12597,8 @@ async fn streaming_join_aggregate(
     // The grouped output holds only the projection; an ORDER BY key outside it
     // (`ORDER BY x.id` beside a projected `y.id`) needs join_select's hidden
     // columns.
-    let (order_positions, unmatched) = order_by_output_position(order_exprs, &select.projection);
+    let (order_positions, unmatched) =
+        order_by_output_position(order_exprs, &select.projection, None);
     if !unmatched.is_empty() {
         return Ok(None);
     }
@@ -20946,8 +20967,11 @@ fn resolve_output_order_expressions(
                     _ => return None,
                 };
                 (projected_expr == order_expr)
-                    .then(|| output_schema.columns.get(index))
+                    .then(|| {
+                        item_output_position(projection, index, Some(output_schema.columns.len()))
+                    })
                     .flatten()
+                    .and_then(|at| output_schema.columns.get(at))
                     .map(|column| column.name.clone())
             });
             match output_name {
@@ -21270,9 +21294,36 @@ fn aggregate_projection_with_hidden(
 ///
 /// Returns the rewritten list and the indices of entries that are neither
 /// positional nor matched, so a caller can append those as hidden columns.
+/// The output column of the select-list item `index`. A `*` before it stands
+/// for any number of columns: the item is then counted from the end of the
+/// output, `width` columns wide (`SELECT t.*, COUNT(*) AS n, <hidden t.id>`),
+/// and is not known where `width` is not, or where a `*` follows it too.
+fn item_output_position(
+    projection: &[sqlparser::ast::SelectItem],
+    index: usize,
+    width: Option<usize>,
+) -> Option<usize> {
+    use sqlparser::ast::SelectItem;
+    let star = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    if !projection[..index].iter().any(star) {
+        return Some(index);
+    }
+    if projection[index..].iter().any(star) {
+        return None;
+    }
+    width?.checked_sub(projection.len() - index)
+}
+
 fn order_by_output_position(
     order: &[(Expr, bool)],
     projection: &[sqlparser::ast::SelectItem],
+    // The output's width, when it is known: see [`item_output_position`].
+    width: Option<usize>,
 ) -> (Vec<(Expr, bool)>, Vec<usize>) {
     use sqlparser::ast::SelectItem;
     let mut unmatched = Vec::new();
@@ -21286,13 +21337,16 @@ fn order_by_output_position(
             let bare = matches!(e, Expr::Identifier(_))
                 .then(|| ident_name(e))
                 .flatten();
-            let position = projection.iter().position(|item| match item {
-                SelectItem::UnnamedExpr(expr) => expr == e,
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
-                }
-                _ => false,
-            });
+            let position = projection
+                .iter()
+                .position(|item| match item {
+                    SelectItem::UnnamedExpr(expr) => expr == e,
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
+                    }
+                    _ => false,
+                })
+                .and_then(|index| item_output_position(projection, index, width));
             match position {
                 Some(pos) => (
                     Expr::Value(sqlparser::ast::Value::Number((pos + 1).to_string(), false)),
@@ -25206,7 +25260,10 @@ async fn query_sources(
                     }
                 }
             }
-            let tables = known && Box::pin(stored_tables_only(db, select, &ctes)).await;
+            // Read only for `HAVING`'s warning (see `selectref::Source`).
+            let tables = known
+                && select.having.is_some()
+                && Box::pin(stored_tables_only(db, select, &ctes)).await;
             let columns = known.then(|| crate::selectref::Source {
                 // The columns a bare name can be: not the two a `USING` or
                 // `NATURAL` join made one of.

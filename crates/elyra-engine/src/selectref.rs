@@ -88,7 +88,9 @@ pub(crate) struct Source {
     /// Whether every relation is a stored table -- no view, CTE or derived
     /// table, which MySQL may merge into the query, a column of one then
     /// reading as the select list's alias over it (see `exec::groups`): where
-    /// MySQL is known to take a table's column over an item.
+    /// MySQL is known to take a table's column over an item. Read for
+    /// `HAVING` only, and found out only for a SELECT that has one (false
+    /// for the others).
     pub(crate) tables: bool,
 }
 
@@ -162,6 +164,11 @@ fn for_each_select(body: &SetExpr, each: &mut dyn FnMut(&Select)) {
 /// have it ([`resolve_named`]). Without one, a `GROUP BY` name an item takes
 /// for something else, which the table's column may be taken over.
 pub(crate) fn needs_sources(select: &Select, order_by: Option<&OrderBy>) -> bool {
+    // A subquery of it whose `HAVING` reads a name of this query's FROM
+    // ([`outer_column`]).
+    if subquery_having_reads_outer(select, order_by) {
+        return true;
+    }
     let groups = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty());
     if !groups && order_by.is_none() && select.having.is_none() {
         return false;
@@ -219,6 +226,57 @@ pub(crate) fn needs_sources(select: &Select, order_by: Option<&OrderBy>) -> bool
     needs || named
 }
 
+/// Whether a subquery in an expression of `select` (or of its `ORDER BY`)
+/// has a `HAVING` with a bare name, outside aggregates, that neither its
+/// select list nor its `GROUP BY` has: an outer query's column to MySQL.
+fn subquery_having_reads_outer(select: &Select, order_by: Option<&OrderBy>) -> bool {
+    struct Find(bool);
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<()> {
+            for_each_select(&query.body, &mut |select| {
+                self.0 |= having_reads_unlisted_name(select);
+            });
+            if self.0 {
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut find = Find(false);
+    let _ = select.projection.visit(&mut find);
+    let _ = select.selection.visit(&mut find);
+    let _ = select.having.visit(&mut find);
+    let _ = select.group_by.visit(&mut find);
+    if let Some(order_by) = order_by {
+        let _ = order_by.exprs.visit(&mut find);
+    }
+    find.0
+}
+
+/// Whether `select`'s `HAVING` has a bare name, outside aggregates, that
+/// neither its select list nor its `GROUP BY` has.
+fn having_reads_unlisted_name(select: &Select) -> bool {
+    let (Some(having), Some(items)) = (&select.having, items(&select.projection)) else {
+        return false;
+    };
+    let groups = group_columns(select);
+    let mut found = false;
+    for_each_column(having, &mut |parts| {
+        if let [ident] = parts {
+            found |= ident.quote_style != Some('"')
+                && find(&items, &ident.value) == Found::Nothing
+                && !groups.iter().any(|group| {
+                    group
+                        .last()
+                        .is_some_and(|last| same_name(&last.value, &ident.value))
+                });
+        }
+    });
+    found
+}
+
 /// Whether the FROM of `select` has more than one relation, which can have
 /// a column by the same name.
 fn joins(select: &Select) -> bool {
@@ -273,6 +331,8 @@ pub(crate) fn resolve(stmt: &mut Statement, sources: &Sources) -> Result<()> {
     let mut resolver = Resolver {
         sources,
         error: None,
+        subqueries: 0,
+        frames: Vec::new(),
     };
     let _ = VisitMut::visit(stmt, &mut resolver);
     match resolver.error {
@@ -287,22 +347,50 @@ pub(crate) fn resolve(stmt: &mut Statement, sources: &Sources) -> Result<()> {
 struct Resolver<'a> {
     sources: &'a Sources,
     error: Option<Error>,
+    /// Depth inside subqueries of expressions, whose queries see the
+    /// columns of the queries around them.
+    subqueries: usize,
+    /// The FROMs of the queries the walk is inside, innermost last, each
+    /// with the subquery depth it is at: a query sees those at a smaller
+    /// depth (a derived table does not see the query whose FROM it is in).
+    frames: Vec<(usize, FromColumns<'a>)>,
 }
 
 impl VisitorMut for Resolver<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        match resolve_query(query, self.sources) {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(error) => {
-                self.error = Some(error);
-                ControlFlow::Break(())
-            }
+        let depth = self.subqueries;
+        // The queries around this one whose columns it sees, innermost first.
+        let outer = (depth > 0).then(|| {
+            self.frames
+                .iter()
+                .rev()
+                .filter(|(at, _)| *at < depth)
+                .map(|(_, from)| from.clone())
+                .collect::<Vec<_>>()
+        });
+        if let Err(error) = resolve_query(query, self.sources, outer.as_deref()) {
+            self.error = Some(error);
+            return ControlFlow::Break(());
         }
+        let frame = match query.body.as_ref() {
+            SetExpr::Select(select) => FromColumns::new(select, self.sources, None),
+            _ => FromColumns::unknown(),
+        };
+        self.frames.push((depth, frame));
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, _: &mut Query) -> ControlFlow<()> {
+        self.frames.pop();
+        ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if is_subquery(expr) {
+            self.subqueries += 1;
+        }
         if let Expr::Function(Function {
             over: Some(WindowType::WindowSpec(spec)),
             ..
@@ -312,6 +400,13 @@ impl VisitorMut for Resolver<'_> {
                 self.error = Some(error);
                 return ControlFlow::Break(());
             }
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+        if is_subquery(expr) {
+            self.subqueries -= 1;
         }
         ControlFlow::Continue(())
     }
@@ -520,9 +615,13 @@ fn position(index: usize) -> Expr {
     Expr::Value(SqlValue::Number((index + 1).to_string(), false))
 }
 
-fn resolve_query(query: &mut Query, sources: &Sources) -> Result<()> {
+fn resolve_query(
+    query: &mut Query,
+    sources: &Sources,
+    outer: Option<&[FromColumns]>,
+) -> Result<()> {
     match query.body.as_mut() {
-        SetExpr::Select(select) => resolve_select(select, query.order_by.as_mut(), sources)?,
+        SetExpr::Select(select) => resolve_select(select, query.order_by.as_mut(), sources, outer)?,
         SetExpr::SetOperation { .. } => {
             // The branches written without parentheses are SELECTs of this
             // query; a parenthesized one is a query of its own, walked on its
@@ -530,7 +629,7 @@ fn resolve_query(query: &mut Query, sources: &Sources) -> Result<()> {
             let mut failure = None;
             for_each_branch(query.body.as_mut(), &mut |select| {
                 if failure.is_none() {
-                    failure = resolve_select(select, None, sources).err();
+                    failure = resolve_select(select, None, sources, outer).err();
                 }
             });
             if let Some(error) = failure {
@@ -577,6 +676,7 @@ fn resolve_select(
     select: &mut Select,
     order_by: Option<&mut OrderBy>,
     sources: &Sources,
+    outer: Option<&[FromColumns]>,
 ) -> Result<()> {
     check_named_windows(select)?;
     let groups = matches!(&select.group_by, GroupByExpr::Expressions(e, _) if !e.is_empty());
@@ -596,17 +696,18 @@ fn resolve_select(
     }
     let from_position = group_positions(select)?;
     let Some(items) = items(&select.projection) else {
+        aliases_over_stars(select, order_by);
         // `t.*` beside the other items: `HAVING` reads the relation's
         // columns, and no other relation's.
         if let (Some(having), Some((wildcards, items))) =
             (&select.having, qualified_wildcards(&select.projection))
         {
-            let from = FromColumns::new(select, sources);
+            let from = FromColumns::new(select, sources, outer);
             check_qualified_having(having, &items, &wildcards, &group_columns(select), &from)?;
         }
         return Ok(());
     };
-    let from = FromColumns::new(select, sources);
+    let from = FromColumns::new(select, sources, outer);
     if let Some(order_by) = order_by {
         for order in &mut order_by.exprs {
             let Some(name) = bare_name(&order.expr) else {
@@ -640,6 +741,70 @@ fn resolve_select(
     resolve_group_by(select, &items, &from, &from_position)?;
     resolve_having(select, &items, &from)?;
     Ok(())
+}
+
+/// `ORDER BY name` and `HAVING name` beside a `*`, where an item that is
+/// not a column goes by the name (`SELECT t.*, COUNT(*) AS c ... ORDER BY
+/// c`): the item, which MySQL takes over the column `c` the `*` has. Put in
+/// as its expression, so the column does not make the name ambiguous. Not
+/// for a subquery, run once in the select list.
+fn aliases_over_stars(select: &mut Select, order_by: Option<&mut OrderBy>) {
+    let projection = &select.projection;
+    let item = |name: &str| -> Option<Expr> {
+        let mut named = projection.iter().filter_map(|item| match item {
+            SelectItem::ExprWithAlias { expr, alias } if same_name(&alias.value, name) => {
+                Some(expr)
+            }
+            _ => None,
+        });
+        let (Some(expr), None) = (named.next(), named.next()) else {
+            return None;
+        };
+        (column_parts(expr).is_none() && !has_subquery(expr)).then(|| expr.clone())
+    };
+    if let Some(order_by) = order_by {
+        for order in &mut order_by.exprs {
+            if let Some(expr) = bare_name(&order.expr).and_then(item) {
+                order.expr = expr;
+            }
+        }
+    }
+    // In `HAVING`, a column `GROUP BY` names goes first (MySQL warns 1052):
+    // left to the executor.
+    let groups = group_columns(select);
+    if let Some(mut having) = select.having.take() {
+        replace_names(&mut having, &mut |name| {
+            let grouped = groups.iter().any(|group| {
+                group
+                    .last()
+                    .is_some_and(|last| same_name(&last.value, name))
+            });
+            if grouped {
+                return None;
+            }
+            item(name)
+        });
+        select.having = Some(having);
+    }
+}
+
+/// Whether `expr` has a subquery.
+fn has_subquery(expr: &Expr) -> bool {
+    struct Find(bool);
+    impl Visitor for Find {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            if is_subquery(expr) {
+                self.0 = true;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut find = Find(false);
+    let _ = expr.visit(&mut find);
+    find.0
 }
 
 /// A select-list position as MySQL reads one in `ORDER BY` and `GROUP BY`:
@@ -806,6 +971,7 @@ fn first_select(body: &SetExpr) -> Option<&Select> {
 }
 
 /// What a SELECT's FROM is known to have, for reading a name against it.
+#[derive(Clone)]
 struct FromColumns<'a> {
     /// The FROM's columns, when they are known.
     columns: Option<&'a [(Vec<String>, String)]>,
@@ -817,6 +983,11 @@ struct FromColumns<'a> {
     /// The name of the FROM's one relation, when it has one: the fallback
     /// when its columns are not known.
     qualifier: Option<Vec<Ident>>,
+    /// For a subquery of an expression, which sees the columns of the
+    /// queries around it, their FROMs, innermost first: a name `HAVING` does
+    /// not find in the select list or `GROUP BY` is an outer query's there,
+    /// as in MySQL. `None` for a query that sees none.
+    outer: Option<Vec<FromColumns<'a>>>,
 }
 
 /// A name read against a FROM.
@@ -836,7 +1007,7 @@ enum InFrom {
 }
 
 impl<'a> FromColumns<'a> {
-    fn new(select: &Select, sources: &'a Sources) -> Self {
+    fn new(select: &Select, sources: &'a Sources, outer: Option<&[FromColumns<'a>]>) -> Self {
         let source = sources
             .get(&from_key(select))
             .and_then(|source| source.as_ref());
@@ -853,7 +1024,30 @@ impl<'a> FromColumns<'a> {
             tables,
             coalescing,
             qualifier: single_relation(select),
+            outer: outer.map(<[_]>::to_vec),
         }
+    }
+
+    /// A FROM nothing is known of.
+    fn unknown() -> Self {
+        FromColumns {
+            columns: None,
+            tables: false,
+            coalescing: false,
+            qualifier: None,
+            outer: None,
+        }
+    }
+
+    /// Whether a relation of the FROM goes by `table`.
+    fn has_relation(&self, table: &str) -> bool {
+        self.columns.is_some_and(|columns| {
+            columns.iter().any(|(qualifier, _)| {
+                qualifier
+                    .last()
+                    .is_some_and(|q| q.eq_ignore_ascii_case(table))
+            })
+        })
     }
 
     fn lookup(&self, name: &str) -> InFrom {
@@ -1304,11 +1498,23 @@ fn resolve_having(select: &mut Select, items: &[Item], from: &FromColumns) -> Re
                     (Some(column), InFrom::Ambiguous) if column.len() > 1 => {
                         Some(Expr::CompoundIdentifier(column.clone()))
                     }
-                    // Neither the select list nor `GROUP BY` has it.
-                    (None, InFrom::Ambiguous | InFrom::Column(_)) => {
-                        failure = Some(Error::UnknownColumnIn(name.to_string(), "having clause"));
-                        None
-                    }
+                    // Neither the select list nor `GROUP BY` has it: an
+                    // outer query's column, in a subquery.
+                    (None, in_from) => match &from.outer {
+                        Some(outer) => match outer_column(outer, from, name) {
+                            Ok(column) => column,
+                            Err(error) => {
+                                failure = Some(error);
+                                None
+                            }
+                        },
+                        None if matches!(in_from, InFrom::Ambiguous | InFrom::Column(_)) => {
+                            failure =
+                                Some(Error::UnknownColumnIn(name.to_string(), "having clause"));
+                            None
+                        }
+                        None => None,
+                    },
                     _ => None,
                 };
             }
@@ -1367,7 +1573,9 @@ fn check_qualified_having(
     let Some(columns) = from.columns else {
         return Ok(());
     };
-    if from.coalescing {
+    // A subquery's `HAVING t.c` is the outer query's `t` where this one's
+    // select list and `GROUP BY` do not have the column.
+    if from.coalescing || from.outer.is_some() {
         return Ok(());
     }
     // A column reference as the FROM's qualifier and name.
@@ -1460,6 +1668,35 @@ fn for_each_column(expr: &Expr, with: &mut dyn FnMut(&[Ident])) {
         }
     }
     let _ = Visit::visit(expr, &mut Columns { with, skip: 0 });
+}
+
+/// A subquery's `HAVING name` that its select list and `GROUP BY` do not
+/// have: the column of the nearest query around it that has one by the
+/// name, qualified so that the executor reads it there (MySQL does not read
+/// the subquery's own FROM for it). 1054 where none has it, as far as their
+/// FROMs are known; left as it is where one is not known, where two
+/// relations of the query around have the name, or where the subquery's own
+/// FROM has a relation by the qualifier, which would take it.
+fn outer_column(outer: &[FromColumns], from: &FromColumns, name: &str) -> Result<Option<Expr>> {
+    for frame in outer {
+        match frame.lookup(name) {
+            InFrom::Nothing => continue,
+            InFrom::Column(parts) => {
+                let shadowed = parts
+                    .len()
+                    .checked_sub(2)
+                    .is_some_and(|at| from.has_relation(&parts[at].value));
+                return Ok((!shadowed).then_some(Expr::CompoundIdentifier(parts)));
+            }
+            InFrom::Ambiguous | InFrom::Coalesced | InFrom::Unknown => return Ok(None),
+        }
+    }
+    // No query around has it, all known: MySQL does not take the subquery's
+    // own column either.
+    if outer.is_empty() || from.columns.is_none() {
+        return Ok(None);
+    }
+    Err(Error::UnknownColumnIn(name.to_string(), "having clause"))
 }
 
 /// Replace the bare identifiers of `expr` that `with` gives an expression

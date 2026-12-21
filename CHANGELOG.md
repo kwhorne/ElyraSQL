@@ -48,6 +48,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `Column 'c' in where clause is ambiguous` (`field list`, `on clause`),
   as in MySQL, where it was 1105; in the `WHERE` of a multi-table `UPDATE`
   or `DELETE` too.
+- `ORDER BY t.id` beside `t.*` in a grouped query (`SELECT t.*, COUNT(x.id)
+  AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.id`, a
+  common ORM shape) sorted by another column: the item's place in the
+  select list was taken for its output column, which the `*` shifts. Any
+  `ORDER BY` expression after a `*` is read at its output column now. And
+  `ORDER BY c` or `HAVING c` beside a `*`, where an item that is not a
+  column goes by `c` (`SELECT t.*, COUNT(*) AS c ... ORDER BY c`), reads the
+  item as MySQL does, where it was 1052.
+- A subquery's `HAVING name` that neither its select list nor its `GROUP
+  BY` has reads the query around it, as in MySQL, even where the
+  subquery's FROM has a column by the name; 1054 where no query around has
+  it. `SELECT t.id, (SELECT MAX(v) FROM x GROUP BY t_id HAVING t_id = id)
+  FROM t` read `x.id` (the same value on every row), and `... IN (SELECT
+  t_id FROM x GROUP BY t_id HAVING COUNT(*) > id)` failed with 1054.
+- `SELECT t.status ... GROUP BY t.status WITH ROLLUP HAVING status = 1`
+  failed with 1054: the rolled-up rows lost the item's name.
 
 ## [1.13.36] - 2026-12-21
 

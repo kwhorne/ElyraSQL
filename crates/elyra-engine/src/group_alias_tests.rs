@@ -15,6 +15,11 @@ const SETUP: &[&str] = &[
     "INSERT INTO t1 VALUES (1,1,30),(2,1,20),(3,2,10)",
     "INSERT INTO t2 VALUES (1,5,100),(2,6,300),(3,5,200)",
     "CREATE VIEW v1 AS SELECT id, c, a FROM t1",
+    "CREATE TABLE t (id INT PRIMARY KEY, name VARCHAR(20), status INT, c INT)",
+    "CREATE TABLE x (id INT PRIMARY KEY, t_id INT, v INT, c INT, name VARCHAR(20))",
+    "INSERT INTO t VALUES (1,'a',1,10),(2,'b',0,20),(3,'c',1,30)",
+    "INSERT INTO x VALUES (1,1,5,100,'p'),(2,1,7,200,'q'),(3,2,9,300,'r'),(4,1,1,100,'s')",
+    "CREATE VIEW vt AS SELECT id, name, status, c FROM t",
 ];
 
 const FULL: &str = "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES";
@@ -1166,6 +1171,598 @@ async fn where_on_and_the_select_list_name_the_clause_of_an_ambiguous_name() {
             (
                 "SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 0 UNION SELECT 1",
                 Err((1052, "Column 'c' in where clause is ambiguous")),
+                &[],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// A subquery's `HAVING name` that neither its select list nor its `GROUP
+/// BY` has: the column of the query around it, even where the subquery's
+/// own FROM has a column by the name (MySQL reads that one only through
+/// the select list or `GROUP BY`); 1054 where no query around has it. Also
+/// in a view and a prepared statement. Tables `t` and `x`.
+#[tokio::test]
+async fn subquery_having_reads_a_name_of_the_query_around_it() {
+    check(
+        &[FULL, NOT_FULL],
+        &[
+            (
+                "SELECT COUNT(*) FROM (SELECT * FROM t) a JOIN x ON x.t_id = a.id GROUP BY a.c HAVING c > 5 ORDER BY 1",
+                Ok(&["1", "3"]),
+                &[],
+            ),
+            (
+                "SELECT COUNT(*) FROM (SELECT * FROM t) a JOIN x ON x.t_id = a.id GROUP BY a.c HAVING a.c > 5 ORDER BY 1",
+                Ok(&["1", "3"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING MAX(x.v + t.c) > 15) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x JOIN t t2 ON t2.id = x.t_id WHERE x.t_id = t.id HAVING MAX(x.v + t.c) > 15) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING MAX(x.v) > (SELECT MIN(v) FROM x)) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING SUM(x.v) > 10 ORDER BY MAX(x.v) LIMIT 1) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT DISTINCT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY x.c HAVING MAX(x.v) > 0 ORDER BY 1 LIMIT 1) AS k FROM t ORDER BY 1",
+                Ok(&["1 1", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING MIN(x.v) < 2) = 3 ORDER BY 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x GROUP BY x.t_id HAVING x.t_id = t.id) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x GROUP BY x.t_id HAVING x.t_id = id) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x GROUP BY x.t_id HAVING x.t_id = status) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 NULL", "3 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > status) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > t.c / 10) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING MAX(x.v) > t.status) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x JOIN t t2 ON t2.id = x.t_id WHERE x.t_id = t.id HAVING MAX(x.v) > t.status) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x JOIN t t2 ON t2.id = x.t_id WHERE x.t_id = t.id HAVING MAX(x.v) > name) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &["Warning 1292 Truncated incorrect DOUBLE value: 'a'", "Warning 1292 Truncated incorrect DOUBLE value: 'b'"],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING MAX(x.v) > t.status) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING MAX(x.v) > status) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x JOIN t t2 ON t2.id = x.t_id WHERE x.t_id = t.id GROUP BY x.t_id HAVING MAX(x.v) > t.status) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x JOIN t t2 ON t2.id = x.t_id WHERE x.t_id = t.id GROUP BY x.t_id HAVING MAX(x.v) > t.c / 10) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT x.t_id FROM x JOIN vt ON vt.id = x.t_id WHERE x.t_id = t.id GROUP BY x.t_id HAVING COUNT(*) > t.status) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE t.id IN (SELECT x.t_id FROM x JOIN t t2 ON t2.id = x.t_id GROUP BY x.t_id HAVING MAX(x.v) > 6) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE (SELECT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING MAX(x.v) > t.status) > 0 ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT SUM(x.v) FROM x JOIN t AS tt ON tt.id = x.t_id WHERE x.t_id = t.id GROUP BY tt.id HAVING tt.id = t.id) AS k FROM t ORDER BY t.id",
+                Ok(&["1 13", "2 9", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT SUM(x.v) FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING MAX(x.v) > 1 AND t.status = 1) AS k FROM t ORDER BY t.id",
+                Ok(&["1 13", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > c / 10) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT MAX(v) FROM x GROUP BY t_id HAVING t_id = id) AS k FROM t ORDER BY t.id",
+                Ok(&["1 7", "2 9", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT MAX(v) FROM x GROUP BY t_id HAVING t_id = t.id) AS k FROM t ORDER BY t.id",
+                Ok(&["1 7", "2 9", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT MAX(v) FROM x WHERE x.t_id = t.id HAVING MAX(v) > status) AS k FROM t ORDER BY t.id",
+                Ok(&["1 7", "2 9", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT MAX(v) FROM x WHERE x.t_id = t.id HAVING MAX(v) > name) AS k FROM t ORDER BY t.id",
+                Ok(&["1 7", "2 9", "3 NULL"]),
+                &["Warning 1292 Truncated incorrect DOUBLE value: 'a'", "Warning 1292 Truncated incorrect DOUBLE value: 'b'"],
+            ),
+            (
+                "SELECT t.id, (SELECT MAX(v) FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING MAX(v) > name) AS k FROM t ORDER BY t.id",
+                Ok(&["1 7", "2 9", "3 NULL"]),
+                &["Warning 1292 Truncated incorrect DOUBLE value: 'a'", "Warning 1292 Truncated incorrect DOUBLE value: 'b'"],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = t.id HAVING MAX(x.v) > c / 100) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = t.id GROUP BY t_id HAVING MAX(x.v) > c / 100) ORDER BY t.id",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT d.id, COUNT(*) n FROM (SELECT t.id, x.v FROM t JOIN x ON x.t_id = t.id) d GROUP BY d.id HAVING MAX(d.v) > 6 ORDER BY d.id",
+                Ok(&["1 3", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT d.id, n FROM (SELECT t.id, COUNT(*) n FROM t JOIN x ON x.t_id = t.id GROUP BY t.id HAVING MAX(x.v) > 6) d ORDER BY d.id",
+                Ok(&["1 3", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT * FROM (SELECT t.id, COUNT(*) n FROM t JOIN x ON x.t_id = t.id GROUP BY t.id HAVING MAX(x.v) > 6) d ORDER BY d.id",
+                Ok(&["1 3", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT * FROM (SELECT t.id, COUNT(*) n FROM t JOIN x ON x.t_id = t.id GROUP BY t.id HAVING MAX(x.v) > 6 ORDER BY t.id LIMIT 5) d ORDER BY d.id",
+                Ok(&["1 3", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT * FROM (SELECT t.id, COUNT(*) n FROM t JOIN x ON x.t_id = t.id WHERE x.t_id = t.id GROUP BY t.id HAVING MAX(x.v) > 6 AND MIN(t.c) > 0) d ORDER BY d.id",
+                Ok(&["1 3", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x x2 WHERE x2.t_id = t.id) AS sub, COUNT(*) n FROM t JOIN x ON x.t_id = t.id GROUP BY t.id HAVING MAX(x.v) > 6 ORDER BY 1",
+                Ok(&["1 3 3", "2 1 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, COUNT(*) n FROM t JOIN x ON x.t_id = t.id WHERE EXISTS (SELECT 1 FROM x x2 WHERE x2.t_id = t.id) GROUP BY t.id HAVING MAX(x.v) > 6 ORDER BY 1",
+                Ok(&["1 3", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, COUNT(*) n FROM t JOIN x ON x.t_id = t.id WHERE x.v > (SELECT MIN(v) FROM x x2 WHERE x2.t_id = t.id) - 10 GROUP BY t.id HAVING MAX(x.v) > 6 ORDER BY 1",
+                Ok(&["1 3", "2 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT SUM(x2.v) FROM x x2 WHERE x2.t_id = t.id GROUP BY x2.t_id HAVING MAX(x2.c) > 150) AS s FROM t ORDER BY 1",
+                Ok(&["1 13", "2 9", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT SUM(x2.v) FROM x x2 JOIN t t2 ON t2.id = x2.t_id WHERE x2.t_id = t.id GROUP BY x2.t_id HAVING MAX(t2.c) > 15) AS s FROM t ORDER BY 1",
+                Ok(&["1 NULL", "2 9", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > id) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) >= t.id) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING SUM(v) > c / 10) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING SUM(v) > c) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING SUM(v) > t.c / 2) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT o.id FROM t o WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = o.id GROUP BY x.t_id HAVING COUNT(*) > status) ORDER BY 1",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT o.id FROM t o WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = o.id GROUP BY x.t_id HAVING COUNT(*) > o.status) ORDER BY 1",
+                Ok(&["1", "2"]),
+                &[],
+            ),
+            (
+                "SELECT o.id FROM t o WHERE (SELECT COUNT(*) FROM x WHERE x.t_id = o.id HAVING MIN(x.id) <= id) > 0 ORDER BY 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT o.id, (SELECT MAX(x.v) FROM x WHERE x.t_id = o.id HAVING MAX(x.v) > name) FROM t o ORDER BY 1",
+                Ok(&["1 7", "2 9", "3 NULL"]),
+                &["Warning 1292 Truncated incorrect DOUBLE value: 'a'", "Warning 1292 Truncated incorrect DOUBLE value: 'b'"],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x GROUP BY x.c HAVING x.c > t.c * 10 LIMIT 1) AS k FROM t ORDER BY 1",
+                Ok(&["1 1", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x GROUP BY c HAVING t.c > 15 LIMIT 1) AS k FROM t ORDER BY 1",
+                Ok(&["1 NULL", "2 2", "3 2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY c HAVING t.c > 15 LIMIT 1) AS k FROM t ORDER BY 1",
+                Ok(&["1 NULL", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY x.c HAVING t.c > 15 LIMIT 1) AS k FROM t ORDER BY 1",
+                Ok(&["1 NULL", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT x.c FROM x WHERE x.t_id = t.id GROUP BY x.c HAVING t.c > 5 ORDER BY 1 LIMIT 1) AS k FROM t ORDER BY 1",
+                Ok(&["1 100", "2 300", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = t.id GROUP BY c HAVING t.c > 15) ORDER BY 1",
+                Ok(&["2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM x WHERE x.t_id = t.id GROUP BY x.name HAVING t.name = 'a') ORDER BY 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > v) AS k FROM t ORDER BY 1",
+                Err((1054, "Unknown column 'v' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id GROUP BY x.t_id HAVING x.t_id = v) AS k FROM t ORDER BY 1",
+                Err((1054, "Unknown column 'v' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT MAX(v) FROM x GROUP BY t_id HAVING t_id = id AND MAX(v) > 0) AS k FROM t ORDER BY t.id",
+                Ok(&["1 7", "2 9", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT t_id FROM x GROUP BY t_id HAVING t_id = id) AS k FROM t ORDER BY t.id",
+                Ok(&["1 1", "2 2", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT x.id FROM x GROUP BY x.id HAVING id = 2) AS k FROM t ORDER BY t.id",
+                Ok(&["1 2", "2 2", "3 2"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x GROUP BY t_id HAVING t_id = t.id) AS k FROM t ORDER BY t.id",
+                Ok(&["1 3", "2 1", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, (SELECT COUNT(*) FROM x WHERE x.t_id = 1 HAVING COUNT(*) > status) AS k FROM t GROUP BY t.status ORDER BY 1",
+                Ok(&["0 3", "1 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*), (SELECT COUNT(*) FROM x HAVING COUNT(*) > status) AS k FROM t GROUP BY t.status ORDER BY 1",
+                Ok(&["0 1 4", "1 2 4"]),
+                &[],
+            ),
+            (
+                "SELECT t.id FROM t WHERE t.id IN (SELECT t_id FROM x GROUP BY t_id HAVING COUNT(*) > id) ORDER BY 1",
+                Ok(&["1"]),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > id + c / 100) AS k FROM t ORDER BY 1",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "SELECT (SELECT COUNT(*) FROM x HAVING COUNT(*) > id)",
+                Err((1054, "Unknown column 'id' in 'having clause'")),
+                &[],
+            ),
+            (
+                "SELECT t.id, (SELECT COUNT(*) FROM t AS u WHERE u.status = 1 HAVING COUNT(*) > t.id) AS k FROM t ORDER BY 1",
+                Ok(&["1 2", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "DROP VIEW IF EXISTS sv; CREATE VIEW sv AS SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > id) AS k FROM t; SELECT * FROM sv ORDER BY 1",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+            (
+                "PREPARE s FROM 'SELECT t.id, (SELECT COUNT(*) FROM x WHERE x.t_id = t.id HAVING COUNT(*) > id - ?) k FROM t ORDER BY 1'; SET @a = 0; EXECUTE s USING @a",
+                Ok(&["1 3", "2 NULL", "3 NULL"]),
+                &[],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// `ORDER BY` beside `t.*`: a name, qualified or not, is the output column it
+/// is, counted past the columns the `*` stands for; an item that is not a
+/// column goes by its alias over a column of the `*` (`SELECT t.*, COUNT(*)
+/// AS c ... ORDER BY c`).
+#[tokio::test]
+async fn order_by_beside_a_star_reads_the_right_output_column() {
+    check(
+        &[FULL, NOT_FULL],
+        &[
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.id",
+                Ok(&["1 a 1 10 3", "2 b 0 20 1", "3 c 1 30 0"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.id DESC",
+                Ok(&["3 c 1 30 0", "2 b 0 20 1", "1 a 1 10 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id HAVING n > 0 ORDER BY t.id",
+                Ok(&["1 a 1 10 3", "2 b 0 20 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.name DESC",
+                Ok(&["3 c 1 30 0", "2 b 0 20 1", "1 a 1 10 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY n, t.id",
+                Ok(&["3 c 1 30 0", "2 b 0 20 1", "1 a 1 10 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY MAX(x.v) DESC, t.id",
+                Ok(&["2 b 0 20 1", "1 a 1 10 3", "3 c 1 30 0"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.c DESC",
+                Ok(&["3 c 1 30 0", "2 b 0 20 1", "1 a 1 10 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, MAX(x.v) AS m FROM t JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY MIN(x.c), t.id",
+                Ok(&["1 a 1 10 7", "2 b 0 20 9"]),
+                &[],
+            ),
+            (
+                "SELECT t.id AS k, t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.status, t.id",
+                Ok(&["2 2 b 0 20 1", "1 1 a 1 10 3", "3 3 c 1 30 0"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, x.v FROM t JOIN x ON x.t_id = t.id ORDER BY x.v",
+                Ok(&["1 a 1 10 1", "1 a 1 10 5", "1 a 1 10 7", "2 b 0 20 9"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, x.v FROM t JOIN x ON x.t_id = t.id ORDER BY x.c DESC, x.v",
+                Ok(&["2 b 0 20 9", "1 a 1 10 7", "1 a 1 10 1", "1 a 1 10 5"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, x.v AS name FROM t JOIN x ON x.t_id = t.id ORDER BY name",
+                Err((1052, "Column 'name' in order clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t.*, x.v AS name FROM t JOIN x ON x.t_id = t.id ORDER BY t.name, x.v",
+                Ok(&["1 a 1 10 1", "1 a 1 10 5", "1 a 1 10 7", "2 b 0 20 9"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, x.* FROM t JOIN x ON x.t_id = t.id ORDER BY x.v",
+                Ok(&["1 a 1 10 4 1 1 100 s", "1 a 1 10 1 1 5 100 p", "1 a 1 10 2 1 7 200 q", "2 b 0 20 3 2 9 300 r"]),
+                &[],
+            ),
+            (
+                "SELECT *, COUNT(*) AS n FROM t GROUP BY id ORDER BY t.id DESC",
+                Ok(&["3 c 1 30 1", "2 b 0 20 1", "1 a 1 10 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(*) AS n FROM t GROUP BY id ORDER BY id DESC",
+                Ok(&["3 c 1 30 1", "2 b 0 20 1", "1 a 1 10 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(*) AS c FROM t GROUP BY id ORDER BY c DESC, id",
+                Ok(&["1 a 1 10 1", "2 b 0 20 1", "3 c 1 30 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS status FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY status, t.id",
+                Ok(&["3 c 1 30 0", "2 b 0 20 1", "1 a 1 10 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(x.id) AS n FROM t LEFT JOIN x ON x.t_id = t.id WHERE t.id < 3 GROUP BY t.id ORDER BY t.id DESC LIMIT 1",
+                Ok(&["2 b 0 20 1"]),
+                &[],
+            ),
+            (
+                "SELECT x.*, t.name FROM x JOIN t ON t.id = x.t_id ORDER BY t.name DESC, x.id",
+                Ok(&["3 2 9 300 r b", "1 1 5 100 p a", "2 1 7 200 q a", "4 1 1 100 s a"]),
+                &[],
+            ),
+            (
+                "SELECT *, COUNT(*) AS c FROM t GROUP BY id ORDER BY c DESC, id",
+                Ok(&["1 a 1 10 1", "2 b 0 20 1", "3 c 1 30 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, t.c * 2 AS c FROM t ORDER BY c DESC",
+                Ok(&["3 c 1 30 60", "2 b 0 20 40", "1 a 1 10 20"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, -t.c AS c FROM t ORDER BY c",
+                Ok(&["3 c 1 30 -30", "2 b 0 20 -20", "1 a 1 10 -10"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, SUM(x.v) AS c FROM t JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY c",
+                Ok(&["2 b 0 20 9", "1 a 1 10 13"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, x.v AS c FROM t JOIN x ON x.t_id = t.id ORDER BY c, x.id",
+                Err((1052, "Column 'c' in order clause is ambiguous")),
+                &[],
+            ),
+            (
+                "SELECT t.*, COUNT(*) AS c FROM t GROUP BY id HAVING c > 0 ORDER BY c DESC, id",
+                Ok(&["1 a 1 10 1", "2 b 0 20 1", "3 c 1 30 1"]),
+                &[],
+            ),
+            (
+                "SELECT t.*, ROW_NUMBER() OVER (ORDER BY t.id DESC) AS c FROM t ORDER BY c",
+                Ok(&["3 c 1 30 1", "2 b 0 20 2", "1 a 1 10 3"]),
+                &[],
+            ),
+        ],
+    )
+    .await;
+}
+
+/// `WITH ROLLUP` and `HAVING name` of a grouped column the select list has
+/// qualified (`SELECT t.status ... GROUP BY t.status WITH ROLLUP HAVING
+/// status = 1`): the column, NULL on the rows that roll it away.
+#[tokio::test]
+async fn with_rollup_having_reads_a_grouped_column_by_name() {
+    check(
+        &[FULL, NOT_FULL],
+        &[
+            (
+                "SELECT status, COUNT(*) FROM t GROUP BY status WITH ROLLUP HAVING status = 1",
+                Ok(&["1 2"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*) FROM t GROUP BY t.status WITH ROLLUP HAVING status = 1",
+                Ok(&["1 2"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*) FROM t GROUP BY t.status WITH ROLLUP HAVING t.status = 1",
+                Ok(&["1 2"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*) FROM t JOIN x ON t.id = x.t_id GROUP BY t.status WITH ROLLUP HAVING t.status = 1",
+                Ok(&["1 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*) FROM t JOIN x ON t.id = x.t_id GROUP BY t.status WITH ROLLUP HAVING status = 1",
+                Ok(&["1 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.status AS s, COUNT(*) FROM t JOIN x ON t.id = x.t_id GROUP BY t.status WITH ROLLUP HAVING s = 1",
+                Ok(&["1 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*) AS n FROM t JOIN x ON t.id = x.t_id GROUP BY t.status WITH ROLLUP HAVING n > 1",
+                Ok(&["1 3", "NULL 4"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, t.id, COUNT(*) FROM t GROUP BY t.status, t.id WITH ROLLUP HAVING status = 1 OR id IS NULL",
+                Ok(&["0 NULL 1", "1 1 1", "1 3 1", "1 NULL 2", "NULL NULL 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*) FROM t GROUP BY t.status WITH ROLLUP",
+                Ok(&["0 1", "1 2", "NULL 3"]),
+                &[],
+            ),
+            (
+                "SELECT t.status, COUNT(*) FROM t GROUP BY t.status WITH ROLLUP HAVING status IS NULL",
+                Ok(&["NULL 3"]),
                 &[],
             ),
         ],
