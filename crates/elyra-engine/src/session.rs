@@ -1051,6 +1051,12 @@ impl Session {
             .swap(false, std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// [`Self::take_group_checked_at_prepare`], which stays as it is.
+    pub(crate) fn group_checked_at_prepare(&self) -> bool {
+        self.group_checked_at_prepare
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The names for the statement about to run, once.
     pub(crate) fn take_parameter_names(&self) -> Option<crate::sqlprepare::ParameterNames> {
         self.parameter_names.lock().unwrap().take()

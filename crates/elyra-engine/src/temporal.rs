@@ -499,8 +499,9 @@ pub(crate) fn rewrite(statements: &mut [Statement]) {
     }
 }
 
-/// Give each unnamed select-list item that holds a valid temporal literal its
-/// written text as its name, before the literal is rewritten.
+/// Give each unnamed select-list item that holds a valid temporal literal, or
+/// a comparison of rows ([`crate::rowcmp`]), its written text as its name,
+/// before the literal or the comparison is rewritten.
 fn name_items(body: &mut SetExpr) {
     match body {
         SetExpr::Select(select) => {
@@ -698,7 +699,8 @@ pub(crate) fn bind_name(name: &str, value: &dyn Fn(usize) -> Option<String>) -> 
     out
 }
 
-/// Whether `expr` holds a temporal literal [`rewrite`] will turn into a cast.
+/// Whether `expr` holds a temporal literal [`rewrite`] will turn into a cast,
+/// or a comparison of rows.
 fn has_literal(expr: &Expr) -> bool {
     // `{d 'x'}` is `'x'`, and `{d ?}` is `?`, in name too.
     if let Some((_, Expr::Value(_))) = odbc(expr) {
@@ -714,7 +716,7 @@ fn has_literal(expr: &Expr) -> bool {
                     return ControlFlow::Break(());
                 }
             }
-            if odbc(expr).is_some() {
+            if odbc(expr).is_some() || crate::rowcmp::renames(expr) {
                 self.0 = true;
                 return ControlFlow::Break(());
             }
@@ -739,9 +741,11 @@ pub(crate) fn error(data_type: &DataType, value: &str) -> Option<Error> {
     })
 }
 
-/// Report the first temporal literal [`rewrite`] left in `statements`.
-pub(crate) fn check(statements: &[Statement]) -> Result<()> {
-    struct Check(Option<Error>);
+/// Report the first temporal literal [`rewrite`] left in `statements`. The
+/// walk also finds whether there is anything for [`crate::rowcmp::lower`] to
+/// do, which it answers: a large `INSERT` is not walked once more for it.
+pub(crate) fn check(statements: &[Statement]) -> Result<bool> {
+    struct Check(Option<Error>, bool);
     impl Visitor for Check {
         type Break = ();
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
@@ -751,17 +755,18 @@ pub(crate) fn check(statements: &[Statement]) -> Result<()> {
                     return ControlFlow::Break(());
                 }
             }
+            self.1 |= crate::rowcmp::concerns(expr);
             ControlFlow::Continue(())
         }
     }
-    let mut check = Check(None);
+    let mut check = Check(None, false);
     for statement in statements {
         let _ = statement.visit(&mut check);
         if let Some(e) = check.0.take() {
             return Err(e);
         }
     }
-    Ok(())
+    Ok(check.1)
 }
 
 #[cfg(test)]

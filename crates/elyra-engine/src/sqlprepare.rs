@@ -455,26 +455,21 @@ fn statement_text(value: Value) -> Result<String> {
     }
 }
 
-/// `fullgroup::check_prepared`, of `stmt` with its names as they were written.
-/// An execution reads `GROUP BY c` as the select item `c` where MySQL does,
-/// before it checks the groups; so what is refused as written is checked
-/// again as read. A statement that ran was refused here with 1055.
+/// `fullgroup::check_prepared`, of `stmt` with its names as an execution reads
+/// them: `GROUP BY c` is the select item `c` where MySQL reads it so. The
+/// warning 1052 of such a name is given here, not again when it runs.
 async fn group_check(
     sess: &Session,
     stmt: &sqlparser::ast::Statement,
     enforce: bool,
 ) -> Result<bool> {
-    let refused = match Box::pin(crate::fullgroup::check_prepared(sess, stmt, enforce)).await {
-        Ok(refusable) => return Ok(refusable),
-        Err(error) => error,
-    };
     let mut read = Box::new(stmt.clone());
-    let again = async {
-        crate::selectref_resolve(sess, &mut read).await.ok()?;
-        Some(Box::pin(crate::fullgroup::check_prepared(sess, &read, enforce)).await)
-    };
-    let again = crate::diag::scope(Default::default(), again).await;
-    again.unwrap_or(Err(refused))
+    if crate::selectref_resolve(sess, &mut read).await.is_err() {
+        // MySQL's errors for a name were `Engine::check_prepared`'s to give;
+        // another is the execution's.
+        return Ok(false);
+    }
+    Box::pin(crate::fullgroup::check_prepared(sess, &read, enforce)).await
 }
 
 /// `sql` as `execute_as` comes to parse it: its version comments code, `1--1`
@@ -678,6 +673,9 @@ impl Engine {
                         }
                         frontend.statements.remove(0)
                     }
+                    // A row compared with one of another width (1241) is
+                    // refused when it is prepared too, whatever its values.
+                    Err(error @ Error::OperandColumns(_)) => return Err(error),
                     _ => return Ok(None),
                 }
             }
@@ -732,6 +730,12 @@ impl Engine {
         }
         // As the statement reaches the check when it runs.
         crate::nestjoin::flatten(&mut stmt);
+        // An `INSERT` of another number of values than columns, too. (An
+        // account that may not write the table, whose columns it would count,
+        // is not `readable` above.)
+        if let Statement::Insert(insert) = &stmt {
+            Box::pin(crate::exec::check_insert_columns(sess, insert)).await?;
+        }
         let tag = PreparedTag::now(sess);
         let refusable = group_check(sess, &stmt, sess.only_full_group_by()).await?;
         let digest = if refusable {

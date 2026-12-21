@@ -1459,7 +1459,8 @@ impl Checker<'_> {
             .and_then(|columns| columns.get(c))
             .map(String::as_str)
             .unwrap_or("");
-        format!("{}.{column}", rel.display)
+        let display = crate::selectref::written_relation(&rel.display);
+        format!("{display}.{column}")
     }
 
     fn check_select(
@@ -1492,8 +1493,19 @@ impl Checker<'_> {
             |expr: &Expr| ctx == Ctx::In && select.having.is_none() && !has_aggregate(expr);
         if !groups.is_empty() {
             let mut det = Det::default();
+            // The items `GROUP BY` names that no other expression is.
+            let mut grouped_items = HashSet::new();
             for group in &groups {
-                let group = self.group_item(group, &scope, &items).unwrap_or(group);
+                let item = self.group_item(group, &scope, &items);
+                let group = item.unwrap_or(group);
+                if only_itself(group) {
+                    grouped_items.extend(item.and_then(|item| {
+                        items.iter().position(|other| {
+                            other.expr.as_ref().is_some_and(|e| std::ptr::eq(e, item))
+                        })
+                    }));
+                    continue;
+                }
                 match self.column_of(group, &scope) {
                     Some(col) => {
                         det.cols.insert(col);
@@ -1509,7 +1521,7 @@ impl Checker<'_> {
             let error = |n: usize, clause: String, col: String| Error::NotInGroupBy(n, clause, col);
             for (n, item) in items.iter().enumerate() {
                 let Some(expr) = &item.expr else { continue };
-                if exempt(expr) {
+                if exempt(expr) || grouped_items.contains(&n) {
                     continue;
                 }
                 if let Some(col) = self.offending(expr, &scope, &det, env, Mode::Group) {
@@ -2092,6 +2104,23 @@ impl EqIdent for str {
 impl EqIdent for String {
     fn eq_ident(&self, other: &str) -> bool {
         crate::predicate::identifier_eq(self, other)
+    }
+}
+
+/// Whether MySQL takes no other expression for `expr`, though written alike:
+/// a subquery, or a comparison of rows but for `=`, `<>` and `<=>`, which it
+/// reads as comparisons of the columns. `SELECT (SELECT ...) AS m ... GROUP
+/// BY m` groups by the item; `GROUP BY (SELECT ...)` by another expression,
+/// which determines nothing of the select list.
+pub(crate) fn only_itself(expr: &Expr) -> bool {
+    match strip(expr) {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        Expr::InList { expr, .. } => matches!(expr.as_ref(), Expr::Tuple(_)),
+        Expr::BinaryOp { left, .. } => {
+            matches!(left.as_ref(), Expr::Function(f) if crate::rowcmp::is_internal(f))
+        }
+        Expr::Function(f) => crate::rowcmp::is_internal(f),
+        _ => false,
     }
 }
 

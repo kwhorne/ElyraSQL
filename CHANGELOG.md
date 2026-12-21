@@ -58,6 +58,17 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - A function that does not exist is error 1305 (was 1235). 1235 is now for a
   function that MySQL has and ElyraSQL does not.
 - Nothing changes on disk.
+- Statements that ran and are now refused, as in MySQL: an INSERT that names
+  a column twice (1110; the last value was kept), `INSERT ... SELECT` into a
+  generated column (3105; the value was ignored), and `INSERT ... SELECT`
+  with another number of columns whose query has no row (1136).
+- A view, derived table or CTE with a column list of another length than its
+  query is 1353 (it was 1105), and `CREATE TABLE t (a INT, b INT) AS SELECT
+  1` is refused (1235).
+- `GROUP BY ... WITH ROLLUP` over a query without an aggregate gives one
+  grand-total row, not one for each row of the table, and none for an empty
+  table. The totals of `MIN(g)`, `SUM(g)` and other aggregates of a grouped
+  column were NULL, and are the totals. See Fixed.
 
 ### Added
 
@@ -96,6 +107,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `COLLATION()`, `CHARSET()` and `COERCIBILITY()`.
 - The ODBC forms `{d '...'}`, `{t '...'}`, `{ts '...'}` and `{fn ...}`.
 - `PREPARE` of `SELECT ... INTO @v`, which was a syntax error.
+- **Comparisons of rows**: `(a, b) = (1, 2)`, `<>`, `<`, `<=`, `>`, `>=`,
+  `<=>`, `ROW(a, b)`, rows of rows, and a row against a subquery's (`(a, b)
+  = (SELECT x, y ...)`), in any clause, with parameters, and in `CHECK` and
+  views; they were 1235. Columns are compared from the left with MySQL's
+  NULL logic, each by its own collation. The equality of two rows uses an
+  index or the primary key. `= ANY`, `= SOME` and `<> ALL` over a subquery
+  are `IN` and `NOT IN`. Another number of columns is 1241, at `PREPARE` too.
+- **`GROUP BY` a subquery**, correlated or not, by its alias, its position
+  or written out; it was 1235. `ONLY_FULL_GROUP_BY` reads it as MySQL does.
+- `CREATE VIEW v (a, b) AS` a query with a `*` or a `UNION`.
 
 ### Fixed
 
@@ -175,6 +196,34 @@ All notable changes to ElyraSQL are documented here. The format is based on
   list'` (had the database in it, or no clause), `Unknown database 'x'`,
   1051 for `SELECT x.*` of an unknown table (was 1235), `Unknown table 'x' in
   MULTI DELETE`. An unknown column or function is reported before 1055.
+- `SELECT *, id FROM t` and any other column beside a bare `*` over one
+  table: the column was left out of the result.
+- `ORDER BY s / COUNT(*)` and `ORDER BY s * -1`, where `s` is a select-list
+  alias, over a grouped join (1054).
+- An alias beside a `*` that is also a column's name: `SELECT t.*, id + 1 AS
+  id FROM t ORDER BY id` sorts by the item, and `SELECT t.*, COUNT(*) AS id
+  FROM t GROUP BY id` groups by the column with warning 1052 (both were
+  1052).
+- `HAVING` reads a column the select list has behind an alias: `SELECT
+  u.t_id AS tid ... GROUP BY tid HAVING t_id > 1`, `HAVING u.t_id > 1` and
+  `GROUP BY 1` (1054). Where another item had the column's name as its alias
+  (`SELECT n AS t_id, t_id AS k FROM u HAVING u.t_id > 3`), `HAVING` tested
+  that item, and gave the wrong rows.
+- A subquery in `HAVING`, `WHERE` or the select list over a table of the
+  outer query's name reads the outer column its own `HAVING` names
+  (`(SELECT COUNT(*) FROM t WHERE g = 1 HAVING COUNT(*) > t.id)`; 1054).
+- A subquery that names a column of the outer table without its table
+  (`SELECT (SELECT MAX(n) FROM u WHERE t_id = g) FROM t`) where the outer
+  query reads one table (1054).
+- `WITH ROLLUP`: a column of the select list spelled another way than in
+  `GROUP BY` (`g` and `t.g`), under an alias of its own, or from a `*`, kept
+  a value on the rows it is rolled up in; an aggregate of a grouped column
+  was NULL there; `GROUP BY g, g` made NULL of a group; `GROUPING(t.g)` with
+  `GROUP BY g` was refused.
+- `INSERT ... SELECT` with another number of columns is 1136 in every shape
+  (some were 1105), also at `PREPARE`.
+- `PREPARE` gives the errors of the names in `GROUP BY`, `HAVING` and `ORDER
+  BY` (1052, 1054, 1056), and no 1055 for a name it had not resolved.
 
 ## [1.13.37] - 2026-12-21
 
