@@ -693,17 +693,25 @@ async fn a_time_is_on_the_statements_date_in_the_session_zone() {
     }
 }
 
-/// A result column's type, whether it is an interval's text, and its width.
-type Typed = (elyra_core::ColumnType, bool, Option<u32>);
+/// A result column's type, what interval's text it is, and its width.
+type Typed = (
+    elyra_core::ColumnType,
+    Option<elyra_core::IntervalText>,
+    Option<u32>,
+);
 
 /// The type and metadata of each column of the last result of `sql`, and
 /// its rows as [`rows`] gives them.
 async fn typed(e: &Engine, s: &Session, sql: &str) -> (Vec<Typed>, Vec<String>) {
-    let mut results = e
+    let results = e
         .execute(sql, Privilege::Admin, s)
         .await
         .unwrap_or_else(|err| panic!("{sql}: {err}"));
-    let Some(QueryResult::Rows(mut stream)) = results.pop() else {
+    // The last result set: a `CALL`'s ends with its OK.
+    let Some(mut stream) = results.into_iter().rev().find_map(|r| match r {
+        QueryResult::Rows(stream) => Some(stream),
+        _ => None,
+    }) else {
         panic!("{sql}: no rows");
     };
     let columns = stream
@@ -749,7 +757,8 @@ async fn an_interval_over_text_is_text() {
     ] {
         e.execute(sql, Privilege::Admin, &s).await.unwrap();
     }
-    let text = (T::Text, true, Some(29));
+    use elyra_core::IntervalText::{Item, Stored};
+    let text = (T::Text, Some(Item), Some(29));
     let cases: &[(&str, &str, Vec<Typed>)] = &[
         (
             "SELECT '2024-01-31' + INTERVAL 1 DAY, '2024-01-31' + INTERVAL 1 HOUR, \
@@ -769,7 +778,7 @@ async fn an_interval_over_text_is_text() {
              2024-01-30 23:58:59 2024-02-29 2024-02-01 2024-01-31 01:00:00",
             [
                 vec![text.clone(); 6],
-                vec![(T::Date, false, None), (T::DateTime, false, None)],
+                vec![(T::Date, None, None), (T::DateTime, None, None)],
             ]
             .concat(),
         ),
@@ -779,19 +788,19 @@ async fn an_interval_over_text_is_text() {
             "SELECT MAX(v) + INTERVAL 1 DAY, MAX(d) + INTERVAL 1 DAY, MAX(v + INTERVAL 1 HOUR) \
              FROM tx",
             "2024-02-01 2024-02-01 2024-01-31 01:00:00",
-            vec![text.clone(), (T::Date, false, None), text],
+            vec![text.clone(), (T::Date, None, None), text],
         ),
         // Through a temporary table, as MySQL groups an unindexed column, it
         // is a VARCHAR(29): no longer the STRING.
         (
             "SELECT v + INTERVAL 1 DAY FROM tx GROUP BY v",
             "2024-02-01",
-            vec![(T::Text, false, Some(29))],
+            vec![(T::Text, Some(Stored), Some(29))],
         ),
         (
             "SELECT DISTINCT v + INTERVAL 1 DAY FROM tx",
             "2024-02-01",
-            vec![(T::Text, false, Some(29))],
+            vec![(T::Text, Some(Stored), Some(29))],
         ),
     ];
     for (sql, want, columns) in cases {
@@ -868,8 +877,8 @@ async fn a_time_moved_by_day_microsecond_is_a_time() {
 #[tokio::test]
 async fn a_hex_literal_interval_is_its_number() {
     // `INTERVAL 0x10 DAY` moves 16 days in MySQL, which reads a hex literal
-    // as the number its bytes make (the last eight of them, with warning
-    // 1292); it moved none. A compound unit reads it as its text, as before.
+    // as the number its bytes make; it moved none. A compound unit reads it
+    // as its text, as before.
     let (e, s) = engine().await;
     assert_eq!(
         one(
@@ -885,19 +894,34 @@ async fn a_hex_literal_interval_is_its_number() {
         "2024-02-16 2024-02-16 2024-02-16 2024-01-15 2024-01-31 00:00:16 2024-02-16 \
          2024-01-30 2024-01-31 00:01:02"
     );
-    assert_eq!(
-        one(
-            &e,
-            &s,
-            "SELECT DATE '2024-01-31' + INTERVAL 0x010000000000000000 DAY"
-        )
-        .await,
-        "2024-01-31"
-    );
-    assert_eq!(
-        warnings(&e, &s).await,
-        ["Warning 1292 Truncated incorrect BINARY value: 'x'010000000000000000''"]
-    );
+    // Leading zero bytes count for nothing; more than eight bytes after them
+    // are no number: 0, with warning 1292 (its digits in lower case), so
+    // the date does not move. Taking the last eight bytes moved it 16 days.
+    for (sql, want, warned) in [
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL 0x010000000000000010 DAY",
+            "2024-01-01",
+            vec!["Warning 1292 Truncated incorrect BINARY value: 'x'010000000000000010''"],
+        ),
+        (
+            "SELECT DATE '2024-01-01' - INTERVAL 0x0102030405060708090A DAY",
+            "2024-01-01",
+            vec!["Warning 1292 Truncated incorrect BINARY value: 'x'0102030405060708090a''"],
+        ),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL 0x000000000000000010 DAY",
+            "2024-01-17",
+            vec![],
+        ),
+        (
+            "SELECT ADDDATE(DATE '2024-01-01', 0x00000000000000000000000010)",
+            "2024-01-17",
+            vec![],
+        ),
+    ] {
+        assert_eq!(one(&e, &s, sql).await, want, "{sql}");
+        assert_eq!(warnings(&e, &s).await, warned, "{sql}");
+    }
     // A binary string is read as its text: `CAST(0x10 AS BINARY)` is
     // `'\x10'`, no number.
     assert_eq!(
@@ -909,5 +933,278 @@ async fn a_hex_literal_interval_is_its_number() {
         )
         .await,
         "2024-01-31 2024-02-02"
+    );
+}
+
+/// An engine with the tables the tests of an interval's text in a query's
+/// rows use: `it`, whose `v` is a VARCHAR holding a date, a datetime and
+/// NULL, and `s` and `s2`, of text that is and is not that text.
+async fn text_engine() -> (Engine, Session) {
+    let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+    let s = e.session();
+    for sql in [
+        "CREATE TABLE it (id INT PRIMARY KEY, v VARCHAR(30), d DATE, dt DATETIME, g INT)",
+        "INSERT INTO it VALUES (1, '2024-01-31', '2024-01-31', '2024-01-31 10:00:00', 1), \
+         (2, '2024-02-28 05:06:07', '2024-02-28', '2024-02-28 23:59:59', 1), \
+         (3, NULL, NULL, NULL, 2)",
+        "CREATE TABLE s (id INT PRIMARY KEY, t VARCHAR(30))",
+        "INSERT INTO s VALUES (1, '2024-02-01'), (2, '2024-02-29 05:06:07'), \
+         (3, '2024-02-01 00:00:00')",
+        "CREATE TABLE s2 (id INT PRIMARY KEY, t VARCHAR(30))",
+        "INSERT INTO s2 VALUES (1, '2024-02-01'), (2, '2024-2-1'), \
+         (3, '2024-02-01 00:00:00'), (4, '2024-01-31')",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    (e, s)
+}
+
+#[tokio::test]
+async fn an_interval_over_text_is_its_text_where_rows_meet() {
+    // MySQL 8.4.3 writes an interval over a VARCHAR to a temporary table as
+    // its text: a set operation's rows, a derived table's, a subquery's are
+    // that text, which compares, groups and de-duplicates as text does --
+    // the date 2024-02-01 and the text '2024-02-01' are one value. Here the
+    // value was the date: `UNION` kept both, `INTERSECT` found neither, a
+    // join on the text found no row. Compared with text, the interval is
+    // compared as text: `'2024-02-01 00:00:00' + INTERVAL 0 DAY` is not
+    // `'2024-02-01'`.
+    let (e, s) = text_engine().await;
+    let union = "SELECT v + INTERVAL 1 DAY AS x FROM it UNION ALL SELECT '2024-02-01'";
+    let cases: &[(String, &str)] = &[
+        (
+            "SELECT v + INTERVAL 1 DAY FROM it WHERE id = 1 UNION SELECT '2024-02-01'".into(),
+            "2024-02-01",
+        ),
+        (
+            "SELECT v + INTERVAL 1 DAY FROM it WHERE id = 1 INTERSECT SELECT '2024-02-01'".into(),
+            "2024-02-01",
+        ),
+        (
+            "SELECT v + INTERVAL 1 DAY FROM it WHERE id = 1 EXCEPT SELECT '2024-02-01'".into(),
+            "",
+        ),
+        (
+            "SELECT v + INTERVAL 1 DAY FROM it EXCEPT SELECT '2024-02-01'".into(),
+            "2024-02-29 05:06:07;NULL",
+        ),
+        (
+            format!("SELECT x, COUNT(*) FROM ({union}) q GROUP BY x ORDER BY x"),
+            "NULL 1;2024-02-01 2;2024-02-29 05:06:07 1",
+        ),
+        (format!("SELECT COUNT(DISTINCT x) FROM ({union}) q"), "2"),
+        (
+            format!("SELECT DISTINCT x FROM ({union}) q ORDER BY x"),
+            "NULL;2024-02-01;2024-02-29 05:06:07",
+        ),
+        (
+            "SELECT x, o FROM (SELECT v + INTERVAL 1 DAY AS x, 2 AS o FROM it WHERE id = 1 \
+             UNION ALL SELECT '2024-02-01', 1) q ORDER BY x, o"
+                .into(),
+            "2024-02-01 1;2024-02-01 2",
+        ),
+        (
+            "SELECT a.id, b.id FROM (SELECT id, v + INTERVAL 1 DAY AS x FROM it) a \
+             JOIN (SELECT 7 AS id, '2024-02-01' AS y) b ON a.x = b.y"
+                .into(),
+            "1 7",
+        ),
+        (
+            "SELECT id FROM s WHERE t IN (SELECT v + INTERVAL 1 DAY FROM it) ORDER BY id".into(),
+            "1;2",
+        ),
+        (
+            "SELECT s.id FROM s JOIN it ON s.t = it.v + INTERVAL 1 DAY ORDER BY s.id".into(),
+            "1;2",
+        ),
+        (
+            "SELECT t + INTERVAL 0 DAY = '2024-02-01', t + INTERVAL 0 DAY > '2024-02-01', \
+             t + INTERVAL 0 DAY BETWEEN '2024-02-01' AND '2024-02-01', \
+             t + INTERVAL 0 DAY IN ('2024-02-01', 'x') FROM s ORDER BY id"
+                .into(),
+            "1 0 1 1;0 1 0 0;0 1 0 0",
+        ),
+        (
+            "SELECT id, COUNT(*) OVER (PARTITION BY t + INTERVAL 0 DAY) FROM s2 ORDER BY id".into(),
+            "1 2;2 2;3 1;4 1",
+        ),
+        (
+            "SELECT t + INTERVAL 0 DAY AS k, COUNT(*) FROM s2 GROUP BY k ORDER BY k".into(),
+            "2024-01-31 1;2024-02-01 2;2024-02-01 00:00:00 1",
+        ),
+        // It sorts by its text: `2024-02-01 00:00:00` after `2024-02-01`,
+        // where as dates they tied.
+        (
+            "SELECT id FROM s2 ORDER BY t + INTERVAL 0 DAY DESC, id".into(),
+            "3;1;2;4",
+        ),
+        (
+            "SELECT id FROM s2 ORDER BY t + INTERVAL 0 DAY DESC, id LIMIT 2".into(),
+            "3;1",
+        ),
+        (
+            "SELECT id, t + INTERVAL 0 DAY AS k FROM s2 ORDER BY k DESC, id".into(),
+            "3 2024-02-01 00:00:00;1 2024-02-01;2 2024-02-01;4 2024-01-31",
+        ),
+        (
+            "SELECT id, ROW_NUMBER() OVER (ORDER BY id) FROM s2 \
+             ORDER BY t + INTERVAL 0 DAY DESC, id"
+                .into(),
+            "3 3;1 1;2 2;4 4",
+        ),
+        // A number made of it is the date's, as MySQL makes one of the
+        // interval a derived table merges into the query; of the text it
+        // wrote to a temporary table (a LIMIT, a scalar subquery), the
+        // text's.
+        (
+            "SELECT x + 0, -x, x = 20240201 FROM \
+             (SELECT v + INTERVAL 1 DAY AS x FROM it WHERE id = 1) q"
+                .into(),
+            "20240201 -20240201 1",
+        ),
+        (
+            "SELECT x + 0 FROM (SELECT v + INTERVAL 1 DAY AS x FROM it WHERE id = 1 LIMIT 1) q"
+                .into(),
+            "2024",
+        ),
+        (
+            "SELECT (SELECT v + INTERVAL 1 DAY FROM it WHERE id = 1) + 0".into(),
+            "2024",
+        ),
+    ];
+    for (sql, want) in cases {
+        let got = rows(&e, &s, sql)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+        assert_eq!(got.join(";"), *want, "{sql}");
+    }
+    // `CREATE TABLE ... AS SELECT` grouped or de-duplicated declares it
+    // `varchar(29)` too; it was `text`.
+    for sql in [
+        "CREATE TABLE s1 AS SELECT v + INTERVAL 1 DAY AS x FROM it GROUP BY v",
+        "CREATE TABLE ct2 AS SELECT DISTINCT v + INTERVAL 1 DAY AS x FROM it",
+    ] {
+        e.execute(sql, Privilege::Admin, &s).await.unwrap();
+    }
+    assert_eq!(
+        rows(
+            &e,
+            &s,
+            "SELECT TABLE_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_NAME IN ('s1', 'ct2') ORDER BY TABLE_NAME"
+        )
+        .await
+        .unwrap(),
+        ["ct2 varchar(29)", "s1 varchar(29)"]
+    );
+    assert_eq!(
+        rows(&e, &s, "SELECT x FROM ct2 ORDER BY x").await.unwrap(),
+        ["NULL", "2024-02-01", "2024-02-29 05:06:07"]
+    );
+}
+
+#[tokio::test]
+async fn an_interval_over_a_grouped_date_is_a_date() {
+    // MySQL 8.4.3 types an interval over `LAST_DAY()`, `DATE()` or a
+    // `COALESCE()` of dates as a DATE, aggregated or grouped too. A grouped
+    // query types its columns before it runs, and typed every interval
+    // there as text.
+    use elyra_core::ColumnType as T;
+    let (e, s) = text_engine().await;
+    let date = (T::Date, None, None);
+    let cases: &[(&str, &str, Vec<Typed>)] = &[
+        (
+            "SELECT LAST_DAY(MAX(d)) + INTERVAL 1 DAY, DATE(MAX(dt)) + INTERVAL 1 DAY, \
+             COALESCE(MAX(d), MIN(d)) + INTERVAL 1 DAY, MAX(d) + INTERVAL 1 HOUR FROM it",
+            "2024-03-01 2024-02-29 2024-02-29 2024-02-28 01:00:00",
+            vec![
+                date.clone(),
+                date.clone(),
+                date.clone(),
+                (T::DateTime, None, None),
+            ],
+        ),
+        (
+            "SELECT DATE(dt) + INTERVAL 1 DAY FROM it WHERE id < 3 GROUP BY dt ORDER BY dt",
+            "2024-02-01;2024-02-29",
+            vec![date.clone()],
+        ),
+        (
+            "SELECT DATE(MAX(dt)) + INTERVAL 1 DAY FROM it GROUP BY g ORDER BY g",
+            "2024-02-29;NULL",
+            vec![date],
+        ),
+    ];
+    for (sql, want, columns) in cases {
+        let (got_columns, got) = typed(&e, &s, sql).await;
+        assert_eq!(got.join(";"), *want, "{sql}");
+        assert_eq!(&got_columns, columns, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_procedures_dates_keep_their_type() {
+    // MySQL 8.4.3 keeps a DATE, DATETIME or TIME parameter or local variable
+    // that type, and a trigger's NEW.col its column's: an interval over one
+    // is that type, and `d + 0` its number. Their values were put into the
+    // statement as quoted text, so the interval was the text MySQL makes of
+    // one over a VARCHAR (`CREATE TABLE ... AS SELECT` declared varchar(29)),
+    // `d + 0` was 2024, and a TIME moved by an hour was NULL.
+    use elyra_core::ColumnType as T;
+    let (e, s) = text_engine().await;
+    for sql in [
+        "CREATE PROCEDURE pd(IN p DATE, IN q DATETIME, IN r TIME, IN w VARCHAR(20)) BEGIN \
+         DECLARE d DATE DEFAULT '2024-01-31'; \
+         SELECT d + INTERVAL 1 DAY AS a, p + INTERVAL 1 DAY AS b, q + INTERVAL 1 HOUR AS c, \
+         r + INTERVAL 1 HOUR AS f, w + INTERVAL 1 DAY AS g, DATE_ADD(p, INTERVAL 1 MONTH) AS m, \
+         p + 0 AS j; END",
+        "CREATE PROCEDURE pc(IN p DATETIME, IN w VARCHAR(20)) BEGIN \
+         CREATE TABLE pct AS SELECT p + INTERVAL 1 DAY AS a, w + INTERVAL 1 DAY AS b, p AS c; END",
+        "CALL pc('2024-03-31 10:00:00', '2024-03-31')",
+        "CREATE TABLE tg (id INT, d DATE, t TIME)",
+        "CREATE TABLE tglog (a BIGINT, b VARCHAR(40), c VARCHAR(40))",
+        "CREATE TRIGGER tgi AFTER INSERT ON tg FOR EACH ROW INSERT INTO tglog VALUES \
+         (NEW.d + 0, NEW.t + INTERVAL 1 HOUR, NEW.d + INTERVAL 1 DAY)",
+        "INSERT INTO tg VALUES (1, '2024-01-31', '10:00:00')",
+    ] {
+        e.execute(sql, Privilege::Admin, &s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}: {err}"));
+    }
+    let (columns, got) = typed(
+        &e,
+        &s,
+        "CALL pd('2024-03-31', '2024-03-31 10:00:00', '10:00:00', '2024-03-31')",
+    )
+    .await;
+    assert_eq!(
+        got,
+        ["2024-02-01 2024-04-01 2024-03-31 11:00:00 11:00:00 2024-04-01 2024-04-30 20240331"]
+    );
+    assert_eq!(
+        columns[..6],
+        [
+            (T::Date, None, None),
+            (T::Date, None, None),
+            (T::DateTime, None, None),
+            (T::Time, None, None),
+            (T::Text, Some(elyra_core::IntervalText::Item), Some(29)),
+            (T::Date, None, None),
+        ]
+    );
+    assert_eq!(
+        rows(
+            &e,
+            &s,
+            "SELECT COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS \
+             WHERE TABLE_NAME = 'pct' ORDER BY ORDINAL_POSITION"
+        )
+        .await
+        .unwrap(),
+        ["a datetime", "b varchar(29)", "c datetime"]
+    );
+    assert_eq!(
+        one(&e, &s, "SELECT a, b, c FROM tglog").await,
+        "20240131 11:00:00 2024-02-01"
     );
 }

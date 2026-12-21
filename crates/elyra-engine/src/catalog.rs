@@ -192,7 +192,7 @@ impl TableDef {
                 hybrid: false,
                 declared_int: None,
                 members: None,
-                interval_text: false,
+                interval_text: None,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {

@@ -19299,6 +19299,30 @@ async fn interval_results_match_mysql() {
             V::Date(2024, 2, 1, 0, 0, 0, 0),
         ]
     );
+    // An interval over `LAST_DAY()` or `DATE()` of an aggregate is a DATE;
+    // it was text.
+    let sql = "SELECT LAST_DAY(MAX(d)) + INTERVAL 1 DAY, DATE(MAX(d)) + INTERVAL 1 DAY FROM tv";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(meta(&rows), [date, date], "{sql}");
+    assert_eq!(render(rows).0, "2024-02-01,2024-02-01", "{sql}");
+    // The text is one value with the same text from elsewhere: a UNION
+    // keeps one row, as MySQL does. It kept the date and the text.
+    let sql = "SELECT v + INTERVAL 1 DAY FROM tv WHERE id = 1 UNION SELECT '2024-02-01'";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(render(rows).0, "2024-02-01", "{sql}");
+    // A procedure's DATE parameter and variable are DATEs, and an interval
+    // over one is a DATE; they were put into the statement as text.
+    c.query_drop(
+        "CREATE PROCEDURE tvp(IN p DATE) BEGIN DECLARE d DATE DEFAULT '2024-01-31'; \
+         SELECT d + INTERVAL 1 DAY, p + INTERVAL 1 DAY, DATE_ADD(p, INTERVAL 1 MONTH); END",
+    )
+    .await
+    .unwrap();
+    let mut result = c.query_iter("CALL tvp('2024-03-31')").await.unwrap();
+    let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+    result.drop_result().await.unwrap();
+    assert_eq!(meta(&rows), [date, date, date]);
+    assert_eq!(render(rows).0, "2024-02-01,2024-04-01,2024-04-30");
 }
 
 #[tokio::test]

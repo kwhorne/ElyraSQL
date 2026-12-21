@@ -181,11 +181,27 @@ pub struct ResultColumnMetadata {
     pub members: Option<Members>,
     /// An interval over an operand typed as neither a date nor a time, such
     /// as `DATE_ADD(varchar_col, INTERVAL 1 DAY)` or `ADDDATE(20240131, 1)`:
-    /// MySQL's `Item_date_add_interval` makes it text, a `VARCHAR(29)` it
-    /// describes as a `STRING` with 31 decimals. Only read for a `Text`
-    /// column, whose values may be dates, sent as their text; an interval
-    /// over a date or time keeps that type.
-    pub interval_text: bool,
+    /// MySQL's `Item_date_add_interval` makes it text, a `VARCHAR(29)`. Only
+    /// read for a `Text` column. See [`IntervalText`].
+    pub interval_text: Option<IntervalText>,
+}
+
+/// What a column holding an interval's text (see
+/// [`ResultColumnMetadata::interval_text`]) still is.
+///
+/// While the interval is an expression of the query that selects it, its
+/// values are the dates and times it computed: MySQL reads one as a number
+/// as it reads a date (`+ 0` is `20240201`), and describes the column as a
+/// `STRING` with 31 decimals. Once MySQL has written it to a temporary table
+/// -- de-duplicated, grouped, beside a window, a set operation's or a
+/// materialised derived table's row -- it is the text, a `VARCHAR(29)`, and
+/// reads as text does (`+ 0` is `2024`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntervalText {
+    /// The text, stored: a `VAR_STRING` column, its values text.
+    Stored,
+    /// The interval itself: values may be dates, sent as their text.
+    Item,
 }
 
 /// The members of an ENUM or SET column, interned: a column's metadata is
@@ -395,7 +411,7 @@ mod schema_metadata_tests {
                     hybrid: false,
                     declared_int: None,
                     members: None,
-                    interval_text: false,
+                    interval_text: None,
                 };
                 column
             })

@@ -94,6 +94,50 @@ pub struct ProcCtx {
     /// Rows affected by the last statement the body ran (0 for a `SELECT`):
     /// what MySQL reports in the `CALL`'s final OK.
     pub last_affected: u64,
+    /// The variables and parameters declared as a date or time, by name: a
+    /// value set to one is converted to its type (see [`temporal_type`]).
+    pub var_types: HashMap<String, VarType>,
+}
+
+/// A date or time type a variable or parameter is declared with: its column
+/// type and fractional-second digits.
+pub type VarType = (elyra_core::ColumnType, u8);
+
+/// The type `declared` -- the text after a variable's or parameter's name,
+/// `DATE`, `DATETIME(3) DEFAULT ...` -- when it is a date or time. MySQL
+/// keeps such a variable's value a date or time, as a column of the type
+/// keeps it: `d + 0` is `20240131`, and an interval over it a DATE.
+pub fn temporal_type(declared: &str) -> Option<VarType> {
+    let declared = declared.trim_start();
+    let word: String = declared
+        .chars()
+        .take_while(|c| c.is_ascii_alphabetic())
+        .collect::<String>()
+        .to_ascii_lowercase();
+    let after = &declared[word.len()..];
+    // Followed by nothing a type name goes on with: `DATE_X` is no DATE.
+    if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    let rest = after.trim_start();
+    let digits = || -> Option<u8> {
+        let Some(inner) = rest.strip_prefix('(') else {
+            return Some(0);
+        };
+        inner
+            .split(')')
+            .next()?
+            .trim()
+            .parse::<u8>()
+            .ok()
+            .filter(|d| *d <= 6)
+    };
+    Some(match word.as_str() {
+        "date" => (elyra_core::ColumnType::Date, 0),
+        "datetime" | "timestamp" => (elyra_core::ColumnType::DateTime, digits()?),
+        "time" => (elyra_core::ColumnType::Time, digits()?),
+        _ => return None,
+    })
 }
 
 /// A parsed procedural statement.
@@ -102,6 +146,8 @@ pub enum ProcStmt {
     Declare {
         name: String,
         default: Option<String>,
+        /// Its type when it is a date or time (see [`temporal_type`]).
+        ty: Option<VarType>,
     },
     Set {
         name: String,
@@ -536,10 +582,20 @@ fn parse_block(parts: &[String], i: &mut usize, terminators: &[&str]) -> Result<
                 .next()
                 .ok_or_else(|| Error::Parse("DECLARE needs a name".into()))?
                 .to_string();
-            let default = low
-                .find("default")
-                .map(|p| part[p + "default".len()..].trim().to_string());
-            out.push(ProcStmt::Declare { name, default });
+            let default_at = low.find("default");
+            let default = default_at.map(|p| part[p + "default".len()..].trim().to_string());
+            // The type, between the name and any DEFAULT.
+            let ty = rest
+                .get(name.len()..)
+                .and_then(|after| {
+                    let end = after
+                        .to_ascii_lowercase()
+                        .find("default")
+                        .unwrap_or(after.len());
+                    after.get(..end)
+                })
+                .and_then(temporal_type);
+            out.push(ProcStmt::Declare { name, default, ty });
             *i += 1;
         } else if kw_at(&part, "set ") {
             let rest = &part[4..];

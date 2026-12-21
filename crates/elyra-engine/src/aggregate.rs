@@ -787,16 +787,22 @@ pub fn build_plan(
                     // as one, not as a YEAR. `v + INTERVAL 1 DAY` over a
                     // grouped VARCHAR is a VARCHAR(29), as MySQL's temporary
                     // table makes it, no longer the STRING.
-                    result_metadata: elyra_core::ResultColumnMetadata {
-                        hybrid: crate::predicate::is_hybrid_expr(expr),
-                        fractional_digits: crate::predicate::fractional_digits_with(expr, &|arg| {
+                    result_metadata: {
+                        let metadata = elyra_core::ResultColumnMetadata {
+                            hybrid: crate::predicate::is_hybrid_expr(expr),
+                            fractional_digits: crate::predicate::fractional_digits_with(
+                                expr,
+                                &|arg| ident_index(arg, schema).map(|i| schema.columns[i].clone()),
+                            ),
+                            ..Default::default()
+                        };
+                        if crate::predicate::is_interval_text(expr, &|arg| {
                             ident_index(arg, schema).map(|i| schema.columns[i].clone())
-                        }),
-                        character_max_length: crate::predicate::is_interval_text(expr, &|arg| {
-                            ident_index(arg, schema).map(|i| schema.columns[i].clone())
-                        })
-                        .then_some(crate::predicate::INTERVAL_TEXT_WIDTH),
-                        ..Default::default()
+                        }) {
+                            crate::predicate::stored_interval_text(metadata)
+                        } else {
+                            metadata
+                        }
                     },
                 });
                 plan.push(OutCol::Computed(Box::new(expr.clone())));
@@ -1243,7 +1249,7 @@ fn operands_mut(expr: &mut Expr) -> Option<Vec<&mut Expr>> {
 }
 
 /// Does `expr` contain an aggregate function anywhere?
-fn contains_aggregate(expr: &Expr) -> bool {
+pub(crate) fn contains_aggregate(expr: &Expr) -> bool {
     agg_of(expr).is_some()
         || operands(expr).is_some_and(|ops| ops.into_iter().any(contains_aggregate))
 }

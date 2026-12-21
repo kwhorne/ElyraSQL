@@ -598,11 +598,12 @@ fn fraction_width(column: &elyra_core::ColumnDef) -> u32 {
     }
 }
 
-/// An interval's result as text (see
-/// [`elyra_core::ResultColumnMetadata::interval_text`]), which MySQL sends as
-/// a `STRING` with 31 decimals (`NOT_FIXED_DEC`).
+/// An interval's result as text, still the interval (see
+/// [`elyra_core::IntervalText::Item`]), which MySQL sends as a `STRING` with
+/// 31 decimals (`NOT_FIXED_DEC`).
 fn is_interval_text(column: &elyra_core::ColumnDef) -> bool {
-    column.result_metadata.interval_text && matches!(column.ty, elyra_core::ColumnType::Text)
+    column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
+        && matches!(column.ty, elyra_core::ColumnType::Text)
 }
 
 fn column_decimals(column: &elyra_core::ColumnDef) -> u8 {

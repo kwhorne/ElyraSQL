@@ -100,6 +100,11 @@ impl CExpr {
                     || (is_comparison(op)
                         && !predicate::is_column_ref(left)
                         && predicate::is_temporal_column(right, schema))
+                    // An interval's text compared with text is compared as
+                    // text (`predicate::interval_text_against_text`).
+                    || (is_comparison(op)
+                        && (predicate::is_interval_text_in(left, schema)
+                            || predicate::is_interval_text_in(right, schema)))
                 {
                     return ast(expr);
                 }
@@ -147,6 +152,11 @@ impl CExpr {
                     collation: cmp_collation(left, right, schema),
                 }
             }
+            // `-e` of an ENUM is its index negated: the interpreter decides.
+            Expr::UnaryOp {
+                op: UnaryOperator::Minus,
+                expr: e,
+            } if predicate::is_member_column(e, schema) => ast(expr),
             Expr::UnaryOp { op, expr: e } => {
                 let operand = CExpr::compile(e, schema);
                 // A negated constant beyond BIGINT is a DECIMAL, as in the
@@ -334,7 +344,10 @@ fn compile_in_list(
     schema: &Schema,
 ) -> CExpr {
     // An ENUM or SET against numbers is its index: the interpreter decides.
-    if matches!(operand, Expr::Tuple(_)) || predicate::is_member_column(operand, schema) {
+    if matches!(operand, Expr::Tuple(_))
+        || predicate::is_member_column(operand, schema)
+        || predicate::is_interval_text_in(operand, schema)
+    {
         return ast(whole);
     }
     // A date column against strings: the interpreter raises MySQL's

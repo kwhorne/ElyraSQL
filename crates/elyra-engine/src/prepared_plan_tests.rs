@@ -317,7 +317,7 @@ async fn a_parameter_an_interval_moves_is_typed_by_its_value() {
         (
             column.name,
             column.ty,
-            column.result_metadata.interval_text,
+            column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item),
             value,
         )
     };
