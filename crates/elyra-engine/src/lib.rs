@@ -35,6 +35,7 @@ mod fullgroup;
 mod group_alias_tests;
 #[cfg(test)]
 mod group_subquery_tests;
+mod hybrid;
 mod idalloc;
 mod index;
 mod indexddl;
@@ -3873,7 +3874,7 @@ impl Engine {
             // and a TIME read as a date is on CURDATE()'s date.
             let now = predicate::wall_micros();
             sess.diagnostics()
-                .set_today(now + i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
+                .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
             let rewrite = |stmt: &mut Statement| {
                 sessfn::rewrite(
                     stmt,

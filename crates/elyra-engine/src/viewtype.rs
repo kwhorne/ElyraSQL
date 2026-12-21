@@ -193,6 +193,35 @@ fn is_string(c: &ViewColumn) -> bool {
     )
 }
 
+fn is_null(c: &ViewColumn) -> bool {
+    c.declaration.data_type == "varbinary" && c.declaration.character_maximum_length == Some(0)
+}
+
+/// The fractional digits of a DATE, DATETIME, TIMESTAMP or TIME column, the
+/// `3` of `datetime(3)`; `None` for any other.
+fn temporal_digits(c: &ViewColumn) -> Option<u8> {
+    let d = &c.declaration;
+    matches!(
+        d.data_type.as_str(),
+        "date" | "datetime" | "timestamp" | "time"
+    )
+    .then(|| {
+        d.column_type
+            .split_once('(')
+            .and_then(|(_, rest)| rest.trim_end_matches(')').parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// A date or time type with `digits` fractional digits.
+fn temporal(data_type: &str, digits: u8, nullable: bool) -> ViewColumn {
+    let declared = match digits {
+        0 => data_type.to_string(),
+        n => format!("{data_type}({n})"),
+    };
+    column(decl(data_type, declared, None, None, None), nullable)
+}
+
 /// How many characters a value of this column takes as a string -- what
 /// `CONCAT` adds up.
 fn char_length(c: &ViewColumn) -> u64 {
@@ -209,7 +238,10 @@ fn char_length(c: &ViewColumn) -> u64 {
         }
         "float" | "double" => 22,
         "date" => 10,
-        "datetime" | "timestamp" => 19,
+        "datetime" | "timestamp" => match temporal_digits(c) {
+            Some(n) if n > 0 => 20 + u64::from(n),
+            _ => 19,
+        },
         "time" => 10,
         "year" => 4,
         _ => 65_535,
@@ -326,8 +358,38 @@ fn common(values: &[ViewColumn], nullable: bool) -> Option<ViewColumn> {
             ..first.clone()
         });
     }
+    // A bare NULL has no say in the type.
+    if values.iter().any(is_null) && !values.iter().all(is_null) {
+        let typed: Vec<ViewColumn> = values.iter().filter(|v| !is_null(v)).cloned().collect();
+        let c = common(&typed, nullable)?;
+        // Beside it an INT column is a BIGINT, as MySQL has it.
+        return Some(match numeric(&c) {
+            Some(Num::Int { unsigned, .. }) if typed.iter().all(|v| v.literal_digits.is_none()) => {
+                match unsigned {
+                    true => bigint_unsigned(nullable),
+                    false => bigint(nullable),
+                }
+            }
+            _ => c,
+        });
+    }
+    // Dates and times mixed are a DATETIME of the most digits any of them has.
+    if values.iter().all(|v| temporal_digits(v).is_some()) {
+        let digits = values.iter().filter_map(temporal_digits).max()?;
+        let kind = &first.declaration.data_type;
+        let same = values.iter().all(|v| v.declaration.data_type == *kind);
+        let kind = if same && kind != "timestamp" {
+            kind.as_str()
+        } else {
+            "datetime"
+        };
+        return Some(temporal(kind, digits, nullable));
+    }
     if values.iter().any(is_string) || values.iter().any(|v| numeric(v).is_none()) {
-        if values.iter().all(|v| is_string(v) || numeric(v).is_some()) {
+        if values
+            .iter()
+            .all(|v| is_string(v) || numeric(v).is_some() || temporal_digits(v).is_some())
+        {
             let length = values.iter().map(char_length).max()?;
             let collation = values
                 .iter()
@@ -403,6 +465,13 @@ fn literal(value: &SqlValue) -> Option<ViewColumn> {
         ),
         _ => return None,
     })
+}
+
+/// The `n` of `NOW(n)`, 0 without one.
+fn clock_digits(args: &[&Expr]) -> u8 {
+    args.first()
+        .and_then(|e| literal_int(e))
+        .map_or(0, |n| n.min(6) as u8)
 }
 
 /// A literal integer argument (`LEFT(name, 3)`).
@@ -768,9 +837,9 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         "strcmp" => int(true),
         // Dates.
         "now" | "current_timestamp" | "sysdate" | "localtime" | "localtimestamp"
-        | "utc_timestamp" => named("datetime", false),
+        | "utc_timestamp" => temporal("datetime", clock_digits(&args), false),
         "curdate" | "current_date" | "utc_date" => named("date", false),
-        "curtime" | "current_time" | "utc_time" => named("time", false),
+        "curtime" | "current_time" | "utc_time" => temporal("time", clock_digits(&args), false),
         "date" | "last_day" | "from_days" | "makedate" => named("date", true),
         "time" | "sec_to_time" | "maketime" | "timediff" => named("time", true),
         "timestamp" | "from_unixtime" => named("datetime", true),

@@ -10834,7 +10834,7 @@ async fn select_inner(
                     .unwrap_or_else(|| e.to_string()),
                 _ => format!("col{ci}"),
             };
-            cols.push(ColumnDef {
+            let mut column = ColumnDef {
                 name,
                 ty: match &v {
                     // `'2024-01-31' + INTERVAL 1 DAY` is text.
@@ -10850,8 +10850,11 @@ async fn select_inner(
                 collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
                 result_metadata: expression_metadata(&e, &|_| None),
-            });
-            vals.push(v);
+            };
+            let mut values = [vec![v]];
+            crate::hybrid::settle(&mut column, &e, &|_| None, &mut values, 0);
+            cols.push(column);
+            vals.append(&mut values[0]);
         }
         let mut rows = if pass { vec![vals] } else { Vec::new() };
         apply_offset_limit(&mut rows, offset, limit);
@@ -14110,6 +14113,9 @@ async fn join_correlated_select(
             out_rows.iter().map(|row| &row[index]),
             &column_of,
         );
+        if column_of(expr).is_none() {
+            crate::hybrid::settle(&mut outcols[index], expr, &column_of, &mut out_rows, index);
+        }
     }
     Ok(QueryResult::Rows(RowStream::literal(
         Schema::with_tables(outcols, outtables),
@@ -21526,6 +21532,12 @@ fn project_exprs(
                 (None, Proj::Col(_)) => Default::default(),
             },
         });
+        if let (None, Proj::Expr(e)) = (source_column, p) {
+            let column_of = |arg: &Expr| direct_column(arg).map(|i| schema.columns[i].clone());
+            if let Some(column) = cols.last_mut() {
+                crate::hybrid::settle(column, e, &column_of, &mut out_rows, ci);
+            }
+        }
     }
 
     Ok((Schema::with_tables(cols, tables), out_rows))
@@ -25714,13 +25726,18 @@ async fn correlated_select(
                     };
                     index.ok().map(|i| def.schema.columns[i].clone())
                 };
-                cols.push(per_row_column(
+                let source = column_of(expr);
+                let mut column = per_row_column(
                     name,
                     expr,
-                    column_of(expr).as_ref(),
+                    source.as_ref(),
                     out_rows.iter().filter_map(|r| r.get(ci)),
                     &column_of,
-                ));
+                );
+                if source.is_none() {
+                    crate::hybrid::settle(&mut column, expr, &column_of, &mut out_rows, ci);
+                }
+                cols.push(column);
             }
         }
     }

@@ -535,7 +535,25 @@ gaps:
   one instant captured at statement start -- so two reads agree and an `INSERT`
   with several of them is consistent, as in MySQL. The local forms carry the
   session offset (above); the `UTC_*` forms do not. `SYSDATE()` is the exception:
-  it reads the clock when it runs.
+  it reads the clock when it runs. Since 1.13.38 this holds with a precision
+  too (`NOW(6)`, `CURTIME(3)`, `DEFAULT CURRENT_TIMESTAMP(6)`): those read the
+  clock for every row, and they, `SYSDATE()` and every `CURRENT_TIMESTAMP`
+  column default ignored `time_zone`. The fraction is cut, not rounded, and a
+  precision over 6 is error 1426.
+- **One type for mixed arguments** (since 1.13.38): `COALESCE`, `IFNULL`,
+  `IF`, `CASE`, `GREATEST` and `LEAST` have one result type whichever argument
+  they return, by MySQL's rules, and every value is converted to it:
+  `COALESCE(date, datetime)` is a DATETIME, `IFNULL(n, 'none')` text,
+  `COALESCE(1, 2.50)` is `1.00`. Before, a value of another type than the
+  column's first ended the connection. `GREATEST` and `LEAST` with a DATE or
+  DATETIME among the arguments compare them as dates. Not yet: JSON mixed
+  with another type is sent as LONG_BLOB, a YEAR mixed with an INT as LONG,
+  and `NULLIF(date, x)` as VAR_STRING, each with the right value; and a table
+  or view made from such a column may declare a wider type than MySQL
+  (`text` for `varchar(20)`, `decimal(21,2)` for `decimal(12,2)`).
+- **Large and small DOUBLEs** (since 1.13.38) are written as MySQL writes
+  them, with an exponent from `1e15` up and below `1e-15` (`1e20`, not
+  `100000000000000000000`), in results, `CONCAT` and `CAST(x AS CHAR)`.
 - **Temporal literals.** `DATE '2024-01-15'`, `TIME '10:30:00'` and
   `TIMESTAMP '2024-01-15 10:30:00'` work as in MySQL (since 1.13.15), in every
   form MySQL takes: any punctuation between the parts (`DATE '2024/01/15'`),
@@ -550,11 +568,10 @@ gaps:
   is n = 0 -- rounds what is written to it to n digits and sends exactly n
   (`2024-01-15 10:30:00.120` from a `DATETIME(3)`), with n in the result
   metadata, also through views, joins, derived tables and `MIN`/`MAX`; so do
-  `CAST(x AS DATETIME(n))` and `TIME '10:30:00.25'`-style literals. Not yet:
-  another expression over such a column (`CONCAT(b, '')`, `CAST(b AS
-  CHAR)`, `IFNULL(b, …)`) or `NOW(3)` sends six digits
-  when there is a fraction (the value is right); and a plain `TIME` column
-  in a table created before 1.13.15 keeps a fraction written to it, since
+  `CAST(x AS DATETIME(n))`, `TIME '10:30:00.25'`-style literals and, since
+  1.13.38, `NOW(n)`, `IFNULL(b, …)` and the column read as text
+  (`CONCAT(b, '')`, `CAST(b AS CHAR)`, `b LIKE '%.125'`). Not yet: a plain
+  `TIME` column in a table created before 1.13.15 keeps a fraction written to it, since
   its declaration cannot tell `TIME` from `TIME(n)`. A `TIMESTAMP` column is
   sent with the DATETIME type code.
 - **Dates and times as numbers** work as in MySQL (since 1.13.15): where a
@@ -586,7 +603,7 @@ gaps:
   (`'2024-00-00'`) is NULL, where MySQL computes one, and so is `TIMEDIFF`
   of two such datetimes (`'0000-00-00 01:00:00'`). A TIME as `TIMESTAMP`'s
   first argument takes the statement's date in the session time zone, as
-  `CURDATE()` does (since Unreleased; it was UTC's).
+  `CURDATE()` does (since 1.13.37; it was UTC's).
 - **Dates and times are described as binary** (since 1.13.17): every DATE,
   DATETIME, TIMESTAMP and TIME column and expression is sent with the BINARY
   flag and the binary charset, as MySQL sends it, except `COALESCE`,
@@ -600,9 +617,8 @@ gaps:
 - **Expressions over aggregates** (since 1.13.20) have MySQL's result
   types, signed and UNSIGNED: `COALESCE(MAX(n), 0)` is a BIGINT,
   `COUNT(*) + 1` a BIGINT, `COALESCE(MAX(u), 0)` over a BIGINT UNSIGNED a
-  DECIMAL. Not yet: an expression without aggregates is typed by its
-  values, so `COALESCE(u, 0)` there is a BIGINT UNSIGNED where MySQL has a
-  DECIMAL, and a column computed over no rows is a VAR_STRING. A row
+  DECIMAL. An expression without aggregates has its type over no rows too
+  (since 1.13.38; it was a VAR_STRING). A row
   comparison, `(a, b) = (1, 2)`, is not supported (1235).
 - **Comparisons and other predicates** (since 1.13.21) are BIGINTs, sent as
   `LONGLONG` as MySQL sends them: `n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
@@ -873,7 +889,7 @@ gaps:
   (`'1.5' SECOND_MICROSECOND` is 1.5 s); too many numbers is NULL. A unit
   MySQL does not have (`CENTURY`) is now 1064, and `INTERVAL NULL DAY` is
   NULL; a value MySQL cannot read is NULL with warning 1441.
-- **Intervals on a TIME, and interval values** (since Unreleased): a TIME
+- **Intervals on a TIME, and interval values** (since 1.13.37): a TIME
   moved by a time unit (`HOUR` ... `MICROSECOND`, `HOUR_MINUTE`, ...) is a
   TIME, NULL with warning 1441 past ±838:59:59; by a date unit (`DAY`,
   `MONTH`, `DAY_HOUR`, ...) it is a DATETIME, today at that time. This holds

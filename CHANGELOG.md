@@ -6,6 +6,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- `NOW(n)`, `CURTIME(n)`, `SYSDATE()` and column defaults of
+  `CURRENT_TIMESTAMP` follow the session's `time_zone`, as `NOW()` already
+  did. A session with an offset (`SET time_zone = '+02:00'`) stored UTC
+  through a `DEFAULT CURRENT_TIMESTAMP`; it now stores its local time, as in
+  MySQL. Rows already written are not changed. Sessions in UTC see no
+  difference.
+- A DOUBLE of `1e15` or more, or below `1e-15`, is written with an exponent,
+  as MySQL writes it: `1e20` where it was `100000000000000000000`.
+- `ROW_NUMBER() OVER (...) - 2` over the first row is 1690, `BIGINT UNSIGNED
+  value is out of range`, as in MySQL: cast it to SIGNED where a negative
+  result is meant.
+- Without `ORDER BY`, a query with window functions returns its rows in the
+  order of the last window's sort, as MySQL does.
+
 ### Added
 
 - **Window functions over any FROM**: a derived table (a `UNION` too), a CTE,
@@ -21,6 +37,27 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`COALESCE`, `IFNULL`, `IF` and `CASE` over mixed types ended the
+  connection.** The result column took the type of the first value, and a
+  later value of another type could not be sent: `COALESCE(d, dt)` over a
+  DATE and a DATETIME, or `IFNULL(n, 'none')`, lost the connection
+  mid-result. In other cases the value came through unconverted. These,
+  `GREATEST` and `LEAST` now have one type for all arguments by MySQL's
+  rules, over both protocols, in expressions over aggregates, over no rows,
+  and in `CREATE TABLE ... AS SELECT` and views.
+- **`GREATEST` and `LEAST` with a date** compare as dates and answer in a
+  date's form: `LEAST(d, '2024-1-5')` is `2024-01-05`.
+- **`NOW(6)` and the other clock functions with a precision** read the clock
+  anew for every row and ignored `time_zone`, as did `SYSDATE()` and
+  `DEFAULT CURRENT_TIMESTAMP`. They read the statement's instant in the
+  session's zone (`SYSDATE()` the clock), send exactly `n` digits, and refuse
+  a precision over 6 with 1426.
+- **A `DATETIME(n)` or `TIME(n)` read as text** has its `n` digits:
+  `CONCAT(dt3, '')` ends in `.125`, not `.125000`, and `dt3 LIKE '%.125'`
+  matches.
+- **A computed column over no rows** has its type, not VAR_STRING.
+- **`SUM(DISTINCT text)` and `AVG(DISTINCT text)`** count `'1'` and `'1.0'`
+  once, as the same number.
 - **Wrong result**: an aggregate with `OVER` over anything but one table ran
   without its `OVER`: `SELECT id, COUNT(*) OVER () FROM (SELECT * FROM t) q`
   gave one row. No path reads an aggregate and leaves its window out any
@@ -44,14 +81,6 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `NTILE(0)`, `NTH_VALUE(x, 0)` and a negative or NULL row count are 1210 or a
   syntax error, as in MySQL; they were taken for another number. `DISTINCT`
   and `IGNORE NULLS` in a window function, which were ignored, are 1235.
-
-### Upgrading
-
-- `ROW_NUMBER() OVER (...) - 2` over the first row is 1690, `BIGINT UNSIGNED
-  value is out of range`, as in MySQL: cast it to SIGNED where a negative
-  result is meant.
-- Without `ORDER BY`, a query with window functions returns its rows in the
-  order of the last window's sort, as MySQL does.
 
 ## [1.13.37] - 2026-12-21
 
