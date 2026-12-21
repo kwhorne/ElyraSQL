@@ -10,7 +10,9 @@ use std::collections::{HashMap, HashSet};
 
 use elyra_core::{Error, Result};
 
-use crate::proc::{Cond, ParamMode, ProcStmt};
+use crate::proc::{Cond, ParamMode, ProcStmt, SetTarget};
+use crate::signal::{self, Target};
+use crate::sysvars;
 
 /// A stored-routine error: MySQL's code and its whole text.
 pub(crate) fn sp_error(code: u16, message: String) -> Error {
@@ -31,6 +33,7 @@ pub(crate) fn check_procedure(
         }
     }
     let mut checker = Checker {
+        trigger: None,
         params: seen,
         scopes: vec![Scope {
             label: label.map(str::to_ascii_lowercase),
@@ -39,6 +42,26 @@ pub(crate) fn check_procedure(
         loops: Vec::new(),
     };
     checker.block(body)
+}
+
+/// Check the body of a trigger, one that runs `before` its event or not, as
+/// [`check_procedure`] checks a procedure's.
+pub(crate) fn check_trigger(before: bool, label: Option<&str>, body: &[ProcStmt]) -> Result<()> {
+    Checker {
+        trigger: Some(before),
+        params: HashSet::new(),
+        scopes: vec![Scope {
+            label: label.map(str::to_ascii_lowercase),
+            ..Scope::default()
+        }],
+        loops: Vec::new(),
+    }
+    .block(body)
+}
+
+/// `SET OLD.col`
+pub(crate) fn old_not_changeable() -> Error {
+    sp_error(1362, "Updating of OLD row is not allowed in trigger".into())
 }
 
 /// What a block has declared, and how far into its declarations it is.
@@ -65,6 +88,9 @@ enum Phase {
 }
 
 struct Checker {
+    /// Whether the trigger being checked is a BEFORE one; `None` for a
+    /// procedure.
+    trigger: Option<bool>,
     params: HashSet<String>,
     scopes: Vec<Scope>,
     /// The labels of the loops being checked, innermost last.
@@ -159,16 +185,9 @@ impl Checker {
                 let mut values: Vec<Cond> = Vec::new();
                 for cond in &handler.conds {
                     let value = match cond {
-                        Cond::Named(name) => {
-                            let key = name.to_ascii_lowercase();
-                            self.scopes
-                                .iter()
-                                .rev()
-                                .find_map(|s| s.conditions.get(&key).cloned())
-                                .ok_or_else(|| {
-                                    sp_error(1319, format!("Undefined CONDITION: {name}"))
-                                })?
-                        }
+                        Cond::Named(name) => self
+                            .condition(name)
+                            .ok_or_else(|| signal::undefined_condition(name))?,
                         other => {
                             check_condition_value(other)?;
                             other.clone()
@@ -197,7 +216,40 @@ impl Checker {
                 self.nested_block(label.as_deref(), body)?;
             }
             ProcStmt::Sql(sql) => self.sql(sql)?,
-            ProcStmt::Set { .. } => self.statement_starts(),
+            ProcStmt::Set { target, .. } => {
+                self.statement_starts();
+                self.set_target(target)?;
+            }
+            ProcStmt::Signal(signal) => {
+                self.statement_starts();
+                if let Some(Cond::Named(name)) = &signal.condition {
+                    let value = self
+                        .condition(name)
+                        .ok_or_else(|| signal::undefined_condition(name))?;
+                    if value.sqlstate().is_none() {
+                        return Err(signal::condition_of_code());
+                    }
+                }
+            }
+            ProcStmt::GetDiagnostics(get) => {
+                self.statement_starts();
+                for target in get.targets() {
+                    if let Target::Local(name) = target {
+                        if !self.variable_declared(name) {
+                            return Err(Error::UndeclaredVariable(name.clone()));
+                        }
+                    }
+                }
+            }
+            ProcStmt::Case { whens, els, .. } => {
+                self.statement_starts();
+                for (_, body) in whens {
+                    self.block(body)?;
+                }
+                if let Some(body) = els {
+                    self.block(body)?;
+                }
+            }
             ProcStmt::If { branches, els } => {
                 self.statement_starts();
                 for (_, body) in branches {
@@ -291,26 +343,59 @@ impl Checker {
         checked
     }
 
+    /// What the condition `name` was declared for, in the innermost block
+    /// that declares it.
+    fn condition(&self, name: &str) -> Option<Cond> {
+        let key = name.to_ascii_lowercase();
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|s| s.conditions.get(&key).cloned())
+    }
+
+    /// What `SET` assigns has to be declared, or be a system variable: 1193
+    /// otherwise.
+    fn set_target(&self, target: &SetTarget) -> Result<()> {
+        let system = |name: &str| {
+            if sysvars::is_system_variable(name) {
+                Ok(())
+            } else {
+                Err(sysvars::unknown(name))
+            }
+        };
+        match target {
+            SetTarget::User(_) => Ok(()),
+            SetTarget::Name(name) if self.variable_declared(name) => Ok(()),
+            SetTarget::Name(name) => system(name),
+            SetTarget::System(written) => system(system_name(written)),
+            SetTarget::New(column) => match self.trigger {
+                Some(true) => Ok(()),
+                Some(false) => Err(crate::procrun::new_not_changeable()),
+                None => Err(sysvars::unknown(&format!("NEW.{column}"))),
+            },
+            SetTarget::Qualified(name) => {
+                let old = name
+                    .split_once('.')
+                    .is_some_and(|(row, _)| row.eq_ignore_ascii_case("old"));
+                if old && self.trigger.is_some() {
+                    return Err(old_not_changeable());
+                }
+                system(name)
+            }
+        }
+    }
+
     fn sql(&mut self, sql: &str) -> Result<()> {
         self.statement_starts();
         restricted_statement(sql)?;
-        // `SIGNAL name` / `RESIGNAL name`: a declared condition (1319).
-        let mut words = sql.split_whitespace();
-        if words
-            .next()
-            .is_some_and(|w| w.eq_ignore_ascii_case("signal") || w.eq_ignore_ascii_case("resignal"))
-        {
-            if let Some(name) = words.next().filter(|w| !w.eq_ignore_ascii_case("sqlstate")) {
-                let name = name.trim_matches('`');
-                let key = name.to_ascii_lowercase();
-                if !name.eq_ignore_ascii_case("set")
-                    && !self.scopes.iter().any(|s| s.conditions.contains_key(&key))
-                {
-                    return Err(sp_error(1319, format!("Undefined CONDITION: {name}")));
-                }
-            }
+        let into = crate::split_select_into(sql);
+        if self.trigger.is_some() && into.is_none() && returns_rows(sql) {
+            return Err(sp_error(
+                1415,
+                "Not allowed to return a result set from a trigger".into(),
+            ));
         }
-        if let Some(Ok((_, targets))) = crate::split_select_into(sql) {
+        if let Some(Ok((_, targets))) = into {
             for target in targets {
                 if let crate::IntoTarget::Local(name) = target {
                     if !self.variable_declared(&name) {
@@ -323,9 +408,41 @@ impl Checker {
     }
 }
 
+/// The variable `SET SESSION name` or `SET @@session.name` names, without
+/// its scope.
+fn system_name(written: &str) -> &str {
+    let name = written.trim_start_matches('@').trim();
+    let end = name
+        .find(|c: char| c == '.' || c.is_whitespace())
+        .unwrap_or(name.len());
+    let scope = ["session", "global", "local", "persist", "persist_only"]
+        .iter()
+        .any(|scope| name[..end].eq_ignore_ascii_case(scope));
+    let name = if scope && end < name.len() {
+        name[end + 1..].trim()
+    } else {
+        name
+    };
+    name.trim_matches('`')
+}
+
+/// Whether `sql` returns rows to the client by its first word.
+fn returns_rows(sql: &str) -> bool {
+    let sql = sql.trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+    let word = sql
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or_default();
+    [
+        "select", "show", "table", "values", "explain", "describe", "desc",
+    ]
+    .iter()
+    .any(|kw| word.eq_ignore_ascii_case(kw))
+}
+
 /// MySQL's checks of a condition value: an SQLSTATE of five digits or
 /// capital letters, not of class `00`, and an error code other than 0.
-fn check_condition_value(cond: &Cond) -> Result<()> {
+pub(crate) fn check_condition_value(cond: &Cond) -> Result<()> {
     match cond {
         Cond::SqlState(state) => {
             let valid = state.len() == 5

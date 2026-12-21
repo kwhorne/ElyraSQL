@@ -9,11 +9,15 @@ mod collfold;
 pub mod datetime;
 pub mod error;
 pub mod json;
+mod sqlstate;
 pub mod types;
 pub mod users;
 pub mod value;
 
-pub use error::{CatalogError, DuplicateError, Error, JsonError, Result};
+pub use error::{
+    CatalogError, ConditionItems, DuplicateError, Error, JsonError, Result, SignalCondition,
+};
+pub use sqlstate::sqlstate_of;
 pub use types::{
     Collation, ColumnDef, ColumnType, DeclaredInt, IntKind, IntervalText, Members,
     ResultColumnMetadata, Schema,

@@ -13976,9 +13976,15 @@ async fn a_malformed_procedure_body_is_refused_at_create_and_the_server_survives
         .query_drop("CREATE PROCEDURE p_bad() BEGIN DECLARE  cursor FOR SELECT 1; END")
         .await
         .expect_err("a nameless cursor must be rejected");
+    // MySQL's syntax error, near what it stops at.
+    let mysql_async::Error::Server(err) = err else {
+        panic!("{err}");
+    };
+    assert_eq!(err.code, 1064);
     assert!(
-        err.to_string().contains("cursor name"),
-        "unexpected error: {err}"
+        err.message.contains("near 'cursor FOR SELECT 1; END'"),
+        "unexpected error: {}",
+        err.message
     );
 
     // Nothing was stored, and the connection -- and the server -- are fine.
@@ -21832,4 +21838,156 @@ async fn only_full_group_by_after_a_name_becomes_a_view() {
             other => panic!("{other:?}"),
         }
     }
+}
+
+/// Each result set of `result` as its first column's values, then the error
+/// that ended it.
+async fn sets_then_error<P: mysql_async::prelude::Protocol>(
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+) -> (Vec<Vec<String>>, Option<mysql_async::ServerError>) {
+    let mut sets = Vec::new();
+    loop {
+        let mut rows = Vec::new();
+        loop {
+            match result.next().await {
+                Ok(Some(row)) => rows.push(row.get::<String, _>(0).unwrap()),
+                Ok(None) => break,
+                Err(mysql_async::Error::Server(e)) => {
+                    sets.extend((!rows.is_empty()).then_some(rows));
+                    return (sets, Some(e));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        sets.push(rows);
+        if result.is_empty() {
+            // The driver keeps the error that ended the results for the
+            // connection's next use.
+            return match result.drop_result().await {
+                Err(mysql_async::Error::Server(e)) => (sets, Some(e)),
+                other => {
+                    other.unwrap();
+                    (sets, None)
+                }
+            };
+        }
+    }
+}
+
+/// A `CALL` that fails has sent the result sets of the statements before,
+/// and then sends the error, as MySQL does: it sent the error alone. Text and
+/// binary protocols, a nested `CALL`, and one among several statements.
+#[tokio::test]
+async fn a_failing_call_returns_its_result_sets_and_then_the_error() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE PROCEDURE pf() BEGIN SELECT 'one'; SELECT 'two'; \
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'three', MYSQL_ERRNO = 5000; SELECT 'four'; END",
+        "CREATE PROCEDURE pn() BEGIN SELECT 'outer'; CALL pf(); SELECT 'never'; END",
+        "CREATE PROCEDURE p0() SIGNAL SQLSTATE 'AB123' SET MESSAGE_TEXT = 'alone'",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let sets = |names: &[&str]| -> Vec<Vec<String>> {
+        names.iter().map(|n| vec![n.to_string()]).collect()
+    };
+    for (call, want) in [
+        ("CALL pf()", sets(&["one", "two"])),
+        ("CALL pn()", sets(&["outer", "one", "two"])),
+    ] {
+        for binary in [false, true] {
+            let (got, error) = if binary {
+                sets_then_error(c.exec_iter(call, ()).await.unwrap()).await
+            } else {
+                sets_then_error(c.query_iter(call).await.unwrap()).await
+            };
+            assert_eq!(got, want, "{call}, binary: {binary}");
+            let error = error.expect("an error");
+            assert_eq!((error.code, error.state.as_str()), (5000, "45000"));
+            assert_eq!(error.message, "three");
+        }
+    }
+    let result = c
+        .query_iter("SELECT 'zero'; CALL pf(); SELECT 'five'")
+        .await;
+    let (got, error) = sets_then_error(result.unwrap()).await;
+    assert_eq!(got, sets(&["zero", "one", "two"]));
+    assert_eq!(error.expect("an error").code, 5000);
+    // Nothing of them is left for the next statement's error.
+    for binary in [false, true] {
+        let error = if binary {
+            c.exec_drop("CALL p0()", ()).await
+        } else {
+            c.query_drop("CALL p0()").await
+        };
+        match error {
+            Err(mysql_async::Error::Server(e)) => {
+                assert_eq!((e.code, e.state.as_str()), (1644, "AB123"));
+                assert_eq!(e.message, "alone");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let one: Option<i64> = c.query_first("SELECT 1").await.unwrap();
+    assert_eq!(one, Some(1));
+}
+
+/// `SIGNAL`, `RESIGNAL` and `GET DIAGNOSTICS` cannot be prepared (1295), and
+/// a prepared write whose BEFORE trigger signals is refused whole.
+#[tokio::test]
+async fn signals_over_the_binary_protocol() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "SIGNAL SQLSTATE '45000'",
+        "RESIGNAL",
+        "GET DIAGNOSTICS @n = NUMBER",
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(e)) => {
+                assert_eq!((e.code, e.state.as_str()), (1295, "HY000"), "{sql}")
+            }
+            other => panic!("{sql}: {:?}", other.map(|_| ())),
+        }
+    }
+    for sql in [
+        "CREATE TABLE sg (id INT PRIMARY KEY, v INT)",
+        "CREATE TRIGGER sg_bi BEFORE INSERT ON sg FOR EACH ROW BEGIN \
+         IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'negative'; END IF; \
+         SET NEW.v = NEW.v + 1; END",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let insert = c
+        .prep("INSERT INTO sg VALUES (?, ?), (?, ?)")
+        .await
+        .unwrap();
+    c.exec_drop(&insert, (1, 1, 2, 2)).await.unwrap();
+    match c.exec_drop(&insert, (3, 3, 4, -4)).await {
+        Err(mysql_async::Error::Server(e)) => {
+            assert_eq!((e.code, e.state.as_str()), (1644, "45000"));
+            assert_eq!(e.message, "negative");
+        }
+        other => panic!("{other:?}"),
+    }
+    let rows: Vec<(i64, i64)> = c.query("SELECT * FROM sg ORDER BY id").await.unwrap();
+    assert_eq!(rows, [(1, 2), (2, 3)]);
+}
+
+/// The engine names an error's SQLSTATE in the diagnostics area, the wire in
+/// the packet: from a table each, which agree on every code of both.
+#[test]
+fn the_engines_and_the_wires_sqlstates_agree() {
+    let mut compared = 0;
+    for code in 1000..=4200u16 {
+        // The wire's table has the codes of an older MySQL.
+        let kind = elyra_wire::ErrorKind::from(code);
+        if kind as u16 == code {
+            let state = elyra_core::sqlstate_of(code);
+            assert_eq!(state, kind.sqlstate(), "{code}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 800, "{compared}");
 }

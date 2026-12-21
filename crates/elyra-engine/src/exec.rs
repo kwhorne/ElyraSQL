@@ -6,6 +6,7 @@
 use crate::cexpr::CExpr;
 use crate::diag::{self, Level};
 use crate::session::Session;
+use crate::trigger;
 use crate::viewtype::ViewColumn;
 use elyra_core::{
     CatalogError, ColumnDef, ColumnType, DuplicateError, Error, Result, Schema, Value,
@@ -2300,6 +2301,39 @@ pub(crate) struct ProcedureListing {
     pub sql_mode: String,
 }
 
+/// What `information_schema.routines` and `SHOW PROCEDURE STATUS` say of a
+/// procedure, read from its definition.
+struct RoutineAttributes {
+    /// The body as written: `BEGIN ... END`, or its one statement.
+    body: Option<String>,
+    data_access: &'static str,
+    security: &'static str,
+    comment: String,
+}
+
+impl RoutineAttributes {
+    fn of(procedure: &ProcedureListing) -> RoutineAttributes {
+        let parts = crate::proc::definition_parts(&procedure.definition);
+        let (about, body) = match parts {
+            Some((_, about, body)) => (about, Some(body.to_string())),
+            None => (crate::proc::Characteristics::default(), None),
+        };
+        // The comment is a string literal, read as any other.
+        let comment = about
+            .comment
+            .and_then(|literal| parse_scalar_expr(&literal).ok())
+            .and_then(|expr| predicate::eval_row(&expr, &Schema::new(vec![]), &[]).ok())
+            .and_then(|value| value.to_wire_string())
+            .unwrap_or_default();
+        RoutineAttributes {
+            body,
+            data_access: about.data_access.unwrap_or("CONTAINS SQL"),
+            security: if about.invoker { "INVOKER" } else { "DEFINER" },
+            comment,
+        }
+    }
+}
+
 /// Every stored procedure, by name.
 ///
 /// One created before its source was recorded ([`catalog::ProcSource`]) is
@@ -2381,6 +2415,7 @@ pub async fn show_routine_status(
     if procedures {
         for p in all_procedures(db).await? {
             let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+            let about = RoutineAttributes::of(&p);
             let mut row = vec![
                 Value::Text(db.database()),
                 Value::Text(p.name),
@@ -2389,8 +2424,8 @@ pub async fn show_routine_status(
                 Value::Text(crate::sessfn::DEFINER.into()),
                 created.clone(),
                 created,
-                Value::Text("DEFINER".into()),
-                Value::Text(String::new()),
+                Value::Text(about.security.into()),
+                Value::Text(about.comment),
             ];
             row.extend(object_charset_columns());
             rows.push(row);
@@ -2407,11 +2442,38 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
         .into_iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| Error::RoutineMissing("PROCEDURE", name.to_string()))?;
+    // As MySQL writes it: the parameters as they were given, then what
+    // differs from the defaults, each on a line, and the body.
+    let definition = match crate::proc::definition_parts(&procedure.definition) {
+        Some((params, about, body)) => {
+            let mut text = params.to_string();
+            if let Some(access) = about.data_access.filter(|a| *a != "CONTAINS SQL") {
+                text.push_str(&format!("\n    {access}"));
+            }
+            if about.deterministic {
+                text.push_str("\n    DETERMINISTIC");
+            }
+            if about.invoker {
+                text.push_str("\n    SQL SECURITY INVOKER");
+            }
+            let comment = RoutineAttributes::of(&procedure).comment;
+            if !comment.is_empty() {
+                let comment = comment
+                    .replace('\\', "\\\\")
+                    .replace('\n', "\\n")
+                    .replace('\'', "''");
+                text.push_str(&format!("\n    COMMENT '{comment}'"));
+            }
+            text.push('\n');
+            text.push_str(body);
+            text
+        }
+        None => procedure.definition.clone(),
+    };
     let statement = format!(
-        "CREATE DEFINER={} PROCEDURE {}{}",
+        "CREATE DEFINER={} PROCEDURE {}{definition}",
         quoted_account(crate::sessfn::DEFINER),
         quoted_name(&procedure.name),
-        procedure.definition
     );
     let schema = text_schema(&[
         "Procedure",
@@ -4556,6 +4618,7 @@ async fn information_schema(
                 .into_iter()
                 .map(|p| {
                     let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+                    let about = RoutineAttributes::of(&p);
                     vec![
                         Value::Text(p.name.clone()),
                         Value::Text("def".into()),
@@ -4564,13 +4627,13 @@ async fn information_schema(
                         Value::Text("PROCEDURE".into()),
                         Value::Text(String::new()),
                         Value::Text("SQL".into()),
-                        Value::Null,
-                        Value::Text("CONTAINS SQL".into()),
-                        Value::Text("DEFINER".into()),
+                        about.body.map_or(Value::Null, Value::Text),
+                        Value::Text(about.data_access.into()),
+                        Value::Text(about.security.into()),
                         created.clone(),
                         created,
                         Value::Text(p.sql_mode),
-                        Value::Text(String::new()),
+                        Value::Text(about.comment),
                         Value::Text(crate::sessfn::DEFINER.into()),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -7580,16 +7643,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let binary_widths = binary_widths(db, &def).await?;
     let leniency = Leniency::load(db, &def, ignore).await?;
     let trigs = catalog::load_triggers(db, &name).await?;
-    let before_ins: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Insert)
-        .cloned()
-        .collect();
-    let after_ins: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Insert)
-        .cloned()
-        .collect();
+    let before_ins = trigger::of(&trigs, true, catalog::TrigEvent::Insert)?;
+    let after_ins = trigger::of(&trigs, false, catalog::TrigEvent::Insert)?;
+    let row_schema = trigger_schema(&trigs, &def);
     for (row_index, vals) in rows.into_iter().enumerate() {
         if vals.len() != target.len() {
             // MySQL's 1136, with its text; it was 1105.
@@ -7655,8 +7711,14 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             }
         }
 
-        for t in &before_ins {
-            apply_before_trigger(db, t, &def.schema, &mut row, None, row_index + 1)?;
+        if !before_ins.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut row),
+                old: None,
+                number: row_index + 1,
+            };
+            Box::pin(trigger::before(db, &before_ins, row)).await?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(&def, &mut row, row_index + 1, &target_columns, None);
@@ -7739,6 +7801,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // REPLACE deletes every row the new row collides with, as a DELETE would,
     // then writes it; it is resolved here, row by row, instead of in pass 2.
     let mut replaced = None;
+    let mut replaced_rows: Vec<Vec<Value>> = Vec::new();
     if replace {
         let children = referencing_children(db, &name).await?;
         let has_delete_triggers = trigs.iter().any(|t| t.event == catalog::TrigEvent::Delete);
@@ -7749,6 +7812,17 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             children.is_empty() && !has_delete_triggers,
         )
         .await?;
+        // Each row it deletes fires the DELETE triggers, as in MySQL.
+        before_delete(
+            db,
+            &trigs,
+            &def.schema,
+            plan.removed.iter().map(|(_, row)| row),
+        )
+        .await?;
+        if has_delete_triggers {
+            replaced_rows = plan.removed.iter().map(|(_, row)| row.clone()).collect();
+        }
         let mut cascade_puts = Vec::new();
         let mut wcounts = vec![name.clone()];
         if db.foreign_key_checks() && !plan.removed.is_empty() {
@@ -7843,7 +7917,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         if committed {
             if !after_ins.is_empty() {
                 for (_, row) in &built {
-                    queue_after(db, &after_ins, &def.schema, Some(row), None)?;
+                    trigger::queue_after(db, &after_ins, &row_schema, Some(row), None)?;
                 }
             }
             db.set_last_insert_id(first_generated_id);
@@ -8039,29 +8113,31 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         Some(id) => db.assign_last_insert_id(id),
         None => db.set_last_insert_id(first_generated_id),
     }
+    if !replaced_rows.is_empty() {
+        let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
+        for row in &replaced_rows {
+            trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
+        }
+    }
     match upsert_after {
         // Each new row fires AFTER INSERT and each updated row, changed or
         // not, AFTER UPDATE, in the statement's order.
         Some(after) => {
-            let after_upd: Vec<catalog::TriggerDef> = trigs
-                .iter()
-                .filter(|t| !t.before && t.event == catalog::TrigEvent::Update)
-                .cloned()
-                .collect();
+            let after_upd = trigger::of(&trigs, false, catalog::TrigEvent::Update)?;
             for row in &after {
                 match row {
                     UpsertAfter::Inserted(new) => {
-                        queue_after(db, &after_ins, &def.schema, Some(new), None)?
+                        trigger::queue_after(db, &after_ins, &row_schema, Some(new), None)?
                     }
                     UpsertAfter::Updated(old, new) => {
-                        queue_after(db, &after_upd, &def.schema, Some(new), Some(old))?
+                        trigger::queue_after(db, &after_upd, &row_schema, Some(new), Some(old))?
                     }
                 }
             }
         }
         None if !after_ins.is_empty() => {
             for (_, row) in &batch {
-                queue_after(db, &after_ins, &def.schema, Some(row), None)?;
+                trigger::queue_after(db, &after_ins, &row_schema, Some(row), None)?;
             }
         }
         None => {}
@@ -8321,11 +8397,7 @@ async fn resolve_upserts(
     // `'a'` and `X'610000'` are one key, as they are one value.
     let binary_widths = binary_widths(db, def).await?;
     let leniency = Leniency::load(db, def, ignore).await?;
-    let before_upd: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
+    let before_upd = trigger::of(trigs, true, catalog::TrigEvent::Update)?;
 
     let mut state = UpsertState {
         rows: Default::default(),
@@ -8402,8 +8474,14 @@ async fn resolve_upserts(
             let v = predicate::eval_row(ge, &def.schema, &new)?;
             new[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore, row_index + 1)?;
         }
-        for t in &before_upd {
-            apply_before_trigger(db, t, &def.schema, &mut new, Some(&old), row_index + 1)?;
+        if !before_upd.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut new),
+                old: Some(&old),
+                number: row_index + 1,
+            };
+            Box::pin(trigger::before(db, &before_upd, row)).await?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new, row_index + 1, &[], Some(&old));
@@ -9280,7 +9358,7 @@ fn value_sql_literal_bare(v: &Value) -> String {
 }
 
 /// Strip an optional `BEGIN ... END` wrapper from a trigger body.
-fn strip_begin_end(body: &str) -> String {
+pub(crate) fn strip_begin_end(body: &str) -> String {
     let t = body.trim().trim_end_matches(';').trim();
     let low = t.to_ascii_lowercase();
     if low.starts_with("begin") && low.ends_with("end") {
@@ -9291,159 +9369,89 @@ fn strip_begin_end(body: &str) -> String {
 }
 
 /// Replace `NEW.col` / `OLD.col` references with SQL literals of the row values,
-/// leaving string literals untouched.
-fn substitute_newold(
+/// leaving string literals, comments and quoted names untouched.
+pub(crate) fn substitute_newold(
     body: &str,
     schema: &Schema,
     new: Option<&[Value]>,
     old: Option<&[Value]>,
 ) -> Result<String> {
-    let lookup = |is_new: bool, col: &str| -> Result<String> {
-        let row = if is_new { new } else { old };
-        let row = row.ok_or_else(|| {
+    use crate::SpanTok;
+    let tokens = crate::spanned_tokens(body);
+    let mut out = String::with_capacity(body.len());
+    let mut copied = 0;
+    for (i, window) in tokens.windows(3).enumerate() {
+        let [(SpanTok::Word, row), (SpanTok::Punct(b'.'), _), (SpanTok::Word | SpanTok::Quoted, name)] =
+            window
+        else {
+            continue;
+        };
+        let is_new = body[row.clone()].eq_ignore_ascii_case("new");
+        let qualified = i > 0 && matches!(tokens[i - 1], (SpanTok::Punct(b'.' | b'@'), _));
+        if qualified || !(is_new || body[row.clone()].eq_ignore_ascii_case("old")) {
+            continue;
+        }
+        let col = body[name.clone()].trim_matches('`').replace("``", "`");
+        let row_name = if is_new { "NEW" } else { "OLD" };
+        let values = if is_new { new } else { old }.ok_or_else(|| {
             Error::Query(format!(
-                "trigger references {}.{} which is not available for this event",
-                if is_new { "NEW" } else { "OLD" },
-                col
+                "trigger references {row_name}.{col} which is not available for this event"
             ))
         })?;
-        let i = schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, col))
-            .ok_or_else(|| Error::Query(format!("trigger references unknown column: {col}")))?;
-        Ok(typed_sql_literal(row.get(i).unwrap_or(&Value::Null)))
-    };
-    let cs: Vec<char> = body.chars().collect();
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if c == '\'' {
-            out.push(c);
-            i += 1;
-            while i < cs.len() {
-                out.push(cs[i]);
-                if cs[i] == '\'' {
-                    if i + 1 < cs.len() && cs[i + 1] == '\'' {
-                        out.push(cs[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_') {
-                i += 1;
-            }
-            let word: String = cs[start..i].iter().collect();
-            let is_new = word.eq_ignore_ascii_case("new");
-            let is_old = word.eq_ignore_ascii_case("old");
-            if (is_new || is_old) && i < cs.len() && cs[i] == '.' {
-                let cstart = i + 1;
-                let mut j = cstart;
-                while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                    j += 1;
-                }
-                let col: String = cs[cstart..j].iter().collect();
-                out.push_str(&lookup(is_new, &col)?);
-                i = j;
-            } else {
-                out.push_str(&word);
-            }
-            continue;
-        }
-        out.push(c);
-        i += 1;
+        let at = trigger_column(schema, &col, row_name)?;
+        out.push_str(&body[copied..row.start]);
+        out.push_str(&typed_sql_literal(values.get(at).unwrap_or(&Value::Null)));
+        copied = name.end;
     }
+    out.push_str(&body[copied..]);
     Ok(out)
 }
 
-/// Apply a BEFORE trigger (supports `SET NEW.col = expr` statements) to `row`.
-///
-/// The body is split on top-level `;` and each `SET` on top-level `,`, so a
-/// separator inside a string or a call is text, not syntax. The assignments of
-/// `SET NEW.a = x, NEW.b = y` run in order, each seeing the ones before it, as
-/// in MySQL. Only the first used to be applied and the rest dropped without an
-/// error; and a `;` inside a string literal broke every statement that fired
-/// the trigger.
-fn apply_before_trigger(
+/// The column `name` of a trigger's `row`, `NEW` or `OLD`; MySQL's 1054 when
+/// the table has none.
+pub(crate) fn trigger_column(schema: &Schema, name: &str, row: &str) -> Result<usize> {
+    schema
+        .columns
+        .iter()
+        .position(|c| predicate::identifier_eq(&c.name, name))
+        .ok_or_else(|| Error::Raised(1054, format!("Unknown column '{name}' in '{row}'")))
+}
+
+/// `SET NEW.column = expr` in a BEFORE trigger that has only such statements.
+/// Each sees the ones before it, as in MySQL.
+pub(crate) fn assign_new_column(
     db: &Session,
-    t: &catalog::TriggerDef,
     schema: &Schema,
     row: &mut [Value],
     old: Option<&[Value]>,
+    column: &str,
+    expr: &str,
     row_number: usize,
 ) -> Result<()> {
-    let empty = Schema::new(vec![]);
-    // Under the trigger's own sql_mode, the statement's back afterwards.
-    let _sql_mode = db.switch_sql_mode(t.sql_mode());
-    for stmt in crate::sqllex::split_top_level(&strip_begin_end(&t.body), ';') {
-        let s = stmt.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if !crate::sqllex::keyword_at(s, 0, "set") {
-            return Err(Error::Unsupported(
-                "BEFORE triggers support only SET NEW.col = expr".into(),
-            ));
-        }
-        for assignment in crate::sqllex::split_top_level(&s[3..], ',') {
-            let eq = crate::sqllex::find_top_level(&assignment, |_, c| c.byte == b'=')
-                .ok_or_else(|| Error::Parse("malformed SET in trigger".into()))?;
-            // `NEW.col := expr` is the same assignment.
-            let lhs = assignment[..eq].trim().trim_end_matches(':').trim();
-            let col = lhs
-                .to_ascii_lowercase()
-                .strip_prefix("new.")
-                .map(|_| lhs[4..].trim_matches('`').to_string())
-                .ok_or_else(|| {
-                    Error::Unsupported("BEFORE trigger SET target must be NEW.col".into())
-                })?;
-            let ci = schema
-                .columns
-                .iter()
-                .position(|c| predicate::identifier_eq(&c.name, &col))
-                .ok_or_else(|| Error::Query(format!("unknown column in trigger: {col}")))?;
-            let sub = substitute_newold(assignment[eq + 1..].trim(), schema, Some(row), old)?;
-            let mut expr = parse_scalar_expr(&sub)?;
-            // A trigger runs as its definer.
-            // Its definer, root, has no roles: CURRENT_ROLE() is NONE, as
-            // MySQL answers a definer's default roles.
-            crate::sessfn::rewrite_identity(
-                &mut expr,
-                &db.identity(),
-                Some(crate::sessfn::DEFINER),
-                "NONE",
-            );
-            let val = predicate::eval_row(&expr, &empty, &[])?;
-            // Strict as the trigger's mode is: `SET NEW.i = 'abc'` is 0 in a
-            // trigger created outside strict mode, as in MySQL, whatever the
-            // statement's mode; in strict mode 1292 names the row.
-            row[ci] = coerce_assigned(db, val, &schema.columns[ci], false, row_number)?;
-        }
-    }
-    Ok(())
+    let expr = substitute_newold(expr, schema, Some(row), old)?;
+    let value = if expr.contains('@') {
+        let no_locals = std::collections::HashMap::new();
+        eval_scalar_as(db, &crate::subst_proc(&expr, &no_locals, db))?
+    } else {
+        eval_scalar_as(db, &expr)?
+    };
+    set_new_column(db, schema, row, column, value, row_number)
 }
 
-/// Queue AFTER-trigger bodies (rendered to concrete SQL) for a set of rows.
-fn queue_after(
+/// Store `value` in a trigger's `NEW.column`. Strict as the trigger's mode
+/// is: `SET NEW.i = 'abc'` is 0 in a trigger created outside strict mode, as
+/// in MySQL, whatever the statement's mode; in strict mode 1292 names the
+/// row.
+pub(crate) fn set_new_column(
     db: &Session,
-    trigs: &[catalog::TriggerDef],
     schema: &Schema,
-    new: Option<&[Value]>,
-    old: Option<&[Value]>,
+    row: &mut [Value],
+    column: &str,
+    value: Value,
+    row_number: usize,
 ) -> Result<()> {
-    for t in trigs {
-        let sql = substitute_newold(&strip_begin_end(&t.body), schema, new, old)?;
-        db.queue_trigger(sql, t.sql_mode().to_string());
-    }
+    let at = trigger_column(schema, column, "NEW")?;
+    row[at] = coerce_assigned(db, value, &schema.columns[at], false, row_number)?;
     Ok(())
 }
 
@@ -19056,7 +19064,7 @@ pub async fn update(
     }
     db.commit_write(writes.puts, writes.deletes).await?;
     for (triggers, schema, old_row, new_row) in &writes.after {
-        queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
+        trigger::queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
     }
     Ok(update_result(db, writes.matched, writes.affected))
 }
@@ -19478,7 +19486,12 @@ struct UpdateWrites {
 
 /// AFTER UPDATE triggers to queue for one changed row: the triggers, the
 /// table's schema, the old row and the new row.
-type AfterUpdate = (Vec<catalog::TriggerDef>, Schema, Vec<Value>, Vec<Value>);
+type AfterUpdate = (
+    trigger::RowTriggers,
+    std::sync::Arc<Schema>,
+    Vec<Value>,
+    Vec<Value>,
+);
 
 /// Validate the updates of one table and add them to `writes`, as MySQL
 /// applies them: row by row, in order. Each row has its generated columns
@@ -19518,16 +19531,8 @@ async fn stage_row_updates(
     let binary_widths = binary_widths(db, def).await?;
     let leniency = Leniency::load(db, def, ignore).await?;
     let utrigs = catalog::load_triggers(db, &def.name).await?;
-    let before_upd: Vec<catalog::TriggerDef> = utrigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
-    let after_upd: Vec<catalog::TriggerDef> = utrigs
-        .iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
+    let before_upd = trigger::of(&utrigs, true, catalog::TrigEvent::Update)?;
+    let after_upd = trigger::of(&utrigs, false, catalog::TrigEvent::Update)?;
 
     let mut staged: Vec<StagedUpdate> = Vec::with_capacity(changes.len());
     for (row_index, change) in changes.into_iter().enumerate() {
@@ -19541,15 +19546,14 @@ async fn stage_row_updates(
             let col = &def.schema.columns[*i];
             new_row[*i] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
         }
-        for t in &before_upd {
-            apply_before_trigger(
-                db,
-                t,
-                &def.schema,
-                &mut new_row,
-                Some(&old_row),
-                row_index + 1,
-            )?;
+        if !before_upd.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut new_row),
+                old: Some(&old_row),
+                number: row_index + 1,
+            };
+            Box::pin(trigger::before(db, &before_upd, row)).await?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new_row, row_index + 1, &[], Some(&old_row));
@@ -19683,10 +19687,11 @@ async fn stage_row_updates(
         .await?;
     }
     if !after_upd.is_empty() {
+        let schema = std::sync::Arc::new(def.schema.clone());
         for (old_row, new_row) in fk_parent_changes {
             writes
                 .after
-                .push((after_upd.clone(), def.schema.clone(), old_row, new_row));
+                .push((after_upd.clone(), schema.clone(), old_row, new_row));
         }
     }
     Ok(())
@@ -19984,6 +19989,8 @@ pub async fn delete(
     let matches =
         mutation_matches(db, vindex, &def, &qualifier, del.selection.as_ref(), limit).await?;
     let affected = matches.len() as u64;
+    let trigs = catalog::load_triggers(db, &name).await?;
+    before_delete(db, &trigs, &def.schema, matches.iter().map(|(_, row)| row)).await?;
 
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
@@ -20003,11 +20010,7 @@ pub async fn delete(
         .await?;
     }
 
-    let after_del: Vec<catalog::TriggerDef> = catalog::load_triggers(db, &name)
-        .await?
-        .into_iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Delete)
-        .collect();
+    let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
     let mut deleted_rows: Vec<Vec<Value>> = Vec::new();
     for (key, row) in matches {
         if !after_del.is_empty() {
@@ -20020,10 +20023,45 @@ pub async fn delete(
         puts.push(bump_wcount(db, &t).await?);
     }
     db.commit_write(puts, deletes).await?;
+    let row_schema = trigger_schema(&trigs, &def);
     for row in &deleted_rows {
-        queue_after(db, &after_del, &def.schema, None, Some(row))?;
+        trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
     }
     Ok(QueryResult::Affected(affected))
+}
+
+/// Run a table's BEFORE DELETE triggers for `rows`, which the statement is
+/// about to delete.
+async fn before_delete(
+    db: &Session,
+    trigs: &[catalog::TriggerDef],
+    schema: &Schema,
+    rows: impl Iterator<Item = &Vec<Value>>,
+) -> Result<()> {
+    let before = trigger::of(trigs, true, catalog::TrigEvent::Delete)?;
+    if before.is_empty() {
+        return Ok(());
+    }
+    for (index, old) in rows.enumerate() {
+        let row = trigger::Row {
+            schema,
+            new: None,
+            old: Some(old),
+            number: index + 1,
+        };
+        Box::pin(trigger::before(db, &before, row)).await?;
+    }
+    Ok(())
+}
+
+/// The schema of `def`'s rows for its triggers to share; an empty one, not
+/// copied, for a table without any.
+fn trigger_schema(trigs: &[catalog::TriggerDef], def: &TableDef) -> std::sync::Arc<Schema> {
+    std::sync::Arc::new(if trigs.is_empty() {
+        Schema::new(Vec::new())
+    } else {
+        def.schema.clone()
+    })
 }
 
 /// Tables that declare a foreign key referencing `parent`, **including `parent`
@@ -20610,7 +20648,7 @@ async fn multi_update(
     }
     db.commit_write(writes.puts, writes.deletes).await?;
     for (triggers, schema, old_row, new_row) in &writes.after {
-        queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
+        trigger::queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
     }
     Ok(update_result(db, writes.matched, writes.affected))
 }
@@ -20700,7 +20738,11 @@ async fn multi_delete(
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
     let mut wcounts: Vec<String> = Vec::new();
-    let mut after_work: Vec<(Vec<catalog::TriggerDef>, Schema, Vec<Vec<Value>>)> = Vec::new();
+    let mut after_work: Vec<(
+        trigger::RowTriggers,
+        std::sync::Arc<Schema>,
+        Vec<Vec<Value>>,
+    )> = Vec::new();
     for q in &del_quals {
         let Some(rowsmap) = per_table.get(q) else {
             continue;
@@ -20714,6 +20756,14 @@ async fn multi_delete(
         if matches.is_empty() {
             continue;
         }
+        let trigs = catalog::load_triggers(db, &info.name).await?;
+        before_delete(
+            db,
+            &trigs,
+            &info.def.schema,
+            matches.iter().map(|(_, row)| row),
+        )
+        .await?;
         if db.foreign_key_checks() {
             cascade_parent_delete(
                 db,
@@ -20727,11 +20777,7 @@ async fn multi_delete(
             .await?;
         }
 
-        let after_del = catalog::load_triggers(db, &info.name)
-            .await?
-            .into_iter()
-            .filter(|trigger| !trigger.before && trigger.event == catalog::TrigEvent::Delete)
-            .collect::<Vec<_>>();
+        let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
         let mut deleted_rows = Vec::new();
         for (pk_key, base) in matches {
             if !after_del.is_empty() {
@@ -20742,7 +20788,8 @@ async fn multi_delete(
         }
         wcounts.push(info.name.clone());
         if !after_del.is_empty() {
-            after_work.push((after_del, info.def.schema.clone(), deleted_rows));
+            let schema = std::sync::Arc::new(info.def.schema.clone());
+            after_work.push((after_del, schema, deleted_rows));
         }
     }
     wcounts.sort_by_key(|name| name.to_ascii_lowercase());
@@ -20753,7 +20800,7 @@ async fn multi_delete(
     db.commit_write(puts, deletes).await?;
     for (triggers, schema, rows) in after_work {
         for row in rows {
-            queue_after(db, &triggers, &schema, None, Some(&row))?;
+            trigger::queue_after(db, &triggers, &schema, None, Some(&row))?;
         }
     }
     Ok(QueryResult::Affected(affected))
