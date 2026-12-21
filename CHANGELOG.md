@@ -6,8 +6,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.37] - 2026-12-21
+
+Accounts with hosts, as in MySQL, and five security fixes for released
+versions: a dropped account's open sessions, a `caching_sha2_password` login
+race, a view whose definer was dropped, account names with `::`, and an
+empty user name. `ONLY_FULL_GROUP_BY` is checked at `PREPARE`; `GROUP BY`,
+`HAVING` and `ORDER BY` resolve names as MySQL does; an interval over text is
+text; stored procedures, `LOCK TABLES` and `LOAD DATA` answer MySQL's error
+codes, and two ways a procedure could crash the server are gone.
+
 ### Upgrading
 
+- A 1.13.36 database opens in 1.13.37 without conversion. No configuration
+  changes are needed, but read the notes below: accounts gain a host, some
+  account statements that used to be accepted are refused, and procedure code
+  that MySQL refuses now fails here too. **Do not downgrade** once an
+  account at a host other than `%` or a locked account exists (see below).
 - Accounts are `'name'@'host'`, as in MySQL. Every existing account reads
   as `'name'@'%'`, with no file conversion, and logs in from any host as
   before; a role created by 1.13.35 keeps its host. An account created at
@@ -83,8 +98,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `'rep'@'localhost'` as having no stored account -- so that view reads
   every table. Accounts at `%` and their views are stored as before, with
   one more key per account (its instance), which an older version ignores
-  and leaves behind when it drops the account. To downgrade, first drop the accounts at other hosts and the
-  views they define, and unlock the locked accounts.
+  and leaves behind when it drops the account. To downgrade, first drop the
+  accounts at other hosts and the views they define, and unlock the locked
+  accounts.
 - A stored procedure's DATE, DATETIME, TIMESTAMP and TIME parameters and
   variables now hold their type. In strict SQL mode an invalid value set to
   one (`CALL p('2024-02-30')`, `SET d = 'garbage'`, a DEFAULT of
@@ -432,6 +448,14 @@ All notable changes to ElyraSQL are documented here. The format is based on
   MySQL does, and counts it in `Duplicates:`; it went silently. A row it
   leaves out for a CHECK constraint is counted in neither `Records:` nor
   `Duplicates:`, as in MySQL.
+
+- The expression-depth guard (`ELYRASQL_MAX_EXPR_DEPTH`) was sized to the
+  evaluator's frames of an earlier version, which had since doubled. A depth
+  it let through could overflow a small stack (an embedded host's thread, or
+  a server with the ceiling set near its 5000 maximum) and abort the process,
+  where it should have been refused with "too deeply nested". A server with
+  the defaults (2000 levels, 16 MiB worker stacks) was not at risk and
+  refuses nothing new.
 
 ## [1.13.36] - 2026-12-21
 
