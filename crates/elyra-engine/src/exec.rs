@@ -1526,6 +1526,15 @@ async fn create_table_named(
         }
     }
 
+    for &i in &pk_cols {
+        let options: Vec<ColumnOption> = ct.columns[i]
+            .options
+            .iter()
+            .map(|o| o.option.clone())
+            .collect();
+        refuse_nullable_key(&options)?;
+    }
+
     // Name the keys declared without one as MySQL does, in declaration
     // order: after their first column, `a_2`, `a_3`, ... when that is taken.
     // A name given twice is 1061. Two keys used to share a generated name --
@@ -3503,6 +3512,26 @@ fn declare_check(def: &mut TableDef, name: Option<&str>, expr: String) -> Result
         .collect();
     def.extras.check_names = names;
     def.checks.push(expr);
+    Ok(())
+}
+
+/// MySQL's 1171 for a primary key's column declared `NULL` or `DEFAULT NULL`.
+fn refuse_nullable_key(options: &[ColumnOption]) -> Result<()> {
+    let null = options.iter().any(|option| match option {
+        ColumnOption::Null => true,
+        ColumnOption::Default(value) => {
+            matches!(value, Expr::Value(sqlparser::ast::Value::Null))
+        }
+        _ => false,
+    });
+    if null {
+        return Err(Error::Raised(
+            1171,
+            "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use \
+             UNIQUE instead"
+                .into(),
+        ));
+    }
     Ok(())
 }
 
@@ -6221,7 +6250,11 @@ async fn alter_change_column(
             "cannot change the collation of a primary key column".into(),
         ));
     }
-    let (nullable, meta) = options_to_meta(options);
+    let (mut nullable, meta) = options_to_meta(options);
+    if def.pk_cols.contains(&i) {
+        refuse_nullable_key(options)?;
+        nullable = false;
+    }
     let extra = column_extras(column_name, data_type, options)?;
     let column_name = def.schema.columns[i].name.clone();
     check_int_default(&column_name, data_type, options)?;
@@ -9032,8 +9065,8 @@ async fn resolve_upserts(
         };
         generate(&mut new)?;
         pad_binary_row(&mut new, &binary_widths);
-        let mut stamped = on_update.stamp(&old, &mut new);
-        if stamped {
+        // Before the triggers: what only they change stamps nothing.
+        if on_update.stamp(&old, &mut new) {
             generate(&mut new)?;
         }
         if !before_upd.is_empty() {
@@ -9044,7 +9077,6 @@ async fn resolve_upserts(
                 number: row_index + 1,
             };
             Box::pin(trigger::before(db, &before_upd, row)).await?;
-            stamped = stamped || on_update.stamp(&old, &mut new);
             generate(&mut new)?;
         }
         if let Some(leniency) = &leniency {
@@ -20713,8 +20745,8 @@ async fn stage_row_updates(
         };
         generate(&mut new_row)?;
         pad_binary_row(&mut new_row, &binary_widths);
-        let mut stamped = on_update.stamp(&old_row, &mut new_row);
-        if stamped {
+        // Before the triggers: what only they change stamps nothing.
+        if on_update.stamp(&old_row, &mut new_row) {
             generate(&mut new_row)?;
         }
         if !before_upd.is_empty() {
@@ -20725,7 +20757,6 @@ async fn stage_row_updates(
                 number: row_index + 1,
             };
             Box::pin(trigger::before(db, &before_upd, row)).await?;
-            stamped = stamped || on_update.stamp(&old_row, &mut new_row);
             generate(&mut new_row)?;
         }
         if let Some(leniency) = &leniency {
