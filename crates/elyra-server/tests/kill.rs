@@ -626,7 +626,11 @@ async fn sessions_killing_each_other_at_random() {
                     match run(&mut conn, &sql).await {
                         Ok(()) => {}
                         Err(Some(e)) if e == INTERRUPTED => {
-                            hits += 1;
+                            // One that closes its own connection is told so
+                            // first: one kill, counted when it is closed.
+                            if sql != format!("KILL CONNECTION {}", conn.id()) {
+                                hits += 1;
+                            }
                             statements = clean_up();
                         }
                         // A kill of one gone already; a write conflict.
