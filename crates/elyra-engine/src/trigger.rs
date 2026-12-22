@@ -16,6 +16,8 @@ use crate::{diag, exec, routine_check, Engine, Session, SpanTok};
 pub(crate) struct RowTrigger {
     sql_mode: String,
     body: Body,
+    /// See [`runs_sql`].
+    runs_sql: bool,
 }
 
 #[derive(Debug)]
@@ -36,13 +38,85 @@ pub(crate) fn of(triggers: &[TriggerDef], before: bool, event: TrigEvent) -> Res
     triggers
         .iter()
         .filter(|t| t.before == before && t.event == event)
-        .map(|t| RowTrigger::new(t).map(Arc::new))
+        .map(RowTrigger::of)
         .collect::<Result<Vec<_>>>()
         .map(Arc::new)
 }
 
+/// Whether a statement firing `events` of a table with `triggers` writes one
+/// row at a time, running its triggers around it: one of them runs SQL, and
+/// what it reads or fails on depends on the rows before.
+///
+/// Only in a transaction -- the statement's own, or the one it is in (see
+/// [`fired_by`]) -- where all of it is undone together.
+pub(crate) fn row_by_row(
+    sess: &Session,
+    triggers: &[TriggerDef],
+    events: &[TrigEvent],
+) -> Result<bool> {
+    if triggers.is_empty() || sess.engine().is_none() || !sess.in_txn() {
+        return Ok(false);
+    }
+    for t in triggers.iter().filter(|t| events.contains(&t.event)) {
+        if RowTrigger::of(t)?.runs_sql {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the body `body` runs a statement or a query of its own: it names
+/// one, or a function that reads what the session's last statement did.
+/// Without, a trigger only sets variables and columns of its row.
+fn runs_sql(body: &str) -> bool {
+    const WORDS: [&str; 14] = [
+        "select",
+        "insert",
+        "update",
+        "delete",
+        "replace",
+        "call",
+        "open",
+        "table",
+        "values",
+        "with",
+        "savepoint",
+        "last_insert_id",
+        "row_count",
+        "found_rows",
+    ];
+    crate::spanned_tokens(body)
+        .into_iter()
+        .any(|(kind, range)| {
+            kind == SpanTok::Word
+                && WORDS
+                    .iter()
+                    .any(|word| body[range.clone()].eq_ignore_ascii_case(word))
+        })
+}
+
 impl RowTrigger {
+    /// The trigger `t`, parsed once for as long as its text stays. A
+    /// statement that writes row by row asks for each row.
+    fn of(t: &TriggerDef) -> Result<Arc<RowTrigger>> {
+        type Parsed = std::collections::HashMap<(bool, String, String), Arc<RowTrigger>>;
+        static PARSED: std::sync::OnceLock<std::sync::RwLock<Parsed>> = std::sync::OnceLock::new();
+        let parsed = PARSED.get_or_init(Default::default);
+        let key = (t.before, t.sql_mode().to_string(), t.body.clone());
+        if let Some(trigger) = parsed.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Ok(trigger.clone());
+        }
+        let trigger = Arc::new(RowTrigger::new(t)?);
+        let mut parsed = parsed.write().unwrap_or_else(|e| e.into_inner());
+        if parsed.len() >= 1024 {
+            parsed.clear();
+        }
+        parsed.insert(key, trigger.clone());
+        Ok(trigger)
+    }
+
     fn new(t: &TriggerDef) -> Result<RowTrigger> {
+        let runs_sql = runs_sql(&t.body);
         let body = match proc::parse_stored_body(&t.body) {
             Ok(body) => match body.label {
                 None => Ok(body.statements),
@@ -67,7 +141,10 @@ impl RowTrigger {
                         _ => None,
                     })
                     .collect();
-                assignments.map_or(Body::Program(body), Body::Assign)
+                match assignments {
+                    Some(assignments) if !runs_sql => Body::Assign(assignments),
+                    _ => Body::Program(body),
+                }
             }
             Ok(body) if !body.iter().all(plain) => Body::Program(body),
             // SQL as it stands runs from its text, and so does a text that is
@@ -79,6 +156,7 @@ impl RowTrigger {
         Ok(RowTrigger {
             sql_mode: t.sql_mode().to_string(),
             body,
+            runs_sql,
         })
     }
 }
@@ -91,8 +169,39 @@ pub(crate) struct Row<'r> {
     pub(crate) number: usize,
 }
 
-/// Run the BEFORE `triggers` for `row`. An error refuses the statement,
-/// which has written nothing yet.
+/// What of the session a trigger's statements change and the statement that
+/// fired it has back when they are done, as in MySQL: the diagnostics area
+/// and `LAST_INSERT_ID()`, the latter also when they fail. (`ROW_COUNT()` is
+/// what they left until the statement ends and sets its own: the next
+/// trigger reads it.)
+pub(crate) struct Around<'a> {
+    sess: &'a Session,
+    area: Option<diag::Area>,
+    last_insert_id: i64,
+}
+
+impl<'a> Around<'a> {
+    pub(crate) fn new(sess: &'a Session) -> Self {
+        Around {
+            sess,
+            area: diag::current().map(|_| sess.diagnostics().snapshot()),
+            last_insert_id: sess.last_insert_id(),
+        }
+    }
+
+    pub(crate) fn end<T>(self, result: Result<T>) -> Result<T> {
+        self.sess.assign_last_insert_id(self.last_insert_id);
+        if result.is_ok() {
+            if let Some(area) = self.area {
+                self.sess.diagnostics().restore(area);
+            }
+        }
+        result
+    }
+}
+
+/// Run the BEFORE `triggers` for `row`. An error refuses the statement; what
+/// it has written, and what their statements wrote, is undone with it.
 pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<'_>) -> Result<()> {
     for t in triggers.iter() {
         // Under the trigger's own sql_mode, the statement's back afterwards,
@@ -113,13 +222,16 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
             }
             Body::Program(body) => {
                 let runner = Runner {
-                    engine: None,
+                    engine: sess.engine(),
                     sess,
                     privilege: Privilege::Admin,
                     user: "",
                 };
-                let area = diag::current().map(|_| sess.diagnostics().snapshot());
-                let row_count = sess.row_count();
+                sess.enter_call()?;
+                let around = Around::new(sess);
+                // A warning of the trigger's own queries is an error when
+                // the statement and the trigger's mode are both strict.
+                let _strict = diag::strict_write(diag::in_strict_write() && sess.strict_sql_mode());
                 let mut frame = Frame {
                     row: Some(TriggerRow {
                         schema: row.schema,
@@ -130,11 +242,9 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
                     }),
                     ..Frame::default()
                 };
-                runner.run(body, &mut frame).await?;
-                sess.set_row_count(row_count);
-                if let Some(area) = area {
-                    sess.diagnostics().restore(area);
-                }
+                let result = WithStack(runner.run(body, &mut frame)).await;
+                sess.leave_call();
+                around.end(result)?;
             }
             Body::Sql(_) => {
                 return Err(Error::Unsupported(
@@ -144,6 +254,37 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
         }
     }
     Ok(())
+}
+
+/// Run the AFTER triggers queued for the row just written, before the next
+/// one is. Without an engine they wait for the end of the statement.
+pub(crate) async fn run_queued(sess: &Session) -> Result<()> {
+    match sess.engine() {
+        Some(engine) => Box::pin(engine.fire_triggers(sess)).await,
+        None => Ok(()),
+    }
+}
+
+/// Polls a stored program's future with room on the stack for the statements
+/// it runs. Each that fires a trigger in turn is polled inside the one before:
+/// a chain of 32 tables' triggers did not fit on a thread's stack, and an
+/// overflow aborts the server.
+pub(crate) struct WithStack<F>(pub(crate) F);
+
+impl<F: std::future::Future + Unpin> std::future::Future for WithStack<F> {
+    type Output = F::Output;
+
+    fn poll(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<F::Output> {
+        /// More than one level takes, in a debug build too.
+        const RED_ZONE: usize = 1 << 20;
+        const STACK_SIZE: usize = 8 << 20;
+        stacker::maybe_grow(RED_ZONE, STACK_SIZE, || {
+            std::pin::Pin::new(&mut self.0).poll(cx)
+        })
+    }
 }
 
 /// An AFTER trigger waiting to run for one row.
@@ -230,9 +371,9 @@ impl Queued {
     }
 }
 
-/// Whether `stmt` writes a table with AFTER triggers, which write in turn:
-/// the statement and what they write are one unit then. (What a BEFORE
-/// trigger refuses has not been written.)
+/// Whether `stmt` writes a table with triggers that write in turn: the
+/// statement and what they write are one unit then. (What a BEFORE trigger
+/// without SQL statements refuses has not been written.)
 ///
 /// Every INSERT, UPDATE and DELETE asks: on a database without triggers the
 /// answer is cached.
@@ -247,7 +388,7 @@ pub(crate) async fn fired_by(sess: &Session, stmt: &Statement) -> Result<bool> {
     let targets = crate::stmt_targets(stmt);
     for table in &targets {
         let triggers = catalog::load_triggers(sess, table).await?;
-        if triggers.iter().any(|t| !t.before) {
+        if triggers.iter().any(|t| !t.before || runs_sql(&t.body)) {
             return Ok(true);
         }
     }

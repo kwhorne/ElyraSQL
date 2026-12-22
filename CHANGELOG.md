@@ -8,6 +8,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Upgrading
 
+- **A trigger that writes a table in use by the statement that fired it is
+  refused with 1442**, as in MySQL: `CREATE TRIGGER ... AFTER INSERT ON t FOR
+  EACH ROW UPDATE t SET ...` ran before, and every INSERT into `t` now fails.
+  Set the column with `SET NEW.col` in a BEFORE trigger instead. Look for
+  such triggers in `SHOW TRIGGERS` before upgrading.
+- **BEFORE triggers with SQL statements run.** The writes that fired them
+  were refused with 1235, so a trigger stored that way takes effect now.
+- AFTER triggers run after each row, not after the last one: one that reads
+  its own table sees the rows written so far. An INSERT, UPDATE or DELETE of
+  many rows from a table whose triggers run SQL took about 13 % longer in
+  our measurements (20,000 rows, a trigger that logs each); tables without
+  triggers, or with triggers that only set `NEW` or signal, are as fast as
+  before.
+- `NEW.id` in a BEFORE INSERT trigger is 0 when the row is to have its next
+  `AUTO_INCREMENT` value, as in MySQL. It was the value itself.
 - Local variables and parameters of procedures and triggers now have their
   declared type, those stored before the upgrade too. A value that does not fit
   (`SET v = 'abcdef'` of a `VARCHAR(3)`, `300` of a `TINYINT`, `'x'` of an
@@ -20,6 +35,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Added
 
+- **SQL statements and subqueries in BEFORE triggers**, `CALL` with `NEW.col`
+  as an `OUT` argument included; see [Triggers](docs/mysql-compatibility.md#triggers).
 - Comparisons with `ANY`, `SOME` and `ALL` of a subquery: `x > ANY (SELECT
   ...)`, `x >= ALL (SELECT ...)` and the rest, correlated or not, in every
   clause. Only `= ANY` and `<> ALL` were taken; the others were 1235.
@@ -27,6 +44,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- `LAST_INSERT_ID()` after an INSERT is the statement's own, not one an
+  AFTER trigger's INSERT generated.
+- A generated column is computed again when a BEFORE trigger changes a column
+  it is computed from. It kept the value from before the trigger.
+- `NOW()` in a trigger's statement is the time of the statement that fired
+  it.
+- A multi-table DELETE runs its triggers in the order the join reaches the
+  rows. The order was random.
+- Triggers that fire triggers many tables deep are given stack to run on.
 - Local variables and parameters of stored programs take their declared type,
   as in MySQL: conversion, length, precision and rounding, `UNSIGNED`, `ENUM`,
   `SET`, `YEAR`, `BIT`, the binary types and `JSON`, in `DECLARE ... DEFAULT`,

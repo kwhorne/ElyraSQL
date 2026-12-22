@@ -402,10 +402,7 @@ impl Checker {
         }
         let into = crate::split_select_into(sql);
         if self.trigger.is_some() && into.is_none() && returns_rows(sql) {
-            return Err(sp_error(
-                1415,
-                "Not allowed to return a result set from a trigger".into(),
-            ));
+            return Err(result_set_in_trigger());
         }
         if let Some(Ok((_, targets))) = into {
             for target in targets {
@@ -436,6 +433,14 @@ fn system_name(written: &str) -> &str {
         name
     };
     name.trim_matches('`')
+}
+
+/// A `SELECT` without `INTO` in a trigger.
+pub(crate) fn result_set_in_trigger() -> Error {
+    sp_error(
+        1415,
+        "Not allowed to return a result set from a trigger".into(),
+    )
 }
 
 /// Whether `sql` returns rows to the client by its first word.
@@ -476,7 +481,7 @@ pub(crate) fn check_condition_value(cond: &Cond) -> Result<()> {
 /// The statements MySQL refuses in a trigger besides: what ends the
 /// transaction, on which undoing the statement depends (1422), `FLUSH` and
 /// prepared statements (1336).
-fn restricted_in_trigger(sql: &str) -> Result<()> {
+pub(crate) fn restricted_in_trigger(sql: &str) -> Result<()> {
     let words = crate::sqllex::leading_words(sql, 3);
     let word = |i: usize| {
         words
