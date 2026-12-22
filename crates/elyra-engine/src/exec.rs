@@ -26,6 +26,10 @@ use std::ops::ControlFlow;
 mod altercols;
 mod declared;
 pub(crate) mod groups;
+mod onupdate;
+mod showtable;
+use showtable::{catalog_expression, column_key, index_parts, is_character_declaration};
+pub use showtable::{show_columns, show_create_table, show_index};
 mod windows;
 pub(crate) use declared::Declared;
 
@@ -320,7 +324,7 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
                     sqlparser::ast::EnumMember::Name(s) => s,
                     sqlparser::ast::EnumMember::NamedValue(s, _) => s,
                 })
-                .map(|v| format!("'{}'", v.replace('\'', "''")))
+                .map(|v| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")))
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("`{column}` IN ({list})"))
@@ -331,7 +335,9 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
                 .map(|m| regex_escape(m))
                 .collect::<Vec<_>>()
                 .join("|");
-            let pattern = format!("^({group})(,({group}))*$").replace('\'', "''");
+            let pattern = format!("^({group})(,({group}))*$")
+                .replace('\\', "\\\\")
+                .replace('\'', "''");
             Some(format!(
                 "`{column}` IS NULL OR `{column}` = '' OR `{column}` REGEXP '{pattern}'"
             ))
@@ -1217,6 +1223,8 @@ async fn create_table_named(
     let mut indexes: Vec<IndexDef> = Vec::new();
     let mut checks: Vec<String> = Vec::new();
     let mut extras = catalog::TableExtras::default();
+    // By position in `indexes`, whose unnamed ones are named last.
+    let mut index_extras: Vec<(usize, catalog::IndexExtra)> = Vec::new();
     // The declared CHECKs, columns' first as MySQL numbers them.
     let mut constraints: Vec<(Option<&str>, String)> = Vec::new();
     let mut foreign_keys: Vec<ForeignKey> = Vec::new();
@@ -1295,11 +1303,11 @@ async fn create_table_named(
                         });
                     }
                 }
-                ColumnOption::Default(e) => meta.default = Some(e.to_string()),
+                ColumnOption::Default(e) => meta.default = Some(stored_expr(e)),
                 ColumnOption::Generated {
                     generation_expr: Some(e),
                     ..
-                } => meta.generated = Some(e.to_string()),
+                } => meta.generated = Some(stored_expr(e)),
                 ColumnOption::DialectSpecific(tokens)
                     if tokens
                         .iter()
@@ -1308,12 +1316,15 @@ async fn create_table_named(
                     meta.auto_increment = true;
                 }
                 ColumnOption::Check(e) => {
-                    constraints.push((opt.name.as_ref().map(|n| n.value.as_str()), e.to_string()))
+                    constraints.push((opt.name.as_ref().map(|n| n.value.as_str()), stored_expr(e)))
                 }
                 _ => {}
             }
         }
-        extras.set_column(&col.name.value, column_extras(&column_options)?);
+        extras.set_column(
+            &col.name.value,
+            column_extras(&col.name.value, &col.data_type, &column_options)?,
+        );
         columns.push(ColumnDef {
             name: col.name.value.clone(),
             ty,
@@ -1334,20 +1345,12 @@ async fn create_table_named(
                 if primary_keys > 1 {
                     return Err(Error::MultiplePrimaryKey);
                 }
-                pk_cols.clear();
-                for ident in cols {
-                    let i = columns
-                        .iter()
-                        .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown primary key column: {}", ident.value),
-                            )
-                        })?;
+                let (key, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                for &i in &key {
                     columns[i].nullable = false;
-                    pk_cols.push(i);
                 }
+                pk_cols = key;
+                extras.set_index("PRIMARY", extra);
             }
             TableConstraint::Unique {
                 name: constraint_name,
@@ -1355,19 +1358,8 @@ async fn create_table_named(
                 columns: cols,
                 ..
             } => {
-                let mut idxs = Vec::new();
-                for ident in cols {
-                    let i = columns
-                        .iter()
-                        .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown unique column: {}", ident.value),
-                            )
-                        })?;
-                    idxs.push(i);
-                }
+                let (idxs, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                index_extras.push((indexes.len(), extra));
                 let iname = index_name
                     .as_ref()
                     .or(constraint_name.as_ref())
@@ -1391,19 +1383,8 @@ async fn create_table_named(
                 columns: cols,
                 ..
             } => {
-                let mut idxs = Vec::new();
-                for ident in cols {
-                    let i = columns
-                        .iter()
-                        .position(|column| predicate::identifier_eq(&column.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown index column: {}", ident.value),
-                            )
-                        })?;
-                    idxs.push(i);
-                }
+                let (idxs, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                index_extras.push((indexes.len(), extra));
                 let name = index_name
                     .as_ref()
                     .map(|name| name.value.clone())
@@ -1422,8 +1403,29 @@ async fn create_table_named(
                     col_collations,
                 });
             }
+            TableConstraint::FulltextOrSpatial {
+                fulltext: true,
+                opt_index_name,
+                columns: cols,
+                ..
+            } => {
+                let (cols, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                index_extras.push((indexes.len(), extra));
+                indexes.push(IndexDef {
+                    name: opt_index_name
+                        .as_ref()
+                        .map(|name| name.value.clone())
+                        .unwrap_or_default(),
+                    cols,
+                    unique: false,
+                    vector: false,
+                    fulltext: true,
+                    col_collations: Vec::new(),
+                    indexes_nulls: false,
+                });
+            }
             TableConstraint::Check { name, expr } => {
-                constraints.push((name.as_ref().map(|n| n.value.as_str()), expr.to_string()))
+                constraints.push((name.as_ref().map(|n| n.value.as_str()), stored_expr(expr)))
             }
             TableConstraint::ForeignKey {
                 name: fname,
@@ -1468,16 +1470,13 @@ async fn create_table_named(
                     });
                 }
                 foreign_keys.push(ForeignKey {
-                    name: fname
-                        .as_ref()
-                        .map(|n| n.value.clone())
-                        .unwrap_or_else(|| {
-                            next_generated_name(
-                                client_table_name_of(&name),
-                                "_ibfk_",
-                                foreign_keys.iter().map(|key| &key.name),
-                            )
-                        }),
+                    name: fname.as_ref().map(|n| n.value.clone()).unwrap_or_else(|| {
+                        next_generated_name(
+                            client_table_name_of(&name),
+                            "_ibfk_",
+                            foreign_keys.iter().map(|key| &key.name),
+                        )
+                    }),
                     columns: fk_cols,
                     ref_table,
                     ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -1510,6 +1509,9 @@ async fn create_table_named(
         }
         named.push(index.name.clone());
     }
+    for (at, extra) in index_extras {
+        extras.set_index(&indexes[at].name, extra);
+    }
 
     let mut def = TableDef {
         name: name.clone(),
@@ -1520,7 +1522,7 @@ async fn create_table_named(
         checks,
         foreign_keys,
         storage_generation: 0,
-        extras,
+        extras: Box::new(extras),
     };
     for (constraint, expr) in constraints {
         declare_check(&mut def, constraint, expr)?;
@@ -2934,6 +2936,7 @@ async fn query_columns(
                         nullable: column.nullable,
                         collation: column.collation,
                         default: None,
+                        extra: String::new(),
                         literal_digits: None,
                     }
                 }
@@ -3206,411 +3209,30 @@ async fn table_view_columns(db: &Session, table: &str) -> Result<Vec<ViewColumn>
         .columns
         .iter()
         .enumerate()
-        .map(|(i, c)| ViewColumn {
-            name: c.name.clone(),
-            declaration: column_declaration(declarations.as_ref(), c, i).into_owned(),
-            nullable: c.nullable,
-            collation: c.collation,
-            // MySQL shows an auto-increment column's default as `0` in a view.
-            default: {
-                let meta = def.meta(i);
-                meta.default
-                    .or_else(|| meta.auto_increment.then(|| "0".to_string()))
-            },
-            literal_digits: None,
+        .map(|(i, c)| {
+            let declaration = column_declaration(declarations.as_ref(), c, i).into_owned();
+            let described = showtable::describe(&def, i, &declaration);
+            let meta = def.meta(i);
+            // A view's column is neither AUTO_INCREMENT, whose default MySQL
+            // shows as `0`, nor generated.
+            let plain = !meta.auto_increment && meta.generated.is_none();
+            ViewColumn {
+                name: c.name.clone(),
+                declaration,
+                nullable: c.nullable,
+                collation: c.collation,
+                default: described
+                    .default
+                    .or_else(|| meta.auto_increment.then(|| "0".to_string())),
+                extra: if plain {
+                    described.extra
+                } else {
+                    String::new()
+                },
+                literal_digits: None,
+            }
         })
         .collect())
-}
-
-/// SHOW COLUMNS / DESCRIBE: column metadata (Field/Type/Null/Key/Default/Extra).
-pub async fn show_columns(
-    db: &Session,
-    vindex: &VectorRegistry,
-    table: &str,
-) -> Result<QueryResult> {
-    if catalog::load_view(db, table).await?.is_some() {
-        return Box::pin(show_view_columns(db, vindex, table)).await;
-    }
-    let def = catalog::load(db, table).await?;
-    let declarations = catalog::load_declarations(db, table).await?;
-    let head = ["Field", "Type", "Null", "Key", "Default", "Extra"];
-    let schema = Schema::new(
-        head.iter()
-            .map(|n| ColumnDef {
-                name: (*n).to_string(),
-                ty: ColumnType::Text,
-                nullable: *n == "Default",
-                collation: elyra_core::Collation::Ci,
-                qualifier: Vec::new(),
-                result_metadata: Default::default(),
-            })
-            .collect(),
-    );
-    let mut rows = Vec::with_capacity(def.schema.columns.len());
-    for (i, c) in def.schema.columns.iter().enumerate() {
-        let declaration = column_declaration(declarations.as_ref(), c, i);
-        let meta = def.meta(i);
-        let key = if def.pk_cols.contains(&i) {
-            "PRI"
-        } else if def.indexes.iter().any(|idx| idx.unique && idx.cols == [i]) {
-            "UNI"
-        } else if def.indexes.iter().any(|idx| idx.cols.first() == Some(&i)) {
-            "MUL"
-        } else {
-            ""
-        };
-        let default = match &meta.default {
-            Some(d) => Value::Text(d.clone()),
-            None => Value::Null,
-        };
-        let extra = if meta.auto_increment {
-            "auto_increment"
-        } else if meta.generated.is_some() {
-            "STORED GENERATED"
-        } else {
-            ""
-        };
-        rows.push(vec![
-            Value::Text(c.name.clone()),
-            Value::Text(declaration.column_type.clone()),
-            Value::Text(if c.nullable { "YES" } else { "NO" }.to_string()),
-            Value::Text(key.to_string()),
-            default,
-            Value::Text(extra.to_string()),
-        ]);
-    }
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
-}
-
-/// SHOW COLUMNS of a view: a view has no keys and no `Extra`.
-async fn show_view_columns(
-    db: &Session,
-    vindex: &VectorRegistry,
-    view: &str,
-) -> Result<QueryResult> {
-    let schema = Schema::new(
-        ["Field", "Type", "Null", "Key", "Default", "Extra"]
-            .iter()
-            .map(|n| ColumnDef {
-                name: (*n).to_string(),
-                ty: ColumnType::Text,
-                nullable: *n == "Default",
-                collation: elyra_core::Collation::Ci,
-                qualifier: Vec::new(),
-                result_metadata: Default::default(),
-            })
-            .collect(),
-    );
-    // A view that no longer resolves -- a table it reads was dropped -- is
-    // MySQL's 1356, naming the view.
-    let columns = match Box::pin(view_columns(db, vindex, view, 0)).await {
-        Ok(columns) => columns,
-        Err(e @ Error::ViewRights(_)) => return Err(e),
-        Err(_) => return Err(Error::ViewRights(format!("{}.{view}", db.database()))),
-    };
-    let rows = columns
-        .into_iter()
-        .map(|c| {
-            vec![
-                Value::Text(c.name),
-                Value::Text(c.declaration.column_type),
-                Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                Value::Text(String::new()),
-                c.default.map(Value::Text).unwrap_or(Value::Null),
-                Value::Text(String::new()),
-            ]
-        })
-        .collect();
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
-}
-
-/// The `ON DELETE`/`ON UPDATE` clause to echo for a referential action, or
-/// `None` for the default that MySQL leaves implicit.
-fn ref_action_sql(action: catalog::RefAction) -> Option<&'static str> {
-    match action {
-        catalog::RefAction::NoAction => None,
-        catalog::RefAction::Restrict => Some("RESTRICT"),
-        catalog::RefAction::Cascade => Some("CASCADE"),
-        catalog::RefAction::SetNull => Some("SET NULL"),
-    }
-}
-
-/// SHOW CREATE TABLE: reconstruct the DDL from the catalog definition.
-/// A column's type as `SHOW CREATE TABLE` writes it: the keyword in capitals,
-/// as ElyraSQL writes every type, and an ENUM's or SET's members verbatim --
-/// `ENUM('small','Large')`, which a dump restores as it was.
-///
-/// An [unlimited](catalog::ColumnDeclaration::unlimited_text) `text` -- a
-/// TEXT, spatial column or ENUM of a table from before the TEXT limit, an
-/// expression's column of `CREATE TABLE ... SELECT` -- is `LONGTEXT`, which
-/// is what it holds: a dump restored as `TEXT` would refuse its values over
-/// 65,535 bytes.
-fn shown_column_type(declaration: &catalog::ColumnDeclaration) -> String {
-    let column_type = &declaration.column_type;
-    match declaration.data_type.as_str() {
-        "text" if declaration.unlimited_text => "LONGTEXT".into(),
-        keyword @ ("enum" | "set") if column_type.len() > keyword.len() => format!(
-            "{}{}",
-            keyword.to_ascii_uppercase(),
-            &column_type[keyword.len()..]
-        ),
-        _ => column_type.to_ascii_uppercase(),
-    }
-}
-
-pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> {
-    // A temporary table is shown as the client named it, and as temporary.
-    let client_name = crate::session::temp_table_client_name(name);
-    let def = catalog::load(db, name).await?;
-    let declarations = catalog::load_declarations(db, name).await?;
-    let mut lines: Vec<String> = Vec::new();
-    for (i, c) in def.schema.columns.iter().enumerate() {
-        let declaration = column_declaration(declarations.as_ref(), c, i);
-        let meta = def.meta(i);
-        let mut s = format!(
-            "  {} {}",
-            quoted_name(&c.name),
-            shown_column_type(&declaration)
-        );
-        // A text column's collation when it is not the default, as MySQL
-        // writes it; a dump left it out, and the column came back
-        // case-insensitive.
-        if c.ty == ColumnType::Text
-            && c.collation == elyra_core::Collation::Bin
-            && !is_spatial_declaration(&declaration)
-        {
-            s.push_str(" COLLATE utf8mb4_bin");
-        }
-        if !c.nullable {
-            s.push_str(" NOT NULL");
-        }
-        if let Some(d) = &meta.default {
-            s.push_str(&format!(" DEFAULT {d}"));
-        }
-        if meta.auto_increment {
-            s.push_str(" AUTO_INCREMENT");
-        }
-        if let Some(g) = &meta.generated {
-            s.push_str(&format!(" GENERATED ALWAYS AS ({g}) STORED"));
-        }
-        lines.push(s);
-    }
-    if !def.pk_cols.is_empty() {
-        let cols = def
-            .pk_cols
-            .iter()
-            .map(|&i| quoted_name(&def.schema.columns[i].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("  PRIMARY KEY ({cols})"));
-    }
-    for idx in &def.indexes {
-        let kind = if idx.vector {
-            "VECTOR KEY"
-        } else if idx.unique {
-            "UNIQUE KEY"
-        } else {
-            "KEY"
-        };
-        let cols = idx
-            .cols
-            .iter()
-            .map(|&i| quoted_name(&def.schema.columns[i].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("  {kind} {} ({cols})", quoted_name(&idx.name)));
-    }
-    // CHECK and FOREIGN KEY constraints are enforced but used to be invisible
-    // here, so a dump taken through SHOW CREATE TABLE silently dropped them and
-    // schema-diff tools saw a table that did not match the one they had.
-    for chk in &def.checks {
-        // An ENUM's or SET's membership CHECK is the type itself, shown as
-        // the type: printed as well, a dump restored added it once more.
-        let member_of_typed_column = member_check_column(&def, chk).is_some_and(|i| {
-            let declaration = column_declaration(declarations.as_ref(), &def.schema.columns[i], i);
-            matches!(declaration.data_type.as_str(), "enum" | "set")
-        });
-        if !member_of_typed_column {
-            lines.push(format!("  CHECK ({chk})"));
-        }
-    }
-    for fk in &def.foreign_keys {
-        let cols = fk
-            .columns
-            .iter()
-            .map(|&i| quoted_name(&def.schema.columns[i].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_cols = fk
-            .ref_columns
-            .iter()
-            .map(|c| quoted_name(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut line = format!(
-            "  CONSTRAINT {} FOREIGN KEY ({cols}) REFERENCES {} ({ref_cols})",
-            quoted_name(&fk.name),
-            quoted_name(&fk.ref_table)
-        );
-        // MySQL omits the default NO ACTION, so only referential actions that
-        // were actually asked for are echoed back.
-        if let Some(action) = ref_action_sql(fk.on_delete) {
-            line.push_str(&format!(" ON DELETE {action}"));
-        }
-        if let Some(action) = ref_action_sql(fk.on_update) {
-            line.push_str(&format!(" ON UPDATE {action}"));
-        }
-        lines.push(line);
-    }
-    let mut ddl = format!(
-        "CREATE {}TABLE {} (\n{}\n)",
-        if crate::session::is_temp_table_name(name) {
-            "TEMPORARY "
-        } else {
-            ""
-        },
-        quoted_name(client_name),
-        lines.join(",\n")
-    );
-    // The counter and the comment, as MySQL writes them: a dump that
-    // recreates the table goes on from the same AUTO_INCREMENT, rather than
-    // reusing the ids of rows deleted from its end.
-    if (0..def.schema.columns.len()).any(|i| def.meta(i).auto_increment) {
-        let next = read_autoinc(db, name).await?.saturating_add(1);
-        if next > 1 {
-            ddl.push_str(&format!(" AUTO_INCREMENT={next}"));
-        }
-    }
-    if catalog::load_table_collation(db, name).await? == elyra_core::Collation::Bin {
-        ddl.push_str(" DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin");
-    }
-    let comment = catalog::load_table_comment(db, name).await?;
-    if !comment.is_empty() {
-        ddl.push_str(&format!(
-            " COMMENT='{}'",
-            comment.replace('\\', "\\\\").replace('\'', "''")
-        ));
-    }
-    // Partitioning, as MySQL writes it, so a dump recreates it.
-    if let Some(spec) = catalog::load_partspec(db, name).await? {
-        ddl.push_str(&partition_clause_sql(&spec));
-    }
-    let schema = Schema::new(vec![
-        ColumnDef {
-            name: "Table".into(),
-            ty: ColumnType::Text,
-            nullable: false,
-            collation: elyra_core::Collation::Ci,
-            qualifier: Vec::new(),
-            result_metadata: Default::default(),
-        },
-        ColumnDef {
-            name: "Create Table".into(),
-            ty: ColumnType::Text,
-            nullable: false,
-            collation: elyra_core::Collation::Ci,
-            qualifier: Vec::new(),
-            result_metadata: Default::default(),
-        },
-    ]);
-    let rows = vec![vec![Value::Text(client_name.to_string()), Value::Text(ddl)]];
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
-}
-
-/// A table's `PARTITION BY` clause in MySQL's `SHOW CREATE TABLE` form.
-fn partition_clause_sql(spec: &catalog::PartitionSpec) -> String {
-    let head = format!(
-        "\n/*!50100 PARTITION BY {} ({})",
-        spec.method,
-        quoted_name(&spec.column)
-    );
-    if spec.method == "HASH" && spec.parts.is_empty() {
-        return format!("{head}\nPARTITIONS {} */", spec.hash_count);
-    }
-    let parts = spec
-        .parts
-        .iter()
-        .map(|p| {
-            let values = if spec.method == "LIST" {
-                let list = p
-                    .list_values
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("VALUES IN ({list})")
-            } else {
-                match p.less_than {
-                    Some(bound) => format!("VALUES LESS THAN ({bound})"),
-                    None => "VALUES LESS THAN MAXVALUE".to_string(),
-                }
-            };
-            format!(
-                "PARTITION {} {values} ENGINE = InnoDB",
-                quoted_name(&p.name)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",\n ");
-    format!("{head}\n({parts}) */")
-}
-
-/// SHOW INDEX FROM table: one row per index column.
-pub async fn show_index(db: &Session, name: &str) -> Result<QueryResult> {
-    let def = catalog::load(db, name).await?;
-    let head = [
-        "Table",
-        "Non_unique",
-        "Key_name",
-        "Seq_in_index",
-        "Column_name",
-        "Collation",
-        "Cardinality",
-        "Null",
-        "Index_type",
-    ];
-    let schema = Schema::new(
-        head.iter()
-            .map(|n| ColumnDef {
-                name: (*n).to_string(),
-                ty: if matches!(*n, "Non_unique" | "Seq_in_index" | "Cardinality") {
-                    ColumnType::Int
-                } else {
-                    ColumnType::Text
-                },
-                nullable: true,
-                collation: elyra_core::Collation::Ci,
-                qualifier: Vec::new(),
-                result_metadata: Default::default(),
-            })
-            .collect(),
-    );
-    let mk = |non_unique: i64, key: &str, seq: usize, ci: usize, itype: &str| -> Vec<Value> {
-        let c = &def.schema.columns[ci];
-        vec![
-            Value::Text(crate::session::temp_table_client_name(name).to_string()),
-            Value::Int(non_unique),
-            Value::Text(key.to_string()),
-            Value::Int(seq as i64),
-            Value::Text(c.name.clone()),
-            Value::Text("A".into()),
-            Value::Null,
-            Value::Text(if c.nullable { "YES" } else { "" }.into()),
-            Value::Text(itype.to_string()),
-        ]
-    };
-    let mut rows = Vec::new();
-    for (seq, &ci) in def.pk_cols.iter().enumerate() {
-        rows.push(mk(0, "PRIMARY", seq + 1, ci, "BTREE"));
-    }
-    for idx in &def.indexes {
-        let non_unique = if idx.unique { 0 } else { 1 };
-        let itype = if idx.vector { "HNSW" } else { "BTREE" };
-        for (seq, &ci) in idx.cols.iter().enumerate() {
-            rows.push(mk(non_unique, &idx.name, seq + 1, ci, itype));
-        }
-    }
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
 /// The working relation `tf` names, if it names one of this session's (a
@@ -3691,7 +3313,8 @@ struct InformationSchemaColumn<'a> {
     /// has neither collation nor character set.
     character: Option<elyra_core::Collation>,
     key: &'a str,
-    extra: &'a str,
+    extra: String,
+    comment: String,
     generation_expression: String,
 }
 
@@ -3727,9 +3350,9 @@ impl InformationSchemaColumn<'_> {
             collation,
             Value::Text(self.declaration.column_type.clone()),
             Value::Text(self.key.into()),
-            Value::Text(self.extra.into()),
+            Value::Text(self.extra),
             Value::Text(COLUMN_PRIVILEGES.into()),
-            Value::Text(String::new()),
+            Value::Text(self.comment),
             Value::Text(self.generation_expression),
             Value::Null,
         ]
@@ -3758,29 +3381,6 @@ fn stored_table_factor(tf: &TableFactor) -> bool {
     matches!(tf, TableFactor::Table { .. })
         && information_schema_view(tf).is_none()
         && !names_local_relation(tf)
-}
-
-/// The `Key` letter (PRI/UNI/MUL/empty) for column `i` of a table.
-fn column_key(def: &TableDef, i: usize) -> &'static str {
-    if def.pk_cols.contains(&i) {
-        "PRI"
-    } else if def.indexes.iter().any(|idx| idx.unique && idx.cols == [i]) {
-        "UNI"
-    } else if def.indexes.iter().any(|idx| idx.cols.first() == Some(&i)) {
-        "MUL"
-    } else {
-        ""
-    }
-}
-
-fn column_extra(meta: &ColMeta) -> &'static str {
-    if meta.auto_increment {
-        "auto_increment"
-    } else if meta.generated.is_some() {
-        "STORED GENERATED"
-    } else {
-        ""
-    }
 }
 
 fn ref_action_name(action: RefAction) -> &'static str {
@@ -4421,23 +4021,25 @@ async fn information_schema(
                 let declarations = catalog::load_declarations(db, &tname).await?;
                 for (i, c) in def.schema.columns.iter().enumerate() {
                     let declaration = column_declaration(declarations.as_ref(), c, i);
-                    let meta = def.meta(i);
-                    // A JSON or spatial column has neither collation nor
-                    // character set in MySQL.
-                    let is_text = c.ty == ColumnType::Text && !is_spatial_declaration(&declaration);
+                    let described = showtable::describe(&def, i, &declaration);
                     rows.push(
                         InformationSchemaColumn {
                             schema: database.clone(),
                             table: tname.clone(),
                             name: c.name.clone(),
                             ordinal: i + 1,
-                            default: meta.default.clone(),
+                            default: described.default,
                             nullable: c.nullable,
                             declaration: &declaration,
-                            character: is_text.then_some(c.collation),
+                            character: described.collation,
                             key: column_key(&def, i),
-                            extra: column_extra(&meta),
-                            generation_expression: meta.generated.clone().unwrap_or_default(),
+                            extra: described.extra,
+                            comment: described.comment,
+                            generation_expression: def
+                                .meta(i)
+                                .generated
+                                .map(|sql| catalog_expression(&sql))
+                                .unwrap_or_default(),
                         }
                         .into_row(),
                     );
@@ -4453,18 +4055,7 @@ async fn information_schema(
                     continue;
                 };
                 for (i, c) in columns.into_iter().enumerate() {
-                    let is_text = matches!(
-                        c.declaration.data_type.as_str(),
-                        "char"
-                            | "varchar"
-                            | "tinytext"
-                            | "text"
-                            | "mediumtext"
-                            | "longtext"
-                            | "enum"
-                            | "set"
-                            | "json"
-                    );
+                    let is_text = is_character_declaration(&c.declaration);
                     rows.push(
                         InformationSchemaColumn {
                             schema: database.clone(),
@@ -4476,7 +4067,8 @@ async fn information_schema(
                             declaration: &c.declaration,
                             character: is_text.then_some(c.collation),
                             key: "",
-                            extra: "",
+                            extra: c.extra,
+                            comment: String::new(),
                             generation_expression: String::new(),
                         }
                         .into_row(),
@@ -4499,7 +4091,8 @@ async fn information_schema(
                                 declaration: &declaration_from_storage_type(&column.ty),
                                 character: is_text.then_some(column.collation),
                                 key: "",
-                                extra: "",
+                                extra: String::new(),
+                                comment: String::new(),
                                 generation_expression: String::new(),
                             }
                             .into_row(),
@@ -4513,34 +4106,22 @@ async fn information_schema(
             let mut rows = Vec::new();
             for tname in names {
                 let def = catalog::load(db, &tname).await?;
-                let mut push =
-                    |non_unique: i64, iname: &str, seq: usize, ci: usize, itype: &str| {
-                        let c = &def.schema.columns[ci];
-                        rows.push(vec![
-                            Value::Text(database.clone()),
-                            Value::Text(tname.clone()),
-                            Value::Int(non_unique),
-                            Value::Text(iname.to_string()),
-                            Value::Int(seq as i64 + 1),
-                            Value::Text(c.name.clone()),
-                            Value::Text("A".into()),
-                            Value::Null,
-                            Value::Null,
-                            Value::Text(if c.nullable { "YES" } else { "" }.into()),
-                            Value::Text(itype.to_string()),
-                        ]);
-                    };
-                for (seq, &ci) in def.pk_cols.iter().enumerate() {
-                    push(0, "PRIMARY", seq, ci, "BTREE");
-                }
-                for idx in &def.indexes {
-                    let nu = if idx.unique { 0 } else { 1 };
-                    let itype = if idx.vector { "HNSW" } else { "BTREE" };
-                    let iname = idx.name.clone();
-                    for (seq, &ci) in idx.cols.iter().enumerate() {
-                        push(nu, &iname, seq, ci, itype);
-                    }
-                }
+                rows.extend(index_parts(&def).into_iter().map(|part| {
+                    vec![
+                        Value::Text(database.clone()),
+                        Value::Text(tname.clone()),
+                        Value::Int(i64::from(!part.unique)),
+                        Value::Text(part.index.to_string()),
+                        Value::Int(part.seq),
+                        Value::Text(part.column.name.clone()),
+                        part.collation
+                            .map_or(Value::Null, |c| Value::Text(c.into())),
+                        Value::Null,
+                        part.length.map_or(Value::Null, |n| Value::Int(n.into())),
+                        Value::Text(if part.column.nullable { "YES" } else { "" }.into()),
+                        Value::Text(part.kind.into()),
+                    ]
+                }));
             }
             Ok((schema, rows))
         }
@@ -4674,7 +4255,7 @@ async fn information_schema(
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(name),
-                        Value::Text(expression.to_string()),
+                        Value::Text(catalog_expression(expression)),
                     ]
                 }));
             }
@@ -5804,27 +5385,7 @@ async fn alter_add_primary_key_shadow(
                 "ALTER TABLE ADD PRIMARY KEY requires at least one column".into(),
             ));
         }
-        let mut primary_columns = Vec::with_capacity(columns.len());
-        for column in columns {
-            let index = definition
-                .schema
-                .columns
-                .iter()
-                .position(|candidate| predicate::identifier_eq(&candidate.name, &column.value))
-                .ok_or_else(|| {
-                    Error::Catalog(
-                        CatalogError::UnknownColumn,
-                        format!("unknown column: {column}"),
-                    )
-                })?;
-            if primary_columns.contains(&index) {
-                return Err(Error::Query(format!(
-                    "duplicate column '{}' in primary key",
-                    column.value
-                )));
-            }
-            primary_columns.push(index);
-        }
+        let primary_columns = primary_key_columns(&mut definition, columns)?;
         let before = definition.clone();
         definition.pk_cols = primary_columns;
         refuse_json_keys(Some(&before), &definition)?;
@@ -5903,19 +5464,17 @@ async fn alter_add_primary_key_shadow(
         }
 
         let marker = generation_gc_key(&table, old_generation);
-        db.commit_write(
-            vec![
-                (catalog_key(&table), definition.encode()?),
-                (
-                    catalog::generation_key(&table),
-                    new_generation.to_le_bytes().to_vec(),
-                ),
-                (marker, generation_gc_value(&table, old_generation)?),
-                bump_wcount(db, &table).await?,
-            ],
-            vec![rowid_key(&table)],
-        )
-        .await?;
+        let (mut puts, mut deletes) = definition.stored()?;
+        deletes.push(rowid_key(&table));
+        puts.extend(vec![
+            (
+                catalog::generation_key(&table),
+                new_generation.to_le_bytes().to_vec(),
+            ),
+            (marker, generation_gc_value(&table, old_generation)?),
+            bump_wcount(db, &table).await?,
+        ]);
+        db.commit_write(puts, deletes).await?;
         db.commit().await?;
         Ok((old_generation, new_generation))
     }
@@ -6107,16 +5666,13 @@ async fn alter_table_inner(
                         def = catalog::load(db, &tname).await?;
                     }
                     def.foreign_keys.push(ForeignKey {
-                        name: fname
-                            .as_ref()
-                            .map(|n| n.value.clone())
-                            .unwrap_or_else(|| {
-                                next_generated_name(
-                                    client_table_name_of(&tname),
-                                    "_ibfk_",
-                                    def.foreign_keys.iter().map(|key| &key.name),
-                                )
-                            }),
+                        name: fname.as_ref().map(|n| n.value.clone()).unwrap_or_else(|| {
+                            next_generated_name(
+                                client_table_name_of(&tname),
+                                "_ibfk_",
+                                def.foreign_keys.iter().map(|key| &key.name),
+                            )
+                        }),
                         columns: fk_cols,
                         ref_table,
                         ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -6171,8 +5727,11 @@ async fn alter_table_inner(
                 // Unnamed, it is named as MySQL names it (see
                 // `implicit_index_name`), not `<table>_<cols>_idx`.
                 let idx_name = idx_name.or_else(|| {
-                    columns.first().map(|first| {
-                        Ident::new(implicit_index_name(&first.value, |n| {
+                    let first = columns
+                        .first()
+                        .and_then(|c| crate::indexddl::KeyPart::read(&c.value))?;
+                    Some({
+                        Ident::new(implicit_index_name(first.column, |n| {
                             index_name_taken(&def, n)
                         }))
                     })
@@ -6245,6 +5804,63 @@ async fn alter_table_inner(
 async fn save_definition(db: &Session, def: &TableDef) -> Result<()> {
     let (puts, deletes) = def.stored()?;
     db.commit_write(puts, deletes).await
+}
+
+/// The positions in `columns` of the key parts `names`, and what they were
+/// declared with that is kept beside the index (see `indexddl::KeyPart`).
+fn key_columns<'a>(
+    columns: &[ColumnDef],
+    names: impl Iterator<Item = &'a str>,
+) -> Result<(Vec<usize>, catalog::IndexExtra)> {
+    let mut cols = Vec::new();
+    let mut extra = catalog::IndexExtra::default();
+    for name in names {
+        if let Some((comment, invisible)) = crate::indexddl::index_options(name) {
+            extra.comment = comment;
+            extra.invisible = invisible;
+            continue;
+        }
+        let part = crate::indexddl::KeyPart::read(name).ok_or_else(|| {
+            Error::Unsupported("a functional key part, an index over an expression".into())
+        })?;
+        let col = columns
+            .iter()
+            .position(|c| predicate::identifier_eq(&c.name, part.column))
+            .ok_or_else(|| {
+                Error::Raised(
+                    1072,
+                    format!("Key column '{}' doesn't exist in table", part.column),
+                )
+            })?;
+        if part.length.is_some() && !matches!(columns[col].ty, ColumnType::Text | ColumnType::Bytes)
+        {
+            return Err(Error::Raised(
+                1089,
+                "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys".into(),
+            ));
+        }
+        cols.push(col);
+        extra.parts.push((part.length, part.desc));
+    }
+    if extra.parts.iter().all(|part| *part == (None, false)) {
+        extra.parts.clear();
+    }
+    Ok((cols, extra))
+}
+
+/// The columns of an added primary key, whose details go to `def`'s extras.
+fn primary_key_columns(def: &mut TableDef, names: &[Ident]) -> Result<Vec<usize>> {
+    let (cols, extra) = key_columns(&def.schema.columns, names.iter().map(|c| c.value.as_str()))?;
+    for (i, col) in cols.iter().enumerate() {
+        if cols[..i].contains(col) {
+            return Err(Error::Query(format!(
+                "duplicate column '{}' in primary key",
+                def.schema.columns[*col].name
+            )));
+        }
+    }
+    def.extras.set_index("PRIMARY", extra);
+    Ok(cols)
 }
 
 /// The name MySQL gives a key declared without one: its first column's,
@@ -6327,12 +5943,12 @@ async fn alter_add_check(
     name: Option<&Ident>,
     expr: &Expr,
 ) -> Result<()> {
-    let parsed = parse_scalar_expr(&expr.to_string())?;
+    let parsed = parse_scalar_expr(&stored_expr(expr))?;
     let mut checked = def.clone();
     declare_check(
         &mut checked,
         name.map(|n| n.value.as_str()),
-        expr.to_string(),
+        stored_expr(expr),
     )?;
     let display = declared_checks(&checked)
         .pop()
@@ -6375,36 +5991,14 @@ async fn alter_add_primary_key(db: &Session, def: &mut TableDef, columns: &[Iden
         ));
     }
 
-    let mut pk_cols = Vec::with_capacity(columns.len());
-    for column in columns {
-        let index = def
-            .schema
-            .columns
-            .iter()
-            .position(|candidate| predicate::identifier_eq(&candidate.name, &column.value))
-            .ok_or_else(|| {
-                Error::Catalog(
-                    CatalogError::UnknownColumn,
-                    format!("unknown column: {column}"),
-                )
-            })?;
-        if pk_cols.contains(&index) {
-            return Err(Error::Query(format!(
-                "duplicate column '{}' in primary key",
-                column.value
-            )));
-        }
-        pk_cols.push(index);
-    }
-
     let old_def = def.clone();
+    let pk_cols = primary_key_columns(def, columns)?;
     def.pk_cols = pk_cols;
     for &column in &def.pk_cols {
         def.schema.columns[column].nullable = false;
     }
 
-    let mut puts = vec![(catalog_key(&def.name), def.encode()?)];
-    let mut deletes = Vec::new();
+    let (mut puts, mut deletes) = def.stored()?;
     let mut clustered_keys = std::collections::HashSet::new();
     let pk_collations = def.pk_collations();
     let clustered_prefix = def.data_prefix();
@@ -6501,11 +6095,11 @@ fn options_to_meta(options: &[ColumnOption]) -> (bool, ColMeta) {
             ColumnOption::Unique {
                 is_primary: true, ..
             } => nullable = false,
-            ColumnOption::Default(e) => meta.default = Some(e.to_string()),
+            ColumnOption::Default(e) => meta.default = Some(stored_expr(e)),
             ColumnOption::Generated {
                 generation_expr: Some(e),
                 ..
-            } => meta.generated = Some(e.to_string()),
+            } => meta.generated = Some(stored_expr(e)),
             ColumnOption::DialectSpecific(tokens)
                 if tokens
                     .iter()
@@ -6520,12 +6114,18 @@ fn options_to_meta(options: &[ColumnOption]) -> (bool, ColMeta) {
 }
 
 /// What a column's options say that is kept in [`catalog::TableExtras`].
-fn column_extras(options: &[ColumnOption]) -> Result<catalog::ColumnExtra> {
+fn column_extras(
+    column: &str,
+    data_type: &DataType,
+    options: &[ColumnOption],
+) -> Result<catalog::ColumnExtra> {
     let mut extra = catalog::ColumnExtra::default();
     for option in options {
         match option {
             ColumnOption::Comment(comment) => extra.comment = comment.clone(),
-            ColumnOption::OnUpdate(expr) => extra.on_update = Some(expr.to_string()),
+            ColumnOption::OnUpdate(expr) => {
+                extra.on_update = Some(onupdate::clause(column, data_type, expr)?)
+            }
             ColumnOption::Generated {
                 generation_expr: Some(_),
                 generation_expr_mode,
@@ -6600,7 +6200,7 @@ async fn alter_change_column(
         ));
     }
     let (nullable, meta) = options_to_meta(options);
-    let extra = column_extras(options)?;
+    let extra = column_extras(column_name, data_type, options)?;
     let column_name = def.schema.columns[i].name.clone();
     check_int_default(&column_name, data_type, options)?;
     check_number_defaults(&column_name, data_type, options, db.strict_sql_mode())?;
@@ -6770,7 +6370,7 @@ async fn alter_column_op(
                 check_int_default_expr(&def.schema.columns[i].name, bits, unsigned, value)?;
             }
             check_number_default(&def.schema.columns[i], value, db.strict_sql_mode())?;
-            def.col_meta[i].default = Some(value.to_string())
+            def.col_meta[i].default = Some(stored_expr(value))
         }
         AlterColumnOperation::DropDefault => def.col_meta[i].default = None,
         AlterColumnOperation::SetNotNull => {
@@ -7203,7 +6803,7 @@ async fn alter_add_column(
         .map(|option| option.option.clone())
         .collect::<Vec<_>>();
     let (nullable, meta) = options_to_meta(&options);
-    let extra = column_extras(&options)?;
+    let extra = column_extras(&col.name.value, &col.data_type, &options)?;
     check_int_default(&col.name.value, &col.data_type, &options)?;
     check_number_defaults(
         &col.name.value,
@@ -7469,8 +7069,7 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
     if idx < def.col_meta.len() {
         def.col_meta.remove(idx);
     }
-    def.extras
-        .set_column(name, catalog::ColumnExtra::default());
+    def.extras.set_column(name, catalog::ColumnExtra::default());
     def.schema.columns.remove(idx);
     // Shift key/index column positions above the removed one.
     let shift = |c: &mut usize| {
@@ -7485,6 +7084,14 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
             if at < index.col_collations.len() {
                 index.col_collations.remove(at);
             }
+            let mut extra = def.extras.index(&index.name).cloned().unwrap_or_default();
+            if at < extra.parts.len() {
+                extra.parts.remove(at);
+            }
+            if index.cols.is_empty() {
+                extra = Default::default();
+            }
+            def.extras.set_index(&index.name, extra);
             index.indexes_nulls = index.cols.len() == 1 && !index.vector && !index.fulltext;
         }
         index.cols.iter_mut().for_each(shift);
@@ -7842,29 +7449,25 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
             "CREATE INDEX requires at least one column".into(),
         ));
     }
-    let mut cols = Vec::with_capacity(ci.columns.len());
-    let mut col_names = Vec::new();
-    for oc in &ci.columns {
-        let col_name = ident_name(&oc.expr)
-            .ok_or_else(|| Error::Unsupported("index column must be a plain column".into()))?;
-        let col = def
-            .schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, col_name))
-            .ok_or_else(|| {
-                Error::Catalog(
-                    CatalogError::UnknownColumn,
-                    format!("unknown column: {col_name}"),
-                )
-            })?;
-        cols.push(col);
-        col_names.push(col_name.to_string());
-    }
+    let names = ci
+        .columns
+        .iter()
+        .map(|part| {
+            ident_name(&part.expr)
+                .ok_or_else(|| Error::Unsupported("index column must be a plain column".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (cols, extra) = key_columns(&def.schema.columns, names.into_iter())?;
 
     let name = match &ci.name {
         Some(n) => n.0.last().map(|i| i.value.clone()).unwrap_or_default(),
-        None => format!("{table}_{}_idx", col_names.join("_")),
+        None => {
+            let names: Vec<&str> = cols
+                .iter()
+                .map(|&c| def.schema.columns[c].name.as_str())
+                .collect();
+            format!("{table}_{}_idx", names.join("_"))
+        }
     };
     if def
         .indexes
@@ -7889,6 +7492,7 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
     // `ORDER BY <col> LIMIT` walks are complete without a NULL scan.
     let indexes_nulls = cols.len() == 1 && !is_vector;
     let before = def.clone();
+    def.extras.set_index(&name, extra);
     def.indexes.push(IndexDef {
         name,
         cols,
@@ -7910,7 +7514,7 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
         ..def.clone()
     });
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = vec![(catalog_key(&table), def.encode()?)];
+    let (mut puts, deletes) = def.stored()?;
     let prefix = def.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
@@ -7937,7 +7541,7 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
             break;
         }
     }
-    db.commit_write(puts, vec![]).await?;
+    db.commit_write(puts, deletes).await?;
     Ok(QueryResult::Affected(0))
 }
 
@@ -7970,16 +7574,20 @@ pub async fn rename_index(
             )
         })?;
     def.indexes[position].name = new_name.to_string();
+    let extra = def.extras.index(old_name).cloned().unwrap_or_default();
+    def.extras.set_index(old_name, Default::default());
+    def.extras.set_index(new_name, extra);
     let renamed = def.indexes[position].clone();
 
-    let deletes = collect_index_entry_keys(db, table, &[old_name]).await?;
+    let mut deletes = collect_index_entry_keys(db, table, &[old_name]).await?;
 
     let indexed_def = TableDef {
         indexes: vec![renamed],
         ..def.clone()
     };
     let rows = collect_matches(db, &def, None, None).await?;
-    let mut puts = vec![(catalog_key(table), def.encode()?)];
+    let (mut puts, stale) = def.stored()?;
+    deletes.extend(stale);
     for (key, row) in rows {
         puts.extend(index::entries_for_row(&indexed_def, &row, &key)?);
     }
@@ -7998,11 +7606,12 @@ pub async fn drop_index(db: &Session, table: &str, name: &str) -> Result<QueryRe
             Error::Catalog(CatalogError::UnknownIndex, format!("unknown index: {name}"))
         })?;
     let removed = def.indexes.remove(position);
+    def.extras.set_index(&removed.name, Default::default());
 
-    let deletes = collect_index_entry_keys(db, table, &[removed.name.as_str()]).await?;
-
-    db.commit_write(vec![(catalog_key(table), def.encode()?)], deletes)
-        .await?;
+    let mut deletes = collect_index_entry_keys(db, table, &[removed.name.as_str()]).await?;
+    let (puts, stale) = def.stored()?;
+    deletes.extend(stale);
+    db.commit_write(puts, deletes).await?;
     Ok(QueryResult::Affected(0))
 }
 
@@ -8844,11 +8453,14 @@ async fn insert_rows(
     // an UPDATE would update it (see `resolve_upserts`).
     let mut upsert = None;
     if on_dup {
+        let on_dup_update =
+            onupdate::OnUpdate::of(def, |at| dup_sets.iter().any(|(set, _)| *set == at))?;
         let plan = resolve_upserts(
             db,
             def,
             std::mem::take(&mut built),
             &apply_dup,
+            &on_dup_update,
             ignore,
             trigs,
             first_row,
@@ -9263,6 +8875,7 @@ async fn resolve_upserts(
     def: &TableDef,
     built: Vec<(Vec<u8>, Vec<Value>)>,
     apply_dup: &ApplyDup<'_>,
+    on_update: &onupdate::OnUpdate,
     ignore: bool,
     trigs: &[catalog::TriggerDef],
     first_row: usize,
@@ -9366,6 +8979,11 @@ async fn resolve_upserts(
             Ok(())
         };
         generate(&mut new)?;
+        pad_binary_row(&mut new, &binary_widths);
+        let mut stamped = on_update.stamp(&old, &mut new);
+        if stamped {
+            generate(&mut new)?;
+        }
         if !before_upd.is_empty() {
             let row = trigger::Row {
                 schema: &def.schema,
@@ -9374,6 +8992,7 @@ async fn resolve_upserts(
                 number: row_index + 1,
             };
             Box::pin(trigger::before(db, &before_upd, row)).await?;
+            stamped = stamped || on_update.stamp(&old, &mut new);
             generate(&mut new)?;
         }
         if let Some(leniency) = &leniency {
@@ -20485,7 +20104,8 @@ pub async fn update(
         });
     }
     let mut writes = UpdateWrites::default();
-    Box::pin(writes.update_rows(db, &def, changes, ignore)).await?;
+    let on_update = onupdate::OnUpdate::of(&def, |at| sets.iter().any(|(set, _)| *set == at))?;
+    Box::pin(writes.update_rows(db, &def, changes, &on_update, ignore)).await?;
     writes.write(db).await?;
     Ok(update_result(db, writes.matched, writes.affected))
 }
@@ -20946,18 +20566,19 @@ impl UpdateWrites {
         db: &Session,
         def: &TableDef,
         changes: Vec<RowUpdate>,
+        on_update: &onupdate::OnUpdate,
         ignore: bool,
     ) -> Result<()> {
         let trigs = catalog::load_triggers(db, &def.name).await?;
         if !trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Update])? {
-            return stage_row_updates(db, def, changes, ignore, self, 0).await;
+            return stage_row_updates(db, def, changes, on_update, ignore, self, 0).await;
         }
         // What the statement has staged for its other tables first.
         self.write(db).await?;
         let cancel = db.cancel_token();
         for (index, change) in changes.into_iter().enumerate() {
             cancel.check()?;
-            stage_row_updates(db, def, vec![change], ignore, self, index).await?;
+            stage_row_updates(db, def, vec![change], on_update, ignore, self, index).await?;
             self.write(db).await?;
             trigger::run_queued(db).await?;
         }
@@ -20992,6 +20613,7 @@ async fn stage_row_updates(
     db: &Session,
     def: &TableDef,
     changes: Vec<RowUpdate>,
+    on_update: &onupdate::OnUpdate,
     ignore: bool,
     writes: &mut UpdateWrites,
     first_row: usize,
@@ -21037,6 +20659,11 @@ async fn stage_row_updates(
             Ok(())
         };
         generate(&mut new_row)?;
+        pad_binary_row(&mut new_row, &binary_widths);
+        let mut stamped = on_update.stamp(&old_row, &mut new_row);
+        if stamped {
+            generate(&mut new_row)?;
+        }
         if !before_upd.is_empty() {
             let row = trigger::Row {
                 schema: &def.schema,
@@ -21045,6 +20672,7 @@ async fn stage_row_updates(
                 number: row_index + 1,
             };
             Box::pin(trigger::before(db, &before_upd, row)).await?;
+            stamped = stamped || on_update.stamp(&old_row, &mut new_row);
             generate(&mut new_row)?;
         }
         if let Some(leniency) = &leniency {
@@ -22221,7 +21849,11 @@ async fn multi_update(
     let mut writes = UpdateWrites::default();
     for target in per_target {
         let info = &targets[&target.qual];
-        Box::pin(writes.update_rows(db, &info.def, target.changes, ignore)).await?;
+        let on_update = onupdate::OnUpdate::of(&info.def, |at| {
+            sets.iter()
+                .any(|set| set.qual == target.qual && set.col == at)
+        })?;
+        Box::pin(writes.update_rows(db, &info.def, target.changes, &on_update, ignore)).await?;
     }
     writes.write(db).await?;
     Ok(update_result(db, writes.matched, writes.affected))
@@ -26510,6 +26142,31 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
         }
         _ => Err(Error::Query("view definition is not a query".into())),
     }
+}
+
+/// `expr` as the text a definition stores, which [`parse_scalar_expr`] reads
+/// as the same expression: with the backslashes of its strings doubled, which
+/// the parser's own text leaves as they are. `DEFAULT 'a\\\\b'` came back as
+/// `ab`.
+pub(crate) fn stored_expr(expr: &Expr) -> String {
+    let mut expr = expr.clone();
+    let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+        if let Expr::Value(
+            sqlparser::ast::Value::SingleQuotedString(text)
+            | sqlparser::ast::Value::DoubleQuotedString(text),
+        )
+        | Expr::IntroducedString {
+            value:
+                sqlparser::ast::Value::SingleQuotedString(text)
+                | sqlparser::ast::Value::DoubleQuotedString(text),
+            ..
+        } = e
+        {
+            *text = text.replace('\\', "\\\\");
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr.to_string()
 }
 
 /// Parse a scalar expression (for stored defaults / generated columns).
@@ -33998,6 +33655,7 @@ mod plan_tests {
             checks: Vec::new(),
             foreign_keys: Vec::new(),
             storage_generation: 0,
+            extras: Default::default(),
         }
     }
 

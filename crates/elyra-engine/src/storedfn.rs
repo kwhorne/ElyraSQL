@@ -892,7 +892,15 @@ pub(crate) fn refuse_in_definition(stmt: &Statement) -> Result<()> {
             })
         }
         Statement::CreateIndex(index) => {
-            if index.columns.iter().any(|c| call(&c.expr).is_some()) {
+            let calls = |part: &Expr| {
+                let Expr::Identifier(name) = part else {
+                    return call(part).is_some();
+                };
+                crate::indexddl::KeyPart::functional(&name.value)
+                    .and_then(|sql| crate::exec::parse_scalar_expr(sql).ok())
+                    .is_some_and(|part| call(&part).is_some())
+            };
+            if index.columns.iter().any(|c| calls(&c.expr)) {
                 return Err(sp_error(
                     3758,
                     format!(

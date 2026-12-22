@@ -80,7 +80,7 @@ pub struct TableDef {
     /// What the statement that made the table said beyond the above; under a
     /// key of its own ([`tblextra_key`]) for the same reason.
     #[serde(skip)]
-    pub extras: TableExtras,
+    pub extras: Box<TableExtras>,
 }
 
 /// The parts of a table's definition [`TableDef`] has no field for. Stored as
@@ -96,6 +96,22 @@ pub struct TableExtras {
     /// [`TableDef::checks`]. One without a name here goes by its number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_names: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub indexes: std::collections::BTreeMap<String, IndexExtra>,
+}
+
+/// What an index was declared with that changes no answer: ElyraSQL indexes
+/// whole values, read in either direction.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct IndexExtra {
+    /// Each key part's prefix length, and whether it is `DESC`; empty when no
+    /// part has either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<(Option<u32>, bool)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invisible: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -118,6 +134,20 @@ impl TableExtras {
 
     pub fn column(&self, name: &str) -> Option<&ColumnExtra> {
         self.columns.get(&name.to_lowercase())
+    }
+
+    pub fn index(&self, name: &str) -> Option<&IndexExtra> {
+        self.indexes.get(&name.to_lowercase())
+    }
+
+    /// Record `extra` for index `name`, replacing what it had.
+    pub fn set_index(&mut self, name: &str, extra: IndexExtra) {
+        let name = name.to_lowercase();
+        if extra == IndexExtra::default() {
+            self.indexes.remove(&name);
+        } else {
+            self.indexes.insert(name, extra);
+        }
     }
 
     /// Record `extra` for column `name`, replacing what it had.

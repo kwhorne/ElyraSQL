@@ -10,14 +10,83 @@
 //!   `KEY_BLOCK_SIZE = 8`, `WITH PARSER p`, `ENGINE_ATTRIBUTE = '...'`;
 //! - `ALGORITHM = ...` / `LOCK = ...` on `CREATE INDEX` and `ALTER TABLE`.
 //!
-//! None of them changes what ElyraSQL stores or answers: its indexes are
-//! B-trees whichever type is named, read in either direction, and these
+//! None of them changes what ElyraSQL answers: its indexes are B-trees over
+//! whole values whichever type is named, read in either direction, and the
 //! options are hints. They are removed before parsing, from `CREATE TABLE`,
-//! `CREATE INDEX` and `ALTER TABLE ... ADD` index definitions only. An option
-//! this does not know is left where it is, so the statement still fails to
-//! parse rather than silently losing something.
+//! `CREATE INDEX` and `ALTER TABLE ... ADD` index definitions only. What
+//! `SHOW CREATE TABLE` repeats -- a part's prefix length and `DESC`, a
+//! comment, `INVISIBLE` -- goes with the key parts' names (see [`KeyPart`]).
+//! An option this does not know is left where it is, so the statement still
+//! fails to parse rather than silently losing something.
 
 use crate::sqllex::split_top_level;
+
+/// A key part as a definition writes it: `c(10) DESC`. sqlparser has only
+/// names there, so a part with more than its column is written as one name
+/// that holds all of it, after a character no client's name starts with.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct KeyPart<'a> {
+    pub column: &'a str,
+    pub length: Option<u32>,
+    pub desc: bool,
+}
+
+const PART: &str = "\u{1}part ";
+const FUNCTIONAL: &str = "\u{1}functional ";
+const OPTIONS: &str = "\u{1}options ";
+
+impl<'a> KeyPart<'a> {
+    /// The part `name` stands for; `None` for a functional one, `((a + 1))`.
+    pub(crate) fn read(name: &'a str) -> Option<KeyPart<'a>> {
+        if name.starts_with(FUNCTIONAL) {
+            return None;
+        }
+        let Some((head, column)) = name.strip_prefix(PART).and_then(|p| p.split_once(':')) else {
+            return Some(KeyPart {
+                column: name,
+                ..KeyPart::default()
+            });
+        };
+        let (length, direction) = head.split_once(' ').unwrap_or((head, ""));
+        Some(KeyPart {
+            column,
+            length: length.parse().ok(),
+            desc: direction == "desc",
+        })
+    }
+
+    /// The expression of a functional part, `(a + 1)`.
+    pub(crate) fn functional(name: &'a str) -> Option<&'a str> {
+        name.strip_prefix(FUNCTIONAL)
+    }
+
+    fn written(&self) -> String {
+        if self.length.is_none() && !self.desc {
+            return quoted(self.column);
+        }
+        let length = self.length.map(|n| n.to_string()).unwrap_or_default();
+        let direction = if self.desc { "desc" } else { "" };
+        quoted(&format!("{PART}{length} {direction}:{}", self.column))
+    }
+}
+
+/// An index's comment and whether it is `INVISIBLE`, if `name`, the last of
+/// its key parts, stands for them.
+pub(crate) fn index_options(name: &str) -> Option<(String, bool)> {
+    let (visible, comment) = name.strip_prefix(OPTIONS)?.split_once(':')?;
+    Some((comment.to_string(), visible == "invisible"))
+}
+
+fn quoted(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+fn unquoted(name: &str) -> String {
+    match name.strip_prefix('`').and_then(|n| n.strip_suffix('`')) {
+        Some(inner) => inner.replace("``", "`"),
+        None => name.to_string(),
+    }
+}
 
 /// `sql` with its index definitions normalised, or `None` if nothing changed.
 pub(crate) fn normalize(sql: &str) -> Option<String> {
@@ -72,8 +141,9 @@ fn create_index(sql: &str) -> Option<String> {
     let close = crate::sqllex::matching_paren_end(sql, open)? - 1;
     let head = strip_index_type(&sql[..open]);
     let parts = key_parts(&sql[open + 1..close]);
-    let (tail, tail_changed) = strip_options(&sql[close + 1..]);
+    let (tail, tail_changed, options) = strip_options(&sql[close + 1..]);
     let changed = head != sql[..open] || parts != sql[open + 1..close] || tail_changed;
+    let parts = parts + &options;
     changed.then(|| format!("{head}({parts}){tail}"))
 }
 
@@ -177,7 +247,12 @@ fn added_list(spec: &str) -> Option<Vec<String>> {
     {
         return None;
     }
-    Some(items.iter().map(|item| format!(" ADD {}", item.trim())).collect())
+    Some(
+        items
+            .iter()
+            .map(|item| format!(" ADD {}", item.trim()))
+            .collect(),
+    )
 }
 
 /// Whether a column definition ends with `FIRST` or `AFTER c`.
@@ -285,8 +360,9 @@ fn index_item(item: &str) -> Option<String> {
     let close = crate::sqllex::matching_paren_end(item, open)? - 1;
     let head = strip_index_type(&item[..open]);
     let parts = key_parts(&item[open + 1..close]);
-    let (tail, tail_changed) = strip_options(&item[close + 1..]);
+    let (tail, tail_changed, options) = strip_options(&item[close + 1..]);
     let changed = head != item[..open] || parts != item[open + 1..close] || tail_changed;
+    let parts = parts + &options;
     changed.then(|| format!("{head}({parts}){tail}"))
 }
 
@@ -350,48 +426,58 @@ fn strip_index_type(head: &str) -> String {
     out
 }
 
-/// Key parts with any `ASC` / `DESC` direction and `(length)` prefix length
-/// removed: ElyraSQL indexes whole values, read in either direction.
+/// Key parts, each one name: see [`KeyPart`].
 fn key_parts(parts: &str) -> String {
     split_top_level(parts, ',')
         .into_iter()
-        .map(|part| {
-            let trimmed = part.trim_end();
-            let words = tokens(trimmed);
-            let part = match words.last() {
-                Some(Tok::Word(w))
-                    if words.len() > 1
-                        && (w.text.eq_ignore_ascii_case("asc")
-                            || w.text.eq_ignore_ascii_case("desc")) =>
-                {
-                    trimmed[..w.start].trim_end().to_string()
+        .map(|written| {
+            let part = written.trim_end();
+            let mut words = tokens(part);
+            let mut direction = None;
+            if let [_, .., Tok::Word(last)] = words.as_slice() {
+                if ["asc", "desc"].contains(&last.text.to_ascii_lowercase().as_str()) {
+                    direction = Some(last.text.eq_ignore_ascii_case("desc"));
+                    words.pop();
                 }
-                _ => part,
-            };
-            // `column(length)`.
-            let pieces = tokens(&part);
-            let column_end = match pieces.as_slice() {
+            }
+            let byte = |at: usize| part.as_bytes()[at];
+            let start = part.len() - part.trim_start().len();
+            let (column, length) = match words.as_slice() {
+                [Tok::Other(open, _), ..] if byte(*open) == b'(' => {
+                    let name = quoted(&format!("{FUNCTIONAL}{}", part.trim()));
+                    return format!("{}{name}", &part[..start]);
+                }
+                [Tok::Word(column)] if direction.is_some() => (column, None),
                 [Tok::Word(column), Tok::Other(open, _), Tok::Word(length), Tok::Other(close, _)]
-                    if part.as_bytes()[*open] == b'('
-                        && part.as_bytes()[*close] == b')'
+                    if byte(*open) == b'('
+                        && byte(*close) == b')'
                         && length.text.bytes().all(|b| b.is_ascii_digit()) =>
                 {
-                    Some(column.start + column.text.len())
+                    (column, length.text.parse().ok())
                 }
-                _ => None,
+                _ => return written,
             };
-            match column_end {
-                Some(end) => part[..end].to_string(),
-                None => part,
+            let desc = direction == Some(true);
+            if length.is_none() && !desc {
+                return format!("{}{}", &part[..start], column.text);
             }
+            let name = unquoted(&column.text);
+            let part_text = KeyPart {
+                column: &name,
+                length,
+                desc,
+            };
+            format!("{}{}", &part[..start], part_text.written())
         })
         .collect::<Vec<_>>()
         .join(",")
 }
 
-/// The text after the key parts with the index options it knows removed, and
-/// whether anything was. Unknown text keeps the whole tail as it was.
-fn strip_options(tail: &str) -> (String, bool) {
+/// The text after the key parts with the index options it knows removed,
+/// whether anything was, and what of them is kept, as one more key part (see
+/// [`index_options`]). Unknown text keeps the whole tail as it was.
+fn strip_options(tail: &str) -> (String, bool, String) {
+    let as_it_was = || (tail.to_string(), false, String::new());
     // A trailing `;` or the rest of an outer list (inside CREATE TABLE the
     // tail is only this item's) stays.
     let body = tail.trim_end();
@@ -401,12 +487,14 @@ fn strip_options(tail: &str) -> (String, bool) {
     };
     let tokens = tokens(body);
     if tokens.is_empty() {
-        return (tail.to_string(), false);
+        return as_it_was();
     }
+    let mut comment = None;
+    let mut invisible = false;
     let mut i = 0;
     while i < tokens.len() {
         let Tok::Word(w) = &tokens[i] else {
-            return (tail.to_string(), false);
+            return as_it_was();
         };
         let key = w.text.to_ascii_lowercase();
         let value = |i: usize| -> Option<usize> {
@@ -419,7 +507,10 @@ fn strip_options(tail: &str) -> (String, bool) {
             tokens.get(j).map(|_| j + 1)
         };
         i = match key.as_str() {
-            "visible" | "invisible" => i + 1,
+            "visible" | "invisible" => {
+                invisible = key == "invisible";
+                i + 1
+            }
             "using"
             | "comment"
             | "key_block_size"
@@ -427,8 +518,18 @@ fn strip_options(tail: &str) -> (String, bool) {
             | "secondary_engine_attribute"
             | "algorithm"
             | "lock" => match value(i) {
-                Some(next) => next,
-                None => return (tail.to_string(), false),
+                Some(next) => {
+                    if key == "comment" {
+                        comment = match &tokens[next - 1] {
+                            Tok::Other(start, end) => {
+                                crate::tableopts::unquote(&body[*start..*end])
+                            }
+                            _ => None,
+                        };
+                    }
+                    next
+                }
+                None => return as_it_was(),
             },
             "with" => match (tokens.get(i + 1), tokens.get(i + 2)) {
                 (Some(Tok::Word(p)), Some(Tok::Word(_)))
@@ -436,12 +537,21 @@ fn strip_options(tail: &str) -> (String, bool) {
                 {
                     i + 3
                 }
-                _ => return (tail.to_string(), false),
+                _ => return as_it_was(),
             },
-            _ => return (tail.to_string(), false),
+            _ => return as_it_was(),
         };
     }
-    (end.to_string(), true)
+    let comment = comment.unwrap_or_default();
+    let options = match (invisible, comment.is_empty()) {
+        (false, true) => String::new(),
+        _ => {
+            let visible = if invisible { "invisible" } else { "visible" };
+            // Read by sqlparser as a string's text is, backslashes and all.
+            format!(", {}", quoted(&format!("{OPTIONS}{visible}:{comment}")))
+        }
+    };
+    (end.to_string(), true, options)
 }
 
 /// Byte offset of the first code (unquoted, uncommented) `byte` at or after
@@ -471,7 +581,7 @@ pub(crate) enum Tok {
 }
 
 impl Tok {
-    fn end(&self) -> usize {
+    pub(crate) fn end(&self) -> usize {
         match self {
             Tok::Word(w) => w.start + w.text.len(),
             Tok::Eq => 0,
@@ -558,7 +668,7 @@ mod tests {
             ),
             (
                 "CREATE TABLE t (a int, b int, KEY k (a DESC, b ASC) COMMENT 'x' INVISIBLE)",
-                "CREATE TABLE t (a int, b int, KEY k (a, b))",
+                "CREATE TABLE t (a int, b int, KEY k (`\u{1}part  desc:a`, b, `\u{1}options invisible:x`))",
             ),
             (
                 "CREATE TABLE t (a int, CONSTRAINT u UNIQUE (a) USING HASH KEY_BLOCK_SIZE = 8)",
@@ -569,10 +679,10 @@ mod tests {
                 "CREATE UNIQUE INDEX i ON t (c);",
             ),
             ("CREATE INDEX i USING BTREE ON t (a)", "CREATE INDEX i   ON t (a)"),
-            ("CREATE INDEX i ON t (`b`(10) DESC, c)", "CREATE INDEX i ON t (`b`, c)"),
+            ("CREATE INDEX i ON t (`b`(10) DESC, c)", "CREATE INDEX i ON t (`\u{1}part 10 desc:b`, c)"),
             (
                 "ALTER TABLE t ADD INDEX i (a DESC) USING BTREE, ALGORITHM=INPLACE, LOCK=NONE",
-                "ALTER TABLE t ADD INDEX i (a)",
+                "ALTER TABLE t ADD INDEX i (`\u{1}part  desc:a`)",
             ),
             (
                 "ALTER TABLE `db`.`t` ADD UNIQUE KEY u (b) USING HASH, ADD COLUMN c INT",

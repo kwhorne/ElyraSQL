@@ -718,10 +718,10 @@ async fn a_dump_of_an_unlimited_text_restores_its_long_rows() {
         // Every `text` of such a table: it cannot tell which were TEXTs.
         (
             "old",
-            vec!["`ls` LONGTEXT", "`t` LONGTEXT", "`nt` LONGTEXT"],
+            vec!["`ls` longtext", "`t` longtext", "`nt` longtext"],
         ),
-        ("bare", vec!["`t` LONGTEXT"]),
-        ("fresh", vec!["`t` TEXT"]),
+        ("bare", vec!["`t` longtext"]),
+        ("fresh", vec!["`t` text"]),
     ] {
         let QueryResult::Rows(mut stream) = e
             .execute(&format!("SHOW CREATE TABLE {table}"), Privilege::Admin, &s)

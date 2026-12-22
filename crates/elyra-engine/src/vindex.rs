@@ -542,6 +542,7 @@ mod tests {
             checks: Vec::new(),
             foreign_keys: Vec::new(),
             storage_generation: 0,
+            extras: Default::default(),
         }
     }
 

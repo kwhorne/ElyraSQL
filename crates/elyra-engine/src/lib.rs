@@ -79,6 +79,7 @@ mod predicate;
 mod prepare_check_tests;
 #[cfg(test)]
 mod prepared_full_group_by_tests;
+mod printedexpr;
 #[cfg(test)]
 mod privilege_error_tests;
 mod proc;
@@ -1795,7 +1796,7 @@ impl Engine {
         if head.starts_with("show index") || head.starts_with("show key") {
             let name = mysql_show_index_table(trimmed)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            return Ok(vec![exec::show_index(sess, &name).await?]);
+            return Ok(vec![Box::pin(exec::show_index(sess, &name)).await?]);
         }
 
         // sqlparser flattens SHOW TABLE STATUS into an identifier list and
@@ -3155,6 +3156,9 @@ impl Engine {
         if let Some(stripped) = strip_create_table_options(&subst_sql) {
             subst_sql = Cow::Owned(stripped);
         }
+        if let Some(rewritten) = printedexpr::rewrite(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
+        }
         // Index types, key-part directions and index options sqlparser 0.53
         // rejects (`KEY k (a DESC) USING BTREE COMMENT 'x'`), as mysqldump,
         // Navicat and SHOW CREATE TABLE write them; see `indexddl`.
@@ -3244,15 +3248,10 @@ impl Engine {
         let mut statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
             Ok(s) => s,
             Err(e) => {
-                // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP` and the
-                // `<<` / `>>` shift operators; the generic dialect parses both
-                // (ROLLUP into a group-by modifier, shifts into
-                // PGBitwiseShiftLeft/Right, which the evaluator handles). Only
-                // retry for those so all other syntax stays on the MySQL dialect.
-                if contains_ci(&subst_sql, "rollup")
-                    || subst_sql.contains("<<")
-                    || subst_sql.contains(">>")
-                {
+                // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP`; the
+                // generic dialect parses it into a group-by modifier. Only
+                // retry for that so all other syntax stays on the MySQL dialect.
+                if contains_ci(&subst_sql, "rollup") {
                     opprec::parse_sql(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
                         .map_err(|_| parse_error(&e))?
                 } else {
@@ -3901,7 +3900,9 @@ impl Engine {
                     eval::eval_literal_select(&q)
                 }
             }
-            Statement::CreateTable(ct) => exec::create_table(sess, &self.vindex, ct).await,
+            Statement::CreateTable(ct) => {
+                Box::pin(exec::create_table(sess, &self.vindex, ct)).await
+            }
             Statement::Truncate { table_names, .. } => {
                 let name = table_names
                     .first()
@@ -3919,11 +3920,13 @@ impl Engine {
                 or_replace,
                 ..
             } => exec::create_view(sess, &name, &columns, &query, or_replace).await,
-            Statement::CreateIndex(ci) => exec::create_index(sess, ci).await.map(with_records_info),
+            Statement::CreateIndex(ci) => Box::pin(exec::create_index(sess, ci))
+                .await
+                .map(with_records_info),
             Statement::AlterTable {
                 name, operations, ..
             } => {
-                let r = exec::alter_table(sess, &name, &operations).await?;
+                let r = Box::pin(exec::alter_table(sess, &name, &operations)).await?;
                 // A rename alone answers without MySQL's info, as MySQL's does.
                 Ok(match operations.as_slice() {
                     [sqlparser::ast::AlterTableOperation::RenameTable { .. }] => r,
@@ -4105,7 +4108,7 @@ impl Engine {
                     // in MySQL; mysqldump asks for every view this way.
                     ShowCreateObject::Table => match exec::show_create_view(sess, &name).await? {
                         Some(view) => Ok(view),
-                        None => exec::show_create_table(sess, &name).await,
+                        None => Box::pin(exec::show_create_table(sess, &name)).await,
                     },
                     ShowCreateObject::View => match exec::show_create_view(sess, &name).await? {
                         Some(view) => Ok(view),
@@ -4125,7 +4128,13 @@ impl Engine {
                     }
                 }
             }
-            Statement::ShowColumns { show_options, .. } => {
+            Statement::ShowColumns {
+                full, show_options, ..
+            } => {
+                use sqlparser::ast::ShowStatementFilterPosition as Position;
+                let filter = show_options.filter_position.map(|position| match position {
+                    Position::Infix(filter) | Position::Suffix(filter) => filter,
+                });
                 let name = show_options
                     .show_in
                     .and_then(|si| si.parent_name)
@@ -4136,11 +4145,18 @@ impl Engine {
                         )
                     })?;
                 let name = exec::stored_table_ident(sess, &name)?;
-                exec::show_columns(sess, &self.vindex, &name).await
+                Box::pin(exec::show_columns(
+                    sess,
+                    &self.vindex,
+                    &name,
+                    full,
+                    filter.as_ref(),
+                ))
+                .await
             }
             Statement::ExplainTable { table_name, .. } => {
                 let name = exec::stored_table_ident(sess, &table_name)?;
-                exec::show_columns(sess, &self.vindex, &name).await
+                Box::pin(exec::show_columns(sess, &self.vindex, &name, false, None)).await
             }
             Statement::SetVariable {
                 variables, value, ..
@@ -7822,7 +7838,7 @@ fn rewrite_binary_operator(sql: &str) -> Option<String> {
     }
     let head = sql.trim_start();
     if ![
-        "select", "with", "insert", "replace", "update", "delete", "(",
+        "select", "with", "insert", "replace", "update", "delete", "(", "create", "alter",
     ]
     .iter()
     .any(|w| head.len() >= w.len() && head[..w.len()].eq_ignore_ascii_case(w))
@@ -9258,6 +9274,9 @@ pub fn fuzz_preprocess_parse(sql: &str) {
     if let Some(x) = strip_create_table_options(&s) {
         s = x;
     }
+    if let Some(x) = printedexpr::rewrite(&s) {
+        s = x;
+    }
     if let Some(x) = indexddl::normalize(&s) {
         s = x;
     }
@@ -10034,7 +10053,7 @@ mod mysql_ddl_compat_tests {
         engine
             .execute(
                 "CREATE TABLE `prefixes` (\
-                    `id` INT,\
+                    `id` VARCHAR(20),\
                     `select` VARCHAR(255),\
                     `body` VARCHAR(255),\
                     PRIMARY KEY (`id`(8)),\

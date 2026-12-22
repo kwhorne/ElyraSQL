@@ -265,9 +265,8 @@ pub(super) async fn drop_constraint(db: &Session, def: &mut TableDef, name: &str
     } else if drop_check(def, name) || drop_foreign_key(def, name) {
         return Ok(());
     } else {
-        index_named(def, name, true).ok_or_else(|| {
-            Error::Raised(3940, format!("Constraint '{name}' does not exist."))
-        })?
+        index_named(def, name, true)
+            .ok_or_else(|| Error::Raised(3940, format!("Constraint '{name}' does not exist.")))?
     };
     save_definition(db, def).await?;
     drop_index(db, &def.name, &index).await?;
@@ -682,7 +681,10 @@ async fn reordered_sidecars(
     if let Some(mut stats) = catalog::load_stats(db, table).await? {
         if stats.columns.len() == from.len() {
             stats.columns = from.iter().map(|&at| stats.columns[at].clone()).collect();
-            puts.push((stats_key(table), bincode::serialize(&stats).map_err(encode)?));
+            puts.push((
+                stats_key(table),
+                bincode::serialize(&stats).map_err(encode)?,
+            ));
         }
     }
     Ok(puts)
