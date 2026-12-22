@@ -10,7 +10,7 @@
 use std::ops::ControlFlow;
 
 use elyra_core::{Error, Result, Schema, Value};
-use sqlparser::ast::{Expr, Ident, ObjectName, VisitMut, VisitorMut};
+use sqlparser::ast::{ColumnDef, Expr, Ident, ObjectName, VisitMut, VisitorMut};
 
 use crate::catalog::{PartitionDef, PartitionSource, PartitionSpec};
 use crate::{exec, spanned_tokens, sqllex, Session, SpanTok};
@@ -264,11 +264,9 @@ pub(crate) fn read(sess: &Session, clause: &str) -> Result<PartitionSpec> {
             (Some(low), Some(high)) => low < high,
             _ => true,
         };
+        // Those of `COLUMNS` are compared in `check_columns`.
         if !columns && !parts.windows(2).all(grows) {
-            return Err(Error::Raised(
-                1493,
-                "VALUES LESS THAN value must be strictly increasing for each partition".into(),
-            ));
+            return Err(not_increasing());
         }
     }
     Ok(PartitionSpec {
@@ -363,16 +361,63 @@ fn whole_numbers(
     Ok((part, bound))
 }
 
-/// Check that the partitioning of a table with `columns` is over them.
-pub(crate) fn check_columns(spec: &PartitionSpec, columns: &[Ident]) -> Result<()> {
-    let has = |name: &String| columns.iter().any(|c| c.value.eq_ignore_ascii_case(name));
-    match partition_columns(spec)?.into_iter().find(|name| !has(name)) {
-        Some(name) => Err(Error::Raised(
+fn not_increasing() -> Error {
+    Error::Raised(
+        1493,
+        "VALUES LESS THAN value must be strictly increasing for each partition".into(),
+    )
+}
+
+/// Check that the partitioning of a table with `columns` is over them, and
+/// that the bounds of `RANGE COLUMNS` grow as values of its column.
+pub(crate) fn check_columns(
+    sess: &Session,
+    spec: &PartitionSpec,
+    columns: &[ColumnDef],
+) -> Result<()> {
+    let find = |name: &String| {
+        columns
+            .iter()
+            .find(|c| c.name.value.eq_ignore_ascii_case(name))
+    };
+    let names = partition_columns(spec)?;
+    if let Some(name) = names.iter().find(|name| find(name).is_none()) {
+        return Err(Error::Raised(
             1054,
             format!("Unknown column '{name}' in 'partition function'"),
-        )),
-        None => Ok(()),
+        ));
     }
+    let (Some(source), [name]) = (&spec.source, names.as_slice()) else {
+        return Ok(());
+    };
+    if !source.columns || spec.method != "RANGE" {
+        return Ok(());
+    }
+    let ty = find(name).map_or(String::new(), |c| c.data_type.to_string().to_uppercase());
+    for pair in source.bounds.windows(2) {
+        let ([low], [high]) = (pair[0].as_slice(), pair[1].as_slice()) else {
+            continue;
+        };
+        if high == MAXVALUE {
+            continue;
+        }
+        let wrong = if ty.starts_with("DATE") || ty.starts_with("TIME") {
+            let to = match ty.starts_with("TIME") && !ty.starts_with("TIMESTAMP") {
+                true => "TIME(6)",
+                false => "DATETIME(6)",
+            };
+            format!("CAST({low} AS {to}) >= CAST({high} AS {to})")
+        } else if ty.contains("CHAR") {
+            // Whichever collation the column has.
+            format!("{low} >= {high} AND {low} COLLATE utf8mb4_bin >= {high}")
+        } else {
+            format!("{low} >= {high}")
+        };
+        if let Value::Int(1) | Value::Bool(true) = exec::eval_scalar_as(sess, &wrong)? {
+            return Err(not_increasing());
+        }
+    }
+    Ok(())
 }
 
 /// The columns the partitioning is over.

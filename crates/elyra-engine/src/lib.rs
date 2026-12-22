@@ -2150,9 +2150,7 @@ impl Engine {
                 let table = match statements.as_slice() {
                     [Statement::CreateTable(table)] => {
                         if table.query.is_none() {
-                            let columns: Vec<_> =
-                                table.columns.iter().map(|c| c.name.clone()).collect();
-                            partdef::check_columns(&spec, &columns)?;
+                            partdef::check_columns(sess, &spec, &table.columns)?;
                         }
                         table.name.clone()
                     }
