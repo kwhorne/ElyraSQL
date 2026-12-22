@@ -87,7 +87,17 @@ fn alter_table(sql: &str) -> Option<String> {
     let name_end = name_end(sql, name_start)?;
     let mut changed = false;
     let mut specs = Vec::new();
+    let mut written = Vec::new();
     for spec in split_top_level(&sql[name_end..], ',') {
+        match added_list(&spec) {
+            Some(items) => {
+                changed = true;
+                written.extend(items);
+            }
+            None => written.push(spec),
+        }
+    }
+    for spec in written {
         let words = leading_words(&spec, 1);
         match words.first().map(String::as_str) {
             Some("algorithm" | "lock") if is_assignment_option(&spec) => {
@@ -104,6 +114,13 @@ fn alter_table(sql: &str) -> Option<String> {
                     None => specs.push(spec),
                 }
             }
+            Some("drop") => match dropped_key(&spec) {
+                Some(normal) => {
+                    changed = true;
+                    specs.push(normal);
+                }
+                None => specs.push(spec),
+            },
             Some("modify" | "change") => match column_item(&spec) {
                 Some(normal) => {
                     changed = true;
@@ -131,6 +148,76 @@ fn alter_table(sql: &str) -> Option<String> {
         &sql[..name_end],
         specs.join(",")
     ))
+}
+
+/// `ADD [COLUMN] (a INT, KEY (a), ...)` as one `ADD` for each item, which is
+/// what it means; sqlparser takes only a single column. An item with a
+/// position is left for the parser to refuse, as MySQL refuses it there.
+fn added_list(spec: &str) -> Option<Vec<String>> {
+    let tokens = tokens(spec);
+    let word = |i: usize, kw: &str| matches!(tokens.get(i), Some(Tok::Word(w)) if w.text.eq_ignore_ascii_case(kw));
+    if !word(0, "add") {
+        return None;
+    }
+    let at = 1 + usize::from(word(1, "column"));
+    let Some(Tok::Other(open, _)) = tokens.get(at) else {
+        return None;
+    };
+    if spec.as_bytes()[*open] != b'(' {
+        return None;
+    }
+    let end = crate::sqllex::matching_paren_end(spec, *open)?;
+    if !spec[end..].trim().trim_end_matches(';').trim().is_empty() {
+        return None;
+    }
+    let items = split_top_level(&spec[open + 1..end - 1], ',');
+    if items
+        .iter()
+        .any(|item| item.trim().is_empty() || ends_with_position(item))
+    {
+        return None;
+    }
+    Some(items.iter().map(|item| format!(" ADD {}", item.trim())).collect())
+}
+
+/// Whether a column definition ends with `FIRST` or `AFTER c`.
+fn ends_with_position(item: &str) -> bool {
+    let tokens = tokens(item);
+    let word = |back: usize, kw: &str| {
+        tokens.len() > back + 1
+            && matches!(&tokens[tokens.len() - 1 - back], Tok::Word(w) if w.text.eq_ignore_ascii_case(kw))
+    };
+    word(0, "first") || word(1, "after")
+}
+
+/// What a `DROP CONSTRAINT` name made of `DROP INDEX i`, `DROP FOREIGN KEY f`
+/// or `DROP CHECK c` starts with: sqlparser takes none of them, and no name a
+/// client gives a key starts with a control character.
+pub(crate) const DROPPED_INDEX: &str = "\u{1}index ";
+pub(crate) const DROPPED_FOREIGN_KEY: &str = "\u{1}foreign key ";
+pub(crate) const DROPPED_CHECK: &str = "\u{1}check ";
+
+fn dropped_key(spec: &str) -> Option<String> {
+    let tokens = tokens(spec.trim_end().trim_end_matches(';'));
+    let words: Vec<&str> = tokens
+        .iter()
+        .map(|t| match t {
+            Tok::Word(w) => Some(w.text.as_str()),
+            _ => None,
+        })
+        .collect::<Option<_>>()?;
+    let is = |i: usize, kw: &str| words.get(i).is_some_and(|w| w.eq_ignore_ascii_case(kw));
+    let (kind, name) = match words.as_slice() {
+        [_, _, name] if is(1, "index") || is(1, "key") => (DROPPED_INDEX, name),
+        [_, _, name] if is(1, "check") => (DROPPED_CHECK, name),
+        [_, _, _, name] if is(1, "foreign") && is(2, "key") => (DROPPED_FOREIGN_KEY, name),
+        _ => return None,
+    };
+    let name = name
+        .strip_prefix('`')
+        .and_then(|n| n.strip_suffix('`'))
+        .unwrap_or(name);
+    Some(format!(" DROP CONSTRAINT `{kind}{name}`"))
 }
 
 /// `ALGORITHM [=] word` or `LOCK [=] word`, and nothing else.

@@ -23,6 +23,7 @@ use sqlparser::ast::{
 };
 use std::ops::ControlFlow;
 
+mod altercols;
 mod declared;
 pub(crate) mod groups;
 mod windows;
@@ -1167,8 +1168,13 @@ async fn create_table_named(
     if let Some(src) = &ct.like {
         let sname = stored_table_ident(db, src)?;
         let mut def = catalog::load(db, &sname).await?;
+        for (_, check) in &mut def.extras.check_names {
+            if let Some(n) = generated_number(client_table_name_of(&sname), "_chk_", check) {
+                *check = format!("{}_chk_{n}", client_table_name_of(&name));
+            }
+        }
         def.name = name.clone();
-        let mut puts = vec![(catalog_key(&name), def.encode()?)];
+        let (mut puts, _) = def.stored()?;
         // Declarations and integer constraints are table-scoped sidecars, not
         // part of `TableDef`; `CREATE ... LIKE` must copy them alongside the
         // catalog entry or the clone becomes a lossy schema copy.
@@ -1210,6 +1216,9 @@ async fn create_table_named(
     let mut primary_keys = 0usize;
     let mut indexes: Vec<IndexDef> = Vec::new();
     let mut checks: Vec<String> = Vec::new();
+    let mut extras = catalog::TableExtras::default();
+    // The declared CHECKs, columns' first as MySQL numbers them.
+    let mut constraints: Vec<(Option<&str>, String)> = Vec::new();
     let mut foreign_keys: Vec<ForeignKey> = Vec::new();
 
     for (idx, col) in ct.columns.iter().enumerate() {
@@ -1298,10 +1307,13 @@ async fn create_table_named(
                 {
                     meta.auto_increment = true;
                 }
-                ColumnOption::Check(e) => checks.push(e.to_string()),
+                ColumnOption::Check(e) => {
+                    constraints.push((opt.name.as_ref().map(|n| n.value.as_str()), e.to_string()))
+                }
                 _ => {}
             }
         }
+        extras.set_column(&col.name.value, column_extras(&column_options)?);
         columns.push(ColumnDef {
             name: col.name.value.clone(),
             ty,
@@ -1410,7 +1422,9 @@ async fn create_table_named(
                     col_collations,
                 });
             }
-            TableConstraint::Check { expr, .. } => checks.push(expr.to_string()),
+            TableConstraint::Check { name, expr } => {
+                constraints.push((name.as_ref().map(|n| n.value.as_str()), expr.to_string()))
+            }
             TableConstraint::ForeignKey {
                 name: fname,
                 columns: cols,
@@ -1442,8 +1456,9 @@ async fn create_table_named(
                 if !indexes.iter().any(|ix| fk_index_serves(ix, &fk_cols)) && pk_cols != fk_cols {
                     let fkcolls: Vec<elyra_core::Collation> =
                         fk_cols.iter().map(|&i| columns[i].collation).collect();
+                    // Named after the key, or as an index without a name.
                     indexes.push(IndexDef {
-                        name: format!("fk_{name}_{}", foreign_keys.len()),
+                        name: fname.as_ref().map(|n| n.value.clone()).unwrap_or_default(),
                         cols: fk_cols.clone(),
                         unique: false,
                         vector: false,
@@ -1456,7 +1471,13 @@ async fn create_table_named(
                     name: fname
                         .as_ref()
                         .map(|n| n.value.clone())
-                        .unwrap_or_else(|| format!("fk_{name}_{}", foreign_keys.len())),
+                        .unwrap_or_else(|| {
+                            next_generated_name(
+                                client_table_name_of(&name),
+                                "_ibfk_",
+                                foreign_keys.iter().map(|key| &key.name),
+                            )
+                        }),
                     columns: fk_cols,
                     ref_table,
                     ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -1490,7 +1511,7 @@ async fn create_table_named(
         named.push(index.name.clone());
     }
 
-    let def = TableDef {
+    let mut def = TableDef {
         name: name.clone(),
         schema: Schema::new(columns),
         pk_cols,
@@ -1499,7 +1520,11 @@ async fn create_table_named(
         checks,
         foreign_keys,
         storage_generation: 0,
+        extras,
     };
+    for (constraint, expr) in constraints {
+        declare_check(&mut def, constraint, expr)?;
+    }
     refuse_json_keys(None, &def)?;
     let widths = catalog::ColumnWidths {
         bits: ct
@@ -1513,8 +1538,8 @@ async fn create_table_named(
     };
     // Written unconditionally: a table re-created under a name that previously
     // had widths must not inherit them.
-    let mut puts = vec![
-        (catalog_key(&name), def.encode()?),
+    let (mut puts, _) = def.stored()?;
+    puts.extend([
         (
             catalog::colwidth_key(&name),
             bincode::serialize(&widths).map_err(|e| Error::Storage(e.to_string()))?,
@@ -1522,7 +1547,7 @@ async fn create_table_named(
         (catalog::coldecl_key(&name), declarations.encode()?),
         // Its declarations say `TIME(n)` as `time(n)` (see the key).
         (catalog::coldecl_time_key(&name), b"1".to_vec()),
-    ];
+    ]);
     // Kept for the columns added later (DROP removes it).
     if table_collation == elyra_core::Collation::Bin {
         puts.push((catalog::tblcollation_key(&name), b"bin".to_vec()));
@@ -3778,24 +3803,108 @@ fn check_constraint_name(table_name: &str, ordinal: usize) -> String {
 /// numbers them (`t_chk_1`, ...). The CHECKs ElyraSQL stores for `ENUM` /
 /// `SET` membership are not constraints in MySQL and are left out.
 fn declared_checks(def: &TableDef) -> Vec<(String, &str)> {
+    let mut named: Vec<Option<&(String, String)>> =
+        def.extras.check_names.iter().map(Some).collect();
     def.checks
         .iter()
         .filter(|text| member_check_column(def, text).is_none())
         .enumerate()
-        .map(|(ordinal, text)| (check_constraint_name(&def.name, ordinal), text.as_str()))
+        .map(|(ordinal, text)| {
+            let name = named
+                .iter_mut()
+                .find(|entry| entry.is_some_and(|(of, _)| of == text))
+                .and_then(Option::take)
+                .map_or_else(
+                    || check_constraint_name(client_table_name(def), ordinal),
+                    |(_, name)| name.clone(),
+                );
+            (name, text.as_str())
+        })
         .collect()
+}
+
+/// The name of `def`'s table as its session or the database knows it.
+fn client_table_name(def: &TableDef) -> &str {
+    client_table_name_of(&def.name)
+}
+
+fn client_table_name_of(stored: &str) -> &str {
+    crate::session::temp_table_client_name(stored)
+}
+
+/// Add the CHECK `expr` to `def` as `name`, or as MySQL names one without:
+/// `t_chk_1`, `t_chk_2`, ... past the highest number there is. A name in use
+/// is 3822.
+fn declare_check(def: &mut TableDef, name: Option<&str>, expr: String) -> Result<()> {
+    let taken: Vec<String> = declared_checks(def)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let name = match name {
+        Some(name) if taken.iter().any(|t| t.eq_ignore_ascii_case(name)) => {
+            return Err(Error::Raised(
+                3822,
+                format!("Duplicate check constraint name '{name}'."),
+            ))
+        }
+        Some(name) => name.to_string(),
+        None => next_generated_name(client_table_name(def), "_chk_", taken.iter()),
+    };
+    // Every name is recorded: unrecorded ones follow the constraints' order.
+    let names = declared_checks(def)
+        .into_iter()
+        .map(|(name, text)| (text.to_string(), name))
+        .chain(std::iter::once((expr.clone(), name)))
+        .collect();
+    def.extras.check_names = names;
+    def.checks.push(expr);
+    Ok(())
+}
+
+/// `{table}{infix}{n}` for the next `n` past those among `names`.
+fn next_generated_name<'a>(
+    table: &str,
+    infix: &str,
+    names: impl Iterator<Item = &'a String>,
+) -> String {
+    let highest = names
+        .filter_map(|name| generated_number(table, infix, name))
+        .max()
+        .unwrap_or(0);
+    format!("{table}{infix}{}", highest + 1)
+}
+
+/// The `n` of a constraint named `{table}{infix}{n}`.
+fn generated_number(table: &str, infix: &str, name: &str) -> Option<u32> {
+    name.strip_prefix(table)?.strip_prefix(infix)?.parse().ok()
 }
 
 /// The column whose `ENUM` / `SET` membership `check` is, if it is the CHECK
 /// `create_table` writes for one.
 fn member_check_column(def: &TableDef, check: &str) -> Option<usize> {
-    def.schema.columns.iter().position(|col| {
-        let quoted = format!("`{}`", col.name);
-        check.starts_with(&format!("{quoted} IN ("))
-            || check.starts_with(&format!(
-                "{quoted} IS NULL OR {quoted} = '' OR {quoted} REGEXP '"
-            ))
-    })
+    def.schema
+        .columns
+        .iter()
+        .position(|col| is_member_check_of(&col.name, check))
+}
+
+fn is_member_check_of(column: &str, check: &str) -> bool {
+    let quoted = format!("`{column}`");
+    check.starts_with(&format!("{quoted} IN ("))
+        || check.starts_with(&format!(
+            "{quoted} IS NULL OR {quoted} = '' OR {quoted} REGEXP '"
+        ))
+}
+
+/// The membership check of column `old`, for the column renamed `new`.
+fn renamed_member_check(check: &str, old: &str, new: &str) -> String {
+    let (old, new) = (format!("`{old}`"), format!("`{new}`"));
+    let columns = if check.starts_with(&format!("{old} IN (")) {
+        1
+    } else {
+        3
+    };
+    check.replacen(&old, &new, columns)
 }
 
 /// The unique key targeted by a foreign key, if the referenced table still has
@@ -5398,6 +5507,7 @@ async fn create_table_as(
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         storage_generation: 0,
+        extras: Default::default(),
     };
     // Declared integer widths: recorded, so later writes are held to them, and
     // held to here. A `TINYINT` declared here used to take 1000, which the
@@ -5865,9 +5975,24 @@ async fn alter_table_inner(
 
     let mut def = catalog::load(db, &tname).await?;
     let before = def.clone();
-    let mut persist_catalog = true;
+    let plan = altercols::plan(&def, ops)?;
+    let mut ops: Vec<&AlterTableOperation> = ops.iter().collect();
+    ops.sort_by_key(|op| altercols::phase(op));
+    let (ops, table_renames): (Vec<_>, Vec<_>) = ops
+        .into_iter()
+        .partition(|op| !matches!(op, AlterTableOperation::RenameTable { .. }));
+    let dropped_first = ops
+        .iter()
+        .take_while(|op| altercols::phase(op) == 0)
+        .count();
+    let mut regenerate = false;
 
-    for op in ops {
+    for (at, op) in ops.iter().enumerate() {
+        if at == dropped_first {
+            altercols::prepare_columns(db, &mut def, &plan).await?;
+        }
+        // Some of these read the table's definition from the catalog.
+        save_definition(db, &def).await?;
         match op {
             AlterTableOperation::AddColumn { column_def, .. } => {
                 alter_add_column(db, &mut def, column_def).await?;
@@ -5877,64 +6002,19 @@ async fn alter_table_inner(
                 }
                 add_inline_checks(db, &mut def, options).await?;
             }
-            AlterTableOperation::DropColumn { column_name, .. } => {
-                alter_drop_column(db, &mut def, &column_name.value).await?
-            }
-            AlterTableOperation::RenameColumn {
-                old_column_name,
-                new_column_name,
-            } => {
-                let i = def
-                    .schema
-                    .columns
-                    .iter()
-                    .position(|c| predicate::identifier_eq(&c.name, &old_column_name.value))
-                    .ok_or_else(|| {
-                        Error::Catalog(
-                            CatalogError::UnknownColumn,
-                            format!("unknown column: {old_column_name}"),
-                        )
-                    })?;
-                def.schema.columns[i].name = new_column_name.value.clone();
-            }
-            AlterTableOperation::RenameTable { table_name } => {
-                let new = object_ident(db, table_name)?;
-                if crate::session::is_temp_table_name(&new) {
-                    return Err(Error::WrongTableName(new));
-                }
-                if crate::session::is_temp_table_name(&tname) {
-                    // A temporary table keeps its stored name; only the
-                    // name this session knows it by changes.
-                    let old = object_ident(db, name)?;
-                    if new != old && db.temp_table(&new).is_some() {
-                        return Err(Error::Catalog(
-                            CatalogError::Exists,
-                            format!("table already exists: {new}"),
-                        ));
-                    }
-                    db.forget_temp_table(&old);
-                    db.register_temp_table(&new, &tname);
-                    continue;
-                }
-                alter_rename_table(db, &mut def, &new).await?;
-                persist_catalog = false;
+            // Both done for all of the statement's columns at once.
+            AlterTableOperation::DropColumn { .. } | AlterTableOperation::RenameColumn { .. } => {}
+            AlterTableOperation::DropConstraint { name, .. } => {
+                altercols::drop_constraint(db, &mut def, &name.value).await?;
             }
             AlterTableOperation::ChangeColumn {
-                old_name,
                 new_name,
                 data_type,
                 options,
                 ..
             } => {
-                alter_change_column(
-                    db,
-                    &mut def,
-                    &old_name.value,
-                    Some(&new_name.value),
-                    data_type,
-                    options,
-                )
-                .await?;
+                regenerate = true;
+                alter_change_column(db, &mut def, &new_name.value, data_type, options).await?;
                 if inline_unique(options.iter()) {
                     add_inline_unique(db, name, &tname, &mut def, &new_name.value).await?;
                 }
@@ -5946,15 +6026,17 @@ async fn alter_table_inner(
                 options,
                 ..
             } => {
-                alter_change_column(db, &mut def, &col_name.value, None, data_type, options)
-                    .await?;
+                regenerate = true;
+                alter_change_column(db, &mut def, &col_name.value, data_type, options).await?;
                 if inline_unique(options.iter()) {
                     add_inline_unique(db, name, &tname, &mut def, &col_name.value).await?;
                 }
                 add_inline_checks(db, &mut def, options.iter()).await?;
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
-                alter_column_op(db, &mut def, &column_name.value, op).await?;
+                regenerate |= matches!(op, AlterColumnOperation::SetDataType { .. });
+                let column = plan.current_name(&column_name.value);
+                alter_column_op(db, &mut def, column, op).await?;
             }
             // ADD INDEX / KEY / UNIQUE: build the equivalent index (with backfill)
             // via the CREATE INDEX path, then refresh the working definition.
@@ -5992,8 +6074,16 @@ async fn alter_table_inner(
                     if !def.indexes.iter().any(|ix| fk_index_serves(ix, &fk_cols))
                         && def.pk_cols != fk_cols
                     {
+                        // Named after the key, or as an index without a name.
+                        let index = match fname {
+                            Some(key) => key.clone(),
+                            None => Ident::new(implicit_index_name(
+                                &def.schema.columns[fk_cols[0]].name,
+                                |n| index_name_taken(&def, n),
+                            )),
+                        };
                         let ci = CreateIndex {
-                            name: None,
+                            name: Some(ObjectName(vec![index])),
                             table_name: name.clone(),
                             using: None,
                             columns: cols
@@ -6020,7 +6110,13 @@ async fn alter_table_inner(
                         name: fname
                             .as_ref()
                             .map(|n| n.value.clone())
-                            .unwrap_or_else(|| format!("fk_{tname}_{}", def.foreign_keys.len())),
+                            .unwrap_or_else(|| {
+                                next_generated_name(
+                                    client_table_name_of(&tname),
+                                    "_ibfk_",
+                                    def.foreign_keys.iter().map(|key| &key.name),
+                                )
+                            }),
                         columns: fk_cols,
                         ref_table,
                         ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -6116,11 +6212,39 @@ async fn alter_table_inner(
     // `MODIFY`/`CHANGE` to JSON, or `ADD COLUMN j JSON UNIQUE`, keys a JSON
     // column too; the whole statement rolls back on the error.
     refuse_json_keys(Some(&before), &def)?;
-    if persist_catalog {
-        db.commit_write(vec![(catalog_key(&def.name), def.encode()?)], vec![])
-            .await?;
+    save_definition(db, &def).await?;
+    altercols::settle(db, &mut def, &plan.order, regenerate).await?;
+    for op in table_renames {
+        let AlterTableOperation::RenameTable { table_name } = op else {
+            continue;
+        };
+        let new = object_ident(db, table_name)?;
+        if crate::session::is_temp_table_name(&new) {
+            return Err(Error::WrongTableName(new));
+        }
+        if crate::session::is_temp_table_name(&tname) {
+            // A temporary table keeps its stored name; only the name this
+            // session knows it by changes.
+            let old = object_ident(db, name)?;
+            if new != old && db.temp_table(&new).is_some() {
+                return Err(Error::Catalog(
+                    CatalogError::Exists,
+                    format!("table already exists: {new}"),
+                ));
+            }
+            db.forget_temp_table(&old);
+            db.register_temp_table(&new, &tname);
+            continue;
+        }
+        alter_rename_table(db, &mut def, &new).await?;
     }
     Ok(QueryResult::Affected(0))
+}
+
+/// Store `def` as it stands, for what reads it from the catalog next.
+async fn save_definition(db: &Session, def: &TableDef) -> Result<()> {
+    let (puts, deletes) = def.stored()?;
+    db.commit_write(puts, deletes).await
 }
 
 /// The name MySQL gives a key declared without one: its first column's,
@@ -6204,16 +6328,22 @@ async fn alter_add_check(
     expr: &Expr,
 ) -> Result<()> {
     let parsed = parse_scalar_expr(&expr.to_string())?;
-    let ordinal = declared_checks(def).len();
-    let display = name
-        .map(|n| n.value.clone())
-        .unwrap_or_else(|| check_constraint_name(&def.name, ordinal));
+    let mut checked = def.clone();
+    declare_check(
+        &mut checked,
+        name.map(|n| n.value.as_str()),
+        expr.to_string(),
+    )?;
+    let display = declared_checks(&checked)
+        .pop()
+        .map(|(name, _)| name)
+        .unwrap_or_default();
     for (_, row) in collect_matches(db, def, None, None).await? {
         if check_fails(&predicate::eval_row(&parsed, &def.schema, &row)?) {
             return Err(Error::CheckViolated(display));
         }
     }
-    def.checks.push(expr.to_string());
+    *def = checked;
     Ok(())
 }
 
@@ -6389,6 +6519,29 @@ fn options_to_meta(options: &[ColumnOption]) -> (bool, ColMeta) {
     (nullable, meta)
 }
 
+/// What a column's options say that is kept in [`catalog::TableExtras`].
+fn column_extras(options: &[ColumnOption]) -> Result<catalog::ColumnExtra> {
+    let mut extra = catalog::ColumnExtra::default();
+    for option in options {
+        match option {
+            ColumnOption::Comment(comment) => extra.comment = comment.clone(),
+            ColumnOption::OnUpdate(expr) => extra.on_update = Some(expr.to_string()),
+            ColumnOption::Generated {
+                generation_expr: Some(_),
+                generation_expr_mode,
+                ..
+            } => {
+                extra.stored = Some(matches!(
+                    generation_expr_mode,
+                    Some(sqlparser::ast::GeneratedExpressionMode::Stored)
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(extra)
+}
+
 fn option_collation(option: &ColumnOption) -> Option<elyra_core::Collation> {
     match option {
         // sqlparser 0.53's CHANGE/MODIFY path retains CHARACTER SET but not
@@ -6399,11 +6552,12 @@ fn option_collation(option: &ColumnOption) -> Option<elyra_core::Collation> {
 }
 
 /// `MODIFY COLUMN` / `CHANGE COLUMN`: retype, rename, and reset options.
+///
+/// The column goes by its new name already (see [`altercols::rename_columns`]).
 async fn alter_change_column(
     db: &Session,
     def: &mut TableDef,
-    old: &str,
-    new_name: Option<&str>,
+    column_name: &str,
     data_type: &DataType,
     options: &[ColumnOption],
 ) -> Result<()> {
@@ -6412,15 +6566,15 @@ async fn alter_change_column(
         .schema
         .columns
         .iter()
-        .position(|c| predicate::identifier_eq(&c.name, old))
+        .position(|c| predicate::identifier_eq(&c.name, column_name))
         .ok_or_else(|| {
             Error::Catalog(
                 CatalogError::UnknownColumn,
-                format!("unknown column: {old}"),
+                format!("unknown column: {column_name}"),
             )
         })?;
 
-    crate::convert::check_number_column(new_name.unwrap_or(old), data_type)?;
+    crate::convert::check_number_column(column_name, data_type)?;
     let new_ty = map_type(data_type)?;
     let declared_type = altered_declaration(db, &def.name, data_type).await?;
     let old_ty = def.schema.columns[i].ty.clone();
@@ -6446,7 +6600,8 @@ async fn alter_change_column(
         ));
     }
     let (nullable, meta) = options_to_meta(options);
-    let column_name = new_name.unwrap_or(&def.schema.columns[i].name).to_string();
+    let extra = column_extras(options)?;
+    let column_name = def.schema.columns[i].name.clone();
     check_int_default(&column_name, data_type, options)?;
     check_number_defaults(&column_name, data_type, options, db.strict_sql_mode())?;
     check_temporal_default(&column_name, data_type, options, db.strict_sql_mode())?;
@@ -6463,9 +6618,7 @@ async fn alter_change_column(
         },
     )
     .await?;
-    if let Some(nn) = new_name {
-        def.schema.columns[i].name = nn.to_string();
-    }
+    def.extras.set_column(&column_name, extra);
     // An ENUM / SET column's membership is a CHECK: replace the column's old
     // one (if it had one) with the new type's, so `MODIFY e ENUM('a','b')`
     // enforces it like `CREATE TABLE` does -- it used to enforce nothing.
@@ -7050,6 +7203,7 @@ async fn alter_add_column(
         .map(|option| option.option.clone())
         .collect::<Vec<_>>();
     let (nullable, meta) = options_to_meta(&options);
+    let extra = column_extras(&options)?;
     check_int_default(&col.name.value, &col.data_type, &options)?;
     check_number_defaults(
         &col.name.value,
@@ -7151,6 +7305,7 @@ async fn alter_add_column(
         result_metadata: Default::default(),
     });
     def.col_meta.push(meta.clone());
+    def.extras.set_column(&col.name.value, extra);
     if is_primary {
         def.pk_cols = vec![new_column];
     }
@@ -7249,6 +7404,10 @@ fn mysql_implicit_alter_value(ty: &ColumnType) -> Option<Value> {
     }
 }
 
+/// Drop column `name`: its values go from every row, and it from the indexes
+/// that have it. An index left without columns goes; the others are rebuilt
+/// over what they have left, as in MySQL -- which a UNIQUE one must still be
+/// unique over (1062). They used to be dropped whole.
 async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Result<()> {
     let idx = def
         .schema
@@ -7271,56 +7430,48 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
         .iter()
         .find(|foreign_key| foreign_key.columns.contains(&idx))
     {
-        return Err(Error::Unsupported(format!(
-            "cannot drop column `{name}`: needed in foreign key constraint `{}`",
-            foreign_key.name
-        )));
+        return Err(Error::Raised(
+            1828,
+            format!(
+                "Cannot drop column '{name}': needed in a foreign key constraint '{}'",
+                foreign_key.name
+            ),
+        ));
+    }
+    for child in catalog::list_tables(db).await? {
+        for foreign_key in &catalog::load(db, &child).await?.foreign_keys {
+            if foreign_key.ref_table.eq_ignore_ascii_case(&def.name)
+                && foreign_key
+                    .ref_columns
+                    .iter()
+                    .any(|column| predicate::identifier_eq(column, name))
+            {
+                return Err(Error::Raised(
+                    1829,
+                    format!(
+                        "Cannot drop column '{name}': needed in a foreign key constraint '{}' of table '{child}'",
+                        foreign_key.name
+                    ),
+                ));
+            }
+        }
     }
 
-    let dropped_indexes = def
+    let had_column = def
         .indexes
         .iter()
         .filter(|index| index.cols.contains(&idx))
-        .cloned()
+        .map(|index| index.name.clone())
         .collect::<Vec<_>>();
-    let dropped_index_names = dropped_indexes
-        .iter()
-        .map(|index| index.name.as_str())
-        .collect::<Vec<_>>();
-    let deletes = collect_index_entry_keys(db, &def.name, &dropped_index_names).await?;
+    let names = had_column.iter().map(String::as_str).collect::<Vec<_>>();
+    let deletes = collect_index_entry_keys(db, &def.name, &names).await?;
+    db.commit_write(Vec::new(), deletes).await?;
     if idx < def.col_meta.len() {
         def.col_meta.remove(idx);
     }
-
-    // Rewrite rows without the dropped position.
-    let prefix = def.data_prefix();
-    let mut cursor: Option<Vec<u8>> = None;
-    let mut puts = Vec::new();
-    loop {
-        let chunk = db
-            .statement_batch(prefix.clone(), cursor.clone(), 4096)
-            .await?;
-        if chunk.is_empty() {
-            break;
-        }
-        let last = chunk.len() < 4096;
-        cursor = chunk.last().map(|(k, _)| k.clone());
-        for (k, v) in chunk {
-            let mut row: Vec<Value> = rowdec::decode_row(&v)?;
-            if idx < row.len() {
-                row.remove(idx);
-            }
-            puts.push((
-                k,
-                bincode::serialize(&row).map_err(|e| Error::Storage(e.to_string()))?,
-            ));
-        }
-        if last {
-            break;
-        }
-    }
+    def.extras
+        .set_column(name, catalog::ColumnExtra::default());
     def.schema.columns.remove(idx);
-    def.indexes.retain(|index| !index.cols.contains(&idx));
     // Shift key/index column positions above the removed one.
     let shift = |c: &mut usize| {
         if *c > idx {
@@ -7328,17 +7479,69 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
         }
     };
     def.pk_cols.iter_mut().for_each(shift);
-    for i in &mut def.indexes {
-        i.cols.iter_mut().for_each(shift);
+    for index in &mut def.indexes {
+        if let Some(at) = index.cols.iter().position(|&c| c == idx) {
+            index.cols.remove(at);
+            if at < index.col_collations.len() {
+                index.col_collations.remove(at);
+            }
+            index.indexes_nulls = index.cols.len() == 1 && !index.vector && !index.fulltext;
+        }
+        index.cols.iter_mut().for_each(shift);
     }
+    def.indexes.retain(|index| !index.cols.is_empty());
     for foreign_key in &mut def.foreign_keys {
         foreign_key.columns.iter_mut().for_each(shift);
     }
-    puts.push(bump_wcount(db, &def.name).await?);
-    db.commit_write(puts, deletes).await?;
+    let rebuilt = TableDef {
+        indexes: def
+            .indexes
+            .iter()
+            .filter(|index| had_column.contains(&index.name))
+            .cloned()
+            .collect(),
+        ..def.clone()
+    };
+
+    // Rewrite rows without the dropped position.
+    let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
+    let prefix = def.data_prefix();
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
+        let last = chunk.len() < 4096;
+        cursor = chunk.last().map(|(k, _)| k.clone());
+        let mut puts = Vec::with_capacity(chunk.len());
+        for (k, v) in chunk {
+            let mut row: Vec<Value> = rowdec::decode_row(&v)?;
+            if idx < row.len() {
+                row.remove(idx);
+            }
+            if !rebuilt.indexes.is_empty() {
+                for probe in index::unique_probe_keys(&rebuilt, &row)? {
+                    if !claimed.insert(probe.clone()) {
+                        return Err(duplicate_entry(&rebuilt, &row, &probe));
+                    }
+                }
+                puts.extend(index::entries_for_row(&rebuilt, &row, &k)?);
+            }
+            puts.push((
+                k,
+                bincode::serialize(&row).map_err(|e| Error::Storage(e.to_string()))?,
+            ));
+        }
+        db.commit_write(puts, Vec::new()).await?;
+        if last {
+            break;
+        }
+    }
+    let wcount = bump_wcount(db, &def.name).await?;
+    db.commit_write(vec![wcount], Vec::new()).await?;
     adjust_widths(db, &def.name, idx, WidthOp::Remove).await?;
     adjust_declarations(db, &def.name, idx, DeclarationOp::Remove).await?;
-    Ok(())
+    save_definition(db, def).await
 }
 
 pub async fn rename_table(db: &Session, old: &str, new: &str) -> Result<QueryResult> {
@@ -7369,6 +7572,15 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
     for foreign_key in &mut def.foreign_keys {
         if foreign_key.ref_table.eq_ignore_ascii_case(&old) {
             foreign_key.ref_table = new.to_string();
+        }
+        // A generated name follows the table's, as in MySQL.
+        if let Some(n) = generated_number(&old, "_ibfk_", &foreign_key.name) {
+            foreign_key.name = format!("{new}_ibfk_{n}");
+        }
+    }
+    for (_, name) in &mut def.extras.check_names {
+        if let Some(n) = generated_number(&old, "_chk_", name) {
+            *name = format!("{new}_chk_{n}");
         }
     }
 
@@ -7437,7 +7649,9 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
             old_generation.to_le_bytes().to_vec(),
         ));
     }
-    puts.push((catalog_key(new), def.encode()?));
+    let (definition, _) = def.stored()?;
+    puts.extend(definition);
+    deletes.push(catalog::tblextra_key(&old));
     if target_generation != 0 {
         puts.push((
             catalog::generation_key(new),
@@ -10198,12 +10412,7 @@ fn parse_checks(def: &TableDef) -> Result<Vec<RowCheck>> {
 /// Whether a CHECK's value fails it: only FALSE (or a zero) does; NULL /
 /// UNKNOWN passes.
 fn check_fails(value: &Value) -> bool {
-    match value {
-        Value::Bool(b) => !b,
-        Value::Int(i) => *i == 0,
-        Value::Float(f) => *f == 0.0,
-        _ => false,
-    }
+    !value.is_null() && !predicate::truthy(value)
 }
 
 /// A CHECK is satisfied unless it evaluates to FALSE (NULL/UNKNOWN passes).
@@ -32031,6 +32240,7 @@ async fn table_delete_keys(db: &Session, name: &str) -> Result<Vec<Vec<u8>>> {
         catalog::coldecl_time_key(name),
         catalog::tblcomment_key(name),
         catalog::tblcollation_key(name),
+        catalog::tblextra_key(name),
         partmeta_key(name),
         stats_key(name),
     ];
