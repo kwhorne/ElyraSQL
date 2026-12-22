@@ -19,9 +19,10 @@ judge fit before deploying.
   INTO a, @b`, where no row raises `NOT FOUND` for a handler), and control
   flow: `IF`/`ELSEIF`/`ELSE`, `CASE`, `WHILE`, `LOOP`, `REPEAT ... UNTIL`,
   with labeled `LEAVE`/`ITERATE`. `OUT`/`INOUT` arguments must be `@user`
-  variables (written back on return). A local variable keeps a value as it
-  was assigned, converted to its declared type only when that is a date or
-  time: a `CHAR(3)` is not cut to three characters. **Cursors** (`DECLARE ...
+  variables (written back on return). Variables and parameters have their
+  declared type since the next release (see
+  [MySQL compatibility](mysql-compatibility.md#types-of-local-variables-and-parameters)).
+  **Cursors** (`DECLARE ...
   CURSOR FOR`, `OPEN`, `FETCH ... INTO`, `CLOSE`), **condition handlers**
   (`DECLARE {CONTINUE|EXIT} HANDLER FOR ...`), and `SIGNAL`, `RESIGNAL` and
   `GET DIAGNOSTICS` are supported (see

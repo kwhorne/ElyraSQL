@@ -6,6 +6,34 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- Local variables and parameters of procedures and triggers now have their
+  declared type, those stored before the upgrade too. A value that does not fit
+  (`SET v = 'abcdef'` of a `VARCHAR(3)`, `300` of a `TINYINT`, `'x'` of an
+  `INT`) was kept as it was; it is now an error in strict mode, and cut or
+  clipped with a warning without it, as in MySQL. `DECIMAL(4,1)` rounds, and
+  `INT` does: `SET v = 7 / 2` is 4.
+- `CREATE PROCEDURE` and `CREATE TRIGGER` refuse a type that is none
+  (`DECLARE v VARCHAR`, `DECLARE v INT NOT NULL`) and a variable in `LIMIT`
+  that is no integer. What is stored already loads and runs.
+
+### Fixed
+
+- Local variables and parameters of stored programs take their declared type,
+  as in MySQL: conversion, length, precision and rounding, `UNSIGNED`, `ENUM`,
+  `SET`, `YEAR`, `BIT`, the binary types and `JSON`, in `DECLARE ... DEFAULT`,
+  `SET`, `SELECT ... INTO`, `FETCH`, `GET DIAGNOSTICS` and `CALL`, with MySQL's
+  errors, warnings and notes under the routine's own `sql_mode`. Only dates and
+  times were converted. A failed assignment leaves NULL, and handlers can take
+  its error.
+- The error of a `DEFAULT` no longer runs an outer block's handler when the
+  block has one for it, as in MySQL.
+- A `JSON` variable is a document in an expression (`JSON_ARRAY(j)` nested it
+  as a string), and a `DOUBLE` one a DOUBLE.
+- `LIMIT n` in a routine, with an `n` that is no integer, is 1064 at `CREATE`:
+  `The variable "n" has a non-integer based type`.
+
 ## [1.13.38] - 2026-12-21
 
 Window functions over any FROM, comparisons of rows, `GROUP BY` a subquery,

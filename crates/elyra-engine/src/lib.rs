@@ -47,6 +47,7 @@ mod indexddl;
 mod interval;
 #[cfg(test)]
 mod interval_tests;
+mod jsonerror;
 mod jsonvalue;
 mod keyenc;
 #[cfg(test)]
@@ -96,6 +97,8 @@ mod stored_program_tests;
 mod temporal;
 mod uniontype;
 #[cfg(test)]
+mod variable_type_tests;
+#[cfg(test)]
 mod window_from_tests;
 #[cfg(test)]
 mod window_group_tests;
@@ -114,6 +117,7 @@ mod tableopts;
 mod trigger;
 mod unknownfn;
 mod users;
+mod vartype;
 mod viewtype;
 mod vindex;
 mod zonemap;
@@ -2478,6 +2482,22 @@ impl Engine {
             let mut env: std::collections::HashMap<String, Value> =
                 std::collections::HashMap::new();
             let mut writeback: Vec<(String, String)> = Vec::new();
+            // The arguments are converted to the parameters' types under the
+            // caller's sql_mode, before the body starts: an error is the
+            // CALL's, which no handler of the procedure takes.
+            let source = catalog::load_proc_source(sess, &name).await?;
+            let types: std::collections::HashMap<String, vartype::VarType> = source
+                .iter()
+                .flat_map(|source| proc::Parameter::stored(&source.definition))
+                .filter_map(|p| Some((p.name, p.ty?)))
+                .collect();
+            let strict = sess.strict_sql_mode();
+            let argument = |parameter: &str, value: Value, source: &vartype::Source| match types
+                .get(parameter)
+            {
+                Some(ty) => ty.store(parameter, value, source, strict),
+                None => Ok(value),
+            };
             let uvars = sess.user_vars_snapshot();
             let parens = (call.find('('), call.rfind(')'));
             if !matches!(parens, (Some(_), Some(_))) {
@@ -2501,10 +2521,10 @@ impl Engine {
                     let a = a.trim();
                     match mode {
                         proc::ParamMode::In => {
-                            env.insert(
-                                pname.clone(),
-                                exec::eval_scalar_as(sess, &exec::substitute_uvars(a, &uvars))?,
-                            );
+                            let value =
+                                exec::eval_scalar_as(sess, &exec::substitute_uvars(a, &uvars))?;
+                            let source = vartype::Source::of_literal(a);
+                            env.insert(pname.clone(), argument(pname, value, &source)?);
                         }
                         proc::ParamMode::Out | proc::ParamMode::Inout => {
                             let var = user_var_name(a.trim_start_matches('@'));
@@ -2516,6 +2536,7 @@ impl Engine {
                             } else {
                                 Value::Null
                             };
+                            let init = argument(pname, init, &Default::default())?;
                             env.insert(pname.clone(), init);
                         }
                     }
@@ -2525,29 +2546,17 @@ impl Engine {
             // and the caller's comes back when it ends, however it ends -- as
             // in MySQL. One from before modes were recorded runs under the
             // default it always ran under.
-            let source = catalog::load_proc_source(sess, &name).await?;
             let sql_mode = source
                 .as_ref()
                 .map_or(session::LEGACY_ROUTINE_SQL_MODE.to_string(), |source| {
                     source.sql_mode().to_string()
                 });
-            let definition = source.map(|source| source.definition);
             let _sql_mode = sess.switch_sql_mode(&sql_mode);
             let stmts = proc::parse(&def.body)?;
             let ctx = proc::ProcCtx {
-                var_types: parameter_types(definition.as_deref().unwrap_or_default()),
+                var_types: types,
                 ..Default::default()
             };
-            // A DATE parameter's argument is a date, as MySQL converts it.
-            {
-                let _strict = diag::strict_write(sess.strict_sql_mode());
-                for (pname, _) in &def.params {
-                    if let Some(v) = env.remove(pname) {
-                        let v = typed_variable(&ctx, pname, v, sess)?;
-                        env.insert(pname.clone(), v);
-                    }
-                }
-            }
             sess.enter_procedure(&name)?;
             let mut frame = procrun::Frame {
                 env,
@@ -2640,7 +2649,7 @@ impl Engine {
                 {
                     return Err(Error::UndeclaredVariable(name.clone()));
                 }
-                let (row, more) = self
+                let (_, row, more) = self
                     .select_into_row(&query, targets.len(), privilege, user, sess)
                     .await?;
                 if let Some(row) = row {
@@ -3199,7 +3208,7 @@ impl Engine {
         privilege: Privilege,
         user: &str,
         sess: &Session,
-    ) -> Result<(Option<Vec<Value>>, bool)> {
+    ) -> Result<(Schema, Option<Vec<Value>>, bool)> {
         let mut results = Box::pin(self.execute_as(query, privilege, user, sess)).await?;
         let Some(QueryResult::Rows(mut rows)) = results.pop() else {
             return Err(Error::Query(
@@ -3211,10 +3220,10 @@ impl Engine {
         }
         let mut found = rows.next_batch(2).await?;
         if found.is_empty() {
-            return Ok((None, false));
+            return Ok((rows.schema, None, false));
         }
         let first = found.remove(0);
-        Ok((Some(first), !found.is_empty()))
+        Ok((rows.schema, Some(first), !found.is_empty()))
     }
 
     /// For each `?` of the prepared `CALL` text `sql`, in order: the name of
@@ -5217,7 +5226,12 @@ fn truthy(v: &Value) -> bool {
 /// caller set and accumulate into one across loop iterations. The condition and
 /// SET/DECLARE right-hand sides evaluate directly (not via `execute_as`, which
 /// resolves `@vars` itself), so they need this pre-pass.
-fn subst_proc(sql: &str, env: &std::collections::HashMap<String, Value>, sess: &Session) -> String {
+fn subst_proc(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+    types: &std::collections::HashMap<String, vartype::VarType>,
+    sess: &Session,
+) -> String {
     let sql = exec::substitute_uvars(sql, &sess.user_vars_snapshot());
     // `@@name` reads the session's variable, as it does outside a body -- the
     // routine's sql_mode for `@@sql_mode` -- and before the body's variables
@@ -5229,61 +5243,7 @@ fn subst_proc(sql: &str, env: &std::collections::HashMap<String, Value>, sess: &
     } else {
         sql
     };
-    exec::substitute_vars(&sql, env)
-}
-
-/// `v` set to the procedure variable or parameter `name`: a date or time
-/// when it is declared as one (see [`proc::temporal_type`]), converted as a
-/// column of the type converts it; as it is otherwise.
-fn typed_variable(ctx: &proc::ProcCtx, name: &str, v: Value, sess: &Session) -> Result<Value> {
-    match ctx.var_types.get(name) {
-        Some((ty, digits)) => exec::typed_variable(name, v, ty, *digits, sess.strict_sql_mode()),
-        None => Ok(v),
-    }
-}
-
-/// The parameters of a procedure declared as a date or time, by name, from
-/// its `definition` (see [`catalog::ProcSource::definition`]).
-fn parameter_types(definition: &str) -> std::collections::HashMap<String, proc::VarType> {
-    procedure_parameters(definition)
-        .into_iter()
-        .filter_map(|(name, _, declared)| Some((name, proc::temporal_type(&declared)?)))
-        .collect()
-}
-
-/// The parameters in the list that starts `sql` (at its first `(`): each
-/// one's name, lowercased, its mode, and the text of its type.
-fn procedure_parameters(sql: &str) -> Vec<(String, proc::ParamMode, String)> {
-    let mut params = Vec::new();
-    let Some(open) = sql.find('(') else {
-        return params;
-    };
-    // The matching `)`, and the commas between parameters only: a type such
-    // as `DECIMAL(10,2)` has its own.
-    let Some(close) = crate::sqllex::matching_paren_end(sql, open) else {
-        return params;
-    };
-    for p in crate::sqllex::split_top_level(&sql[open + 1..close - 1], ',') {
-        // [IN|OUT|INOUT] name type
-        let toks: Vec<&str> = p.split_whitespace().collect();
-        let (mode, at) = match toks.as_slice() {
-            [] => continue,
-            [a, ..] => match a.to_ascii_lowercase().as_str() {
-                "out" if toks.len() > 1 => (proc::ParamMode::Out, 1),
-                "inout" if toks.len() > 1 => (proc::ParamMode::Inout, 1),
-                "in" if toks.len() > 1 => (proc::ParamMode::In, 1),
-                _ => (proc::ParamMode::In, 0),
-            },
-        };
-        let name = toks[at];
-        let declared = toks[at + 1..].join(" ");
-        params.push((
-            name.trim_matches(['`', '"']).to_ascii_lowercase(),
-            mode,
-            declared,
-        ));
-    }
-    params
+    exec::substitute_typed_vars(&sql, env, types)
 }
 
 fn object_name_last(name: &sqlparser::ast::ObjectName) -> Option<String> {
@@ -6631,44 +6591,23 @@ fn parse_create_procedure(sql: &str) -> Result<CreateProcedure> {
         .trim_end_matches(';')
         .trim_end()
         .to_string();
-    // The parameter list, between the `(` after the name and its `)`.
-    let mut params = Vec::new();
-    let mut after_params = after_name;
-    if let Some((SpanTok::Punct(b'('), open)) = tokens.get(name_end + 1) {
-        let close = crate::sqllex::matching_paren_end(sql, open.start).ok_or_else(malformed)?;
-        let inner = &sql[open.start + 1..close - 1];
-        // The commas between parameters only: a type such as
-        // `DECIMAL(10,2)` has its own.
-        for p in crate::sqllex::split_top_level(inner, ',') {
-            // [IN|OUT|INOUT] name type -> take the name token.
-            let toks: Vec<&str> = p.split_whitespace().collect();
-            let (mode, nm) = match toks.as_slice() {
-                [] => continue,
-                [a] => (proc::ParamMode::In, *a),
-                [a, b, ..] => match a.to_ascii_lowercase().as_str() {
-                    "out" => (proc::ParamMode::Out, *b),
-                    "inout" => (proc::ParamMode::Inout, *b),
-                    "in" => (proc::ParamMode::In, *b),
-                    _ => (proc::ParamMode::In, *a),
-                },
-            };
-            params.push((nm.trim_matches(['`', '"']).to_ascii_lowercase(), mode));
-        }
-        after_params = close;
-    }
+    let mut t = proc::Tokens::at_byte(sql, after_name);
+    let failed = |fail: proc::Fail| fail.into_error(sql);
+    let params = match t.is_punct(b'(') {
+        true => proc::Parameter::parse_all(&mut t).map_err(failed)?,
+        false => Vec::new(),
+    };
     // The characteristics, then the body: one statement, a block or any
     // other.
-    let mut t = proc::Tokens::at_byte(sql, after_params);
-    let failed = |fail: proc::Fail| fail.into_error(sql);
     proc::Characteristics::parse(&mut t).map_err(failed)?;
-    let body = proc::parse_body(sql, t.at()).map_err(failed)?;
+    let body = proc::parse_body(sql, t.at(), &params).map_err(failed)?;
     proc::Tokens::at_byte(sql, body.end)
         .end_of_statement()
         .map_err(failed)?;
     Ok(CreateProcedure {
         name,
         def: proc::ProcDef {
-            params,
+            params: params.into_iter().map(|p| (p.name, p.mode)).collect(),
             body: sql[body.stored].trim().to_string(),
         },
         definition,

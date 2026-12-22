@@ -8,7 +8,7 @@
 
 use super::{Engine, Error, Privilege, QueryResult, Session};
 
-fn session() -> (Engine, Session) {
+pub(super) fn session() -> (Engine, Session) {
     let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
     let s = e.session();
     (e, s)
@@ -42,7 +42,7 @@ fn shown(error: &Error) -> String {
 
 /// What a client sees of `sql`: its rows, those a `CALL` returned before it
 /// failed too, and its error.
-async fn run(e: &Engine, s: &Session, sql: &str) -> Vec<String> {
+pub(super) async fn run(e: &Engine, s: &Session, sql: &str) -> Vec<String> {
     let mut out = Vec::new();
     let ran = match e.execute(sql, Privilege::Admin, s).await {
         Ok(results) => rows(results, &mut out).await,
@@ -58,7 +58,7 @@ async fn run(e: &Engine, s: &Session, sql: &str) -> Vec<String> {
 }
 
 /// Runs `cases` in turn on one session.
-async fn check(cases: &[(&str, &[&str])]) {
+pub(super) async fn check(cases: &[(&str, &[&str])]) {
     let (e, s) = session();
     for (sql, want) in cases {
         assert_eq!(run(&e, &s, sql).await, *want, "{sql}");
