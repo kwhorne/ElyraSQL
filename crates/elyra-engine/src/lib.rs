@@ -19,6 +19,8 @@ mod account_statement_tests;
 mod aggregate;
 mod aggspill;
 mod aiembed;
+#[cfg(test)]
+mod before_trigger_sql_tests;
 mod catalog;
 mod cexpr;
 mod colcache;
@@ -557,6 +559,7 @@ impl Engine {
         Session::new(self.db.clone(), self.locks.clone())
             .with_globals(self.globals.clone())
             .with_startup_accounts(self.startup_accounts.clone())
+            .with_engine(self.clone())
     }
 
     /// Drop every temporary table left in the database by a run that ended
@@ -1234,30 +1237,26 @@ impl Engine {
     ///
     /// What a trigger's statements raise is not the statement's that fired
     /// it: as in MySQL, once they succeed the diagnostics area is as it was.
-    async fn fire_triggers(&self, sess: &Session) -> Result<()> {
+    pub(crate) async fn fire_triggers(&self, sess: &Session) -> Result<()> {
         let pending = sess.take_triggers();
         if pending.is_empty() {
             return Ok(());
         }
         sess.enter_call()?;
         let _definer = sess.as_definer();
-        let area = sess.diagnostics().snapshot();
-        let row_count = sess.row_count();
+        let around = trigger::Around::new(sess);
         let mut result = Ok(());
         for queued in pending {
             // Under the trigger's own sql_mode; the statement's comes back after.
             let _sql_mode = sess.switch_sql_mode(queued.sql_mode());
-            result = Box::pin(queued.run(self, sess)).await;
+            let _strict = diag::strict_write(diag::in_strict_write() && sess.strict_sql_mode());
+            result = trigger::WithStack(Box::pin(queued.run(self, sess))).await;
             if result.is_err() {
                 break;
             }
         }
         sess.leave_call();
-        if result.is_ok() {
-            sess.diagnostics().restore(area);
-            sess.set_row_count(row_count);
-        }
-        result
+        around.end(result)
     }
 
     pub async fn execute(
@@ -1604,6 +1603,12 @@ impl Engine {
         // transaction first, as in MySQL -- even when the statement then fails.
         // They used to run inside it, so a ROLLBACK undid the transaction's
         // earlier writes too, and a second BEGIN discarded them.
+        // A trigger's statements may not: the statement that fired it is one
+        // unit with them. (What its own body says was refused when it was
+        // created; a procedure it calls may say it too.)
+        if sess.in_trigger() && sess.implicit_commit_allowed() {
+            routine_check::restricted_in_trigger(trimmed)?;
+        }
         if sess.in_txn() && sess.implicit_commit_allowed() && text_commits_implicitly(&head) {
             sess.commit().await?;
         }
@@ -3386,7 +3391,11 @@ impl Engine {
             let database = sess.database();
             // One instant per statement, so every NOW()-family read agrees,
             // and a TIME read as a date is on CURDATE()'s date.
-            let now = predicate::wall_micros();
+            // A trigger's statements have the instant of the one that fired it.
+            let now = match diag::statement_clock() {
+                Some((started, _)) if sess.in_trigger() => started,
+                _ => predicate::wall_micros(),
+            };
             sess.diagnostics()
                 .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
             rewrite_session_functions(&mut stmt, sess, &database, now);
@@ -3451,6 +3460,19 @@ impl Engine {
             // So does one that fires triggers: a trigger that fails undoes
             // the statement, and what the triggers before it wrote.
             let fires = trigger::fired_by(sess, &stmt).await?;
+            // What a trigger runs may not write a table that a statement
+            // around it uses.
+            if sess.in_trigger() {
+                for table in write_targets(&stmt) {
+                    if sess.table_in_use(&sess.temp_table(&table).unwrap_or(table.clone())) {
+                        return Err(table_used_outside(&table));
+                    }
+                }
+            }
+            let used_tables = match fires {
+                true => Some(Box::pin(used_tables(sess, &stmt)).await?),
+                false => None,
+            };
             let statement_transaction = !sess.in_txn() && (fires || reads_then_writes_rows(&stmt));
             let undo = if fires && sess.in_txn() {
                 Some(sess.transaction_checkpoint()?)
@@ -3476,6 +3498,7 @@ impl Engine {
                     dml_limit,
                     statement_transaction,
                     columns_checked,
+                    used_tables.as_deref(),
                 ))
                 .await;
                 match outcome {
@@ -3566,6 +3589,7 @@ impl Engine {
         dml_limit: Option<usize>,
         statement_transaction: bool,
         columns_checked: Option<&ColumnsChecked>,
+        used_tables: Option<&[String]>,
     ) -> Result<QueryResult> {
         if statement_transaction {
             sess.begin_statement()?;
@@ -3639,6 +3663,9 @@ impl Engine {
                     _guards.push(lockmgr::transient(&self.locks, &t, mode).await?);
                 }
             }
+            // Once its own locks are taken: what its triggers run need not
+            // wait for them.
+            let _used = used_tables.map(|tables| sess.use_tables(tables.to_vec()));
             // The constants this statement reads once are its own.
             let _once = diag::once_scope();
             self.execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
@@ -6003,8 +6030,32 @@ async fn transient_locks(
     );
     Ok(strongest_locks(locks)
         .into_iter()
-        .filter(|(t, _)| sess.held_lock(t).is_none())
+        .filter(|(t, _)| sess.held_lock(t).is_none() && !sess.table_in_use(t))
         .collect())
+}
+
+/// The tables `stmt` uses, those its views read included.
+async fn used_tables(sess: &Session, stmt: &Statement) -> Result<Vec<String>> {
+    let access = lock_access(sess, stmt).await?;
+    let mut tables = base_tables(sess, &access.reads).await?;
+    tables.extend(access.writes);
+    tables.extend(access.reads);
+    for table in &mut tables {
+        if let Some(stored) = sess.temp_table(table) {
+            *table = stored;
+        }
+    }
+    Ok(tables)
+}
+
+/// MySQL's error for a trigger that writes a table in use around it.
+fn table_used_outside(table: &str) -> Error {
+    Error::Raised(
+        1442,
+        format!(
+            "Can't update table '{table}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger."
+        ),
+    )
 }
 
 /// One lock per table, the strongest asked for, in name order.

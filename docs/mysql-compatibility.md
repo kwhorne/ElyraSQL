@@ -149,6 +149,37 @@ Not as in MySQL:
   json_array`), and `SHOW WARNINGS` after a `CALL` has no warnings about
   arguments once the body has run a statement.
 
+## Triggers
+
+Since the next release, measured against MySQL 8.4.3:
+
+- **BEFORE triggers run SQL**: queries and subqueries (`SET NEW.seq = (SELECT
+  MAX(seq) + 1 FROM t)`), `SELECT ... INTO`, cursors, DML, and `CALL`, also
+  with `NEW.col` as an `OUT` argument. They were refused (1235).
+- **Row by row**: each row is written with its BEFORE and AFTER triggers
+  around it before the next one, so a trigger that reads its own table sees
+  the rows before it, in INSERT, UPDATE and DELETE, `REPLACE`, `ON DUPLICATE
+  KEY UPDATE` and the multi-table forms. AFTER triggers used to run when all
+  rows were written.
+- **1442** for a trigger -- or a procedure it calls, or a trigger it fires --
+  that writes a table a statement around it uses, by the name of the table or
+  through a view. It may read it.
+- **One unit**: a statement that fails is undone with what its triggers
+  wrote, in a transaction too, which goes on. A trigger's error fails an
+  `INSERT IGNORE` too. A procedure called from a trigger may not commit
+  (1422) or return rows (1415).
+- **`NEW.id` is 0** in a BEFORE INSERT trigger for a row that is to have its
+  next `AUTO_INCREMENT` value; it takes it afterwards, unless the trigger set
+  one. `LAST_INSERT_ID()` in a trigger is the one from before the statement
+  until the trigger's own INSERTs change it, and is the statement's again
+  after it.
+- Generated columns are computed from what a BEFORE trigger set.
+- `NOW()` in a trigger is the time of the statement that fired it.
+- They run as `root@%`, whoever's statement fires them, as before.
+- Not yet: `FOLLOWS` and `PRECEDES` (1235); a value out of its column's range
+  that a trigger sets in an `INSERT IGNORE` is clipped with a warning, where
+  MySQL fails with 1264; more than 32 triggers that fire one another.
+
 ## Warnings
 
 Since 1.13.34 each session has MySQL's diagnostics area, measured against
