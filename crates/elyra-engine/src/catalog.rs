@@ -962,6 +962,31 @@ pub struct PartitionSpec {
     /// HASH partition count (0 for RANGE/LIST).
     #[serde(default)]
     pub hash_count: u32,
+    /// The partitioning as it was written. `None` for a table made before
+    /// 1.13.42, which kept only whole numbers over a column. Last, so an older
+    /// version reads the record without it.
+    pub source: Option<PartitionSource>,
+}
+
+/// What `PARTITION BY` says (see `crate::partdef`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartitionSource {
+    /// What is between its parentheses.
+    pub expr: String,
+    /// `RANGE COLUMNS` or `LIST COLUMNS`.
+    pub columns: bool,
+    /// Each RANGE or LIST partition's values, as SQL: `MAXVALUE` and `NULL`
+    /// too.
+    pub bounds: Vec<Vec<String>>,
+}
+
+/// [`PartitionSpec`] as versions before 1.13.42 stored it.
+#[derive(Deserialize)]
+struct PartitionSpecV1 {
+    method: String,
+    column: String,
+    parts: Vec<PartitionDef>,
+    hash_count: u32,
 }
 
 pub fn partmeta_key(table: &str) -> Vec<u8> {
@@ -971,7 +996,20 @@ pub fn partmeta_key(table: &str) -> Vec<u8> {
 /// Load a table's partitioning scheme, if partitioned.
 pub async fn load_partspec(db: &Session, table: &str) -> Result<Option<PartitionSpec>> {
     match db.get(partmeta_key(table)).await? {
-        Some(b) => Ok(bincode::deserialize(&b).ok()),
+        Some(b) => {
+            if let Ok(spec) = bincode::deserialize(&b) {
+                return Ok(Some(spec));
+            }
+            let old: PartitionSpecV1 =
+                bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?;
+            Ok(Some(PartitionSpec {
+                method: old.method,
+                column: old.column,
+                parts: old.parts,
+                hash_count: old.hash_count,
+                source: None,
+            }))
+        }
         None => Ok(None),
     }
 }

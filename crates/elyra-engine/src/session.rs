@@ -1048,8 +1048,8 @@ impl Session {
         // kept; MySQL canonicalises to its own internal order, which is a
         // cosmetic difference this does not try to close.
         //
-        // `TRADITIONAL` is MySQL's name for a set of modes, which it lists
-        // when read (`SELECT @@sql_mode`), and which it sets.
+        // `TRADITIONAL` and `ANSI` are MySQL's names for sets of modes, which it
+        // lists when read (`SELECT @@sql_mode`), and which it sets.
         let mut seen: Vec<String> = Vec::new();
         let mut kept: Vec<&str> = Vec::new();
         for item in sql_mode.split(',') {
@@ -1066,6 +1066,15 @@ impl Session {
                     "ERROR_FOR_DIVISION_BY_ZERO",
                     "TRADITIONAL",
                     "NO_ENGINE_SUBSTITUTION",
+                ]
+            } else if item.eq_ignore_ascii_case("ANSI") {
+                &[
+                    "REAL_AS_FLOAT",
+                    "PIPES_AS_CONCAT",
+                    "ANSI_QUOTES",
+                    "IGNORE_SPACE",
+                    "ONLY_FULL_GROUP_BY",
+                    "ANSI",
                 ]
             } else {
                 std::slice::from_ref(&item)

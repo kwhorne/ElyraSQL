@@ -14,6 +14,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **`t PARTITION (p0)` reads and writes that partition only.** The clause was
   read and dropped, so a `SELECT` returned, and a `DELETE` deleted, the rows of
   every partition.
+- **`ALTER TABLE t DROP PARTITION p` and `TRUNCATE PARTITION p` could delete
+  every row of the table.** That happened when a partition's bound was not a
+  plain whole number: `RANGE COLUMNS (d) (... LESS THAN ('2010-01-01'))`,
+  `RANGE (TO_DAYS(d)) (... LESS THAN (TO_DAYS('2010-01-01')))`, `LESS THAN
+  (5+5)`. Every version since 0.8.8 is affected. **If you have run them on such
+  a table, check what is left.** They work now for tables created from here on.
+  A table created before did not keep its bounds, and its partitions are
+  refused (1235): create it again, or delete the rows with a `WHERE`.
+- NULL in a `LIST` partition is kept, and `DROP PARTITION` of the first `RANGE`
+  partition deletes the rows with NULL, as in MySQL.
+- `CREATE TABLE IF NOT EXISTS t ... PARTITION BY` leaves the partitioning of a
+  table that is there; it replaced it.
+- `sql_mode = 'ANSI'` sets its modes (`||` joins strings, `"a"` is a name); it
+  was stored and did nothing.
 - **An `ORDER BY` or `LIMIT` after a query in parentheses is applied**:
   `(SELECT ... LIMIT 5) ORDER BY a LIMIT 1` returned five rows.
 - `FOUND_ROWS()` is the number of rows of the last `SELECT`, and without its
@@ -54,6 +68,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   subqueries, `INSERT`, `REPLACE` and `CREATE TABLE ... AS`; `REPLACE ... SET`;
   `DEFAULT` and columns in a `VALUES` list.
 - `UPDATE` and `DELETE` over a join when the table has no primary key.
+- `PARTITION BY` over an expression and with `COLUMNS`, `DROP` and `TRUNCATE
+  PARTITION` of several partitions, `TRUNCATE PARTITION ALL`, and MySQL's
+  errors for a partitioning that makes no sense.
 - `WITH ... UPDATE`, `WITH ... DELETE` and `INSERT INTO t (WITH ...)`.
 - `SET GLOBAL`, `SET @@GLOBAL.x`, `x = DEFAULT`, `SET GLOBAL TRANSACTION` and
   `SHOW GLOBAL VARIABLES`, for the sessions that connect afterwards and until

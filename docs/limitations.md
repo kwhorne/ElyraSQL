@@ -318,17 +318,26 @@ judge fit before deploying.
 
 ## Partitioning
 
-- `CREATE TABLE ... PARTITION BY RANGE|LIST|HASH (<pk column>) (...)` records a
-  partitioning scheme over the primary key, exposed in
+- `CREATE TABLE ... PARTITION BY {RANGE | LIST} [COLUMNS] (...) (...)` and `HASH
+  (...)`, over a column or an expression (`TO_DAYS(d)`), records a
+  partitioning scheme, exposed in
   `information_schema.partitions` (one row per partition, in MySQL's columns)
   and written back by `SHOW CREATE TABLE`. Partitions are **managed primary-key ranges**
   (metadata over the clustered PK), not physically separate files:
-  `ALTER TABLE t DROP PARTITION p` / `TRUNCATE PARTITION p` cheaply delete a
+  `ALTER TABLE t DROP PARTITION p` / `TRUNCATE PARTITION {p | ALL}` delete a
   partition's rows (a range/`IN` delete, with index cleanup), and queries with a
   PK predicate prune automatically via clustered range scans. Boundaries are not
   enforced on INSERT, and this is single-node (partitioning does **not** shard
   writes across nodes — horizontal write scale-out would require distributed
   sharding, which is out of scope by design).
+- Partitions of a table partitioned by several columns cannot be dropped,
+  emptied or selected (1235). Nor can those of a table that a version before
+  the next release created with a bound that is no plain number, a date for
+  example: that version did not keep the bound. Create the table again.
+- `KEY` partitioning is refused; `ADD`, `REORGANIZE`, `COALESCE` and `EXCHANGE
+  PARTITION` are not read (1064). Subpartitions are accepted and not kept.
+  With `HASH` over an expression, a row for which it is NULL is in `p0`; MySQL
+  may place it in another.
 
 ## Transactions & locking
 

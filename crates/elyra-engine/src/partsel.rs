@@ -15,7 +15,7 @@ use sqlparser::ast::{
     VisitorMut,
 };
 
-use crate::{catalog, exec, stmtform, Session};
+use crate::{catalog, exec, partdef, stmtform, Session};
 
 /// The table and partitions of a factor, as [`Conditions`] knows them.
 type Key = (ObjectName, Vec<Ident>);
@@ -26,20 +26,8 @@ type Conditions = HashMap<Key, Condition>;
 
 #[derive(Debug, Clone)]
 pub(crate) struct Condition {
-    column: String,
-    /// The condition's SQL, with `{c}` for the column.
-    template: String,
-}
-
-impl Condition {
-    fn expr(&self, qualifier: Option<&Ident>) -> Result<Expr> {
-        let quote = |name: &str| format!("`{}`", name.replace('`', "``"));
-        let column = match qualifier {
-            Some(q) => format!("{}.{}", quote(&q.value), quote(&self.column)),
-            None => quote(&self.column),
-        };
-        exec::parse_scalar_expr(&format!("({})", self.template.replace("{c}", &column)))
-    }
+    columns: Vec<String>,
+    condition: Expr,
 }
 
 /// The condition of being in one of `partitions` of the stored table `table`,
@@ -56,79 +44,24 @@ async fn condition(
             "PARTITION () clause on non partitioned table".into(),
         ));
     };
-    let unknown = |name: &Ident| {
-        Error::Raised(
-            1735,
-            format!("Unknown partition '{}' in table '{shown}'", name.value),
-        )
-    };
-    let not_known = || {
-        Error::Unsupported(format!(
-            "selecting partitions of '{shown}', which is not partitioned by whole numbers in a \
-             column"
-        ))
-    };
     let def = catalog::load(db, table).await?;
-    if !def
-        .schema
-        .columns
-        .iter()
-        .any(|c| c.name.eq_ignore_ascii_case(&spec.column))
-    {
-        return Err(not_known());
-    }
-    let mut any = Vec::with_capacity(partitions.len());
+    let mut any: Option<Expr> = None;
     for name in partitions {
-        if spec.method == "HASH" {
-            let number = (0..spec.hash_count)
-                .find(|n| name.value.eq_ignore_ascii_case(&format!("p{n}")))
-                .ok_or_else(|| unknown(name))?;
-            any.push(format!(
-                "COALESCE(ABS({{c}}) % {}, 0) = {number}",
-                spec.hash_count
-            ));
-            continue;
-        }
-        let at = spec
-            .parts
-            .iter()
-            .position(|p| p.name.eq_ignore_ascii_case(&name.value))
-            .ok_or_else(|| unknown(name))?;
-        let part = &spec.parts[at];
-        if spec.method == "LIST" {
-            if part.list_values.is_empty() {
-                return Err(not_known());
-            }
-            let values: Vec<String> = part.list_values.iter().map(i64::to_string).collect();
-            any.push(format!("{{c}} IN ({})", values.join(", ")));
-            continue;
-        }
-        // Only the last bound may be MAXVALUE; another that is not a number
-        // was not understood when the table was created.
-        let bounds = &spec.parts[..spec.parts.len() - 1];
-        if bounds.iter().any(|p| p.less_than.is_none()) {
-            return Err(not_known());
-        }
-        let mut all = Vec::new();
-        if let Some(low) = at.checked_sub(1).and_then(|n| spec.parts[n].less_than) {
-            all.push(format!("{{c}} >= {low}"));
-        }
-        if let Some(high) = part.less_than {
-            all.push(format!("{{c}} < {high}"));
-        }
-        let all = match all.is_empty() {
-            true => "1 = 1".to_string(),
-            false => all.join(" AND "),
-        };
-        // NULL is in the first partition.
-        any.push(match at {
-            0 => format!("({all}) OR {{c}} IS NULL"),
-            _ => format!("({all})"),
+        let one = partdef::condition(&spec, shown, &def.schema, &name.value)?
+            .ok_or_else(|| partdef::unknown(&name.value, shown))?;
+        any = Some(match any {
+            None => one,
+            Some(any) => Expr::BinaryOp {
+                left: Box::new(any),
+                op: BinaryOperator::Or,
+                right: Box::new(one),
+            },
         });
     }
+    let condition = any.ok_or_else(|| Error::Parse("PARTITION () without a name".into()))?;
     Ok(Condition {
-        column: spec.column.clone(),
-        template: any.join(" OR "),
+        columns: partdef::partition_columns(&spec)?,
+        condition: Expr::Nested(Box::new(condition)),
     })
 }
 
@@ -137,7 +70,7 @@ pub(crate) async fn written(
     db: &Session,
     table: &str,
     partitions: &[Expr],
-) -> Result<(String, Expr)> {
+) -> Result<(Vec<String>, Expr)> {
     let names: Vec<Ident> = partitions
         .iter()
         .map(|e| match e {
@@ -147,8 +80,7 @@ pub(crate) async fn written(
         .collect::<Result<_>>()?;
     let shown = crate::session::temp_table_client_name(table);
     let condition = condition(db, table, shown, &names).await?;
-    let expr = condition.expr(None)?;
-    Ok((condition.column, expr))
+    Ok((condition.columns, condition.condition))
 }
 
 /// Put the conditions of every `PARTITION (...)` of the statement `node` into
@@ -216,7 +148,7 @@ fn only_inner(from: &[TableWithJoins]) -> bool {
 
 impl Put {
     /// The condition of `factor`, whose `PARTITION (...)` is taken out.
-    fn take(&self, factor: &mut TableFactor) -> Result<Option<(String, Expr)>> {
+    fn take(&self, factor: &mut TableFactor) -> Result<Option<(Vec<String>, Expr)>> {
         let TableFactor::Table {
             name,
             alias,
@@ -232,7 +164,10 @@ impl Put {
         let key = (name.clone(), std::mem::take(partitions));
         let condition = &self.conditions[&key];
         let qualifier = alias.as_ref().map(|a| &a.name).or(key.0 .0.last());
-        Ok(Some((condition.column.clone(), condition.expr(qualifier)?)))
+        Ok(Some((
+            condition.columns.clone(),
+            partdef::qualified(condition.condition.clone(), qualifier),
+        )))
     }
 
     /// Move the conditions of `from` into `selection`; the partitioning
@@ -247,10 +182,10 @@ impl Put {
             let factors = std::iter::once(&mut table.relation)
                 .chain(table.joins.iter_mut().map(|join| &mut join.relation));
             for factor in factors {
-                let Some((column, condition)) = self.take(factor)? else {
+                let Some((of, condition)) = self.take(factor)? else {
                     continue;
                 };
-                columns.push(column);
+                columns.extend(of);
                 *selection = Some(match selection.take() {
                     None => condition,
                     Some(own) => Expr::BinaryOp {

@@ -86,6 +86,7 @@ mod numtype;
 mod only_full_group_by_tests;
 mod opprec;
 pub mod params;
+mod partdef;
 #[cfg(test)]
 mod partition_selection_tests;
 mod partsel;
@@ -2142,21 +2143,28 @@ impl Engine {
         // partition scheme as managed primary-key ranges (metadata + cheap
         // DROP/TRUNCATE PARTITION; scan pruning comes free from PK range scans).
         if head.starts_with("create table") {
-            let lower = trimmed.to_ascii_lowercase();
-            if let Some(pb) = lower.find(" partition by ") {
-                let base = trimmed[..pb].trim_end().trim_end_matches(';').to_string();
-                let clause = trimmed[pb + " partition by ".len()..]
-                    .trim()
-                    .trim_end_matches(';');
-                let spec = exec::parse_partition_clause(clause)?;
-                let statements = opprec::parse_sql(&MySqlDialect {}, &base)
+            if let Some((base, clause)) = split_partition_by(trimmed) {
+                let spec = partdef::read(sess, clause)?;
+                let statements = opprec::parse_sql(&MySqlDialect {}, base)
                     .map_err(|error| Error::Parse(error.to_string()))?;
                 let table = match statements.as_slice() {
-                    [Statement::CreateTable(table)] => table.name.clone(),
+                    [Statement::CreateTable(table)] => {
+                        if table.query.is_none() {
+                            let columns: Vec<_> =
+                                table.columns.iter().map(|c| c.name.clone()).collect();
+                            partdef::check_columns(&spec, &columns)?;
+                        }
+                        table.name.clone()
+                    }
                     _ => return Err(Error::Parse("expected one CREATE TABLE statement".into())),
                 };
                 let table = exec::stored_table_ident(sess, &table)?;
-                Box::pin(self.execute_as(&base, privilege, user, sess)).await?;
+                // One that is there already, with IF NOT EXISTS, stays as it is.
+                let there = sess.get(catalog::catalog_key(&table)).await?.is_some();
+                let created = Box::pin(self.execute_as(base, privilege, user, sess)).await?;
+                if there {
+                    return Ok(created);
+                }
                 let enc = bincode::serialize(&spec).map_err(|e| Error::Storage(e.to_string()))?;
                 sess.commit_write(vec![(catalog::partmeta_key(&table), enc)], vec![])
                     .await?;
@@ -2165,41 +2173,32 @@ impl Engine {
         }
         // ALTER TABLE t DROP|TRUNCATE PARTITION p
         if head.starts_with("alter table") {
-            let lower = trimmed.to_ascii_lowercase();
-            let op = if lower.contains("drop partition") {
-                Some(("drop partition", true))
-            } else if lower.contains("truncate partition") {
-                Some(("truncate partition", false))
-            } else {
-                None
-            };
-            if let Some((kw, drop_meta)) = op {
+            if let Some(change) = mysql_alter_partition(trimmed) {
                 require_privilege(
                     self.statement_privilege(privilege, user, sess).await?,
                     PrivilegedAction::AlterPartition,
                 )?;
-                let (table, pname) = mysql_alter_partition_target(trimmed, kw)?;
-                let table = exec::stored_table_ident(sess, &table)?;
-                let spec = catalog::load_partspec(sess, &table).await?.ok_or_else(|| {
-                    Error::Catalog(
-                        CatalogError::Missing,
-                        format!("table '{table}' is not partitioned"),
-                    )
-                })?;
-                let where_ = exec::partition_where(&spec, &pname).ok_or_else(|| {
-                    Error::Query(format!("cannot drop partition '{pname}' (unknown or HASH)"))
-                })?;
-                let del = format!("DELETE FROM `{table}` WHERE {where_}");
-                let r = Box::pin(self.execute_as(&del, privilege, user, sess)).await?;
-                if drop_meta {
-                    let mut spec2 = spec;
-                    spec2.parts.retain(|p| !p.name.eq_ignore_ascii_case(&pname));
+                let change = change?;
+                let table = exec::stored_table_ident(sess, &change.table)?;
+                let def = catalog::load(sess, &table).await?;
+                let Some(spec) = catalog::load_partspec(sess, &table).await? else {
+                    return Err(Error::Raised(
+                        1505,
+                        "Partition management on a not partitioned table is not possible".into(),
+                    ));
+                };
+                let shown = session::temp_table_client_name(&table);
+                let (rows, left) = partdef::changed(spec, shown, &def.schema, &change)?;
+                let name = table.replace('`', "``");
+                let del = format!("DELETE FROM `{name}` WHERE {rows}");
+                Box::pin(self.execute_as(&del, privilege, user, sess)).await?;
+                if change.drop {
                     let enc =
-                        bincode::serialize(&spec2).map_err(|e| Error::Storage(e.to_string()))?;
+                        bincode::serialize(&left).map_err(|e| Error::Storage(e.to_string()))?;
                     sess.commit_write(vec![(catalog::partmeta_key(&table), enc)], vec![])
                         .await?;
                 }
-                return Ok(r);
+                return Ok(vec![QueryResult::empty_ok()]);
             }
         }
 
@@ -8123,33 +8122,61 @@ fn mysql_table_name_fragment(raw_name: &str) -> Result<sqlparser::ast::ObjectNam
         .ok_or_else(|| Error::Parse(format!("invalid qualified table name: {raw_name}")))
 }
 
-fn mysql_alter_partition_target(
-    sql: &str,
-    operation: &str,
-) -> Result<(sqlparser::ast::ObjectName, String)> {
-    let tokens = mysql_ddl_tokens(sql)
-        .ok_or_else(|| Error::Parse("invalid ALTER TABLE partition statement".into()))?;
-    let verb = operation
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| Error::Parse("missing partition operation".into()))?;
-    let operation = (2..tokens.len())
-        .find(|&position| {
-            mysql_keyword(&tokens, position, verb)
-                && mysql_keyword(&tokens, position + 1, "partition")
-        })
-        .ok_or_else(|| Error::Parse("ALTER TABLE requires a partition operation".into()))?;
-    let table = mysql_table_name(&tokens, 2, operation)
-        .ok_or_else(|| Error::Parse("ALTER TABLE has an invalid table name".into()))?;
-    let partition = match tokens.get(operation + 2) {
-        Some(Token::Word(name)) if operation + 3 == tokens.len() => name.value.clone(),
-        _ => {
-            return Err(Error::Parse(
-                "ALTER TABLE partition operation requires one partition name".into(),
-            ))
+/// A `CREATE TABLE` with a `PARTITION BY`: the statement before that, and what
+/// follows it.
+fn split_partition_by(sql: &str) -> Option<(&str, &str)> {
+    if !contains_ci(sql, "partition") {
+        return None;
+    }
+    let tokens = spanned_tokens(sql);
+    let mut depth = 0usize;
+    for (i, (kind, range)) in tokens.iter().enumerate() {
+        let word = |i: usize, word: &str| {
+            tokens.get(i).is_some_and(|(kind, range)| {
+                *kind == SpanTok::Word && sql[range.clone()].eq_ignore_ascii_case(word)
+            })
+        };
+        match kind {
+            SpanTok::Punct(b'(') => depth += 1,
+            SpanTok::Punct(b')') => depth = depth.saturating_sub(1),
+            SpanTok::Word if depth == 0 && word(i, "partition") && word(i + 1, "by") => {
+                let after = tokens[i + 1].1.end;
+                let clause = sql[after..].trim().trim_end_matches(';');
+                return Some((sql[..range.start].trim_end(), clause));
+            }
+            _ => {}
         }
-    };
-    Ok((table, partition))
+    }
+    None
+}
+
+/// `ALTER TABLE t {DROP | TRUNCATE} PARTITION {p [, p ...] | ALL}`, if `sql` is
+/// one: DROP takes no ALL.
+fn mysql_alter_partition(sql: &str) -> Option<Result<partdef::Change>> {
+    let tokens = mysql_ddl_tokens(sql)?;
+    let at = (2..tokens.len()).find(|&at| {
+        (mysql_keyword(&tokens, at, "drop") || mysql_keyword(&tokens, at, "truncate"))
+            && mysql_keyword(&tokens, at + 1, "partition")
+    })?;
+    // Not after another clause: `ADD COLUMN c INT, DROP PARTITION p`.
+    let table = mysql_table_name(&tokens, 2, at)?;
+    let drop = mysql_keyword(&tokens, at, "drop");
+    let malformed = || Error::Parse("expected the names of partitions".into());
+    let mut names = Vec::new();
+    if !drop && at + 3 == tokens.len() && mysql_keyword(&tokens, at + 2, "all") {
+        return Some(Ok(partdef::Change { table, names, drop }));
+    }
+    for (i, token) in tokens[at + 2..].iter().enumerate() {
+        match token {
+            Token::Word(name) if i % 2 == 0 => names.push(name.value.clone()),
+            Token::Comma if i % 2 == 1 => {}
+            _ => return Some(Err(malformed())),
+        }
+    }
+    if (tokens.len() - at) % 2 == 0 {
+        return Some(Err(malformed()));
+    }
+    Some(Ok(partdef::Change { table, names, drop }))
 }
 
 fn mysql_load_data_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {

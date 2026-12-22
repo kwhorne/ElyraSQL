@@ -3465,7 +3465,7 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
     }
     // Partitioning, as MySQL writes it, so a dump recreates it.
     if let Some(spec) = catalog::load_partspec(db, name).await? {
-        ddl.push_str(&partition_clause_sql(&spec));
+        ddl.push_str(&crate::partdef::clause_sql(&spec));
     }
     let schema = Schema::new(vec![
         ColumnDef {
@@ -3487,44 +3487,6 @@ pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> 
     ]);
     let rows = vec![vec![Value::Text(client_name.to_string()), Value::Text(ddl)]];
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
-}
-
-/// A table's `PARTITION BY` clause in MySQL's `SHOW CREATE TABLE` form.
-fn partition_clause_sql(spec: &catalog::PartitionSpec) -> String {
-    let head = format!(
-        "\n/*!50100 PARTITION BY {} ({})",
-        spec.method,
-        quoted_name(&spec.column)
-    );
-    if spec.method == "HASH" && spec.parts.is_empty() {
-        return format!("{head}\nPARTITIONS {} */", spec.hash_count);
-    }
-    let parts = spec
-        .parts
-        .iter()
-        .map(|p| {
-            let values = if spec.method == "LIST" {
-                let list = p
-                    .list_values
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("VALUES IN ({list})")
-            } else {
-                match p.less_than {
-                    Some(bound) => format!("VALUES LESS THAN ({bound})"),
-                    None => "VALUES LESS THAN MAXVALUE".to_string(),
-                }
-            };
-            format!(
-                "PARTITION {} {values} ENGINE = InnoDB",
-                quoted_name(&p.name)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",\n ");
-    format!("{head}\n({parts}) */")
 }
 
 /// SHOW INDEX FROM table: one row per index column.
@@ -4674,24 +4636,7 @@ async fn information_schema(
                 let Some(spec) = catalog::load_partspec(db, &tname).await? else {
                     continue;
                 };
-                let mut partitions: Vec<(String, Value)> = Vec::new();
-                if spec.parts.is_empty() && spec.method == "HASH" {
-                    partitions.extend((0..spec.hash_count).map(|i| (format!("p{i}"), Value::Null)));
-                }
-                for p in &spec.parts {
-                    let desc = if let Some(v) = p.less_than {
-                        v.to_string()
-                    } else if !p.list_values.is_empty() {
-                        p.list_values
-                            .iter()
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    } else {
-                        "MAXVALUE".to_string()
-                    };
-                    partitions.push((p.name.clone(), Value::Text(desc)));
-                }
+                let (method, expression, partitions) = crate::partdef::described(&spec);
                 for (position, (name, description)) in partitions.into_iter().enumerate() {
                     let mut row = vec![
                         Value::Text("def".into()),
@@ -4701,9 +4646,9 @@ async fn information_schema(
                         Value::Null,
                         Value::Int(position as i64 + 1),
                         Value::Null,
-                        Value::Text(spec.method.clone()),
+                        Value::Text(method.clone()),
                         Value::Null,
-                        Value::Text(quoted_name(&spec.column)),
+                        Value::Text(expression.clone()),
                         Value::Null,
                         description,
                     ];
@@ -8067,11 +8012,13 @@ async fn written_partitions(
     ins: &Insert,
     named: &[Expr],
 ) -> Result<Expr> {
-    let (column, condition) = crate::partsel::written(db, name, named).await?;
+    let (columns, condition) = crate::partsel::written(db, name, named).await?;
     if let Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(sets)) = &ins.on {
         let moves = |a: &Assignment| {
             matches!(&a.target, AssignmentTarget::ColumnName(name)
-                if name.0.last().is_some_and(|c| c.value.eq_ignore_ascii_case(&column)))
+                if name.0.last().is_some_and(|c| columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(&c.value))))
         };
         if sets.iter().any(moves) {
             return Err(Error::Unsupported(
@@ -16713,146 +16660,6 @@ fn simple_pred(e: &Expr) -> Option<(String, catalog::SelOp, String)> {
         return Some((c, flipped, v));
     }
     None
-}
-
-/// Parse a `PARTITION BY ...` clause (the text after `PARTITION BY`).
-pub fn parse_partition_clause(clause: &str) -> Result<catalog::PartitionSpec> {
-    let c = clause.trim();
-    let lower = c.to_ascii_lowercase();
-    let method = c
-        .split(|ch: char| ch.is_whitespace() || ch == '(')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if !matches!(method.as_str(), "RANGE" | "LIST" | "HASH") {
-        return Err(Error::Unsupported(format!(
-            "unsupported partition method: {method}"
-        )));
-    }
-    // Column inside the first (...).
-    let open = c
-        .find('(')
-        .ok_or_else(|| Error::Parse("PARTITION BY requires a column".into()))?;
-    let close = c[open..]
-        .find(')')
-        .ok_or_else(|| Error::Parse("PARTITION BY requires a column".into()))?
-        + open;
-    let column = c[open + 1..close]
-        .trim()
-        .trim_matches(['`', '"'])
-        .to_string();
-
-    let mut parts = Vec::new();
-    let mut hash_count = 0u32;
-    if method == "HASH" {
-        if let Some(p) = lower.find("partitions") {
-            hash_count = c[p + "partitions".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        }
-    } else {
-        // Parse the `(PARTITION name VALUES ...)` list after the column group,
-        // in any case, and with whatever follows each bound: SHOW CREATE TABLE
-        // in MySQL, and so every dump, writes `... LESS THAN (10) ENGINE =
-        // InnoDB`. That suffix used to hide the bound, which made the
-        // partition MAXVALUE.
-        let rest = &c[close + 1..];
-        let starts: Vec<usize> = rest
-            .to_ascii_lowercase()
-            .match_indices("partition")
-            .map(|(i, _)| i)
-            .filter(|&i| crate::sqllex::keyword_at(rest, i, "partition"))
-            .collect();
-        for (n, &start) in starts.iter().enumerate() {
-            let end = starts.get(n + 1).copied().unwrap_or(rest.len());
-            let seg = rest[start + "partition".len()..end].trim();
-            let name = seg
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches('`')
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let seg_low = seg.to_ascii_lowercase();
-            // The contents of the parenthesised group `after` opens with.
-            let group = |after: &str| -> Option<String> {
-                let after = after.trim_start();
-                let end = crate::sqllex::matching_paren_end(after, 0)?;
-                Some(after[1..end - 1].trim().to_string())
-            };
-            let mut less_than = None;
-            let mut list_values = Vec::new();
-            if let Some(lt) = seg_low.find("less than") {
-                if let Some(inner) = group(&seg[lt + "less than".len()..]) {
-                    if !inner.eq_ignore_ascii_case("maxvalue") {
-                        less_than = inner.parse::<i64>().ok();
-                    }
-                }
-            } else if let Some(iv) = seg_low.find(" in ") {
-                if let Some(inner) = group(&seg[iv + " in ".len()..]) {
-                    list_values = inner
-                        .split(',')
-                        .filter_map(|v| v.trim().parse::<i64>().ok())
-                        .collect();
-                }
-            }
-            parts.push(catalog::PartitionDef {
-                name,
-                less_than,
-                list_values,
-            });
-        }
-    }
-    Ok(catalog::PartitionSpec {
-        method,
-        column,
-        parts,
-        hash_count,
-    })
-}
-
-/// The `WHERE` predicate selecting a partition's rows (for DROP/TRUNCATE
-/// PARTITION). Returns `None` for HASH (not contiguous).
-pub fn partition_where(spec: &catalog::PartitionSpec, name: &str) -> Option<String> {
-    let col = &spec.column;
-    let idx = spec
-        .parts
-        .iter()
-        .position(|p| p.name.eq_ignore_ascii_case(name))?;
-    let p = &spec.parts[idx];
-    match spec.method.as_str() {
-        "RANGE" => {
-            let lower = if idx > 0 {
-                spec.parts[idx - 1].less_than
-            } else {
-                None
-            };
-            let mut conds = Vec::new();
-            if let Some(lo) = lower {
-                conds.push(format!("`{col}` >= {lo}"));
-            }
-            if let Some(hi) = p.less_than {
-                conds.push(format!("`{col}` < {hi}"));
-            }
-            Some(if conds.is_empty() {
-                "1=1".to_string()
-            } else {
-                conds.join(" AND ")
-            })
-        }
-        "LIST" => {
-            if p.list_values.is_empty() {
-                return None;
-            }
-            let vals: Vec<String> = p.list_values.iter().map(|v| v.to_string()).collect();
-            Some(format!("`{col}` IN ({})", vals.join(", ")))
-        }
-        _ => None,
-    }
 }
 
 /// Encode `(matdep_key, value)` capturing each base table's current write count,
