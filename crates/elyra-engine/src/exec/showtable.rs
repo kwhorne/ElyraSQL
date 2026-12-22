@@ -593,6 +593,9 @@ impl ColumnDefault {
                 let digits: String = bytes[..end].iter().map(|b| format!("{b:02X}")).collect();
                 Some(format!("0x{digits}"))
             }
+            ColumnDefault::Literal(Value::UInt(bits)) if column.result_metadata.bit.is_some() => {
+                Some(format!("b'{bits:b}'"))
+            }
             ColumnDefault::Literal(value) => column_text(value, column),
         }
     }
@@ -610,6 +613,9 @@ impl ColumnDefault {
             ColumnDefault::None => " DEFAULT NULL".into(),
             ColumnDefault::Now(text) => format!(" DEFAULT {text}"),
             ColumnDefault::Expression(text) => format!(" DEFAULT ({text})"),
+            ColumnDefault::Literal(Value::UInt(bits)) if column.result_metadata.bit.is_some() => {
+                format!(" DEFAULT b'{bits:b}'")
+            }
             ColumnDefault::Literal(value) => {
                 let text = match value {
                     Value::Bytes(bytes) => match std::str::from_utf8(bytes) {

@@ -79,7 +79,7 @@ pub async fn fulltext_lookup(
 /// A stored key/value pair.
 type Entry = (Vec<u8>, Vec<u8>);
 
-fn index_prefix(table: &str, index: &str) -> Vec<u8> {
+pub(crate) fn index_prefix(table: &str, index: &str) -> Vec<u8> {
     index_prefix_storage(table, index)
 }
 

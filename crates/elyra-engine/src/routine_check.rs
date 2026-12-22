@@ -597,6 +597,7 @@ fn restricted_statement(sql: &str) -> Result<()> {
                 "RETURN is only allowed in a FUNCTION".into(),
             ));
         }
+        "check" if matches!(word(1), "table" | "tables") => return bad_statement("CHECK"),
         "lock" if matches!(word(1), "table" | "tables") => return bad_statement("LOCK"),
         "unlock" if matches!(word(1), "table" | "tables") => return bad_statement("UNLOCK"),
         "use" => return bad_statement("USE"),

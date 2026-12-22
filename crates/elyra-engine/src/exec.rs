@@ -26,7 +26,10 @@ use std::ops::ControlFlow;
 mod altercols;
 mod declared;
 pub(crate) mod groups;
+pub(crate) mod maintain;
 mod onupdate;
+mod rename;
+pub use rename::rename_tables;
 mod showtable;
 use showtable::{catalog_expression, column_key, index_parts, is_character_declaration};
 pub use showtable::{show_columns, show_create_table, show_index};
@@ -166,6 +169,33 @@ fn column_collation(
 /// was, or `a unique key`; code that reads the key's name from it -- which
 /// field was taken -- found the wrong one or none.
 pub(crate) fn duplicate_entry(def: &TableDef, row: &[Value], key: &[u8]) -> Error {
+    // A BIT is shown as its bytes.
+    let shown: Vec<Value>;
+    let row = match def
+        .schema
+        .columns
+        .iter()
+        .any(|c| c.result_metadata.bit.is_some())
+    {
+        true => {
+            let columns = def.schema.columns.iter();
+            shown = row
+                .iter()
+                .zip(columns)
+                .map(
+                    |(value, column)| match (value, column.result_metadata.bit) {
+                        (Value::UInt(bits), Some(width)) => {
+                            let from = 8 - usize::from(width.div_ceil(8).clamp(1, 8));
+                            Value::Bytes(bits.to_be_bytes()[from..].to_vec())
+                        }
+                        _ => value.clone(),
+                    },
+                )
+                .collect();
+            &shown
+        }
+        false => row,
+    };
     match index::key_owner(def, key) {
         Some(None) => duplicate_entry_on(&def.name, "PRIMARY", &def.pk_cols, row),
         Some(Some(index)) => duplicate_entry_on(&def.name, &index.name, &index.cols, row),
@@ -383,7 +413,7 @@ fn check_number_default(column: &ColumnDef, expr: &Expr, strict: bool) -> Result
             _ => false,
         }
     }
-    if !is_decimal_or_float(&column.ty) || !literal(expr) {
+    if !is_fitted_number(column) || !literal(expr) {
         return Ok(());
     }
     let value = eval_expr(expr)?;
@@ -704,6 +734,10 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
                 Some(precision),
                 Some(scale),
             )
+        }
+        DataType::Bit(width) | DataType::BitVarying(width) => {
+            let width = width.unwrap_or(1);
+            declaration("bit", format!("bit({width})"), None, Some(width), None)
         }
         DataType::Custom(name, _) if is_year_type(name) => {
             map_type(dt)?;
@@ -1073,8 +1107,9 @@ pub(crate) fn map_type(dt: &DataType) -> Result<ColumnType> {
         | DataType::Bytea
         | DataType::Binary(_)
         | DataType::Varbinary(_) => ColumnType::Bytes,
-        // BIT(n) is stored as an integer.
-        DataType::Bit(_) | DataType::BitVarying(_) => ColumnType::Int,
+        // A BIT(n) is stored as an unsigned integer; its declaration has its
+        // width. It was an INT until 1.13.41, and declared as a BIGINT.
+        DataType::Bit(_) | DataType::BitVarying(_) => ColumnType::UInt,
         DataType::Date => ColumnType::Date,
         DataType::Datetime(_) | DataType::Timestamp(_, _) => ColumnType::DateTime,
         DataType::Time(_, _) => ColumnType::Time,
@@ -1228,6 +1263,7 @@ async fn create_table_named(
     // The declared CHECKs, columns' first as MySQL numbers them.
     let mut constraints: Vec<(Option<&str>, String)> = Vec::new();
     let mut foreign_keys: Vec<ForeignKey> = Vec::new();
+    let mut unnamed_keys = 0;
 
     for (idx, col) in ct.columns.iter().enumerate() {
         // Same rule as ALTER TABLE ADD COLUMN: a table cannot hold two columns
@@ -1469,14 +1505,16 @@ async fn create_table_named(
                         indexes_nulls: fk_cols.len() == 1,
                     });
                 }
+                let key_name = match fname {
+                    Some(name) => name.value.clone(),
+                    None => {
+                        unnamed_keys += 1;
+                        format!("{}_ibfk_{unnamed_keys}", client_table_name_of(&name))
+                    }
+                };
+                refuse_taken_key_name(&foreign_keys, &key_name)?;
                 foreign_keys.push(ForeignKey {
-                    name: fname.as_ref().map(|n| n.value.clone()).unwrap_or_else(|| {
-                        next_generated_name(
-                            client_table_name_of(&name),
-                            "_ibfk_",
-                            foreign_keys.iter().map(|key| &key.name),
-                        )
-                    }),
+                    name: key_name,
                     columns: fk_cols,
                     ref_table,
                     ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -1524,8 +1562,15 @@ async fn create_table_named(
         storage_generation: 0,
         extras: Box::new(extras),
     };
+    // Without a name they are numbered in their order, whatever numbers the
+    // names given have.
+    let mut unnamed = 0;
     for (constraint, expr) in constraints {
-        declare_check(&mut def, constraint, expr)?;
+        let name = constraint.map(str::to_string).unwrap_or_else(|| {
+            unnamed += 1;
+            format!("{}_chk_{unnamed}", client_table_name_of(&name))
+        });
+        declare_check(&mut def, Some(&name), expr)?;
     }
     refuse_json_keys(None, &def)?;
     let widths = catalog::ColumnWidths {
@@ -3461,6 +3506,17 @@ fn declare_check(def: &mut TableDef, name: Option<&str>, expr: String) -> Result
     Ok(())
 }
 
+/// MySQL's 1826 when one of `keys` is called `name`.
+fn refuse_taken_key_name(keys: &[ForeignKey], name: &str) -> Result<()> {
+    if keys.iter().any(|key| key.name.eq_ignore_ascii_case(name)) {
+        return Err(Error::Raised(
+            1826,
+            format!("Duplicate foreign key constraint name '{name}'"),
+        ));
+    }
+    Ok(())
+}
+
 /// `{table}{infix}{n}` for the next `n` past those among `names`.
 fn next_generated_name<'a>(
     table: &str,
@@ -4866,7 +4922,11 @@ async fn selected_declarations(
                 (map_type(&data_type).ok()? == column.ty)
                     .then(|| (source.declaration.clone(), data_type))
             })
-            .or_else(|| called(i).filter(|(_, ty)| map_type(ty).is_ok_and(|ty| ty == column.ty)));
+            .or_else(|| called(i).filter(|(_, ty)| map_type(ty).is_ok_and(|ty| ty == column.ty)))
+            .or_else(|| {
+                let data_type = DataType::Bit(Some(column.result_metadata.bit?.into()));
+                Some((declaration_from_data_type(&data_type).ok()?, data_type))
+            });
         match source {
             Some((declaration, data_type)) => {
                 declarations.push(declaration);
@@ -5145,7 +5205,7 @@ async fn create_table_as(
         let row_number = usize::try_from(rowid).unwrap_or(usize::MAX);
         for (i, col) in held.iter().enumerate() {
             if let Some(v) = row.get(i) {
-                if check_rows && is_decimal_or_float(&col.ty) {
+                if check_rows && is_fitted_number(col) {
                     r[i] = assigned_value(strict, v.clone(), col, row_number)?;
                     continue;
                 }
@@ -5258,47 +5318,7 @@ pub async fn alter_table(
             return alter_add_primary_key_shadow(db, name, columns).await;
         }
     }
-    // ALTER helpers persist catalog, row, and index changes independently. Keep
-    // the whole statement behind a private checkpoint so a later operation
-    // cannot expose changes made by an earlier one.
-    let implicit_transaction = !db.in_txn();
-    if implicit_transaction {
-        db.begin()?;
-    }
-    // ALTER helpers that rewrite a table scan a snapshot before staging new
-    // keys. Validate those scanned ranges at commit so a concurrent write
-    // cannot survive in an obsolete row/key layout.
-    db.require_serializable_validation()?;
-    // An implicit ALTER owns its whole transaction, so an error can discard it
-    // directly. Checkpoint logging would clone every rewritten key solely to
-    // support a partial rollback that can never be needed. Explicit user
-    // transactions still need a checkpoint to preserve earlier statements.
-    let checkpoint = if implicit_transaction {
-        None
-    } else {
-        Some(db.transaction_checkpoint()?)
-    };
-
-    match alter_table_inner(db, name, ops).await {
-        Ok(result) => {
-            if let Some(checkpoint) = checkpoint {
-                db.release_transaction_checkpoint(checkpoint)?;
-            }
-            if implicit_transaction {
-                db.commit().await?;
-            }
-            Ok(result)
-        }
-        Err(error) => {
-            if let Some(checkpoint) = checkpoint {
-                db.rollback_transaction_checkpoint(checkpoint)?;
-            }
-            if implicit_transaction {
-                db.rollback();
-            }
-            Err(error)
-        }
-    }
+    Box::pin(rename::Change::Alter(name, ops).apply(db)).await
 }
 
 fn rewrite_batch_rows() -> usize {
@@ -5665,14 +5685,16 @@ async fn alter_table_inner(
                         create_index(db, ci).await?;
                         def = catalog::load(db, &tname).await?;
                     }
+                    let key_name = fname.as_ref().map(|n| n.value.clone()).unwrap_or_else(|| {
+                        next_generated_name(
+                            client_table_name_of(&tname),
+                            "_ibfk_",
+                            def.foreign_keys.iter().map(|key| &key.name),
+                        )
+                    });
+                    refuse_taken_key_name(&def.foreign_keys, &key_name)?;
                     def.foreign_keys.push(ForeignKey {
-                        name: fname.as_ref().map(|n| n.value.clone()).unwrap_or_else(|| {
-                            next_generated_name(
-                                client_table_name_of(&tname),
-                                "_ibfk_",
-                                def.foreign_keys.iter().map(|key| &key.name),
-                            )
-                        }),
+                        name: key_name,
                         columns: fk_cols,
                         ref_table,
                         ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -6515,7 +6537,9 @@ async fn validate_column_change(
             continue;
         }
         // `recoerce_column` refuses the first it cannot hold.
-        if is_decimal_or_float(change.ty) {
+        if matches!(change.ty, ColumnType::Float | ColumnType::Decimal(..))
+            || change.declaration.data_type == "bit"
+        {
             continue;
         }
         let coerced = match coerce(value.clone(), change.ty, change.name) {
@@ -6582,6 +6606,20 @@ fn needs_refit(column: &ColumnDef, declared: &catalog::ColumnDeclaration) -> boo
     binary_width(declared).is_some()
         || declared_string_limit(declared).is_some()
         || kind(column.result_metadata.number) != kind(crate::numtype::declared_number(declared))
+        || declared.data_type == "bit"
+}
+
+/// The number `text` is when its column becomes a BIT.
+fn bit_from_text(text: &str, strict: bool) -> Result<Value> {
+    let number = crate::convert::integer_text(text);
+    if number.truncated {
+        let message = format!("Truncated incorrect INTEGER value: '{text}'");
+        if strict {
+            return Err(Error::Raised(1292, message));
+        }
+        diag::warning(1292, || message);
+    }
+    Ok(Value::UInt(number.bits))
 }
 
 /// Re-coerce column `i` of every row to its (new) type, maintaining indexes;
@@ -6618,8 +6656,16 @@ async fn recoerce_column(
         .any(|index| index.unique && !index.vector && index.cols.contains(&i));
     let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
     for (row_index, (key, old_row)) in all.into_iter().enumerate() {
-        let mut coerced = match is_decimal_or_float(&col.ty) {
-            true => assigned_value(!cut, old_row[i].clone(), col, row_index + 1)?,
+        let mut coerced = match is_fitted_number(col) {
+            true => {
+                // Text is read as a number here, and as its bytes where it
+                // is written to a BIT.
+                let old = match (&old_row[i], col.result_metadata.bit) {
+                    (Value::Text(text), Some(_)) => bit_from_text(text, !cut)?,
+                    (old, _) => old.clone(),
+                };
+                assigned_value(!cut, old, col, row_index + 1)?
+            }
             false => coerce(old_row[i].clone(), &col.ty, &col.name)?,
         };
         if let Some(limit) = limit {
@@ -6850,11 +6896,9 @@ async fn alter_add_column(
         })
         .map(|expression| {
             let value = eval_expr(expression)?;
-            match is_decimal_or_float(&ty) {
-                true => {
-                    let column = declared_column(&col.name.value, &col.data_type)?;
-                    diag::quiet(|| assigned_value(db.strict_sql_mode(), value, &column, 1))
-                }
+            let column = declared_column(&col.name.value, &col.data_type)?;
+            match is_fitted_number(&column) {
+                true => diag::quiet(|| assigned_value(db.strict_sql_mode(), value, &column, 1)),
                 false => coerce(value, &ty, &col.name.value),
             }
         })
@@ -7151,20 +7195,14 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
     save_definition(db, def).await
 }
 
-pub async fn rename_table(db: &Session, old: &str, new: &str) -> Result<QueryResult> {
-    let mut def = catalog::load(db, old).await?;
-    alter_rename_table(db, &mut def, new).await?;
-    Ok(QueryResult::Affected(0))
-}
-
 async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Result<()> {
-    if catalog::exists(db, new).await? {
-        return Err(Error::Catalog(
-            CatalogError::Exists,
-            format!("table already exists: {new}"),
+    rename::refuse_taken_name(db, new).await?;
+    let old = def.name.clone();
+    if db.get(catalog::matview_key(&old)).await?.is_some() {
+        return Err(Error::Unsupported(
+            "renaming a materialized view; drop it and create it under its new name".into(),
         ));
     }
-    let old = def.name.clone();
     let old_generation = def.storage_generation;
     let old_prefix = catalog::data_prefix_generation(&old, old_generation);
     let target_generation = db
@@ -7771,6 +7809,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // In strict mode, without IGNORE, MySQL makes some warnings errors.
     let _strict = diag::strict_write(db.strict_sql_mode() && !ins.ignore);
     let name = stored_table_ident(db, &ins.table_name)?;
+    // Read before the definition: see `Session::hold_definition`.
+    let seen = elyra_storage::schema_generation();
     let def = catalog::load(db, &name).await?;
 
     let target = insert_target(&ins, &def)?;
@@ -7832,6 +7872,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         from_select,
         trigs: &trigs,
         row_by_row: !rows.is_empty() && trigger::row_by_row(db, &trigs, &events)?,
+        seen,
     };
     let mut done = Inserted::default();
     if insert.row_by_row {
@@ -7876,6 +7917,8 @@ struct InsertInto<'a> {
     trigs: &'a [catalog::TriggerDef],
     /// Its triggers run as each row is written (see [`trigger::row_by_row`]).
     row_by_row: bool,
+    /// The schema generation before `def` was loaded.
+    seen: u64,
 }
 
 /// What an INSERT did.
@@ -7923,6 +7966,7 @@ async fn insert_rows(
         from_select,
         trigs,
         row_by_row,
+        seen,
     } = *insert;
     let mut records = rows.len() as u64;
 
@@ -8182,7 +8226,7 @@ async fn insert_rows(
                 if let Some(ge) = &generated_exprs[i] {
                     let col = &def.schema.columns[i];
                     let v = predicate::eval_row(ge, &def.schema, row)?;
-                    row[i] = match is_decimal_or_float(&col.ty) {
+                    row[i] = match is_fitted_number(col) {
                         true => coerce_assigned(db, v, col, ignore, row_index + 1)?,
                         false => coerce_into(v, col)?,
                     };
@@ -8408,6 +8452,7 @@ async fn insert_rows(
         new_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         aux_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let affected = built.len() as u64;
+        let held = db.hold_definition(def, seen).await?;
         // Storage refuses a duplicate key without knowing whose it is; find
         // the row and key so the error names them, as MySQL's does.
         let committed = match db
@@ -8426,6 +8471,7 @@ async fn insert_rows(
                 })
             }
         };
+        drop(held);
         if committed {
             if !after_ins.is_empty() {
                 for (_, row) in &built {
@@ -8617,7 +8663,13 @@ async fn insert_rows(
         None => None,
     };
 
+    // A transaction looks at its COMMIT.
+    let held = match db.in_txn() {
+        true => None,
+        false => Some(db.hold_definition(def, seen).await?),
+    };
     db.commit_write(puts, deletes).await?;
+    drop(held);
     if !replaced_rows.is_empty() {
         let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
         for row in &replaced_rows {
@@ -20385,7 +20437,7 @@ pub(crate) fn assigned_value(
     col: &ColumnDef,
     row_number: usize,
 ) -> Result<Value> {
-    if is_decimal_or_float(&col.ty) {
+    if is_fitted_number(col) {
         return crate::vartype::store_number(v, col, strict, row_number);
     }
     if strict {
@@ -20442,10 +20494,11 @@ pub(crate) fn assigned_value(
     }
 }
 
-/// A DECIMAL, FLOAT or DOUBLE, whose values [`crate::vartype::store_number`]
-/// fits to it.
-fn is_decimal_or_float(ty: &ColumnType) -> bool {
-    matches!(ty, ColumnType::Float | ColumnType::Decimal(..))
+/// A DECIMAL, FLOAT, DOUBLE or BIT, whose values
+/// [`crate::vartype::store_number`] fits to it.
+fn is_fitted_number(column: &ColumnDef) -> bool {
+    matches!(column.ty, ColumnType::Float | ColumnType::Decimal(..))
+        || column.result_metadata.bit.is_some()
 }
 
 /// [`coerce_assigned`] for a value that takes the place of `old`. A number
@@ -20460,7 +20513,7 @@ fn coerce_assigned_over(
     ignore: bool,
     row_number: usize,
 ) -> Result<Value> {
-    if is_decimal_or_float(&col.ty)
+    if is_fitted_number(col)
         && !crate::vartype::number_in_range(old, col)
         && coerce(v.clone(), &col.ty, &col.name).is_ok_and(|v| v == *old)
     {
@@ -31955,7 +32008,7 @@ fn coerce_default(
     ignore: bool,
     row_number: usize,
 ) -> Result<Value> {
-    if is_decimal_or_float(&col.ty) {
+    if is_fitted_number(col) {
         // The note for a default with too many decimals was the
         // declaration's (see `check_number_default`).
         return diag::quiet(|| assigned_value(true, v.clone(), col, row_number))
@@ -31990,6 +32043,9 @@ pub(crate) fn zero_in_date_kept(v: &Value) -> bool {
 fn coerce_to_column(v: Value, col: &ColumnDef, strict: bool) -> Result<Value> {
     if col.result_metadata.year {
         return year_into(v, &col.name, strict);
+    }
+    if col.result_metadata.bit.is_some() {
+        return crate::vartype::store_number(v, col, strict, 1);
     }
     coerce_with_mode(v, &col.ty, &col.name, strict).map(|v| round_to_column(v, col))
 }

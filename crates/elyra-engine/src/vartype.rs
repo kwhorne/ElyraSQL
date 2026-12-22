@@ -520,7 +520,7 @@ struct Target<'a> {
     column: bool,
 }
 
-/// `value` as `column`, a DECIMAL, FLOAT or DOUBLE of a table, stores it in
+/// `value` as `column`, a DECIMAL, FLOAT, DOUBLE or BIT of a table, stores it in
 /// row `row` of a statement: rounded, clipped or refused as MySQL does it,
 /// with its conditions. `strict` as in [`VarType::store`].
 pub(crate) fn store_number(
@@ -538,6 +538,9 @@ pub(crate) fn store_number(
         strict,
         column: true,
     };
+    if let Some(width) = column.result_metadata.bit {
+        return to.bit(&value, width);
+    }
     let number = column.result_metadata.number.unwrap_or_default();
     match column.ty {
         ColumnType::Decimal(precision, scale) => {
@@ -873,7 +876,10 @@ impl Target<'_> {
             Some(bits) if bits <= max => Ok(Value::UInt(bits)),
             _ if self.strict => Err(sp_error(
                 1406,
-                format!("Data too long for column '{}' at row 1", self.name),
+                format!(
+                    "Data too long for column '{}' at row {}",
+                    self.name, self.row
+                ),
             )),
             _ => {
                 self.out_of_range()?;

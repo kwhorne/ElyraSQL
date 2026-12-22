@@ -549,6 +549,16 @@ pub(crate) fn check_number_column(column: &str, ty: &sqlparser::ast::DataType) -
     if let Some(number) = crate::numtype::NumberType::of(ty) {
         return number.check(column);
     }
+    if let D::Bit(width) | D::BitVarying(width) = ty {
+        return match width.unwrap_or(1) {
+            0 => Err(elyra_core::Error::Raised(
+                3013,
+                format!("Invalid size for column '{column}'."),
+            )),
+            1..=64 => Ok(()),
+            _ => Err(width_out_of_range(64, column)),
+        };
+    }
     let (D::Decimal(info) | D::Numeric(info) | D::Dec(info)) = ty else {
         return Ok(());
     };

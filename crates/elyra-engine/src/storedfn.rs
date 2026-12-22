@@ -409,6 +409,12 @@ pub(crate) fn calls(expr: &Expr) -> bool {
 fn any_call(functions: &Functions, node: &impl sqlparser::ast::Visit) -> bool {
     sqlparser::ast::visit_expressions(node, |e| match e {
         Expr::Function(f) if find(functions, &f.name).is_some() => std::ops::ControlFlow::Break(()),
+        // A functional key part.
+        Expr::Identifier(name)
+            if crate::indexddl::KeyPart::functional(&name.value).is_some_and(text_calls) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
         _ => std::ops::ControlFlow::Continue(()),
     })
     .is_break()

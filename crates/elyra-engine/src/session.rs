@@ -254,6 +254,37 @@ impl Drop for FunctionCall<'_> {
 
 /// Whether a write of `key` changes the schema a cache may hold: a table, a
 /// trigger or a stored function.
+/// Taken shared by a commit of rows and exclusively by one that changes a
+/// table's definition, so that rows laid out by a definition are never
+/// committed after another has taken its place: an INSERT that ran beside
+/// `ALTER TABLE t MODIFY c INT FIRST` would store its values in the wrong
+/// columns.
+static DEFINITIONS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// What a commit fails with whose rows another definition laid out.
+fn definition_changed(table: &str) -> Error {
+    Error::Conflict(format!("the definition of table '{table}' changed"))
+}
+
+/// Where the layout of a table's rows is stored: its definition, and the
+/// generation of its keys.
+fn definition_keys(table: &str) -> Vec<Vec<u8>> {
+    vec![
+        crate::catalog::catalog_key(table),
+        crate::catalog::generation_key(table),
+    ]
+}
+
+/// The table whose row `key` is, by the name its definition is stored under.
+fn row_table(key: &[u8]) -> Option<&[u8]> {
+    let split = |text: &'_ [u8]| text.windows(2).position(|w| w == b"::");
+    let mut rest = key.strip_prefix(b"data::")?;
+    if rest.starts_with(b"\0generation_") {
+        rest = &rest[split(rest)? + 2..];
+    }
+    Some(&rest[..split(rest)?])
+}
+
 fn changes_schema(key: &[u8]) -> bool {
     [&b"catalog::"[..], b"sys::trigger::", b"sys::func::"]
         .iter()
@@ -1407,6 +1438,41 @@ impl Session {
         Ok(())
     }
 
+    /// Have other sessions' writes to `tables` wait until the guards are
+    /// dropped, for a statement that rewrites them. Nothing to take where this
+    /// session has locked tables itself.
+    pub(crate) async fn lock_out_writers(&self, tables: &[String]) -> Result<Vec<LockGuard>> {
+        let mut guards = Vec::with_capacity(tables.len());
+        if self.holds_table_locks() {
+            return Ok(guards);
+        }
+        for table in tables {
+            let wait = std::time::Duration::from_secs(10);
+            guards.push(
+                self.locks
+                    .acquire(table, LockMode::Shared, true, wait, &self.cancel)
+                    .await?,
+            );
+        }
+        Ok(guards)
+    }
+
+    /// The table `old`, which this session has locked, is called `new` now.
+    pub(crate) async fn rename_held_lock(&self, old: &str, new: &str) -> Result<()> {
+        let Some(mode) = self.held_lock(old).filter(|_| self.holds_table_locks()) else {
+            return Ok(());
+        };
+        let wait = std::time::Duration::from_secs(10);
+        let renamed = self
+            .locks
+            .acquire(new, mode, true, wait, &self.cancel)
+            .await?;
+        let mut held = self.held_locks.lock().unwrap();
+        held.retain(|guard| !guard.table().eq_ignore_ascii_case(old));
+        held.push(renamed);
+        Ok(())
+    }
+
     /// Release the table locks of `LOCK TABLES`, not a global read lock, as
     /// a transaction's start does in MySQL.
     pub fn release_table_locks(&self) {
@@ -2242,6 +2308,49 @@ impl Session {
         Ok(())
     }
 
+    /// Keep `def`, loaded when [`elyra_storage::schema_generation`] was `seen`
+    /// or later, from being changed while rows laid out by it are committed
+    /// outside a transaction. An error when it already has been.
+    pub(crate) async fn hold_definition(
+        &self,
+        def: &crate::catalog::TableDef,
+        seen: u64,
+    ) -> Result<tokio::sync::RwLockReadGuard<'static, ()>> {
+        let held = DEFINITIONS.read().await;
+        if elyra_storage::schema_generation() != seen {
+            let stored = self.db.multi_get(definition_keys(&def.name)).await?;
+            let generation = (def.storage_generation != 0)
+                .then(|| def.storage_generation.to_le_bytes().to_vec());
+            if stored != [Some(def.encode()?), generation] {
+                return Err(definition_changed(&def.name));
+            }
+        }
+        Ok(held)
+    }
+
+    /// Refuse to commit rows of a table whose definition is not the one of
+    /// the transaction's snapshot any more.
+    async fn check_definitions(
+        &self,
+        snapshot: &elyra_storage::Snapshot,
+        keys: impl Iterator<Item = &Vec<u8>>,
+    ) -> Result<()> {
+        let mut tables: Vec<&[u8]> = Vec::new();
+        for table in keys.filter_map(|key| row_table(key)) {
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        }
+        for table in tables {
+            let table = String::from_utf8_lossy(table);
+            let keys = definition_keys(&table);
+            if snapshot.multi_get(&keys)? != self.db.multi_get(keys).await? {
+                return Err(definition_changed(&table));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn commit(&self) -> Result<()> {
         let result = self.commit_staged().await;
         self.end_txn_temp_tables(result.is_ok());
@@ -2268,7 +2377,7 @@ impl Session {
             undo: _,
             mem: _,
             undo_mem: _,
-            schema_tag: _,
+            schema_tag,
             schema_writes: _,
             statement: _,
         } = tx;
@@ -2282,6 +2391,17 @@ impl Session {
         }
         let catalog_changed = puts.keys().any(|key| changes_schema(key))
             || deletes.iter().any(|key| changes_schema(key));
+
+        let (_shared, _exclusive);
+        if catalog_changed {
+            _exclusive = DEFINITIONS.write().await;
+        } else {
+            _shared = DEFINITIONS.read().await;
+        }
+        if elyra_storage::schema_generation() != schema_tag.1 {
+            self.check_definitions(&snapshot, puts.keys().chain(&deletes))
+                .await?;
+        }
 
         let ranges = if serializable {
             coalesce_ranges(ranges)
@@ -2646,6 +2766,10 @@ impl Session {
             .filter(|k| k.starts_with(b"meta::autoinc::") || k.starts_with(b"meta::rowid::"))
             .cloned()
             .collect();
+        let _exclusive = match catalog_changed {
+            true => Some(DEFINITIONS.write().await),
+            false => None,
+        };
         let result = self.db.commit(puts, deletes).await;
         if result.is_ok() {
             crate::idalloc::forget_deleted(self.db_id(), &forget);

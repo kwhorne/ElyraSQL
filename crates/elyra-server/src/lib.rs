@@ -687,6 +687,9 @@ fn column_length(column: &elyra_core::ColumnDef) -> u32 {
     if column.result_metadata.year {
         return 4;
     }
+    if let Some(width) = column.result_metadata.bit {
+        return u32::from(width);
+    }
     if let Some(declared) = declared_int(column) {
         return u32::from(declared.width);
     }
@@ -761,6 +764,8 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
         column: column.name.clone(),
         coltype: if column.result_metadata.year {
             ColumnType::MYSQL_TYPE_YEAR
+        } else if column.result_metadata.bit.is_some() {
+            ColumnType::MYSQL_TYPE_BIT
         } else if let Some(declared) = declared_int(column) {
             declared_int_type(declared)
         } else if is_interval_text(column) {
@@ -1983,6 +1988,16 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
             _ => numeric_wire_value(v, ty)? as i64,
         };
         return rw.write_col(WireYear(year, column.result_metadata.zerofill));
+    }
+    // A BIT(n) goes out as the bytes its n bits take, the highest first.
+    if let Some(width) = column.result_metadata.bit {
+        let bits = match v {
+            Value::UInt(u) => *u,
+            Value::Int(i) => *i as u64,
+            _ => numeric_wire_value(v, ty)? as u64,
+        };
+        let from = 8 - usize::from(width.div_ceil(8).clamp(1, 8));
+        return rw.write_col(&bits.to_be_bytes()[from..]);
     }
     // A TINYINT, SMALLINT, MEDIUMINT or INT goes out as wide as its type
     // says: the wire narrows an `isize`/`usize` to the column's type and

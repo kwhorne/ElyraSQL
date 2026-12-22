@@ -748,6 +748,7 @@ pub(crate) fn describe(metadata: &mut ResultColumnMetadata, typed: &Typed) {
         _ => None,
     };
     metadata.year = typed.year;
+    metadata.bit = None;
     metadata.declared_int = typed.declared_int;
 }
 

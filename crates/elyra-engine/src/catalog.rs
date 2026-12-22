@@ -291,6 +291,7 @@ impl TableDef {
                 character_max_length: None,
                 fractional_digits: None,
                 year: false,
+                bit: None,
                 zerofill: false,
                 hybrid: false,
                 declared_int: None,
@@ -821,6 +822,10 @@ impl ColumnDeclaration {
         metadata.fractional_digits = self.fractional_digits(time_marked);
         metadata.year = self.data_type == "year";
         metadata.zerofill = metadata.year;
+        metadata.bit = match self.data_type.as_str() {
+            "bit" => self.numeric_precision.and_then(|n| u8::try_from(n).ok()),
+            _ => None,
+        };
         metadata.declared_int = self.declared_int(&column.ty);
         metadata.number = crate::numtype::declared_number(self);
         metadata.members = self.members();
