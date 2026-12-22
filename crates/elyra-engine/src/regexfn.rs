@@ -48,13 +48,24 @@ pub(crate) struct Pattern {
     /// It has a `$` that also matches before a line break at the end.
     dollar: bool,
     unix_lines: bool,
+    /// Its program takes more than [`SMALL`].
+    large: bool,
 }
+
+/// The longest pattern that is read, in bytes. MySQL refuses one by the size
+/// of its program, which a pattern of some megabytes reaches.
+const LONGEST: usize = 1 << 20;
+/// The size of a program most patterns stay well below.
+const SMALL: usize = 1 << 20;
+/// The size of a program that is refused.
+const LARGEST: usize = 10 << 20;
 
 /// The pattern `text`, compiled once: it is the same for every row in most
 /// statements, and compiling costs far more than matching. The cache is
 /// bounded, so patterns made from a column cannot grow it without limit.
 pub(crate) fn compiled(text: &str, flags: Flags) -> Result<Arc<Pattern>> {
     const MAX_PATTERNS: usize = 256;
+    const MAX_LARGE: usize = 8;
     const SLOTS: usize = 16;
     type Cache = [HashMap<String, Arc<Pattern>>; SLOTS];
     static CACHE: OnceLock<RwLock<Cache>> = OnceLock::new();
@@ -66,25 +77,40 @@ pub(crate) fn compiled(text: &str, flags: Flags) -> Result<Arc<Pattern>> {
     }
     let pattern = Arc::new(compile(text, flags)?);
     let mut cache = cache.write().unwrap_or_else(|e| e.into_inner());
-    if cache[slot].len() >= MAX_PATTERNS {
-        cache[slot].clear();
+    if cache.iter().map(HashMap::len).sum::<usize>() >= MAX_PATTERNS {
+        cache.iter_mut().for_each(HashMap::clear);
+    }
+    let large = cache.iter().flat_map(HashMap::values);
+    if pattern.large && large.filter(|p| p.large).count() >= MAX_LARGE {
+        let small = |_: &String, p: &mut Arc<Pattern>| !p.large;
+        cache.iter_mut().for_each(|slot| slot.retain(small));
     }
     cache[slot].insert(text.to_string(), pattern.clone());
     Ok(pattern)
 }
 
 fn compile(text: &str, flags: Flags) -> Result<Pattern> {
+    if text.len() > LONGEST {
+        return Err(too_big());
+    }
     let mut read = Reader::new(text);
     read.all()?;
-    let regex = regex::RegexBuilder::new(&read.out)
-        .case_insensitive(flags.ignore_case)
-        .multi_line(flags.multi_line)
-        .dot_matches_new_line(flags.dot_all)
-        .crlf(!flags.unix_lines)
-        .build()
-        .map_err(|e| crate_error(&e))?;
+    let build = |limit| {
+        regex::RegexBuilder::new(&read.out)
+            .case_insensitive(flags.ignore_case)
+            .multi_line(flags.multi_line)
+            .dot_matches_new_line(flags.dot_all)
+            .crlf(!flags.unix_lines)
+            .size_limit(limit)
+            .build()
+    };
+    let (regex, large) = match build(SMALL) {
+        Err(regex::Error::CompiledTooBig(_)) => (build(LARGEST), true),
+        built => (built, false),
+    };
     Ok(Pattern {
-        regex,
+        regex: regex.map_err(|e| crate_error(&e))?,
+        large,
         dollar: read.end || (read.dollar && !flags.multi_line),
         unix_lines: flags.unix_lines,
     })
@@ -95,7 +121,7 @@ fn crate_error(e: &regex::Error) -> Error {
     let text = e.to_string();
     let has = |part: &str| text.contains(part);
     if matches!(e, regex::Error::CompiledTooBig(_)) {
-        raised(3699, "Timeout exceeded in regular expression match.")
+        too_big()
     } else if has("character class range") {
         raised(
             3697,
@@ -106,6 +132,13 @@ fn crate_error(e: &regex::Error) -> Error {
     } else {
         illegal()
     }
+}
+
+fn too_big() -> Error {
+    raised(
+        3700,
+        "The regular expression pattern exceeds limits on size or complexity.",
+    )
 }
 
 fn raised(code: u16, message: &str) -> Error {
@@ -747,7 +780,7 @@ fn start_of(s: &str, from: i64, past_end: bool) -> Result<usize> {
     if from == 1 {
         return Ok(0);
     }
-    let from = usize::try_from(from - 1).map_err(|_| out_of_bounds())?;
+    let from = usize::try_from(from.saturating_sub(1)).map_err(|_| out_of_bounds())?;
     let mut starts = s.char_indices().map(|(at, _)| at);
     match starts.nth(from) {
         Some(at) => Ok(at),

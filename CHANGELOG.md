@@ -33,7 +33,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `GROUP_CONCAT(... ORDER BY 1)` sorts by its first argument. `1` was a
   constant, and the values came in the order found.
 - Regular expressions: an empty pattern is 3685, a binary string with a text
-  one 3995; `$` and the POSIX classes match as MySQL's do.
+  one 3995; `$` and the POSIX classes match as MySQL's do. One longer than
+  1 MiB, or whose program is, at 10 MiB, too large, is 3700: many long ones
+  could take gigabytes of memory.
 - `JSON_QUOTE` and `JSON_UNQUOTE` of a number are 3064, a NULL key of
   `JSON_OBJECT` 3158, and a binary string as a document 3144. In a document it
   is `base64:typeN:...`. `WHERE json_column` is true for every document but

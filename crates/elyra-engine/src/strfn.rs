@@ -353,7 +353,7 @@ pub(crate) fn substring(a: &[Value]) -> Value {
     };
     let start = match from {
         0 => None,
-        1.. => usize::try_from(from - 1).ok(),
+        1.. => usize::try_from(from.saturating_sub(1)).ok(),
         _ => usize::try_from(from.unsigned_abs())
             .ok()
             .and_then(|back| s.len().checked_sub(back)),
@@ -645,7 +645,7 @@ pub(crate) fn position(
         return Ok(Value::Null);
     };
     let part = part.beside(&s)?;
-    let skipped = match usize::try_from(from - 1) {
+    let skipped = match usize::try_from(from.saturating_sub(1)) {
         Ok(skipped) if from == 1 || skipped <= s.len() => skipped,
         _ => return Ok(Value::Int(0)),
     };
