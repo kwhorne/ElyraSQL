@@ -23,6 +23,7 @@ mod aiembed;
 mod before_trigger_sql_tests;
 mod builtin;
 mod callform;
+mod charset;
 mod catalog;
 mod cexpr;
 mod colcache;
@@ -99,6 +100,7 @@ mod routine_lock_load_error_tests;
 mod routine_sql_mode_tests;
 mod rowcmp;
 mod rowdec;
+mod rowkey;
 mod schemacache;
 #[cfg(test)]
 mod select_position_tests;

@@ -689,6 +689,19 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
             data_type: Some(data_type),
             ..
         } => cast(inner, data_type, column_of),
+        Expr::Convert {
+            expr: inner,
+            charset: Some(charset),
+            ..
+        } => {
+            let c = ty(inner)?;
+            let binary = storage_kind(&c) == elyra_core::ColumnType::Bytes;
+            Some(match crate::charset::default_collation(charset).ok()? {
+                "binary" if !binary => varbinary(char_length(&c) * 4),
+                "binary" => varbinary(char_length(&c)),
+                _ => varchar(char_length(&c), true),
+            })
+        }
         Expr::Case {
             results,
             else_result,

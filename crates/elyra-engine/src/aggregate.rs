@@ -325,7 +325,11 @@ impl AggPlan {
         }
         let empty = agg.empty_result();
         let group_by_empty = self.group_cols.is_empty();
-        let groups = agg.into_groups();
+        let mut cut = Vec::new();
+        let groups = agg.into_groups(|value| cut.push(value));
+        for value in cut {
+            crate::diag::warn_or_fail(1260, || format!("Row {value} was cut by GROUP_CONCAT()"))?;
+        }
         let base_len = self.input_schema.columns.len();
 
         let mut out = Vec::with_capacity(groups.len().max(1));
@@ -411,7 +415,10 @@ pub(crate) fn validate_function_arity(name: &str, arity: usize) -> Result<()> {
         "facet" => (1..=2).contains(&arity),
         "percentile" | "quantile" | "json_objectagg" => arity == 2,
         "json_arrayagg" => arity == 1,
-        "count" | "sum" | "avg" | "min" | "max" | "stddev" | "std" | "stddev_pop"
+        // `COUNT(DISTINCT a, b)`; without DISTINCT it is refused with the
+        // call at hand (`check_arguments`).
+        "count" => arity >= 1,
+        "sum" | "avg" | "min" | "max" | "stddev" | "std" | "stddev_pop"
         | "stddev_samp" | "variance" | "var_pop" | "var_samp" | "bit_or" | "bit_and"
         | "bit_xor" | "median" => arity == 1,
         _ => {
@@ -580,6 +587,62 @@ fn agg_order(f: &sqlparser::ast::Function) -> Vec<(Expr, bool)> {
         }
     }
     Vec::new()
+}
+
+/// Only `COUNT(DISTINCT ...)` and `GROUP_CONCAT` take several arguments, and
+/// `COUNT(DISTINCT *)` is no call. MySQL's grammar has neither.
+pub(crate) fn check_arguments(f: &sqlparser::ast::Function) -> Result<()> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Ok(());
+    };
+    let name = f.name.0.last().map_or("", |n| n.value.as_str());
+    let distinct = matches!(
+        list.duplicate_treatment,
+        Some(sqlparser::ast::DuplicateTreatment::Distinct)
+    );
+    let near = match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if distinct => "*)".to_string(),
+        [_, second, ..] => {
+            let counts = name.eq_ignore_ascii_case("count");
+            let one = [
+                "sum", "avg", "min", "max", "std", "stddev", "stddev_pop", "stddev_samp",
+                "variance", "var_pop", "var_samp", "bit_or", "bit_and", "bit_xor",
+            ];
+            if !(counts && !distinct || one.iter().any(|n| name.eq_ignore_ascii_case(n))) {
+                return Ok(());
+            }
+            format!(", {second}")
+        }
+        _ => return Ok(()),
+    };
+    Err(Error::Parse(crate::sqllex::syntax_error_text(&near, 1)))
+}
+
+/// All of a call's arguments that are expressions.
+fn agg_args(f: &sqlparser::ast::Function) -> Vec<&Expr> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Vec::new();
+    };
+    list.args
+        .iter()
+        .filter_map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The digits of the integer `e` is written as, in parentheses or not.
+fn position(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Nested(e) => position(e),
+        Expr::Value(sqlparser::ast::Value::Number(n, _))
+            if n.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(n)
+        }
+        _ => None,
+    }
 }
 
 fn agg_arg(f: &sqlparser::ast::Function) -> (Option<&Expr>, bool) {
@@ -997,7 +1060,23 @@ fn register_agg(
         }
     };
     validate_function_arity(&name, arity)?;
+    check_arguments(f)?;
     let (arg_expr, distinct) = agg_arg(f);
+    let args = agg_args(f);
+    let several = args.len() > 1 && matches!(func, AggFunc::Count | AggFunc::GroupConcat);
+    let joined;
+    let arg_expr = match func {
+        AggFunc::Count if several => {
+            joined = crate::rowkey::call(&args, schema);
+            Some(&joined)
+        }
+        AggFunc::GroupConcat if several => {
+            let args = args.iter().map(|e| (*e).clone()).collect();
+            joined = crate::sessfn::call_expr("concat", args);
+            Some(&joined)
+        }
+        _ => arg_expr,
+    };
     let reread;
     let arg_expr = match arg_expr.and_then(|e| interval_number(func, distinct, e, schema)) {
         Some(number) => {
@@ -1079,6 +1158,8 @@ fn register_agg(
     if func == AggFunc::Count && arg.is_none() {
         func = AggFunc::CountStar;
     }
+    let binary = func == AggFunc::GroupConcat
+        && arg_expr.is_some_and(|e| collationfn::is_binary_text(e, schema));
     // A `DATETIME(3)` sums at scale 3, as MySQL's does: its fraction is the
     // number's (`20240115103000.125`).
     let temporal_digits = arg
@@ -1113,6 +1194,7 @@ fn register_agg(
         AggFunc::StddevPop | AggFunc::StddevSamp | AggFunc::VarPop | AggFunc::VarSamp => {
             ColumnType::Float
         }
+        AggFunc::GroupConcat if binary => ColumnType::Bytes,
         AggFunc::GroupConcat => ColumnType::Text,
         AggFunc::Facet | AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => ColumnType::Json,
         AggFunc::Percentile => ColumnType::Float,
@@ -1149,18 +1231,37 @@ fn register_agg(
     };
     let mut order = Vec::new();
     let mut order_collations = Vec::new();
-    for (e, asc) in agg_order(f) {
-        order_collations.push(collationfn::of(&e, schema));
-        let idx = match ident_index(&e, schema) {
-            Some(i) => i,
-            None => {
-                let i = schema.columns.len() + arg_exprs.len();
-                arg_exprs.push(e);
-                i
+    let mut fed = |e: Expr| match ident_index(&e, schema) {
+        Some(i) => i,
+        None => {
+            let i = schema.columns.len() + arg_exprs.len();
+            arg_exprs.push(e);
+            i
+        }
+    };
+    let mut keys = agg_order(f);
+    if func == AggFunc::GroupConcat {
+        for (e, _) in &mut keys {
+            // `ORDER BY 2` is the second argument.
+            if let Some(n) = position(e) {
+                let argument = n.parse().ok().and_then(|n: usize| args.get(n.checked_sub(1)?));
+                *e = argument.map(|e| (*e).clone()).ok_or_else(|| {
+                    Error::UnknownColumnIn(n.to_string(), "order clause")
+                })?;
             }
-        };
-        order.push((idx, asc));
+        }
+        // With DISTINCT alone MySQL gives them in their order.
+        if distinct && keys.is_empty() {
+            keys = args.iter().map(|e| ((*e).clone(), true)).collect();
+        }
     }
+    for (e, asc) in keys {
+        order_collations.push(collationfn::of(&e, schema));
+        order.push((fed(e), asc));
+    }
+    // `('1', '12')` and `('11', '2')` are two.
+    let distinct_col = (distinct && several && func == AggFunc::GroupConcat)
+        .then(|| fed(crate::rowkey::call(&args, schema)));
     let collation = arg_expr.map_or_else(Default::default, |e| collationfn::of(e, schema));
     // `JSON_OBJECTAGG(k, v)`: `v` is a second fed column.
     let value_col = match (func, &f.args) {
@@ -1189,6 +1290,8 @@ fn register_agg(
         func,
         arg_col: arg,
         distinct,
+        distinct_col,
+        binary,
         collation,
         separator: agg_separator(f),
         group_concat_max_len: None,

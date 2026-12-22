@@ -6,7 +6,7 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
+    BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
     FunctionArguments, Ident, ObjectName, Query, SetExpr, Statement, TableFactor,
     Value as SqlValue, VisitMut, VisitorMut,
 };
@@ -80,14 +80,10 @@ pub(crate) fn parse_prefix(parser: &mut Parser) -> Option<Result<Expr, ParserErr
     }
     let next = parser.peek_nth_token(1).token;
     match next {
-        Token::LParen if word.keyword == Keyword::INTERVAL => {
-            parser.maybe_parse(interval).transpose()
-        }
-        Token::LParen if word.keyword == Keyword::CHAR => {
-            parser.maybe_parse(char_using).transpose()
-        }
+        Token::LParen if word.keyword == Keyword::CHAR => Some(char_using(parser, &word.value)),
+        Token::LParen if word.keyword == Keyword::CAST => Some(cast(parser)),
         Token::LParen if word.value.eq_ignore_ascii_case("get_format") => {
-            parser.maybe_parse(get_format).transpose()
+            get_format(parser, &word.value)
         }
         Token::SingleQuotedByteStringLiteral(bits) if word.value.starts_with('_') => {
             introduced(parser, &word.value, &bits)
@@ -99,58 +95,116 @@ pub(crate) fn parse_prefix(parser: &mut Parser) -> Option<Result<Expr, ParserErr
     }
 }
 
-/// `INTERVAL(n, a, ...)`. With one value in the parentheses it is the start
-/// of an interval, `INTERVAL (1) DAY`.
-fn interval(parser: &mut Parser) -> Result<Expr, ParserError> {
-    parser.expect_keyword(Keyword::INTERVAL)?;
+/// `INTERVAL(n, a, ...)` after the word. With one value in the parentheses it
+/// is the start of an interval, `INTERVAL (1) + 1 DAY`, whose whole value is
+/// `Err`.
+pub(crate) fn parse_interval(
+    parser: &mut Parser,
+) -> Result<Result<Expr, Expr>, ParserError> {
+    if matches!(
+        &parser.peek_nth_token(1).token,
+        Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH)
+    ) || parser.peek_token().token != Token::LParen
+    {
+        return Ok(Err(parser.parse_expr()?));
+    }
     parser.expect_token(&Token::LParen)?;
-    let args = parser.parse_comma_separated(Parser::parse_expr)?;
+    let mut args = parser.parse_comma_separated(Parser::parse_expr)?;
     parser.expect_token(&Token::RParen)?;
-    match args.len() {
-        1 => parser.expected("a list", parser.peek_token()),
-        _ => Ok(call("INTERVAL", args)),
+    if args.len() > 1 {
+        return Ok(Ok(call("INTERVAL", args)));
+    }
+    let mut value = Expr::Nested(Box::new(args.remove(0)));
+    loop {
+        let precedence = parser.get_next_precedence()?;
+        if precedence == 0 {
+            return Ok(Err(value));
+        }
+        value = parser.parse_infix(value, precedence)?;
     }
 }
 
-/// `CHAR(n, ... USING cs)`, which is the bytes read in that character set.
-fn char_using(parser: &mut Parser) -> Result<Expr, ParserError> {
-    parser.expect_keyword(Keyword::CHAR)?;
+/// `CHAR(n, ...)`, and `CHAR(n, ... USING charset)`, which is the bytes read
+/// in that character set.
+fn char_using(parser: &mut Parser, name: &str) -> Result<Expr, ParserError> {
+    parser.next_token();
     parser.expect_token(&Token::LParen)?;
     let args = parser.parse_comma_separated(Parser::parse_expr)?;
-    parser.expect_keyword(Keyword::USING)?;
-    let charset = parser.parse_object_name(false)?;
+    let charset = match parser.parse_keyword(Keyword::USING) {
+        true => Some(parser.parse_object_name(false)?),
+        false => None,
+    };
     parser.expect_token(&Token::RParen)?;
-    Ok(Expr::Convert {
-        is_try: false,
-        expr: Box::new(call("CHAR", args)),
-        data_type: None,
-        charset: Some(charset),
-        target_before_value: false,
-        styles: Vec::new(),
+    let bytes = call(name, args);
+    Ok(match charset {
+        Some(charset) => Expr::Convert {
+            is_try: false,
+            expr: Box::new(bytes),
+            data_type: None,
+            charset: Some(charset),
+            target_before_value: false,
+            styles: Vec::new(),
+        },
+        None => bytes,
+    })
+}
+
+/// `CAST(x AS type)`, and `CAST(x AS CHAR(n) CHARACTER SET charset)`, which is
+/// `CONVERT(x, CHAR(n) CHARACTER SET charset)`.
+fn cast(parser: &mut Parser) -> Result<Expr, ParserError> {
+    parser.next_token();
+    parser.expect_token(&Token::LParen)?;
+    let expr = Box::new(parser.parse_expr()?);
+    parser.expect_keyword(Keyword::AS)?;
+    let data_type = parser.parse_data_type()?;
+    let charset = parser.parse_keywords(&[Keyword::CHARACTER, Keyword::SET])
+        || parser.parse_keyword(Keyword::CHARSET);
+    let charset = match charset {
+        true => Some(parser.parse_object_name(false)?),
+        false => None,
+    };
+    parser.expect_token(&Token::RParen)?;
+    Ok(match charset {
+        Some(_) => Expr::Convert {
+            is_try: false,
+            expr,
+            data_type: Some(data_type),
+            charset,
+            target_before_value: false,
+            styles: Vec::new(),
+        },
+        None => Expr::Cast {
+            kind: CastKind::Cast,
+            expr,
+            data_type,
+            format: None,
+        },
     })
 }
 
 /// `GET_FORMAT(DATE | TIME | DATETIME | TIMESTAMP, standard)`: the type as a
-/// string, which reads back as the same call.
-fn get_format(parser: &mut Parser) -> Result<Expr, ParserError> {
-    parser.next_token();
-    parser.expect_token(&Token::LParen)?;
-    let kind = match parser.next_token().token {
-        Token::Word(w)
-            if matches!(
-                w.keyword,
-                Keyword::DATE | Keyword::TIME | Keyword::DATETIME | Keyword::TIMESTAMP
-            ) =>
-        {
-            w.value.to_ascii_uppercase()
-        }
-        _ => return parser.expected("DATE, TIME or DATETIME", parser.peek_token()),
+/// string. `None` when the first argument is no such word.
+fn get_format(parser: &mut Parser, name: &str) -> Option<Result<Expr, ParserError>> {
+    let Token::Word(kind) = parser.peek_nth_token(2).token else {
+        return None;
     };
-    parser.expect_token(&Token::Comma)?;
-    let standard = parser.parse_expr()?;
-    parser.expect_token(&Token::RParen)?;
-    let kind = Expr::Value(SqlValue::SingleQuotedString(kind));
-    Ok(call("GET_FORMAT", vec![kind, standard]))
+    if parser.peek_nth_token(3).token != Token::Comma
+        || !matches!(
+            kind.keyword,
+            Keyword::DATE | Keyword::TIME | Keyword::DATETIME | Keyword::TIMESTAMP
+        )
+    {
+        return None;
+    }
+    for _ in 0..4 {
+        parser.next_token();
+    }
+    let kind = Expr::Value(SqlValue::SingleQuotedString(kind.value));
+    let standard = parser.parse_expr().and_then(|standard| {
+        parser.expect_token(&Token::RParen)?;
+        Ok(call(name, vec![kind, standard]))
+    });
+    Some(standard)
 }
 
 /// A bit literal in the character set `charset` names.

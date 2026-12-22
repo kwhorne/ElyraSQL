@@ -24605,6 +24605,7 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
                 context.clause
             )));
         }
+        aggregate::check_arguments(function)?;
         return aggregate::validate_function_arity(&name, arity);
     }
     // GROUPING() is rollup syntax, not a scalar function: `execute_rollup`

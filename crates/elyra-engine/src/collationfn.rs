@@ -102,6 +102,11 @@ pub(crate) fn of(e: &Expr, schema: &Schema) -> Collation {
         .map_or(Collation::Ci, |k| k.compares())
 }
 
+/// Whether `e` is a binary string.
+pub(crate) fn is_binary_text(e: &Expr, schema: &Schema) -> bool {
+    matches!(lenient(schema).kind(e), Ok(Kind::Text(BINARY, _)))
+}
+
 /// Give `column`, the result column of `e`, the collation of `e`.
 pub(crate) fn describe(column: &mut ColumnDef, e: &Expr, schema: &Schema) {
     describe_as(column, lenient(schema).kind(e));
@@ -483,11 +488,7 @@ impl Rule<'_> {
             Expr::Convert {
                 charset: Some(charset),
                 ..
-            } => match charset.0.as_slice() {
-                [name] if name.value.eq_ignore_ascii_case("utf8mb4") => text(DEFAULT, 2),
-                [name] if name.value.eq_ignore_ascii_case("binary") => text(BINARY, 2),
-                _ => return self.unknown(e),
-            },
+            } => text(crate::charset::default_collation(charset)?, 2),
             Expr::Case {
                 results,
                 else_result,
@@ -569,7 +570,7 @@ impl Rule<'_> {
             "any_value" | "min" | "max" | "first_value" | "last_value" | "nth_value" => first()?,
             // The value of another row, or the default.
             "lag" | "lead" => merged(args().enumerate().filter(|(n, _)| *n != 1).map(|(_, k)| k))?,
-            "group_concat" => joined(args())?,
+            "group_concat" => joined(args())?.into_text(),
             // Strings made from anything, in the connection's collation.
             "hex" | "md5" | "sha" | "sha1" | "sha2" | "bin" | "oct" | "conv" | "format"
             | "space" | "dayname" | "monthname" | "to_base64" | "inet_ntoa" | "inet6_ntoa"

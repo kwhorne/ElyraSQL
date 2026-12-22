@@ -592,11 +592,11 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_operand_as(inner, data_type, schema, row)?;
             cast_value(v, data_type, &|| expr.to_string())
         }
-        // CONVERT(expr, type) and CONVERT(expr USING charset). A charset
-        // conversion is a no-op here (everything is UTF-8); a target type casts.
+        // CONVERT(expr, type) and CONVERT(expr USING charset), or both.
         Expr::Convert {
             expr: inner,
             data_type,
+            charset,
             ..
         } => {
             if let Some(ty) = data_type {
@@ -604,7 +604,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             }
             let v = match data_type {
                 Some(ty) => eval_operand_as(inner, ty, schema, row)?,
-                None => eval_as_text(inner, schema, row)?,
+                None => match crate::charset::encoded(inner, schema, row) {
+                    Some(bytes) => bytes?,
+                    None => eval_as_text(inner, schema, row)?,
+                },
+            };
+            let v = match charset {
+                Some(charset) => crate::charset::convert(v, charset)?,
+                None => v,
             };
             match data_type {
                 Some(ty) => cast_value(v, ty, &|| expr.to_string()),
@@ -950,6 +957,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     // Conditional functions (short-circuiting / NULL-aware).
     let args_exprs = function_arg_exprs(f)?;
     match name.as_str() {
+        crate::rowkey::NAME => return crate::rowkey::eval(&args_exprs, schema, row),
         "sleep" => return crate::sleep::eval(&eval_row(args_exprs[0], schema, row)?),
         "benchmark" => {
             let count = eval_row(args_exprs[0], schema, row)?;
@@ -1069,6 +1077,13 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         .iter()
         .map(|e| eval_row(e, schema, row))
         .collect::<Result<_>>()?;
+    if matches!(args_exprs.first(), Some(Expr::Convert { .. }))
+        && crate::charset::reads_bytes(&name)
+    {
+        if let Some(bytes) = crate::charset::encoded(args_exprs[0], schema, row) {
+            argv[0] = bytes?;
+        }
+    }
     let fraction = |v: &Value| matches!(v, Value::DateTime(_) | Value::Time(_));
     if argv.iter().any(fraction) && crate::hybrid::reads_text(&name) {
         for (v, e) in argv.iter_mut().zip(&args_exprs) {
@@ -2738,6 +2753,12 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
             // `CAST(x AS BINARY(n))` is n bytes, as in MySQL: cut to n, or
             // padded with 0x00 to it. A plain `CAST(x AS BINARY)` keeps x.
             if let D::Binary(Some(n)) = ty {
+                if bytes.len() as u64 > *n {
+                    let shown = String::from_utf8_lossy(&bytes);
+                    crate::diag::warn_or_fail(1292, || {
+                        format!("Truncated incorrect BINARY({n}) value: '{shown}'")
+                    })?;
+                }
                 bytes.resize(usize::try_from(*n).unwrap_or(usize::MAX), 0);
             }
             return Ok(Value::Bytes(bytes));
@@ -2761,7 +2782,20 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
         || tn.starts_with("NCHAR")
         || tn.starts_with("NVARCHAR")
     {
-        Value::Text(v.to_wire_string().unwrap_or_default())
+        use sqlparser::ast::CharacterLength;
+        let length = match ty {
+            D::Char(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            D::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            _ => None,
+        };
+        let text = match v {
+            Value::Bytes(bytes) => crate::charset::text(bytes),
+            other => Value::Text(other.to_wire_string().unwrap_or_default()),
+        };
+        match text {
+            Value::Text(text) => Value::Text(crate::charset::cut(text, length)?),
+            null => null,
+        }
     } else if tn.contains("UNSIGNED") {
         // MySQL: CAST(x AS UNSIGNED) wraps into 64-bit unsigned (e.g. -1 ->
         // 18446744073709551615); floats round; non-numeric text -> 0.
@@ -5315,6 +5349,12 @@ fn eval_operand_as(
     schema: &Schema,
     row: &[Value],
 ) -> Result<Value> {
+    use sqlparser::ast::DataType as D;
+    if matches!(ty, D::Binary(_) | D::Varbinary(_)) {
+        if let Some(bytes) = crate::charset::encoded(e, schema, row) {
+            return bytes;
+        }
+    }
     let v = eval_row(e, schema, row)?;
     Ok(if crate::hybrid::is_text_type(ty) {
         crate::hybrid::temporal_text(v, e, schema)
