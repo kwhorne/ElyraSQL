@@ -7527,7 +7527,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         None => {
             from_select = true;
             // Counted whether or not the query has rows.
-            let (width, rows) = run_subquery_capped(db, vindex, source, usize::MAX).await?;
+            let (source_schema, rows) = run_subquery_capped(db, vindex, source, usize::MAX).await?;
+            let width = source_schema.columns.len();
             check_value_count(width, target.len(), 1)?;
             check_generated_targets(&target, &def)?;
             rows
@@ -14090,7 +14091,9 @@ fn bind_row(db: &Session, expr: &Expr, schema: &Schema, row: &[Value]) -> Result
     let bound = bind_outer_references(db, expr, &[], &|e| {
         if let Expr::CompoundIdentifier(parts) = e {
             match row_binding_index(parts, schema) {
-                Ok(Some(index)) => return Some(value_to_expr(&row[index])),
+                Ok(Some(index)) => {
+                    return Some(column_value_to_expr(&row[index], &schema.columns[index]))
+                }
                 Err(ambiguous) => {
                     *error.borrow_mut() = Some(ambiguous);
                     return Some(e.clone());
@@ -15013,16 +15016,16 @@ fn as_range(
             .iter()
             .position(|c| predicate::identifier_eq(&c.name, n))
     };
-    let coerce_col = |col: usize, v: &Value| {
+    let coerce_col = |col: usize, constant: &Expr, v: &Value| {
         let c = &def.schema.columns[col];
-        if not_a_member_key(c, v) {
+        if not_a_member_key(c, v) || predicate::other_order(constant, c.collation) {
             return None;
         }
         coerce(v.clone(), &c.ty, &c.name).ok()
     };
     if let Some(col) = ident_name(left).and_then(col_of) {
         if let Ok(v) = plan_constant(right) {
-            if let Some(cv) = coerce_col(col, &v) {
+            if let Some(cv) = coerce_col(col, right, &v) {
                 let op = adjust_bound_op(op, &v, &cv);
                 return Ok(Some((col, op, cv)));
             }
@@ -15030,7 +15033,7 @@ fn as_range(
     }
     if let Some(col) = ident_name(right).and_then(col_of) {
         if let Ok(v) = plan_constant(left) {
-            if let Some(cv) = coerce_col(col, &v) {
+            if let Some(cv) = coerce_col(col, left, &v) {
                 let flipped = match op {
                     Gt => Lt,
                     GtEq => LtEq,
@@ -15079,11 +15082,10 @@ fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value
     let Some(col) = ident_name(e).and_then(col_of) else {
         return Ok(None);
     };
-    if predicate::explicit_collation(low).is_some() || predicate::explicit_collation(high).is_some()
-    {
+    let c = &def.schema.columns[col];
+    if predicate::other_order(low, c.collation) || predicate::other_order(high, c.collation) {
         return Ok(None);
     }
-    let c = &def.schema.columns[col];
     match (plan_constant(low), plan_constant(high)) {
         (Ok(lo), Ok(hi)) if not_a_member_key(c, &lo) || not_a_member_key(c, &hi) => Ok(None),
         (Ok(lo), Ok(hi)) => match (
@@ -17799,7 +17801,7 @@ fn eq_col_literal(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
     let Ok(original) = plan_constant(lit_expr) else {
         return Ok(None);
     };
-    if not_a_member_key(col, &original) {
+    if not_a_member_key(col, &original) || predicate::other_order(lit_expr, col.collation) {
         return Ok(None);
     }
     match coerce(original.clone(), &col.ty, &col.name) {
@@ -17883,7 +17885,7 @@ fn in_list_lookup(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
         let mut vals = Vec::with_capacity(list.len());
         let mut usable = true;
         for item in list.iter() {
-            match literal_value(item) {
+            match literal_value(item).filter(|_| !predicate::other_order(item, coldef.collation)) {
                 // A NULL never matches, and only affects the three-valued outcome
                 // of a non-match, which the residual filter re-applies -- so it can
                 // be skipped for lookup purposes.
@@ -22967,7 +22969,13 @@ fn is_subquery_node(expr: &Expr) -> bool {
     matches!(
         expr,
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
-    )
+    ) || reads_subqueries(expr)
+}
+
+/// Whether `expr` is a comparison with subqueries' rows (see
+/// [`crate::rowcmp`]), which reads them itself.
+fn reads_subqueries(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function(f) if crate::rowcmp::reads_subqueries(f))
 }
 
 /// Order two rows' keys, each key under its expression's collation: a
@@ -26833,7 +26841,7 @@ fn bind_outer(db: &Session, expr: &Expr, outer: &[String], schema: &Schema, row:
                     .columns
                     .iter()
                     .position(|c| predicate::identifier_eq(&c.name, col))
-                    .map(|i| value_to_expr(&row[i]))
+                    .map(|i| column_value_to_expr(&row[i], &schema.columns[i]))
             } else {
                 None
             }
@@ -26960,7 +26968,7 @@ async fn resolve_subqueries_with_outer(
                     Err(Error::Catalog(..)) => return Err(error),
                     Err(error) => return Err(error),
                 };
-                let value = value_to_expr(&outer_row[index]);
+                let value = column_value_to_expr(&outer_row[index], &outer_schema.columns[index]);
                 bound = map_expr(&bound, &|candidate| match candidate {
                     Expr::Identifier(identifier)
                         if predicate::identifier_eq(&identifier.value, &column) =>
@@ -27045,16 +27053,12 @@ async fn run_subquery(
 
 /// The value of a scalar subquery: its one row's column, or NULL when it
 /// returns none. More than one column is MySQL's 1241 (see [`subquery_row`]).
-async fn scalar_subquery_value(
-    db: &Session,
-    vindex: &VectorRegistry,
-    q: &SqlQuery,
-) -> Result<Value> {
+async fn scalar_subquery(db: &Session, vindex: &VectorRegistry, q: &SqlQuery) -> Result<Expr> {
     let mut row = subquery_row(db, vindex, q).await?;
     match row.pop() {
         Some(value) if row.is_empty() => Ok(value),
         Some(_) => Err(Error::OperandColumns(1)),
-        None => Ok(Value::Null),
+        None => Ok(value_to_expr(&Value::Null)),
     }
 }
 
@@ -27062,7 +27066,7 @@ async fn scalar_subquery_value(
 /// none. More than one row is MySQL's 1242; taking the first instead
 /// returned, or deleted, rows MySQL refuses to choose between. At most two rows
 /// are read.
-async fn subquery_row(db: &Session, vindex: &VectorRegistry, q: &SqlQuery) -> Result<Vec<Value>> {
+async fn subquery_row(db: &Session, vindex: &VectorRegistry, q: &SqlQuery) -> Result<Vec<Expr>> {
     // Boxed to break the select -> resolve -> run -> select async cycle.
     let QueryResult::Rows(mut stream) = Box::pin(select(db, vindex, q)).await? else {
         return Ok(Vec::new());
@@ -27080,10 +27084,19 @@ async fn subquery_row(db: &Session, vindex: &VectorRegistry, q: &SqlQuery) -> Re
     }
     // `(SELECT v + INTERVAL 1 DAY ...) + 0` is 2024 in MySQL: the text.
     interval_text_rows(&stream.schema, &mut rows);
-    Ok(rows
+    let row = rows
         .into_iter()
         .next()
-        .unwrap_or_else(|| vec![Value::Null; stream.schema.columns.len()]))
+        .unwrap_or_else(|| vec![Value::Null; stream.schema.columns.len()]);
+    Ok(row_to_exprs(&row, &stream.schema))
+}
+
+/// The values of a subquery's `row`, each as its column compares.
+fn row_to_exprs(row: &[Value], schema: &Schema) -> Vec<Expr> {
+    row.iter()
+        .zip(&schema.columns)
+        .map(|(value, column)| column_value_to_expr(value, column))
+        .collect()
 }
 
 /// A comparison of a row with a subquery's (see [`crate::rowcmp`]), with the
@@ -27100,11 +27113,7 @@ async fn resolve_row_comparison(
     let mut sides = Vec::with_capacity(2);
     for side in [left, right] {
         sides.push(match side {
-            [Expr::Subquery(q)] => subquery_row(db, vindex, q)
-                .await?
-                .iter()
-                .map(value_to_expr)
-                .collect(),
+            [Expr::Subquery(q)] => subquery_row(db, vindex, q).await?,
             columns => {
                 let mut resolved = Vec::with_capacity(columns.len());
                 for column in columns {
@@ -27117,6 +27126,140 @@ async fn resolve_row_comparison(
     let right = sides.pop().unwrap_or_default();
     let left = sides.pop().unwrap_or_default();
     crate::rowcmp::with_row(op, left, right)
+}
+
+/// `(SELECT a, b ...) IN (...)` (see [`crate::rowcmp`]), with its subqueries
+/// read: the row in a list of rows.
+async fn resolve_row_membership(
+    db: &Session,
+    vindex: &VectorRegistry,
+    func: &sqlparser::ast::Function,
+) -> Result<Expr> {
+    let args = fn_arg_exprs(func);
+    let Some((Expr::Subquery(left), candidates)) = args.split_first() else {
+        return Err(Error::Query("a row's IN without the row".into()));
+    };
+    let left = subquery_row(db, vindex, left).await?;
+    let width = left.len();
+    let list = match candidates {
+        [Expr::Subquery(q)] => {
+            let (schema, rows) = run_subquery_capped(db, vindex, q, in_subquery_max()).await?;
+            if schema.columns.len() != width {
+                return Err(Error::OperandColumns(width));
+            }
+            rows.iter().map(|row| row_to_exprs(row, &schema)).collect()
+        }
+        _ => {
+            let mut list = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                let row = match candidate {
+                    Expr::Subquery(q) => subquery_row(db, vindex, q).await?,
+                    Expr::Tuple(columns) => {
+                        let mut row = Vec::with_capacity(columns.len());
+                        for column in columns {
+                            row.push(resolve_subqueries(db, vindex, column.clone()).await?);
+                        }
+                        row
+                    }
+                    other => vec![resolve_subqueries(db, vindex, (*other).clone()).await?],
+                };
+                if row.len() != width {
+                    return Err(Error::OperandColumns(width));
+                }
+                list.push(row);
+            }
+            list
+        }
+    };
+    Ok(Expr::InList {
+        expr: Box::new(Expr::Tuple(left)),
+        list: list.into_iter().map(Expr::Tuple).collect(),
+        negated: false,
+    })
+}
+
+/// `x op ANY (SELECT ...)`, or `ALL` (see [`crate::rowcmp`]), with the
+/// subquery read: `x` and the subquery's values, those that can decide.
+async fn resolve_quantified(
+    db: &Session,
+    vindex: &VectorRegistry,
+    mut func: sqlparser::ast::Function,
+    op: &sqlparser::ast::BinaryOperator,
+    all: bool,
+) -> Result<Expr> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let args: Vec<Expr> = fn_arg_exprs(&func).into_iter().cloned().collect();
+    let [left, Expr::Subquery(q)] = args.as_slice() else {
+        return Ok(Expr::Function(func));
+    };
+    let mut resolved = vec![resolve_subqueries(db, vindex, left.clone()).await?];
+    let (schema, rows) = run_subquery_capped(db, vindex, q, in_subquery_max()).await?;
+    let [column] = schema.columns.as_slice() else {
+        return Err(Error::OperandColumns(1));
+    };
+    let values = rows.into_iter().filter_map(|row| row.into_iter().next());
+    let values = deciding_values(op, all, values.collect(), column.collation);
+    resolved.extend(values.iter().map(|v| column_value_to_expr(v, column)));
+    if let FunctionArguments::List(list) = &mut func.args {
+        list.args = resolved
+            .into_iter()
+            .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+            .collect();
+    }
+    Ok(Expr::Function(func))
+}
+
+/// Those of `values` that decide a comparison with `ANY` or `ALL` of them,
+/// which is evaluated for each row. Of numbers, or dates and times of one
+/// type, that is the least or the greatest -- both for `= ALL` and `<> ANY` --
+/// and a NULL if there is one: whatever is compared with them keeps their
+/// order. Strings do not, read as numbers, so all are kept: the ones likely to
+/// decide first.
+fn deciding_values(
+    op: &sqlparser::ast::BinaryOperator,
+    all: bool,
+    values: Vec<Value>,
+    collation: elyra_core::Collation,
+) -> Vec<Value> {
+    use sqlparser::ast::BinaryOperator::{Gt, GtEq, Lt, LtEq};
+    use std::cmp::Ordering;
+
+    let count = values.len();
+    let mut values: Vec<Value> = values.into_iter().filter(|v| !v.is_null()).collect();
+    let null = (values.len() < count).then_some(Value::Null);
+    let kind = |v: &Value| match v {
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(..) => Some(0),
+        Value::Date(_) => Some(1),
+        Value::DateTime(_) => Some(2),
+        Value::Time(_) => Some(3),
+        _ => None,
+    };
+    let first = values.first().and_then(kind);
+    let ordered = first.is_some() && values.iter().all(|v| kind(v) == first);
+    let least_first = matches!((op, all), (Gt | GtEq, false) | (Lt | LtEq, true));
+    let ordering = matches!(op, Gt | GtEq | Lt | LtEq);
+    let texts = values.iter().all(|v| matches!(v, Value::Text(_)));
+    if ordered || texts {
+        values.sort_by(|a, b| {
+            let order = a.compare_sql(b, collation).unwrap_or(Ordering::Equal);
+            if least_first {
+                order
+            } else {
+                order.reverse()
+            }
+        });
+    }
+    if ordered {
+        let last = values.pop();
+        values.truncate(1);
+        if !ordering || values.is_empty() {
+            values.extend(last);
+        }
+    } else if texts {
+        values.dedup();
+    }
+    values.extend(null);
+    values
 }
 
 /// The values of `rows` in each column of `schema` that is an interval's
@@ -27199,7 +27342,7 @@ async fn run_subquery_capped(
     vindex: &VectorRegistry,
     q: &SqlQuery,
     cap: usize,
-) -> Result<(usize, Vec<Vec<Value>>)> {
+) -> Result<(Schema, Vec<Vec<Value>>)> {
     // Boxed to break the select -> resolve -> run -> select async cycle.
     match Box::pin(select(db, vindex, q)).await? {
         QueryResult::Rows(mut stream) => {
@@ -27212,17 +27355,17 @@ async fn run_subquery_capped(
                 rows.extend(batch);
                 if rows.len() > cap {
                     return Err(Error::Query(format!(
-                        "subquery returned more than {cap} rows for IN (...); use a JOIN or \
+                        "subquery returned more than {cap} rows for IN, ANY or ALL; use a JOIN or \
                          EXISTS, or raise ELYRASQL_IN_SUBQUERY_MAX"
                     )));
                 }
             }
             interval_text_rows(&stream.schema, &mut rows);
-            Ok((stream.schema.columns.len(), rows))
+            Ok((stream.schema.clone(), rows))
         }
         QueryResult::Affected(_)
         | QueryResult::Insert { .. }
-        | QueryResult::AffectedInfo { .. } => Ok((0, Vec::new())),
+        | QueryResult::AffectedInfo { .. } => Ok((Schema::new(Vec::new()), Vec::new())),
     }
 }
 
@@ -27693,6 +27836,12 @@ async fn materialize_query_result(result: QueryResult) -> Result<(Schema, Vec<Ve
     }
 }
 
+/// The value `v` of `column` as an expression that compares as the column
+/// does.
+fn column_value_to_expr(v: &Value, column: &ColumnDef) -> Expr {
+    predicate::read_from(value_to_expr(v), column.collation)
+}
+
 fn value_to_expr(v: &Value) -> Expr {
     use sqlparser::ast::{DataType, TimezoneInfo, Value as V};
     // A DECIMAL, DATE, DATETIME or TIME stays one: a DECIMAL as the exact
@@ -27756,21 +27905,21 @@ fn resolve_subqueries<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Expr>> + Send + 'a>> {
     Box::pin(async move {
         Ok(match expr {
-            Expr::Subquery(q) => value_to_expr(&scalar_subquery_value(db, vindex, &q).await?),
+            Expr::Subquery(q) => scalar_subquery(db, vindex, &q).await?,
             Expr::InSubquery {
                 expr,
                 subquery,
                 negated,
             } => {
                 let inner = resolve_subqueries(db, vindex, *expr).await?;
-                let (width, rows) =
+                let (schema, rows) =
                     run_subquery_capped(db, vindex, &subquery, in_subquery_max()).await?;
                 // What the text of a `*` did not say (see `rowcmp`).
                 let wanted = match &inner {
                     Expr::Tuple(columns) => columns.len(),
                     _ => 1,
                 };
-                if width != wanted {
+                if schema.columns.len() != wanted {
                     return Err(Error::OperandColumns(wanted));
                 }
                 let list = if matches!(inner, Expr::Tuple(_)) {
@@ -27778,13 +27927,18 @@ fn resolve_subqueries<'a>(
                     // to its first column, a row was never a tuple and never
                     // matched: `(1, 9) IN (SELECT 1, 9)` was 0.
                     rows.iter()
-                        .map(|r| Expr::Tuple(r.iter().map(value_to_expr).collect()))
+                        .map(|r| Expr::Tuple(row_to_exprs(r, &schema)))
                         .collect()
                 } else {
-                    rows.iter()
-                        .filter_map(|r| r.first())
-                        .map(value_to_expr)
-                        .collect()
+                    // One collation compares the whole list, so one value says
+                    // the column's.
+                    let values = || rows.iter().filter_map(|r| r.first());
+                    let mut list: Vec<Expr> = values().map(value_to_expr).collect();
+                    let text = values().position(|v| matches!(v, Value::Text(_)));
+                    if let (Some(at), Some(column)) = (text, schema.columns.first()) {
+                        list[at] = predicate::read_from(list[at].clone(), column.collation);
+                    }
+                    list
                 };
                 Expr::InList {
                     expr: Box::new(inner),
@@ -27839,6 +27993,12 @@ fn resolve_subqueries<'a>(
             Expr::Function(mut func) => {
                 if let Some((op, left)) = crate::rowcmp::subquery_comparison(&func) {
                     return resolve_row_comparison(db, vindex, &func, &op, left).await;
+                }
+                if crate::rowcmp::is_row_membership(&func) {
+                    return resolve_row_membership(db, vindex, &func).await;
+                }
+                if let Some((op, all)) = crate::rowcmp::quantified(&func) {
+                    return resolve_quantified(db, vindex, func, &op, all).await;
                 }
                 if let sqlparser::ast::FunctionArguments::List(list) = &mut func.args {
                     for arg in &mut list.args {

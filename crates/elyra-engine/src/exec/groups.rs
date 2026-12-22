@@ -696,6 +696,12 @@ fn top_subqueries(expr: &Expr, out: &mut Vec<Expr>) {
             if self.depth == 0 && is_subquery_node(expr) && !self.out.contains(expr) {
                 self.out.push(expr.clone());
             }
+            // The subqueries it reads as rows are its own, not values.
+            self.depth += usize::from(reads_subqueries(expr));
+            ControlFlow::Continue(())
+        }
+        fn post_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
+            self.depth -= usize::from(reads_subqueries(expr));
             ControlFlow::Continue(())
         }
     }

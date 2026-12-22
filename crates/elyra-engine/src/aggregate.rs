@@ -1459,6 +1459,7 @@ pub(crate) fn is_predicate(expr: &Expr) -> bool {
         | Expr::SimilarTo { .. }
         | Expr::Exists { .. }
         | Expr::Value(sqlparser::ast::Value::Boolean(_)) => true,
+        Expr::Function(f) => crate::rowcmp::reads_subqueries(f),
         _ => false,
     }
 }

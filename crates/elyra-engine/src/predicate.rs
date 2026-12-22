@@ -171,6 +171,11 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             list,
             negated,
         } => {
+            // Of no values -- a subquery's that found no row -- nothing is IN,
+            // not even NULL: `NULL NOT IN (SELECT ... no rows)` is 1.
+            if list.is_empty() {
+                return Ok(Value::Bool(*negated));
+            }
             // Row/tuple form: `(a, b) IN ((x, y), (...))` -> element-wise
             // equality, three-valued as MySQL compares rows: a row whose
             // elements are all equal matches; one where none differs but an
@@ -335,6 +340,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             };
             let coll = explicit_collation(low)
                 .or_else(|| explicit_collation(high))
+                .or_else(|| read_collation(low))
+                .or_else(|| read_collation(high))
                 .or_else(|| expr_collation(expr, schema))
                 .or_else(|| derived_collation(expr))
                 .unwrap_or(Collation::Ci);
@@ -822,6 +829,9 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     use elyra_vector::Metric;
     if crate::rowcmp::is_order(f) {
         return eval_row_order(&function_arg_exprs(f)?, schema, row);
+    }
+    if let Some((op, all)) = crate::rowcmp::quantified(f) {
+        return eval_quantified(&op, all, &function_arg_exprs(f)?, schema, row);
     }
     let name = f
         .name
@@ -5541,6 +5551,52 @@ fn eval_row_order(args: &[&Expr], schema: &Schema, row: &[Value]) -> Result<Valu
     Ok(Value::Int(0))
 }
 
+/// `x op ANY (values)`, or `ALL`: `args` are `x` and the values (see
+/// [`crate::rowcmp`]). Of no values, ANY is false and ALL true, whatever `x`
+/// is; otherwise it is NULL where a NULL leaves it open.
+#[inline(never)]
+fn eval_quantified(
+    op: &BinaryOperator,
+    all: bool,
+    args: &[&Expr],
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    let Some((left, values)) = args.split_first() else {
+        return Ok(Value::Null);
+    };
+    let l = eval_row(left, schema, row)?;
+    if values.is_empty() {
+        return Ok(Value::Bool(all));
+    }
+    if l.is_null() {
+        return Ok(Value::Null);
+    }
+    let mut unknown = false;
+    for value in values {
+        let r = eval_row(value, schema, row)?;
+        if r.is_null() {
+            unknown = true;
+            continue;
+        }
+        let (l, r) = comparison_operands(left, l.clone(), value, r, schema)?;
+        let checked = compared_with_constant(left, &l, value, &r)?;
+        COMPARISON_CHECKED.with(|c| c.set(checked));
+        let answer = binary(l, op, || Ok(r), || cmp_collation(left, value, schema));
+        COMPARISON_CHECKED.with(|c| c.set(false));
+        let answer = answer?;
+        if answer.is_null() {
+            unknown = true;
+        } else if truthy(&answer) != all {
+            return Ok(Value::Bool(!all));
+        }
+    }
+    Ok(match unknown {
+        true => Value::Null,
+        false => Value::Bool(all),
+    })
+}
+
 /// Arithmetic over a COALESCE, IFNULL, GREATEST or LEAST, whose string MySQL
 /// reads as a number without a warning (see [`quiet_number`]), or over an
 /// ENUM or SET column, which is its index (see [`member_number`]).
@@ -5889,6 +5945,7 @@ pub(crate) fn is_column_ref(e: &Expr) -> bool {
 pub(crate) fn is_constant(e: &Expr) -> bool {
     match e {
         Expr::Nested(inner) => is_constant(inner),
+        Expr::Collate { .. } => read_value(e).is_some_and(is_constant),
         Expr::Value(v) => !matches!(v, SqlValue::Null | SqlValue::Placeholder(_)),
         Expr::UnaryOp {
             op: sqlparser::ast::UnaryOperator::Minus | sqlparser::ast::UnaryOperator::Plus,
@@ -6360,11 +6417,54 @@ fn expr_collation(e: &Expr, schema: &Schema) -> Option<Collation> {
         }
         Expr::CompoundIdentifier(parts) => resolve_index_parts(parts, schema),
         Expr::Nested(inner) => return expr_collation(inner, schema),
-        Expr::Collate { .. } => return explicit_collation(e),
+        Expr::Collate { .. } => return explicit_collation(e).or_else(|| read_collation(e)),
         _ => return None,
     }
     .ok()?;
     schema.columns.get(index).map(|column| column.collation)
+}
+
+/// The collation of a value read from a `_bin` column, which the value is
+/// written with where it takes the column's place: a name no statement can
+/// write. Not a `COLLATE`: an explicit one outranks it, as it does the column.
+const READ_BIN: &str = "\0utf8mb4_bin";
+
+/// `value`, read from a column of `collation`, as an operand that compares as
+/// the column does. The default collation needs no saying.
+pub(crate) fn read_from(value: Expr, collation: Collation) -> Expr {
+    let text = matches!(
+        value,
+        Expr::Value(SqlValue::SingleQuotedString(_) | SqlValue::DoubleQuotedString(_))
+    );
+    if !text || collation != Collation::Bin {
+        return value;
+    }
+    Expr::Collate {
+        expr: Box::new(value),
+        collation: sqlparser::ast::ObjectName(vec![sqlparser::ast::Ident::new(READ_BIN)]),
+    }
+}
+
+/// The value [`read_from`] wrote with its column's collation.
+pub(crate) fn read_value(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Collate { expr, collation } if matches!(collation.0.as_slice(), [name] if name.value == READ_BIN) => {
+            Some(expr)
+        }
+        Expr::Nested(inner) => read_value(inner),
+        _ => None,
+    }
+}
+
+fn read_collation(e: &Expr) -> Option<Collation> {
+    read_value(e).map(|_| Collation::Bin)
+}
+
+/// Whether `constant` is compared with a column of `collation` by an order
+/// other than the column's, which an index on the column is of no use for.
+pub(crate) fn other_order(constant: &Expr, collation: Collation) -> bool {
+    explicit_collation(constant).is_some()
+        || collation != Collation::Bin && read_value(constant).is_some()
 }
 
 /// The collation an explicit `COLLATE` gives an expression, or a binary string

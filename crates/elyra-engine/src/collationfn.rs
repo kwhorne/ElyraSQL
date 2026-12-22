@@ -224,6 +224,7 @@ fn kind(e: &Expr, schema: Option<&Schema>) -> Result<Kind> {
         Expr::Identifier(ident) => column(std::slice::from_ref(ident), schema, e)?,
         Expr::CompoundIdentifier(parts) => column(parts, schema, e)?,
         Expr::Nested(inner) => of(inner)?,
+        Expr::Collate { .. } if crate::predicate::read_value(e).is_some() => text("utf8mb4_bin", 2),
         Expr::Collate { collation, .. } => {
             let name = collation.0.last().ok_or_else(|| unknown(e))?;
             Collation::explicit(&name.value)?;

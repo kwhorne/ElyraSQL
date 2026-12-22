@@ -6,6 +6,26 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- Comparisons with `ANY`, `SOME` and `ALL` of a subquery: `x > ANY (SELECT
+  ...)`, `x >= ALL (SELECT ...)` and the rest, correlated or not, in every
+  clause. Only `= ANY` and `<> ALL` were taken; the others were 1235.
+- `(SELECT a, b ...) IN (...)`, a subquery's row in a list or a subquery.
+
+### Fixed
+
+- **`NULL NOT IN` an empty set was NULL**, not 1: `WHERE x NOT IN (SELECT ...)`
+  lost the rows whose `x` is NULL when the subquery returned no rows, for
+  that row or at all. `NULL IN` an empty set is 0.
+- **A value read from a `utf8mb4_bin` column lost its collation** when a
+  subquery returned it or read it from the outer row: `WHERE c IN (SELECT b
+  ...)`, `c = (SELECT b ...)` and `WHERE i.c = o.b` in a correlated subquery
+  matched `'A'` with `'a'`. An index is used as before where both columns are
+  `_bin`; where only the value is, the rows are read, as in MySQL.
+- `(1, 2) IN ((SELECT x, y ...))`, a subquery in double parentheses, is the
+  subquery's rows, not one row: 1242 for several and NULL for none before.
+
 ## [1.13.38] - 2026-12-21
 
 Window functions over any FROM, comparisons of rows, `GROUP BY` a subquery,
