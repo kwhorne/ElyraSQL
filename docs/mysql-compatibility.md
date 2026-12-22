@@ -26,7 +26,7 @@ drivers connect without modification.
   commit a transaction, and a SELECT, INSERT, REPLACE, UPDATE or DELETE is
   parsed at PREPARE; another statement's syntax is checked when it runs.
   Both kinds of prepared statement are checked against the schema when they
-  are prepared (since the next version), as in MySQL and in its order: the
+  are prepared (since 1.13.38), as in MySQL and in its order: the
   account's privileges (1142, 1143), tables (1146, 1049), columns (1054,
   1052), functions (1305) and the number of values of an `INSERT` (1136),
   in `SELECT`, `INSERT`, `REPLACE`, `UPDATE`, `DELETE`, `EXPLAIN`, `CREATE
@@ -54,7 +54,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.39`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.40`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -154,7 +154,7 @@ Not as in MySQL:
 
 ## Numeric columns
 
-Since the next release, measured against MySQL 8.4.3.
+Since 1.13.40, measured against MySQL 8.4.3.
 
 - **A value outside a `DECIMAL(p,s)` column's range is not stored.** In
   strict mode it is 1264 `Out of range value for column 'a' at row 1`; without
@@ -268,7 +268,7 @@ refused (1235).
   `log_bin_trust_function_creators` on (1418 without). `ALTER FUNCTION`,
   `CREATE AGGREGATE FUNCTION` and loadable functions (`SONAME`) are refused.
   `UNSIGNED` and `ZEROFILL` on a `DECIMAL`, `FLOAT` or `DOUBLE` parameter,
-  variable or result work since the next release (1064 before); the result of
+  variable or result work since 1.13.40 (1064 before); the result of
   a `ZEROFILL` function is sent without its zeros. A user variable a function sets is read in the same statement
   as it was before it (`SELECT f(), @v`). A view whose function was dropped is
   1305, not 1356.
@@ -277,7 +277,7 @@ refused (1235).
 
 ## KILL
 
-Since the next release, `KILL [CONNECTION | QUERY] expr` works as in MySQL 8.4,
+Since 1.13.40, `KILL [CONNECTION | QUERY] expr` works as in MySQL 8.4,
 with the ids of `CONNECTION_ID()` and `SHOW PROCESSLIST`:
 
 - **`KILL QUERY`** stops the statement the connection is running: 1317 (70100)
@@ -613,7 +613,7 @@ gaps:
   and gives them the new account's; `CREATE USER` and `CREATE ROLE` refuse
   the name of an account configured at startup (1235); with the password policy on, `IDENTIFIED WITH
   mysql_native_password AS ''` is refused as `IDENTIFIED BY ''` is.
-- **`RENAME USER a TO b [, c TO d]`** (since the next version) takes the
+- **`RENAME USER a TO b [, c TO d]`** (since 1.13.38) takes the
   account's password, lock, grants at every level, granted roles and default
   roles with it, in one write: the pairs are read in order, so accounts can
   be swapped, and all are renamed or none (1396 names the old account of
@@ -626,7 +626,7 @@ gaps:
   started without accounts; an open session of the renamed account holds
   nothing from its next statement, where MySQL lets it keep its global
   privileges until it ends.
-- **`SHOW CREATE USER {user | CURRENT_USER()}`** (since the next version)
+- **`SHOW CREATE USER {user | CURRENT_USER()}`** (since 1.13.38)
   writes what MySQL 8.4 writes, with ElyraSQL's own password form (`IDENTIFIED
   WITH 'mysql_native_password' AS '*hash'`). An account may ask for itself;
   for another it takes a global SELECT (1044 on `mysql` otherwise, whether
@@ -842,7 +842,7 @@ gaps:
 - **Large and small DOUBLEs** (since 1.13.38) are written as MySQL writes
   them, with an exponent from `1e15` up and below `1e-15` (`1e20`, not
   `100000000000000000000`), in results, `CONCAT` and `CAST(x AS CHAR)`.
-- **Hex and bit literals** (since the next release): `x'2A'`, `0x2A`,
+- **Hex and bit literals** (since 1.13.40): `x'2A'`, `0x2A`,
   `b'101'` and `0b101` are binary strings, and numbers where MySQL reads one:
   in arithmetic and bit operations, as a condition, as a number argument of a
   function, cast to a number, compared with a numeric column or value (`WHERE
@@ -861,7 +861,7 @@ gaps:
   a `TIMESTAMP` literal with a time zone offset (`'… 10:30:00+01:00'`) is
   refused with 1235 (use `CONVERT_TZ`), also in `{ts '…'}`.
   The ODBC forms `{d '…'}`, `{t '…'}` and `{ts '…'}` are the same literals
-  (since the next version), but, as in MySQL, one that is no valid date or
+  (since 1.13.38), but, as in MySQL, one that is no valid date or
   time is the string itself, not an error; `{fn f()}` and any other
   `{name expr}` is `expr`. Not yet: `{oj …}` around a join.
 - **`COLLATION()`, `CHARSET()` and `COERCIBILITY()`** (since
@@ -873,7 +873,7 @@ gaps:
   does not change the answer for a literal. Refused with 1235: a subquery, a
   window function, `MIN`, `MAX` and `GROUP_CONCAT` as (part of) the argument.
 - **A function that does not exist** is MySQL's 1305, `FUNCTION elyra.f does
-  not exist` (since the next version). A function that MySQL has and ElyraSQL
+  not exist` (since 1.13.38). A function that MySQL has and ElyraSQL
   lacks is 1235, `the function F()`. Functions only ElyraSQL has (`NVL`,
   `MEDIAN`, the `VEC_*` functions) run, where MySQL answers 1305.
 - **Fractional seconds** work as in MySQL for columns (since 1.13.15): a
@@ -1105,7 +1105,7 @@ gaps:
   UNSIGNED above the BIGINT range. A `LIMIT` in the subquery of `IN`, `ANY`
   or `ALL` is taken, where MySQL gives 1235. Not yet: `TABLE t` and `VALUES
   ROW(...)` as that subquery (1064).
-- **The collation of an expression** (since the next release; of a
+- **The collation of an expression** (since 1.13.40; of a
   value a subquery returns or reads from the outer row since 1.13.39) is
   decided as in MySQL, by coercibility: an explicit `COLLATE` outranks a
   column, a column a literal, and of equals `utf8mb4_bin` wins. `UPPER(b) =
@@ -1343,7 +1343,7 @@ gaps:
   MySQL strips them); a BLOB column from before 1.13.34, declared as plain
   `blob` whatever its size, has no limit; and a `text` column from a table
   created before the TEXT limit has none either (see below).
-- **A `TEXT` holds 65,535 bytes** (unreleased), by the rules above: 1406 in
+- **A `TEXT` holds 65,535 bytes** (since 1.13.35), by the rules above: 1406 in
   strict mode, cut at a character boundary with warning 1265 outside it.
   `TEXT(n)` is the smallest TEXT type that holds `n` characters -- four bytes
   each in utf8mb4, one with `CHARACTER SET latin1` or `ascii` -- so
@@ -1360,12 +1360,12 @@ gaps:
   leaves its rows as they are. Not yet: `TEXT(n)`
   past 4294967295 is 1064, where MySQL gives 1439; `TEXT(n) CHARACTER SET
   binary` is a TEXT type, where MySQL makes it a BLOB type.
-- **Spatial columns** (unreleased) are stored as WKT text but declared as
+- **Spatial columns** (since 1.13.35) are stored as WKT text but declared as
   MySQL declares them: `point`, `geometry`, `linestring`, `polygon`,
   `multipoint`, `multilinestring`, `multipolygon`, and `geomcollection` for
   `GEOMETRYCOLLECTION` and `GEOMCOLLECTION`, with no length or character set.
   A spatial column of a table created before is still shown as `text`.
-- **`CREATE TABLE ... SELECT` column types** (unreleased): a column taken
+- **`CREATE TABLE ... SELECT` column types** (since 1.13.35): a column taken
   as it is from a stored table, named or through `*`, keeps that column's
   declaration and its limits (`varchar(5)`, `longtext`, `int`,
   `datetime(3)`, `point`, `enum(...)`), as in MySQL. Rows are copied as
