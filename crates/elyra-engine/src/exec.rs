@@ -19942,34 +19942,53 @@ async fn collect_matches_inner(
         }
     }
 
+    Ok(Some(
+        scan_matches(db, def, filter, |out| {
+            Ok(limit.is_some_and(|limit| out.len() >= limit))
+        })
+        .await?,
+    ))
+}
+
+/// A stored row with its key.
+type KeyedRow = (Vec<u8>, Vec<Value>);
+
+/// The rows of a table that `filter` passes, read in primary key order.
+/// `done` sees what there is after each of them, may drop some, and ends the
+/// scan when it is true.
+async fn scan_matches(
+    db: &Session,
+    def: &TableDef,
+    filter: Option<&Expr>,
+    mut done: impl FnMut(&mut Vec<KeyedRow>) -> Result<bool>,
+) -> Result<Vec<KeyedRow>> {
+    let mut out = Vec::new();
     let prefix = def.data_prefix();
-    let compiled = compile();
+    let compiled = filter.map(|f| CExpr::compile(f, &def.schema));
     let mut cursor: Option<Vec<u8>> = None;
     loop {
         let chunk = db
             .statement_batch(prefix.clone(), cursor.clone(), 4096)
             .await?;
-        if chunk.is_empty() {
-            break;
-        }
         let last = chunk.len() < 4096;
         cursor = chunk.last().map(|(k, _)| k.clone());
         for (k, v) in chunk {
             let row: Vec<Value> = rowdec::decode_row(&v)?;
-            if passes(&compiled, &row)? {
+            let passes = match &compiled {
+                Some(c) => c.matches(&def.schema, &row)?,
+                None => true,
+            };
+            if passes {
                 out.push((k, row));
-                if let Some(l) = limit {
-                    if out.len() >= l {
-                        return Ok(Some(out));
-                    }
+                if done(&mut out)? {
+                    return Ok(out);
                 }
             }
         }
         if last {
-            break;
+            return Ok(out);
         }
     }
-    Ok(Some(out))
 }
 
 fn table_of(db: &Session, twj: &TableWithJoins) -> Result<String> {
@@ -19995,6 +20014,9 @@ async fn mutation_matches(
     let Some(f) = selection else {
         return collect_matches(db, def, None, limit).await;
     };
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
     if filter_correlated(f, qualifier) {
         let all = collect_matches(db, def, None, None).await?;
         let mut out = Vec::new();
@@ -20016,6 +20038,96 @@ async fn mutation_matches(
         let resolved = resolve_subqueries(db, vindex, f.clone()).await?;
         collect_matches(db, def, Some(&resolved), limit).await
     }
+}
+
+/// The rows an `UPDATE` or `DELETE ... ORDER BY ... LIMIT` takes, in the order
+/// it takes them.
+async fn ordered_mutation_matches(
+    db: &Session,
+    vindex: &VectorRegistry,
+    def: &TableDef,
+    qualifier: &[String],
+    selection: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    limit: Option<usize>,
+) -> Result<Vec<KeyedRow>> {
+    // There is no select list for a position to be one of.
+    for order in order_by {
+        if let Some((text, _)) = crate::selectref::position_literal(&order.expr) {
+            return Err(Error::UnknownColumnIn(text.to_string(), "order clause"));
+        }
+    }
+    if order_by.is_empty() || limit == Some(0) {
+        return mutation_matches(db, vindex, def, qualifier, selection, limit).await;
+    }
+    let order = order_by
+        .iter()
+        .map(|expr| (expr.expr.clone(), expr.asc.unwrap_or(true)))
+        .collect::<Vec<_>>();
+    let sort = |rows: &mut Vec<KeyedRow>| {
+        sort_mutation_matches(rows, &def.schema, &order, &db.cancel_token())
+    };
+
+    if order.iter().any(|(expr, _)| expr_has_subquery(expr)) {
+        let matches = mutation_matches(db, vindex, def, qualifier, selection, None).await?;
+        // Each row carries its key through the sort, after its columns.
+        let mut rows = matches
+            .into_iter()
+            .map(|(key, mut row)| {
+                row.push(Value::Bytes(key));
+                row
+            })
+            .collect::<Vec<_>>();
+        sort_rows_with_subqueries(db, vindex, &mut rows, &def.schema, &order, |expr, row| {
+            Ok(bind_outer(db, expr, qualifier, &def.schema, row))
+        })
+        .await?;
+        rows.truncate(limit.unwrap_or(usize::MAX));
+        return Ok(rows
+            .into_iter()
+            .map(|mut row| match row.pop() {
+                Some(Value::Bytes(key)) => (key, row),
+                _ => unreachable!("the row's key is its last value"),
+            })
+            .collect());
+    }
+
+    let correlated = selection.is_some_and(|f| filter_correlated(f, qualifier));
+    let Some(limit) = limit.filter(|_| !correlated) else {
+        let mut rows = mutation_matches(db, vindex, def, qualifier, selection, None).await?;
+        sort(&mut rows)?;
+        rows.truncate(limit.unwrap_or(usize::MAX));
+        return Ok(rows);
+    };
+    let filter = match selection {
+        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
+        None => None,
+    };
+    // The few rows an index finds are sorted. A table that has to be read is
+    // read in primary key order, which ends at the limit where that is the
+    // order wanted, and keeps no more than the first rows of another order.
+    if accelerable(def, filter.as_ref())? {
+        if let Some(mut rows) = collect_matches_narrow(db, def, filter.as_ref()).await? {
+            sort(&mut rows)?;
+            rows.truncate(limit);
+            return Ok(rows);
+        }
+    }
+    if order_is_pk_prefix(def, &order, true) {
+        return scan_matches(db, def, filter.as_ref(), |rows| Ok(rows.len() >= limit)).await;
+    }
+    let most = limit.saturating_mul(2).saturating_add(4096);
+    let mut rows = scan_matches(db, def, filter.as_ref(), |rows| {
+        if rows.len() >= most {
+            sort(rows)?;
+            rows.truncate(limit);
+        }
+        Ok(false)
+    })
+    .await?;
+    sort(&mut rows)?;
+    rows.truncate(limit);
+    Ok(rows)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -20128,17 +20240,8 @@ pub async fn update(
         sets.push((idx, &a.value));
     }
 
-    let mut matches = mutation_matches(db, vindex, &def, &qualifier, selection, None).await?;
-    if !order_by.is_empty() {
-        let order = order_by
-            .iter()
-            .map(|expr| (expr.expr.clone(), expr.asc.unwrap_or(true)))
-            .collect::<Vec<_>>();
-        sort_mutation_matches(&mut matches, &def.schema, &order, &db.cancel_token())?;
-    }
-    if let Some(limit) = limit {
-        matches.truncate(limit);
-    }
+    let matches =
+        ordered_mutation_matches(db, vindex, &def, &qualifier, selection, order_by, limit).await?;
     let quals = [qualifier.clone()];
     let mut values = Vec::with_capacity(sets.len());
     for (idx, expr) in &sets {
@@ -21127,6 +21230,25 @@ pub async fn delete(
         || !relations[0].joins.is_empty()
         || !del.tables.is_empty()
     {
+        // MySQL's grammar has neither here. LIMIT was dropped, and every row
+        // the join found was deleted.
+        let mut rest = Vec::new();
+        if !del.order_by.is_empty() {
+            let order: Vec<String> = del.order_by.iter().map(ToString::to_string).collect();
+            rest.push(format!("ORDER BY {}", order.join(", ")));
+        }
+        if let Some(limit) = &del.limit {
+            rest.push(format!("LIMIT {limit}"));
+        } else if let Some(limit) = limit_override {
+            rest.push(format!("LIMIT {limit}"));
+        }
+        if !rest.is_empty() {
+            return Err(Error::Parse(format!(
+                "You have an error in your SQL syntax; check the manual that corresponds to your \
+                 MySQL server version for the right syntax to use near '{}'",
+                rest.join(" ")
+            )));
+        }
         return multi_delete(db, vindex, del, relations).await;
     }
     let name = table_of(db, &relations[0])?;
@@ -21166,8 +21288,16 @@ pub async fn delete(
         .transpose()?
         .or(limit_override);
 
-    let matches =
-        mutation_matches(db, vindex, &def, &qualifier, del.selection.as_ref(), limit).await?;
+    let matches = ordered_mutation_matches(
+        db,
+        vindex,
+        &def,
+        &qualifier,
+        del.selection.as_ref(),
+        &del.order_by,
+        limit,
+    )
+    .await?;
     let trigs = catalog::load_triggers(db, &name).await?;
     if !trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Delete])? {
         let affected = matches.len() as u64;
@@ -21348,6 +21478,18 @@ async fn cascade_parent_delete(
     let mut removed: std::collections::HashSet<Vec<u8>> = scheduled_deletes
         .map(|keys| keys.iter().cloned().collect())
         .unwrap_or_default();
+    // A row that references one of its own table does not keep it when it was
+    // deleted before it: `DELETE FROM tree ORDER BY id DESC`.
+    let own = parent
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.ref_table.eq_ignore_ascii_case(&parent.name));
+    let mut order: std::collections::HashMap<Vec<u8>, usize> = match own {
+        true => (matches.iter().enumerate())
+            .map(|(at, (key, _))| (key.clone(), at))
+            .collect(),
+        false => Default::default(),
+    };
     let mut frontier: CascadeLevel = vec![(parent.clone(), matches.to_vec())];
     for _ in 0..MAX_CASCADE_DEPTH {
         let mut next: CascadeLevel = Vec::new();
@@ -21360,10 +21502,13 @@ async fn cascade_parent_delete(
                 deletes,
                 wcounts,
                 &mut removed,
+                &order,
                 &mut next,
             )
             .await?;
         }
+        // Positions among the rows of the first level only.
+        order.clear();
         if next.is_empty() {
             return Ok(());
         }
@@ -21389,6 +21534,7 @@ async fn cascade_one_level(
     deletes: &mut Vec<Vec<u8>>,
     wcounts: &mut Vec<String>,
     removed: &mut std::collections::HashSet<Vec<u8>>,
+    order: &std::collections::HashMap<Vec<u8>, usize>,
     next: &mut CascadeLevel,
 ) -> Result<()> {
     let children = referencing_children(db, &parent.name).await?;
@@ -21404,7 +21550,7 @@ async fn cascade_one_level(
             .cloned()
             .collect::<Vec<_>>()
         {
-            for (_, prow) in matches {
+            for (at, (_, prow)) in matches.iter().enumerate() {
                 let refvals: Vec<Value> = fk
                     .ref_columns
                     .iter()
@@ -21461,7 +21607,10 @@ async fn cascade_one_level(
                         // A row that is itself being deleted cannot block the
                         // delete: that is what makes `DELETE FROM t` work on a
                         // self-referencing table.
-                        if child_rows.iter().all(|(key, _)| removed.contains(key)) {
+                        let gone = |key: &Vec<u8>| {
+                            removed.contains(key) || order.get(key).is_some_and(|child| *child < at)
+                        };
+                        if child_rows.iter().all(|(key, _)| gone(key)) {
                             continue;
                         }
                         return Err(Error::ReferencedRow(foreign_key_text(child, fk)));
@@ -31479,7 +31628,7 @@ fn sort_full_rows(
 }
 
 fn sort_mutation_matches(
-    rows: &mut [(Vec<u8>, Vec<Value>)],
+    rows: &mut [KeyedRow],
     schema: &Schema,
     order: &[(Expr, bool)],
     cancel: &std::sync::Arc<elyra_core::cancel::QueryCancel>,
@@ -31503,7 +31652,7 @@ fn sort_mutation_matches(
     sort_keyed_coll(&mut keyed, order, &collations);
     let reordered = keyed
         .iter()
-        .map(|(_, position)| rows[*position].clone())
+        .map(|(_, position)| std::mem::take(&mut rows[*position]))
         .collect::<Vec<_>>();
     for (slot, row) in rows.iter_mut().zip(reordered) {
         *slot = row;

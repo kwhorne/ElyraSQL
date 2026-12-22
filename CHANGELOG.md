@@ -8,6 +8,27 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Upgrading
 
+- `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
+  in MySQL. It ran without them.
+- `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
+  select list for it to be a position in.
+
+### Fixed
+
+- **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
+  checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
+  the first 100 rows found, most often those with the lowest primary keys.
+  Every earlier version does this. An `UPDATE` sorted its rows.
+- **`DELETE a FROM a JOIN b ... LIMIT n` deleted every row the join found.**
+- `DELETE ... WHERE <correlated subquery> LIMIT 0` deleted one row.
+- `ORDER BY` a subquery in `UPDATE` and `DELETE`; it was 1235 in an `UPDATE`.
+- Rows are deleted in the order given, which triggers see, and which lets
+  `DELETE FROM tree ORDER BY id DESC` delete a table that references itself.
+- `UPDATE ... LIMIT` stops reading at the limit, and `ORDER BY ... LIMIT` no
+  longer holds every matching row in memory.
+
+### Upgrading
+
 - **A value outside a `DECIMAL(p,s)` or `FLOAT` column's range is refused**
   with 1264 in strict mode, and clipped with a warning without it or with
   `IGNORE`, as in MySQL. Writes that stored `1234.5` in a `DECIMAL(5,2)` fail

@@ -29,6 +29,8 @@ pub mod collmig;
 mod convert;
 mod cpred;
 mod definer;
+#[cfg(test)]
+mod delete_order_tests;
 pub mod diag;
 mod dialect;
 pub mod embedix;
