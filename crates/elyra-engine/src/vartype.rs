@@ -150,7 +150,7 @@ impl VarType {
                 match width {
                     0 => Err(raise(3013, "Invalid size for column ''.")),
                     1..=64 => of(Kind::Bit(width as u8)),
-                    _ => Err(width_out_of_range(64)),
+                    _ => Err(Fail::Raise(convert::width_out_of_range(64, ""))),
                 }
             }
             "decimal" | "dec" | "numeric" | "fixed" => {
@@ -414,7 +414,12 @@ impl VarType {
         if value.is_null() {
             return Ok(Value::Null);
         }
-        let to = Target { name, strict };
+        let to = Target {
+            name,
+            row: 1,
+            strict,
+            column: false,
+        };
         let value = match (value, source) {
             (Value::Bytes(bytes), Source::Bits) if self.wants_bits_as_number() => {
                 match bits_number(&bytes) {
@@ -505,10 +510,67 @@ enum Spaces {
     Data,
 }
 
-/// The variable a value is stored in.
+/// The variable or column a value is stored in.
 struct Target<'a> {
     name: &'a str,
+    /// The row of the statement, for the conditions.
+    row: usize,
     strict: bool,
+    /// A table's column: every DECIMAL in it has the column's scale.
+    column: bool,
+}
+
+/// `value` as `column`, a DECIMAL, FLOAT or DOUBLE of a table, stores it in
+/// row `row` of a statement: rounded, clipped or refused as MySQL does it,
+/// with its conditions. `strict` as in [`VarType::store`].
+pub(crate) fn store_number(
+    value: Value,
+    column: &ColumnDef,
+    strict: bool,
+    row: usize,
+) -> Result<Value> {
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let to = Target {
+        name: &column.name,
+        row,
+        strict,
+        column: true,
+    };
+    let number = column.result_metadata.number.unwrap_or_default();
+    match column.ty {
+        ColumnType::Decimal(precision, scale) => {
+            to.decimal(&value, precision, scale, number.unsigned)
+        }
+        _ => to.float(&value, number.single, number.digits, number.unsigned),
+    }
+}
+
+/// Whether `column`, a DECIMAL, FLOAT or DOUBLE, can hold the stored number
+/// `value`: one stored before its range was enforced may be out of it.
+pub(crate) fn number_in_range(value: &Value, column: &ColumnDef) -> bool {
+    let number = column.result_metadata.number.unwrap_or_default();
+    match (value, &column.ty) {
+        (Value::Decimal(units, from), ColumnType::Decimal(precision, scale)) => {
+            convert::fit_decimal(*units, *from, *precision, *scale, number.unsigned).is_some()
+        }
+        (Value::Float(f), ColumnType::Float) => {
+            let (low, high) = float_range(number.single, number.digits, number.unsigned);
+            (low..=high).contains(f)
+        }
+        _ => true,
+    }
+}
+
+/// The least and the greatest value of a FLOAT (`single`) or DOUBLE.
+fn float_range(single: bool, digits: Option<(u8, u8)>, unsigned: bool) -> (f64, f64) {
+    let high = match digits {
+        Some((m, d)) => 10f64.powi(i32::from(m) - i32::from(d)) - 1.0 / 10f64.powi(i32::from(d)),
+        None if single => f64::from(f32::MAX),
+        None => f64::MAX,
+    };
+    (if unsigned { 0.0 } else { -high }, high)
 }
 
 impl Target<'_> {
@@ -521,15 +583,22 @@ impl Target<'_> {
         Ok(())
     }
 
-    fn out_of_range(&self) -> Result<()> {
-        self.refuse(
-            1264,
-            format!("Out of range value for column '{}' at row 1", self.name),
+    fn out_of_range_text(&self) -> String {
+        format!(
+            "Out of range value for column '{}' at row {}",
+            self.name, self.row
         )
     }
 
+    fn out_of_range(&self) -> Result<()> {
+        self.refuse(1264, self.out_of_range_text())
+    }
+
     fn truncated_text(&self) -> String {
-        format!("Data truncated for column '{}' at row 1", self.name)
+        format!(
+            "Data truncated for column '{}' at row {}",
+            self.name, self.row
+        )
     }
 
     fn truncated(&self) -> Result<()> {
@@ -545,8 +614,8 @@ impl Target<'_> {
         self.refuse(
             1366,
             format!(
-                "Incorrect {kind} value: '{value}' for column '{}' at row 1",
-                self.name
+                "Incorrect {kind} value: '{value}' for column '{}' at row {}",
+                self.name, self.row
             ),
         )
     }
@@ -647,6 +716,21 @@ impl Target<'_> {
     }
 
     fn decimal(&self, value: &Value, precision: u8, scale: u8, unsigned: bool) -> Result<Value> {
+        let exact = match value {
+            Value::Decimal(units, from) => Some((*units, *from)),
+            Value::Int(i) => Some((i128::from(*i), 0)),
+            Value::UInt(u) => Some((i128::from(*u), 0)),
+            _ => None,
+        };
+        let fitted = exact.and_then(|(units, from)| {
+            convert::fit_decimal(units, from, precision, scale, unsigned)
+        });
+        if let Some((units, rounded)) = fitted {
+            if rounded {
+                self.note_truncated();
+            }
+            return Ok(Value::Decimal(units, scale));
+        }
         let read = match self.number(value)? {
             Number::Exact(units, from) => Value::Decimal(units, from)
                 .to_wire_string()
@@ -667,7 +751,7 @@ impl Target<'_> {
                         && !text.trim_start().starts_with(['0', '.', '-', '+'])
                     {
                         true => self.incorrect("decimal", &text)?,
-                        false => self.truncated()?,
+                        false => self.note_truncated(),
                     }
                 }
                 text
@@ -677,11 +761,16 @@ impl Target<'_> {
         // A decimal has 38 digits at most here. In a wider type, a number
         // that needs them before the point has fewer behind it.
         let whole = read.point.clamp(0, 38) as u8;
-        let scale = match precision > 38 && whole <= precision - scale {
+        let scale = match precision > 38 && whole <= precision - scale && !self.column {
             true => scale.min(38 - whole),
             false => scale,
         };
         let (units, clamped) = read.to_units(precision, scale);
+        // Clipping to 38 digits is not MySQL's: the nearest value cannot be
+        // held.
+        if clamped && precision > 38 && self.column {
+            return Err(Error::OutOfRange(self.out_of_range_text()));
+        }
         let below_zero = unsigned && read.negative && !read.digits.is_empty();
         if clamped || below_zero {
             self.out_of_range()?;
@@ -708,6 +797,12 @@ impl Target<'_> {
         digits: Option<(u8, u8)>,
         unsigned: bool,
     ) -> Result<Value> {
+        let (low, high) = float_range(single, digits, unsigned);
+        if let (Value::Float(f), None) = (value, digits) {
+            if (low..=high).contains(f) {
+                return Ok(Value::Float(*f));
+            }
+        }
         let number = match self.number(value)? {
             Number::Exact(units, scale) => Value::Decimal(units, scale)
                 .to_wire_string()
@@ -729,25 +824,19 @@ impl Target<'_> {
                 }
             }
         };
-        let mut limit = if single {
-            f64::from(f32::MAX)
-        } else {
-            f64::MAX
-        };
         let mut stored = number;
-        if let Some((m, d)) = digits {
+        if let Some((_, d)) = digits {
             let unit = 10f64.powi(i32::from(d));
-            limit = 10f64.powi(i32::from(m) - i32::from(d)) - 1.0 / unit;
             let whole = number.trunc();
             let rounded = whole + ((number - whole) * unit).round_ties_even() / unit;
             if rounded.is_finite() {
                 stored = rounded;
             }
         }
-        let low = if unsigned { 0.0 } else { -limit };
-        if stored < low || stored > limit {
+        if unsigned && number < 0.0 || stored < low || stored > high {
             self.out_of_range()?;
-            stored = stored.clamp(low, limit);
+            // 0 and not -0 for an UNSIGNED.
+            stored = stored.clamp(low, high) + 0.0;
         }
         Ok(Value::Float(stored))
     }
@@ -1234,37 +1323,8 @@ fn raise(code: u16, message: &str) -> Fail {
     Fail::Raise(sp_error(code, message.into()))
 }
 
-fn width_out_of_range(max: u64) -> Fail {
-    Fail::Raise(sp_error(
-        1439,
-        format!("Display width out of range for column '' (max = {max})"),
-    ))
-}
-
-/// MySQL's errors for `(precision, scale)`.
 fn check_digits(precision: u64, scale: u64, max: u64) -> Parsed<()> {
-    if scale > 30 {
-        return Err(Fail::Raise(sp_error(
-            1425,
-            format!("Too big scale {scale} specified for column ''. Maximum is 30."),
-        )));
-    }
-    if precision > max {
-        return Err(match max {
-            255 => width_out_of_range(255),
-            _ => Fail::Raise(sp_error(
-                1426,
-                format!("Too-big precision {precision} specified for ''. Maximum is {max}."),
-            )),
-        });
-    }
-    if scale > precision {
-        return Err(raise(
-            1427,
-            "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '').",
-        ));
-    }
-    Ok(())
+    convert::check_digits(precision, scale, max, "").map_err(Fail::Raise)
 }
 
 fn too_long(length: u64, max: u64) -> Parsed<()> {
@@ -1316,7 +1376,7 @@ fn numbers(t: &mut Tokens<'_>) -> Parsed<Option<(u64, Option<u64>)>> {
 
 fn display_width(t: &mut Tokens<'_>) -> Parsed<()> {
     match length(t)? {
-        Some(width) if width > 255 => Err(width_out_of_range(255)),
+        Some(width) if width > 255 => Err(Fail::Raise(convert::width_out_of_range(255, ""))),
         _ => Ok(()),
     }
 }

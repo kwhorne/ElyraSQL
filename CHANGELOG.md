@@ -8,6 +8,26 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Upgrading
 
+- **A value outside a `DECIMAL(p,s)` or `FLOAT` column's range is refused**
+  with 1264 in strict mode, and clipped with a warning without it or with
+  `IGNORE`, as in MySQL. Writes that stored `1234.5` in a `DECIMAL(5,2)` fail
+  now: give the column a type that holds its values. A generated column whose
+  value does not fit fails the write as well.
+- **Values already stored out of range stay as they are** and can be read,
+  also after an UPDATE of other columns. **Restoring a `mysqldump` clips them,
+  with no more than a warning**, because the dump turns strict mode off. Look
+  for them before you rely on a dump: `SELECT * FROM t WHERE ABS(a) >= 1000`
+  for a `DECIMAL(5,2)`. `ALTER TABLE t MODIFY a DECIMAL(10,2)` makes room.
+- A column whose stored `DEFAULT` is out of range keeps it, but an INSERT that
+  uses it is refused, and so is a dump that declares it (1067).
+- A new `FLOAT` column is declared `float`, not `double`, and refuses values
+  over 3.4e38. Existing ones stay `double`. `information_schema` gives a
+  `DOUBLE` the precision 22, as MySQL does, not 53.
+- After a downgrade, tables with `DECIMAL`, `FLOAT` or `DOUBLE` `UNSIGNED`, or
+  with `ZEROFILL`, can be read and written, but an older version does not
+  check their range, sends no zeros, and cannot read back its own `SHOW CREATE
+  TABLE` of them. A function or procedure that uses such a type cannot be run
+  there.
 - `ELYRASQL_QUERY_TIMEOUT_MS`, where it is set, now also stops work it did not
   reach: correlated subqueries, recursive CTEs, projections, lock waits, and
   the reads of `INSERT ... SELECT`, `UPDATE`, `DELETE`, `ALTER TABLE` and
@@ -23,6 +43,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `ADMIN`. It works on replicas and Raft followers too. A write that has been
   handed over to be committed is not interrupted. See
   [KILL](docs/mysql-compatibility.md#kill).
+- **`UNSIGNED` and `ZEROFILL` for `DECIMAL`, `NUMERIC`, `FLOAT`, `DOUBLE` and
+  `REAL`**, `FLOAT(m,d)` and `DOUBLE(m,d)`, and `ZEROFILL` for the integer
+  types, in tables and in stored programs. They were syntax errors. `SHOW`,
+  `information_schema` and `mysqldump` keep the declaration, and a `ZEROFILL`
+  column is sent with its zeros (`0004.50`).
 
 ### Fixed
 
@@ -30,6 +55,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
   multiple of 8192: `BEGIN; SELECT COUNT(*) FROM t` over 8192 rows was 0, and
   `SUM`, `MIN`, `MAX` and `GROUP BY` lacked the last batches too. Outside a
   transaction they were right.
+- **A number outside its column's range was stored as it was**: `1234.5` in a
+  `DECIMAL(5,2)`, or `1000.00` for `999.995`. INSERT, UPDATE, REPLACE, ON
+  DUPLICATE KEY UPDATE, LOAD DATA, ALTER TABLE, triggers, generated columns
+  and defaults (1067) now do what MySQL does, and a number rounded to its
+  column is note 1265.
+- **`ALTER TABLE ... ADD` of a generated column gives the rows there are its
+  value.** They had NULL in it until they were next updated.
 - **A write that a Raft leader could not confirm says so** (`commit not
   confirmed`) however the leadership ended. When the leader lost contact with
   its quorum the client was told `lost quorum contact (lease expired)`, and in

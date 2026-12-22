@@ -64,6 +64,7 @@ mod matview_privilege_tests;
 #[cfg(test)]
 mod mysql_syntax_tests;
 mod nestjoin;
+mod numtype;
 #[cfg(test)]
 mod only_full_group_by_tests;
 mod opprec;
@@ -3166,6 +3167,10 @@ impl Engine {
             subst_sql = Cow::Owned(stripped);
         }
         if let Some(rewritten) = rewrite_text_lengths(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
+        }
+        // `DECIMAL(5,2) UNSIGNED`, `FLOAT(7,3)`, `INT ZEROFILL`: see `numtype`.
+        if let Some(rewritten) = numtype::rewrite(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
         // CHANGE/MODIFY parse column options manually in sqlparser 0.53 and
@@ -9260,6 +9265,9 @@ pub fn fuzz_preprocess_parse(sql: &str) {
     if let Some(x) = rewrite_text_lengths(&s) {
         s = x;
     }
+    if let Some(x) = numtype::rewrite(&s) {
+        s = x;
+    }
     let _ = parse_update_modifiers(&s);
     if let Some(x) = parse_dml_limit(&s) {
         s = x.base_sql;
@@ -14030,6 +14038,8 @@ mod insert_column_count_tests;
 mod join_comparison_tests;
 #[cfg(test)]
 mod name_alias_tests;
+#[cfg(test)]
+mod number_type_tests;
 #[cfg(test)]
 mod quantified_tests;
 #[cfg(test)]

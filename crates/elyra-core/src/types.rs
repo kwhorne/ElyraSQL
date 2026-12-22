@@ -175,6 +175,10 @@ pub struct ResultColumnMetadata {
     /// or `LONG` and sends it that wide over the binary protocol. `None` for
     /// a BIGINT and for an expression.
     pub declared_int: Option<DeclaredInt>,
+    /// What a numeric column is declared with beyond its storage type:
+    /// `UNSIGNED`, `ZEROFILL`, the `(M,D)` of a FLOAT or DOUBLE. `None` for a
+    /// column without any, and for an expression.
+    pub number: Option<DeclaredNumber>,
     /// An ENUM or SET column's members. Its value is stored as text, but
     /// MySQL computes with and compares against a number by its index (an
     /// ENUM's 1-based position, a SET's bits): `WHERE e = 1`, `e + 0`.
@@ -274,6 +278,31 @@ pub enum IntKind {
 pub struct DeclaredInt {
     pub kind: IntKind,
     pub width: u8,
+}
+
+/// See [`ResultColumnMetadata::number`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredNumber {
+    /// An UNSIGNED DECIMAL, FLOAT or DOUBLE: a negative number is out of its
+    /// range. An integer's sign is its storage type's.
+    pub unsigned: bool,
+    /// ZEROFILL: the characters a value is padded to with zeros when it is
+    /// sent as text (`0004.50`).
+    pub fill: Option<u8>,
+    /// A FLOAT, which holds numbers up to about 3.4e38. Its values have the
+    /// precision of a DOUBLE.
+    pub single: bool,
+    /// The `(M,D)` of a FLOAT or DOUBLE: `D` decimals are stored and sent,
+    /// of `M` digits.
+    pub digits: Option<(u8, u8)>,
+}
+
+impl DeclaredNumber {
+    /// What `MIN` or `MAX` of a column, or a window function over it, keeps:
+    /// all but the zeros it is sent with, as in MySQL.
+    pub fn of_value(self) -> DeclaredNumber {
+        DeclaredNumber { fill: None, ..self }
+    }
 }
 
 impl ColumnDef {
@@ -410,6 +439,7 @@ mod schema_metadata_tests {
                     zerofill: false,
                     hybrid: false,
                     declared_int: None,
+                    number: None,
                     members: None,
                     interval_text: None,
                 };

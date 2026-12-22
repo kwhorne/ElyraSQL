@@ -253,6 +253,8 @@ async fn what_is_no_literal_is_refused() {
         ("SELECT b'102'", 1064),
         ("SELECT x'abc'", 1064),
         ("SELECT 1 UNION SELECT x'abc'", 1064),
+        ("SELECT 1 + x'abc'", 1064),
+        ("UPDATE q SET i = x'3E8'", 1064),
         // Words, as any other.
         ("SELECT 0b2", 1054),
         ("SELECT 0B11", 1054),

@@ -174,7 +174,7 @@ fn numeric(c: &ViewColumn) -> Option<Num> {
             Some(Num::Int {
                 digits: d.numeric_precision.unwrap_or(10),
                 literal: false,
-                unsigned: d.column_type.ends_with("unsigned"),
+                unsigned: d.column_type.contains(" unsigned"),
             })
         }
         "decimal" => Some(Num::Decimal {
@@ -537,7 +537,7 @@ pub(crate) fn numeric_result_type(
     let declaration = typed(expr, &column_of)?.declaration;
     Some(match declaration.data_type.as_str() {
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" => {
-            if declaration.column_type.ends_with("unsigned") {
+            if declaration.column_type.contains(" unsigned") {
                 ColumnType::UInt
             } else {
                 ColumnType::Int

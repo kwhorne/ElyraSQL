@@ -600,6 +600,13 @@ fn column_flags(column: &elyra_core::ColumnDef) -> ColumnFlags {
     if matches!(column.ty, elyra_core::ColumnType::UInt) {
         flags |= ColumnFlags::UNSIGNED_FLAG;
     }
+    if let Some(number) = column.result_metadata.number {
+        flags.set(
+            ColumnFlags::UNSIGNED_FLAG,
+            number.unsigned || flags.contains(ColumnFlags::UNSIGNED_FLAG),
+        );
+        flags.set(ColumnFlags::ZEROFILL_FLAG, number.fill.is_some());
+    }
     // A YEAR column is UNSIGNED ZEROFILL, as MySQL describes it; a YEAR
     // expression UNSIGNED BINARY.
     if column.result_metadata.zerofill {
@@ -662,6 +669,11 @@ fn declared_int(column: &elyra_core::ColumnDef) -> Option<elyra_core::DeclaredIn
     })
 }
 
+/// The `(M,D)` a FLOAT or DOUBLE column is declared with.
+fn float_digits(column: &elyra_core::ColumnDef) -> Option<(u8, u8)> {
+    column.result_metadata.number.and_then(|n| n.digits)
+}
+
 fn declared_int_type(declared: elyra_core::DeclaredInt) -> ColumnType {
     match declared.kind {
         elyra_core::IntKind::Tiny => ColumnType::MYSQL_TYPE_TINY,
@@ -682,7 +694,9 @@ fn column_length(column: &elyra_core::ColumnDef) -> u32 {
     match &column.ty {
         elyra_core::ColumnType::Bool => 1,
         elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt => 20,
-        elyra_core::ColumnType::Float => 22,
+        elyra_core::ColumnType::Float => {
+            float_digits(column).map_or(22, |(digits, _)| u32::from(digits))
+        }
         // `CHAR`/`VARCHAR`/`TEXT` all land on `Text`, and `BINARY`/`VARBINARY`/
         // `BLOB` on `Bytes`; the declared width tells them apart. Without one
         // -- an unbounded type, or a table written before declared types were
@@ -698,7 +712,8 @@ fn column_length(column: &elyra_core::ColumnDef) -> u32 {
         // `DATETIME(3)` is 23 wide: 19 and a point and three digits.
         elyra_core::ColumnType::DateTime => 19 + fraction_width(column),
         elyra_core::ColumnType::Decimal(precision, scale) => {
-            u32::from(*precision) + 1 + u32::from(*scale > 0)
+            let sign = column.result_metadata.number.is_none_or(|n| !n.unsigned);
+            u32::from(*precision) + u32::from(sign) + u32::from(*scale > 0)
         }
         elyra_core::ColumnType::Time => 10 + fraction_width(column),
         elyra_core::ColumnType::Json => u32::MAX,
@@ -726,7 +741,10 @@ fn column_decimals(column: &elyra_core::ColumnDef) -> u8 {
         return 31;
     }
     match &column.ty {
-        elyra_core::ColumnType::Float => 31,
+        elyra_core::ColumnType::Float => match float_digits(column) {
+            Some((_, decimals)) => decimals,
+            None => 31,
+        },
         elyra_core::ColumnType::Decimal(_, scale) => *scale,
         // A `DATETIME(3)` / `TIME(2)` reports its fractional digits, as MySQL
         // does; clients size and format the value by it.
@@ -1772,6 +1790,44 @@ impl ToMysqlValue for WireYear {
     }
 }
 
+/// An integer or DOUBLE of a column with ZEROFILL or a number of decimals: its
+/// text as MySQL sends it, `00010.50`, and the value the binary protocol has.
+struct WireNumber<T> {
+    text: String,
+    value: T,
+}
+
+impl<T: ToMysqlValue> ToMysqlValue for WireNumber<T> {
+    fn to_mysql_text<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        self.text.to_mysql_text(writer)
+    }
+
+    fn to_mysql_bin<W: Write>(&self, writer: &mut W, column: &Column) -> io::Result<()> {
+        self.value.to_mysql_bin(writer, column)
+    }
+}
+
+/// The text of `v` in a column that has a fixed one (see [`WireNumber`]).
+fn fixed_number_text(v: &elyra_core::Value, column: &elyra_core::ColumnDef) -> Option<String> {
+    let number = column.result_metadata.number?;
+    if number.fill.is_none() && number.digits.is_none() {
+        return None;
+    }
+    let text = match (v, number.digits) {
+        (elyra_core::Value::Float(f), Some((_, decimals))) => {
+            format!("{f:.0$}", usize::from(decimals))
+        }
+        _ => v.to_wire_string()?,
+    };
+    let width = usize::from(number.fill.unwrap_or(0));
+    // A negative number has no zeros in front of it: a column with ZEROFILL
+    // holds none.
+    Some(match text.len() < width && !text.starts_with('-') {
+        true => format!("{text:0>width$}"),
+        false => text,
+    })
+}
+
 /// A temporal result value encoded according to its MySQL binary wire type.
 /// Text result sets retain the engine's existing canonical string rendering.
 #[derive(Debug, Clone, Copy)]
@@ -1940,10 +1996,28 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
         return match ty {
             elyra_core::ColumnType::UInt => usize::try_from(value)
                 .map_err(|_| incompatible_wire_value(v, ty))
-                .and_then(|n| rw.write_col(n)),
+                .and_then(|value| match fixed_number_text(v, column) {
+                    Some(text) => rw.write_col(WireNumber { text, value }),
+                    None => rw.write_col(value),
+                }),
             _ => isize::try_from(value)
                 .map_err(|_| incompatible_wire_value(v, ty))
                 .and_then(|n| rw.write_col(n)),
+        };
+    }
+
+    if let Some(text) = fixed_number_text(v, column) {
+        return match v {
+            Value::UInt(value) => rw.write_col(WireNumber {
+                text,
+                value: *value,
+            }),
+            // Text over the binary protocol too, with its zeros.
+            Value::Decimal(..) => rw.write_col(text),
+            _ => rw.write_col(WireNumber {
+                text,
+                value: numeric_wire_value(v, ty)?,
+            }),
         };
     }
 
