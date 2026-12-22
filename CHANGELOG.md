@@ -6,6 +6,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.41] - 2026-12-22
+
+Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,
+and so was the `LIMIT` of a `DELETE` over several tables. Every earlier version
+is affected. Upgrade before running such statements.
+
 ### Upgrading
 
 - `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
