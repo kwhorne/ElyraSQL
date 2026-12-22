@@ -102,6 +102,53 @@ Since 1.13.38, measured against MySQL 8.4.3:
 - **A `SET` of a system variable in a body** sets the session's, which keeps
   it after the `CALL`, `sql_mode` excepted (it comes back).
 
+## Types of local variables and parameters
+
+Since the next release, measured against MySQL 8.4.3: a local variable or
+parameter of a procedure or trigger has its declared type, and what is
+assigned to it is converted as MySQL converts it. Before, only dates and times
+were converted, and a `CHAR(3)` kept any text.
+
+- **Everywhere a value is assigned**: `DECLARE ... DEFAULT`, `SET`, `SELECT ...
+  INTO`, `FETCH ... INTO`, `GET DIAGNOSTICS`, arguments of a `CALL` and what an
+  `OUT` or `INOUT` parameter gives back to a local variable.
+- **All types**: integers with their range and `UNSIGNED`, `DECIMAL(p,s)`
+  rounded, `DOUBLE`, `CHAR`, `VARCHAR`, `TEXT` and the binary types with their
+  length, `ENUM` and `SET`, `YEAR`, `BIT`, `JSON`, dates and times with their
+  fractional digits.
+- **Strict mode decides**: a value that does not fit is an error (1264, 1265,
+  1292, 1366, 1406, 3140, 3156), which a handler can take, and the variable is
+  NULL after it. Without strict mode it is cut or clipped with a warning.
+  Digits a `DECIMAL` drops, and spaces a `VARCHAR` does, are a note in both.
+  Assignments in a body follow the `sql_mode` the routine was made with; the
+  arguments of a `CALL` follow the caller's and are converted before the body
+  runs, so the routine's own handlers do not take their errors.
+- **The error of a `DEFAULT`** is offered to the handlers of the outer blocks
+  only, and to none when the block itself has a handler for it.
+- **`GET DIAGNOSTICS`** into a variable that is too short cuts the text without
+  a warning.
+- **Checked at `CREATE`**: a type that is none is 1064, and lengths, precisions
+  and members MySQL refuses have its errors (1074, 1115, 1291, 1425, 1426, 1427,
+  1439, ...). A routine an earlier version stored is not checked again: a
+  variable whose type is none keeps its values as they are.
+
+Not as in MySQL:
+
+- `FLOAT` has the precision of a `DOUBLE`, a `DECIMAL` at most 38 digits
+  (as in columns), `ZEROFILL` does not pad, and `latin1` and `ascii` variables
+  hold utf8mb4.
+- A `BIT` variable is sent as an integer. An `ENUM` or `SET` variable in
+  arithmetic, or compared with a number, is its text (`v + 0`, `v = 2`); one
+  assigned to a numeric variable is its number, as in MySQL. A `BINARY`
+  variable cannot be used in arithmetic.
+- `v - 2` on an `UNSIGNED` variable is negative where MySQL gives 1690.
+- A spatial variable takes any value (MySQL: 1416), and `VECTOR` is a type.
+- `FETCH` or `SELECT ... INTO` of a `CHAR` column, or `FETCH` of an expression
+  over `TEXT` or `JSON`, into a shorter `VARCHAR` is 1265 where MySQL has 1406.
+- 3156 names the variable where MySQL names the function (`from column
+  json_array`), and `SHOW WARNINGS` after a `CALL` has no warnings about
+  arguments once the body has run a statement.
+
 ## Warnings
 
 Since 1.13.34 each session has MySQL's diagnostics area, measured against
@@ -984,9 +1031,10 @@ gaps:
   `Undeclared variable: n`. `EXECUTE` refuses a `LIMIT ?` value that is a
   string, a decimal or a float (1210) or negative (1690); NULL is 0. In a
   routine a NULL variable is 0 and a negative one is read as unsigned
-  (`LIMIT n` with `n = -1` is every row), as in MySQL. Not yet: MySQL's
-  `The variable "n" has a non-integer based type` (1064) for a routine's
-  non-integer variable in a `LIMIT`. A `LIMIT ?` value of the binary
+  (`LIMIT n` with `n = -1` is every row), as in MySQL. Since the
+  next release, a variable or parameter of a type that is no integer is 1064
+  at `CREATE` (`The variable "n" has a non-integer based type near ...`); a
+  routine an earlier version stored with one still runs. A `LIMIT ?` value of the binary
   protocol's `COM_STMT_EXECUTE` is taken as MySQL takes it there: a
   negative integer is 1690 and a float 1210, NULL is 0, a string is read by
   its leading integer (`'2abc'` is 2, `'abc'` 0, `'-1'` every row). The

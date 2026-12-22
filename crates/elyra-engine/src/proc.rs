@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::diag::{Condition, Level};
 use crate::signal::{GetDiagnostics, Signal, Stacked};
+use crate::vartype::VarType;
 use crate::{spanned_tokens, SpanTok};
 
 /// Parameter passing mode.
@@ -190,8 +191,9 @@ pub struct ProcCtx {
     /// last: put back at a block's end, and while a handler of an outer
     /// block runs, so that its action sees the variables of its own scope.
     pub shadowed: Vec<Shadowed>,
-    /// The variables and parameters declared as a date or time, by name: a
-    /// value set to one is converted to its type (see [`temporal_type`]).
+    /// The declared types of the variables and parameters, by name: a value
+    /// set to one is converted to its type (see [`VarType::store`]). One
+    /// without a type here keeps its values as they are.
     pub var_types: HashMap<String, VarType>,
     /// What each active handler of the procedure was activated with,
     /// innermost last.
@@ -206,49 +208,8 @@ pub struct Shadowed {
     pub name: String,
     /// The value of the variable it hides, or `None` when it hides none.
     pub hidden: Option<elyra_core::Value>,
-    /// The declared date or time type of the variable it hides, if any.
+    /// The declared type of the variable it hides, if known.
     pub hidden_type: Option<VarType>,
-}
-
-/// A date or time type a variable or parameter is declared with: its column
-/// type and fractional-second digits.
-pub type VarType = (elyra_core::ColumnType, u8);
-
-/// The type `declared` -- the text after a variable's or parameter's name,
-/// `DATE`, `DATETIME(3) DEFAULT ...` -- when it is a date or time. MySQL
-/// keeps such a variable's value a date or time, as a column of the type
-/// keeps it: `d + 0` is `20240131`, and an interval over it a DATE.
-pub fn temporal_type(declared: &str) -> Option<VarType> {
-    let declared = declared.trim_start();
-    let word: String = declared
-        .chars()
-        .take_while(|c| c.is_ascii_alphabetic())
-        .collect::<String>()
-        .to_ascii_lowercase();
-    let after = &declared[word.len()..];
-    // Followed by nothing a type name goes on with: `DATE_X` is no DATE.
-    if after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
-        return None;
-    }
-    let rest = after.trim_start();
-    let digits = || -> Option<u8> {
-        let Some(inner) = rest.strip_prefix('(') else {
-            return Some(0);
-        };
-        inner
-            .split(')')
-            .next()?
-            .trim()
-            .parse::<u8>()
-            .ok()
-            .filter(|d| *d <= 6)
-    };
-    Some(match word.as_str() {
-        "date" => (elyra_core::ColumnType::Date, 0),
-        "datetime" | "timestamp" => (elyra_core::ColumnType::DateTime, digits()?),
-        "time" => (elyra_core::ColumnType::Time, digits()?),
-        _ => return None,
-    })
 }
 
 /// What a `SET` assigns.
@@ -273,7 +234,8 @@ pub enum ProcStmt {
     Declare {
         name: String,
         default: Option<String>,
-        /// Its type when it is a date or time (see [`temporal_type`]).
+        /// Its type; `None` for one whose values are kept as they are (see
+        /// [`VarType::parse`]).
         ty: Option<VarType>,
     },
     Set {
@@ -753,6 +715,10 @@ struct Parser<'a> {
     /// Read as MySQL's grammar has it; otherwise as earlier versions read a
     /// body (see [`parse`]).
     strict: bool,
+    /// The variables in scope, innermost block last, and whether each is of
+    /// an integer type, when the types of a routine being created are
+    /// checked. A stored one is read without: earlier versions took any type.
+    types: Option<Vec<HashMap<String, bool>>>,
     depth: usize,
 }
 
@@ -815,6 +781,17 @@ impl Parser<'_> {
     /// The declarations and statements of a block up to its `END`, which is
     /// left -- or, `whole`, up to the end of the text.
     fn block_body(&mut self, whole: bool) -> Parsed<Vec<ProcStmt>> {
+        if let Some(scopes) = &mut self.types {
+            scopes.push(HashMap::new());
+        }
+        let body = self.block_statements(whole);
+        if let Some(scopes) = &mut self.types {
+            scopes.pop();
+        }
+        body
+    }
+
+    fn block_statements(&mut self, whole: bool) -> Parsed<Vec<ProcStmt>> {
         let mut out = Vec::new();
         let mut declarations = true;
         loop {
@@ -1159,7 +1136,42 @@ impl Parser<'_> {
         } else if self.t.pos == first {
             return self.here();
         }
+        self.check_limits(start..self.t.end())?;
         Ok(self.slice(start..self.t.end()))
+    }
+
+    /// A variable that is a `LIMIT` operand in the text in `range` has to be
+    /// of an integer type, as in MySQL.
+    fn check_limits(&self, range: std::ops::Range<usize>) -> Parsed<()> {
+        let Some(scopes) = &self.types else {
+            return Ok(());
+        };
+        let text = &self.t.sql[range.clone()];
+        // The offsets are those of the text with such a comment opened.
+        if text.contains("/*!") {
+            return Ok(());
+        }
+        for at in crate::sqllex::limit_operand_names(text) {
+            let end = text[at..]
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$'))
+                .map_or(text.len(), |length| at + length);
+            let name = &text[at..end];
+            let integer = scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.get(&name.to_ascii_lowercase()));
+            if integer == Some(&false) {
+                return Err(Fail::Raise(Error::Raised(
+                    1064,
+                    crate::sqllex::error_at(
+                        self.t.sql,
+                        range.start + at,
+                        &format!("The variable \"{name}\" has a non-integer based type"),
+                    ),
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Refuse what is certain not to be a statement of MySQL's in the tokens
@@ -1426,17 +1438,25 @@ impl Parser<'_> {
         if self.t.kind(0) != Some(SpanTok::Word) && self.strict {
             return self.here();
         }
-        let start = self.t.at();
-        let mut parens = 0usize;
-        while !self.t.at_statement_end() && !(parens == 0 && self.t.is_word("default")) {
-            if self.t.is_punct(b'(') {
-                parens += 1;
-            } else if self.t.is_punct(b')') {
-                parens = parens.saturating_sub(1);
+        let ty = if self.types.is_some() {
+            let ty = VarType::parse(&mut self.t)?;
+            if !self.t.at_statement_end() && !self.t.is_word("default") {
+                return self.here();
             }
-            self.t.advance(1);
-        }
-        let ty = temporal_type(&self.slice(start..self.t.end().max(start)));
+            ty
+        } else {
+            let ty = VarType::parse(&mut self.t.clone()).ok().flatten();
+            let mut parens = 0usize;
+            while !self.t.at_statement_end() && !(parens == 0 && self.t.is_word("default")) {
+                if self.t.is_punct(b'(') {
+                    parens += 1;
+                } else if self.t.is_punct(b')') {
+                    parens = parens.saturating_sub(1);
+                }
+                self.t.advance(1);
+            }
+            ty
+        };
         let default = if self.t.take_word("default") {
             let first = self.t.pos;
             let start = self.t.at();
@@ -1452,6 +1472,10 @@ impl Parser<'_> {
             None
         };
         for name in names {
+            if let Some(scope) = self.types.as_mut().and_then(|scopes| scopes.last_mut()) {
+                let integer = ty.as_ref().is_some_and(VarType::is_integer);
+                scope.insert(name.to_ascii_lowercase(), integer);
+            }
             out.push(ProcStmt::Declare {
                 name,
                 default: default.clone(),
@@ -1574,6 +1598,7 @@ pub fn parse(body: &str) -> Result<Vec<ProcStmt>> {
     let parser = |strict| Parser {
         t: Tokens::new(body),
         strict,
+        types: None,
         depth: 0,
     };
     parser(true).block_body(true).or_else(|_| {
@@ -1595,17 +1620,115 @@ pub(crate) struct Body {
     pub(crate) end: usize,
 }
 
-/// Parse the body that starts at byte `start` of `sql`: one statement, a
-/// block or any other, as MySQL's grammar has it.
-pub(crate) fn parse_body(sql: &str, start: usize) -> std::result::Result<Body, Fail> {
-    body_of(Tokens::at_byte(sql, start))
+/// Parse the body that starts at byte `start` of `sql`, the statement that
+/// creates a routine with `params`: one statement, a block or any other, as
+/// MySQL's grammar has it.
+pub(crate) fn parse_body(
+    sql: &str,
+    start: usize,
+    params: &[Parameter],
+) -> std::result::Result<Body, Fail> {
+    let params = params
+        .iter()
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.ty.as_ref().is_some_and(VarType::is_integer),
+            )
+        })
+        .collect();
+    body_of(Tokens::at_byte(sql, start), Some(vec![params]))
 }
 
-fn body_of(t: Tokens<'_>) -> std::result::Result<Body, Fail> {
+/// Parse a stored body whose block's `BEGIN` and `END` are stored too, as
+/// [`parse_body`] does but for the types: an earlier version took any.
+pub(crate) fn parse_stored_body(sql: &str) -> std::result::Result<Body, Fail> {
+    body_of(Tokens::new(sql), None)
+}
+
+/// A routine's parameter.
+#[derive(Debug, Clone)]
+pub(crate) struct Parameter {
+    /// Lowercased.
+    pub(crate) name: String,
+    pub(crate) mode: ParamMode,
+    pub(crate) ty: Option<VarType>,
+}
+
+impl Parameter {
+    /// The parameters of a routine being created: `(`, which is next, up to
+    /// and with its `)`.
+    pub(crate) fn parse_all(t: &mut Tokens<'_>) -> std::result::Result<Vec<Parameter>, Fail> {
+        let mut params = Vec::new();
+        t.expect_punct(b'(')?;
+        if t.take_punct(b')') {
+            return Ok(params);
+        }
+        loop {
+            let (name, mode) = Parameter::name(t).ok_or_else(|| Fail::At(t.at()))?;
+            // One without a type is what SHOW CREATE PROCEDURE has for a
+            // routine of a version that did not keep them: a dump of it loads.
+            let ty = match t.is_punct(b',') || t.is_punct(b')') {
+                true => None,
+                false => VarType::parse(t)?,
+            };
+            params.push(Parameter { name, mode, ty });
+            if !t.take_punct(b',') {
+                break;
+            }
+        }
+        t.expect_punct(b')')?;
+        Ok(params)
+    }
+
+    /// `[IN|OUT|INOUT] name`
+    fn name(t: &mut Tokens<'_>) -> Option<(String, ParamMode)> {
+        let named = matches!(t.kind(1), Some(SpanTok::Word | SpanTok::Quoted));
+        let mode = match t.word(0).filter(|_| named) {
+            Some(w) if w.eq_ignore_ascii_case("in") => Some(ParamMode::In),
+            Some(w) if w.eq_ignore_ascii_case("out") => Some(ParamMode::Out),
+            Some(w) if w.eq_ignore_ascii_case("inout") => Some(ParamMode::Inout),
+            _ => None,
+        };
+        if mode.is_some() {
+            t.advance(1);
+        }
+        let name = t.name()?.to_ascii_lowercase();
+        Some((name, mode.unwrap_or(ParamMode::In)))
+    }
+
+    /// The parameters in the list that starts `definition` (at its first
+    /// `(`), of a routine any version stored: a type that is none is `None`.
+    pub(crate) fn stored(definition: &str) -> Vec<Parameter> {
+        let Some(open) = definition.find('(') else {
+            return Vec::new();
+        };
+        let Some(close) = crate::sqllex::matching_paren_end(definition, open) else {
+            return Vec::new();
+        };
+        // The commas between parameters only: a type such as
+        // `DECIMAL(10,2)` has its own.
+        crate::sqllex::split_top_level(&definition[open + 1..close - 1], ',')
+            .iter()
+            .filter_map(|p| {
+                let mut t = Tokens::new(p);
+                let (name, mode) = Parameter::name(&mut t)?;
+                let ty = VarType::parse(&mut t).ok().flatten();
+                Some(Parameter { name, mode, ty })
+            })
+            .collect()
+    }
+}
+
+fn body_of(
+    t: Tokens<'_>,
+    types: Option<Vec<HashMap<String, bool>>>,
+) -> std::result::Result<Body, Fail> {
     let first = t.at();
     let mut parser = Parser {
         t,
         strict: true,
+        types,
         depth: 0,
     };
     if parser.t.eof() {
@@ -1766,7 +1889,7 @@ impl<'a> RoutineEnds<'a> {
         } else {
             trigger_header(&mut t).ok()?;
         }
-        body_of(t).ok().map(|body| body.end)
+        body_of(t, None).ok().map(|body| body.end)
     }
 }
 

@@ -580,6 +580,14 @@ fn unescape_literal(body: &[u8], quote: u8) -> Vec<u8> {
     out
 }
 
+/// The text of the string literal `token`, its quotes and escapes read.
+pub(crate) fn string_literal_text(token: &str) -> String {
+    let quote = token.bytes().next().unwrap_or(b'\'');
+    let body = token.get(1..).unwrap_or_default();
+    let body = body.strip_suffix(char::from(quote)).unwrap_or(body);
+    String::from_utf8_lossy(&unescape_literal(body.as_bytes(), quote)).into_owned()
+}
+
 /// Split `sql` on every top-level code occurrence of `sep`, which must be ASCII.
 ///
 /// Joining the parts back with `sep` reproduces the input exactly, so a caller
@@ -711,6 +719,17 @@ pub fn second_statement_error(query: &str) -> String {
 /// MySQL's 1064 for the statement `query`, whose text from byte `at` on it
 /// cannot read (see [`second_statement_error`] for what the text shows).
 pub fn syntax_error_at(query: &str, at: usize) -> String {
+    error_at(
+        query,
+        at,
+        "You have an error in your SQL syntax; check the manual that corresponds to your \
+         MySQL server version for the right syntax to use",
+    )
+}
+
+/// The error `what` at byte `at` of the statement `query`, with the text
+/// from there on, as MySQL's 1064 shows it.
+pub(crate) fn error_at(query: &str, at: usize, what: &str) -> String {
     let blank = query.len() - query.trim_start().len();
     let query = query
         .trim_start()
@@ -721,10 +740,7 @@ pub fn syntax_error_at(query: &str, at: usize) -> String {
     }
     let near: String = query[at..].chars().take(80).collect();
     let line = 1 + query[..at].matches('\n').count();
-    format!(
-        "You have an error in your SQL syntax; check the manual that corresponds to your \
-         MySQL server version for the right syntax to use near '{near}' at line {line}"
-    )
+    format!("{what} near '{near}' at line {line}")
 }
 
 /// Whether `part` holds a statement: code that is not white space, or a

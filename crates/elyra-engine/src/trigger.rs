@@ -43,7 +43,7 @@ pub(crate) fn of(triggers: &[TriggerDef], before: bool, event: TrigEvent) -> Res
 
 impl RowTrigger {
     fn new(t: &TriggerDef) -> Result<RowTrigger> {
-        let body = match proc::parse_body(&t.body, 0) {
+        let body = match proc::parse_stored_body(&t.body) {
             Ok(body) => match body.label {
                 None => Ok(body.statements),
                 label => Ok(vec![ProcStmt::Block {
@@ -281,7 +281,7 @@ fn check_body(sql: &str, t: &TriggerDef) -> Result<Vec<(&'static str, String)>> 
             "FOLLOWS and PRECEDES in CREATE TRIGGER".into(),
         ));
     }
-    let body = proc::parse_body(sql, start).map_err(failed)?;
+    let body = proc::parse_body(sql, start, &[]).map_err(failed)?;
     let mut columns = Vec::new();
     while tokens.kind(0).is_some() {
         let row = if tokens.is_word("new") { "NEW" } else { "OLD" };
