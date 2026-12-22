@@ -462,7 +462,10 @@ fn check_int_default_expr(column: &str, bits: u8, unsigned: bool, expr: &Expr) -
                 expr,
             } => literal(expr).map(|v| -v),
             Expr::Value(sqlparser::ast::Value::Number(n, _)) => n.parse().ok(),
-            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => s.trim().parse().ok(),
+            // Text that is no number is out of any range.
+            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
+                Some(s.trim().parse().unwrap_or(f64::INFINITY))
+            }
             _ => None,
         }
     }
@@ -5089,6 +5092,40 @@ async fn create_table_as(
     ct: &CreateTable,
     q: &SqlQuery,
 ) -> Result<QueryResult> {
+    // Before the query runs, and nothing of a declaration is dropped.
+    let dropped = !ct.constraints.is_empty()
+        || ct.columns.iter().flat_map(|c| &c.options).any(|option| {
+            matches!(
+                option.option,
+                ColumnOption::Unique { .. }
+                    | ColumnOption::Check(_)
+                    | ColumnOption::ForeignKey { .. }
+                    | ColumnOption::Generated { .. }
+                    | ColumnOption::DialectSpecific(_)
+            )
+        });
+    if dropped {
+        return Err(Error::Unsupported(
+            "a key, a constraint, AUTO_INCREMENT or a generated column in CREATE TABLE ... \
+             SELECT; add it with ALTER TABLE"
+                .into(),
+        ));
+    }
+    let mut col_meta = Vec::new();
+    let mut extras = catalog::TableExtras::default();
+    let mut required = Vec::new();
+    for column in &ct.columns {
+        let name = &column.name.value;
+        let options: Vec<ColumnOption> = column.options.iter().map(|o| o.option.clone()).collect();
+        crate::convert::check_number_column(name, &column.data_type)?;
+        check_int_default(name, &column.data_type, &options)?;
+        check_number_defaults(name, &column.data_type, &options, db.strict_sql_mode())?;
+        check_temporal_default(name, &column.data_type, &options, db.strict_sql_mode())?;
+        let (nullable, meta) = options_to_meta(&options);
+        required.push(!nullable);
+        col_meta.push(meta);
+        extras.set_column(name, column_extras(name, &column.data_type, &options)?);
+    }
     // The new columns are named as MySQL names the query's: a string literal
     // by its value.
     let mut q = q.clone();
@@ -5154,7 +5191,7 @@ async fn create_table_as(
                         .unwrap_or_default(),
                 ),
                 ty,
-                nullable: true,
+                nullable: !required[v.len()],
                 qualifier: Vec::new(),
                 result_metadata: Default::default(),
             });
@@ -5173,11 +5210,11 @@ async fn create_table_as(
         schema: Schema::new(columns),
         pk_cols: Vec::new(),
         indexes: Vec::new(),
-        col_meta: Vec::new(),
+        col_meta,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         storage_generation: 0,
-        extras: Default::default(),
+        extras: Box::new(extras),
     };
     // Declared integer widths: recorded, so later writes are held to them, and
     // held to here. A `TINYINT` declared here used to take 1000, which the
@@ -5199,7 +5236,7 @@ async fn create_table_as(
             })
             .collect()
     });
-    let mut puts = vec![(catalog_key(name), def.encode()?)];
+    let (mut puts, deletes) = def.stored()?;
     if let Some(declarations) = declarations.as_ref() {
         let bits = catalog::ColumnWidths {
             bits: data_types
@@ -5289,6 +5326,11 @@ async fn create_table_as(
                 }
             }
         }
+        for (value, column) in r.iter().zip(&def.schema.columns) {
+            if value.is_null() && !column.nullable {
+                return Err(Error::NotNull(column.name.clone()));
+            }
+        }
         let enc = bincode::serialize(&r).map_err(|e| Error::Storage(e.to_string()))?;
         puts.push((data_key(name, &keyenc::encode_rowid(rowid)), enc));
     }
@@ -5296,8 +5338,9 @@ async fn create_table_as(
         puts.push((rowid_key(name), rowid.to_le_bytes().to_vec()));
     }
     let affected = rows.len() as u64;
-    db.commit_write(puts, table_trigger_keys(db, name).await?)
-        .await?;
+    let mut deletes = deletes;
+    deletes.extend(table_trigger_keys(db, name).await?);
+    db.commit_write(puts, deletes).await?;
     Ok(QueryResult::AffectedInfo {
         affected_rows: affected,
         info: records_info(affected, 0),
@@ -8955,6 +8998,7 @@ fn upsert_probes(def: &TableDef, key: &[u8], row: &[Value]) -> Result<Vec<Vec<u8
 /// new primary key, so `WHERE id = <new id>` did not find it; its unique keys
 /// were not checked, its generated columns not recomputed, and it fired
 /// AFTER INSERT rather than the UPDATE triggers.
+#[allow(clippy::too_many_arguments)]
 async fn resolve_upserts(
     db: &Session,
     def: &TableDef,

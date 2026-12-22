@@ -197,6 +197,44 @@ Since 1.13.40, measured against MySQL 8.4.3.
   (MySQL checks a `STORED` one only); and
   the deprecation warnings (1681) are not given.
 
+## BIT columns
+
+Since the next release, measured against MySQL 8.4.3:
+
+- A `BIT(n)` column is `bit(n)` in `SHOW` and `information_schema`, holds `n`
+  bits (1406 in strict mode, all ones and a warning without it), and is sent
+  with type BIT and its bytes in the text and the binary protocol. In
+  arithmetic and comparisons it is an unsigned number.
+- **A column created before stays the `bigint` it was declared as.** `ALTER
+  TABLE t MODIFY b BIT(4)` converts it.
+- Not as in MySQL: a string function over a `BIT` column (`CONCAT(b)`,
+  `CAST(b AS CHAR)`) and `JSON_OBJECT` read its number, where MySQL reads its
+  bytes; `IF`, `CASE`, `COALESCE` and a scalar subquery over one give a
+  number; a value over 64 bits is 1406, not 1264.
+
+## Table definitions
+
+Since the next release, measured against MySQL 8.4.3:
+
+- `SHOW CREATE TABLE` has MySQL's form, down to `DEFAULT NULL`, quoted
+  defaults, `CONSTRAINT t_chk_1 CHECK ((a > 0))` and the table options. MySQL
+  reads it back wherever it has the feature; vector and HNSW columns and
+  indexes keep ElyraSQL's syntax.
+- `ALTER TABLE` places columns with `FIRST` and `AFTER c`, and takes `ADD (a
+  INT, b INT)`. All its clauses take effect, or none.
+- `RENAME TABLE` takes a list, and swaps tables. There is one database, so
+  `RENAME TABLE a TO other.a` is 1049.
+- `CHECK`, `CHECKSUM`, `OPTIMIZE`, `REPAIR` and `ANALYZE TABLE` answer in
+  MySQL's form; see [DDL](sql/ddl.md#check-checksum-optimize-repair-and-analyze-table).
+  `CHECKSUM TABLE` gives another number than MySQL. `CHECK TABLE` and
+  `CHECKSUM TABLE` need `SELECT`, the others `SELECT` and `INSERT`.
+- A view made with `SELECT *` keeps the columns of that moment. Not yet: with
+  `RIGHT JOIN ... USING` or `NATURAL RIGHT JOIN` it follows its tables, and a
+  view that lost a column is 1054, not 1356.
+- `CREATE TABLE (columns) AS SELECT` matches the declared columns with the
+  query's by position. MySQL matches them by name, and puts a declared column
+  the query does not have before the others.
+
 ## Triggers
 
 Since 1.13.39, measured against MySQL 8.4.3:
@@ -1381,9 +1419,8 @@ gaps:
   character for `CHAR`, `VARCHAR`, `ENUM` and `SET` (every character column
   is utf8mb4), the byte limit for binary strings and the TEXT and BLOB
   families, NULL for other types. Not yet: a column declared with another
-  character set (`latin1`, `ascii`) is reported as utf8mb4, `BIT` as `bigint`,
-  a `FLOAT` column created up to 1.13.39 as `double`; `COLUMN_DEFAULT` is quoted (`'x'`), and
-  `GENERATION_EXPRESSION` is the parser's text.
+  character set (`latin1`, `ascii`) is reported as utf8mb4, and a `FLOAT`
+  column created up to 1.13.39 as `double`.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the
   database named at connect, such as Laravel's `DB_DATABASE`), and `DATABASE()`,

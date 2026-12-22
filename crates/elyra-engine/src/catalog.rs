@@ -189,10 +189,13 @@ pub enum RefAction {
     SetNull,
 }
 
+/// Keys to write with their values, and keys to delete.
+pub type Writes = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>);
+
 impl TableDef {
     /// The writes that store this definition: the catalog entry, and its
     /// extras or their removal.
-    pub fn stored(&self) -> Result<(Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>)> {
+    pub fn stored(&self) -> Result<Writes> {
         let mut puts = vec![(catalog_key(&self.name), self.encode()?)];
         let mut deletes = Vec::new();
         let key = tblextra_key(&self.name);

@@ -12,9 +12,67 @@ All notable changes to ElyraSQL are documented here. The format is based on
   in MySQL. It ran without them.
 - `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
   select list for it to be a position in.
+- **`ALTER TABLE ... FIRST` and `AFTER c` move the column now.** Migrations
+  that have them give new tables another column order than the same migrations
+  gave before; tables that exist stay as they are. An `INSERT` without a
+  column list that was written for the old, wrong order needs a look. Such an
+  `ALTER` rewrites every row in one transaction, so it is bound by
+  `ELYRASQL_TXN_MAX_BYTES` and takes time on a large table; `ADD COLUMN` at
+  the end does not. Other sessions' writes may wait for it, or get 1213
+  (*the definition of table 't' changed*) and must be repeated.
+- **A new `BIT(n)` column is `bit(n)`, not `bigint`**, and is sent as MySQL
+  sends it: type BIT, with its bytes (`b'\x05'`), in both protocols. Drivers
+  give bytes, a bit string or a boolean where they gave a number; `b + 0` is a
+  number. A value over `n` bits is 1406 in strict mode. **A `BIT` column of an
+  existing table stays a `bigint`** with its values; `ALTER TABLE t MODIFY b
+  BIT(4)` makes it one, and is refused if a value does not fit.
+- `SHOW CREATE TABLE`, `SHOW COLUMNS`, `SHOW INDEX` and `information_schema`
+  give types, defaults, expressions and options as MySQL prints them. A schema
+  diff against text saved from an earlier version shows every table as
+  changed. `COLUMN_DEFAULT` of a text column has no quotes (`x`, not `'x'`).
+- `SHOW COLUMNS ... LIKE`, `WHERE` and `FULL` are followed; they were read
+  past.
+- A new view with `SELECT *` keeps the columns its tables had when it was
+  created, as in MySQL. An existing view still follows its tables; create it
+  again to fix its columns.
+- `ON UPDATE CURRENT_TIMESTAMP` works on new columns; it was accepted and
+  ignored. An existing column gets it with `ALTER TABLE ... MODIFY`.
+- Refused now, as in MySQL: two foreign keys of the same name in a table
+  (1826), a CHECK name that is taken (3822), a prefix length on a column that
+  is not a string (1089), and a primary key column declared `NULL` (1171).
+- Refused now, because it was accepted and dropped: a key, a CHECK, a foreign
+  key, `AUTO_INCREMENT` or a generated column in `CREATE TABLE (columns) AS
+  SELECT` (1235). Add it with `ALTER TABLE` afterwards. `NOT NULL`, `DEFAULT`
+  and `COMMENT` are kept.
+- After a downgrade, tables open as before, but an older version treats a
+  `BIT` column as a `BIGINT UNSIGNED` without a limit, does not stamp `ON
+  UPDATE` columns, and prints `SHOW CREATE TABLE` in its own form.
+
+### Added
+
+- `ALTER TABLE t ADD (a INT, b VARCHAR(5))`.
+- `RENAME TABLE a TO b, c TO d`: several tables, swaps (`a TO tmp, b TO a,
+  tmp TO b`) and views, as a whole or not at all, with the rights MySQL asks
+  for: `ALTER` and `DROP` on the old name, `CREATE` and `INSERT` on the new.
+- `CHECK TABLE`, `CHECKSUM TABLE`, `OPTIMIZE TABLE` and `REPAIR TABLE`, and
+  `ANALYZE TABLE` of several tables. `CHECK TABLE` reads every row and
+  compares every index with the rows. The number `CHECKSUM TABLE` gives is
+  ElyraSQL's own, not the one MySQL has for the same rows.
+- `ON UPDATE CURRENT_TIMESTAMP`.
+- Index comments, `DESC` key parts, prefix lengths and `INVISIBLE` are kept
+  and shown. They do not change how the index is used.
 
 ### Fixed
 
+- **`ALTER TABLE ... ADD`, `MODIFY` and `CHANGE` ignored `FIRST` and `AFTER
+  c`**, so `INSERT INTO t VALUES (...)` and `SELECT *` had another column
+  order than MySQL. An unknown column after `AFTER` is 1054.
+- **An `INSERT` that ran beside an `ALTER TABLE` could store its row by the
+  old definition.** It is repeated or refused with 1213 now.
+- `BIT(64)` with all bits set was -1 in arithmetic.
+- An index over an expression (`KEY k ((a + 1))`) is 1235 in `CREATE TABLE`,
+  `CREATE INDEX` and `ALTER TABLE`.
+- An unnamed CHECK is numbered from 1 (`t_chk_1`), as MySQL does.
 - **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
   checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
   the first 100 rows found, most often those with the lowest primary keys.
