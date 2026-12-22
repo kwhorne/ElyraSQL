@@ -16,6 +16,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use elyra_core::{Error, Privilege, Result, Schema, Value};
@@ -540,17 +541,17 @@ fn eval_call(
 fn wait_for<F: Future + Unpin>(future: F) -> F::Output {
     struct Unpark {
         thread: std::thread::Thread,
-        woken: std::sync::atomic::AtomicBool,
+        woken: AtomicBool,
     }
     impl std::task::Wake for Unpark {
         fn wake(self: Arc<Self>) {
-            self.woken.store(true, std::sync::atomic::Ordering::Release);
+            self.woken.store(true, Ordering::Release);
             self.thread.unpark();
         }
     }
     let unpark = Arc::new(Unpark {
         thread: std::thread::current(),
-        woken: std::sync::atomic::AtomicBool::new(false),
+        woken: AtomicBool::new(false),
     });
     let waker = std::task::Waker::from(unpark.clone());
     let mut context = std::task::Context::from_waker(&waker);
@@ -562,10 +563,7 @@ fn wait_for<F: Future + Unpin>(future: F) -> F::Output {
         if let std::task::Poll::Ready(output) = future.as_mut().poll(&mut context) {
             return output;
         }
-        while !unpark
-            .woken
-            .swap(false, std::sync::atomic::Ordering::Acquire)
-        {
+        while !unpark.woken.swap(false, Ordering::Acquire) {
             std::thread::park();
         }
     }

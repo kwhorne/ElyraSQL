@@ -145,6 +145,8 @@ Not as in MySQL:
 - A spatial variable takes any value (MySQL: 1416), and `VECTOR` is a type.
 - `FETCH` or `SELECT ... INTO` of a `CHAR` column, or `FETCH` of an expression
   over `TEXT` or `JSON`, into a shorter `VARCHAR` is 1265 where MySQL has 1406.
+- Without strict mode, `'900:00:00'` assigned to a `DATE` or `DATETIME` is
+  kept as that text, where MySQL reads the year 900.
 - 3156 names the variable where MySQL names the function (`from column
   json_array`), and `SHOW WARNINGS` after a `CALL` has no warnings about
   arguments once the body has run a statement.
@@ -199,9 +201,9 @@ refused (1235).
   `RETURN` (1320), no result set (1415), no commit (1422), no dynamic SQL
   (1336). One that ends without `RETURN` is 1321.
 - **Types.** Arguments and the result are converted to the declared types, as
-  a column is assigned: an error in strict mode, a warning without it. The
-  result has its declared type in result sets, views and `CREATE TABLE ...
-  SELECT`.
+  [local variables](#types-of-local-variables-and-parameters) are: an error in
+  strict mode, a warning without it. The result has its declared type in
+  result sets, views and `CREATE TABLE ... SELECT`.
 - **One unit**: a statement that fails is undone with what its functions
   wrote, in a transaction too. A function may read a table the calling
   statement uses, and not write it (1442). It may not call itself, also not
@@ -219,10 +221,10 @@ refused (1235).
   `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is created, as in MySQL with
   `log_bin_trust_function_creators` on (1418 without). `ALTER FUNCTION`,
   `CREATE AGGREGATE FUNCTION` and loadable functions (`SONAME`) are refused.
-  A user variable a function sets is read in the same statement as it was
-  before it (`SELECT f(), @v`). A `VARCHAR` variable returned as a shorter
-  `VARCHAR` is 1406, where MySQL says 1265. A view whose function was dropped
-  is 1305, not 1356.
+  `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE` parameter or result is 1064,
+  as in a table. A user variable a function sets is read in the same statement
+  as it was before it (`SELECT f(), @v`). A view whose function was dropped is
+  1305, not 1356.
 - A statement that calls one evaluates its rows on one thread, and holds the
   result in memory. A call took about 3 microseconds in our measurements.
 

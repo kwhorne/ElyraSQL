@@ -844,13 +844,15 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     if f.over.is_some() {
         return Err(crate::windowspec::misplaced(&name));
     }
-    if f.name.0.len() > 1 || !scalar_function_supported(&name) {
+    // Asked once: this runs for each call in each row.
+    let built_in = scalar_function_supported(&name);
+    if f.name.0.len() > 1 || !built_in {
         if let Some(value) = crate::storedfn::eval(f, schema, row) {
             return value;
         }
     }
     let signature_arity = function_arg_exprs(f)?.len();
-    if scalar_function_supported(&name) {
+    if built_in {
         validate_scalar_function_arity(&name, signature_arity)?;
     }
 

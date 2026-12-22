@@ -293,3 +293,37 @@ async fn programs_call_functions() {
     ])
     .await;
 }
+
+/// Arguments and the result are stored as local variables are: a VARCHAR
+/// column or variable that is cut is 1265 and a computed text 1406, which one
+/// of another collation is; an ENUM is its number where one is wanted. A
+/// variable that is a `LIMIT` operand in an expression is an integer.
+#[tokio::test]
+async fn values_are_stored_as_in_variables() {
+    check(&[
+        ("CREATE TABLE mc (id INT PRIMARY KEY, c VARCHAR(10), b VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin, k CHAR(10), t TEXT, e ENUM('p','q'))", &[]),
+        ("INSERT INTO mc VALUES (1, 'abcdef', 'abcdef', 'abcdef', 'abcdef', 'q')", &[]),
+        ("CREATE FUNCTION fc(p VARCHAR(3)) RETURNS VARCHAR(3) DETERMINISTIC RETURN p", &[]),
+        ("CREATE FUNCTION fb(p VARCHAR(3) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin) RETURNS VARCHAR(3) DETERMINISTIC RETURN p", &[]),
+        ("CREATE FUNCTION fe(p INT) RETURNS INT DETERMINISTIC RETURN p", &[]),
+        ("SELECT fc(c) FROM mc", &["ERROR 1265 (01000): Data truncated for column 'p' at row 1"]),
+        ("SELECT fc(b) FROM mc", &["ERROR 1406 (22001): Data too long for column 'p' at row 1"]),
+        ("SELECT fc(t) FROM mc", &["ERROR 1406 (22001): Data too long for column 'p' at row 1"]),
+        ("SELECT fb(c) FROM mc", &["ERROR 1406 (22001): Data too long for column 'p' at row 1"]),
+        ("SELECT fb(b) FROM mc", &["ERROR 1265 (01000): Data truncated for column 'p' at row 1"]),
+        ("SELECT fc(CONCAT(c, '')) FROM mc", &["ERROR 1406 (22001): Data too long for column 'p' at row 1"]),
+        ("SELECT fc('abc  ') FROM mc", &["abc"]),
+        ("SELECT fe(e) FROM mc", &["2"]),
+        ("SELECT fe(e + 0) FROM mc", &["2"]),
+        ("CREATE FUNCTION fr(p VARCHAR(9)) RETURNS VARCHAR(3) DETERMINISTIC RETURN p", &[]),
+        ("SELECT fr('abcd')", &["ERROR 1265 (01000): Data truncated for column 'fr('abcd')' at row 1"]),
+        ("SELECT fr('abc ')", &["ERROR 1265 (01000): Data truncated for column 'fr('abc ')' at row 1"]),
+        ("CREATE PROCEDURE l1(x DOUBLE) BEGIN DECLARE v INT; SET v = (SELECT id FROM mc LIMIT x); END", &["ERROR 1064 (42000): The variable \"x\" has a non-integer based type near 'x); END' at line 1"]),
+        ("CREATE PROCEDURE l2(x DOUBLE) BEGIN IF (SELECT id FROM mc LIMIT x) THEN SELECT 1; END IF; END", &["ERROR 1064 (42000): The variable \"x\" has a non-integer based type near 'x) THEN SELECT 1; END IF; END' at line 1"]),
+        ("CREATE PROCEDURE l3(x DOUBLE) BEGIN DECLARE v INT DEFAULT (SELECT id FROM mc LIMIT x); END", &["ERROR 1064 (42000): The variable \"x\" has a non-integer based type near 'x); END' at line 1"]),
+        ("CREATE FUNCTION l4(x DATE) RETURNS INT READS SQL DATA RETURN (SELECT id FROM mc LIMIT x)", &["ERROR 1064 (42000): The variable \"x\" has a non-integer based type near 'x)' at line 1"]),
+        ("CREATE FUNCTION l5(x INT) RETURNS INT READS SQL DATA RETURN (SELECT id FROM mc LIMIT x)", &[]),
+        ("SELECT l5(1), l5(0)", &["1\tNULL"]),
+    ])
+    .await;
+}
