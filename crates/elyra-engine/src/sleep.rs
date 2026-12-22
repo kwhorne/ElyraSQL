@@ -45,7 +45,7 @@ pub(crate) fn answering<R>(work: impl FnOnce() -> R) -> R {
 /// Whether the statement was killed; an error when that ends it, or when it
 /// is out of time.
 fn killed(cancel: &QueryCancel, answers: bool) -> Result<bool> {
-    match cancel.check() {
+    match cancel.check_budget() {
         Err(Error::Interrupted) if answers => Ok(true),
         checked => checked.map(|()| false),
     }

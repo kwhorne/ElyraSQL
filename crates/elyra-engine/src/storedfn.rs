@@ -777,59 +777,107 @@ impl StoredFunction {
     }
 }
 
-/// Refuse a call of a stored function in what a table's definition keeps,
-/// with MySQL's errors: a generated column, a DEFAULT, a CHECK, an index's
-/// expression.
+/// What of a table's definition keeps an expression.
+#[derive(Clone, Copy, PartialEq)]
+enum Kept {
+    Generated,
+    Default,
+    Check,
+}
+
+/// The name MySQL gives the function `name` when it refuses it in `kept`: one
+/// that gives another value each time, or depends on the session.
+fn disallowed(name: &sqlparser::ast::ObjectName, kept: Kept) -> Option<&'static str> {
+    let [name] = name.0.as_slice() else {
+        return None;
+    };
+    Some(match name.value.to_ascii_lowercase().as_str() {
+        // Not in a DEFAULT either.
+        "sleep" => "sleep",
+        "benchmark" => "benchmark",
+        "last_insert_id" => "last_insert_id",
+        "found_rows" => "found_rows",
+        "row_count" => "row_count",
+        "version" => "version()",
+        _ if kept == Kept::Default => return None,
+        "sysdate" if kept == Kept::Generated => "sysdate",
+        "random_bytes" if kept == Kept::Generated => "random_bytes",
+        "rand" => "rand",
+        "uuid" => "uuid",
+        "uuid_short" => "uuid_short",
+        "now" | "current_timestamp" | "localtime" | "localtimestamp" => "now",
+        "curdate" | "current_date" => "curdate",
+        "curtime" | "current_time" => "curtime",
+        "utc_date" => "utc_date",
+        "utc_time" => "utc_time",
+        "utc_timestamp" => "utc_timestamp",
+        "unix_timestamp" => "unix_timestamp",
+        "connection_id" => "connection_id",
+        "user" | "session_user" | "system_user" => "user",
+        "current_user" => "current_user",
+        "current_role" => "current_role",
+        "database" | "schema" => "database",
+        _ => return None,
+    })
+}
+
+/// Refuse a call of a stored function, or of one [`disallowed`], in what a
+/// table's definition keeps, with MySQL's errors: a generated column, a
+/// DEFAULT, a CHECK, an index's expression.
 pub(crate) fn refuse_in_definition(stmt: &Statement) -> Result<()> {
     use sqlparser::ast::{AlterTableOperation, ColumnDef, ColumnOption, TableConstraint};
-    let Some(functions) = functions() else {
-        return Ok(());
-    };
-    let call = |expr: &Expr| {
+    let functions = functions();
+    let call = |expr: &Expr, kept: Kept| {
         let mut found = None;
         let _ = sqlparser::ast::visit_expressions(expr, |e| {
             if let Expr::Function(f) = e {
-                if find(&functions, &f.name).is_some() {
-                    found = f
+                let stored = functions
+                    .as_ref()
+                    .is_some_and(|functions| find(functions, &f.name).is_some());
+                found = match stored {
+                    true => f
                         .name
                         .0
                         .last()
                         .map(|name| match name.value.split_once('.') {
-                            Some((_, name)) => name.to_string(),
-                            None => name.value.clone(),
-                        });
-                    return std::ops::ControlFlow::Break(());
-                }
+                            Some((_, name)) => format!("`{name}`"),
+                            None => format!("`{}`", name.value),
+                        }),
+                    false => disallowed(&f.name, kept).map(str::to_string),
+                };
             }
-            std::ops::ControlFlow::Continue(())
+            match found {
+                Some(_) => std::ops::ControlFlow::Break(()),
+                None => std::ops::ControlFlow::Continue(()),
+            }
         });
         found
     };
     let check = |expr: &Expr, constraint: String| {
-        match call(expr) {
+        match call(expr, Kept::Check) {
         Some(name) => Err(sp_error(
             3814,
-            format!("An expression of a check constraint '{constraint}' contains disallowed function: `{name}`."),
+            format!("An expression of a check constraint '{constraint}' contains disallowed function: {name}."),
         )),
         None => Ok(()),
     }
     };
     let option = |column: &str, option: &ColumnOption, table: &str| {
         match option {
-        ColumnOption::Default(expr) => match call(expr) {
+        ColumnOption::Default(expr) => match call(expr, Kept::Default) {
             Some(name) => Err(sp_error(
                 3770,
-                format!("Default value expression of column '{column}' contains a disallowed function: `{name}`."),
+                format!("Default value expression of column '{column}' contains a disallowed function: {name}."),
             )),
             None => Ok(()),
         },
         ColumnOption::Generated {
             generation_expr: Some(expr),
             ..
-        } => match call(expr) {
+        } => match call(expr, Kept::Generated) {
             Some(name) => Err(sp_error(
                 3763,
-                format!("Expression of generated column '{column}' contains a disallowed function: `{name}`."),
+                format!("Expression of generated column '{column}' contains a disallowed function: {name}."),
             )),
             None => Ok(()),
         },
@@ -892,7 +940,7 @@ pub(crate) fn refuse_in_definition(stmt: &Statement) -> Result<()> {
             })
         }
         Statement::CreateIndex(index) => {
-            if index.columns.iter().any(|c| call(&c.expr).is_some()) {
+            if index.columns.iter().any(|c| call(&c.expr, Kept::Generated).is_some()) {
                 return Err(sp_error(
                     3758,
                     format!(

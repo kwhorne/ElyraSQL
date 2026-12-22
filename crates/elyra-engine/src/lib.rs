@@ -3582,7 +3582,7 @@ impl Engine {
             // And so does one that calls a stored function, which is not to
             // write a table the statement uses either.
             let calls = Box::pin(storedfn::called(sess, &stmt)).await?;
-            if calls {
+            if calls || matches!(*stmt, Statement::CreateTable(_) | Statement::AlterTable { .. }) {
                 storedfn::refuse_in_definition(&stmt)?;
             }
             let _running = calls.then(|| storedfn::run(sess, &stmt, privilege, user));

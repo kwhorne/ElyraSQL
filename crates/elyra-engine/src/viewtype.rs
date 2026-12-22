@@ -199,6 +199,11 @@ fn numeric(c: &ViewColumn) -> Option<Num> {
     }
 }
 
+/// [`numeric`] for SUM and AVG, which read a string as a DOUBLE.
+fn summed(c: &ViewColumn) -> Option<Num> {
+    numeric(c).or_else(|| is_string(c).then_some(Num::Float))
+}
+
 fn is_string(c: &ViewColumn) -> bool {
     matches!(
         c.declaration.data_type.as_str(),
@@ -491,8 +496,21 @@ fn literal(value: &SqlValue) -> Option<ViewColumn> {
                 },
             }
         }
-        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
-            varchar(s.chars().count() as u64, false)
+        SqlValue::SingleQuotedString(s)
+        | SqlValue::DoubleQuotedString(s)
+        | SqlValue::NationalStringLiteral(s) => varchar(s.chars().count() as u64, false),
+        SqlValue::HexStringLiteral(digits) => {
+            let length = digits.len().div_ceil(2) as u64;
+            column(
+                decl(
+                    "varbinary",
+                    format!("varbinary({length})"),
+                    Some(length),
+                    None,
+                    None,
+                ),
+                false,
+            )
         }
         SqlValue::Boolean(_) => int(false),
         SqlValue::Null => column(
@@ -883,14 +901,14 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         // Aggregates.
         "count" => bigint(false),
         "sum" | "avg" if star => return None,
-        "sum" => match numeric(&arg(0)?)? {
+        "sum" => match summed(&arg(0)?)? {
             Num::Float => aggregate_double(),
             num => {
                 let (p, s) = as_decimal(num);
                 decimal(p + 22, s, true)
             }
         },
-        "avg" => match numeric(&arg(0)?)? {
+        "avg" => match summed(&arg(0)?)? {
             Num::Float => aggregate_double(),
             num => {
                 let (p, s) = as_decimal(num);

@@ -69,6 +69,9 @@ pub enum Io {
 pub struct QueryCancel {
     /// Deadline in nanoseconds since [`origin`]; `0` means "no deadline".
     deadline_ns: AtomicU64,
+    /// The deadline of the statement armed last, which stays when its rows are
+    /// read after it ([`QueryCancel::check_budget`]).
+    budget_ns: AtomicU64,
     /// [`RUNNING`], [`QUERY_KILLED`], [`CONNECTION_KILLED`] and [`CUT_OFF`].
     state: AtomicU8,
     /// The configured timeout, kept only so the error message can quote it.
@@ -93,10 +96,12 @@ impl QueryCancel {
                 // Saturate rather than wrap: an absurd timeout simply never fires.
                 let at = now_ns().saturating_add(d.as_nanos().min(u64::MAX as u128) as u64);
                 self.deadline_ns.store(at.max(1), Ordering::Relaxed);
+                self.budget_ns.store(at.max(1), Ordering::Relaxed);
             }
             None => {
                 self.timeout_ms.store(0, Ordering::Relaxed);
                 self.deadline_ns.store(0, Ordering::Relaxed);
+                self.budget_ns.store(0, Ordering::Relaxed);
             }
         }
     }
@@ -212,10 +217,26 @@ impl QueryCancel {
         if self.killed() {
             return Err(Error::Interrupted);
         }
-        Err(Error::Query(format!(
+        Err(self.timed_out())
+    }
+
+    fn timed_out(&self) -> Error {
+        Error::Query(format!(
             "query exceeded ELYRASQL_QUERY_TIMEOUT_MS ({} ms)",
             self.timeout_ms.load(Ordering::Relaxed)
-        )))
+        ))
+    }
+
+    /// [`QueryCancel::check`] for a function that does nothing but take time.
+    /// The rows a client reads as it likes have no deadline, but such a
+    /// function in them has the statement's.
+    pub fn check_budget(&self) -> Result<(), Error> {
+        self.check()?;
+        match self.budget_ns.load(Ordering::Relaxed) {
+            0 => Ok(()),
+            at if now_ns() < at => Ok(()),
+            _ => Err(self.timed_out()),
+        }
     }
 }
 
