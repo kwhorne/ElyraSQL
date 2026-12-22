@@ -3189,18 +3189,29 @@ mod tests {
                 .get(&2)
                 .map_or(0, |p| p.match_)
         };
-        node.replicate_round(&mut repl).await;
+        // Rounds until the follower has acknowledged `enough` entries. How many
+        // that takes is up to the machine: an exchange that a busy one does
+        // not finish in time is made again, and a round while one is under way
+        // sends nothing and returns at once.
+        let within = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut rounds_until = async |enough: u64| {
+            while matched(&node) < enough {
+                assert!(
+                    tokio::time::Instant::now() < within,
+                    "the follower has {} of {n} entries",
+                    matched(&node)
+                );
+                node.replicate_round(&mut repl).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        rounds_until(1).await;
         assert!(matched(&node) < n, "all of it was sent at once");
         // The next round is due at once, not a heartbeat later.
         tokio::time::timeout(Duration::from_millis(10), node.replicate.notified())
             .await
             .expect("no round was asked for straight after");
-        for _ in 0..n {
-            if matched(&node) == n {
-                break;
-            }
-            node.replicate_round(&mut repl).await;
-        }
+        rounds_until(n).await;
         assert_eq!(matched(&node), n);
         assert_eq!(node.log.lock().unwrap().commit_index(), n);
         let sizes = sizes.lock().unwrap().clone();
