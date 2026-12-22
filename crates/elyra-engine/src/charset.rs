@@ -63,9 +63,8 @@ const CHARSETS: &[(&str, &str)] = &[
 /// The characters of windows-1252's bytes 0x80 to 0x9F, which MySQL's latin1
 /// is; the five it leaves open are the control characters.
 const LATIN1_HIGH: [char; 32] = [
-    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
-    '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
-    'ž', 'Ÿ',
+    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
+    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
 ];
 
 /// The default collation of the character set `name`; 1115 for one MySQL has
@@ -122,14 +121,24 @@ fn within<'t>(text: &'t str, charset: &str) -> Result<Cow<'t, str>> {
     if whole {
         return Ok(Cow::Borrowed(text));
     }
-    let or_mark = |c| if has(charset, c) == Some(true) { c } else { '?' };
+    let or_mark = |c| {
+        if has(charset, c) == Some(true) {
+            c
+        } else {
+            '?'
+        }
+    };
     Ok(Cow::Owned(text.chars().map(or_mark).collect()))
 }
 
 /// 1300 for the bytes of `bytes` from the first that is no character on.
 fn invalid(charset: &str, bytes: &[u8]) {
     diag::warning(1300, || {
-        let charset = if charset == "utf8" { "utf8mb3" } else { charset };
+        let charset = if charset == "utf8" {
+            "utf8mb3"
+        } else {
+            charset
+        };
         let shown: String = bytes.iter().take(3).map(|b| format!("{b:02X}")).collect();
         format!("Invalid {charset} character string: '{shown}'")
     });
@@ -140,7 +149,10 @@ pub(crate) fn text(bytes: Vec<u8>) -> Value {
     match String::from_utf8(bytes) {
         Ok(text) => Value::Text(text),
         Err(error) => {
-            invalid("utf8mb4", &error.as_bytes()[error.utf8_error().valid_up_to()..]);
+            invalid(
+                "utf8mb4",
+                &error.as_bytes()[error.utf8_error().valid_up_to()..],
+            );
             Value::Null
         }
     }
@@ -173,7 +185,10 @@ fn decoded(bytes: Vec<u8>, charset: &str) -> Result<Value> {
         "utf8" | "utf8mb3" => {
             let read = std::str::from_utf8(&bytes);
             let end = match read {
-                Ok(text) => text.char_indices().find(|(_, c)| c.len_utf8() > 3).map(|(i, _)| i),
+                Ok(text) => text
+                    .char_indices()
+                    .find(|(_, c)| c.len_utf8() > 3)
+                    .map(|(i, _)| i),
                 Err(error) => Some(error.valid_up_to()),
             };
             match end {
@@ -194,7 +209,12 @@ fn decoded(bytes: Vec<u8>, charset: &str) -> Result<Value> {
                 .collect(),
         ),
         "ascii" => {
-            for (at, _) in bytes.iter().enumerate().filter(|(_, b)| !b.is_ascii()).take(1) {
+            for (at, _) in bytes
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !b.is_ascii())
+                .take(1)
+            {
                 let end = bytes[at..].iter().position(u8::is_ascii);
                 invalid(charset, &bytes[at..end.map_or(bytes.len(), |n| at + n)]);
             }

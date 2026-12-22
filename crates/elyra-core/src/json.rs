@@ -58,6 +58,36 @@ pub fn canonical(text: &str) -> Option<String> {
     parse_text(text).map(|json| json.to_json_string())
 }
 
+/// The type of a VARBINARY, and of a binary string that is no column's.
+pub const VARCHAR: u8 = 15;
+/// The type of a BLOB.
+pub const BLOB: u8 = 252;
+
+pub const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Base64 in lines of 76 characters, as MySQL breaks them.
+pub fn to_base64(bytes: &[u8]) -> String {
+    const LINE: usize = 76;
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + bytes.len() / 57);
+    for (i, part) in bytes.chunks(3).enumerate() {
+        if i > 0 && i * 4 % LINE == 0 {
+            out.push('\n');
+        }
+        let n = part
+            .iter()
+            .chain([0, 0].iter())
+            .take(3)
+            .fold(0u32, |n, b| n << 8 | u32::from(*b));
+        for digit in 0..4 {
+            match digit <= part.len() {
+                true => out.push(BASE64[(n >> (18 - 6 * digit) & 63) as usize] as char),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
 impl Json {
     fn canonicalize_numbers(&mut self) {
         match self {
@@ -218,8 +248,15 @@ impl Json {
             // MySQL: `JSON_ARRAY(NOW())` is `["2024-01-02 03:04:05.000000"]`.
             Value::DateTime(t) => Json::Str(with_micros(crate::datetime::format_datetime(*t))),
             Value::Time(t) => Json::Str(with_micros(crate::datetime::format_time(*t))),
+            Value::Bytes(b) => Json::opaque(b, VARCHAR),
             other => Json::Str(other.to_wire_string().unwrap_or_default()),
         }
+    }
+
+    /// A binary string in a document, as MySQL shows it: its base64 after the
+    /// type it is of ([`VARCHAR`] or [`BLOB`]).
+    pub fn opaque(bytes: &[u8], field_type: u8) -> Json {
+        Json::Str(format!("base64:type{field_type}:{}", to_base64(bytes)))
     }
 
     /// `JSON_SET`/`JSON_INSERT`/`JSON_REPLACE` at `path`. Returns whether the

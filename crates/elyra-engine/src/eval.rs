@@ -46,9 +46,9 @@ pub async fn eval_literal_select(q: &Query) -> Result<QueryResult> {
             // `TIMESTAMP('abc')` is a NULL DATETIME.
             // `NULL = 1` is a NULL BIGINT.
             Value::Null if crate::aggregate::is_predicate(expr) => ColumnType::Int,
-            Value::Null => {
-                crate::predicate::time_arith_type(expr, &|_| None).unwrap_or(ColumnType::Text)
-            }
+            Value::Null => crate::predicate::time_arith_type(expr, &|_| None)
+                .or_else(|| crate::hybrid::expression_type(expr, &|_| None))
+                .unwrap_or(ColumnType::Text),
             value => infer_type(value),
         };
         let _ = i;

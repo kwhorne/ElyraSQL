@@ -53,9 +53,7 @@ pub(crate) fn eval(name: &str, a: &[Value], written: Written<'_>) -> Result<Opti
             }),
             None => Value::Null,
         },
-        "log" if a.len() == 1 => {
-            dnum(a, 0).map_or(Value::Null, |x| logarithm(x, f64::ln))
-        }
+        "log" if a.len() == 1 => dnum(a, 0).map_or(Value::Null, |x| logarithm(x, f64::ln)),
         // The logarithm of the second to the base of the first.
         "log" => match (dnum(a, 0), dnum(a, 1)) {
             (Some(base), Some(x)) => match logarithm(base, f64::ln) {
@@ -174,9 +172,10 @@ pub(crate) fn eval(name: &str, a: &[Value], written: Written<'_>) -> Result<Opti
         "is_ipv4_compat" => truth(address(&a[0]).map(|b| {
             b.is_some_and(|b| b[..12] == [0; 12] && b[12..] != [0; 4] && b[12..] != [0, 0, 0, 1])
         })),
-        "is_ipv4_mapped" => truth(address(&a[0]).map(|b| {
-            b.is_some_and(|b| b[..10] == [0; 10] && b[10..12] == [0xFF, 0xFF])
-        })),
+        "is_ipv4_mapped" => truth(
+            address(&a[0])
+                .map(|b| b.is_some_and(|b| b[..10] == [0; 10] && b[10..12] == [0xFF, 0xFF])),
+        ),
         "is_uuid" => truth(text(0).map(|s| uuid(&s.bytes).is_some())),
         "uuid_to_bin" => match text(0) {
             Some(s) => {
@@ -237,7 +236,9 @@ pub(crate) fn eval(name: &str, a: &[Value], written: Written<'_>) -> Result<Opti
             }
             None => Value::Null,
         },
-        "to_base64" => text(0).map_or(Value::Null, |s| Value::Text(to_base64(&s.bytes))),
+        "to_base64" => text(0).map_or(Value::Null, |s| {
+            Value::Text(elyra_core::json::to_base64(&s.bytes))
+        }),
         "from_base64" => text(0)
             .and_then(|s| from_base64(&s.bytes))
             .map_or(Value::Null, Value::Bytes),
@@ -361,10 +362,11 @@ fn micros(v: &Value, kind: &str) -> Option<i64> {
         Value::Bool(b) => whole(i128::from(*b)),
         Value::Decimal(units, scale) => elyra_core::value::rescale_decimal(*units, *scale, 6)
             .unwrap_or(if *units < 0 { i128::MIN } else { i128::MAX })
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64,
+            .clamp(i128::from(i64::MIN), i128::from(i64::MAX))
+            as i64,
         other => {
-            if let Value::Text(s) = other {
-                if !crate::convert::is_double_text(s) {
+            if let Some(s) = crate::convert::string_text(other) {
+                if s.trim().is_empty() || !crate::convert::is_double_text(&s) {
                     crate::diag::warning(1292, || {
                         format!("Truncated incorrect {kind} value: '{s}'")
                     });
@@ -380,9 +382,7 @@ fn number_text(v: &Value) -> String {
 }
 
 fn truncated_time(text: &str) -> Result<()> {
-    crate::diag::warn_or_fail(1292, || {
-        format!("Truncated incorrect time value: '{text}'")
-    })
+    crate::diag::warn_or_fail(1292, || format!("Truncated incorrect time value: '{text}'"))
 }
 
 /// `t` within what a TIME holds, with 1292 when it was not.
@@ -412,10 +412,7 @@ fn make_time(a: &[Value]) -> Result<Value> {
     let text = || {
         let sign = if hour < 0 { "-" } else { "" };
         let seconds = second / SECOND;
-        let mut text = format!(
-            "{sign}{:02}:{minute:02}:{seconds:02}",
-            hour.unsigned_abs()
-        );
+        let mut text = format!("{sign}{:02}:{minute:02}:{seconds:02}", hour.unsigned_abs());
         if second % SECOND != 0 {
             let fraction = format!("{:06}", second % SECOND);
             let _ = write!(text, ".{}", fraction.trim_end_matches('0'));
@@ -539,11 +536,7 @@ fn write_moment(out: &mut String, format: &str, at: &Moment) -> Option<()> {
             Some('f') => write!(out, "{:06}", at.micro),
             Some('p') => write!(out, "{half}"),
             Some('T') => write!(out, "{:02}:{:02}:{:02}", at.hour, at.minute, at.second),
-            Some('r') => write!(
-                out,
-                "{hour12:02}:{:02}:{:02} {half}",
-                at.minute, at.second
-            ),
+            Some('r') => write!(out, "{hour12:02}:{:02}:{:02} {half}", at.minute, at.second),
             // The rest of a date alone.
             Some('M') => {
                 at.date?;
@@ -695,7 +688,11 @@ fn ipv6(s: &[u8]) -> Option<[u8; 16]> {
         return text.parse::<std::net::Ipv6Addr>().ok().map(|a| a.octets());
     };
     let [a, b, c, d] = ipv4(last.as_bytes())?;
-    let text = format!("{front}:{:x}:{:x}", u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d]));
+    let text = format!(
+        "{front}:{:x}:{:x}",
+        u16::from_be_bytes([a, b]),
+        u16::from_be_bytes([c, d])
+    );
     text.parse::<std::net::Ipv6Addr>().ok().map(|a| a.octets())
 }
 
@@ -780,7 +777,8 @@ fn uuid(s: &[u8]) -> Option<[u8; 16]> {
 
 /// Whether the second argument asks for the time parts to be swapped.
 fn swapped(a: &[Value]) -> bool {
-    a.get(1).is_some_and(|v| dnum(std::slice::from_ref(v), 0).is_some_and(|n| n != 0.0))
+    a.get(1)
+        .is_some_and(|v| dnum(std::slice::from_ref(v), 0).is_some_and(|n| n != 0.0))
 }
 
 fn no_uuid(s: &[u8], name: &str) -> Error {
@@ -829,31 +827,6 @@ fn unhex(digits: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-
-/// Base64 in lines of 76 characters, as MySQL breaks them.
-fn to_base64(bytes: &[u8]) -> String {
-    const LINE: usize = 76;
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + bytes.len() / 57);
-    for (i, part) in bytes.chunks(3).enumerate() {
-        if i > 0 && i * 4 % LINE == 0 {
-            out.push('\n');
-        }
-        let n = part
-            .iter()
-            .chain([0, 0].iter())
-            .take(3)
-            .fold(0u32, |n, b| n << 8 | u32::from(*b));
-        for digit in 0..4 {
-            match digit <= part.len() {
-                true => out.push(BASE64[(n >> (18 - 6 * digit) & 63) as usize] as char),
-                false => out.push('='),
-            }
-        }
-    }
-    out
-}
-
 /// `None` for what is no base64; white space in it is passed over.
 fn from_base64(text: &[u8]) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len() / 4 * 3);
@@ -869,7 +842,7 @@ fn from_base64(text: &[u8]) -> Option<Vec<u8>> {
                 0
             }
             _ if padding > 0 => return None,
-            _ => BASE64.iter().position(|d| d == c)? as u32,
+            _ => elyra_core::json::BASE64.iter().position(|d| d == c)? as u32,
         };
         n = n << 6 | digit;
         digits += 1;
@@ -889,8 +862,7 @@ fn compress(bytes: &[u8]) -> Vec<u8> {
         return Vec::new();
     }
     let mut out = (bytes.len() as u32 & 0x3FFF_FFFF).to_le_bytes().to_vec();
-    let mut encoder =
-        flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::default());
+    let mut encoder = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::default());
     // Writing to memory does not fail.
     let _ = encoder.write_all(bytes);
     let _ = encoder.finish();
@@ -901,11 +873,7 @@ fn compress(bytes: &[u8]) -> Vec<u8> {
 }
 
 fn length_of(bytes: &[u8]) -> u32 {
-    bytes
-        .iter()
-        .rev()
-        .fold(0, |n, b| n << 8 | u32::from(*b))
-        & 0x3FFF_FFFF
+    bytes.iter().rev().fold(0, |n, b| n << 8 | u32::from(*b)) & 0x3FFF_FFFF
 }
 
 fn bad_data() {

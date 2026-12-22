@@ -930,12 +930,18 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
             string_of(s, length)
         }
         "elt" => {
-            let parts = args[1..].iter().map(|e| ty(e)).collect::<Option<Vec<_>>>()?;
+            let parts = args[1..]
+                .iter()
+                .map(|e| ty(e))
+                .collect::<Option<Vec<_>>>()?;
             let length = parts.iter().map(char_length).max()?;
             string_of(deciding(&parts), length)
         }
         "make_set" => {
-            let parts = args[1..].iter().map(|e| ty(e)).collect::<Option<Vec<_>>>()?;
+            let parts = args[1..]
+                .iter()
+                .map(|e| ty(e))
+                .collect::<Option<Vec<_>>>()?;
             let commas = parts.len() as u64 - 1;
             let length = parts.iter().map(char_length).sum::<u64>() + commas;
             string_of(deciding(&parts), length)
@@ -1059,13 +1065,17 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         "length" | "char_length" | "character_length" | "octet_length" | "bit_length" | "ascii"
         | "ord" => bigint(arg(0)?.nullable),
         "crc32" => bigint_unsigned(arg(0)?.nullable),
-        "locate" | "instr" | "position" | "field" | "find_in_set" | "unix_timestamp"
-        | "timestampdiff" | "to_days" | "to_seconds" => bigint(true),
+        "locate" | "instr" | "position" | "field" | "find_in_set" | "timestampdiff" | "to_days"
+        | "to_seconds" => bigint(true),
         "strcmp" | "is_ipv4" | "is_ipv6" | "is_ipv4_compat" | "is_ipv4_mapped" | "is_uuid"
         | "regexp_like" | "benchmark" => int(true),
         "interval" => int(false),
         "isnull" => int(false),
-        "sleep" | "regexp_instr" | "period_add" | "uncompressed_length" | "bit_count"
+        "sleep"
+        | "regexp_instr"
+        | "period_add"
+        | "uncompressed_length"
+        | "bit_count"
         | "time_to_sec" => bigint(true),
         "inet_aton" => bigint_unsigned(true),
         "uuid_short" => bigint_unsigned(false),
@@ -1077,6 +1087,13 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         "date" | "last_day" | "from_days" | "makedate" => named("date", true),
         "sec_to_time" => temporal("time", digits_of(&arg(0)?), true),
         "maketime" => temporal("time", digits_of(&arg(2)?), true),
+        "unix_timestamp" => match args.first() {
+            None => bigint(false),
+            Some(_) => match digits_of(&arg(0)?) {
+                0 => bigint(true),
+                n => decimal(11 + u64::from(n), u64::from(n), true),
+            },
+        },
         "from_unixtime" => temporal("datetime", digits_of(&arg(0)?), true),
         "time" | "timediff" => named("time", true),
         "timestamp" => named("datetime", true),

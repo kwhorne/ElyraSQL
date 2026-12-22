@@ -46,6 +46,9 @@ pub enum DuplicateError {
 pub enum JsonError {
     /// Text that is not JSON. `ER_INVALID_JSON_TEXT_IN_PARAM` (3141).
     Text,
+    /// A binary string where JSON text or a member's name is wanted.
+    /// `ER_INVALID_JSON_CHARSET` (3144).
+    Charset,
     /// Not a JSON path. `ER_INVALID_JSON_PATH` (3143).
     Path,
     /// A value that is neither JSON nor a string where a document is wanted.
@@ -71,6 +74,7 @@ impl JsonError {
         match self {
             JsonError::Text => 3141,
             JsonError::Path => 3143,
+            JsonError::Charset => 3144,
             JsonError::Type => 3146,
             JsonError::OneOrAll => 3154,
             JsonError::NullKey => 3158,
@@ -83,7 +87,7 @@ impl JsonError {
     /// argument a syntax error.
     pub fn sqlstate(self) -> &'static [u8; 5] {
         match self {
-            JsonError::Text | JsonError::Type | JsonError::NullKey => b"22032",
+            JsonError::Text | JsonError::Charset | JsonError::Type | JsonError::NullKey => b"22032",
             JsonError::Path | JsonError::OneOrAll | JsonError::ArrayCell => b"42000",
             JsonError::Missing => b"22035",
         }

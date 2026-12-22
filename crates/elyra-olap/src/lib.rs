@@ -490,9 +490,7 @@ fn update(acc: &mut Acc, spec: &AggSpec, val: Option<Value>, row: &[Value]) {
                 if !v.is_null() {
                     let keep = match (distinct, spec.distinct_col.and_then(|c| row.get(c))) {
                         (false, _) => true,
-                        (true, None) => {
-                            acc.distinct.insert(v.collation_key_coll(spec.collation))
-                        }
+                        (true, None) => acc.distinct.insert(v.collation_key_coll(spec.collation)),
                         (true, Some(Value::Bytes(key))) => acc.distinct.insert(key.clone()),
                         (true, Some(_)) => false,
                     };

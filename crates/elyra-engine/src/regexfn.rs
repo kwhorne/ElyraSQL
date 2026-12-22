@@ -425,8 +425,7 @@ impl Reader {
             'c' => {
                 let c = self.peek(0).ok_or_else(bad_escape)?;
                 self.at += 1;
-                self.out
-                    .push_str(&format!("\\x{{{:X}}}", c as u32 & 0x1F));
+                self.out.push_str(&format!("\\x{{{:X}}}", c as u32 & 0x1F));
             }
             'x' | 'u' | 'U' | 'p' | 'P' => self.out.extend(['\\', c]),
             'Q' => {
@@ -600,8 +599,23 @@ impl Pattern {
     }
 }
 
+/// A binary string goes with no text (3995); a number, a date or a document
+/// goes with either.
+fn same_set(name: &str, text: &Value, other: &Value) -> Result<()> {
+    let (a, b) = match (text, other) {
+        (Value::Bytes(_), Value::Text(_)) => ("binary", "utf8mb4_0900_ai_ci"),
+        (Value::Text(_), Value::Bytes(_)) => ("utf8mb4_0900_ai_ci", "binary"),
+        _ => return Ok(()),
+    };
+    Err(Error::Raised(
+        3995,
+        format!("Character set '{a}' cannot be used in conjunction with '{b}' in call to {name}."),
+    ))
+}
+
 /// `text [NOT] REGEXP pattern`.
 pub(crate) fn like(text: &Value, pattern: &Value, collation: Collation) -> Result<Option<bool>> {
+    same_set("regexp_like", text, pattern)?;
     let Some(pattern) = strfn::beside_text(pattern)? else {
         return Ok(None);
     };
@@ -646,6 +660,14 @@ pub(crate) fn eval(
         "regexp_replace" => (Some(3), Some(4), None, 5),
         _ => return Ok(None),
     };
+    same_set(name, &a[0], &a[1])?;
+    if name == "regexp_replace" {
+        same_set(name, &a[0], &a[2])?;
+    }
+    let string = |text: String| match (&a[0], &a[1]) {
+        (Value::Bytes(_), _) | (_, Value::Bytes(_)) => Value::Bytes(text.into_bytes()),
+        _ => Value::Text(text),
+    };
     let mut flags = Flags::of(collation());
     if let Some(v) = a.get(types) {
         let Some(text) = strfn::beside_text(v)? else {
@@ -660,8 +682,9 @@ pub(crate) fn eval(
     // The optional numbers; `None` for a NULL one.
     let number = |at: Option<usize>, default: i64| match at.and_then(|at| a.get(at)) {
         None => Some(default),
-        Some(v) => strfn::integer(v)
-            .map(|n| n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64),
+        Some(v) => {
+            strfn::integer(v).map(|n| n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64)
+        }
     };
     let first = i64::from(name != "regexp_replace");
     let (Some(from), Some(which), Some(option)) = (
@@ -694,13 +717,17 @@ pub(crate) fn eval(
     Ok(Some(match name {
         "regexp_instr" => match pattern.matches(&text, start).nth(nth) {
             Some((found, _)) => {
-                let at = if option == 1 { found.end() } else { found.start() };
+                let at = if option == 1 {
+                    found.end()
+                } else {
+                    found.start()
+                };
                 Value::Int(text[..at].chars().count() as i64 + 1)
             }
             None => Value::Int(0),
         },
         "regexp_substr" => match pattern.matches(&text, start).nth(nth) {
-            Some((found, _)) => Value::Text(found.as_str().to_string()),
+            Some((found, _)) => string(found.as_str().to_string()),
             None => Value::Null,
         },
         _ => {
@@ -708,7 +735,7 @@ pub(crate) fn eval(
                 return Ok(Some(Value::Null));
             };
             let only = (which != 0).then_some(nth);
-            Value::Text(replaced(&pattern, &text, start, only, &with)?)
+            string(replaced(&pattern, &text, start, only, &with)?)
         }
     }))
 }

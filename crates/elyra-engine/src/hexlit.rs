@@ -460,28 +460,6 @@ impl Numbers {
             .collect();
         // Which of them: from one position on, up to another.
         let numbers = match name.as_str() {
-            "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor" => {
-                if let Some(first) = args.first_mut() {
-                    self.double(first);
-                }
-                1..2
-            }
-            "mod" | "pow" | "power" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "sin"
-            | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "degrees"
-            | "radians" | "sign" | "sum" | "avg" | "bin" | "oct" | "char" | "interval"
-            | "maketime" | "makedate" | "space" | "bit_count" | "sleep" | "from_unixtime"
-            | "from_days" | "sec_to_time" | "inet_ntoa" | "conv" | "period_add"
-            | "period_diff" | "random_bytes" | "format_bytes" | "format_pico_time" => {
-                0..usize::MAX
-            }
-            "if" | "elt" | "format" | "make_set" | "export_set" | "benchmark" => 0..1,
-            "left" | "right" | "repeat" | "substring" | "substr" | "mid" | "sha2"
-            | "uuid_to_bin" | "bin_to_uuid" => 1..usize::MAX,
-            "lpad" | "rpad" => 1..2,
-            "insert" => 1..3,
-            "locate" | "substring_index" => 2..3,
-            "regexp_instr" | "regexp_substr" => 2..usize::MAX,
-            "regexp_replace" => 3..usize::MAX,
             "nullif" => {
                 let [first, second] = args.as_mut_slice() else {
                     return;
@@ -510,8 +488,19 @@ impl Numbers {
                 return;
             }
             "field" if args.iter().any(|arg| self.is_number(arg)) => 0..usize::MAX,
-            _ => return,
+            name => match number_arguments(name) {
+                Some(numbers) => numbers,
+                None => return,
+            },
         };
+        if matches!(
+            name.as_str(),
+            "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor"
+        ) {
+            if let Some(first) = args.first_mut() {
+                self.double(first);
+            }
+        }
         for arg in args.into_iter().skip(numbers.start).take(numbers.len()) {
             self.number(arg);
         }
@@ -652,4 +641,27 @@ fn is_numeric(ty: &ColumnType) -> bool {
             | ColumnType::Float
             | ColumnType::Decimal(..)
     )
+}
+
+/// The arguments the function `name` reads as numbers: from one position on, up
+/// to another. `ABS()` and those that round read their first as a DOUBLE.
+pub(crate) fn number_arguments(name: &str) -> Option<std::ops::Range<usize>> {
+    Some(match name {
+        "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor" => 1..2,
+        "mod" | "pow" | "power" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "sin"
+        | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "degrees" | "radians"
+        | "sign" | "sum" | "avg" | "bin" | "oct" | "char" | "interval" | "maketime"
+        | "makedate" | "space" | "bit_count" | "sleep" | "from_days" | "sec_to_time"
+        | "inet_ntoa" | "conv" | "period_add" | "period_diff" | "random_bytes" | "format_bytes"
+        | "format_pico_time" => 0..usize::MAX,
+        "if" | "elt" | "format" | "make_set" | "export_set" | "benchmark" | "from_unixtime" => 0..1,
+        "left" | "right" | "repeat" | "substring" | "substr" | "mid" | "sha2" | "uuid_to_bin"
+        | "bin_to_uuid" => 1..usize::MAX,
+        "lpad" | "rpad" => 1..2,
+        "insert" => 1..3,
+        "locate" | "substring_index" => 2..3,
+        "regexp_instr" | "regexp_substr" => 2..usize::MAX,
+        "regexp_replace" => 3..usize::MAX,
+        _ => return None,
+    })
 }

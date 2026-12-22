@@ -226,7 +226,7 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         }),
         Expr::Extract { .. } => known(T::Int),
         Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
-            known(match numeric(static_type(expr, column, depth)?) {
+            known(match number(expr, column, depth)? {
                 T::Decimal(p, s) if p.saturating_sub(s) > 18 => T::Decimal(p - s, 0),
                 T::Decimal(..) | T::Bool => T::Int,
                 ty => ty,
@@ -235,7 +235,7 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         Expr::UnaryOp {
             op: UnaryOperator::Minus | UnaryOperator::Plus,
             expr,
-        } => known(match numeric(static_type(expr, column, depth)?) {
+        } => known(match number(expr, column, depth)? {
             T::UInt | T::Bool => T::Int,
             ty => ty,
         }),
@@ -245,12 +245,20 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         Expr::UnaryOp {
             op: UnaryOperator::PGBitwiseNot,
             expr,
-        } => known(match static_type(expr, column, depth)?.ty {
-            T::Bytes => T::Bytes,
+        } => known(match operand(expr, column, depth)? {
+            Operand::Of(typed) if typed.ty == T::Bytes => T::Bytes,
             _ => T::UInt,
         }),
         Expr::BinaryOp { left, op, right } => {
-            let number = |e: &Expr| static_type(e, column, depth).map(numeric);
+            let number = |e: &Expr| number(e, column, depth);
+            // `NULL DIV 1` is an integer.
+            if *op == BinaryOperator::MyIntegerDivide {
+                let unsigned = |e: &Expr| number(e) == Some(T::UInt);
+                return known(match unsigned(left) || unsigned(right) {
+                    true => T::UInt,
+                    false => T::Int,
+                });
+            }
             known(arithmetic(op, number(left)?, number(right)?)?)
         }
         Expr::Function(f) if crate::storedfn::return_column(f).is_some() => {
@@ -276,10 +284,25 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
             }
             let args = function_arg_exprs(f).ok()?;
             if let ("mod", [a, b]) = (name.as_str(), args.as_slice()) {
-                let number = |e: &Expr| static_type(e, column, depth).map(numeric);
+                let number = |e: &Expr| number(e, column, depth);
                 return known(arithmetic(&BinaryOperator::Modulo, number(a)?, number(b)?)?);
             }
-            let first = static_type(args.first()?, column, depth);
+            if name == "unix_timestamp" {
+                let Some(arg) = args.first() else {
+                    return known(T::Int);
+                };
+                return known(match predicate::unix_digits(arg, &as_column)? {
+                    0 => T::Int,
+                    n => T::Decimal(11 + n, n),
+                });
+            }
+            let first = match operand(args.first()?, column, depth) {
+                Some(Operand::Of(typed)) => Some(typed),
+                Some(Operand::Null) if !matches!(name.as_str(), "min" | "max" | "any_value") => {
+                    Some(Typed::new(T::Float))
+                }
+                _ => None,
+            };
             match name.as_str() {
                 "min" | "max" | "any_value" => first.map(Operand::Of),
                 "abs" => known(numeric(first?)),
@@ -302,6 +325,14 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         }
         _ => None,
     }
+}
+
+/// The type `expr` has as a number; a bare NULL is a DOUBLE.
+fn number(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<ColumnType> {
+    Some(match operand(expr, column, depth)? {
+        Operand::Of(typed) => numeric(typed),
+        Operand::Null => ColumnType::Float,
+    })
 }
 
 /// The type of a number as written: an integer, a DECIMAL with a point, a
@@ -372,9 +403,8 @@ fn makes_bytes(
     depth: usize,
 ) -> bool {
     use BinaryOperator as B;
-    let bytes = |e: &Expr| {
-        static_type(e, column, depth).is_some_and(|typed| typed.ty == ColumnType::Bytes)
-    };
+    let bytes =
+        |e: &Expr| static_type(e, column, depth).is_some_and(|typed| typed.ty == ColumnType::Bytes);
     match op {
         B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor => bytes(left) && bytes(right),
         B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight => bytes(left),
@@ -437,15 +467,61 @@ fn function_type(name: &str) -> Option<ColumnType> {
         "unhex" | "char" | "inet6_aton" | "uuid_to_bin" | "random_bytes" | "from_base64"
         | "compress" | "uncompress" => ColumnType::Bytes,
         "inet_aton" | "uuid_short" | "crc32" => ColumnType::UInt,
-        "length" | "char_length" | "character_length" | "octet_length" | "bit_length" | "ascii"
-        | "ord" | "locate" | "instr" | "position" | "field" | "find_in_set" | "strcmp"
-        | "month" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute"
-        | "second" | "microsecond" | "week" | "weekday" | "weekofyear" | "quarter" | "yearweek"
-        | "datediff" | "timestampdiff" | "to_days" | "to_seconds" | "sign" | "count" | "isnull"
-        | "json_length" | "json_depth" | "json_valid" | "json_contains" | "json_overlaps"
-        | "json_contains_path" | "coercibility" | "bit_count" | "time_to_sec" | "period_add"
-        | "period_diff" | "is_ipv4" | "is_ipv6" | "is_ipv4_compat" | "is_ipv4_mapped"
-        | "is_uuid" | "regexp_like" | "regexp_instr" | "interval" | "sleep" | "benchmark"
+        "length"
+        | "char_length"
+        | "character_length"
+        | "octet_length"
+        | "bit_length"
+        | "ascii"
+        | "ord"
+        | "locate"
+        | "instr"
+        | "position"
+        | "field"
+        | "find_in_set"
+        | "strcmp"
+        | "month"
+        | "day"
+        | "dayofmonth"
+        | "dayofweek"
+        | "dayofyear"
+        | "hour"
+        | "minute"
+        | "second"
+        | "microsecond"
+        | "week"
+        | "weekday"
+        | "weekofyear"
+        | "quarter"
+        | "yearweek"
+        | "datediff"
+        | "timestampdiff"
+        | "to_days"
+        | "to_seconds"
+        | "sign"
+        | "count"
+        | "isnull"
+        | "json_length"
+        | "json_depth"
+        | "json_valid"
+        | "json_contains"
+        | "json_overlaps"
+        | "json_contains_path"
+        | "coercibility"
+        | "bit_count"
+        | "time_to_sec"
+        | "period_add"
+        | "period_diff"
+        | "is_ipv4"
+        | "is_ipv6"
+        | "is_ipv4_compat"
+        | "is_ipv4_mapped"
+        | "is_uuid"
+        | "regexp_like"
+        | "regexp_instr"
+        | "interval"
+        | "sleep"
+        | "benchmark"
         | "uncompressed_length" => ColumnType::Int,
         "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "pow" | "power" | "sin" | "cos"
         | "tan" | "asin" | "acos" | "atan" | "atan2" | "cot" | "pi" | "rand" | "radians"
@@ -461,6 +537,9 @@ fn function_type(name: &str) -> Option<ColumnType> {
         | "json_merge_preserve"
         | "json_arrayagg"
         | "json_objectagg"
+        | "json_array_append"
+        | "json_array_insert"
+        | "json_search"
         | "json_keys" => ColumnType::Json,
         _ => return None,
     })
@@ -733,20 +812,17 @@ pub(crate) fn extreme(
     ))
 }
 
-/// The index of the greatest (or least) of `n` values, the first of equals.
+/// The index of the greatest of `n` values, the last of equals, or of the
+/// least, the first of them.
 fn pick(
     greatest: bool,
     n: usize,
     compare: impl Fn(usize, usize) -> Option<std::cmp::Ordering>,
 ) -> usize {
     use std::cmp::Ordering;
-    let wanted = if greatest {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    };
     (1..n).fold(0, |best, i| match compare(i, best) {
-        Some(order) if order == wanted => i,
+        Some(Ordering::Less) if !greatest => i,
+        Some(Ordering::Equal | Ordering::Greater) if greatest => i,
         _ => best,
     })
 }

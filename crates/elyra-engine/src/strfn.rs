@@ -125,9 +125,7 @@ pub(crate) fn integer(v: &Value) -> Option<i128> {
     let text = |s: &str| {
         let read = convert::integer_text(s);
         if read.truncated {
-            crate::diag::warning(1292, || {
-                format!("Truncated incorrect INTEGER value: '{s}'")
-            });
+            crate::diag::warning(1292, || format!("Truncated incorrect INTEGER value: '{s}'"));
         }
         match read.negative || read.bits == i64::MIN as u64 && s.contains('-') {
             true => i128::from(read.bits as i64),
@@ -154,6 +152,10 @@ pub(crate) fn integer(v: &Value) -> Option<i128> {
         Value::Float(f) => i128::from(f.round_ties_even() as i64),
         Value::Text(s) => text(s),
         Value::Bytes(b) => text(&String::from_utf8_lossy(b)),
+        // A time or a date is its number, `HHMMSS` or `YYYYMMDD`.
+        Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
+            return integer(&v.temporal_integer()?)
+        }
         other => i128::from(other.as_mysql_f64()?.round() as i64),
     })
 }
@@ -497,7 +499,9 @@ fn pad(name: &str, a: &[Value]) -> Result<Value> {
     let bytes = (need / per)
         .checked_mul(part.bytes.len())
         .and_then(|n| n.checked_add(rest + s.bytes.len()));
-    if !fits(name, bytes) {
+    // MySQL reckons with the widest character.
+    let widest = length.saturating_mul(if s.binary { 1 } else { 4 });
+    if !fits(name, bytes.map(|n| n.max(widest))) {
         return Ok(Value::Null);
     }
     let mut filling = part.bytes.repeat(need / per);

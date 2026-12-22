@@ -418,9 +418,10 @@ pub(crate) fn validate_function_arity(name: &str, arity: usize) -> Result<()> {
         // `COUNT(DISTINCT a, b)`; without DISTINCT it is refused with the
         // call at hand (`check_arguments`).
         "count" => arity >= 1,
-        "sum" | "avg" | "min" | "max" | "stddev" | "std" | "stddev_pop"
-        | "stddev_samp" | "variance" | "var_pop" | "var_samp" | "bit_or" | "bit_and"
-        | "bit_xor" | "median" => arity == 1,
+        "sum" | "avg" | "min" | "max" | "stddev" | "std" | "stddev_pop" | "stddev_samp"
+        | "variance" | "var_pop" | "var_samp" | "bit_or" | "bit_and" | "bit_xor" | "median" => {
+            arity == 1
+        }
         _ => {
             return Err(Error::Unsupported(format!(
                 "unknown aggregate function: {name}"
@@ -611,8 +612,20 @@ pub(crate) fn check_arguments(f: &sqlparser::ast::Function) -> Result<()> {
         [_, second, ..] => {
             let counts = name.eq_ignore_ascii_case("count");
             let one = [
-                "sum", "avg", "min", "max", "std", "stddev", "stddev_pop", "stddev_samp",
-                "variance", "var_pop", "var_samp", "bit_or", "bit_and", "bit_xor",
+                "sum",
+                "avg",
+                "min",
+                "max",
+                "std",
+                "stddev",
+                "stddev_pop",
+                "stddev_samp",
+                "variance",
+                "var_pop",
+                "var_samp",
+                "bit_or",
+                "bit_and",
+                "bit_xor",
             ];
             if !(counts && !distinct || one.iter().any(|n| name.eq_ignore_ascii_case(n))) {
                 return Ok(());
@@ -1298,10 +1311,13 @@ fn register_agg(
         for (e, _) in &mut keys {
             // `ORDER BY 2` is the second argument.
             if let Some(n) = position(e) {
-                let argument = n.parse().ok().and_then(|n: usize| args.get(n.checked_sub(1)?));
-                *e = argument.map(|e| (*e).clone()).ok_or_else(|| {
-                    Error::UnknownColumnIn(n.to_string(), "order clause")
-                })?;
+                let argument = n
+                    .parse()
+                    .ok()
+                    .and_then(|n: usize| args.get(n.checked_sub(1)?));
+                *e = argument
+                    .map(|e| (*e).clone())
+                    .ok_or_else(|| Error::UnknownColumnIn(n.to_string(), "order clause"))?;
             }
         }
         // With DISTINCT alone MySQL gives them in their order.

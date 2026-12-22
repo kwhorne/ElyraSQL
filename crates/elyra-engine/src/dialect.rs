@@ -173,11 +173,7 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
 }
 
 /// `v MEMBER OF (doc)`, `a SOUNDS LIKE b`, `a << b` and `a >> b`.
-fn infix(
-    parser: &mut Parser,
-    expr: &Expr,
-    precedence: u8,
-) -> Option<Result<Expr, ParserError>> {
+fn infix(parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<Result<Expr, ParserError>> {
     if crate::callform::at_sounds_like(parser) {
         return Some(crate::callform::parse_sounds_like(parser, expr, precedence));
     }
