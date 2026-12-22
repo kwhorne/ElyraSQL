@@ -609,6 +609,8 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
         | Expr::ILike { expr: e, .. }
         | Expr::InList { expr: e, .. }
         | Expr::Between { expr: e, .. }
+        | Expr::AnyOp { left: e, .. }
+        | Expr::AllOp { left: e, .. }
         | Expr::RLike { expr: e, .. } => Some(int(ty(e).is_none_or(|c| c.nullable))),
         Expr::Cast {
             expr: inner,
