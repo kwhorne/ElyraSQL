@@ -159,7 +159,7 @@ pub(crate) fn of_search(name: &str, args: &[&Expr], schema: &Schema) -> Collatio
     let decides = match name {
         "field" | "instr" => 0..1,
         "locate" | "position" => 1..2,
-        "regexp_substr" => 0..2,
+        "regexp_substr" | "regexp_replace" | "regexp_like" | "regexp_instr" => 0..2,
         _ => 0..args.len(),
     };
     among(args.get(decides).unwrap_or(&[]).iter().copied(), schema)
@@ -545,15 +545,20 @@ impl Rule<'_> {
         let first = || nth(0);
         Ok(match name {
             // Strings made of their arguments.
-            "concat" | "concat_ws" | "regexp_replace" => joined(args())?,
-            "regexp_substr" => joined(args().take(2))?,
+            "concat" | "concat_ws" => joined(args())?,
+            "regexp_substr" | "regexp_replace" => joined(args().take(2))?,
             "make_set" | "elt" => joined(args().skip(1))?,
             "export_set" => joined(args().skip(1).take(3))?,
             // Strings made of the first: what is put into it, or looked for in
             // it, does not give its collation.
             "lower" | "lcase" | "upper" | "ucase" | "substring" | "substr" | "mid" | "left"
-            | "right" | "trim" | "ltrim" | "rtrim" | "reverse" | "repeat" | "soundex" | "quote"
+            | "right" | "trim" | "ltrim" | "rtrim" | "reverse" | "repeat" | "soundex"
             | "replace" | "insert" | "lpad" | "rpad" | "substring_index" => first()?.into_text(),
+            // A literal, which is text of bytes too.
+            "quote" => match first()?.into_text() {
+                Kind::Text(BINARY, c) => text(DEFAULT, c),
+                kind => kind,
+            },
             // One of their arguments.
             "coalesce" | "ifnull" | "nvl" | "greatest" | "least" => merged(args())?,
             "if" => merged(args().skip(1))?,
@@ -568,7 +573,7 @@ impl Rule<'_> {
             // Strings made from anything, in the connection's collation.
             "hex" | "md5" | "sha" | "sha1" | "sha2" | "bin" | "oct" | "conv" | "format"
             | "space" | "dayname" | "monthname" | "to_base64" | "inet_ntoa" | "inet6_ntoa"
-            | "bin_to_uuid" | "st_astext" | "st_aswkt" => text(DEFAULT, 4),
+            | "bin_to_uuid" | "get_format" | "st_astext" | "st_aswkt" => text(DEFAULT, 4),
             "date_format" | "time_format" => match args().nth(1).transpose()? {
                 Some(Kind::Text(_, c)) => text(DEFAULT, c),
                 _ => text(DEFAULT, 4),
@@ -584,7 +589,13 @@ impl Rule<'_> {
             // Bytes.
             "unhex" | "from_base64" | "aes_encrypt" | "aes_decrypt" | "compress" | "uncompress"
             | "random_bytes" | "inet6_aton" | "uuid_to_bin" | "char" | "point" => text(BINARY, 4),
-            "field" | "instr" | "locate" | "position" => match joined(args())? {
+            "field" | "instr" => match joined(args())? {
+                Kind::Text(_, c) => text(BINARY, c),
+                other => other,
+            },
+            // The optional numbers after the strings have no say.
+            "locate" | "position" | "regexp_like" | "regexp_instr" => match joined(args().take(2))?
+            {
                 Kind::Text(_, c) => text(BINARY, c),
                 other => other,
             },
@@ -611,7 +622,9 @@ impl Rule<'_> {
             // The server's own strings.
             "user" | "session_user" | "system_user" | "current_user" | "current_role"
             | "database" | "schema" | "version" => text(SYSTEM, 3),
-            "uuid" | "collation" | "charset" => text(SYSTEM, 4),
+            "uuid" | "collation" | "charset" | "format_bytes" | "format_pico_time" => {
+                text(SYSTEM, 4)
+            }
             // Numbers and temporal values.
             "coercibility" | "connection_id" | "last_insert_id" | "found_rows" | "row_count"
             | "length" | "octet_length" | "char_length" | "character_length" | "bit_length"
@@ -629,7 +642,9 @@ impl Rule<'_> {
             | "last_day" | "makedate" | "maketime" | "from_days" | "to_days" | "to_seconds"
             | "time_to_sec" | "sec_to_time" | "datediff" | "timediff" | "timestampdiff"
             | "convert_tz" | "str_to_date" | "unix_timestamp" | "period_add" | "period_diff"
-            | "inet_aton" | "is_uuid" => Kind::Number,
+            | "inet_aton" | "is_uuid" | "is_ipv4" | "is_ipv6" | "is_ipv4_compat"
+            | "is_ipv4_mapped" | "uuid_short" | "uncompressed_length" | "sleep"
+            | "benchmark" => Kind::Number,
             _ => return self.unknown(e),
         })
     }

@@ -183,6 +183,10 @@ pub struct Diagnostics {
     offset: AtomicI64,
     /// The stored functions the statement may call (see `crate::storedfn`).
     functions: Mutex<crate::storedfn::Held>,
+    /// What stops the statement (see [`crate::sleep`]).
+    cancel: Mutex<Arc<elyra_core::cancel::QueryCancel>>,
+    /// A strict `sql_mode` is set.
+    strict: AtomicBool,
 }
 
 impl Default for Diagnostics {
@@ -207,6 +211,8 @@ impl Default for Diagnostics {
             started: AtomicI64::new(i64::MIN),
             offset: AtomicI64::new(0),
             functions: Mutex::default(),
+            cancel: Mutex::default(),
+            strict: AtomicBool::new(true),
         }
     }
 }
@@ -220,6 +226,14 @@ impl Diagnostics {
     /// from.
     pub(crate) fn functions_mut(&self) -> std::sync::MutexGuard<'_, crate::storedfn::Held> {
         self.functions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn cancel(&self) -> Arc<elyra_core::cancel::QueryCancel> {
+        Arc::clone(&self.cancel.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn set_cancel(&self, cancel: Arc<elyra_core::cancel::QueryCancel>) {
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = cancel;
     }
 
     /// A statement from the client starts: the area is cleared unless the
@@ -446,6 +460,7 @@ impl Diagnostics {
             .store(modes.no_zero_date, Ordering::Relaxed);
         self.no_zero_in_date
             .store(modes.no_zero_in_date, Ordering::Relaxed);
+        self.strict.store(modes.strict, Ordering::Relaxed);
     }
 
     pub fn modes(&self) -> ModeFlags {
@@ -453,6 +468,7 @@ impl Diagnostics {
             error_for_division_by_zero: self.division_by_zero.load(Ordering::Relaxed),
             no_zero_date: self.no_zero_date.load(Ordering::Relaxed),
             no_zero_in_date: self.no_zero_in_date.load(Ordering::Relaxed),
+            strict: self.strict.load(Ordering::Relaxed),
         }
     }
 }
@@ -463,15 +479,18 @@ pub struct ModeFlags {
     pub error_for_division_by_zero: bool,
     pub no_zero_date: bool,
     pub no_zero_in_date: bool,
+    /// `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`.
+    pub strict: bool,
 }
 
 impl Default for ModeFlags {
-    /// MySQL's default `sql_mode` has all three.
+    /// MySQL's default `sql_mode` has them all.
     fn default() -> Self {
         ModeFlags {
             error_for_division_by_zero: true,
             no_zero_date: true,
             no_zero_in_date: true,
+            strict: true,
         }
     }
 }

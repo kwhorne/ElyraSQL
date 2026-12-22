@@ -449,7 +449,7 @@ async fn a_function_that_does_not_exist_is_1305() {
     // MySQL has it, ElyraSQL does not.
     for sql in [
         "SELECT ST_Buffer('a', 1)",
-        "SELECT INET6_ATON('::1')",
+        "SELECT AES_ENCRYPT('a', 'b')",
         "SELECT WEIGHT_STRING('a')",
         "SELECT DEFAULT(a) FROM t",
     ] {

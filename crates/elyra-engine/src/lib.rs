@@ -21,6 +21,8 @@ mod aggspill;
 mod aiembed;
 #[cfg(test)]
 mod before_trigger_sql_tests;
+mod builtin;
+mod callform;
 mod catalog;
 mod cexpr;
 mod colcache;
@@ -83,6 +85,7 @@ mod prepared_full_group_by_tests;
 mod privilege_error_tests;
 mod proc;
 mod procrun;
+mod regexfn;
 mod renameuser;
 #[cfg(test)]
 mod role_host_tests;
@@ -124,6 +127,8 @@ pub mod sqlprepare;
 mod stored_function_tests;
 mod storedfn;
 mod stream;
+mod sleep;
+mod strfn;
 mod sysvars;
 mod tableopts;
 mod trigger;
@@ -3898,7 +3903,7 @@ impl Engine {
                     }
                     exec::select(sess, &self.vindex, &q).await
                 } else {
-                    eval::eval_literal_select(&q)
+                    eval::eval_literal_select(&q).await
                 }
             }
             Statement::CreateTable(ct) => exec::create_table(sess, &self.vindex, ct).await,
@@ -5253,7 +5258,9 @@ pub(crate) fn rewrite_introducers<V: sqlparser::ast::VisitMut>(stmt: &mut V) -> 
                 ("_binary", SqlValue::HexStringLiteral(_)) => Some(value.clone()),
                 ("_utf8mb4" | "_utf8mb3" | "_utf8", SqlValue::HexStringLiteral(hex)) => {
                     let text = hexlit::bytes(hex).and_then(|b| String::from_utf8(b).ok());
-                    Some(text.map_or_else(|| value.clone(), SqlValue::SingleQuotedString))
+                    // Bytes that are no text stay, for `hexlit` to refuse.
+                    marked |= text.is_none();
+                    text.map(SqlValue::SingleQuotedString)
                 }
                 ("_utf8mb4" | "_utf8mb3" | "_utf8", _) => Some(value.clone()),
                 _ => None,

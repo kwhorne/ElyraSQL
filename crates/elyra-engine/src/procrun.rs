@@ -854,6 +854,8 @@ impl Runner<'_> {
                     Some(field) => field,
                     None => (self.eval(expr, frame).await?, Source::of_literal(expr)),
                 };
+                // A sleep killed in it answers, and the function ends.
+                self.sess.check_stopped()?;
                 let value = declared.hold(self.sess, value, &source, name)?;
                 if let Some(returns) = &mut frame.returns {
                     returns.value = Some(value);

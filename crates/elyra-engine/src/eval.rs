@@ -11,7 +11,7 @@ use crate::stream::RowStream;
 use crate::QueryResult;
 
 /// Evaluate a `SELECT` without a `FROM` clause (literals/arithmetic).
-pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
+pub async fn eval_literal_select(q: &Query) -> Result<QueryResult> {
     let select = match q.body.as_ref() {
         SetExpr::Select(s) => s,
         _ => {
@@ -35,7 +35,10 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
                 )))
             }
         };
-        let value = eval_expr(expr)?;
+        let value = match crate::sleep::select_item(expr).await {
+            Some(slept) => slept?,
+            None => crate::sleep::answering(|| eval_expr(expr))?,
+        };
         let ty = match &value {
             // `'2024-01-31' + INTERVAL 1 DAY` is text, its date sent as such.
             _ if crate::predicate::is_interval_text(expr, &|_| None) => ColumnType::Text,
@@ -74,10 +77,8 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         row.append(&mut values[0]);
     }
 
-    Ok(QueryResult::Rows(RowStream::literal(
-        Schema::new(columns),
-        vec![row],
-    )))
+    let rows = RowStream::literal(Schema::new(columns), vec![row]);
+    Ok(QueryResult::Rows(rows.settled()))
 }
 
 pub fn eval_expr(expr: &Expr) -> Result<Value> {

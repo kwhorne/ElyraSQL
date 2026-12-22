@@ -27,6 +27,8 @@ pub struct RowStream {
     diagnostics: Option<std::sync::Arc<crate::diag::Diagnostics>>,
     /// What stops the statement while its rows are read.
     cancel: Option<std::sync::Arc<elyra_core::cancel::QueryCancel>>,
+    /// Its row is there, whatever was killed while it was computed.
+    settled: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -161,6 +163,7 @@ impl RowStream {
             schema,
             diagnostics: None,
             cancel: None,
+            settled: false,
             src: Source::Literal(rows.into_iter()),
         }
     }
@@ -186,6 +189,7 @@ impl RowStream {
             schema: spec.out_schema,
             diagnostics: None,
             cancel: Some(cancel),
+            settled: false,
             src: Source::Scan(Scan {
                 snapshot: db.snapshot()?,
                 prefix,
@@ -226,6 +230,7 @@ impl RowStream {
             schema,
             diagnostics: None,
             cancel: None,
+            settled: false,
             src: Source::Spill(Spill {
                 reader: BufReader::new(file),
                 path,
@@ -236,7 +241,16 @@ impl RowStream {
 
     /// Stop reading rows when `cancel` stops the statement they are of.
     pub fn set_cancel(&mut self, cancel: std::sync::Arc<elyra_core::cancel::QueryCancel>) {
-        self.cancel = Some(cancel);
+        if !self.settled {
+            self.cancel = Some(cancel);
+        }
+    }
+
+    /// Send the rows even if the statement was killed: a `SELECT SLEEP(9)`
+    /// answers with what the sleep it was killed in did.
+    pub(crate) fn settled(mut self) -> Self {
+        self.settled = true;
+        self
     }
 
     /// Raise the conditions of the rows read from here on in `diagnostics`.

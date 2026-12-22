@@ -640,6 +640,9 @@ fn txn_overflow(budget: usize) -> Error {
 
 impl Session {
     pub fn new(db: Db, locks: Arc<LockManager>) -> Self {
+        let cancel = Arc::new(elyra_core::cancel::QueryCancel::new());
+        let diagnostics: Arc<crate::diag::Diagnostics> = Arc::default();
+        diagnostics.set_cancel(cancel.clone());
         let state = State {
             db,
             txn: Mutex::new(None),
@@ -680,7 +683,7 @@ impl Session {
             last_insert_id: std::sync::atomic::AtomicI64::new(0),
             row_count: std::sync::atomic::AtomicI64::new(-1),
             client_found_rows: std::sync::atomic::AtomicBool::new(false),
-            cancel: Arc::new(elyra_core::cancel::QueryCancel::new()),
+            cancel,
             identity: Mutex::new(crate::sessfn::Identity::default()),
             logged_in: std::sync::atomic::AtomicBool::new(false),
             account_gone: std::sync::atomic::AtomicBool::new(false),
@@ -694,7 +697,7 @@ impl Session {
             temp_tables_generation: std::sync::atomic::AtomicU64::new(0),
             temp_created_in_txn: Mutex::new(Vec::new()),
             temp_dropped_in_txn: Mutex::new(Vec::new()),
-            diagnostics: Arc::default(),
+            diagnostics,
             engine: std::sync::OnceLock::new(),
             used_tables: Mutex::new(Vec::new()),
             functions: Mutex::new(Vec::new()),
@@ -934,6 +937,7 @@ impl Session {
     /// outlives it: `COM_RESET_CONNECTION` makes a new session, and a `KILL`
     /// finds the connection all the same. For a session just made.
     pub fn with_cancel_token(mut self, cancel: Arc<elyra_core::cancel::QueryCancel>) -> Self {
+        self.diagnostics.set_cancel(cancel.clone());
         self.state_mut().cancel = cancel;
         self
     }
@@ -1048,6 +1052,7 @@ impl Session {
             error_for_division_by_zero: has_mode("ERROR_FOR_DIVISION_BY_ZERO"),
             no_zero_date: has_mode("NO_ZERO_DATE"),
             no_zero_in_date: has_mode("NO_ZERO_IN_DATE"),
+            strict: has_mode("STRICT_TRANS_TABLES") || has_mode("STRICT_ALL_TABLES"),
         };
         self.diagnostics.set_modes(modes);
         self.only_full_group_by.store(

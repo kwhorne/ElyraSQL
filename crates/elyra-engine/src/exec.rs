@@ -9615,7 +9615,7 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
         sess.definer(),
         &sess.current_role(),
     );
-    predicate::eval_row(&e, &Schema::new(vec![]), &[])
+    crate::sleep::answering(|| predicate::eval_row(&e, &Schema::new(vec![]), &[]))
 }
 
 /// Replace bare identifiers that name a procedure variable with the variable's

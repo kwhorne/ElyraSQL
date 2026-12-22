@@ -213,7 +213,17 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
                 ..Typed::new(ty)
             }))
         }
-        Expr::Substring { .. } | Expr::Trim { .. } => known(T::Text),
+        Expr::Substring { expr, .. } | Expr::Trim { expr, .. } => {
+            let binary = static_type(expr, column, depth).is_some_and(|t| t.ty == T::Bytes);
+            known(if binary { T::Bytes } else { T::Text })
+        }
+        Expr::Convert {
+            charset: Some(charset),
+            ..
+        } => known(match charset.0.last() {
+            Some(name) if name.value.eq_ignore_ascii_case("binary") => T::Bytes,
+            _ => T::Text,
+        }),
         Expr::Extract { .. } => known(T::Int),
         Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
             known(match numeric(static_type(expr, column, depth)?) {
@@ -242,6 +252,15 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         }
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = f.name.0[0].value.to_ascii_lowercase();
+            if let Some(read) = binary_with(&name) {
+                let args = function_arg_exprs(f).ok()?;
+                let read = args.get(read.start..read.end.min(args.len()));
+                if read.unwrap_or(&[]).iter().any(|e| {
+                    static_type(e, column, depth).is_some_and(|typed| typed.ty == T::Bytes)
+                }) {
+                    return known(T::Bytes);
+                }
+            }
             if let Some(ty) = function_type(&name) {
                 return known(ty);
             }
@@ -382,15 +401,23 @@ fn function_type(name: &str) -> Option<ColumnType> {
         | "format" | "hex" | "bin" | "oct" | "conv" | "md5" | "sha" | "sha1" | "sha2" | "quote"
         | "dayname" | "monthname" | "json_unquote" | "json_type" | "json_quote" | "uuid"
         | "user" | "current_user" | "session_user" | "system_user" | "database" | "schema"
-        | "version" | "group_concat" | "substring_index" | "soundex" | "inet_ntoa" => {
-            ColumnType::Text
-        }
+        | "version" | "group_concat" | "substring_index" | "soundex" | "inet_ntoa"
+        | "inet6_ntoa" | "insert" | "make_set" | "export_set" | "bin_to_uuid" | "to_base64"
+        | "format_bytes" | "format_pico_time" | "get_format" | "regexp_substr"
+        | "regexp_replace" | "collation" | "charset" => ColumnType::Text,
+        "unhex" | "char" | "inet6_aton" | "uuid_to_bin" | "random_bytes" | "from_base64"
+        | "compress" | "uncompress" => ColumnType::Bytes,
+        "inet_aton" | "uuid_short" | "crc32" => ColumnType::UInt,
         "length" | "char_length" | "character_length" | "octet_length" | "bit_length" | "ascii"
         | "ord" | "locate" | "instr" | "position" | "field" | "find_in_set" | "strcmp"
         | "month" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute"
         | "second" | "microsecond" | "week" | "weekday" | "weekofyear" | "quarter" | "yearweek"
         | "datediff" | "timestampdiff" | "to_days" | "to_seconds" | "sign" | "count" | "isnull"
-        | "json_length" | "json_depth" | "json_valid" | "json_contains" => ColumnType::Int,
+        | "json_length" | "json_depth" | "json_valid" | "json_contains" | "json_overlaps"
+        | "json_contains_path" | "coercibility" | "bit_count" | "time_to_sec" | "period_add"
+        | "period_diff" | "is_ipv4" | "is_ipv6" | "is_ipv4_compat" | "is_ipv4_mapped"
+        | "is_uuid" | "regexp_like" | "regexp_instr" | "interval" | "sleep" | "benchmark"
+        | "uncompressed_length" => ColumnType::Int,
         "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "pow" | "power" | "sin" | "cos"
         | "tan" | "asin" | "acos" | "atan" | "atan2" | "cot" | "pi" | "rand" | "radians"
         | "degrees" => ColumnType::Float,
@@ -406,6 +433,20 @@ fn function_type(name: &str) -> Option<ColumnType> {
         | "json_arrayagg"
         | "json_objectagg"
         | "json_keys" => ColumnType::Json,
+        _ => return None,
+    })
+}
+
+/// The arguments of the string function `name` of which a binary one makes the
+/// result binary; `None` for a function whose result is never.
+fn binary_with(name: &str) -> Option<std::ops::Range<usize>> {
+    Some(match name {
+        "concat" | "concat_ws" => 0..usize::MAX,
+        "elt" | "make_set" => 1..usize::MAX,
+        "export_set" => 1..4,
+        "lower" | "lcase" | "upper" | "ucase" | "substring" | "substr" | "mid" | "left"
+        | "right" | "trim" | "ltrim" | "rtrim" | "replace" | "reverse" | "repeat" | "lpad"
+        | "rpad" | "insert" | "substring_index" | "soundex" => 0..1,
         _ => return None,
     })
 }
@@ -556,6 +597,17 @@ pub(crate) fn reads_text(name: &str) -> bool {
             | "sha2"
             | "crc32"
             | "quote"
+            | "insert"
+            | "elt"
+            | "make_set"
+            | "export_set"
+            | "soundex"
+            | "to_base64"
+            | "compress"
+            | "regexp_like"
+            | "regexp_instr"
+            | "regexp_substr"
+            | "regexp_replace"
     )
 }
 

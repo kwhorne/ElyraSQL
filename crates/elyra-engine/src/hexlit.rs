@@ -71,7 +71,7 @@ pub(crate) fn is_bit_literal(word: &str) -> bool {
 
 /// The bytes of the bits `bits`, the first one filled up with zeros, as hex
 /// digits; `None` when they are not bits.
-fn bits_to_hex(bits: &str) -> Option<String> {
+pub(crate) fn bits_to_hex(bits: &str) -> Option<String> {
     if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
         return None;
     }
@@ -149,6 +149,18 @@ fn as_strings<V: VisitMut>(node: &mut V) -> Result<()> {
                 }
                 let literal = std::mem::replace(value, SqlValue::Null);
                 *e = Expr::Value(literal);
+            }
+            Expr::IntroducedString {
+                value: SqlValue::HexStringLiteral(hex),
+                ..
+            } => {
+                return ControlFlow::Break(Error::Raised(
+                    1300,
+                    format!(
+                        "Invalid utf8mb4 character string: '{}'",
+                        hex.to_ascii_uppercase()
+                    ),
+                ));
             }
             Expr::Value(literal @ SqlValue::SingleQuotedByteStringLiteral(_)) => {
                 return ControlFlow::Break(not_a_literal(literal));
@@ -445,15 +457,42 @@ impl Numbers {
             | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "degrees"
             | "radians" | "sign" | "sum" | "avg" | "bin" | "oct" | "char" | "interval"
             | "maketime" | "makedate" | "space" | "bit_count" | "sleep" | "from_unixtime"
-            | "from_days" | "sec_to_time" | "inet_ntoa" => 0..usize::MAX,
-            "conv" | "if" | "elt" | "format" => 0..1,
-            "left" | "right" | "repeat" | "substring" | "substr" | "mid" => 1..usize::MAX,
+            | "from_days" | "sec_to_time" | "inet_ntoa" | "conv" | "period_add"
+            | "period_diff" | "random_bytes" | "format_bytes" | "format_pico_time" => {
+                0..usize::MAX
+            }
+            "if" | "elt" | "format" | "make_set" | "export_set" | "benchmark" => 0..1,
+            "left" | "right" | "repeat" | "substring" | "substr" | "mid" | "sha2"
+            | "uuid_to_bin" | "bin_to_uuid" => 1..usize::MAX,
             "lpad" | "rpad" => 1..2,
+            "insert" => 1..3,
+            "locate" | "substring_index" => 2..3,
+            "regexp_instr" | "regexp_substr" => 2..usize::MAX,
+            "regexp_replace" => 3..usize::MAX,
             "nullif" => {
-                if let [first, second] = args.as_mut_slice() {
-                    if marked(second).is_some() && self.is_number(first) {
-                        self.number(second);
-                    }
+                let [first, second] = args.as_mut_slice() else {
+                    return;
+                };
+                if marked(second).is_some() && self.is_number(first) {
+                    self.number(second);
+                } else if marked(first).is_some() && self.is_number(second) {
+                    // Compared as a number, but the bytes when it is not the
+                    // same one.
+                    let bytes = first.clone();
+                    self.number(first);
+                    let equal = Expr::BinaryOp {
+                        left: Box::new(Expr::Nested(Box::new(std::mem::replace(
+                            *first,
+                            Expr::Value(SqlValue::Null),
+                        )))),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(Expr::Nested(Box::new(std::mem::replace(
+                            *second,
+                            Expr::Value(SqlValue::Null),
+                        )))),
+                    };
+                    let null = Expr::Value(SqlValue::Null);
+                    *function = crate::callform::function("IF", vec![equal, null, bytes]);
                 }
                 return;
             }

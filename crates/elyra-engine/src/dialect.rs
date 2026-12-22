@@ -9,7 +9,8 @@
 //! binds more tightly than any operator around it.
 //!
 //! It also parses MySQL 8's `v MEMBER OF (doc)` and `JSON_VALUE(... RETURNING
-//! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]), MySQL's
+//! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]), the
+//! functions with a form of their own (see [`crate::callform`]), MySQL's
 //! `!x`, the compound interval units (see [`crate::interval`]) and the ODBC
 //! escape `{d '2024-01-15'}` (see [`crate::temporal`]).
 //!
@@ -72,7 +73,7 @@ impl Dialect for MySqlDialect {
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
-        infix(parser, expr).or_else(|| BASE.parse_infix(parser, expr, precedence))
+        infix(parser, expr, precedence).or_else(|| BASE.parse_infix(parser, expr, precedence))
     }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
@@ -101,6 +102,9 @@ impl Dialect for MySqlDialect {
 fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
     if jsonvalue::at_json_value(parser) {
         return Some(jsonvalue::parse_json_value(parser));
+    }
+    if let Some(parsed) = crate::callform::parse_prefix(parser) {
+        return Some(parsed);
     }
     // `INTERVAL '1:30' MINUTE_SECOND` and `EXTRACT(DAY_HOUR FROM d)`: MySQL's
     // compound units, which sqlparser does not know.
@@ -144,15 +148,22 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
     None
 }
 
-/// `v MEMBER OF (doc)`.
-fn infix(parser: &mut Parser, expr: &Expr) -> Option<Result<Expr, ParserError>> {
+/// `v MEMBER OF (doc)` and `a SOUNDS LIKE b`.
+fn infix(
+    parser: &mut Parser,
+    expr: &Expr,
+    precedence: u8,
+) -> Option<Result<Expr, ParserError>> {
+    if crate::callform::at_sounds_like(parser) {
+        return Some(crate::callform::parse_sounds_like(parser, expr, precedence));
+    }
     if jsonvalue::at_member_of(parser) {
         return Some(jsonvalue::parse_member_of(parser, expr));
     }
     None
 }
 
-/// MySQL's precedence for `->`, `->>` and `MEMBER OF`.
+/// MySQL's precedence for `->`, `->>`, `MEMBER OF` and `SOUNDS LIKE`.
 fn precedence(dialect: &dyn Dialect, parser: &Parser) -> Option<Result<u8, ParserError>> {
     match parser.peek_token().token {
         // Above multiplication (and unary minus): `column->path` is a
@@ -161,7 +172,9 @@ fn precedence(dialect: &dyn Dialect, parser: &Parser) -> Option<Result<u8, Parse
         // A predicate on a bit expression, as `IN` is in MySQL: above `=`
         // (`a = b MEMBER OF (d)` is `a = (b MEMBER OF (d))`), below `|`
         // and arithmetic (`a + 1 MEMBER OF (d)` tests `a + 1`).
-        _ if jsonvalue::at_member_of(parser) => Some(Ok(dialect.prec_value(Precedence::Pipe))),
+        _ if jsonvalue::at_member_of(parser) || crate::callform::at_sounds_like(parser) => {
+            Some(Ok(dialect.prec_value(Precedence::Pipe)))
+        }
         _ => None,
     }
 }
@@ -291,7 +304,7 @@ impl Dialect for GenericDialect {
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
-        infix(parser, expr).or_else(|| GENERIC.parse_infix(parser, expr, precedence))
+        infix(parser, expr, precedence).or_else(|| GENERIC.parse_infix(parser, expr, precedence))
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
