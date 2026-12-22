@@ -93,9 +93,14 @@ mod routine_check;
 #[cfg(test)]
 mod routine_lock_load_error_tests;
 #[cfg(test)]
+mod routine_privilege_tests;
+#[cfg(test)]
 mod routine_sql_mode_tests;
+mod routineddl;
+mod routinegrant;
 mod rowcmp;
 mod rowdec;
+mod runas;
 mod schemacache;
 #[cfg(test)]
 mod select_position_tests;
@@ -114,6 +119,7 @@ mod window_group_tests;
 mod windowspec;
 #[cfg(test)]
 mod write_privilege_tests;
+pub use exec::filter_status_rows;
 pub use sessfn::Identity;
 mod session;
 mod signal;
@@ -127,6 +133,8 @@ mod stream;
 mod sysvars;
 mod tableopts;
 mod trigger;
+#[cfg(test)]
+mod trigger_order_tests;
 mod unknownfn;
 mod users;
 mod vartype;
@@ -138,6 +146,7 @@ pub use session::{client_table_names, Isolation, PreparedGroupCheck, Session};
 pub use sort::cleanup_stale_tempfiles;
 
 use crate::dialect::MySqlDialect;
+use elyra_core::users::RoutineKind;
 use elyra_core::{CatalogError, ColumnType, Error, Privilege, Result, Schema, Value};
 use elyra_storage::Db;
 use sqlparser::ast::Statement;
@@ -254,6 +263,9 @@ pub struct Engine {
     kill: Option<kill::KillHandler>,
 }
 
+/// The tier an account configured at startup was given, by its name.
+pub type StartupTier = std::sync::Arc<dyn Fn(&str) -> Option<Privilege> + Send + Sync>;
+
 /// The accounts a server has that are stored nowhere: those configured at
 /// startup, and, while it has no accounts at all, whoever logs in.
 #[derive(Clone)]
@@ -272,6 +284,20 @@ pub struct StartupAccounts {
     /// on a server with accounts configured, where `root` is a name like
     /// any other.
     pub root_is_admin: bool,
+    /// The tier an account configured at startup has: what a routine whose
+    /// definer it is may do.
+    pub tier: StartupTier,
+}
+
+impl StartupAccounts {
+    /// The tier of `name`, which is one of these accounts: `configured`'s
+    /// own, and the administrator's for any other.
+    pub(crate) fn tier_of(&self, name: &str) -> Privilege {
+        if (self.open)() || !(self.configured)(name) {
+            return Privilege::Admin;
+        }
+        (self.tier)(name).unwrap_or(Privilege::Read)
+    }
 }
 
 impl Default for StartupAccounts {
@@ -281,6 +307,7 @@ impl Default for StartupAccounts {
             configured: std::sync::Arc::new(|name: &str| name == "root"),
             open: std::sync::Arc::new(|| false),
             root_is_admin: true,
+            tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         }
     }
 }
@@ -477,10 +504,13 @@ impl Engine {
         sess: &Session,
     ) -> Result<Privilege> {
         let privilege = self.login_privilege(privilege, user, sess).await?;
+        let cap = sess.privilege_cap();
         if privilege >= Privilege::Admin || user.is_empty() {
-            return Ok(privilege);
+            return Ok(privilege.min(cap));
         }
-        Ok(privilege.max(users::effective_global(sess, user).await?))
+        Ok(privilege
+            .max(users::effective_global(sess, user).await?)
+            .min(cap))
     }
 
     /// Read what `CURRENT_ROLE()` answers for `user` on `sess` before a
@@ -491,7 +521,11 @@ impl Engine {
     /// it costs a lock and a load. A statement the engine runs for itself
     /// (no account) or inside a procedure or trigger keeps the caller's.
     async fn resolve_current_role(&self, user: &str, sess: &Session) -> Result<()> {
-        if user.is_empty() || sess.definer().is_some() {
+        if user.is_empty() {
+            sess.forget_role_memo();
+            return Ok(());
+        }
+        if !sess.has_roles() {
             return Ok(());
         }
         // Loaded before the read, so a change committed during it leaves the
@@ -940,8 +974,21 @@ impl Engine {
         let Some(sql) = catalog::load_view(sess, view).await? else {
             return Ok(());
         };
-        // A view from before definers were recorded reads as it always has.
+        let body = Statement::Query(Box::new(exec::parse_query(&sql)?));
+        let refused = || Error::ViewRights(format!("{}.{view}", sess.database()));
+        // A view from before definers were recorded reads as it always has,
+        // and whoever reads it calls its functions.
         let Some(security) = exec::recorded_view_security(sess, view).await? else {
+            if self.authorize_calls(user, &body, sess).await.is_err() {
+                return Err(refused());
+            }
+            for inner in read_relations(&body) {
+                if catalog::load_view(sess, &inner).await?.is_some()
+                    && exec::recorded_view_security(sess, &inner).await?.is_none()
+                {
+                    Box::pin(self.authorize_view_body(user, &inner, sess, depth + 1)).await?;
+                }
+            }
             return Ok(());
         };
         let reader = if security.invoker {
@@ -956,11 +1003,50 @@ impl Engine {
                 }
             }
         };
-        let body = Statement::Query(Box::new(exec::parse_query(&sql)?));
-        match Box::pin(self.authorize_reads_at(&reader, &body, sess, depth + 1)).await {
+        let allowed = match Box::pin(self.authorize_reads_at(&reader, &body, sess, depth + 1)).await
+        {
+            Ok(()) => self.authorize_calls(&reader, &body, sess).await,
+            refused => refused,
+        };
+        match allowed {
             Ok(()) => Ok(()),
             Err(e @ Error::ViewRights(_)) => Err(e),
-            Err(_) => Err(Error::ViewRights(format!("{}.{view}", sess.database()))),
+            Err(_) => Err(refused()),
+        }
+    }
+
+    /// Whether `user` may execute every stored function `stmt` itself calls
+    /// (a view's are checked with the view): 1370 for one it may not. The
+    /// functions the called ones call are their own to check.
+    async fn authorize_calls(&self, user: &str, stmt: &Statement, sess: &Session) -> Result<()> {
+        for name in storedfn::recorded_calls(stmt) {
+            if !self
+                .may_execute(user, sess, RoutineKind::Function, &name)
+                .await?
+            {
+                return Err(routinegrant::denied(sess, user, "execute", &name).await);
+            }
+        }
+        Ok(())
+    }
+
+    /// `error`, unless it tells an account that a function is not there which
+    /// it could not call if it were: MySQL answers 1370 for both.
+    async fn hide_function(&self, error: Error, user: &str, sess: &Session) -> Error {
+        let Error::RoutineMissing("FUNCTION", name) = &error else {
+            return error;
+        };
+        // One without its database is SHOW CREATE FUNCTION's.
+        let Some((_, name)) = name.split_once('.') else {
+            return error;
+        };
+        match self
+            .may_execute(user, sess, RoutineKind::Function, name)
+            .await
+        {
+            Ok(true) => error,
+            Ok(false) => routinegrant::denied(sess, user, "execute", name).await,
+            Err(other) => other,
         }
     }
 
@@ -1005,13 +1091,15 @@ impl Engine {
             // the server's authority.
             let view = self.matview_definition(&name, &query, sess)?;
             let query = view.query;
-            if granted >= Privilege::Admin {
-                Box::pin(self.execute_as(&view.ctas, privilege, user, sess)).await?;
-            } else {
+            if granted < Privilege::Admin {
                 self.authorize_matview_create(&name, user, sess).await?;
                 if !user.is_empty() {
                     self.authorize_reads(user, &view.select, sess).await?;
+                    self.authorize_calls(user, &view.select, sess).await?;
                 }
+            }
+            {
+                let _upkeep = runas::upkeep(sess);
                 Box::pin(self.execute_as(&view.ctas, Privilege::Admin, "", sess)).await?;
             }
             let dep = exec::matview_deps_put(sess, &name, &query).await?;
@@ -1033,10 +1121,7 @@ impl Engine {
             let raw_name = rest.trim().trim_end_matches(';');
             let name = mysql_table_name_fragment(raw_name)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            if granted >= Privilege::Admin {
-                self.refresh_matview_atomic(&name, privilege, user, sess)
-                    .await?;
-            } else {
+            if granted < Privilege::Admin {
                 let Some(query) = sess.get(catalog::matview_key(&name)).await? else {
                     return Err(Error::Catalog(
                         CatalogError::Missing,
@@ -1047,10 +1132,12 @@ impl Engine {
                     self.matview_definition(&name, &String::from_utf8_lossy(&query), sess)?;
                 if !user.is_empty() {
                     self.authorize_reads(user, &view.select, sess).await?;
+                    self.authorize_calls(user, &view.select, sess).await?;
                 }
-                self.refresh_matview_atomic(&name, Privilege::Admin, "", sess)
-                    .await?;
             }
+            let _upkeep = runas::upkeep(sess);
+            self.refresh_matview_atomic(&name, Privilege::Admin, "", sess)
+                .await?;
             return Ok(vec![QueryResult::empty_ok()]);
         }
 
@@ -1284,7 +1371,6 @@ impl Engine {
             return Ok(());
         }
         sess.enter_call()?;
-        let _definer = sess.as_definer();
         let around = trigger::Around::new(sess);
         let mut result = Ok(());
         for queued in pending {
@@ -1630,6 +1716,10 @@ impl Engine {
                 return Box::pin(self.execute_as(plain, privilege, user, sess)).await;
             }
         }
+        // So does one of a stored procedure or function.
+        if let Some(plain) = routineddl::plain_head(trimmed) {
+            return Box::pin(self.execute_as(&plain, privilege, user, sess)).await;
+        }
         let head: String = trimmed
             .chars()
             .take(24)
@@ -1685,7 +1775,8 @@ impl Engine {
                         }
                         let granted =
                             Box::pin(self.statement_privilege(privilege, user, sess)).await?;
-                        let writable = !self.node_read_only();
+                        let writable =
+                            !self.node_read_only() && sess.privilege_cap() > Privilege::Read;
                         Box::pin(roles::set_default_role(
                             trimmed, sess, user, granted, writable,
                         ))
@@ -2280,12 +2371,12 @@ impl Engine {
         }
 
         // Triggers (MySQL CREATE/DROP TRIGGER, not parsed by the frontend).
-        if head.starts_with("create trigger") || head.starts_with("create or replace trigger") {
+        if head.starts_with("create trigger") {
             require_privilege(
                 self.statement_privilege(privilege, user, sess).await?,
                 PrivilegedAction::CreateTrigger,
             )?;
-            let mut t = parse_create_trigger(trimmed)?;
+            let (mut t, beside) = parse_create_trigger(trimmed)?;
             let trigger = mysql_named_object(trimmed, "trigger")?;
             t.name = exec::object_ident(sess, &trigger)?;
             let table = mysql_trigger_table(trimmed)?;
@@ -2293,43 +2384,52 @@ impl Engine {
             trigger::check(sess, trimmed, &t).await?;
             // Its body runs under the mode it is created under, as in MySQL.
             t.sql_mode = Some(session::canonical_sql_mode(&sess.sql_mode()));
+            t.created = Some(predicate::wall_micros());
             if session::is_temp_table_name(&t.table) {
                 return Err(Error::TriggerTempTable(
                     session::temp_table_client_name(&t.table).to_string(),
                 ));
             }
+            // And as its definer.
+            t.definer = Some(Box::pin(runas::definer_of_new(sess, true)).await?);
             let _guard = self.lock_trigger_table(sess, &t.table).await?;
             // A trigger of that name: MySQL's 1359, or with IF NOT EXISTS
             // note 4099, the trigger kept. It was replaced, and IF NOT
             // EXISTS read as the trigger's name.
-            if !head.starts_with("create or replace") {
-                if let Some(existing) = catalog::find_trigger(sess, &t.name).await? {
-                    if !mysql_if_not_exists(trimmed, "trigger") {
-                        return Err(Error::Raised(1359, "Trigger already exists".into()));
-                    }
-                    let (database, table) = (sess.database(), existing.table);
-                    let name = t.name.clone();
-                    diag::note(4099, || {
-                        format!(
-                            "Trigger '{name}' already exists on the table '{database}'.'{}'.",
-                            session::temp_table_client_name(&table)
-                        )
-                    });
-                    return Ok(vec![QueryResult::empty_ok()]);
+            let existing = catalog::find_trigger(sess, &t.name).await?;
+            if let Some(existing) = existing {
+                if !mysql_if_not_exists(trimmed, "trigger") {
+                    return Err(Error::Raised(1359, "Trigger already exists".into()));
                 }
+                let database = sess.database();
+                let name = t.name.clone();
+                diag::note(4099, || {
+                    format!(
+                        "Trigger '{name}' already exists on the table '{database}'.'{}'.",
+                        session::temp_table_client_name(&existing.table)
+                    )
+                });
+                return Ok(vec![QueryResult::empty_ok()]);
             }
-            sess.commit_write(
-                vec![
-                    (
-                        catalog::trigger_key(&t.table, &t.name),
-                        bincode::serialize(&t).map_err(|e| Error::Storage(e.to_string()))?,
+            // The table's triggers are numbered in the order they run in:
+            // every one whose place changes is written again.
+            let stored = catalog::stored_triggers(sess, &t.table).await?;
+            let triggers = catalog::in_order(stored.into_iter().map(|(_, other)| other).collect());
+            let beside = beside.as_ref().map(|(after, name)| (*after, name.as_str()));
+            let placed = catalog::place(&triggers, &t, beside).ok_or_else(|| {
+                Error::Raised(
+                    3011,
+                    format!(
+                        "Referenced trigger '{}' for the given action time and event type does \
+                         not exist.",
+                        beside.map_or("", |(_, name)| name)
                     ),
-                    // Name->table index for O(1) DROP TRIGGER.
-                    (catalog::trigname_key(&t.name), t.table.clone().into_bytes()),
-                ],
-                vec![],
-            )
-            .await?;
+                )
+            })?;
+            let mut puts = trigger_writes(&placed)?;
+            // Name->table index for O(1) DROP TRIGGER.
+            puts.push((catalog::trigname_key(&t.name), t.table.clone().into_bytes()));
+            sess.commit_write(puts, vec![]).await?;
             return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("drop trigger") {
@@ -2342,8 +2442,11 @@ impl Engine {
             match catalog::find_trigger(sess, &name).await? {
                 Some(t) => {
                     let _guard = self.lock_trigger_table(sess, &t.table).await?;
+                    let stored = catalog::stored_triggers(sess, &t.table).await?;
+                    let triggers =
+                        catalog::in_order(stored.into_iter().map(|(_, other)| other).collect());
                     sess.commit_write(
-                        vec![],
+                        trigger_writes(&catalog::close_gap(&triggers, &t))?,
                         vec![
                             catalog::trigger_key(&t.table, &t.name),
                             catalog::trigname_key(&t.name),
@@ -2380,158 +2483,15 @@ impl Engine {
             return Ok(vec![exec::purge_binary_logs(sess, &to).await?]);
         }
 
-        // Stored procedures (CREATE/DROP PROCEDURE, CALL): the MySQL BEGIN..END
-        // body is not parsed by the SQL frontend, so handle it here.
-        if head.starts_with("create procedure") || head.starts_with("create or replace procedure") {
-            require_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::CreateProcedure,
-            )?;
-            // The body is parsed now, not first at CALL. A body that cannot be
-            // parsed should fail for the person who wrote it, with the statement
-            // in front of them -- not for whoever calls the procedure later,
-            // after it has been stored and has survived a restart. MySQL's
-            // checks of what it declares and names are made here too.
-            let CreateProcedure {
-                def,
-                definition,
-                label,
-                statements,
-                if_not_exists,
-                ..
-            } = parse_create_procedure(trimmed)?;
-            routine_check::check_procedure(&def.params, label.as_deref(), &statements)?;
-            let procedure = mysql_named_object(trimmed, "procedure")?;
-            let name = exec::object_ident(sess, &procedure)?;
-            // An existing procedure is MySQL's 1304, a note with `IF NOT
-            // EXISTS`; it used to be replaced silently. `CREATE OR REPLACE`
-            // still replaces it.
-            if !head.starts_with("create or replace")
-                && sess.get(catalog::proc_key(&name)).await?.is_some()
-            {
-                let message = format!("PROCEDURE {name} already exists");
-                if if_not_exists {
-                    diag::note(1304, || message);
-                    return Ok(vec![QueryResult::empty_ok()]);
-                }
-                return Err(routine_check::sp_error(1304, message));
-            }
-            let enc = bincode::serialize(&def).map_err(|e| Error::Storage(e.to_string()))?;
-            let source = catalog::ProcSource {
-                name: name.clone(),
-                definition,
-                created: predicate::wall_micros() / 1_000_000 * 1_000_000,
-                // Its body runs under the mode it is created under, as in MySQL.
-                sql_mode: Some(session::canonical_sql_mode(&sess.sql_mode())),
+        // Stored procedures and functions: the MySQL BEGIN..END body is not
+        // parsed by the SQL frontend, so handle them here.
+        if let Some((verb, kind)) = routine_statement(&head) {
+            let caller = runas::Caller { privilege, user };
+            return match verb {
+                "create" => Box::pin(self.create_routine(trimmed, kind, caller, sess)).await,
+                "drop" => Box::pin(self.drop_routine(trimmed, kind, caller, sess)).await,
+                _ => Box::pin(self.alter_routine(trimmed, kind, caller, sess)).await,
             };
-            let source = bincode::serialize(&source).map_err(|e| Error::Storage(e.to_string()))?;
-            sess.commit_write(
-                vec![
-                    (catalog::proc_key(&name), enc),
-                    (catalog::procsrc_key(&name), source),
-                ],
-                vec![],
-            )
-            .await?;
-            return Ok(vec![QueryResult::empty_ok()]);
-        }
-        if head.starts_with("drop procedure") {
-            require_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::DropProcedure,
-            )?;
-            let procedure = mysql_named_object(trimmed, "procedure")?;
-            // A missing procedure is MySQL's 1305 unless `IF EXISTS`, and a
-            // note then; it used to be dropped silently either way. One of
-            // another database is missing too.
-            let missing = match routine_ident(sess, &procedure, "PROCEDURE") {
-                Ok(name) => match sess.get(catalog::proc_key(&name)).await? {
-                    Some(_) => Ok(name),
-                    None => Err(Error::RoutineMissing(
-                        "PROCEDURE",
-                        format!("{}.{name}", sess.database()),
-                    )),
-                },
-                Err(e) => Err(e),
-            };
-            let name = match missing {
-                Ok(name) => name,
-                Err(e @ Error::RoutineMissing(..)) if drop_if_exists(trimmed) => {
-                    diag::note(1305, || e.to_string());
-                    return Ok(vec![QueryResult::empty_ok()]);
-                }
-                Err(e) => return Err(e),
-            };
-            sess.commit_write(
-                vec![],
-                vec![catalog::proc_key(&name), catalog::procsrc_key(&name)],
-            )
-            .await?;
-            return Ok(vec![QueryResult::empty_ok()]);
-        }
-        if head.starts_with("drop function") {
-            require_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::DropFunction,
-            )?;
-            storedfn::check_drop(trimmed)?;
-            let function = mysql_named_object(trimmed, "function")?;
-            let found = match routine_ident(sess, &function, "FUNCTION") {
-                Ok(name) => match sess.get(catalog::func_key(&name)).await? {
-                    Some(_) => Ok(name),
-                    None => Err(Error::RoutineMissing(
-                        "FUNCTION",
-                        format!("{}.{name}", sess.database()),
-                    )),
-                },
-                Err(e) => Err(e),
-            };
-            match found {
-                Ok(name) => {
-                    sess.commit_write(vec![], vec![catalog::func_key(&name)])
-                        .await?
-                }
-                Err(e @ Error::RoutineMissing(..)) if drop_if_exists(trimmed) => {
-                    diag::note(1305, || e.to_string())
-                }
-                Err(e) => return Err(e),
-            }
-            return Ok(vec![QueryResult::empty_ok()]);
-        }
-        // `ALTER PROCEDURE|FUNCTION name characteristic ...`: a missing
-        // routine is MySQL's 1305. Changing an existing one's
-        // characteristics is not supported.
-        if head.starts_with("alter procedure") || head.starts_with("alter function") {
-            require_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::DropProcedure,
-            )?;
-            let (keyword, kind) = if head.starts_with("alter procedure") {
-                ("procedure", "PROCEDURE")
-            } else {
-                ("function", "FUNCTION")
-            };
-            let object = mysql_named_object(trimmed, keyword)?;
-            let name = routine_ident(sess, &object, kind)?;
-            let key = match kind {
-                "FUNCTION" => catalog::func_key(&name),
-                _ => catalog::proc_key(&name),
-            };
-            if sess.get(key).await?.is_none() {
-                return Err(Error::RoutineMissing(
-                    kind,
-                    format!("{}.{name}", sess.database()),
-                ));
-            }
-            return Err(Error::Unsupported(format!("ALTER {kind}")));
-        }
-        if head.starts_with("create function") {
-            require_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::CreateFunction,
-            )?;
-            Box::pin(storedfn::create(self, sess, trimmed)).await?;
-            return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("create aggregate ") {
             return Err(Error::Unsupported("CREATE AGGREGATE FUNCTION".into()));
@@ -2561,7 +2521,7 @@ impl Engine {
         }
         if head.starts_with("call ") {
             let call = trimmed[4..].trim().trim_end_matches(';');
-            let (name, def) = load_called_procedure(trimmed, sess).await?;
+            let (name, def, source) = Box::pin(self.called_procedure(trimmed, user, sess)).await?;
             // Bind arguments to parameters (IN evaluated; OUT/INOUT bound to a
             // @user variable to write back).
             let mut env: std::collections::HashMap<String, Value> =
@@ -2570,7 +2530,6 @@ impl Engine {
             // The arguments are converted to the parameters' types under the
             // caller's sql_mode, before the body starts: an error is the
             // CALL's, which no handler of the procedure takes.
-            let source = catalog::load_proc_source(sess, &name).await?;
             let types: std::collections::HashMap<String, vartype::VarType> = source
                 .iter()
                 .flat_map(|source| proc::Parameter::stored(&source.definition))
@@ -2640,6 +2599,20 @@ impl Engine {
                 var_types: types,
                 ..Default::default()
             };
+            // The definer's rights, or the caller's (see `runas`).
+            let invoker = source
+                .as_ref()
+                .and_then(|source| proc::definition_parts(&source.definition))
+                .is_some_and(|(_, about, _)| about.invoker == Some(true));
+            let program = Box::pin(runas::routine(
+                sess,
+                elyra_core::users::RoutineKind::Procedure,
+                source.as_ref(),
+                invoker,
+                runas::Caller { privilege, user },
+                None,
+            ))
+            .await?;
             sess.enter_procedure(&name)?;
             let mut frame = procrun::Frame {
                 env,
@@ -2648,16 +2621,16 @@ impl Engine {
                 returns: None,
             };
             let r = {
-                let _definer = sess.as_definer();
                 let runner = procrun::Runner {
                     engine: Some(self),
                     sess,
-                    privilege,
-                    user,
+                    privilege: program.privilege,
+                    user: &program.user,
                 };
                 runner.run(&stmts, &mut frame).await
             };
             sess.leave_procedure();
+            drop(program);
             let procrun::Frame { env, mut ctx, .. } = frame;
             // Flow::Exit from an EXIT handler is normal completion.
             if let Err(error) = r {
@@ -2689,7 +2662,9 @@ impl Engine {
             let granted = self.statement_privilege(privilege, user, sess).await?;
             // A read-only node refuses account changes for what it is, not
             // with MySQL's missing-privilege errors.
-            if self.node_read_only()
+            // Nor does an account stored nowhere change accounts through a
+            // definer's rights.
+            if (self.node_read_only() || sess.privilege_cap() < Privilege::Admin)
                 && granted < Privilege::Admin
                 && !users::is_account_show(trimmed)
             {
@@ -3502,7 +3477,7 @@ impl Engine {
                         let names = Box::pin(exec::validate_query_columns(sess, query)).await;
                         if let Err(unknown) = names {
                             if matches!(unknown.mysql_code(), 1054 | 1305) {
-                                return Err(unknown);
+                                return Err(Box::pin(self.hide_function(unknown, user, sess)).await);
                             }
                         }
                     }
@@ -3624,7 +3599,10 @@ impl Engine {
                     Err(_) => sess.rollback_transaction_checkpoint(checkpoint),
                 };
             }
-            let r = r?;
+            let r = match r {
+                Ok(r) => r,
+                Err(error) => return Err(Box::pin(self.hide_function(error, user, sess)).await),
+            };
             // Track ROW_COUNT(): rows changed by DML, or -1 after a result set
             // (matches MySQL).
             sess.set_row_count(r.affected_rows().map_or(-1, |n| n as i64));
@@ -3665,9 +3643,11 @@ impl Engine {
         // not merely "some write". Skipped for Admin/open-auth connections
         // (full access) and for reads/DDL (handled by the tier/Admin gates).
         self.authorize_writes(privilege, user, stmt, sess).await?;
-        // Every table the statement reads, column grants included.
+        // Every table the statement reads, column grants included, and then
+        // the functions it calls, in MySQL's order.
         if !user.is_empty() {
             self.authorize_reads(user, stmt, sess).await?;
+            self.authorize_calls(user, stmt, sess).await?;
         }
         Ok(need)
     }
@@ -3744,10 +3724,12 @@ impl Engine {
             // It shows the reader nothing new: the view's rows are what its
             // definition selects, refreshed or not, and the reader's right to
             // read the view was checked before this statement got here.
+            let _upkeep = (!stale_matviews.is_empty()).then(|| runas::upkeep(sess));
             for table in &stale_matviews {
                 self.refresh_matview(table, Privilege::Admin, "", sess)
                     .await?;
             }
+            drop(_upkeep);
 
             // Pessimistic locking, skipped entirely while no session holds
             // an explicit lock. This session, under LOCK TABLES, may use
@@ -3862,7 +3844,7 @@ impl Engine {
                 eff = e;
             }
         }
-        Ok(eff)
+        Ok(eff.min(sess.privilege_cap()))
     }
 
     async fn execute_stmt(
@@ -4099,7 +4081,19 @@ impl Engine {
             }
             Statement::ShowCreate { obj_type, obj_name } => {
                 use sqlparser::ast::ShowCreateObject;
-                let name = exec::stored_table_ident(sess, &obj_name)?;
+                // MySQL names a routine it does not have without its database.
+                let routine = match obj_type {
+                    ShowCreateObject::Procedure => Some("PROCEDURE"),
+                    ShowCreateObject::Function => Some("FUNCTION"),
+                    _ => None,
+                };
+                let name = match (exec::stored_table_ident(sess, &obj_name), routine) {
+                    (Err(Error::UnknownDatabase(_)), Some(kind)) => {
+                        let name = obj_name.0.last().map(|ident| ident.value.clone());
+                        Err(Error::RoutineMissing(kind, name.unwrap_or_default()))
+                    }
+                    (name, _) => name,
+                }?;
                 match obj_type {
                     // A view answers SHOW CREATE TABLE as SHOW CREATE VIEW, as
                     // in MySQL; mysqldump asks for every view this way.
@@ -4118,8 +4112,12 @@ impl Engine {
                         )),
                     },
                     ShowCreateObject::Trigger => exec::show_create_trigger(sess, &name).await,
-                    ShowCreateObject::Procedure => exec::show_create_procedure(sess, &name).await,
-                    ShowCreateObject::Function => exec::show_create_function(&name),
+                    ShowCreateObject::Procedure => {
+                        exec::show_create_routine(sess, RoutineKind::Procedure, &name).await
+                    }
+                    ShowCreateObject::Function => {
+                        exec::show_create_routine(sess, RoutineKind::Function, &name).await
+                    }
                     ShowCreateObject::Event => {
                         Err(Error::Unsupported("events are not supported".into()))
                     }
@@ -6541,11 +6539,13 @@ fn stmt_targets(stmt: &Statement) -> Vec<String> {
 }
 
 /// Parse `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON table
-/// FOR EACH ROW <body>`.
-fn parse_create_trigger(sql: &str) -> Result<catalog::TriggerDef> {
+/// FOR EACH ROW [{FOLLOWS|PRECEDES} other] <body>`: the trigger, and where
+/// beside the other it goes (`true`: after it).
+#[allow(clippy::type_complexity)]
+fn parse_create_trigger(sql: &str) -> Result<(catalog::TriggerDef, Option<(bool, String)>)> {
     let header =
         proc::trigger_header(&mut proc::Tokens::new(sql)).map_err(|fail| fail.into_error(sql))?;
-    Ok(catalog::TriggerDef {
+    let trigger = catalog::TriggerDef {
         // The caller names it and its table.
         name: String::new(),
         table: String::new(),
@@ -6557,7 +6557,40 @@ fn parse_create_trigger(sql: &str) -> Result<catalog::TriggerDef> {
             .trim()
             .to_string(),
         sql_mode: None,
-    })
+        definer: None,
+        created: None,
+        order: 0,
+    };
+    Ok((trigger, header.beside))
+}
+
+/// The writes that store `triggers`.
+fn trigger_writes(triggers: &[catalog::TriggerDef]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut puts = Vec::with_capacity(triggers.len());
+    for t in triggers {
+        let value = bincode::serialize(t).map_err(|e| Error::Storage(e.to_string()))?;
+        puts.push((catalog::trigger_key(&t.table, &t.name), value));
+    }
+    Ok(puts)
+}
+
+/// Whether the statement that starts with `head` creates, drops or alters a
+/// stored procedure or function: the verb, and which.
+fn routine_statement(head: &str) -> Option<(&'static str, elyra_core::users::RoutineKind)> {
+    use elyra_core::users::RoutineKind::{Function, Procedure};
+    [
+        ("create procedure", "create", Procedure),
+        ("create or replace procedure", "create", Procedure),
+        ("create function", "create", Function),
+        ("drop procedure", "drop", Procedure),
+        ("drop function", "drop", Function),
+        ("alter procedure", "alter", Procedure),
+        ("alter function", "alter", Function),
+    ]
+    .into_iter()
+    // The head is cut at 24 characters.
+    .find(|(start, _, _)| head.starts_with(&start[..start.len().min(24)]))
+    .map(|(_, verb, kind)| (verb, kind))
 }
 
 /// The text of a `LOAD DATA` file, or MySQL's error for one it cannot read:
@@ -6667,22 +6700,6 @@ fn routine_ident(
     }
 }
 
-/// The stored procedure the `CALL` `sql` names, and its name.
-async fn load_called_procedure(sql: &str, sess: &Session) -> Result<(String, proc::ProcDef)> {
-    let procedure = mysql_named_object(sql, "call")?;
-    let name = routine_ident(sess, &procedure, "PROCEDURE")?;
-    match sess.get(catalog::proc_key(&name)).await? {
-        Some(b) => Ok((
-            name,
-            bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
-        )),
-        None => Err(Error::RoutineMissing(
-            "PROCEDURE",
-            format!("{}.{name}", sess.database()),
-        )),
-    }
-}
-
 /// MySQL's checks of a `CALL`'s arguments: as many as the procedure has
 /// parameters (1318), and a variable for each OUT or INOUT one (1414). In a
 /// procedure a local variable is one too: it reaches here as a user variable
@@ -6783,7 +6800,8 @@ fn parse_create_procedure(sql: &str) -> Result<CreateProcedure> {
     };
     // The characteristics, then the body: one statement, a block or any
     // other.
-    proc::Characteristics::parse(&mut t).map_err(failed)?;
+    let about = proc::Characteristics::parse(&mut t).map_err(failed)?;
+    routineddl::sql_only(&about)?;
     let body = proc::parse_body(sql, t.at(), &params).map_err(failed)?;
     proc::Tokens::at_byte(sql, body.end)
         .end_of_statement()
@@ -6912,8 +6930,10 @@ enum PrivilegedAction {
     PurgeBinaryLogs,
     CreateProcedure,
     DropProcedure,
+    AlterProcedure,
     CreateFunction,
     DropFunction,
+    AlterFunction,
     Statement(Privilege),
 }
 
@@ -6932,8 +6952,10 @@ impl PrivilegedAction {
             | Self::PurgeBinaryLogs
             | Self::CreateProcedure
             | Self::DropProcedure
+            | Self::AlterProcedure
             | Self::CreateFunction
-            | Self::DropFunction => Privilege::Admin,
+            | Self::DropFunction
+            | Self::AlterFunction => Privilege::Admin,
         }
     }
 
@@ -6953,6 +6975,8 @@ impl PrivilegedAction {
             Self::DropProcedure => "DROP PROCEDURE",
             Self::CreateFunction => "CREATE FUNCTION",
             Self::DropFunction => "DROP FUNCTION",
+            Self::AlterProcedure => "ALTER PROCEDURE",
+            Self::AlterFunction => "ALTER FUNCTION",
             Self::Statement(_) => "statement",
         }
     }
@@ -7199,7 +7223,9 @@ fn rewrite_session_functions(
             sess.time_zone_offset_minutes(),
         );
         if sessfn::resolves_identity(stmt) {
-            sessfn::rewrite_identity(stmt, &sess.identity(), sess.definer(), &sess.current_role());
+            let definer = sess.definer();
+            let roles = sess.current_role();
+            sessfn::rewrite_identity(stmt, &sess.identity(), definer.as_deref(), &roles);
         }
         // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
         nestjoin::flatten(stmt);
@@ -10951,7 +10977,8 @@ mod mysqldump_statement_tests {
         let rebuilt = text(&engine, &s, "SHOW CREATE PROCEDURE old_proc", 2).await;
         assert_eq!(
             rebuilt,
-            "CREATE DEFINER=`root`@`%` PROCEDURE `old_proc`(a, OUT n, INOUT m)\nBEGIN\n\
+            "CREATE DEFINER=`root`@`%` PROCEDURE `old_proc`(a, OUT n, INOUT m)\n    \
+             SQL SECURITY INVOKER\nBEGIN\n\
              SELECT COUNT(*) INTO n FROM pc; SET m = m + a;\nEND"
         );
         // ... which recreates a procedure that does the same.
@@ -16053,10 +16080,11 @@ mod granted_role_tests {
                 .await
                 .err()
                 .expect(sql);
-            // MySQL's 1142 where MySQL names a table, ElyraSQL's own
-            // refusal for the rest.
+            // MySQL's 1142 where MySQL names a table, its 1044 for a
+            // routine, ElyraSQL's own refusal for the rest.
             assert!(
-                error.mysql_code() == 1142 || error.to_string().contains("access denied"),
+                matches!(error.mysql_code(), 1044 | 1142)
+                    || error.to_string().contains("access denied"),
                 "{sql}: {error}"
             );
         }

@@ -2291,10 +2291,12 @@ pub async fn serve_on(
     {
         let auth = auth.clone();
         let open = auth.clone();
+        let tiers = auth.clone();
         engine.set_startup_accounts(elyra_engine::StartupAccounts {
             root_is_admin: !auth.has_startup_accounts(),
             configured: Arc::new(move |name: &str| auth.is_startup_account(name)),
             open: Arc::new(move || open.is_open()),
+            tier: Arc::new(move |name: &str| tiers.startup_tier(name)),
         });
     }
     warn_ambiguous_account_names(&engine, &auth).await;
