@@ -17,7 +17,8 @@ use crate::diag::{self, Condition, Diagnostics, Level};
 use crate::proc::{self, Flow, HandlerKind, ProcCtx, ProcStmt, SetTarget};
 use crate::routine_check::sp_error;
 use crate::signal::{self, Operand, Stacked, Target};
-use crate::{exec, split_select_into, subst_proc, sysvars, truthy, typed_variable};
+use crate::vartype::{Source, VarType};
+use crate::{exec, split_select_into, subst_proc, sysvars, truthy};
 use crate::{Engine, IntoTarget, QueryResult, Session};
 
 /// The variable a simple CASE keeps its operand in while a WHEN is compared
@@ -75,8 +76,36 @@ impl Frame<'_> {
         Ok(exec::substitute_vars_pasted(
             &self.with_row(sql)?,
             &self.env,
-            |name| self.ctx.var_types.get(name).map(|(_, digits)| *digits),
+            &self.ctx.var_types,
         ))
+    }
+
+    /// The value of `expr` for a variable of type `target`, when `expr` is
+    /// only the name of a variable or a column of the trigger's row: MySQL
+    /// copies a field to a field, which is not quite as it stores a computed
+    /// value (see [`Source`]).
+    fn field(&self, expr: &str, target: &VarType) -> Option<(Value, Source)> {
+        let mut t = proc::Tokens::new(expr);
+        let mut names = vec![t.name()?];
+        if self.row.is_some() && t.take_punct(b'.') {
+            names.push(t.name()?);
+        }
+        if !t.at_statement_end() {
+            return None;
+        }
+        if let [name] = names.as_slice() {
+            let key = name.to_ascii_lowercase();
+            let ty = self.ctx.var_types.get(&key)?;
+            return Some(ty.as_source(self.env.get(&key)?.clone(), target));
+        }
+        let row = self.row.as_ref()?;
+        let column = row
+            .schema
+            .columns
+            .iter()
+            .find(|c| crate::predicate::identifier_eq(&c.name, &names[1]))?;
+        let value = self.operand(&Operand::Qualified(names)).ok()??;
+        Some(target.column_source(value, column))
     }
 
     fn operand(&self, operand: &Operand) -> Result<Option<Value>> {
@@ -105,6 +134,24 @@ impl Frame<'_> {
     }
 }
 
+/// Whether a handler declared in `rest` is one for `raised`.
+fn hides(rest: &[ProcStmt], ctx: &ProcCtx, raised: &Condition) -> bool {
+    let mut conditions = None;
+    rest.iter().any(|stmt| match stmt {
+        ProcStmt::DeclareCondition { name, value } => {
+            conditions
+                .get_or_insert_with(|| ctx.conditions.clone())
+                .insert(name.to_ascii_lowercase(), value.clone());
+            false
+        }
+        ProcStmt::DeclareHandler(h) => {
+            let handler = h.resolved(conditions.as_ref().unwrap_or(&ctx.conditions));
+            proc::find_handler(&[handler], raised).is_some()
+        }
+        _ => false,
+    })
+}
+
 impl Runner<'_> {
     fn area(&self) -> &Diagnostics {
         self.sess.diagnostics()
@@ -129,7 +176,7 @@ impl Runner<'_> {
     }
 
     async fn run_statements(&self, stmts: &[ProcStmt], frame: &mut Frame<'_>) -> Result<Flow> {
-        for stmt in stmts {
+        for (at, stmt) in stmts.iter().enumerate() {
             let flow = match stmt {
                 ProcStmt::Leave(label) => Flow::Leave(label.clone()),
                 ProcStmt::Iterate(label) => Flow::Iterate(label.clone()),
@@ -170,7 +217,10 @@ impl Runner<'_> {
                         .insert(name.to_ascii_lowercase(), query.clone());
                     Flow::Normal
                 }
-                _ => Box::pin(self.run_instruction(stmt, frame)).await?,
+                ProcStmt::Declare { .. } => {
+                    Box::pin(self.run_instruction(stmt, &stmts[at + 1..], frame)).await?
+                }
+                _ => Box::pin(self.run_instruction(stmt, &[], frame)).await?,
             };
             if flow != Flow::Normal {
                 return Ok(flow);
@@ -180,8 +230,13 @@ impl Runner<'_> {
     }
 
     /// Run a statement that is no control flow, and any handler for what it
-    /// raises.
-    async fn run_instruction(&self, stmt: &ProcStmt, frame: &mut Frame<'_>) -> Result<Flow> {
+    /// raises. `rest` is what follows a declaration in its block.
+    async fn run_instruction(
+        &self,
+        stmt: &ProcStmt,
+        rest: &[ProcStmt],
+        frame: &mut Frame<'_>,
+    ) -> Result<Flow> {
         // A statement that reads the area leaves what it reads, and what is
         // in it has been offered to the handlers already.
         let reads_area = match stmt {
@@ -196,7 +251,7 @@ impl Runner<'_> {
         if reads_area && outcome.is_ok() {
             return Ok(Flow::Normal);
         }
-        self.handle(outcome, frame)
+        self.handle(outcome, rest, frame)
             .await
             .map(|flow| flow.unwrap_or(Flow::Normal))
     }
@@ -204,7 +259,16 @@ impl Runner<'_> {
     /// Offer what an instruction raised to the handlers: its error, or else
     /// the last of its warnings and notes that has one. The flow of the
     /// handler that ran, `None` when none did; the error when none takes it.
-    async fn handle(&self, outcome: Result<()>, frame: &mut Frame<'_>) -> Result<Option<Flow>> {
+    ///
+    /// The error of a `DEFAULT` that a handler declared after it, in `rest`,
+    /// is for is taken by none: that one is not active yet, and it hides an
+    /// outer block's all the same, as in MySQL.
+    async fn handle(
+        &self,
+        outcome: Result<()>,
+        rest: &[ProcStmt],
+        frame: &mut Frame<'_>,
+    ) -> Result<Option<Flow>> {
         let Err(error) = outcome else {
             if frame.ctx.handlers.is_empty() || self.area().is_empty() {
                 return Ok(None);
@@ -237,7 +301,11 @@ impl Runner<'_> {
         }
         self.area().push_error(&error);
         let raised = Condition::of_error(&error);
-        let Some(handler) = proc::find_handler(&frame.ctx.handlers, &raised) else {
+        let handler = match hides(rest, &frame.ctx, &raised) {
+            true => None,
+            false => proc::find_handler(&frame.ctx.handlers, &raised),
+        };
+        let Some(handler) = handler else {
             return Err(error);
         };
         let at = self.area().conditions().len().saturating_sub(1);
@@ -477,7 +545,7 @@ impl Runner<'_> {
         }
         self.area().clear();
         let not_found = sp_error(1339, "Case not found for CASE statement".into());
-        self.handle(Err(not_found), frame)
+        self.handle(Err(not_found), &[], frame)
             .await
             .map(|flow| flow.unwrap_or(Flow::Normal))
     }
@@ -544,7 +612,7 @@ impl Runner<'_> {
             Ok(value) => (Some(value), Ok(())),
             Err(error) => (None, Err(error)),
         };
-        Ok(match (self.handle(outcome, frame).await?, value) {
+        Ok(match (self.handle(outcome, &[], frame).await?, value) {
             (None, Some(value)) => Checked::Value(value),
             (flow, _) => Checked::Handled(flow.unwrap_or(Flow::Normal)),
         })
@@ -569,38 +637,101 @@ impl Runner<'_> {
                 ))
                 .await;
                 self.sess.set_row_count(row_count);
-                Ok(row?.0.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
+                Ok(row?.1.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
             }
-            _ => exec::eval_scalar_as(self.sess, &subst_proc(&expr, &frame.env, self.sess)),
+            _ => exec::eval_scalar_as(
+                self.sess,
+                &subst_proc(&expr, &frame.env, &frame.ctx.var_types, self.sess),
+            ),
         }
     }
 
-    /// Set the local variable or parameter `name`, as a column of its type is
-    /// set: in strict mode, what would be a warning is an error.
-    fn assign(&self, name: &str, value: Value, frame: &mut Frame<'_>) -> Result<()> {
+    /// Set the local variable or parameter `name` to `value`, converted to
+    /// its declared type: in strict mode, what does not fit is an error, and
+    /// the variable is NULL after it, as in MySQL.
+    fn assign(
+        &self,
+        name: &str,
+        value: Value,
+        source: &Source,
+        frame: &mut Frame<'_>,
+    ) -> Result<()> {
         let key = name.to_ascii_lowercase();
-        let value = typed_variable(&frame.ctx, &key, value, self.sess)?;
+        let stored = match frame.ctx.var_types.get(&key) {
+            Some(ty) => ty.store(name, value, source, self.sess.strict_sql_mode()),
+            None => Ok(value),
+        };
+        let (value, outcome) = match stored {
+            Ok(value) => (value, Ok(())),
+            Err(error) => (Value::Null, Err(error)),
+        };
         frame.env.insert(key, value);
-        Ok(())
+        outcome
+    }
+
+    /// Set the variable `name` to what GET DIAGNOSTICS read: what does not
+    /// fit is cut without a word, in strict mode too, so that a handler can
+    /// read a message into a variable shorter than it. For JSON that is none
+    /// the error is added to the conditions, and the variable is NULL.
+    fn assign_diagnostic(&self, name: &str, value: Value, frame: &mut Frame<'_>) {
+        let key = name.to_ascii_lowercase();
+        let value = match frame.ctx.var_types.get(&key) {
+            Some(ty) => diag::quiet(|| ty.store(name, value, &Source::Computed, false)),
+            None => Ok(value),
+        };
+        let value = value.unwrap_or_else(|error| {
+            self.area().push_error(&error);
+            Value::Null
+        });
+        frame.env.insert(key, value);
+    }
+
+    /// Set the variable `name` to the expression `expr`.
+    async fn assign_expression(&self, name: &str, expr: &str, frame: &mut Frame<'_>) -> Result<()> {
+        // A local variable is stored as a column is: in strict mode, what
+        // would be a warning is an error (1441, 1365).
+        let _strict = diag::strict_write(self.sess.strict_sql_mode());
+        let known = frame.ctx.var_types.get(&name.to_ascii_lowercase());
+        let (value, source) = match known.and_then(|ty| frame.field(expr, ty)) {
+            Some(field) => field,
+            None => match self.eval(expr, frame).await {
+                Ok(value) => (value, Source::of_literal(expr)),
+                Err(error) => {
+                    frame.env.insert(name.to_ascii_lowercase(), Value::Null);
+                    return Err(error);
+                }
+            },
+        };
+        self.assign(name, value, &source, frame)
     }
 
     /// Run one statement that is no control flow, but for its handlers.
     async fn execute(&self, stmt: &ProcStmt, frame: &mut Frame<'_>) -> Result<()> {
         match stmt {
             ProcStmt::Declare { name, default, ty } => {
-                // A local variable is stored as a column is: in strict
-                // mode, what would be a warning is an error (1441, 1365).
-                let _strict = diag::strict_write(self.sess.strict_sql_mode());
-                let value = match default {
-                    Some(expr) => self.eval(expr, frame).await?,
-                    None => Value::Null,
-                };
                 let key = name.to_ascii_lowercase();
+                // Its DEFAULT may name the variable it hides.
+                let default = match default {
+                    Some(expr) => {
+                        let _strict = diag::strict_write(self.sess.strict_sql_mode());
+                        match ty.as_ref().and_then(|ty| frame.field(expr, ty)) {
+                            Some(field) => Ok(field),
+                            None => self
+                                .eval(expr, frame)
+                                .await
+                                .map(|value| (value, Source::of_literal(expr))),
+                        }
+                    }
+                    None => Ok((Value::Null, Source::Computed)),
+                };
                 match ty {
-                    Some(ty) => frame.ctx.var_types.insert(key, ty.clone()),
+                    Some(ty) => frame.ctx.var_types.insert(key.clone(), ty.clone()),
                     None => frame.ctx.var_types.remove(&key),
                 };
-                self.assign(name, value, frame)
+                // It is declared, and NULL, whatever becomes of its DEFAULT.
+                frame.env.insert(key, Value::Null);
+                let (value, source) = default?;
+                self.assign(name, value, &source, frame)
             }
             ProcStmt::Set { target, expr } => {
                 let row_count = self.sess.row_count();
@@ -648,7 +779,7 @@ impl Runner<'_> {
                             if !frame.env.contains_key(&name.to_ascii_lowercase()) {
                                 return Err(Error::UndeclaredVariable(name));
                             }
-                            self.assign(&name, value, frame)?;
+                            self.assign_diagnostic(&name, value, frame);
                         }
                     }
                 }
@@ -702,9 +833,7 @@ impl Runner<'_> {
                 if frame.env.contains_key(&name.to_ascii_lowercase())
                     || !sysvars::is_system_variable(name) =>
             {
-                let _strict = diag::strict_write(self.sess.strict_sql_mode());
-                let value = self.eval(expr, frame).await?;
-                return self.assign(name, value, frame);
+                return self.assign_expression(name, expr, frame).await;
             }
             SetTarget::Name(name) => system(&format!("SESSION {name}")),
             SetTarget::System(name) => system(name),
@@ -712,7 +841,12 @@ impl Runner<'_> {
             SetTarget::Qualified(name) => return Err(sysvars::unknown(name)),
         };
         // The session's variable; its sql_mode the CALL puts back when it ends.
-        let expr = subst_proc(&frame.with_row(expr)?, &frame.env, self.sess);
+        let expr = subst_proc(
+            &frame.with_row(expr)?,
+            &frame.env,
+            &frame.ctx.var_types,
+            self.sess,
+        );
         let sql = format!("SET {name} = {expr}");
         Box::pin(
             self.engine()?
@@ -740,7 +874,7 @@ impl Runner<'_> {
             }
         }
         let query = frame.with_variables(query)?;
-        let (row, more) = Box::pin(self.engine()?.select_into_row(
+        let (schema, row, more) = Box::pin(self.engine()?.select_into_row(
             &query,
             targets.len(),
             self.privilege,
@@ -750,10 +884,18 @@ impl Runner<'_> {
         .await?;
         let found = row.is_some();
         self.sess.set_row_count(i64::from(found));
-        for (target, value) in targets.iter().zip(row.unwrap_or_default()) {
+        let row = schema.columns.iter().zip(row.unwrap_or_default());
+        for (target, (column, value)) in targets.iter().zip(row) {
             match target {
                 IntoTarget::User(name) => self.sess.set_user_var(name, value),
-                IntoTarget::Local(name) => self.assign(name, value, frame)?,
+                IntoTarget::Local(name) => {
+                    let ty = frame.ctx.var_types.get(&name.to_ascii_lowercase());
+                    let (value, source) = match ty {
+                        Some(ty) => ty.column_source(value, column),
+                        None => (value, Source::Computed),
+                    };
+                    self.assign(name, value, &source, frame)?;
+                }
             }
         }
         if more {
@@ -820,7 +962,8 @@ impl Runner<'_> {
             let value = self.sess.user_var(variable);
             self.sess.remove_user_var(variable);
             if ran.is_ok() {
-                self.assign(local, value, frame)?;
+                // The parameter it comes from is a variable too.
+                self.assign(local, value, &Source::Varchar, frame)?;
             }
         }
         let results = match ran {
@@ -902,7 +1045,12 @@ impl Runner<'_> {
                 }
                 cur.pos += 1;
                 for (var, value) in vars.iter().zip(row) {
-                    self.assign(var, value, frame)?;
+                    // What a cursor reads is a column of its own.
+                    let source = match value {
+                        Value::Text(_) => Source::Varchar,
+                        _ => Source::Computed,
+                    };
+                    self.assign(var, value, &source, frame)?;
                 }
             }
             _ => {}

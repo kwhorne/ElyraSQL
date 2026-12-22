@@ -7,6 +7,7 @@ use crate::cexpr::CExpr;
 use crate::diag::{self, Level};
 use crate::session::Session;
 use crate::trigger;
+use crate::vartype::VarType;
 use crate::viewtype::ViewColumn;
 use elyra_core::{
     CatalogError, ColumnDef, ColumnType, DuplicateError, Error, Result, Schema, Value,
@@ -9011,24 +9012,41 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
 
 /// Replace bare identifiers that name a procedure variable with the variable's
 /// SQL literal, leaving string literals and qualified names untouched.
-pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String, Value>) -> String {
+#[cfg(test)]
+fn substitute_vars(sql: &str, env: &std::collections::HashMap<String, Value>) -> String {
     substitute_vars_with(sql, env, |_, v| typed_sql_literal(v))
 }
 
-/// [`substitute_vars`] for a statement that runs from its text: the values
-/// are marked as pasted ([`pasted_sql_literal`]). A variable declared with
-/// fractional digits (`digits`, by name) is put in with that many: a
-/// `DATETIME(3)` parameter is a DATETIME(3) to the statement, as in MySQL.
+/// Replace bare identifiers that name a procedure variable with the variable's
+/// SQL literal, leaving string literals and qualified names untouched. A value
+/// is written as its variable's type in `types` is (see [`VarType::literal`]).
+pub(crate) fn substitute_typed_vars(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+    types: &std::collections::HashMap<String, VarType>,
+) -> String {
+    substitute_vars_with(sql, env, |name, v| {
+        types
+            .get(name)
+            .and_then(|ty| ty.literal(v, value_sql_literal))
+            .unwrap_or_else(|| typed_sql_literal(v))
+    })
+}
+
+/// [`substitute_typed_vars`] for a statement that runs from its text: the
+/// values are marked as pasted ([`pasted_sql_literal`]). A variable declared
+/// with fractional digits is put in with that many: a `DATETIME(3)` parameter
+/// is a DATETIME(3) to the statement, as in MySQL.
 pub(crate) fn substitute_vars_pasted(
     sql: &str,
     env: &std::collections::HashMap<String, Value>,
-    digits: impl Fn(&str) -> Option<u8>,
+    types: &std::collections::HashMap<String, VarType>,
 ) -> String {
     substitute_vars_with(sql, env, |name, v| {
-        match typed_literal_digits(v, digits(name)) {
-            Some(literal) => literal,
-            None => pasted_sql_literal(v),
-        }
+        let ty = types.get(name);
+        typed_literal_digits(v, ty.and_then(VarType::fractional_digits))
+            .or_else(|| ty?.literal(v, pasted_sql_literal))
+            .unwrap_or_else(|| pasted_sql_literal(v))
     })
 }
 
@@ -9077,7 +9095,7 @@ fn substitute_vars_with(
             if !prev_dot && !next_dot && !after_as && env.contains_key(&lw) {
                 match limit_operand_value(&env[&lw]) {
                     Some(count) if limit_names.contains(&byte_at[start]) => {
-                        out.push_str(&literal(&lw, &Value::UInt(count)))
+                        out.push_str(&count.to_string())
                     }
                     _ => out.push_str(&literal(&lw, &env[&lw])),
                 }
@@ -9502,7 +9520,10 @@ pub(crate) fn assign_new_column(
     let expr = substitute_newold(expr, schema, Some(row), old)?;
     let value = if expr.contains('@') {
         let no_locals = std::collections::HashMap::new();
-        eval_scalar_as(db, &crate::subst_proc(&expr, &no_locals, db))?
+        eval_scalar_as(
+            db,
+            &crate::subst_proc(&expr, &no_locals, &Default::default(), db),
+        )?
     } else {
         eval_scalar_as(db, &expr)?
     };
@@ -19770,7 +19791,17 @@ fn coerce_assigned(
     ignore: bool,
     row_number: usize,
 ) -> Result<Value> {
-    if db.strict_sql_mode() && !ignore {
+    assigned_value(db.strict_sql_mode() && !ignore, v, col, row_number)
+}
+
+/// `v` stored in `col`, in strict mode or not (see [`coerce_assigned`]).
+pub(crate) fn assigned_value(
+    strict: bool,
+    v: Value,
+    col: &ColumnDef,
+    row_number: usize,
+) -> Result<Value> {
+    if strict {
         // MySQL's 1292 names the row: `Incorrect date value: '0000-00-00'
         // for column 'd' at row 1`.
         return coerce_to_column(v, col, true).map_err(|error| match error {
@@ -21258,11 +21289,21 @@ fn ident_name(e: &Expr) -> Option<&str> {
 /// A routine's integer variable as a `LIMIT` operand, as MySQL reads it:
 /// NULL is 0, a negative number the unsigned one of the same bits (`LIMIT n`
 /// with `n = -1` is every row). `None`: the value as it is.
+///
+/// `CREATE` refuses a variable of another type there, but a routine that a
+/// version before that check stored has one, and it ran as long as the value
+/// was a whole number: `'2'` of a VARCHAR, 2.00 and 2e0 are 2 for it.
 fn limit_operand_value(value: &Value) -> Option<u64> {
     match value {
         Value::Null => Some(0),
         Value::Int(i) if *i < 0 => Some(*i as u64),
-        _ => None,
+        Value::Int(_) | Value::UInt(_) => None,
+        other => {
+            let text = other.to_wire_string()?;
+            let number: f64 = text.trim_end_matches('\0').trim().parse().ok()?;
+            let whole = number.fract() == 0.0 && number.abs() < 9e15;
+            whole.then_some(number as i64 as u64)
+        }
     }
 }
 
@@ -30985,29 +31026,12 @@ fn coerce_default(v: Value, col: &ColumnDef) -> Result<Value> {
     }
 }
 
-/// `v` set to the procedure variable `name` declared as the date or time
-/// `ty` with `digits` fractional digits: converted and rounded as a column of
-/// the type converts it, in strict SQL mode or not.
-pub(crate) fn typed_variable(
-    name: &str,
-    v: Value,
-    ty: &ColumnType,
-    digits: u8,
-    strict: bool,
-) -> Result<Value> {
-    // A zero month or day (`'2024-00-10'`) is kept where `NO_ZERO_IN_DATE`
-    // allows it, as MySQL keeps it; ElyraSQL's dates cannot hold one, and
-    // it was the zero date.
-    if matches!(ty, ColumnType::Date | ColumnType::DateTime)
-        && matches!(v, Value::Text(_))
+/// Whether `v` is text for a date with a zero month or day that `sql_mode`
+/// has no `NO_ZERO_IN_DATE` against.
+pub(crate) fn zero_in_date_kept(v: &Value) -> bool {
+    matches!(v, Value::Text(_))
         && !diag::modes().no_zero_in_date
-        && stored_datetime_checked(&v) == Err(elyra_core::datetime::NotADate::ZeroInDate)
-    {
-        return Ok(v);
-    }
-    let mut column = ColumnDef::new(name, ty.clone(), true);
-    column.result_metadata.fractional_digits = Some(digits);
-    coerce_to_column(v, &column, strict)
+        && stored_datetime_checked(v) == Err(elyra_core::datetime::NotADate::ZeroInDate)
 }
 
 /// `v` as written to `col`, in strict SQL mode or not: converted to its
