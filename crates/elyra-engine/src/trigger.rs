@@ -85,6 +85,9 @@ fn runs_sql(body: &str) -> bool {
         "row_count",
         "found_rows",
     ];
+    if crate::storedfn::text_calls(body) {
+        return true;
+    }
     crate::spanned_tokens(body)
         .into_iter()
         .any(|(kind, range)| {
@@ -99,10 +102,17 @@ impl RowTrigger {
     /// The trigger `t`, parsed once for as long as its text stays. A
     /// statement that writes row by row asks for each row.
     fn of(t: &TriggerDef) -> Result<Arc<RowTrigger>> {
-        type Parsed = std::collections::HashMap<(bool, String, String), Arc<RowTrigger>>;
+        type Parsed = std::collections::HashMap<(bool, u64, String, String), Arc<RowTrigger>>;
         static PARSED: std::sync::OnceLock<std::sync::RwLock<Parsed>> = std::sync::OnceLock::new();
         let parsed = PARSED.get_or_init(Default::default);
-        let key = (t.before, t.sql_mode().to_string(), t.body.clone());
+        // Whether it runs SQL depends on the stored functions there are.
+        let functions = crate::storedfn::generation();
+        let key = (
+            t.before,
+            functions,
+            t.sql_mode().to_string(),
+            t.body.clone(),
+        );
         if let Some(trigger) = parsed.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(trigger.clone());
         }

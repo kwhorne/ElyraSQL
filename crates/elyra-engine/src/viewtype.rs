@@ -553,6 +553,14 @@ pub(crate) fn numeric_result_type(
 }
 
 fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option<ViewColumn> {
+    // A stored function's result has the type the function declares.
+    if let Expr::Function(f) = expr {
+        if let Some(declaration) = crate::storedfn::return_declaration(f) {
+            let mut column = column(declaration, true);
+            column.collation = crate::storedfn::return_column(f)?.collation;
+            return Some(column);
+        }
+    }
     let ty = |e: &Expr| typed(e, column_of);
     match expr {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column_of(expr),

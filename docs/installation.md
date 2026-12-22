@@ -715,7 +715,7 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
 
     A mysqldump of a MySQL 8.4 database now restores with the `mysql` client --
     tables, rows, views, triggers and procedures -- except stored functions,
-    which ElyraSQL does not have yet. See
+    which ElyraSQL did not have then. See
     [Importing a MySQL dump](backup.md#importing-a-mysql-dump).
 
 !!! info "Upgrading to 1.12.6"

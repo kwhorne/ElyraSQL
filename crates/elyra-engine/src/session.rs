@@ -194,6 +194,9 @@ impl GlobalVars {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.handle {
+            return;
+        }
         let stored = self.take_temp_tables();
         if stored.is_empty() {
             return;
@@ -234,6 +237,28 @@ impl Drop for DefinerGuard<'_> {
 
 /// Holds what [`Session::use_tables`] noted.
 pub(crate) struct UsedTables<'a>(&'a Session);
+
+/// A call of a stored function, until it is dropped.
+pub(crate) struct FunctionCall<'a>(&'a Session);
+
+impl Drop for FunctionCall<'_> {
+    fn drop(&mut self) {
+        self.0
+            .functions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+        self.0.leave_call();
+    }
+}
+
+/// Whether a write of `key` changes the schema a cache may hold: a table, a
+/// trigger or a stored function.
+fn changes_schema(key: &[u8]) -> bool {
+    [&b"catalog::"[..], b"sys::trigger::", b"sys::func::"]
+        .iter()
+        .any(|prefix| key.starts_with(prefix))
+}
 
 impl Drop for UsedTables<'_> {
     fn drop(&mut self) {
@@ -356,7 +381,25 @@ impl Drop for PreparedGroupCheck<'_> {
     }
 }
 
+/// A connection's session. What it holds is shared with the handles a
+/// running statement gives the stored functions it calls (see
+/// [`Session::handle`]); it ends with the session itself.
 pub struct Session {
+    state: Arc<State>,
+    /// Whether this is a handle, and not the session.
+    handle: bool,
+}
+
+impl std::ops::Deref for Session {
+    type Target = State;
+
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+
+/// What a [`Session`] holds.
+pub struct State {
     db: Db,
     txn: Mutex<Option<TxnState>>,
     isolation: Mutex<Isolation>,
@@ -415,6 +458,9 @@ pub struct Session {
     /// The tables of each running statement that has fired a trigger,
     /// outermost first (see [`Session::use_tables`]).
     used_tables: Mutex<Vec<Vec<String>>>,
+    /// The stored functions being called, innermost last, each with the
+    /// session's `call_depth` in it.
+    functions: Mutex<Vec<(String, usize)>>,
     /// See [`Session::take_results_before_error`].
     partial_results: Mutex<Vec<PartialResult>>,
     /// Session user variables (`@name`).
@@ -592,7 +638,7 @@ fn txn_overflow(budget: usize) -> Error {
 
 impl Session {
     pub fn new(db: Db, locks: Arc<LockManager>) -> Self {
-        Session {
+        let state = State {
             db,
             txn: Mutex::new(None),
             isolation: Mutex::new(Isolation::Snapshot),
@@ -648,7 +694,27 @@ impl Session {
             diagnostics: Arc::default(),
             engine: std::sync::OnceLock::new(),
             used_tables: Mutex::new(Vec::new()),
+            functions: Mutex::new(Vec::new()),
+        };
+        Session {
+            state: Arc::new(state),
+            handle: false,
         }
+    }
+
+    /// Another handle on this session, for a stored function a statement of
+    /// it calls: the call runs its own statements in the session, from
+    /// inside an expression, which knows only the statement.
+    pub(crate) fn handle(&self) -> Session {
+        Session {
+            state: self.state.clone(),
+            handle: true,
+        }
+    }
+
+    /// What a session that is being made holds.
+    fn state_mut(&mut self) -> &mut State {
+        Arc::get_mut(&mut self.state).expect("a new session has no other handle")
     }
 
     pub(crate) fn with_engine(self, engine: crate::Engine) -> Self {
@@ -1168,14 +1234,14 @@ impl Session {
     /// session's own start from them, as in MySQL.
     pub(crate) fn with_globals(mut self, globals: Arc<GlobalVars>) -> Self {
         self.set_max_sp_recursion_depth(globals.max_sp_recursion_depth());
-        self.globals = globals;
+        self.state_mut().globals = globals;
         self
     }
 
     /// The server's global system variables.
     /// This session, of the engine whose startup accounts these are.
     pub(crate) fn with_startup_accounts(mut self, accounts: crate::SharedStartupAccounts) -> Self {
-        self.startup_accounts = accounts;
+        self.state_mut().startup_accounts = accounts;
         self
     }
 
@@ -1641,6 +1707,36 @@ impl Session {
             return Err(Error::Query("trigger/procedure recursion too deep".into()));
         }
         Ok(())
+    }
+
+    /// Enter a call of the stored function `name`. As in MySQL, one that is
+    /// being called already, by itself or through another, is error 1424.
+    pub(crate) fn enter_function(&self, name: &str) -> Result<FunctionCall<'_>> {
+        let functions = || self.functions.lock().unwrap_or_else(|e| e.into_inner());
+        if functions()
+            .iter()
+            .any(|(f, _)| f.eq_ignore_ascii_case(name))
+        {
+            return Err(Error::Raised(
+                1424,
+                "Recursive stored functions and triggers are not allowed.".into(),
+            ));
+        }
+        self.enter_call()?;
+        let depth = self.call_depth.load(std::sync::atomic::Ordering::SeqCst);
+        functions().push((name.to_string(), depth));
+        Ok(FunctionCall(self))
+    }
+
+    /// Whether what is running was called by a stored function, and not by
+    /// a trigger inside it.
+    pub(crate) fn in_function(&self) -> bool {
+        let functions = self.functions.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((_, entered)) = functions.last() else {
+            return false;
+        };
+        let depth = self.call_depth.load(std::sync::atomic::Ordering::SeqCst);
+        depth - entered <= self.procedures.lock().unwrap().len()
     }
 
     /// Enter a `CALL` of procedure `name`. As in MySQL, a procedure may run
@@ -2139,12 +2235,8 @@ impl Session {
         if puts.is_empty() && deletes.is_empty() && locked.is_empty() && !serializable {
             return Ok(());
         }
-        let catalog_changed = puts
-            .keys()
-            .any(|key| key.starts_with(b"catalog::") || key.starts_with(b"sys::trigger::"))
-            || deletes
-                .iter()
-                .any(|key| key.starts_with(b"catalog::") || key.starts_with(b"sys::trigger::"));
+        let catalog_changed = puts.keys().any(|key| changes_schema(key))
+            || deletes.iter().any(|key| changes_schema(key));
 
         let ranges = if serializable {
             coalesce_ranges(ranges)
@@ -2415,12 +2507,8 @@ impl Session {
         // catalog epoch so cached TableDefs are refreshed. Bump eagerly for
         // transactional visibility and again after a successful storage commit,
         // closing the window where another session could cache the old schema.
-        let catalog_changed = puts
-            .iter()
-            .any(|(k, _)| k.starts_with(b"catalog::") || k.starts_with(b"sys::trigger::"))
-            || deletes
-                .iter()
-                .any(|k| k.starts_with(b"catalog::") || k.starts_with(b"sys::trigger::"));
+        let catalog_changed = puts.iter().any(|(k, _)| changes_schema(k))
+            || deletes.iter().any(|k| changes_schema(k));
         if catalog_changed {
             crate::catalog::bump_epoch();
         }

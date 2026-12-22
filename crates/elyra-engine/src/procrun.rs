@@ -42,6 +42,16 @@ pub(crate) struct Frame<'r> {
     pub(crate) env: HashMap<String, Value>,
     pub(crate) ctx: ProcCtx,
     pub(crate) row: Option<TriggerRow<'r>>,
+    pub(crate) returns: Option<Returns<'r>>,
+}
+
+/// What a function returns.
+pub(crate) struct Returns<'r> {
+    pub(crate) declared: &'r exec::Declared,
+    /// What an error of the conversion to its type calls the result.
+    pub(crate) name: &'r str,
+    /// The value, once `RETURN` has run.
+    pub(crate) value: Option<Value>,
 }
 
 /// The row a trigger runs for.
@@ -283,9 +293,16 @@ impl Runner<'_> {
         if reads_area && outcome.is_ok() {
             return Ok(Flow::Normal);
         }
-        self.handle(outcome, rest, frame)
-            .await
-            .map(|flow| flow.unwrap_or(Flow::Normal))
+        let returned = matches!(stmt, ProcStmt::Return(_)) && outcome.is_ok();
+        let flow = self
+            .handle(outcome, rest, frame)
+            .await?
+            .unwrap_or(Flow::Normal);
+        Ok(match flow {
+            // Whatever a handler did for a warning of it.
+            Flow::Normal if returned => Flow::Return,
+            flow => flow,
+        })
     }
 
     /// Offer what an instruction raised to the handlers: its error, or else
@@ -426,7 +443,7 @@ impl Runner<'_> {
         ctx.handlers.extend(inactive);
         Ok(match ran? {
             // An outer block's EXIT handler took a condition of the action.
-            flow @ Flow::Exit(_) => flow,
+            flow @ (Flow::Exit(_) | Flow::Return) => flow,
             _ => match kind {
                 HandlerKind::Exit => Flow::Exit(depth),
                 HandlerKind::Continue => Flow::Normal,
@@ -827,6 +844,22 @@ impl Runner<'_> {
                 }
                 None => self.sql(sql, frame).await,
             },
+            ProcStmt::Return(expr) => {
+                let Some((declared, name)) = frame.returns.as_ref().map(|r| (r.declared, r.name))
+                else {
+                    return Err(crate::routine_check::return_outside_function());
+                };
+                let _strict = diag::strict_write(self.sess.strict_sql_mode());
+                let (value, source) = match declared.var().and_then(|ty| frame.field(expr, ty)) {
+                    Some(field) => field,
+                    None => (self.eval(expr, frame).await?, Source::of_literal(expr)),
+                };
+                let value = declared.hold(self.sess, value, &source, name)?;
+                if let Some(returns) = &mut frame.returns {
+                    returns.value = Some(value);
+                }
+                Ok(())
+            }
             // Control flow and declarations: `run` has them.
             _ => Ok(()),
         }
@@ -910,6 +943,11 @@ impl Runner<'_> {
                 }
             }
         }
+        // A local variable is stored as a column is, and so is the query that
+        // gives it its value: `CAST('x' AS SIGNED)` is an error in strict mode.
+        let local = targets.iter().any(|t| matches!(t, IntoTarget::Local(_)));
+        let _strict =
+            diag::strict_write(diag::in_strict_write() || local && self.sess.strict_sql_mode());
         let query = frame.with_variables(query)?;
         let (schema, row, more) = Box::pin(self.engine()?.select_into_row(
             &query,
@@ -1008,7 +1046,12 @@ impl Runner<'_> {
         if self.sess.in_trigger() {
             if let Ok(results) = &ran {
                 if results.iter().any(|r| matches!(r, QueryResult::Rows(_))) {
-                    return Err(crate::routine_check::result_set_in_trigger());
+                    return Err(crate::routine_check::result_set_in(
+                        match self.sess.in_function() {
+                            true => "function",
+                            false => "trigger",
+                        },
+                    ));
                 }
             }
         }
@@ -1127,6 +1170,9 @@ pub(crate) fn no_new_row() -> Error {
 fn is_query(expr: &str) -> bool {
     const FUNCTIONS: [&str; 3] = ["row_count", "last_insert_id", "found_rows"];
     let lower = expr.to_ascii_lowercase();
+    if crate::storedfn::text_calls(expr) {
+        return true;
+    }
     if !lower.contains("select") && !FUNCTIONS.iter().any(|f| lower.contains(f)) {
         return false;
     }

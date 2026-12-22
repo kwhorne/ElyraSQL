@@ -508,7 +508,7 @@ fn prepare_error(error: Error) -> Option<Error> {
         // Names: a database, a column (missing, ambiguous), tables, a function.
         | 1049 | 1051 | 1052 | 1054 | 1109 | 1305
         // A row's or a UNION's number of values, a function's arguments.
-        | 1136 | 1222 | 1582
+        | 1136 | 1222 | 1318 | 1582
     )
     .then_some(error)
 }
@@ -817,6 +817,7 @@ impl Engine {
         // Its warnings are the execution's to raise.
         let diagnostics = crate::diag::Diagnostics::default();
         diagnostics.set_modes(sess.diagnostics().modes());
+        crate::storedfn::refresh(self, sess, &diagnostics).await;
         crate::diag::scope(std::sync::Arc::new(diagnostics), checked).await
     }
 

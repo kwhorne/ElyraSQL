@@ -21,6 +21,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
   our measurements (20,000 rows, a trigger that logs each); tables without
   triggers, or with triggers that only set `NEW` or signal, are as fast as
   before.
+- **Stored functions can be created.** A dump with `--routines` that was
+  restored with `mysql --force` left its functions out; restore them now. A
+  function that says none of `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is
+  accepted. An older version cannot open them: after a downgrade, statements
+  and views that call one fail with 1305.
+- `SELECT ... INTO` a local variable is held to strict mode: `SELECT CAST('x'
+  AS SIGNED) INTO v` in a procedure or trigger is error 1292, as in MySQL. It
+  gave 0.
+- `information_schema.ROUTINES` has MySQL's columns in MySQL's order;
+  `DTD_IDENTIFIER` moved, and is NULL for a procedure instead of `''`.
 - `NEW.id` in a BEFORE INSERT trigger is 0 when the row is to have its next
   `AUTO_INCREMENT` value, as in MySQL. It was the value itself.
 - Local variables and parameters of procedures and triggers now have their
@@ -37,6 +47,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 - **SQL statements and subqueries in BEFORE triggers**, `CALL` with `NEW.col`
   as an `OUT` argument included; see [Triggers](docs/mysql-compatibility.md#triggers).
+- **Stored functions**: `CREATE`, `DROP` and `SHOW CREATE FUNCTION`, `SHOW
+  FUNCTION STATUS`, `information_schema.ROUTINES`, and calls wherever an
+  expression may stand; see
+  [Stored functions](docs/mysql-compatibility.md#stored-functions).
+- `DO expression, ...`.
+- `information_schema.PARAMETERS`, of procedures and functions.
 - Comparisons with `ANY`, `SOME` and `ALL` of a subquery: `x > ANY (SELECT
   ...)`, `x >= ALL (SELECT ...)` and the rest, correlated or not, in every
   clause. Only `= ANY` and `<> ALL` were taken; the others were 1235.

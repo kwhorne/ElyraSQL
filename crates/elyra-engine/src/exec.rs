@@ -21,8 +21,10 @@ use sqlparser::ast::{
 };
 use std::ops::ControlFlow;
 
+mod declared;
 pub(crate) mod groups;
 mod windows;
+pub(crate) use declared::Declared;
 
 use crate::aggregate;
 use crate::aggregate::AggPlan;
@@ -2303,6 +2305,68 @@ pub(crate) struct ProcedureListing {
     pub sql_mode: String,
 }
 
+impl ProcedureListing {
+    /// The stored function `function`, whose definition has what it returns
+    /// between its parameters and its characteristics.
+    fn of_function(function: &crate::storedfn::StoredFunction) -> ProcedureListing {
+        let source = &function.source;
+        ProcedureListing {
+            name: source.name.clone(),
+            definition: source.definition.clone(),
+            created: Some(source.created),
+            sql_mode: source.sql_mode().to_string(),
+        }
+    }
+}
+
+/// `DATA_TYPE` to `DTD_IDENTIFIER` of `information_schema.routines` and
+/// `parameters`; of a procedure, which returns nothing, `''` and NULLs.
+fn type_columns(declared: Option<&Declared>) -> Vec<Value> {
+    let Some(declared) = declared else {
+        let mut row = vec![Value::Text(String::new())];
+        row.resize(9, Value::Null);
+        return row;
+    };
+    let column = declared.column();
+    let about = &declared.declaration;
+    let number = |n: Option<u64>| n.map_or(Value::Null, |n| Value::Text(n.to_string()));
+    let text = column.ty == ColumnType::Text;
+    let characters = about.character_maximum_length;
+    let bytes = if text && !about.data_type.ends_with("text") {
+        characters.map(|n| n * 4)
+    } else {
+        characters
+    };
+    let temporal = matches!(column.ty, ColumnType::DateTime | ColumnType::Time);
+    let digits = column.result_metadata.fractional_digits;
+    let named = |name: &str| match text {
+        true => Value::Text(name.into()),
+        false => Value::Null,
+    };
+    vec![
+        Value::Text(about.data_type.clone()),
+        number(characters),
+        number(bytes),
+        number(about.numeric_precision),
+        number(about.numeric_scale),
+        number(temporal.then(|| u64::from(digits.unwrap_or(0)))),
+        named("utf8mb4"),
+        named(match column.collation {
+            elyra_core::Collation::Bin => "utf8mb4_bin",
+            _ => "utf8mb4_0900_ai_ci",
+        }),
+        Value::Text(about.column_type.clone()),
+    ]
+}
+
+/// Every stored function, by name.
+fn all_functions() -> Vec<ProcedureListing> {
+    crate::storedfn::all()
+        .iter()
+        .map(|function| ProcedureListing::of_function(function))
+        .collect()
+}
+
 /// What `information_schema.routines` and `SHOW PROCEDURE STATUS` say of a
 /// procedure, read from its definition.
 struct RoutineAttributes {
@@ -2310,15 +2374,18 @@ struct RoutineAttributes {
     body: Option<String>,
     data_access: &'static str,
     security: &'static str,
+    deterministic: bool,
     comment: String,
 }
 
 impl RoutineAttributes {
     fn of(procedure: &ProcedureListing) -> RoutineAttributes {
-        let parts = crate::proc::definition_parts(&procedure.definition);
-        let (about, body) = match parts {
-            Some((_, about, body)) => (about, Some(body.to_string())),
-            None => (crate::proc::Characteristics::default(), None),
+        let sql = &procedure.definition;
+        let function = crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql));
+        let (about, body) = match (function, crate::proc::definition_parts(sql)) {
+            (Ok(f), _) => (f.about, Some(sql[f.body_start..f.body.end].to_string())),
+            (_, Some((_, about, body))) => (about, Some(body.to_string())),
+            _ => (crate::proc::Characteristics::default(), None),
         };
         // The comment is a string literal, read as any other.
         let comment = about
@@ -2331,6 +2398,7 @@ impl RoutineAttributes {
             body,
             data_access: about.data_access.unwrap_or("CONTAINS SQL"),
             security: if about.invoker { "INVOKER" } else { "DEFINER" },
+            deterministic: about.deterministic,
             comment,
         }
     }
@@ -2391,9 +2459,7 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
 }
 
 /// `SHOW {FUNCTION|PROCEDURE} STATUS [LIKE ... | WHERE ...]`: one row per
-/// routine of that kind. There are no stored functions, so that listing is
-/// empty. mysqldump finds the procedures it dumps here; this used to be empty
-/// for both, and a dump left every procedure out.
+/// routine of that kind. mysqldump finds the routines it dumps here.
 pub async fn show_routine_status(
     db: &Session,
     procedures: bool,
@@ -2414,14 +2480,19 @@ pub async fn show_routine_status(
         "Database Collation",
     ]);
     let mut rows = Vec::new();
-    if procedures {
-        for p in all_procedures(db).await? {
+    let listed = if procedures {
+        all_procedures(db).await?
+    } else {
+        all_functions()
+    };
+    {
+        for p in listed {
             let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
             let about = RoutineAttributes::of(&p);
             let mut row = vec![
                 Value::Text(db.database()),
                 Value::Text(p.name),
-                Value::Text("PROCEDURE".into()),
+                Value::Text(if procedures { "PROCEDURE" } else { "FUNCTION" }.into()),
                 Value::Text("SQL".into()),
                 Value::Text(crate::sessfn::DEFINER.into()),
                 created.clone(),
@@ -2444,43 +2515,85 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
         .into_iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| Error::RoutineMissing("PROCEDURE", name.to_string()))?;
-    // As MySQL writes it: the parameters as they were given, then what
-    // differs from the defaults, each on a line, and the body.
     let definition = match crate::proc::definition_parts(&procedure.definition) {
-        Some((params, about, body)) => {
-            let mut text = params.to_string();
-            if let Some(access) = about.data_access.filter(|a| *a != "CONTAINS SQL") {
-                text.push_str(&format!("\n    {access}"));
-            }
-            if about.deterministic {
-                text.push_str("\n    DETERMINISTIC");
-            }
-            if about.invoker {
-                text.push_str("\n    SQL SECURITY INVOKER");
-            }
-            let comment = RoutineAttributes::of(&procedure).comment;
-            if !comment.is_empty() {
-                let comment = comment
-                    .replace('\\', "\\\\")
-                    .replace('\n', "\\n")
-                    .replace('\'', "''");
-                text.push_str(&format!("\n    COMMENT '{comment}'"));
-            }
-            text.push('\n');
-            text.push_str(body);
-            text
-        }
+        Some((params, about, body)) => shown_definition(
+            params,
+            &about,
+            &RoutineAttributes::of(&procedure).comment,
+            body,
+        ),
         None => procedure.definition.clone(),
     };
+    Ok(shown_routine("Procedure", procedure, &definition))
+}
+
+/// `SHOW CREATE FUNCTION name`.
+pub(crate) fn show_create_function(name: &str) -> Result<QueryResult> {
+    let functions = crate::storedfn::all();
+    let function = functions
+        .iter()
+        .find(|f| f.source.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| Error::RoutineMissing("FUNCTION", name.to_string()))?;
+    let listing = ProcedureListing::of_function(function);
+    let sql = &listing.definition;
+    let definition = match (
+        crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql)),
+        function.types(),
+    ) {
+        (Ok(parsed), Some((returns, _))) => shown_definition(
+            &format!("{} RETURNS {}", &sql[parsed.list], returns.text()),
+            &parsed.about,
+            &RoutineAttributes::of(&listing).comment,
+            &sql[parsed.body_start..parsed.body.end],
+        ),
+        _ => listing.definition.clone(),
+    };
+    Ok(shown_routine("Function", listing, &definition))
+}
+
+/// A routine's definition as MySQL writes it: `declared`, its parameters as
+/// they were given and what it returns, then what differs from the defaults,
+/// each on a line, and the body.
+fn shown_definition(
+    declared: &str,
+    about: &crate::proc::Characteristics,
+    comment: &str,
+    body: &str,
+) -> String {
+    let mut text = declared.to_string();
+    if let Some(access) = about.data_access.filter(|a| *a != "CONTAINS SQL") {
+        text.push_str(&format!("\n    {access}"));
+    }
+    if about.deterministic {
+        text.push_str("\n    DETERMINISTIC");
+    }
+    if about.invoker {
+        text.push_str("\n    SQL SECURITY INVOKER");
+    }
+    if !comment.is_empty() {
+        let comment = comment
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('\'', "''");
+        text.push_str(&format!("\n    COMMENT '{comment}'"));
+    }
+    text.push('\n');
+    text.push_str(body);
+    text
+}
+
+/// What `SHOW CREATE PROCEDURE` or `FUNCTION`, as `kind` says, answers.
+fn shown_routine(kind: &str, procedure: ProcedureListing, definition: &str) -> QueryResult {
     let statement = format!(
-        "CREATE DEFINER={} PROCEDURE {}{definition}",
+        "CREATE DEFINER={} {} {}{definition}",
         quoted_account(crate::sessfn::DEFINER),
+        kind.to_ascii_uppercase(),
         quoted_name(&procedure.name),
     );
     let schema = text_schema(&[
-        "Procedure",
+        kind,
         "sql_mode",
-        "Create Procedure",
+        &format!("Create {kind}"),
         "character_set_client",
         "collation_connection",
         "Database Collation",
@@ -2491,7 +2604,7 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
-    Ok(QueryResult::Rows(RowStream::literal(schema, vec![row])))
+    QueryResult::Rows(RowStream::literal(schema, vec![row]))
 }
 
 /// `SHOW CREATE VIEW name`, and `SHOW CREATE TABLE` of a view, which answers
@@ -3447,6 +3560,7 @@ const INFORMATION_SCHEMA_VIEWS: &[&str] = &[
     "engines",
     "triggers",
     "routines",
+    "parameters",
     "views",
     "events",
     "schemata",
@@ -3922,9 +4036,22 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "ROUTINE_NAME",
             "ROUTINE_TYPE",
             "DATA_TYPE",
+            "CHARACTER_MAXIMUM_LENGTH",
+            "CHARACTER_OCTET_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+            "CHARACTER_SET_NAME",
+            "COLLATION_NAME",
+            "DTD_IDENTIFIER",
             "ROUTINE_BODY",
             "ROUTINE_DEFINITION",
+            "EXTERNAL_NAME",
+            "EXTERNAL_LANGUAGE",
+            "PARAMETER_STYLE",
+            "IS_DETERMINISTIC",
             "SQL_DATA_ACCESS",
+            "SQL_PATH",
             "SECURITY_TYPE",
             "CREATED",
             "LAST_ALTERED",
@@ -3934,7 +4061,24 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "CHARACTER_SET_CLIENT",
             "COLLATION_CONNECTION",
             "DATABASE_COLLATION",
+        ]),
+        "parameters" => text_columns(&[
+            "SPECIFIC_CATALOG",
+            "SPECIFIC_SCHEMA",
+            "SPECIFIC_NAME",
+            "ORDINAL_POSITION",
+            "PARAMETER_MODE",
+            "PARAMETER_NAME",
+            "DATA_TYPE",
+            "CHARACTER_MAXIMUM_LENGTH",
+            "CHARACTER_OCTET_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+            "CHARACTER_SET_NAME",
+            "COLLATION_NAME",
             "DTD_IDENTIFIER",
+            "ROUTINE_TYPE",
         ]),
         "views" => text_columns(&[
             "TABLE_CATALOG",
@@ -4615,22 +4759,39 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "routines" => {
-            let rows = all_procedures(db)
-                .await?
-                .into_iter()
-                .map(|p| {
+            let functions = crate::storedfn::all();
+            let listed = functions
+                .iter()
+                .map(|f| (ProcedureListing::of_function(f), Some(f.types())))
+                .chain(all_procedures(db).await?.into_iter().map(|p| (p, None)));
+            let rows = listed
+                .map(|(p, function)| {
                     let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
                     let about = RoutineAttributes::of(&p);
-                    vec![
+                    let mut row = vec![
                         Value::Text(p.name.clone()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(p.name),
-                        Value::Text("PROCEDURE".into()),
-                        Value::Text(String::new()),
+                        Value::Text(
+                            match function {
+                                Some(_) => "FUNCTION",
+                                None => "PROCEDURE",
+                            }
+                            .into(),
+                        ),
+                    ];
+                    let returns = function.flatten().map(|(returns, _)| returns);
+                    row.extend(type_columns(returns));
+                    row.extend([
                         Value::Text("SQL".into()),
                         about.body.map_or(Value::Null, Value::Text),
+                        Value::Null,
+                        Value::Text("SQL".into()),
+                        Value::Text("SQL".into()),
+                        Value::Text(if about.deterministic { "YES" } else { "NO" }.into()),
                         Value::Text(about.data_access.into()),
+                        Value::Null,
                         Value::Text(about.security.into()),
                         created.clone(),
                         created,
@@ -4640,10 +4801,66 @@ async fn information_schema(
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
-                        Value::Text(String::new()),
-                    ]
+                    ]);
+                    row
                 })
                 .collect();
+            Ok((schema, rows))
+        }
+        "parameters" => {
+            let mut rows = Vec::new();
+            let mut add = |routine: &str,
+                           kind: &str,
+                           position: usize,
+                           parameter: Option<(&str, &str)>,
+                           declared: Option<&Declared>| {
+                let text = |text: &str| Value::Text(text.to_string());
+                let mut row = vec![
+                    text("def"),
+                    text(&database),
+                    text(routine),
+                    Value::Text(position.to_string()),
+                    parameter.map_or(Value::Null, |(mode, _)| text(mode)),
+                    parameter.map_or(Value::Null, |(_, name)| text(name)),
+                ];
+                row.extend(type_columns(declared));
+                row.push(text(kind));
+                rows.push(row);
+            };
+            for f in crate::storedfn::all() {
+                let Some((returns, params)) = f.types() else {
+                    continue;
+                };
+                add(&f.source.name, "FUNCTION", 0, None, Some(returns));
+                for (i, (name, declared)) in params.iter().enumerate() {
+                    let parameter = Some(("IN", name.as_str()));
+                    add(&f.source.name, "FUNCTION", i + 1, parameter, Some(declared));
+                }
+            }
+            for p in all_procedures(db).await? {
+                let params = crate::proc::Parameter::stored(&p.definition);
+                for (i, parameter) in params.into_iter().enumerate() {
+                    let mode = match parameter.mode {
+                        crate::proc::ParamMode::In => "IN",
+                        crate::proc::ParamMode::Out => "OUT",
+                        crate::proc::ParamMode::Inout => "INOUT",
+                    };
+                    let typed = crate::proc::Typed {
+                        text: parameter.text,
+                        ty: parameter.ty,
+                    };
+                    let declared = db
+                        .engine()
+                        .and_then(|e| crate::storedfn::declared(e, db, typed).ok());
+                    add(
+                        &p.name,
+                        "PROCEDURE",
+                        i + 1,
+                        Some((mode, &parameter.name)),
+                        declared.as_ref(),
+                    );
+                }
+            }
             Ok((schema, rows))
         }
         "views" => {
@@ -4819,6 +5036,36 @@ async fn selected_declarations(
             sources = None;
         }
     }
+    // A stored function's result has the type the function declares.
+    let calls = plain_select(query)
+        .map(|select| select.projection.as_slice())
+        .filter(|items| items.len() == schema.columns.len());
+    let called = |i: usize| {
+        use sqlparser::ast::SelectItem;
+        let (SelectItem::UnnamedExpr(Expr::Function(f))
+        | SelectItem::ExprWithAlias {
+            expr: Expr::Function(f),
+            ..
+        }) = calls?.get(i)?
+        else {
+            return None;
+        };
+        let declaration = crate::storedfn::return_declaration(f)?;
+        let data_type = parse_declared_type(&declaration.column_type)?;
+        // An ENUM's or SET's member is text.
+        let length = declaration.character_maximum_length;
+        Some(match data_type {
+            DataType::Enum(..) | DataType::Set(..) => {
+                let text = format!("varchar({})", length?);
+                let data_type = parse_declared_type(&text)?;
+                (
+                    self::declaration("varchar", text, length, None, None),
+                    data_type,
+                )
+            }
+            data_type => (declaration, data_type),
+        })
+    };
     let mut declarations = Vec::with_capacity(schema.columns.len());
     let mut data_types = Vec::with_capacity(schema.columns.len());
     for (i, column) in schema.columns.iter().enumerate() {
@@ -4838,7 +5085,8 @@ async fn selected_declarations(
                 // falls back to its storage type.
                 (map_type(&data_type).ok()? == column.ty)
                     .then(|| (source.declaration.clone(), data_type))
-            });
+            })
+            .or_else(|| called(i).filter(|(_, ty)| map_type(ty).is_ok_and(|ty| ty == column.ty)));
         match source {
             Some((declaration, data_type)) => {
                 declarations.push(declaration);
@@ -12930,7 +13178,7 @@ async fn build_join_chain(
 /// setup where no query timeout is set. Falls back to calling `f` directly on a
 /// current-thread runtime (used by unit tests), where `block_in_place` is not
 /// permitted.
-fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
@@ -20017,6 +20265,12 @@ fn is_numeric_column(ty: &ColumnType) -> bool {
 /// strict mode: 1265 when it starts with a number (`'12x'`), and for any
 /// string in a DOUBLE; 1366 when an integer or DECIMAL gets none (`'abc'`).
 fn numeric_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
+    let (code, message) = numeric_text_condition(col, text, row_number);
+    diag::warning(code, || message);
+}
+
+/// The code and the text of that condition.
+fn numeric_text_condition(col: &ColumnDef, text: &str, row_number: usize) -> (u16, String) {
     let trimmed = text.trim_start();
     let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
     let unsigned = unsigned.strip_prefix('.').unwrap_or(unsigned);
@@ -20026,19 +20280,21 @@ fn numeric_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
         _ => "integer",
     };
     if leading_number || matches!(col.ty, ColumnType::Float) {
-        diag::warning(1265, || {
+        (
+            1265,
             format!(
                 "Data truncated for column '{}' at row {row_number}",
                 col.name
-            )
-        });
+            ),
+        )
     } else {
-        diag::warning(1366, || {
+        (
+            1366,
             format!(
                 "Incorrect {kind} value: '{text}' for column '{}' at row {row_number}",
                 col.name
-            )
-        });
+            ),
+        )
     }
 }
 
@@ -23895,9 +24151,22 @@ const AGGREGATE_FUNCTIONS: FunctionContext = FunctionContext {
     clause: "aggregate expression",
 };
 
+/// Whether `name` is a function of ElyraSQL's own, which hides a stored one
+/// of the name.
+pub(crate) fn is_function_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    predicate::scalar_function_supported(&name)
+        || aggregate_function(&name)
+        || window_only_function(&name)
+        || matches!(name.as_str(), "grouping" | "any_value" | "hybrid")
+}
+
 fn validate_function(function: &sqlparser::ast::Function, context: FunctionContext) -> Result<()> {
     if crate::rowcmp::is_internal(function) {
         return Ok(());
+    }
+    if let Some(checked) = crate::storedfn::check_call(function) {
+        return checked;
     }
     let name = function_name(function);
     let arity = function_argument_count(function)?;
@@ -30627,7 +30896,13 @@ async fn parallel_aggregate(
     // twice. COUNT(DISTINCT) is safe because merging unions the distinct set and
     // the result is that union.s size, so it keeps its parallelism.
 
-    let workers = if plan.has_unmergeable_distinct() {
+    // Nor is one that calls a stored function: the function runs in the
+    // session, which does one thing at a time.
+    let calls = filter
+        .iter()
+        .chain(plan.arg_exprs())
+        .any(crate::storedfn::calls);
+    let workers = if calls || plan.has_unmergeable_distinct() {
         1
     } else {
         std::thread::available_parallelism()

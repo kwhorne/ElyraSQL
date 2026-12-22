@@ -145,6 +145,8 @@ Not as in MySQL:
 - A spatial variable takes any value (MySQL: 1416), and `VECTOR` is a type.
 - `FETCH` or `SELECT ... INTO` of a `CHAR` column, or `FETCH` of an expression
   over `TEXT` or `JSON`, into a shorter `VARCHAR` is 1265 where MySQL has 1406.
+- Without strict mode, `'900:00:00'` assigned to a `DATE` or `DATETIME` is
+  kept as that text, where MySQL reads the year 900.
 - 3156 names the variable where MySQL names the function (`from column
   json_array`), and `SHOW WARNINGS` after a `CALL` has no warnings about
   arguments once the body has run a statement.
@@ -179,6 +181,52 @@ Since the next release, measured against MySQL 8.4.3:
 - Not yet: `FOLLOWS` and `PRECEDES` (1235); a value out of its column's range
   that a trigger sets in an `INSERT IGNORE` is clipped with a warning, where
   MySQL fails with 1264; more than 32 triggers that fire one another.
+
+## Stored functions
+
+Since the next release, measured against MySQL 8.4.3. `CREATE FUNCTION` was
+refused (1235).
+
+- **`CREATE FUNCTION [IF NOT EXISTS]`, `DROP FUNCTION [IF EXISTS]`, `SHOW
+  CREATE FUNCTION`, `SHOW FUNCTION STATUS`**, and
+  `information_schema.ROUTINES` and `PARAMETERS`, which has the parameters of
+  procedures too. A mysqldump with `--routines` restores, and dumps, them.
+- **A call stands wherever an expression may**: in every clause of a query,
+  in views, CTEs and subqueries, under aggregates and windows, in INSERT,
+  UPDATE and DELETE, in `SET` and `DO`, in triggers, procedures and other
+  functions, and in prepared statements. It runs once for each row that needs
+  its value.
+- **The body** may do what a trigger's may: queries, DML, cursors, handlers,
+  `CALL`, temporary tables. MySQL's rules are checked when it is created: a
+  `RETURN` (1320), no result set (1415), no commit (1422), no dynamic SQL
+  (1336). One that ends without `RETURN` is 1321.
+- **Types.** Arguments and the result are converted to the declared types, as
+  [local variables](#types-of-local-variables-and-parameters) are: an error in
+  strict mode, a warning without it. The result has its declared type in
+  result sets, views and `CREATE TABLE ... SELECT`.
+- **One unit**: a statement that fails is undone with what its functions
+  wrote, in a transaction too. A function may read a table the calling
+  statement uses, and not write it (1442). It may not call itself, also not
+  through another (1424).
+- **Names.** A built-in function hides a stored one of its name from a call
+  without the database: `elyra.abs(x)` calls the stored one.
+- **Refused in definitions**, as in MySQL: generated columns (3763), CHECK
+  (3814), DEFAULT (3770) and index expressions (3758).
+- **Rights.** Creating and dropping one needs `ADMIN`. Anyone may call one,
+  and it runs with the rights of the account that calls it, whatever `SQL
+  SECURITY` says, as procedures do: there is no `EXECUTE` privilege, and a
+  view that calls a function reads the function's tables as the account that
+  queries the view.
+- **Differences.** ElyraSQL has no binary log, so a function that says none of
+  `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is created, as in MySQL with
+  `log_bin_trust_function_creators` on (1418 without). `ALTER FUNCTION`,
+  `CREATE AGGREGATE FUNCTION` and loadable functions (`SONAME`) are refused.
+  `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE` parameter or result is 1064,
+  as in a table. A user variable a function sets is read in the same statement
+  as it was before it (`SELECT f(), @v`). A view whose function was dropped is
+  1305, not 1356.
+- A statement that calls one evaluates its rows on one thread, and holds the
+  result in memory. A call took about 3 microseconds in our measurements.
 
 ## Warnings
 
@@ -426,8 +474,8 @@ gaps:
 - Views, **materialized views**, row-level triggers, and stored procedures
   (parameters, local and session variables, `IF`/`CASE`/`WHILE`/`LOOP`/
   `REPEAT`, cursors, condition handlers, `SIGNAL`, `RESIGNAL`, `GET
-  DIAGNOSTICS`) are supported; user-defined functions and
-  scheduled events are not. A `WRITE` account may create and refresh a
+  DIAGNOSTICS`) are supported, and so are
+  [stored functions](#stored-functions); scheduled events are not. A `WRITE` account may create and refresh a
   materialized view (MySQL has none), reading through it only what it may
   read itself. Its query must be a single `SELECT`.
 - **Roles work as MySQL's with `activate_all_roles_on_login = ON`**: every

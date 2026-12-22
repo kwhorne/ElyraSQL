@@ -132,6 +132,23 @@ fn reconcile_numeric_types(schema: &mut Schema, rows: &[Vec<Value>]) {
 }
 
 impl RowStream {
+    /// This, with every row read already.
+    pub(crate) async fn read_all(mut self) -> Result<Self> {
+        if matches!(self.src, Source::Literal(_)) {
+            return Ok(self);
+        }
+        let mut rows = Vec::new();
+        loop {
+            let batch = self.next_batch(1024).await?;
+            if batch.is_empty() {
+                break;
+            }
+            rows.extend(batch);
+        }
+        self.src = Source::Literal(rows.into_iter());
+        Ok(self)
+    }
+
     /// Wrap already-computed rows. The declared numeric column types are
     /// reconciled with the actual values so computed columns (aggregates,
     /// expressions) report the right wire type (e.g. an integer conditional

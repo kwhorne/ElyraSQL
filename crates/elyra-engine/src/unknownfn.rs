@@ -6,7 +6,7 @@ use elyra_core::Error;
 use sqlparser::ast::ObjectName;
 
 /// The database an unqualified name is in: ElyraSQL has the one.
-const DATABASE: &str = "elyra";
+pub(crate) const DATABASE: &str = "elyra";
 
 /// The functions MySQL 8.4.3 has that ElyraSQL lacks, sorted. Read from the
 /// server: the names a call of which is not 1305. Those of the server's own
@@ -223,6 +223,10 @@ pub(crate) fn error(name: &ObjectName) -> Error {
         if GRAMMAR_ONLY.contains(&lower.as_str()) {
             return Error::Unsupported(format!("{upper}() here"));
         }
+    }
+    // A name with its database in one: see `storedfn::name_calls`.
+    if name.0.len() == 1 && function.value.contains('.') {
+        return Error::RoutineMissing("FUNCTION", function.value.clone());
     }
     let database = match name.0.as_slice() {
         [.., database, _] => database.value.as_str(),
