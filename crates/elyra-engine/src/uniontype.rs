@@ -168,6 +168,17 @@ fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultCol
             .interval_text
             .zip(other.interval_text)
             .map(|_| elyra_core::IntervalText::Stored);
+        // Two FLOATs of the same `(M,D)` keep it; the sign and the zeros are
+        // the columns' own.
+        metadata.number = metadata
+            .number
+            .zip(other.number)
+            .filter(|(a, b)| a.digits == b.digits && a.digits.is_some())
+            .map(|(a, b)| elyra_core::DeclaredNumber {
+                single: a.single && b.single,
+                digits: a.digits,
+                ..Default::default()
+            });
         // An INT and a SMALLINT are an INT, as MySQL widens them; with a
         // BIGINT, a BIGINT.
         metadata.declared_int = metadata

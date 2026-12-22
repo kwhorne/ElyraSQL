@@ -677,6 +677,7 @@ impl<'a> Partitioned<'a> {
         let metadata = &mut column.result_metadata;
         // An INT is a BIGINT here, and no key of its table.
         metadata.declared_int = None;
+        metadata.number = metadata.number.map(elyra_core::DeclaredNumber::of_value);
         metadata.primary_key = false;
         metadata.unique_key = false;
         metadata.auto_increment = false;

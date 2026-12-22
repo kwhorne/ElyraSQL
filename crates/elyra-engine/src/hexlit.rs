@@ -301,6 +301,10 @@ impl Numbers {
         let Some(hex) = marked(expr) else {
             return;
         };
+        // Left for `as_strings` to refuse.
+        if !hex.len().is_multiple_of(2) {
+            return;
+        }
         match predicate::hex_literal_number(hex) {
             Ok(Some(n)) => *expr = Expr::Value(SqlValue::Number(format!("{n}{exponent}"), false)),
             Ok(None) => {}

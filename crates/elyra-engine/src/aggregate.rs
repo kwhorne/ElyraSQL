@@ -754,6 +754,16 @@ pub fn build_plan(
                             }),
                             _ => None,
                         },
+                        // `MIN(d)` over a DECIMAL UNSIGNED is one, without the
+                        // zeros of a ZEROFILL.
+                        number: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f)
+                                .0
+                                .and_then(|arg| ident_index(arg, schema))
+                                .and_then(|i| schema.columns[i].result_metadata.number)
+                                .map(elyra_core::DeclaredNumber::of_value),
+                            _ => None,
+                        },
                         ..Default::default()
                     };
                     let mut metadata = metadata;

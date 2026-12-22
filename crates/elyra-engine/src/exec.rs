@@ -5,6 +5,7 @@
 
 use crate::cexpr::CExpr;
 use crate::diag::{self, Level};
+use crate::numtype::NumberType;
 use crate::session::Session;
 use crate::trigger;
 use crate::vartype::VarType;
@@ -301,7 +302,7 @@ fn declared_int_bits(dt: &DataType) -> Option<u8> {
         | DataType::Integer(_)
         | DataType::UnsignedInt(_)
         | DataType::UnsignedInteger(_) => Some(32),
-        _ => None,
+        _ => NumberType::of(dt)?.int_bits(),
     }
 }
 
@@ -361,6 +362,57 @@ fn check_int_default(column: &str, data_type: &DataType, options: &[ColumnOption
         }
     }
     Ok(())
+}
+
+/// Refuse a literal DEFAULT out of a DECIMAL, FLOAT or DOUBLE column's range
+/// with 1067, as MySQL does in any mode, and in strict mode one that is no
+/// number. One with too many decimals is rounded, with a note.
+fn check_number_default(column: &ColumnDef, expr: &Expr, strict: bool) -> Result<()> {
+    fn literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::UnaryOp { expr, .. } => literal(expr),
+            Expr::Value(_) => true,
+            _ => false,
+        }
+    }
+    if !is_decimal_or_float(&column.ty) || !literal(expr) {
+        return Ok(());
+    }
+    let value = eval_expr(expr)?;
+    let stored = diag::quiet(|| assigned_value(true, value.clone(), column, 1));
+    if let Err(error) = stored {
+        if strict || error.mysql_code() == 1264 {
+            diag::raise(Level::Error, error.mysql_code(), || {
+                column_condition_text(&error, 1)
+            });
+            return Err(Error::InvalidDefault(column.name.clone()));
+        }
+    }
+    assigned_value(strict, value, column, 1).map(|_| ())
+}
+
+/// [`check_number_default`] for the options a column is declared with.
+fn check_number_defaults(
+    column: &str,
+    data_type: &DataType,
+    options: &[ColumnOption],
+    strict: bool,
+) -> Result<()> {
+    let column = declared_column(column, data_type)?;
+    for option in options {
+        if let ColumnOption::Default(expr) = option {
+            check_number_default(&column, expr, strict)?;
+        }
+    }
+    Ok(())
+}
+
+/// The column `name` of type `data_type`, with what its declaration says of
+/// its values.
+fn declared_column(name: &str, data_type: &DataType) -> Result<ColumnDef> {
+    let mut column = ColumnDef::new(name, map_type(data_type)?, true);
+    declaration_from_data_type(data_type)?.describe(&mut column, true);
+    Ok(column)
 }
 
 fn check_int_default_expr(column: &str, bits: u8, unsigned: bool, expr: &Expr) -> Result<()> {
@@ -500,6 +552,9 @@ fn integer_declaration(
 /// `ColumnType` intentionally merges families that share a representation
 /// (for example `INT` and `BIGINT`), so it cannot reconstruct this later.
 pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::ColumnDeclaration> {
+    if let Some(number) = NumberType::of(dt) {
+        return Ok(number.declaration());
+    }
     Ok(match dt {
         DataType::Bool | DataType::Boolean => {
             declaration("tinyint", "tinyint(1)", None, Some(3), Some(0))
@@ -711,7 +766,7 @@ pub(crate) fn declaration_from_storage_type(ty: &ColumnType) -> catalog::ColumnD
         ColumnType::Bool => declaration("tinyint", "tinyint(1)", None, Some(3), Some(0)),
         ColumnType::Int => declaration("bigint", "bigint", None, Some(19), Some(0)),
         ColumnType::UInt => declaration("bigint", "bigint unsigned", None, Some(20), Some(0)),
-        ColumnType::Float => declaration("double", "double", None, Some(53), None),
+        ColumnType::Float => declaration("double", "double", None, Some(22), None),
         // Typed by its storage alone, a `text` may be any string column, so
         // it is not held to a TEXT's length.
         ColumnType::Text => catalog::ColumnDeclaration {
@@ -962,6 +1017,9 @@ fn check_declared_character_length(
 }
 
 pub(crate) fn map_type(dt: &DataType) -> Result<ColumnType> {
+    if let Some(number) = NumberType::of(dt) {
+        return Ok(number.storage());
+    }
     Ok(match dt {
         DataType::TinyInt(_) if is_tinyint_bool(dt) => ColumnType::Bool,
         DataType::Bool | DataType::Boolean => ColumnType::Bool,
@@ -1015,7 +1073,7 @@ pub(crate) fn map_type(dt: &DataType) -> Result<ColumnType> {
         DataType::JSON | DataType::JSONB => ColumnType::Json,
         DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
             // DECIMAL(0) is DECIMAL(10,0), as in MySQL; a precision beyond
-            // 65 was refused before (see `convert::check_decimal_column`).
+            // 65 was refused before (see `convert::check_number_column`).
             let (p, s) = crate::convert::decimal_precision(info);
             ColumnType::Decimal(p.min(65) as u8, s.min(30) as u8)
         }
@@ -1165,12 +1223,18 @@ async fn create_table_named(
                 format!("Duplicate column name '{}'", col.name.value),
             ));
         }
-        crate::convert::check_decimal_column(&col.name.value, &col.data_type)?;
+        crate::convert::check_number_column(&col.name.value, &col.data_type)?;
         let ty = map_type(&col.data_type)?;
         let declared_type = declaration_from_data_type(&col.data_type)?;
         let column_options: Vec<ColumnOption> =
             col.options.iter().map(|o| o.option.clone()).collect();
         check_int_default(&col.name.value, &col.data_type, &column_options)?;
+        check_number_defaults(
+            &col.name.value,
+            &col.data_type,
+            &column_options,
+            db.strict_sql_mode(),
+        )?;
         check_temporal_default(
             &col.name.value,
             &col.data_type,
@@ -5203,8 +5267,9 @@ fn plain_columns(select: &Select, width: usize) -> Option<Vec<bool>> {
 /// `int unsigned`), parsed back; `None` when it does not parse.
 fn parse_declared_type(column_type: &str) -> Option<DataType> {
     let dialect = crate::dialect::MySqlDialect {};
+    let rewritten = crate::numtype::rewrite_type(column_type);
     let mut parser = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(column_type)
+        .try_with_sql(rewritten.as_deref().unwrap_or(column_type))
         .ok()?;
     let data_type = parser.parse_data_type().ok()?;
     (parser.peek_token().token == sqlparser::tokenizer::Token::EOF).then_some(data_type)
@@ -5335,13 +5400,25 @@ async fn create_table_as(
             .encode()?,
         ));
     }
+    // The columns as the column list declares them.
+    let mut held = def.schema.columns.clone();
+    if let Some(declarations) = declarations.as_ref().filter(|_| check_rows) {
+        for (column, declaration) in held.iter_mut().zip(declarations) {
+            declaration.describe(column, true);
+        }
+    }
+    let strict = db.strict_sql_mode();
     let mut rowid = 0u64;
     for row in &rows {
         rowid += 1;
         let mut r = vec![Value::Null; def.schema.columns.len()];
         let row_number = usize::try_from(rowid).unwrap_or(usize::MAX);
-        for (i, col) in def.schema.columns.iter().enumerate() {
+        for (i, col) in held.iter().enumerate() {
             if let Some(v) = row.get(i) {
+                if check_rows && is_decimal_or_float(&col.ty) {
+                    r[i] = assigned_value(strict, v.clone(), col, row_number)?;
+                    continue;
+                }
                 r[i] = coerce_into(v.clone(), col).map_err(|e| match e {
                     Error::OutOfRange(_) => Error::OutOfRange(format!(
                         "Out of range value for column '{}' at row {row_number}",
@@ -6302,7 +6379,7 @@ async fn alter_change_column(
             )
         })?;
 
-    crate::convert::check_decimal_column(new_name.unwrap_or(old), data_type)?;
+    crate::convert::check_number_column(new_name.unwrap_or(old), data_type)?;
     let new_ty = map_type(data_type)?;
     let declared_type = altered_declaration(db, &def.name, data_type).await?;
     let old_ty = def.schema.columns[i].ty.clone();
@@ -6330,6 +6407,7 @@ async fn alter_change_column(
     let (nullable, meta) = options_to_meta(options);
     let column_name = new_name.unwrap_or(&def.schema.columns[i].name).to_string();
     check_int_default(&column_name, data_type, options)?;
+    check_number_defaults(&column_name, data_type, options, db.strict_sql_mode())?;
     check_temporal_default(&column_name, data_type, options, db.strict_sql_mode())?;
     validate_column_change(
         db,
@@ -6359,7 +6437,7 @@ async fn alter_change_column(
     def.schema.columns[i].nullable = nullable;
     def.schema.columns[i].ty = new_ty.clone();
     def.col_meta[i] = meta;
-    if new_ty != old_ty || needs_refit(&declared_type) {
+    if new_ty != old_ty || needs_refit(&def.schema.columns[i], &declared_type) {
         recoerce_column(db, def, i, &declared_type).await?;
     }
     if new_collation != old_collation {
@@ -6497,6 +6575,7 @@ async fn alter_column_op(
                 let unsigned = matches!(def.schema.columns[i].ty, ColumnType::UInt);
                 check_int_default_expr(&def.schema.columns[i].name, bits, unsigned, value)?;
             }
+            check_number_default(&def.schema.columns[i], value, db.strict_sql_mode())?;
             def.col_meta[i].default = Some(value.to_string())
         }
         AlterColumnOperation::DropDefault => def.col_meta[i].default = None,
@@ -6516,7 +6595,7 @@ async fn alter_column_op(
         }
         AlterColumnOperation::DropNotNull => def.schema.columns[i].nullable = true,
         AlterColumnOperation::SetDataType { data_type, .. } => {
-            crate::convert::check_decimal_column(&def.schema.columns[i].name, data_type)?;
+            crate::convert::check_number_column(&def.schema.columns[i].name, data_type)?;
             let new_ty = map_type(data_type)?;
             let declared_type = altered_declaration(db, &def.name, data_type).await?;
             let old_ty = def.schema.columns[i].ty.clone();
@@ -6541,7 +6620,7 @@ async fn alter_column_op(
             )
             .await?;
             def.schema.columns[i].ty = new_ty.clone();
-            if new_ty != old_ty || needs_refit(&declared_type) {
+            if new_ty != old_ty || needs_refit(&def.schema.columns[i], &declared_type) {
                 recoerce_column(db, def, i, &declared_type).await?;
             }
             adjust_widths(db, &def.name, i, WidthOp::Set(declared_int_bits(data_type))).await?;
@@ -6641,6 +6720,10 @@ async fn validate_column_change(
             }
             continue;
         }
+        // `recoerce_column` refuses the first it cannot hold.
+        if is_decimal_or_float(change.ty) {
+            continue;
+        }
         let coerced = match coerce(value.clone(), change.ty, change.name) {
             Ok(coerced) => coerced,
             Err(Error::Type(_) | Error::IncorrectValue(_)) if temporal.is_some() => {
@@ -6694,9 +6777,17 @@ async fn validate_column_change(
 
 /// Whether a column changed to `declared` needs its values refitted even
 /// when its storage type stays: a `BINARY(n)` is padded, and a string with a
-/// declared length cut to it.
-fn needs_refit(declared: &catalog::ColumnDeclaration) -> bool {
-    binary_width(declared).is_some() || declared_string_limit(declared).is_some()
+/// declared length cut to it, and a number held to a new `UNSIGNED` or the
+/// range of a FLOAT. A new `(M,D)` alone changes how a FLOAT or DOUBLE is
+/// sent and leaves the values unchecked, as in MySQL. `column` still has what
+/// it was declared with.
+fn needs_refit(column: &ColumnDef, declared: &catalog::ColumnDeclaration) -> bool {
+    let kind = |number: Option<elyra_core::DeclaredNumber>| {
+        number.map_or((false, false), |n| (n.unsigned, n.single))
+    };
+    binary_width(declared).is_some()
+        || declared_string_limit(declared).is_some()
+        || kind(column.result_metadata.number) != kind(crate::numtype::declared_number(declared))
 }
 
 /// Re-coerce column `i` of every row to its (new) type, maintaining indexes;
@@ -6716,7 +6807,9 @@ async fn recoerce_column(
     let limit = declared_string_limit(declared);
     let cut = !db.strict_sql_mode();
     let all = collect_matches(db, def, None, None).await?;
-    let col = &def.schema.columns[i];
+    let mut col = def.schema.columns[i].clone();
+    declared.describe(&mut col, true);
+    let col = &col;
     let in_pk = def.has_pk() && def.pk_cols.contains(&i);
     let mut keys: std::collections::HashSet<Vec<u8>> =
         all.iter().map(|(key, _)| key.clone()).collect();
@@ -6731,7 +6824,10 @@ async fn recoerce_column(
         .any(|index| index.unique && !index.vector && index.cols.contains(&i));
     let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
     for (row_index, (key, old_row)) in all.into_iter().enumerate() {
-        let mut coerced = coerce(old_row[i].clone(), &col.ty, &col.name)?;
+        let mut coerced = match is_decimal_or_float(&col.ty) {
+            true => assigned_value(!cut, old_row[i].clone(), col, row_index + 1)?,
+            false => coerce(old_row[i].clone(), &col.ty, &col.name)?,
+        };
         if let Some(limit) = limit {
             fit_declared_string_noting(limit, &mut coerced, cut, &col.name, row_index + 1);
         }
@@ -6904,7 +7000,7 @@ async fn alter_add_column(
             format!("Duplicate column name '{}'", col.name.value),
         ));
     }
-    crate::convert::check_decimal_column(&col.name.value, &col.data_type)?;
+    crate::convert::check_number_column(&col.name.value, &col.data_type)?;
     let ty = map_type(&col.data_type)?;
     let declared_type = altered_declaration(db, &def.name, &col.data_type).await?;
     let options = col
@@ -6914,6 +7010,12 @@ async fn alter_add_column(
         .collect::<Vec<_>>();
     let (nullable, meta) = options_to_meta(&options);
     check_int_default(&col.name.value, &col.data_type, &options)?;
+    check_number_defaults(
+        &col.name.value,
+        &col.data_type,
+        &options,
+        db.strict_sql_mode(),
+    )?;
     check_temporal_default(
         &col.name.value,
         &col.data_type,
@@ -6951,7 +7053,16 @@ async fn alter_add_column(
             ColumnOption::Default(expression) => Some(expression),
             _ => None,
         })
-        .map(|expression| coerce(eval_expr(expression)?, &ty, &col.name.value))
+        .map(|expression| {
+            let value = eval_expr(expression)?;
+            match is_decimal_or_float(&ty) {
+                true => {
+                    let column = declared_column(&col.name.value, &col.data_type)?;
+                    diag::quiet(|| assigned_value(db.strict_sql_mode(), value, &column, 1))
+                }
+                false => coerce(value, &ty, &col.name.value),
+            }
+        })
         .transpose()?;
     if !nullable && explicit_default.as_ref().is_some_and(Value::is_null) && !meta.auto_increment {
         return Err(Error::Query(format!(
@@ -7003,10 +7114,18 @@ async fn alter_add_column(
         def.pk_cols = vec![new_column];
     }
 
+    // The rows there are have the value of a generated column too.
+    let generated = meta
+        .generated
+        .as_deref()
+        .map(parse_scalar_expr)
+        .transpose()?;
+    let mut described = def.schema.columns[new_column].clone();
+    declared_type.describe(&mut described, true);
     let mut puts = vec![(catalog_key(&def.name), def.encode()?)];
     let mut deletes = Vec::new();
     let mut auto_increment = 0i64;
-    for (old_key, mut row) in rows {
+    for (row_index, (old_key, mut row)) in rows.into_iter().enumerate() {
         if is_primary {
             deletes.extend(index::entry_keys_for_row(&old_def, &row, &old_key)?);
         }
@@ -7017,6 +7136,10 @@ async fn alter_add_column(
             default.clone()
         };
         row.push(value);
+        if let Some(expression) = &generated {
+            let value = predicate::eval_row(expression, &def.schema, &row)?;
+            row[new_column] = coerce_assigned(db, value, &described, false, row_index + 1)?;
+        }
         let new_key = if is_primary {
             let primary_values = def
                 .pk_cols
@@ -8083,7 +8206,7 @@ async fn insert_rows(
 
     // The value the last `LAST_INSERT_ID(expr)` of the assignments took.
     let assigned_insert_id = std::sync::Mutex::new(None::<i64>);
-    let apply_dup = |old: &[Value], insert: &[Value]| -> Result<Vec<Value>> {
+    let apply_dup = |old: &[Value], insert: &[Value], row_number: usize| -> Result<Vec<Value>> {
         let mut merged = old.to_vec();
         for (idx, expr) in &dup_sets {
             let bound = bind_values(expr, insert, &def.schema);
@@ -8092,7 +8215,7 @@ async fn insert_rows(
             }
             let v = predicate::eval_row(&bound, &def.schema, &merged)?;
             let col = &def.schema.columns[*idx];
-            merged[*idx] = coerce_to_column(v, col, db.strict_sql_mode())?;
+            merged[*idx] = coerce_assigned_over(db, v, &merged[*idx], col, ignore, row_number)?;
         }
         Ok(merged)
     };
@@ -8133,7 +8256,7 @@ async fn insert_rows(
                 if !provided[i] && generated_exprs[i].is_none() {
                     if let Some(de) = &default_exprs[i] {
                         let col = &def.schema.columns[i];
-                        row[i] = coerce_default(eval_expr(de)?, col)?;
+                        row[i] = coerce_default(db, eval_expr(de)?, col, ignore, row_index + 1)?;
                     }
                 }
             }
@@ -8182,7 +8305,11 @@ async fn insert_rows(
             for i in 0..ncols {
                 if let Some(ge) = &generated_exprs[i] {
                     let col = &def.schema.columns[i];
-                    row[i] = coerce_into(predicate::eval_row(ge, &def.schema, row)?, col)?;
+                    let v = predicate::eval_row(ge, &def.schema, row)?;
+                    row[i] = match is_decimal_or_float(&col.ty) {
+                        true => coerce_assigned(db, v, col, ignore, row_index + 1)?,
+                        false => coerce_into(v, col)?,
+                    };
                 }
             }
             Ok(())
@@ -8737,8 +8864,8 @@ struct UpsertPlan {
 }
 
 /// An upsert's assignments: the row it collided with and the row it tried to
-/// insert, to the updated row.
-type ApplyDup<'a> = dyn Fn(&[Value], &[Value]) -> Result<Vec<Value>> + Sync + 'a;
+/// insert, by its number in the statement, to the updated row.
+type ApplyDup<'a> = dyn Fn(&[Value], &[Value], usize) -> Result<Vec<Value>> + Sync + 'a;
 
 /// The AFTER triggers one row of an upsert fires.
 enum UpsertAfter {
@@ -8962,11 +9089,12 @@ async fn resolve_upserts(
             .row(&target)
             .cloned()
             .expect("a collision is with a row that exists");
-        let mut new = apply_dup(&old, &row)?;
+        let mut new = apply_dup(&old, &row, row_index + 1)?;
         let generate = |row: &mut Vec<Value>| -> Result<()> {
             for (i, ge) in &generated {
                 let v = predicate::eval_row(ge, &def.schema, row)?;
-                row[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore, row_index + 1)?;
+                let col = &def.schema.columns[*i];
+                row[*i] = coerce_assigned_over(db, v, &old[*i], col, ignore, row_index + 1)?;
             }
             Ok(())
         };
@@ -19934,7 +20062,8 @@ pub async fn update(
             };
             let v = predicate::eval_row(&expr, &def.schema, &old_row)?;
             let col = &def.schema.columns[*idx];
-            new_row[*idx] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
+            new_row[*idx] =
+                coerce_assigned_over(db, v, &old_row[*idx], col, ignore, row_index + 1)?;
         }
         changes.push(RowUpdate {
             old_key,
@@ -20223,6 +20352,9 @@ pub(crate) fn assigned_value(
     col: &ColumnDef,
     row_number: usize,
 ) -> Result<Value> {
+    if is_decimal_or_float(&col.ty) {
+        return crate::vartype::store_number(v, col, strict, row_number);
+    }
     if strict {
         // MySQL's 1292 names the row: `Incorrect date value: '0000-00-00'
         // for column 'd' at row 1`.
@@ -20262,9 +20394,9 @@ pub(crate) fn assigned_value(
                         }
                     })
                 }
-                1366 if matches!(&v, Value::Text(_)) && is_numeric_column(&col.ty) => {
+                1366 if matches!(col.ty, ColumnType::Int | ColumnType::UInt) => {
                     if let Value::Text(text) = &v {
-                        numeric_text_warning(col, text, row_number);
+                        integer_text_warning(col, text, row_number);
                     }
                 }
                 code @ (1264 | 1265 | 1292 | 1366) => {
@@ -20272,61 +20404,53 @@ pub(crate) fn assigned_value(
                 }
                 _ => {}
             }
-            match (&v, &col.ty) {
-                // A string's leading number, as MySQL stores it: `'1.5y'` is 1.5.
-                (Value::Text(text), ColumnType::Float | ColumnType::Decimal(..)) => {
-                    coerce_to_column(v.clone(), col, false).or_else(|_| {
-                        let number = Value::Text(text.clone()).as_mysql_f64().unwrap_or(0.0);
-                        coerce_to_column(Value::Float(number), col, false)
-                    })
-                }
-                _ => coerce_to_column(v, col, false),
-            }
+            coerce_to_column(v, col, false)
         }
     }
 }
 
-fn is_numeric_column(ty: &ColumnType) -> bool {
-    matches!(
-        ty,
-        ColumnType::Int | ColumnType::UInt | ColumnType::Float | ColumnType::Decimal(..)
-    )
+/// A DECIMAL, FLOAT or DOUBLE, whose values [`crate::vartype::store_number`]
+/// fits to it.
+fn is_decimal_or_float(ty: &ColumnType) -> bool {
+    matches!(ty, ColumnType::Float | ColumnType::Decimal(..))
 }
 
-/// The warning MySQL raises for a string stored in a number column outside
-/// strict mode: 1265 when it starts with a number (`'12x'`), and for any
-/// string in a DOUBLE; 1366 when an integer or DECIMAL gets none (`'abc'`).
-fn numeric_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
-    let (code, message) = numeric_text_condition(col, text, row_number);
-    diag::warning(code, || message);
+/// [`coerce_assigned`] for a value that takes the place of `old`. A number
+/// out of its column's range, stored before the range was enforced, is kept
+/// when the statement leaves it as it was: `SET a = a`, or a generated
+/// column computed again.
+fn coerce_assigned_over(
+    db: &Session,
+    v: Value,
+    old: &Value,
+    col: &ColumnDef,
+    ignore: bool,
+    row_number: usize,
+) -> Result<Value> {
+    if is_decimal_or_float(&col.ty)
+        && !crate::vartype::number_in_range(old, col)
+        && coerce(v.clone(), &col.ty, &col.name).is_ok_and(|v| v == *old)
+    {
+        return Ok(old.clone());
+    }
+    coerce_assigned(db, v, col, ignore, row_number)
 }
 
-/// The code and the text of that condition.
-fn numeric_text_condition(col: &ColumnDef, text: &str, row_number: usize) -> (u16, String) {
+/// The warning MySQL raises for a string stored in an integer column outside
+/// strict mode: 1265 when it starts with a number (`'12x'`), 1366 when it has
+/// none (`'abc'`).
+fn integer_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
     let trimmed = text.trim_start();
     let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
     let unsigned = unsigned.strip_prefix('.').unwrap_or(unsigned);
-    let leading_number = unsigned.starts_with(|c: char| c.is_ascii_digit());
-    let kind = match col.ty {
-        ColumnType::Decimal(..) => "decimal",
-        _ => "integer",
-    };
-    if leading_number || matches!(col.ty, ColumnType::Float) {
-        (
-            1265,
-            format!(
-                "Data truncated for column '{}' at row {row_number}",
-                col.name
-            ),
-        )
-    } else {
-        (
-            1366,
-            format!(
-                "Incorrect {kind} value: '{text}' for column '{}' at row {row_number}",
-                col.name
-            ),
-        )
+    let name = &col.name;
+    match unsigned.starts_with(|c: char| c.is_ascii_digit()) {
+        true => diag::warning(1265, || {
+            format!("Data truncated for column '{name}' at row {row_number}")
+        }),
+        false => diag::warning(1366, || {
+            format!("Incorrect integer value: '{text}' for column '{name}' at row {row_number}")
+        }),
     }
 }
 
@@ -20493,7 +20617,7 @@ async fn stage_row_updates(
             for (i, ge) in &generated {
                 let v = predicate::eval_row(ge, &def.schema, row)?;
                 let col = &def.schema.columns[*i];
-                row[*i] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
+                row[*i] = coerce_assigned_over(db, v, &old_row[*i], col, ignore, row_index + 1)?;
             }
             Ok(())
         };
@@ -21600,6 +21724,7 @@ async fn multi_update(
             if !target.seen.insert(pk_key.clone()) {
                 continue;
             }
+            let row_number = target.changes.len() + 1;
             let mut new_base = base.clone();
             for s in &sets {
                 if &s.qual == qual {
@@ -21615,7 +21740,8 @@ async fn multi_update(
                     };
                     let v = predicate::eval_row(&expr, &schema, &joined)?;
                     let col = &info.def.schema.columns[s.col];
-                    new_base[s.col] = coerce_assigned(db, v, col, ignore, 1)?;
+                    new_base[s.col] =
+                        coerce_assigned_over(db, v, &base[s.col], col, ignore, row_number)?;
                 }
             }
             target.changes.push(RowUpdate {
@@ -31683,7 +31809,19 @@ fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
 /// zero date default -- created where `sql_mode` allowed it -- is stored as
 /// it is, as MySQL stores it: `INSERT INTO t VALUES ()` is not refused
 /// under `NO_ZERO_DATE`, an explicit `'0000-00-00'` is.
-fn coerce_default(v: Value, col: &ColumnDef) -> Result<Value> {
+fn coerce_default(
+    db: &Session,
+    v: Value,
+    col: &ColumnDef,
+    ignore: bool,
+    row_number: usize,
+) -> Result<Value> {
+    if is_decimal_or_float(&col.ty) {
+        // The note for a default with too many decimals was the
+        // declaration's (see `check_number_default`).
+        return diag::quiet(|| assigned_value(true, v.clone(), col, row_number))
+            .or_else(|_| coerce_assigned(db, v, col, ignore, row_number));
+    }
     match coerce_to_column(v.clone(), col, true) {
         Err(Error::IncorrectValue(_))
             if matches!(col.ty, ColumnType::Date | ColumnType::DateTime)

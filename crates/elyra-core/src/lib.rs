@@ -19,7 +19,7 @@ pub use error::{
 };
 pub use sqlstate::sqlstate_of;
 pub use types::{
-    Collation, ColumnDef, ColumnType, DeclaredInt, IntKind, IntervalText, Members,
+    Collation, ColumnDef, ColumnType, DeclaredInt, DeclaredNumber, IntKind, IntervalText, Members,
     ResultColumnMetadata, Schema,
 };
 pub use value::{

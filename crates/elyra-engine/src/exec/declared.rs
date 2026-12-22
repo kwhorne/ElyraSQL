@@ -22,7 +22,7 @@ impl Declared {
             .columns
             .first()
             .ok_or_else(|| Error::Parse("a data type is missing".into()))?;
-        crate::convert::check_decimal_column(&col.name.value, &col.data_type)?;
+        crate::convert::check_number_column(&col.name.value, &col.data_type)?;
         let ty = map_type(&col.data_type)?;
         let declaration = declaration_from_data_type(&col.data_type)?;
         let options: Vec<ColumnOption> = col.options.iter().map(|o| o.option.clone()).collect();
