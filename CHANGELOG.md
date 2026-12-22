@@ -6,6 +6,66 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- **`UPDATE t SET a = a + 1, b = a` gives `b` the new `a`**, as in MySQL: the
+  assignments of a single-table `UPDATE` run from left to right. `b` got the
+  old value.
+- **`t PARTITION (p0)` reads and writes that partition only.** The clause was
+  read and dropped, so a `SELECT` returned, and a `DELETE` deleted, the rows of
+  every partition.
+- **An `ORDER BY` or `LIMIT` after a query in parentheses is applied**:
+  `(SELECT ... LIMIT 5) ORDER BY a LIMIT 1` returned five rows.
+- `FOUND_ROWS()` is the number of rows of the last `SELECT`, and without its
+  `LIMIT` after `SQL_CALC_FOUND_ROWS`.
+- `SET` checks the names, scopes and values of everything in its list before
+  it sets anything. An unknown variable is 1193 (was 1235), and `sql_mode`
+  with a mode MySQL 8.4 does not have, such as `NO_AUTO_CREATE_USER`, is 1231:
+  it was taken.
+- An unqualified column in an `UPDATE` over a join belongs to the table that
+  has it, and is 1052 when several do. `UPDATE` and `DELETE` over a join with
+  `ORDER BY` or `LIMIT` are 1221.
+- `UPDATE` and `DELETE` over a join take privileges on the tables they name;
+  they took global ones. Accounts with table grants can now run them.
+- `CREATE TABLE t (a INT) SELECT ...` whose query has columns of other names is
+  refused. A derived table without an alias is 1248 (was 1105), and an unknown
+  savepoint 1305. Savepoint names have no case.
+- `SELECT ... INTO @v` reports one affected row, as in MySQL.
+
+### Security
+
+- **`DELETE FROM b USING a b JOIN ...` was checked against the alias.** It
+  deletes from `a`, which is called `b` there, but asked for `DELETE` on the
+  table `b`: an account with `DELETE` on one table could delete rows of any
+  table it had `SELECT` on. The table's own name decides now. 1.13.41 is
+  affected; older versions were not tested.
+
+### Added
+
+- `USE`, `FORCE` and `IGNORE INDEX`, `STRAIGHT_JOIN`, `HIGH_PRIORITY` and the
+  `SQL_*` modifiers of a `SELECT`. The hints change no plan; an unknown index
+  is 1176.
+- `SQL_CALC_FOUND_ROWS`, with `UNION` and prepared statements.
+- `TABLE t` and `VALUES ROW(...)`, as statements, in derived tables, `UNION`,
+  subqueries, `INSERT`, `REPLACE` and `CREATE TABLE ... AS`; `REPLACE ... SET`;
+  `DEFAULT` and columns in a `VALUES` list.
+- `UPDATE` and `DELETE` over a join when the table has no primary key.
+- `WITH ... UPDATE`, `WITH ... DELETE` and `INSERT INTO t (WITH ...)`.
+- `SET GLOBAL`, `SET @@GLOBAL.x`, `x = DEFAULT`, `SET GLOBAL TRANSACTION` and
+  `SHOW GLOBAL VARIABLES`, for the sessions that connect afterwards and until
+  the server stops. `SET PERSIST` stays refused: nothing would keep the value.
+  So does every variable whose promise ElyraSQL would not keep.
+- `JSON_TABLE` in `FROM`, with `NESTED PATH`, and with a document from a table
+  before it.
+- With `ELYRASQL_STMT_DESCRIBE`, a prepare describes the columns of derived
+  tables, CTEs and the forms above.
+
+### Fixed
+
+- `SAVEPOINT` outside a transaction was 1105. It does nothing, as in MySQL.
+- `SET @x = LAST_INSERT_ID()`, `ROW_COUNT()`, `FOUND_ROWS()` and `DATABASE()`
+  read the session's values.
+
 ## [1.13.41] - 2026-12-22
 
 Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,
