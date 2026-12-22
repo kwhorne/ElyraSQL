@@ -80,7 +80,11 @@ judge fit before deploying.
   `ON DUPLICATE KEY UPDATE` and a row alias (`SET a = 1 AS new`).
 - Comma-style multi-table `UPDATE t1, t2 SET ... WHERE ...` is supported — it is
   rewritten to `UPDATE t1 CROSS JOIN t2 SET ... WHERE ...` (the WHERE supplies
-  the join condition) before parsing.
+  the join condition) before parsing. The tables need no primary key (since
+  the next release).
+- Index hints are taken and change no plan, and so is `STRAIGHT_JOIN`: the
+  server chooses the join order. See [statement
+  forms](mysql-compatibility.md#statement-forms).
 - `GROUP BY ... WITH ROLLUP` is supported: it adds a subtotal row for each
   grouping prefix and a grand-total row (dropped group columns are NULL --
   everywhere in the projection, so `CONCAT(region, '!')` is NULL on the
@@ -336,6 +340,9 @@ judge fit before deploying.
   (default 5,000,000) aborts the commit (fail-safe against unbounded memory)
   rather than materializing without limit.
 - `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT` are supported.
+- `SET GLOBAL` values last until the server stops and hold on one node;
+  `SET PERSIST` is refused. See [system
+  variables](mysql-compatibility.md#differences-and-gaps).
 - `SELECT ... FOR UPDATE` / `FOR SHARE` provide **optimistic** row locking: a
   locked row that another transaction changes aborts your commit. Row locking is
   applied to single-table locking selects.
@@ -621,9 +628,10 @@ judge fit before deploying.
   drivers pipelining commands — e.g. PDO/mysqlnd with
   `PDO::ATTR_EMULATE_PREPARES => false` — is fixed). By default `PREPARE`
   reports no result columns; with `ELYRASQL_STMT_DESCRIBE` on it reports the
-  exact columns for single **and** joined/multi-table SELECTs, so `SELECT *`
-  over a join resolves its columns (not a `USING`/`NATURAL` join or a set
-  operation). Qualified wildcards (`SELECT a.*`) and projections over
+  exact columns for single **and** joined/multi-table SELECTs, set operations,
+  and (since the next release) derived tables, CTEs, `TABLE`, `VALUES ROW()`
+  and `JSON_TABLE`, so `SELECT *` over a join resolves its columns (not a
+  `USING`/`NATURAL` join). Qualified wildcards (`SELECT a.*`) and projections over
   `information_schema` are supported at both prepare and execution time.
   Client-side (emulated) prepared statements remain the widest-compatibility
   default; PyMySQL and sqlx bind client-side and are unaffected.

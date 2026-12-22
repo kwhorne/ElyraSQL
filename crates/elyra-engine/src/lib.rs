@@ -126,6 +126,8 @@ mod sessfn;
 #[cfg(test)]
 mod session_variable_tests;
 #[cfg(test)]
+mod statement_describe_tests;
+#[cfg(test)]
 mod statement_rights_tests;
 #[cfg(test)]
 mod stored_program_tests;
@@ -1377,6 +1379,22 @@ impl Engine {
         let SetExpr::Select(sel) = q.body.as_ref() else {
             return None;
         };
+        // What a CTE, a derived table or a JSON_TABLE has is known to the
+        // executor's own typing only.
+        let computed = |factor: &TableFactor| {
+            matches!(
+                factor,
+                TableFactor::Derived { .. } | TableFactor::JsonTable { .. }
+            )
+        };
+        let from_computed = sel.from.iter().any(|table| {
+            computed(&table.relation) || table.joins.iter().any(|join| computed(&join.relation))
+        });
+        if q.with.is_some() || from_computed {
+            if let Ok(schema) = Box::pin(exec::describe_set_query(sess, q)).await {
+                return Some(schema);
+            }
+        }
         // USING/NATURAL changes both wildcard width and column order by
         // coalescing its key columns. The generic descriptor below only sees
         // independent physical relations, so returning those columns would
@@ -1458,7 +1476,7 @@ impl Engine {
                         .map(|i| i.value.to_ascii_lowercase())
                         .as_deref()
                     {
-                        Some("count") => ColumnType::Int,
+                        Some("count" | "found_rows" | "row_count") => ColumnType::Int,
                         Some(
                             "sum" | "min" | "max" | "abs" | "round" | "floor" | "ceil" | "ceiling",
                         ) => ColumnType::Int,
