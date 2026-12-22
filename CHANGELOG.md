@@ -6,8 +6,30 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- `ELYRASQL_QUERY_TIMEOUT_MS`, where it is set, now also stops work it did not
+  reach: correlated subqueries, recursive CTEs, projections, lock waits, and
+  the reads of `INSERT ... SELECT`, `UPDATE`, `DELETE`, `ALTER TABLE` and
+  `CREATE INDEX`. The client was already told that the statement timed out;
+  the work went on behind it.
+
+### Added
+
+- **`KILL [CONNECTION | QUERY] expr`**, as in MySQL 8.4; it was error 1235.
+  `KILL QUERY` interrupts the running statement (1317), whose transaction and
+  connection go on; `KILL` closes the connection and rolls back its
+  transaction. An account may kill its own connections, and others with
+  `ADMIN`. It works on replicas and Raft followers too. A write that has been
+  handed over to be committed is not interrupted. See
+  [KILL](docs/mysql-compatibility.md#kill).
+
 ### Fixed
 
+- **Aggregates in a transaction lost rows** when a table held an exact
+  multiple of 8192: `BEGIN; SELECT COUNT(*) FROM t` over 8192 rows was 0, and
+  `SUM`, `MIN`, `MAX` and `GROUP BY` lacked the last batches too. Outside a
+  transaction they were right.
 - **A write that a Raft leader could not confirm says so** (`commit not
   confirmed`) however the leadership ended. When the leader lost contact with
   its quorum the client was told `lost quorum contact (lease expired)`, and in

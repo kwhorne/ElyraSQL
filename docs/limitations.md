@@ -276,8 +276,8 @@ judge fit before deploying.
   Memory is flat (a 20,000-row three-way `ON a.id < b.id` keeps the server at its
   34 MB idle footprint), but the work is quadratic or worse and the join row
   ceilings no longer bound it -- bound the *time* instead with
-  `ELYRASQL_QUERY_TIMEOUT_MS`, which interrupts such a join promptly and leaves
-  the session usable. When the `ON` mixes an equality with other conditions
+  `ELYRASQL_QUERY_TIMEOUT_MS`, or stop one with `KILL QUERY`: both interrupt such
+  a join promptly and leave the session usable. When the `ON` mixes an equality with other conditions
   (`ON a.k = b.k AND a.x > b.x`) the equality is still hashed and the rest is
   applied as a residual, so that shape stays `O(n+m)`. There is no index-driven
   inequality (band) join yet, which is where MySQL wins these outright.

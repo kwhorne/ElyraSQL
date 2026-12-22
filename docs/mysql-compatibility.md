@@ -228,6 +228,49 @@ refused (1235).
 - A statement that calls one evaluates its rows on one thread, and holds the
   result in memory. A call took about 3 microseconds in our measurements.
 
+## KILL
+
+Since the next release, `KILL [CONNECTION | QUERY] expr` works as in MySQL 8.4,
+with the ids of `CONNECTION_ID()` and `SHOW PROCESSLIST`:
+
+- **`KILL QUERY`** stops the statement the connection is running: 1317 (70100)
+  `Query execution was interrupted`. The statement is undone, its transaction
+  stays open and the connection goes on. No handler of a stored program takes
+  the error, and it ends the rest of a text with several statements. It hits
+  the statement that ran when it was sent: on an idle connection it does
+  nothing, to the next statement either.
+- **`KILL`** or **`KILL CONNECTION`** closes the connection. Its transaction is
+  rolled back, and its locks and temporary tables are gone. The client gets no
+  error packet, it finds the connection closed; one that kills itself gets 1317
+  first.
+- **The id** is any expression, read as an integer: `KILL @id`, `KILL
+  (SELECT 5)`, `KILL ?` in a prepared statement. One that reads a table or
+  calls a stored function is 1235, as in MySQL. An id no connection has is 1094
+  `Unknown thread id: 5`, for everyone. Ids belong to one node: connect to the
+  node the connection is on.
+- **Rights.** An account may kill its own connections, others take `ADMIN`
+  (MySQL: `CONNECTION_ADMIN`), its own or by an active role; else 1095 `You are
+  not owner of thread 5`. `PROCESS` is not enough.
+- **Where.** On a replica, a Raft follower and in a read-only transaction too,
+  in stored programs, and without committing the transaction it runs in.
+- **When it takes effect.** The running statement looks for it where it looks
+  for `ELYRASQL_QUERY_TIMEOUT_MS`: in its row loops, between the statements of
+  a stored program, while it waits for a lock and between the batches of its
+  result. Between two looks it runs on, normally for milliseconds.
+- **Commits are not interrupted.** Once a write has been handed to the storage
+  -- to the Raft log on a cluster, to the replicas with synchronous
+  replication -- the statement waits for the outcome and reports that, and the
+  kill comes too late, as if the statement had ended before it. So 1317
+  always means that the statement's own write was not made (what a procedure
+  committed before it was killed stays). A `COMMIT` that has begun cannot be
+  interrupted either; `KILL CONNECTION` closes the connection after it.
+- **Differences.** `KILL CONNECTION` of a connection that runs a statement
+  closes it when the statement stops, not before. "Its own connections" are
+  those of the same `'name'@'host'` account; MySQL compares the name alone. A
+  procedure kills with the rights of its caller, not its definer. There is no
+  `Com_kill` (it counts in `Com_other`). A statement whose client disconnects
+  runs on to its end, unless it is killed.
+
 ## Warnings
 
 Since 1.13.34 each session has MySQL's diagnostics area, measured against

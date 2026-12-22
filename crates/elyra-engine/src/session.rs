@@ -500,6 +500,8 @@ pub struct State {
     /// Set once the stored account the session logged in as is found gone
     /// -- dropped, or dropped and created again ([`Session::account_gone`]).
     account_gone: std::sync::atomic::AtomicBool,
+    /// The login's own tier ([`Session::set_login_privilege`]).
+    login_privilege: Mutex<elyra_core::Privilege>,
     /// The roles `SET ROLE` made active, with the account it was run for.
     /// `None` until then: every role granted to the account is active, as
     /// with MySQL's `activate_all_roles_on_login`.
@@ -682,6 +684,7 @@ impl Session {
             identity: Mutex::new(crate::sessfn::Identity::default()),
             logged_in: std::sync::atomic::AtomicBool::new(false),
             account_gone: std::sync::atomic::AtomicBool::new(false),
+            login_privilege: Mutex::new(elyra_core::Privilege::Read),
             role_selection: Mutex::new(None),
             role_memo: Mutex::new(None),
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
@@ -922,6 +925,19 @@ impl Session {
         *self.database.lock().unwrap() = database.to_string();
     }
 
+    /// `Err` when the running statement is to stop: killed, or out of time.
+    pub fn check_stopped(&self) -> Result<()> {
+        self.cancel.check()
+    }
+
+    /// Take the cancellation token of the connection this session serves, which
+    /// outlives it: `COM_RESET_CONNECTION` makes a new session, and a `KILL`
+    /// finds the connection all the same. For a session just made.
+    pub fn with_cancel_token(mut self, cancel: Arc<elyra_core::cancel::QueryCancel>) -> Self {
+        self.state_mut().cancel = cancel;
+        self
+    }
+
     /// Cancellation token for the statement running on this session. Cloned into
     /// the row loops (including work handed to blocking threads, which a
     /// `tokio::time::timeout` cannot reach).
@@ -951,7 +967,8 @@ impl Session {
         true
     }
 
-    /// Clear the deadline once the statement is done.
+    /// Clear the deadline once the statement is done. A kill lasts until the
+    /// server ends the statement: its rows may be still to send.
     pub fn disarm_cancel(&self) {
         self.cancel.disarm();
     }
@@ -1376,7 +1393,13 @@ impl Session {
         for (table, mode) in locks {
             guards.push(
                 self.locks
-                    .acquire(table, *mode, true, std::time::Duration::from_secs(10))
+                    .acquire(
+                        table,
+                        *mode,
+                        true,
+                        std::time::Duration::from_secs(10),
+                        &self.cancel,
+                    )
                     .await?,
             );
         }
@@ -1409,7 +1432,13 @@ impl Session {
         for (table, mode) in locks {
             guards.push(
                 self.locks
-                    .acquire(table, *mode, true, std::time::Duration::from_secs(10))
+                    .acquire(
+                        table,
+                        *mode,
+                        true,
+                        std::time::Duration::from_secs(10),
+                        &self.cancel,
+                    )
                     .await?,
             );
         }
@@ -1442,6 +1471,22 @@ impl Session {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
         *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    /// The tier the login has by itself, before a read-only node caps what the
+    /// connection may write: who it is, not what it may do there.
+    pub fn login_privilege(&self) -> elyra_core::Privilege {
+        *self
+            .login_privilege
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_login_privilege(&self, privilege: elyra_core::Privilege) {
+        *self
+            .login_privilege
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = privilege;
     }
 
     /// Activate, for the account this session logged in as, every role
@@ -2473,6 +2518,19 @@ impl Session {
                 .await
             }
         }
+    }
+
+    /// [`Session::scan_batch`], for a loop that reads through the rows of a
+    /// statement: it ends here when the statement is to stop. Not for what
+    /// cleans up after one, nor for reads after its write is committed.
+    pub async fn statement_batch(
+        &self,
+        prefix: Vec<u8>,
+        after: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.check_stopped()?;
+        self.scan_batch(prefix, after, limit).await
     }
 
     pub async fn scan_batch(

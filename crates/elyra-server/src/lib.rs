@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use elyra_core::cancel::QueryCancel;
 use elyra_engine::diag::Diagnostics;
 use elyra_engine::sqlprepare::{max_prepared_stmts, StmtPermit};
 use elyra_engine::{Engine, QueryResult, Session};
@@ -24,6 +25,7 @@ use tracing::{error, info, warn};
 
 pub mod auth;
 pub mod cluster;
+mod killable;
 mod observ;
 mod prepared;
 pub mod raftlog;
@@ -287,6 +289,7 @@ impl ElyraShim {
     fn on_auth_success(&self, account: auth::Verified) {
         let (id, privilege, instance) = account;
         *self.privilege.lock().unwrap() = privilege;
+        self.session.set_login_privilege(privilege);
         *self.user.lock().unwrap() = id.clone();
         // An account stored nowhere: one configured at startup (every login
         // by its name uses it), or any login while the server has no
@@ -329,8 +332,9 @@ impl ElyraShim {
         read_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
         audit: Option<Arc<AuditLog>>,
         on_reserved_slot: bool,
+        cancel: Arc<QueryCancel>,
     ) -> Self {
-        let session = engine.session();
+        let session = engine.session().with_cancel_token(cancel);
         Self {
             engine,
             auth,
@@ -377,8 +381,16 @@ impl ElyraShim {
         *self.privilege.lock().unwrap()
     }
 
-    /// Run one text statement, with its timeout, metrics, process-list entry
-    /// and audit record.
+    /// Begin a statement of this connection: it is in the process list, and
+    /// open to `KILL QUERY`, until what this returns is dropped. Held until the
+    /// result is sent: its rows are read from the storage meanwhile.
+    fn start(&self, sql: &str) -> std::io::Result<observ::RunningStatement> {
+        self.procs
+            .start(self.conn_id, sql, self.session.cancel_token())
+            .ok_or_else(killed)
+    }
+
+    /// Run one text statement, with its timeout, metrics and audit record.
     async fn run_text(
         &mut self,
         query: &str,
@@ -387,7 +399,6 @@ impl ElyraShim {
         let privilege = self.privilege();
         let user = self.user();
         self.session.set_client_found_rows(found_rows);
-        self.procs.begin_query(self.conn_id, query);
         let start = std::time::Instant::now();
         let res =
             with_query_timeout(
@@ -396,7 +407,6 @@ impl ElyraShim {
             )
             .await;
         self.metrics.record(query, res.is_ok(), start.elapsed());
-        self.procs.end_query(self.conn_id);
         if let Some(a) = &self.audit {
             a.record(self.conn_id, &user, query, res.is_ok());
         }
@@ -414,6 +424,7 @@ impl ElyraShim {
         let found_rows = results.client_found_rows();
         let mut writer = results;
         for (i, statement) in statements.iter().enumerate() {
+            let _running = self.start(statement)?;
             // `SHOW PROCESSLIST` and `SHOW STATUS` are answered here, as they
             // are alone. Among several statements they went to the engine,
             // which knows only its own session: one process, id 1.
@@ -1094,7 +1105,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         let user = self.user();
         self.session
             .set_client_found_rows(results.client_found_rows());
-        self.procs.begin_query(self.conn_id, &sql);
+        let _running = self.start(&sql)?;
         let start = std::time::Instant::now();
         // The statement as parsed at prepare time, with the parameters put in
         // its tree -- or, when it has no plan or this execution can't use it,
@@ -1147,7 +1158,6 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             })
             .collect();
         self.metrics.record(&sql, res.is_ok(), start.elapsed());
-        self.procs.end_query(self.conn_id);
         if let Some(a) = &self.audit {
             a.record(self.conn_id, &user, &sql, res.is_ok());
         }
@@ -1213,7 +1223,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     /// starts with neither, and the authentication that follows sets it.
     async fn on_reset(&mut self, change_user: bool) {
         self.stmts.clear();
-        let old = std::mem::replace(&mut self.session, self.engine.session());
+        // The connection stays the one `KILL` knows.
+        let session = self
+            .engine
+            .session()
+            .with_cancel_token(self.session.cancel_token());
+        let old = std::mem::replace(&mut self.session, session);
         if change_user {
             self.logged_in
                 .store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1221,6 +1236,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             self.user.lock().unwrap().clear();
         } else {
             self.session.set_identity(old.identity());
+            self.session.set_login_privilege(old.login_privilege());
             // The active roles stay as they were, as in MySQL: a reset is
             // no new login.
             self.session.inherit_roles(&old);
@@ -1313,6 +1329,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             }
             return self.on_statements(&statements, results).await;
         }
+        let _running = self.start(query)?;
         if let Some((cols, rows)) = self.observ_result(query).await {
             self.session.diagnostics().begin(false);
             return write_string_rows(results, &cols, rows, session_status(&self.session)).await;
@@ -2059,6 +2076,14 @@ pub fn env_flag(var: &str) -> bool {
     )
 }
 
+/// What ends a connection that was killed, for the task that serves it.
+fn killed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "the connection was killed",
+    )
+}
+
 /// Optional per-query wall-clock timeout (`ELYRASQL_QUERY_TIMEOUT_MS`; `0`/unset
 /// = no limit). Read once.
 fn query_timeout() -> Option<std::time::Duration> {
@@ -2178,7 +2203,13 @@ pub async fn serve_on(
     // The engine learns when this node serves reads only, so that no grant
     // lifts a connection past the server's cap and no read refreshes a stale
     // materialized view there.
-    let engine = Arc::new(engine.with_node_read_only(config.read_only.clone()));
+    let procs = Arc::new(ProcRegistry::new());
+    let connections = procs.clone();
+    let engine = Arc::new(
+        engine
+            .with_node_read_only(config.read_only.clone())
+            .with_kill(Arc::new(move |kill| connections.kill(kill))),
+    );
     let auth = config.auth;
     // The accounts configured at startup, which are stored nowhere: a view
     // they define reads everything, and only they (or, on a server without
@@ -2195,7 +2226,6 @@ pub async fn serve_on(
     warn_ambiguous_account_names(&engine, &auth).await;
     let tls = config.tls;
     let metrics = Arc::new(Metrics::new(config.slow_query_ms));
-    let procs = Arc::new(ProcRegistry::new());
     let audit = match &config.audit_log {
         Some(p) => match AuditLog::open(p) {
             Ok(a) => {
@@ -2270,7 +2300,8 @@ pub async fn serve_on(
         let audit = audit.clone();
         tokio::spawn(async move {
             metrics.connect();
-            procs.register(conn_id, peer.ip().to_string());
+            let cancel = Arc::new(QueryCancel::new());
+            procs.register(conn_id, peer.ip().to_string(), cancel.clone());
             let res = handle_connection(
                 stream,
                 engine,
@@ -2282,6 +2313,7 @@ pub async fn serve_on(
                 read_only,
                 audit,
                 on_reserved_slot,
+                cancel.clone(),
             )
             .await;
             procs.deregister(conn_id);
@@ -2289,7 +2321,9 @@ pub async fn serve_on(
             // Explicit so the permit's lifetime (and why it is held this long) is
             // obvious: the slot is only returned once the connection is finished.
             drop(permit);
-            if let Err(e) = res {
+            if cancel.connection_killed() {
+                info!(%peer, conn_id, "connection killed");
+            } else if let Err(e) = res {
                 error!(%peer, error = %e, "connection ended with error");
             }
         });
@@ -2350,10 +2384,13 @@ async fn handle_connection(
     read_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
     audit: Option<Arc<AuditLog>>,
     on_reserved_slot: bool,
+    cancel: Arc<QueryCancel>,
 ) -> std::io::Result<()> {
     use elyra_wire::{plain_run_with_options, secure_run_with_options, IntermediaryOptions};
 
-    let (mut r, mut w) = stream.into_split();
+    let (r, w) = stream.into_split();
+    let mut r = killable::Killable::new(r, cancel.clone());
+    let mut w = killable::Killable::new(w, cancel.clone());
     let mut shim = ElyraShim::new(
         engine,
         auth,
@@ -2363,6 +2400,7 @@ async fn handle_connection(
         read_only,
         audit,
         on_reserved_slot,
+        cancel,
     );
     // `USE` goes to the query handler like any statement, so it is checked
     // as one: read by the wire layer, `USE db; CREATE TABLE t (...)` set the
@@ -2611,6 +2649,7 @@ mod login_gate_tests {
             Arc::new(AtomicBool::new(false)),
             None,
             false,
+            Arc::new(QueryCancel::new()),
         )
     }
 

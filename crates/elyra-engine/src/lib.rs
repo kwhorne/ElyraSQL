@@ -55,6 +55,7 @@ mod interval_tests;
 mod jsonerror;
 mod jsonvalue;
 mod keyenc;
+pub mod kill;
 #[cfg(test)]
 mod limit_operand_tests;
 pub mod lockmgr;
@@ -246,6 +247,8 @@ pub struct Engine {
     /// Which names are accounts configured at startup (see
     /// [`Engine::set_startup_accounts`]).
     startup_accounts: SharedStartupAccounts,
+    /// What carries out a `KILL` (see [`Engine::with_kill`]).
+    kill: Option<kill::KillHandler>,
 }
 
 /// The accounts a server has that are stored nowhere: those configured at
@@ -302,6 +305,7 @@ impl Engine {
             startup_accounts: std::sync::Arc::new(std::sync::RwLock::new(
                 StartupAccounts::default(),
             )),
+            kill: None,
         }
     }
 
@@ -522,7 +526,11 @@ impl Engine {
     /// again -- with 32 sessions on one row, pure retrying left some losing
     /// every attempt. Gates are taken in name order, so two statements never
     /// wait for each other's.
-    async fn acquire_retry_gates(&self, stmt: &Statement) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    async fn acquire_retry_gates(
+        &self,
+        stmt: &Statement,
+        cancel: &elyra_core::cancel::QueryCancel,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
         let mut tables: Vec<String> = stmt_targets(stmt)
             .into_iter()
             .map(|t| t.to_ascii_lowercase())
@@ -542,9 +550,9 @@ impl Engine {
         };
         let mut held = Vec::with_capacity(gates.len());
         for gate in gates {
-            held.push(gate.lock_owned().await);
+            held.push(lockmgr::unless_stopped(cancel, gate.lock_owned()).await?);
         }
-        held
+        Ok(held)
     }
 
     /// Parse and execute one or more `;`-separated statements, enforcing that
@@ -883,7 +891,13 @@ impl Engine {
             Some(lockmgr::LockMode::Shared) => Err(Error::TableLockedForRead(table.to_string())),
             None if sess.holds_table_locks() => Err(Error::TableNotLocked(table.to_string())),
             None => Ok(Some(
-                lockmgr::transient(&self.locks, table, lockmgr::LockMode::Exclusive).await?,
+                lockmgr::transient(
+                    &self.locks,
+                    table,
+                    lockmgr::LockMode::Exclusive,
+                    &sess.cancel_token(),
+                )
+                .await?,
             )),
         }
     }
@@ -1618,6 +1632,10 @@ impl Engine {
             .take(24)
             .collect::<String>()
             .to_ascii_lowercase();
+
+        if let Some(killed) = self.run_kill(trimmed, privilege, user, sess).await {
+            return killed.map(|()| vec![QueryResult::empty_ok()]);
+        }
 
         // PREPARE / EXECUTE / DEALLOCATE PREPARE: before the implicit commit
         // (MySQL's do not commit) and the read-only check (DROP PREPARE is no
@@ -3578,7 +3596,11 @@ impl Engine {
                         attempt += 1;
                         if retry_gates.is_empty() {
                             let stmt = pending.as_ref().expect("the statement is kept for a retry");
-                            retry_gates = self.acquire_retry_gates(stmt).await;
+                            let cancel = sess.cancel_token();
+                            retry_gates = match self.acquire_retry_gates(stmt, &cancel).await {
+                                Ok(gates) => gates,
+                                Err(error) => break Err(error),
+                            };
                         } else {
                             conflict_backoff(attempt).await;
                         }
@@ -3705,6 +3727,7 @@ impl Engine {
             None
         };
         let own_transaction = refresh_transaction || statement_transaction;
+        let reads = matches!(*stmt, Statement::Query(_));
 
         let statement_result: Result<QueryResult> = async {
             // The refresh is the server's upkeep, not the reader's statement:
@@ -3730,7 +3753,9 @@ impl Engine {
                 let access = lock_access(sess, &stmt).await?;
                 check_own_locks(sess, &stmt, &access, need)?;
                 for (t, mode) in transient_locks(sess, &access).await? {
-                    _guards.push(lockmgr::transient(&self.locks, &t, mode).await?);
+                    _guards.push(
+                        lockmgr::transient(&self.locks, &t, mode, &sess.cancel_token()).await?,
+                    );
                 }
             }
             // Once its own locks are taken: what its triggers run need not
@@ -3766,7 +3791,15 @@ impl Engine {
                         Err(error)
                     }
                     Ok(()) if own_transaction => sess.commit().await.map(|()| result),
-                    Ok(()) => Ok(result),
+                    Ok(()) => {
+                        // The rows it sends are still its work, and can be
+                        // stopped: nothing it wrote is committed.
+                        let mut result = result;
+                        if let (true, QueryResult::Rows(rows)) = (reads, &mut result) {
+                            rows.set_cancel(sess.cancel_token());
+                        }
+                        Ok(result)
+                    }
                 }
             }
             Err(error) => {

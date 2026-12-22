@@ -25,6 +25,8 @@ pub struct RowStream {
     /// The area the rows' conditions are raised in as they are read, after
     /// the statement that made them returned (see `crate::diag`).
     diagnostics: Option<std::sync::Arc<crate::diag::Diagnostics>>,
+    /// What stops the statement while its rows are read.
+    cancel: Option<std::sync::Arc<elyra_core::cancel::QueryCancel>>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -158,6 +160,7 @@ impl RowStream {
         Self {
             schema,
             diagnostics: None,
+            cancel: None,
             src: Source::Literal(rows.into_iter()),
         }
     }
@@ -169,7 +172,12 @@ impl RowStream {
     /// ran: a row moved from the start of the table to the end could be read
     /// twice, and a sum over the rows could match no state the table was ever
     /// in.
-    pub fn scan(db: Db, table: &TableDef, spec: ScanSpec) -> Result<Self> {
+    pub fn scan(
+        db: Db,
+        table: &TableDef,
+        spec: ScanSpec,
+        cancel: std::sync::Arc<elyra_core::cancel::QueryCancel>,
+    ) -> Result<Self> {
         let prefix = table.data_prefix();
         let mut end = prefix.clone();
         // Data prefixes end in `::`, so the next byte value bounds the table.
@@ -177,6 +185,7 @@ impl RowStream {
         Ok(Self {
             schema: spec.out_schema,
             diagnostics: None,
+            cancel: Some(cancel),
             src: Source::Scan(Scan {
                 snapshot: db.snapshot()?,
                 prefix,
@@ -216,6 +225,7 @@ impl RowStream {
         Ok(Self {
             schema,
             diagnostics: None,
+            cancel: None,
             src: Source::Spill(Spill {
                 reader: BufReader::new(file),
                 path,
@@ -224,7 +234,11 @@ impl RowStream {
         })
     }
 
-    /// Fetch the next batch of up to `n` output rows. Empty = exhausted.
+    /// Stop reading rows when `cancel` stops the statement they are of.
+    pub fn set_cancel(&mut self, cancel: std::sync::Arc<elyra_core::cancel::QueryCancel>) {
+        self.cancel = Some(cancel);
+    }
+
     /// Raise the conditions of the rows read from here on in `diagnostics`.
     pub fn set_diagnostics(&mut self, diagnostics: std::sync::Arc<crate::diag::Diagnostics>) {
         // A literal's rows are made already.
@@ -233,6 +247,7 @@ impl RowStream {
         }
     }
 
+    /// Fetch the next batch of up to `n` output rows. Empty = exhausted.
     pub async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
         match self.diagnostics.clone() {
             Some(diagnostics) if !crate::diag::in_scope() => {
@@ -243,9 +258,13 @@ impl RowStream {
     }
 
     async fn next_batch_here(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
+        let cancel = self.cancel.as_deref();
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
         match &mut self.src {
             Source::Literal(iter) => Ok(iter.by_ref().take(n).collect()),
-            Source::Scan(scan) => scan.next_batch(n).await,
+            Source::Scan(scan) => scan.next_batch(n, cancel).await,
             Source::Spill(spill) => spill.next_batch(n),
         }
     }
@@ -306,10 +325,19 @@ impl Drop for Spill {
 }
 
 impl Scan {
-    async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
+    async fn next_batch(
+        &mut self,
+        n: usize,
+        cancel: Option<&elyra_core::cancel::QueryCancel>,
+    ) -> Result<Vec<Vec<Value>>> {
         let mut out = Vec::new();
 
         while !self.done && out.len() < n {
+            // Once a chunk: a filter that keeps no row reads the whole table
+            // in one call.
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             if self.limit == Some(0) {
                 self.done = true;
                 break;

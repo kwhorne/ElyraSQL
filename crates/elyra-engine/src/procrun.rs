@@ -219,6 +219,7 @@ impl Runner<'_> {
 
     async fn run_statements(&self, stmts: &[ProcStmt], frame: &mut Frame<'_>) -> Result<Flow> {
         for (at, stmt) in stmts.iter().enumerate() {
+            self.sess.cancel_token().check()?;
             let flow = match stmt {
                 ProcStmt::Leave(label) => Flow::Leave(label.clone()),
                 ProcStmt::Iterate(label) => Flow::Iterate(label.clone()),
@@ -343,9 +344,8 @@ impl Runner<'_> {
         self.sess.set_row_count(-1);
         // A killed or timed-out statement ends the program, as in MySQL, and
         // so does `GET STACKED DIAGNOSTICS` outside a handler.
-        if self.sess.cancel_token().should_stop()
-            || error.mysql_code() == diag::GET_STACKED_WITHOUT_HANDLER
-        {
+        self.sess.cancel_token().check()?;
+        if error.mysql_code() == diag::GET_STACKED_WITHOUT_HANDLER {
             return Err(error);
         }
         self.area().push_error(&error);

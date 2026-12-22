@@ -4990,7 +4990,13 @@ async fn run_virtual_select(
         sort_full_rows(&mut rows, &schema, &resolved, &db.cancel_token())?;
     }
     apply_offset_limit(&mut rows, offset, limit);
-    let (osch, out) = project_exprs(&select.projection, &schema, &rows, None)?;
+    let (osch, out) = project_exprs(
+        &select.projection,
+        &schema,
+        &rows,
+        None,
+        &mut db.cancel_check(),
+    )?;
     Ok(QueryResult::Rows(RowStream::literal(osch, out)))
 }
 
@@ -6170,7 +6176,9 @@ async fn alter_add_primary_key(db: &Session, def: &mut TableDef, columns: &[Iden
     let prefix = old_def.data_prefix();
     let mut cursor = None;
     loop {
-        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let batch = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if batch.is_empty() {
             break;
         }
@@ -7006,7 +7014,9 @@ async fn alter_add_column(
     let mut puts = vec![(catalog_key(&def.name), def.encode()?)];
     let mut deletes = Vec::new();
     let mut auto_increment = 0i64;
+    let mut check = db.cancel_check();
     for (old_key, mut row) in rows {
+        check.tick()?;
         if is_primary {
             deletes.extend(index::entry_keys_for_row(&old_def, &row, &old_key)?);
         }
@@ -7131,7 +7141,9 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
     let mut cursor: Option<Vec<u8>> = None;
     let mut puts = Vec::new();
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -7211,7 +7223,7 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
     let mut cursor: Option<Vec<u8>> = None;
     loop {
         let chunk = db
-            .scan_batch(old_prefix.clone(), cursor.clone(), 4096)
+            .statement_batch(old_prefix.clone(), cursor.clone(), 4096)
             .await?;
         if chunk.is_empty() {
             break;
@@ -7242,7 +7254,7 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
         let mut cursor: Option<Vec<u8>> = None;
         loop {
             let chunk = db
-                .scan_batch(old_index_prefix.clone(), cursor.clone(), 4096)
+                .statement_batch(old_index_prefix.clone(), cursor.clone(), 4096)
                 .await?;
             if chunk.is_empty() {
                 break;
@@ -7387,7 +7399,9 @@ pub async fn create_fulltext_index(
     let prefix = def.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -7530,7 +7544,9 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
     let prefix = def.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -7634,7 +7650,9 @@ async fn collect_index_entry_keys(
         ] {
             let mut cursor = None;
             loop {
-                let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+                let batch = db
+                    .statement_batch(prefix.clone(), cursor.clone(), 4096)
+                    .await?;
                 if batch.is_empty() {
                     break;
                 }
@@ -8116,7 +8134,9 @@ async fn insert_rows(
     let before_ins = trigger::of(trigs, true, catalog::TrigEvent::Insert)?;
     let after_ins = trigger::of(trigs, false, catalog::TrigEvent::Insert)?;
     let row_schema = trigger_schema(trigs, def);
+    let mut check = db.cancel_check();
     for (row_index, vals) in rows.into_iter().enumerate() {
+        check.tick()?;
         let row_index = first_row + row_index;
         check_value_count(vals.len(), target.len(), row_index + 1)?;
 
@@ -11887,6 +11907,7 @@ async fn select_inner(
                         &def.schema,
                         &rows,
                         single_relation_alias(select).as_deref(),
+                        &mut db.cancel_check(),
                     )?;
                     return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
                 }
@@ -11910,9 +11931,11 @@ async fn select_inner(
                     // as `need` matches are collected (no batch copies).
                     let sch = def.schema.clone();
                     let f = filter.clone();
+                    let mut check = db.cancel_check();
                     rows = db
                         .raw_db()
                         .scan_fold_until(prefix, rows, move |rows, _k, v| {
+                            check.tick()?;
                             let row: Vec<Value> = rowdec::decode_row(v)?;
                             let keep = match &f {
                                 Some(e) => predicate::matches(e, &sch, &row)?,
@@ -11928,7 +11951,9 @@ async fn select_inner(
                     // In a transaction: use the overlay-aware batch scan.
                     let mut cursor: Option<Vec<u8>> = None;
                     'scan: loop {
-                        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                        let batch = db
+                            .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                            .await?;
                         if batch.is_empty() {
                             break;
                         }
@@ -11957,6 +11982,7 @@ async fn select_inner(
                     &def.schema,
                     &rows,
                     single_relation_alias(select).as_deref(),
+                    &mut db.cancel_check(),
                 )?;
                 return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
             }
@@ -12015,6 +12041,7 @@ async fn select_inner(
                         &def.schema,
                         &rows,
                         single_relation_alias(select).as_deref(),
+                        &mut db.cancel_check(),
                     )?;
                     return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
                 }
@@ -12204,6 +12231,7 @@ async fn select_inner(
                             &def.schema,
                             &rows,
                             single_relation_alias(select).as_deref(),
+                            &mut db.cancel_check(),
                         )?;
                         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
                     }
@@ -12242,7 +12270,9 @@ async fn select_inner(
             let mut probe_buf: Vec<Value> = Vec::with_capacity(ncols);
             let mut keys: Vec<Value> = Vec::with_capacity(resolved.len());
             loop {
-                let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                let batch = db
+                    .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                    .await?;
                 if batch.is_empty() {
                     break;
                 }
@@ -12292,6 +12322,7 @@ async fn select_inner(
                 &def.schema,
                 &rows,
                 single_relation_alias(select).as_deref(),
+                &mut db.cancel_check(),
             )?;
             return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
         }
@@ -12306,6 +12337,7 @@ async fn select_inner(
             &def.schema,
             &rows,
             single_relation_alias(select).as_deref(),
+            &mut db.cancel_check(),
         )?;
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
     }
@@ -12410,6 +12442,7 @@ async fn select_inner(
             offset,
             limit,
         },
+        db.cancel_token(),
     )?))
 }
 
@@ -12509,7 +12542,7 @@ fn finish_materialized_select(
         sort_full_rows(&mut rows, &schema, &resolved, cancel)?;
     }
     apply_offset_limit(&mut rows, offset, limit);
-    let (osch, out) = project_exprs(&select.projection, &schema, &rows, None)?;
+    let (osch, out) = project_exprs(&select.projection, &schema, &rows, None, &mut check)?;
     Ok(QueryResult::Rows(RowStream::literal(osch, out)))
 }
 
@@ -12584,7 +12617,9 @@ async fn streaming_nlj_select(
     let mut cursor: Option<Vec<u8>> = None;
     let mut out: Vec<Vec<Value>> = Vec::new();
     'outer: loop {
-        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let batch = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if batch.is_empty() {
             break;
         }
@@ -12630,7 +12665,13 @@ async fn streaming_nlj_select(
     }
 
     apply_offset_limit(&mut out, offset, Some(limit));
-    let (osch, rows) = project_exprs(&select.projection, &schema, &out, None)?;
+    let (osch, rows) = project_exprs(
+        &select.projection,
+        &schema,
+        &out,
+        None,
+        &mut db.cancel_check(),
+    )?;
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, rows))))
 }
 
@@ -13104,7 +13145,9 @@ async fn build_join_chain(
                 let rcol = expr_col_index(&rkey, &pschema);
                 let mut kbuf: Vec<u8> = Vec::new();
                 loop {
-                    let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                    let batch = db
+                        .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                        .await?;
                     if batch.is_empty() {
                         break;
                     }
@@ -13158,7 +13201,9 @@ async fn build_join_chain(
                 // decline and let the materialising path apply its budget instead.
                 let cap = join_max_rows();
                 loop {
-                    let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                    let batch = db
+                        .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                        .await?;
                     if batch.is_empty() {
                         break;
                     }
@@ -13775,7 +13820,13 @@ async fn streaming_join_order(
     }
 
     let sorted = sorter.finish()?;
-    let (osch, out) = project_exprs(&select.projection, &schema, &sorted, None)?;
+    let (osch, out) = project_exprs(
+        &select.projection,
+        &schema,
+        &sorted,
+        None,
+        &mut db.cancel_check(),
+    )?;
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, out))))
 }
 
@@ -14697,7 +14748,13 @@ async fn join_correlated_select(
 
     // Plain projection when no SELECT-list subqueries.
     if !projection_has_subquery(&select.projection) {
-        let (osch, out) = project_exprs(&select.projection, &schema, &kept, None)?;
+        let (osch, out) = project_exprs(
+            &select.projection,
+            &schema,
+            &kept,
+            None,
+            &mut db.cancel_check(),
+        )?;
         return Ok(QueryResult::Rows(RowStream::literal(osch, out)));
     }
 
@@ -19128,12 +19185,13 @@ mod distinct_spill_tests {
     #[tokio::test]
     async fn distinct_observes_preexisting_cancellation() {
         let cancel = std::sync::Arc::new(elyra_core::cancel::QueryCancel::new());
-        cancel.cancel();
+        cancel.begin();
+        cancel.kill_query();
         let error = match distinct_rows(text_stream(&["a", "b"]), 0, None, 1, cancel).await {
             Ok(_) => panic!("cancelled DISTINCT unexpectedly succeeded"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("query cancelled"));
+        assert_eq!(error.mysql_code(), 1317);
     }
 }
 
@@ -19721,7 +19779,9 @@ async fn collect_matches_inner(
     let compiled = compile();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -19918,7 +19978,9 @@ pub async fn update(
         values.push((*idx, prepare_row_expr(db, vindex, expr, &quals).await?));
     }
     let mut changes = Vec::with_capacity(matches.len());
+    let mut check = db.cancel_check();
     for (row_index, (old_key, old_row)) in matches.into_iter().enumerate() {
+        check.tick()?;
         let mut new_row = old_row.clone();
         for (idx, value) in &values {
             // Assignment RHS may reference existing column values.
@@ -20482,7 +20544,9 @@ async fn stage_row_updates(
     let after_upd = trigger::of(&utrigs, false, catalog::TrigEvent::Update)?;
 
     let mut staged: Vec<StagedUpdate> = Vec::with_capacity(changes.len());
+    let mut check = db.cancel_check();
     for (row_index, change) in changes.into_iter().enumerate() {
+        check.tick()?;
         let RowUpdate {
             old_key,
             old_row,
@@ -21006,7 +21070,9 @@ async fn delete_rows(
 
     let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
     let mut deleted_rows: Vec<Vec<Value>> = Vec::new();
+    let mut check = db.cancel_check();
     for (key, row) in matches {
+        check.tick()?;
         deletes.extend(index::entry_keys_for_row(def, &row, &key)?);
         deletes.push(key);
         if !after_del.is_empty() {
@@ -22260,6 +22326,7 @@ fn project_exprs(
     // own bare column names. `None` for join/derived schemas, which carry their
     // own "alias.col" qualifiers.
     default_table: Option<&str>,
+    check: &mut elyra_core::cancel::CancelCheck,
 ) -> Result<(Schema, Vec<Vec<Value>>)> {
     use sqlparser::ast::SelectItem;
 
@@ -22336,6 +22403,7 @@ fn project_exprs(
 
     let mut out_rows = Vec::with_capacity(rows.len());
     for row in rows {
+        check.tick()?;
         let mut o = Vec::with_capacity(projs.len());
         for p in &projs {
             o.push(match p {
@@ -24638,8 +24706,14 @@ async fn static_select_schema(
         .map_err(ambiguous_in("where clause"))?;
     }
     let default_table = single_relation_alias(select);
-    let output = project_exprs(&select.projection, &source, &[], default_table.as_deref())
-        .map(|(schema, _)| schema)?;
+    let output = project_exprs(
+        &select.projection,
+        &source,
+        &[],
+        default_table.as_deref(),
+        &mut db.cancel_check(),
+    )
+    .map(|(schema, _)| schema)?;
     let visible = projected_expression_schema(&source, &output);
     if let sqlparser::ast::GroupByExpr::Expressions(expressions, _) = &select.group_by {
         for expression in expressions {
@@ -26202,6 +26276,7 @@ async fn materialize_recursive(
         if iters > max_depth {
             return Err(Error::CteRecursionDepth(iters));
         }
+        db.check_stopped()?;
         // The recursive term sees only the previous iteration's rows.
         set_working_rows(db, &temp, &schema, &frontier)?;
 
@@ -27101,7 +27176,9 @@ async fn correlated_select(
     // general per-row subquery path below.
     let decorrelated = prepare_correlated_exists(db, corr_filter, def, outer).await?;
 
+    let mut check = db.cancel_check();
     for row in all {
+        check.tick()?;
         let matches = if let Some(plan) = &decorrelated {
             plan.matches(&def.schema, &row)?
         } else {
@@ -27157,6 +27234,7 @@ async fn correlated_select(
             &def.schema,
             &matched,
             single_relation_alias(select).as_deref(),
+            &mut db.cancel_check(),
         )?;
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
     }
@@ -27656,6 +27734,7 @@ async fn resolve_subqueries_with_outer(
     outer_schema: &Schema,
     outer_row: &[Value],
 ) -> Result<Expr> {
+    db.check_stopped()?;
     let mut bound = expr;
     let mut rebound = Vec::new();
     loop {
@@ -29165,7 +29244,9 @@ async fn hybrid_select(
         let prefix = def.data_prefix();
         let mut cursor: Option<Vec<u8>> = None;
         loop {
-            let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+            let batch = db
+                .statement_batch(prefix.clone(), cursor.clone(), 4096)
+                .await?;
             if batch.is_empty() {
                 break;
             }
@@ -30037,6 +30118,7 @@ async fn build_cached_table(
         bytes: usize,
         over: bool,
     }
+    let mut check = db.cancel_check();
     let acc = raw
         .scan_fold_until(
             prefix,
@@ -30046,6 +30128,7 @@ async fn build_cached_table(
                 over: false,
             },
             move |a, _k, v| {
+                check.tick()?;
                 a.bytes += v.len();
                 if a.bytes > budget {
                     a.over = true;
@@ -30584,8 +30667,12 @@ async fn pinned_scan_batch(
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     match snap {
-        None => db.scan_batch(prefix.to_vec(), cursor.clone(), limit).await,
+        None => {
+            db.statement_batch(prefix.to_vec(), cursor.clone(), limit)
+                .await
+        }
         Some(s) => {
+            db.check_stopped()?;
             let start = match cursor {
                 Some(a) => {
                     let mut k = a.clone();
@@ -30788,9 +30875,11 @@ async fn index_count_composite_range(
     else {
         return Ok(Some(0));
     };
+    let mut check = db.cancel_check();
     let count = db
         .raw_db()
-        .scan_range_fold(start, end, 0u64, |count, _, _| {
+        .scan_range_fold(start, end, 0u64, move |count, _, _| {
+            check.tick()?;
             *count += 1;
             Ok(())
         })
@@ -31070,9 +31159,8 @@ async fn parallel_aggregate(
 
     loop {
         let batch = db.scan_batch(prefix.clone(), cursor.clone(), BATCH).await?;
-        if batch.is_empty() {
-            break;
-        }
+        // An empty batch ends the scan too: the workers of the batches before
+        // it may not have been waited for yet.
         let last = batch.len() < BATCH;
         cursor = batch.last().map(|(k, _)| k.clone());
         let blobs: Vec<Vec<u8>> = batch.into_iter().map(|(_, v)| v).collect();
@@ -31430,7 +31518,9 @@ pub async fn analyze_table(db: &Session, name: &str) -> Result<QueryResult> {
     let mut cursor: Option<Vec<u8>> = None;
     let mut rows = 0u64;
     loop {
-        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+        let batch = db
+            .statement_batch(prefix.clone(), cursor.clone(), 8192)
+            .await?;
         if batch.is_empty() {
             break;
         }
@@ -33024,7 +33114,8 @@ mod cte_rewrite_tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        session.cancel_token().cancel();
+        session.cancel_token().begin();
+        session.cancel_token().kill_query();
         let result = engine
             .execute(
                 &format!(
@@ -33039,8 +33130,8 @@ mod cte_rewrite_tests {
         let Err(error) = result else {
             panic!("a cancelled iterative CTE chain must stop");
         };
-        assert!(error.to_string().contains("cancelled"));
-        session.disarm_cancel();
+        assert_eq!(error.mysql_code(), 1317);
+        session.cancel_token().end();
     }
 
     #[tokio::test]
@@ -33538,7 +33629,8 @@ mod cancel_tests {
 
         // Now ask the session to stop; the next statement must refuse to grind
         // through its rows.
-        sess.cancel_token().cancel();
+        sess.cancel_token().begin();
+        sess.cancel_token().kill_query();
         let err = engine
             .execute(
                 "SELECT COUNT(*) FROM t WHERE v > 0",
@@ -33548,13 +33640,10 @@ mod cancel_tests {
             .await
             .map(|_| ())
             .expect_err("a cancelled statement must not run to completion");
-        assert!(
-            err.to_string().contains("cancelled"),
-            "expected a cancellation error, got: {err}"
-        );
+        assert_eq!(err.mysql_code(), 1317, "{err}");
 
         // Clearing the cancellation makes the session usable again.
-        sess.disarm_cancel();
+        sess.cancel_token().end();
         engine
             .execute(
                 "SELECT COUNT(*) FROM t WHERE v > 0",
@@ -33591,7 +33680,8 @@ mod cancel_tests {
                 .await
                 .unwrap();
         }
-        sess.cancel_token().cancel();
+        sess.cancel_token().begin();
+        sess.cancel_token().kill_query();
         let err = engine
             .execute(
                 "SELECT a.id FROM j a, j b, j c WHERE a.v = b.v AND b.v = c.v ORDER BY a.id DESC",
@@ -33601,10 +33691,7 @@ mod cancel_tests {
             .await
             .map(|_| ())
             .expect_err("a cancelled join must abort");
-        assert!(
-            err.to_string().contains("cancelled"),
-            "expected a cancellation error, got: {err}"
-        );
+        assert_eq!(err.mysql_code(), 1317, "{err}");
     }
 }
 

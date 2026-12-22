@@ -611,6 +611,20 @@ pub enum Error {
     #[error("{}", .0.message)]
     Signal(Box<SignalCondition>),
 
+    /// The statement, or its connection, was killed (`KILL`). MySQL 1317
+    /// (`ER_QUERY_INTERRUPTED`), with its text.
+    #[error("Query execution was interrupted")]
+    Interrupted,
+
+    /// `KILL` of an id no connection has. MySQL 1094 (`ER_NO_SUCH_THREAD`).
+    #[error("Unknown thread id: {0}")]
+    NoSuchThread(u64),
+
+    /// `KILL` of another account's connection, by no administrator. MySQL
+    /// 1095 (`ER_KILL_DENIED_ERROR`).
+    #[error("You are not owner of thread {0}")]
+    KillDenied(u64),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -715,6 +729,9 @@ impl Error {
             Error::UnsupportedPs => 1295, // ER_UNSUPPORTED_PS
             Error::EmptyQuery => 1065,    // ER_EMPTY_QUERY
             Error::InvalidYearWidth => 1818, // ER_INVALID_YEAR_COLUMN_LENGTH
+            Error::Interrupted => 1317,   // ER_QUERY_INTERRUPTED
+            Error::NoSuchThread(_) => 1094, // ER_NO_SUCH_THREAD
+            Error::KillDenied(_) => 1095, // ER_KILL_DENIED_ERROR
             Error::Raised(code, _) => *code,
             Error::Signal(condition) => condition.code,
             _ => 1105,
