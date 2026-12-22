@@ -1,0 +1,85 @@
+CREATE TABLE b1 (id INT PRIMARY KEY AUTO_INCREMENT, b BIT(4), w BIT(64), o BIT, n BIT(9) NOT NULL DEFAULT b'11')
+= ok
+SHOW COLUMNS FROM b1
+= id | int | NO | PRI | NULL | auto_increment
+= b | bit(4) | YES |  | NULL | 
+= w | bit(64) | YES |  | NULL | 
+= o | bit(1) | YES |  | NULL | 
+= n | bit(9) | NO |  | b'11' | 
+SELECT column_name, data_type, column_type, numeric_precision, column_default FROM information_schema.columns WHERE table_name='b1' AND table_schema=DATABASE() ORDER BY ordinal_position
+= id | int | int | 10 | NULL
+= b | bit | bit(4) | 4 | NULL
+= w | bit | bit(64) | 64 | NULL
+= o | bit | bit(1) | 1 | NULL
+= n | bit | bit(9) | 9 | b'11'
+INSERT INTO b1 (b,w,o) VALUES (5, 0xFFFFFFFFFFFFFFFF, 1)
+= ok
+INSERT INTO b1 (b,w,o) VALUES (b'101', 18446744073709551615, TRUE)
+= ok
+SELECT b+0, w+0, HEX(b), BIN(w), OCT(b), b=5, b=b'101', b&1, b|8, ~b, -b FROM b1 WHERE id=1
+= 5 | 18446744073709551615 | 5 | 1111111111111111111111111111111111111111111111111111111111111111 | 5 | 1 | 1 | 1 | 13 | 18446744073709551610 | -5
+INSERT INTO b1 (b) VALUES (16)
+= ERR 1406
+INSERT INTO b1 (o) VALUES (2)
+= ERR 1406
+INSERT INTO b1 (b) VALUES (-1)
+= ERR 1406
+INSERT INTO b1 (b) VALUES ('5')
+= ERR 1406
+UPDATE b1 SET b = 16
+= ERR 1406
+UPDATE b1 SET b = b + 1 WHERE id = 2
+= ok
+SELECT id, b+0, w+0 FROM b1 ORDER BY id LIMIT 2
+= 1 | 5 | 18446744073709551615
+= 2 | 6 | 18446744073709551615
+SET sql_mode=''
+= ok
+INSERT INTO b1 (id,b,o) VALUES (50, 16, 2)
+= ok
+SHOW WARNINGS
+= Warning | 1264 | Out of range value for column 'b' at row 1
+= Warning | 1264 | Out of range value for column 'o' at row 1
+SELECT b+0, o+0, n+0 FROM b1 WHERE id=50
+= 15 | 1 | 3
+SET sql_mode=DEFAULT
+= ok
+CREATE TABLE bad (b BIT(65))
+= ERR 1439
+CREATE TABLE bk (k BIT(8) PRIMARY KEY, v INT, KEY (v))
+= ok
+INSERT INTO bk VALUES (200, 1), (3, 2), (100, 3)
+= ok
+INSERT INTO bk VALUES (b'11', 9)
+= ERR 1062
+SELECT k+0 FROM bk ORDER BY k
+= 3
+= 100
+= 200
+SELECT k+0 FROM bk WHERE k > 99 ORDER BY k DESC
+= 200
+= 100
+SELECT v FROM bk WHERE k = b'11'
+= 2
+SELECT SUM(k), MAX(k)+0, MIN(k)+0, COUNT(DISTINCT k), BIT_OR(k) FROM bk
+= 303 | 200 | 3 | 3 | 239
+CREATE TABLE bt (t VARCHAR(5), i INT)
+= ok
+INSERT INTO bt VALUES ('5', 7)
+= ok
+ALTER TABLE bt MODIFY i BIT(2)
+= ERR 1406
+ALTER TABLE bt MODIFY i BIT(3)
+= ok
+SELECT i+0 FROM bt
+= 7
+ALTER TABLE bt MODIFY i INT
+= ok
+SELECT i FROM bt
+= 7
+CREATE TABLE bc AS SELECT b, o, w FROM b1
+= ok
+SHOW CREATE TABLE bc
+= bc | CREATE TABLE `bc` (\n  `b` bit(4) DEFAULT NULL,\n  `o` bit(1) DEFAULT NULL,\n  `w` bit(64) DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SHOW CREATE TABLE b1
+= b1 | CREATE TABLE `b1` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `b` bit(4) DEFAULT NULL,\n  `w` bit(64) DEFAULT NULL,\n  `o` bit(1) DEFAULT NULL,\n  `n` bit(9) NOT NULL DEFAULT b'11',\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB AUTO_INCREMENT=51 DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci

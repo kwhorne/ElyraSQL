@@ -28,6 +28,8 @@ mod collationfn;
 pub mod collmig;
 mod convert;
 mod cpred;
+#[cfg(test)]
+mod ddl_tests;
 mod definer;
 #[cfg(test)]
 mod delete_order_tests;

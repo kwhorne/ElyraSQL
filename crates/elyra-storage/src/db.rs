@@ -680,6 +680,11 @@ impl Db {
         self.storage.counter_resets(key)
     }
 
+    /// See [`crate::Storage::definition_generation`].
+    pub fn definition_generation(&self) -> Option<u64> {
+        self.storage.definition_generation()
+    }
+
     /// Refuse queries with `why` until called again with `None` (see
     /// [`Db::fence`]).
     ///

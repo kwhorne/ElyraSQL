@@ -330,9 +330,66 @@ fn bump_schema_generation() {
     SCHEMA_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-/// Whether any key is a schema key.
-fn touches_schema<'a>(mut keys: impl Iterator<Item = &'a [u8]>) -> bool {
-    keys.any(|k| SCHEMA_PREFIXES.iter().any(|p| k.starts_with(p)))
+/// How often a table's definition was changed in a database, and how many
+/// commits that change one are under way: see
+/// [`Storage::definition_generation`]. (A temporary table's is its session's
+/// own.)
+#[derive(Default)]
+struct Definitions {
+    generation: std::sync::atomic::AtomicU64,
+    changing: std::sync::atomic::AtomicU64,
+}
+
+/// What the keys of a write are to the schema.
+#[derive(Clone, Copy, Default)]
+struct SchemaTouch {
+    schema: bool,
+    definition: bool,
+}
+
+impl SchemaTouch {
+    fn of<'a>(keys: impl Iterator<Item = &'a [u8]>) -> SchemaTouch {
+        let mut touch = SchemaTouch::default();
+        touch.add(keys);
+        touch
+    }
+
+    fn add<'a>(&mut self, keys: impl Iterator<Item = &'a [u8]>) {
+        for key in keys {
+            if SCHEMA_PREFIXES.iter().any(|p| key.starts_with(p)) {
+                self.schema = true;
+                self.definition |= [&b"catalog::"[..], b"meta::generation::"]
+                    .iter()
+                    .filter_map(|p| key.strip_prefix(*p))
+                    .any(|table| !table.starts_with(b"elyra$tmp$"));
+            }
+        }
+    }
+
+    /// Held over the commit of the write, and what moves the generations on
+    /// after it.
+    fn committing(self, definitions: &Definitions) -> SchemaCommit<'_> {
+        if self.definition {
+            let changing = &definitions.changing;
+            changing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        SchemaCommit(self, definitions)
+    }
+}
+
+struct SchemaCommit<'a>(SchemaTouch, &'a Definitions);
+
+impl Drop for SchemaCommit<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.0.schema {
+            bump_schema_generation();
+        }
+        if self.0.definition {
+            self.1.generation.fetch_add(1, SeqCst);
+            self.1.changing.fetch_sub(1, SeqCst);
+        }
+    }
 }
 
 /// Counters that hand out row identities: the AUTO_INCREMENT counter and the
@@ -587,6 +644,7 @@ pub struct Storage {
     counter_resets: std::sync::Mutex<std::collections::HashMap<Vec<u8>, u64>>,
     /// The last write sequence handed out (see [`WSEQ_KEY`]).
     wseq: std::sync::atomic::AtomicU64,
+    definitions: Definitions,
 }
 
 /// Read the configured durability from `ELYRASQL_SYNC` (`full` -> Immediate,
@@ -668,6 +726,7 @@ impl Storage {
             flush_seq: std::sync::atomic::AtomicU64::new(0),
             wseq: std::sync::atomic::AtomicU64::new(wseq),
             counter_resets: Default::default(),
+            definitions: Definitions::default(),
         })
     }
 
@@ -715,6 +774,19 @@ impl Storage {
             .get(key)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// A number that stays the same while no table's definition changes;
+    /// `None` while a change is being committed. What was read between two
+    /// calls that give the same number was read by the definitions its rows
+    /// were stored by.
+    pub fn definition_generation(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Definitions {
+            generation,
+            changing,
+        } = &self.definitions;
+        (changing.load(SeqCst) == 0).then(|| generation.load(SeqCst))
     }
 
     /// Record that a committed write deleted `keys`, counting the id counters
@@ -811,6 +883,7 @@ impl Storage {
             flush_seq: std::sync::atomic::AtomicU64::new(0),
             wseq: std::sync::atomic::AtomicU64::new(0),
             counter_resets: Default::default(),
+            definitions: Definitions::default(),
         })
     }
 
@@ -826,10 +899,8 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let _schema = SchemaTouch::of(std::iter::once(key)).committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        if touches_schema(std::iter::once(key)) {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -886,11 +957,9 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let _schema = SchemaTouch::of(std::iter::once(key)).committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(std::iter::once(key));
-        if touches_schema(std::iter::once(key)) {
-            bump_schema_generation();
-        }
         Ok(existed)
     }
 
@@ -1413,14 +1482,14 @@ impl Storage {
             let outcomes: Vec<bool> = results.iter().map(Result::is_ok).collect();
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
+        let mut touch = SchemaTouch::default();
+        for job in jobs {
+            touch.add(job.puts.iter().map(|(k, _)| k.as_slice()));
+            touch.add(job.deletes.iter().map(Vec::as_slice));
+        }
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
-        if jobs.iter().any(|j| {
-            touches_schema(j.puts.iter().map(|(k, _)| k.as_slice()))
-                || touches_schema(j.deletes.iter().map(Vec::as_slice))
-        }) {
-            bump_schema_generation();
-        }
         Ok(results)
     }
 
@@ -1490,13 +1559,11 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let mut touch = SchemaTouch::of(puts.iter().map(|(k, _)| k.as_slice()));
+        touch.add(deletes.iter().map(Vec::as_slice));
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(deletes.iter().map(Vec::as_slice));
-        if touches_schema(puts.iter().map(|(k, _)| k.as_slice()))
-            || touches_schema(deletes.iter().map(Vec::as_slice))
-        {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -1521,13 +1588,11 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let mut touch = SchemaTouch::of(puts.iter().map(|(k, _)| k.as_slice()));
+        touch.add(deletes.iter().map(Vec::as_slice));
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(deletes.iter().map(Vec::as_slice));
-        if touches_schema(puts.iter().map(|(k, _)| k.as_slice()))
-            || touches_schema(deletes.iter().map(Vec::as_slice))
-        {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -1557,7 +1622,7 @@ impl Storage {
     ) -> Result<Vec<Result<()>>> {
         let wtx = self.raw_begin_write()?;
         let mut results = Vec::with_capacity(jobs.len());
-        let mut schema = false;
+        let mut touch = SchemaTouch::default();
         {
             let mut t = wtx
                 .open_table(KV)
@@ -1577,13 +1642,9 @@ impl Storage {
                 for (k, v) in job.new.unwrap_or_default().iter().chain(job.puts) {
                     put_kv(&mut t, k, v, job.deletes)?;
                 }
-                schema |= touches_schema(
-                    job.new
-                        .unwrap_or_default()
-                        .iter()
-                        .chain(job.puts)
-                        .map(|(k, _)| k.as_slice()),
-                ) || touches_schema(job.deletes.iter().map(Vec::as_slice));
+                let new = job.new.unwrap_or_default();
+                touch.add(new.iter().chain(job.puts).map(|(k, _)| k.as_slice()));
+                touch.add(job.deletes.iter().map(Vec::as_slice));
                 results.push(Ok(()));
             }
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
@@ -1591,11 +1652,9 @@ impl Storage {
             let outcomes: Vec<bool> = results.iter().map(Result::is_ok).collect();
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
-        if schema {
-            bump_schema_generation();
-        }
         Ok(results)
     }
 
@@ -1618,7 +1677,7 @@ impl Storage {
     ) -> Result<Vec<Result<()>>> {
         let wtx = self.raw_begin_write()?;
         let mut results = Vec::with_capacity(jobs.len());
-        let mut schema = false;
+        let mut touch = SchemaTouch::default();
         {
             let mut t = wtx
                 .open_table(KV)
@@ -1643,13 +1702,9 @@ impl Storage {
                 for (k, v) in job.new.unwrap_or_default().iter().chain(job.puts) {
                     put_kv(&mut t, k, v, job.deletes)?;
                 }
-                schema |= touches_schema(
-                    job.new
-                        .unwrap_or_default()
-                        .iter()
-                        .chain(job.puts)
-                        .map(|(k, _)| k.as_slice()),
-                ) || touches_schema(job.deletes.iter().map(Vec::as_slice));
+                let new = job.new.unwrap_or_default();
+                touch.add(new.iter().chain(job.puts).map(|(k, _)| k.as_slice()));
+                touch.add(job.deletes.iter().map(Vec::as_slice));
                 results.push(Ok(()));
             }
             for (k, v) in meta {
@@ -1661,11 +1716,9 @@ impl Storage {
             let outcomes: Vec<bool> = results.iter().map(Result::is_ok).collect();
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
-        if schema {
-            bump_schema_generation();
-        }
         Ok(results)
     }
 
@@ -1707,13 +1760,11 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let mut touch = SchemaTouch::of(new.iter().chain(aux).map(|(k, _)| k.as_slice()));
+        touch.add(deletes.iter().map(Vec::as_slice));
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(deletes.iter().map(Vec::as_slice));
-        if touches_schema(new.iter().chain(aux).map(|(k, _)| k.as_slice()))
-            || touches_schema(deletes.iter().map(Vec::as_slice))
-        {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -1982,7 +2033,7 @@ mod tests {
             b"meta::wcount::t",
             b"stats::t",
         ];
-        assert!(!touches_schema(data.iter().copied()));
+        assert!(!SchemaTouch::of(data.iter().copied()).schema);
         for key in [
             &b"sys::user::bob"[..],
             b"catalog::t",
@@ -1993,7 +2044,7 @@ mod tests {
             b"meta::generation::t",
         ] {
             assert!(
-                touches_schema([&b"data::t::1"[..], key].into_iter()),
+                SchemaTouch::of([&b"data::t::1"[..], key].into_iter()).schema,
                 "{key:?}"
             );
         }

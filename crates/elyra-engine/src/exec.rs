@@ -11084,16 +11084,37 @@ pub async fn select(
     vindex: &VectorRegistry,
     query: &SqlQuery,
 ) -> Result<QueryResult> {
+    let run = || {
+        QUERY_NESTING.scope(
+            std::cell::Cell::new(0),
+            select_with_stack(db, vindex, query),
+        )
+    };
     if QUERY_NESTING.try_with(|_| ()).is_ok() {
-        select_with_stack(db, vindex, query).await
-    } else {
-        QUERY_NESTING
-            .scope(
-                std::cell::Cell::new(0),
-                select_with_stack(db, vindex, query),
-            )
-            .await
+        return select_with_stack(db, vindex, query).await;
     }
+    if db.in_txn() {
+        return run().await;
+    }
+    // Outside a transaction the tables' definitions and their rows are read
+    // one after the other. If a definition changed meanwhile, the query may
+    // have read rows by one they were not stored by, and is run again from
+    // one snapshot. (Rows it streams come from a snapshot already taken.)
+    let conditions = diag::current().map(|area| (area.snapshot(), area));
+    let storage = db.raw_db();
+    let definitions = storage.definition_generation();
+    let result = run().await;
+    if definitions.is_some() && storage.definition_generation() == definitions {
+        return result;
+    }
+    if let Some((before, area)) = conditions {
+        area.restore(before);
+    }
+    let _once = diag::once_scope();
+    db.begin_statement()?;
+    let result = Box::pin(run()).await;
+    db.rollback();
+    result
 }
 
 async fn select_with_stack(

@@ -68,6 +68,9 @@ struct TxnState {
     /// The transaction wrote a schema key: its own reads of the schema must
     /// see that write, which no cache holds.
     schema_writes: bool,
+    /// Whether a table's definition was being changed when the snapshot was
+    /// taken, which the schema caches may not show.
+    past_caches: bool,
     /// The transaction is one statement's own (see
     /// [`Session::begin_statement`]), not the client's.
     statement: bool,
@@ -252,8 +255,6 @@ impl Drop for FunctionCall<'_> {
     }
 }
 
-/// Whether a write of `key` changes the schema a cache may hold: a table, a
-/// trigger or a stored function.
 /// Taken shared by a commit of rows and exclusively by one that changes a
 /// table's definition, so that rows laid out by a definition are never
 /// committed after another has taken its place: an INSERT that ran beside
@@ -285,6 +286,8 @@ fn row_table(key: &[u8]) -> Option<&[u8]> {
     Some(&rest[..split(rest)?])
 }
 
+/// Whether a write of `key` changes the schema a cache may hold: a table, a
+/// trigger or a stored function.
 fn changes_schema(key: &[u8]) -> bool {
     [&b"catalog::"[..], b"sys::trigger::", b"sys::func::"]
         .iter()
@@ -2032,6 +2035,7 @@ impl Session {
             Some(tx) => {
                 !tx.serializable
                     && !tx.schema_writes
+                    && !tx.past_caches
                     && tx.schema_tag == crate::catalog::cache_tag()
             }
         }
@@ -2133,6 +2137,7 @@ impl Session {
         // the tag on, and the caches are not used (see `schema_cache_ok`).
         let schema_tag = crate::catalog::cache_tag();
         let snapshot = self.db.snapshot()?;
+        let past_caches = self.db.definition_generation().is_none();
         let serializable = *self.isolation.lock().unwrap() == Isolation::Serializable;
         *self.txn.lock().unwrap() = Some(TxnState {
             snapshot,
@@ -2150,6 +2155,7 @@ impl Session {
             mem: 0,
             schema_tag,
             schema_writes: false,
+            past_caches,
             statement: false,
         });
         Ok(())
@@ -2379,6 +2385,7 @@ impl Session {
             undo_mem: _,
             schema_tag,
             schema_writes: _,
+            past_caches: _,
             statement: _,
         } = tx;
         // Nothing written, nothing locked, no reads to validate: there is
