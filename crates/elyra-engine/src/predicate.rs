@@ -2064,14 +2064,9 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             },
             None => Value::Null,
         },
-        "bin" => match nnum(a, 0) {
-            Some(x) => Value::Text(to_base_unsigned(x as i64 as u64, 2)),
-            None => Value::Null,
-        },
-        "oct" => match nnum(a, 0) {
-            Some(x) => Value::Text(to_base_unsigned(x as i64 as u64, 8)),
-            None => Value::Null,
-        },
+        // `CONV(x, 10, 2)` and `CONV(x, 10, 8)`, as in MySQL.
+        "bin" => conv_fn(&[a[0].clone(), Value::Int(10), Value::Int(2)]),
+        "oct" => conv_fn(&[a[0].clone(), Value::Int(10), Value::Int(8)]),
         "crc32" => match sstr(a, 0) {
             Some(s) => Value::Int(crc32(s.as_bytes()) as i64),
             None => Value::Null,
@@ -2247,12 +2242,18 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             None => Value::Null,
         },
         "char" => {
-            let s: String = a
-                .iter()
-                .filter_map(Value::as_mysql_f64)
-                .filter_map(|n| char::from_u32(n as u32))
-                .collect();
-            Value::Text(s)
+            // Each number is its bytes, the first one not 0: `CHAR(16706)`
+            // is `AB`.
+            let mut out = Vec::new();
+            for n in a.iter().filter_map(Value::as_mysql_f64) {
+                let bytes = (n as i64 as u32).to_be_bytes();
+                let first = bytes.iter().position(|b| *b != 0).unwrap_or(3);
+                out.extend_from_slice(&bytes[first..]);
+            }
+            match String::from_utf8(out) {
+                Ok(s) => Value::Text(s),
+                Err(e) => Value::Bytes(e.into_bytes()),
+            }
         }
         "time_to_sec" => match &a[0] {
             Value::Time(m) => Value::Int(m / 1_000_000),
@@ -2390,7 +2391,11 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         },
         "hex" => match &a[0] {
             Value::Null => Value::Null,
-            Value::Int(i) => Value::Text(format!("{i:X}")),
+            Value::Int(_)
+            | Value::UInt(_)
+            | Value::Bool(_)
+            | Value::Float(_)
+            | Value::Decimal(..) => Value::Text(format!("{:X}", hex_number(&a[0]))),
             // The bytes themselves: their text form replaces any that are not
             // UTF-8.
             Value::Bytes(b) => Value::Text(b.iter().map(|b| format!("{b:02X}")).collect()),
@@ -2697,6 +2702,20 @@ fn string_insert(a: &[Value]) -> Value {
     Value::Text(out)
 }
 
+/// The 64 bits `HEX` writes of a number: an integer's, or a DECIMAL's and a
+/// DOUBLE's rounded to one, at most what a signed one holds.
+fn hex_number(v: &Value) -> u64 {
+    match v {
+        Value::UInt(u) => *u,
+        Value::Decimal(units, scale) => {
+            let whole = elyra_core::value::rescale_decimal(*units, *scale, 0).unwrap_or(*units);
+            whole.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64 as u64
+        }
+        Value::Float(f) => f.round_ties_even() as i64 as u64,
+        v => v.as_f64().map_or(0, |f| f as i64 as u64),
+    }
+}
+
 fn conv_fn(a: &[Value]) -> Value {
     let (Some(s), Some(from), Some(to)) = (sstr(a, 0), nnum(a, 1), nnum(a, 2)) else {
         return Value::Null;
@@ -2706,27 +2725,31 @@ fn conv_fn(a: &[Value]) -> Value {
     if !(2..=36).contains(&from.unsigned_abs()) || !(2..=36).contains(&to.unsigned_abs()) {
         return Value::Null;
     }
+    if s.is_empty() {
+        return Value::Null;
+    }
     let s = s.trim();
     // Parse in `from` base as an unsigned magnitude with an optional sign.
     let (neg, digits) = match s.strip_prefix('-') {
         Some(rest) => (true, rest),
         None => (false, s.strip_prefix('+').unwrap_or(s)),
     };
-    let mut val: u64 = 0;
-    let mut any = false;
-    for c in digits.chars() {
-        let d = c.to_digit(from.unsigned_abs() as u32);
-        match d {
-            Some(d) => {
-                val = val.wrapping_mul(from.unsigned_abs()).wrapping_add(d as u64);
-                any = true;
-            }
-            None => break, // MySQL stops at the first invalid digit
-        }
-    }
-    if !any {
-        return Value::Text("0".to_string());
-    }
+    // MySQL stops at the first invalid digit, and at the largest number.
+    let base = from.unsigned_abs();
+    let val = digits
+        .chars()
+        .map_while(|c| c.to_digit(base as u32))
+        .try_fold(0u64, |n, d| n.checked_mul(base)?.checked_add(u64::from(d)));
+    // Out of range it is the largest number, or 0 of a negative one; from a
+    // negative base, which reads a signed number, the nearest of those.
+    let most = 1u64 << 63;
+    let (val, neg) = match (val, neg) {
+        (None, true) if from > 0 => (0, false),
+        (None, false) if from > 0 => (u64::MAX, false),
+        (val, true) if from < 0 => (val.unwrap_or(most).min(most), true),
+        (val, false) if from < 0 => (val.unwrap_or(most).min(most - 1), false),
+        (val, neg) => (val.unwrap_or(0), neg),
+    };
     // Signed interpretation only when the target base is negative.
     let out = if to < 0 {
         let signed = if neg {
@@ -5012,7 +5035,7 @@ fn is_hex_literal(expr: &Expr) -> bool {
 /// bytes after them are no number, 0 with warning 1292, as in MySQL:
 /// `INTERVAL 0x010000000000000010 DAY` moves nothing. `None` for a digit
 /// that is not hex.
-fn hex_literal_number(hex: &str) -> Result<Option<u64>> {
+pub(crate) fn hex_literal_number(hex: &str) -> Result<Option<u64>> {
     if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Ok(None);
     }
@@ -5719,7 +5742,7 @@ fn comparison_reads_right_first(left: &Expr, right: &Expr, schema: &Schema) -> b
 }
 
 /// The column `e` names, if it is a column reference.
-fn column_of<'a>(e: &Expr, schema: &'a Schema) -> Option<&'a elyra_core::ColumnDef> {
+pub(crate) fn column_of<'a>(e: &Expr, schema: &'a Schema) -> Option<&'a elyra_core::ColumnDef> {
     let index = match e {
         Expr::Identifier(identifier) => {
             resolve_index_parts(std::slice::from_ref(identifier), schema)
