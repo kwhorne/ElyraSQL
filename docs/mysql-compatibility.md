@@ -752,6 +752,16 @@ gaps:
 - **Large and small DOUBLEs** (since 1.13.38) are written as MySQL writes
   them, with an exponent from `1e15` up and below `1e-15` (`1e20`, not
   `100000000000000000000`), in results, `CONCAT` and `CAST(x AS CHAR)`.
+- **Hex and bit literals** (since the next release): `x'2A'`, `0x2A`,
+  `b'101'` and `0b101` are binary strings, and numbers where MySQL reads one:
+  in arithmetic and bit operations, as a condition, as a number argument of a
+  function, cast to a number, compared with a numeric column or value (`WHERE
+  i = 0x2A`; against a string or bytes it is bytes), and stored in a numeric
+  column, a `DEFAULT` included. Bytes that are not written as such a literal
+  -- a `VARBINARY` column, a parameter, `_binary x'2A'`, a user variable --
+  are read as text by a number. More than eight bytes are no number: 0 with
+  warning 1292. Not yet: an introducer before a bit literal (`_binary
+  b'101'`), and `NULLIF(x'05', 5)`, which returns the bytes.
 - **Temporal literals.** `DATE '2024-01-15'`, `TIME '10:30:00'` and
   `TIMESTAMP '2024-01-15 10:30:00'` work as in MySQL (since 1.13.15), in every
   form MySQL takes: any punctuation between the parts (`DATE '2024/01/15'`),

@@ -14,6 +14,25 @@ All notable changes to ElyraSQL are documented here. The format is based on
   a narrow race `not the leader`, as if the write had been refused; the next
   leader may still commit it, and a client that wrote again without a unique
   key stored its row twice.
+- **Hex and bit literals are numbers where MySQL reads one.** `x'05'`, `0x05`,
+  `b'101'` and `0b101` are binary strings that act as numbers in arithmetic,
+  against a numeric column or value, and stored in a numeric column. They were
+  read as text: `WHERE i = 0x05` found no rows, `x'05' + 0` was 0 and
+  `INSERT INTO t (i) VALUES (0x05)` failed with 1366. Bytes that are not
+  written as a literal (a column, a parameter, `_binary '...'`) are text, as
+  before.
+- **`b'101'` and `0b101`** are read; `b'101'` was refused with 1235 and `0b101`
+  was an unknown column. A literal of other digits (`b'2'`, `x'abc'`) is 1064.
+- **`HEX()` of an unsigned, DECIMAL or DOUBLE number** writes the number; it
+  wrote the hex of its digits as text. `BIN`, `OCT` and `CONV` read all 64
+  bits and stop at the largest number instead of wrapping around, and are NULL
+  for an empty string.
+- **`ALTER TABLE ... ADD | MODIFY | CHANGE COLUMN ... CHECK (...)`** keeps the
+  CHECK, and refuses with 3819 when a row fails it. It was dropped without a
+  word.
+- `~` inside parentheses and function calls (`HEX(~0)`), and before a hex or
+  bit literal; it was a syntax error.
+- `CHAR()` of a number above 255 is its bytes: `CHAR(16706)` is `AB`.
 
 ## [1.13.39] - 2026-12-22
 

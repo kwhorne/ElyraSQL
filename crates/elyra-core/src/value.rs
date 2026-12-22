@@ -154,6 +154,7 @@ impl Value {
     pub fn as_mysql_f64(&self) -> Option<f64> {
         match self {
             Value::Text(s) => Some(mysql_numeric_prefix(s)),
+            Value::Bytes(b) => Some(mysql_numeric_prefix(&String::from_utf8_lossy(b))),
             Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
                 self.temporal_number().and_then(|n| n.as_f64())
             }

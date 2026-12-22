@@ -276,9 +276,11 @@ impl Names {
 fn written_name(e: &Expr) -> Option<String> {
     match e {
         // `CURRENT_USER` without parentheses, which `rewrite_identity`
-        // replaces; every other bare name is a column.
+        // replaces, and a bit literal `0b101`; every other bare name is a
+        // column.
         Expr::Identifier(ident) => (ident.quote_style.is_none()
-            && ident.value.eq_ignore_ascii_case("current_user"))
+            && (ident.value.eq_ignore_ascii_case("current_user")
+                || crate::hexlit::is_bit_literal(&ident.value)))
         .then(|| ident.value.clone()),
         Expr::CompoundIdentifier(_) | Expr::Value(SqlValue::Number(..)) => None,
         Expr::Value(
