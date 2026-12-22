@@ -28,6 +28,9 @@ mod collationfn;
 pub mod collmig;
 mod convert;
 mod cpred;
+#[cfg(test)]
+mod cte_write_tests;
+mod ctewrite;
 mod definer;
 #[cfg(test)]
 mod delete_order_tests;
@@ -3127,6 +3130,10 @@ impl Engine {
         // 1+1` is. The text may hold values put in (an EXECUTE's, a
         // routine's), which the evaluation takes.
         sqllex::check_limit_operands(sql, false).map_err(limit_operand_error)?;
+        if let Some(at) = ctewrite::split(sql)? {
+            let head = self.parse_frontend(&format!("{} SELECT 1", &sql[..at]), sess)?;
+            return ctewrite::join(head, self.parse_frontend(&sql[at..], sess)?);
+        }
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
             Cow::Owned(exec::substitute_uvars_pasted(
@@ -4658,6 +4665,11 @@ struct Frontend {
     extras: stmtform::Extras,
 }
 
+/// The UPDATE or DELETE in `sql`, a `WITH ... UPDATE` or `WITH ... DELETE`.
+pub fn write_after_with(sql: &str) -> Option<&str> {
+    ctewrite::split(sql).ok().flatten().map(|at| &sql[at..])
+}
+
 /// The query inside `(SELECT ...)` when a SET value is a scalar subquery.
 fn scalar_subquery(expr: &sqlparser::ast::Expr) -> Option<&sqlparser::ast::Query> {
     match expr {
@@ -5149,6 +5161,10 @@ fn split_select_into(sql: &str) -> Option<Result<(String, Vec<IntoTarget>)>> {
         .iter()
         .any(|word| keyword_at(sql, 0, word))
     {
+        return None;
+    }
+    // `WITH ... INSERT INTO t`, which the parse refuses.
+    if !matches!(ctewrite::split(sql), Ok(None)) {
         return None;
     }
     let into = find_top_level(sql, |s, c| keyword_at(s, c.index, "into"))?;

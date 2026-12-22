@@ -10,6 +10,8 @@
 //! - `TABLE t`, which is `SELECT * FROM t`;
 //! - `VALUES ROW(...), ...` as a query, which is a `UNION ALL` of its rows
 //!   with the columns `column_0`, `column_1`, ...
+//! - `INSERT INTO t (WITH ...)`, whose parentheses the parser takes for a list
+//!   of columns;
 //! - `DELETE a.*, b.* FROM ...`, which is `DELETE a, b FROM ...`.
 //!
 //! [`rewrite`] does what can be done to the text before the parse, and
@@ -113,6 +115,7 @@ fn may_have_forms(sql: &str) -> bool {
             b'd' => is("distinctrow") || (is("delete") && sql.contains(".*")),
             b't' => is("table"),
             b'r' => is("row") && b.get(blank(i)) == Some(&b'('),
+            b'w' => is("with") && sql[..start].trim_end().ends_with('('),
             b'p' => is("partition") && b.get(blank(i)) == Some(&b'('),
             _ => false,
         };
@@ -452,6 +455,15 @@ pub(crate) fn rewrite(sql: &str) -> Result<Rewritten> {
         let own = open.iter().all(|own| *own);
         match text.tokens[i].0 {
             SpanTok::Punct(b'(') => {
+                if inserts && !begun && open.is_empty() && text.word(i + 1, "WITH") {
+                    let end = text.after_group(i);
+                    if end == text.tokens.len() || text.word(end, "ON") || text.punct(end, b';') {
+                        for at in [i, end - 1] {
+                            let at = text.tokens[at].1.clone();
+                            text.edits.push((at, " ".into()));
+                        }
+                    }
+                }
                 open.push(
                     i == 0
                         || text.punct(i - 1, b'(')
@@ -553,7 +565,7 @@ pub(crate) fn rewrite(sql: &str) -> Result<Rewritten> {
     if text.edits.is_empty() {
         return Ok(out);
     }
-    // The targets of a DELETE come before what else was found in it.
+    // Some were found before others that stand further on.
     text.edits.sort_by_key(|(at, _)| at.start);
     let mut written = String::with_capacity(sql.len() + 32);
     let mut last = 0;

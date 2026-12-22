@@ -22,7 +22,11 @@ fn classify(sql: &str) -> &'static str {
         .collect::<String>()
         .to_ascii_lowercase();
     match kw.as_str() {
-        "select" | "with" | "show" | "describe" | "desc" | "explain" => "select",
+        "with" => match elyra_engine::write_after_with(s) {
+            Some(write) => classify(write),
+            None => "select",
+        },
+        "select" | "show" | "describe" | "desc" | "explain" => "select",
         "insert" | "replace" => "insert",
         "update" => "update",
         "delete" | "truncate" => "delete",

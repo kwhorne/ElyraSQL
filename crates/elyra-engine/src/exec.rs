@@ -22143,7 +22143,7 @@ fn refuse_derived_target(
     }
 }
 
-fn not_updatable(named: &[String], operation: &str) -> Error {
+pub(crate) fn not_updatable(named: &[String], operation: &str) -> Error {
     let table = named.last().map_or("", String::as_str);
     Error::Raised(
         1288,
@@ -24140,7 +24140,7 @@ impl CteExpansionCost {
     }
 }
 
-fn validate_unique_cte_names(with: &With) -> Result<()> {
+pub(crate) fn validate_unique_cte_names(with: &With) -> Result<()> {
     for (index, cte) in with.cte_tables.iter().enumerate() {
         if with.cte_tables[..index].iter().any(|prior| {
             prior
@@ -24149,10 +24149,7 @@ fn validate_unique_cte_names(with: &With) -> Result<()> {
                 .value
                 .eq_ignore_ascii_case(&cte.alias.name.value)
         }) {
-            return Err(Error::Query(format!(
-                "duplicate CTE name: {}",
-                cte.alias.name.value
-            )));
+            return Err(Error::NotUniqueTable(cte.alias.name.value.clone()));
         }
     }
     Ok(())
@@ -33159,7 +33156,7 @@ mod cte_rewrite_tests {
             let Err(error) = engine.execute(sql, Privilege::Admin, &session).await else {
                 panic!("case-insensitive duplicate CTE unexpectedly succeeded")
             };
-            assert!(error.to_string().contains("duplicate CTE name"), "{error}");
+            assert_eq!(error.mysql_code(), 1066, "{error}");
         }
 
         assert_eq!(
