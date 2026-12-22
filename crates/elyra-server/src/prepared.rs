@@ -179,10 +179,11 @@ fn quote(bytes: &[u8]) -> String {
     out
 }
 
-/// `x'0A1B..'` -- the SQL spelling of exact bytes.
+/// `_binary x'0A1B..'` -- the SQL spelling of exact bytes. Without the
+/// introducer it could be read as a number (`WHERE i = x'0A'` is 10).
 fn hex_literal(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2 + 3);
-    out.push_str("x'");
+    let mut out = String::with_capacity(bytes.len() * 2 + 11);
+    out.push_str("_binary x'");
     for b in bytes {
         out.push_str(&format!("{b:02x}"));
     }
@@ -229,7 +230,10 @@ mod tests {
     /// Bytes that are not UTF-8 must survive exactly. Through a `String` they
     /// did not: each invalid byte became U+FFFD.
     fn non_utf8_bytes_become_a_hex_literal() {
-        assert_eq!(quote(&[0x00, 0x80, 0xff, 0xfe, 0x27]), "x'0080fffe27'");
+        assert_eq!(
+            quote(&[0x00, 0x80, 0xff, 0xfe, 0x27]),
+            "_binary x'0080fffe27'"
+        );
         // Valid UTF-8 keeps the text form, with its escaping.
         assert_eq!(quote(b"it's"), "'it''s'");
         assert_eq!(quote(b"a\\b"), "'a\\\\b'");

@@ -778,12 +778,15 @@ impl Engine {
             let privilege = self.login_privilege(privilege, user, sess).await?;
             self.resolve_current_role(user, sess).await?;
             let mut stmt = Box::new(stmt.clone());
-            crate::rewrite_session_functions(
+            let literals = crate::rewrite_session_functions(
                 &mut stmt,
                 sess,
                 &sess.database(),
                 crate::predicate::wall_micros(),
             );
+            if literals {
+                Box::pin(crate::hexlit::resolve(sess, &mut stmt)).await?;
+            }
             let resolved = crate::selectref_resolve(sess, &mut stmt).await;
             if let Err(error) = self.check_privileges(&stmt, privilege, user, sess).await {
                 return match prepare_error(error) {

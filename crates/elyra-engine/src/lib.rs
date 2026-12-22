@@ -42,6 +42,9 @@ mod function_compat_tests;
 mod group_alias_tests;
 #[cfg(test)]
 mod group_subquery_tests;
+mod hexlit;
+#[cfg(test)]
+mod hexlit_tests;
 mod hybrid;
 mod idalloc;
 mod index;
@@ -3459,7 +3462,9 @@ impl Engine {
             };
             sess.diagnostics()
                 .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
-            rewrite_session_functions(&mut stmt, sess, &database, now);
+            if rewrite_session_functions(&mut stmt, sess, &database, now) {
+                Box::pin(hexlit::resolve(sess, &mut stmt)).await?;
+            }
             // `ORDER BY c` where the select list has `'c'` and `c`: the item
             // MySQL means, or its 1052.
             selectref_resolve(sess, &mut stmt).await?;
@@ -4491,7 +4496,7 @@ fn literal_expr(literal: &str) -> Option<sqlparser::ast::Expr> {
         .parse_expr()
         .ok()?;
     let plain = match &expr {
-        Expr::Value(_) => true,
+        Expr::Value(_) | Expr::IntroducedString { .. } => true,
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
@@ -5195,16 +5200,26 @@ pub(crate) fn rewrite_pipes<V: sqlparser::ast::VisitMut>(node: &mut V, concat: b
 /// bytes of `'x'`, and `_utf8mb4 'x'` (or `_utf8mb3`, `_utf8`) the string as
 /// it is, which every string here already is. mysqldump writes every BLOB
 /// value as `_binary '...'`, and the evaluator took neither form.
-fn rewrite_introducers(stmt: &mut Statement) {
+///
+/// A hex or bit literal without one is marked for [`hexlit::resolve`]; `true`
+/// when there is any.
+pub(crate) fn rewrite_introducers<V: sqlparser::ast::VisitMut>(stmt: &mut V) -> bool {
     use sqlparser::ast::{Expr, Value as SqlValue};
+    let mut marked = false;
     let _ = sqlparser::ast::visit_expressions_mut(stmt, |e| {
-        if let Expr::IntroducedString { introducer, value } = e {
+        if hexlit::mark(e) {
+            marked = true;
+        } else if let Expr::IntroducedString { introducer, value } = e {
             let replacement = match (introducer.to_ascii_lowercase().as_str(), &*value) {
                 ("_binary", SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s)) => {
                     let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
                     Some(SqlValue::HexStringLiteral(hex))
                 }
                 ("_binary", SqlValue::HexStringLiteral(_)) => Some(value.clone()),
+                ("_utf8mb4" | "_utf8mb3" | "_utf8", SqlValue::HexStringLiteral(hex)) => {
+                    let text = hexlit::bytes(hex).and_then(|b| String::from_utf8(b).ok());
+                    Some(text.map_or_else(|| value.clone(), SqlValue::SingleQuotedString))
+                }
                 ("_utf8mb4" | "_utf8mb3" | "_utf8", _) => Some(value.clone()),
                 _ => None,
             };
@@ -5214,6 +5229,7 @@ fn rewrite_introducers(stmt: &mut Statement) {
         }
         std::ops::ControlFlow::<()>::Continue(())
     });
+    marked
 }
 
 /// sqlparser accepts one SET assignment at a time, while MySQL accepts a
@@ -7126,8 +7142,17 @@ pub(crate) fn expression_depth_limit() -> usize {
 
 /// Resolve what `stmt` reads of its session -- `NOW()`, `USER()`, `||` by the
 /// `sql_mode`, character set introducers -- as of `now`.
-fn rewrite_session_functions(stmt: &mut Statement, sess: &Session, database: &str, now: i64) {
-    let rewrite = |stmt: &mut Statement| {
+///
+/// `true` when it has hex or bit literals for [`hexlit::resolve`] to read.
+#[must_use]
+fn rewrite_session_functions(
+    stmt: &mut Statement,
+    sess: &Session,
+    database: &str,
+    now: i64,
+) -> bool {
+    let mut literals = false;
+    let mut rewrite = |stmt: &mut Statement| {
         sessfn::rewrite(
             stmt,
             sess.last_insert_id(),
@@ -7149,7 +7174,7 @@ fn rewrite_session_functions(stmt: &mut Statement, sess: &Session, database: &st
         } else if !runs_now(stmt) {
             rewrite_pipes(stmt, true);
         }
-        rewrite_introducers(stmt);
+        literals = rewrite_introducers(stmt);
     };
     // The rewrites replace expressions; the columns of a query, a view
     // and a table created from a query keep the names it wrote, as
@@ -7164,6 +7189,7 @@ fn rewrite_session_functions(stmt: &mut Statement, sess: &Session, database: &st
     } else {
         rewrite(stmt);
     }
+    literals
 }
 
 /// [`selectref::resolve`] on `stmt`, with the FROM columns it needs read
@@ -9045,7 +9071,7 @@ fn parse_dml_limit(sql: &str) -> Option<DmlLimit> {
 /// accepts and the evaluator computes as `BIGINT UNSIGNED` (see `Value::UInt`).
 /// The MySQL/generic dialects have no prefix parser for `~`, so this bridges it.
 /// Quote-aware; processes right-to-left so nested `~~x` works. Returns None if
-/// there is no top-level `~`, or if any `~`'s operand isn't a shape we can bound
+/// there is no `~`, or if any `~`'s operand isn't a shape we can bound
 /// safely (then the original is left to fail parsing rather than be mis-scoped).
 fn rewrite_tilde(sql: &str) -> Option<String> {
     if !sql.contains('~') {
@@ -9054,7 +9080,7 @@ fn rewrite_tilde(sql: &str) -> Option<String> {
     let mut s = sql.to_string();
     // Rewrite the right-most `~` each pass until none remain (nested `~~x` works
     // because the inner one becomes `(...)` before the outer is processed).
-    while let Some(p) = last_top_level_tilde(&s) {
+    while let Some(p) = last_tilde(&s) {
         // Operand starts at the first non-space after `~`.
         let b = s.as_bytes();
         let mut j = p + 1;
@@ -9071,9 +9097,22 @@ fn rewrite_tilde(sql: &str) -> Option<String> {
     Some(s)
 }
 
-/// Byte offset of the right-most `~` that is outside any string literal.
-fn last_top_level_tilde(s: &str) -> Option<usize> {
-    crate::sqllex::rfind_top_level(s, |_, c| c.byte == b'~')
+/// Byte offset of the right-most `~` that is outside any string literal, in
+/// parentheses or not.
+fn last_tilde(s: &str) -> Option<usize> {
+    crate::sqllex::code_bytes(s)
+        .filter(|c| c.byte == b'~')
+        .last()
+        .map(|c| c.index)
+}
+
+/// End (exclusive) of the string literal without a backslash or a doubled
+/// quote that starts with the quote at byte `start`.
+fn string_literal_end(s: &str, start: usize) -> Option<usize> {
+    let body = s.get(start + 1..)?;
+    let end = body.find(['\'', '\\'])?;
+    let after = &body[end..];
+    (after.starts_with('\'') && !after.starts_with("''")).then_some(start + end + 2)
 }
 
 /// End (exclusive) of the unary operand starting at byte `start`, for the safe
@@ -9086,6 +9125,16 @@ fn tilde_operand_end(s: &str, start: usize) -> Option<usize> {
     }
     match b[start] {
         b'(' => matching_paren_end(s, start),
+        // `x'0F'`, `b'101'`, `'5'`.
+        b'x' | b'X' | b'b' | b'B' if b.get(start + 1) == Some(&b'\'') => {
+            string_literal_end(s, start + 1)
+        }
+        b'\'' => string_literal_end(s, start),
+        // `0x0F`, `0b101`.
+        b'0' if matches!(b.get(start + 1), Some(b'x' | b'b')) => {
+            let digits = b[start + 2..].iter();
+            Some(start + 2 + digits.take_while(|c| c.is_ascii_hexdigit()).count())
+        }
         b'0'..=b'9' => {
             let mut i = start;
             while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {

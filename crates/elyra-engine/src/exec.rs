@@ -1016,7 +1016,7 @@ fn check_declared_character_length(
     Ok(())
 }
 
-fn map_type(dt: &DataType) -> Result<ColumnType> {
+pub(crate) fn map_type(dt: &DataType) -> Result<ColumnType> {
     if let Some(number) = NumberType::of(dt) {
         return Ok(number.storage());
     }
@@ -5833,9 +5833,10 @@ async fn alter_table_inner(
             AlterTableOperation::AddColumn { column_def, .. } => {
                 alter_add_column(db, &mut def, column_def).await?;
                 let options = column_def.options.iter().map(|option| &option.option);
-                if inline_unique(options) {
+                if inline_unique(options.clone()) {
                     add_inline_unique(db, name, &tname, &mut def, &column_def.name.value).await?;
                 }
+                add_inline_checks(db, &mut def, options).await?;
             }
             AlterTableOperation::DropColumn { column_name, .. } => {
                 alter_drop_column(db, &mut def, &column_name.value).await?
@@ -5898,6 +5899,7 @@ async fn alter_table_inner(
                 if inline_unique(options.iter()) {
                     add_inline_unique(db, name, &tname, &mut def, &new_name.value).await?;
                 }
+                add_inline_checks(db, &mut def, options.iter()).await?;
             }
             AlterTableOperation::ModifyColumn {
                 col_name,
@@ -5910,6 +5912,7 @@ async fn alter_table_inner(
                 if inline_unique(options.iter()) {
                     add_inline_unique(db, name, &tname, &mut def, &col_name.value).await?;
                 }
+                add_inline_checks(db, &mut def, options.iter()).await?;
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
                 alter_column_op(db, &mut def, &column_name.value, op).await?;
@@ -6005,18 +6008,7 @@ async fn alter_table_inner(
                     expr,
                 } = tc
                 {
-                    let parsed = parse_scalar_expr(&expr.to_string())?;
-                    let ordinal = declared_checks(&def).len();
-                    let display = check_name
-                        .as_ref()
-                        .map(|n| n.value.clone())
-                        .unwrap_or_else(|| check_constraint_name(&def.name, ordinal));
-                    for (_, row) in collect_matches(db, &def, None, None).await? {
-                        if check_fails(&predicate::eval_row(&parsed, &def.schema, &row)?) {
-                            return Err(Error::CheckViolated(display));
-                        }
-                    }
-                    def.checks.push(expr.to_string());
+                    alter_add_check(db, &mut def, check_name.as_ref(), expr).await?;
                     continue;
                 }
                 let (idx_name, columns, unique) = match tc {
@@ -6161,6 +6153,44 @@ async fn add_inline_unique(
     };
     create_index(db, ci).await?;
     *def = catalog::load(db, tname).await?;
+    Ok(())
+}
+
+/// `ALTER TABLE ... ADD CONSTRAINT name CHECK (expr)`: every row there is must
+/// pass it.
+async fn alter_add_check(
+    db: &Session,
+    def: &mut TableDef,
+    name: Option<&Ident>,
+    expr: &Expr,
+) -> Result<()> {
+    let parsed = parse_scalar_expr(&expr.to_string())?;
+    let ordinal = declared_checks(def).len();
+    let display = name
+        .map(|n| n.value.clone())
+        .unwrap_or_else(|| check_constraint_name(&def.name, ordinal));
+    for (_, row) in collect_matches(db, def, None, None).await? {
+        if check_fails(&predicate::eval_row(&parsed, &def.schema, &row)?) {
+            return Err(Error::CheckViolated(display));
+        }
+    }
+    def.checks.push(expr.to_string());
+    Ok(())
+}
+
+/// The `CHECK`s an `ALTER TABLE ... ADD|MODIFY|CHANGE COLUMN` has with the
+/// column, added as `ADD CHECK` adds one. They used to be dropped without a
+/// word.
+async fn add_inline_checks(
+    db: &Session,
+    def: &mut TableDef,
+    options: impl Iterator<Item = &ColumnOption>,
+) -> Result<()> {
+    for option in options {
+        if let ColumnOption::Check(expr) = option {
+            alter_add_check(db, def, None, expr).await?;
+        }
+    }
     Ok(())
 }
 
@@ -9525,6 +9555,7 @@ fn map_ref_action(a: &Option<sqlparser::ast::ReferentialAction>) -> RefAction {
 /// (or, inside a procedure, its definer).
 pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
     let mut e = parse_scalar_expr(sql)?;
+    crate::hexlit::resolve_scalar(&mut e)?;
     crate::sessfn::rewrite_identity(
         &mut e,
         &sess.identity(),
@@ -9951,7 +9982,8 @@ fn value_sql_literal_bare(v: &Value) -> String {
             format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
         }
         Value::Bytes(b) => format!(
-            "x'{}'",
+            // A value, not a literal that could be a number (see `hexlit`).
+            "_binary x'{}'",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
         ),
         // A vector as its text, which a VECTOR column reads back; it was NULL.
@@ -25011,12 +25043,113 @@ pub(crate) async fn select_sources(
     stmt: &sqlparser::ast::Statement,
     want: fn(&Select, Option<&sqlparser::ast::OrderBy>) -> bool,
 ) -> crate::selectref::Sources {
-    let mut sources = crate::selectref::Sources::new();
+    let mut found = Froms {
+        want,
+        sources: crate::selectref::Sources::new(),
+        schemas: None,
+    };
     let ctes = std::collections::HashMap::new();
     for query in child_queries(stmt) {
-        Box::pin(query_sources(db, &query, &ctes, want, &mut sources)).await;
+        Box::pin(query_sources(db, &query, &ctes, &mut found)).await;
     }
-    sources
+    found.sources
+}
+
+/// The columns and their types of the FROM of every SELECT of `stmt`, by
+/// [`crate::selectref::from_key`], as [`select_sources`] finds them.
+pub(crate) async fn select_schemas(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+) -> std::collections::HashMap<String, Option<Schema>> {
+    let mut found = Froms {
+        want: |select, _| !select.from.is_empty(),
+        sources: crate::selectref::Sources::new(),
+        schemas: Some(std::collections::HashMap::new()),
+    };
+    let ctes = std::collections::HashMap::new();
+    for query in child_queries(stmt) {
+        Box::pin(query_sources(db, &query, &ctes, &mut found)).await;
+    }
+    found.schemas.unwrap_or_default()
+}
+
+/// The columns an INSERT, UPDATE or DELETE writes and reads outside its
+/// queries, and those of a table to be created; `None` for another statement
+/// or where they are not known.
+pub(crate) async fn statement_schema(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+) -> Option<Schema> {
+    use sqlparser::ast::{FromTable, Statement};
+    let ctes = std::collections::HashMap::new();
+    let tables: Vec<&TableWithJoins> = match stmt {
+        Statement::Insert(insert) => {
+            let name = stored_table_ident(db, &insert.table_name).ok()?;
+            return Some(catalog::load(db, &name).await.ok()?.schema.clone());
+        }
+        Statement::CreateTable(create) => {
+            let column = |c: &sqlparser::ast::ColumnDef| {
+                map_type(&c.data_type).map(|ty| ColumnDef::new(c.name.value.clone(), ty, true))
+            };
+            let columns: Result<Vec<_>> = create.columns.iter().map(column).collect();
+            return columns.ok().map(Schema::new);
+        }
+        // What a CHECK or a generated column of it may name.
+        Statement::AlterTable {
+            name, operations, ..
+        } => {
+            use sqlparser::ast::AlterTableOperation as Alter;
+            let name = stored_table_ident(db, name).ok()?;
+            let mut schema = catalog::load(db, &name).await.ok()?.schema.clone();
+            for operation in operations {
+                let (name, data_type) = match operation {
+                    Alter::AddColumn { column_def, .. } => {
+                        (&column_def.name, &column_def.data_type)
+                    }
+                    Alter::ModifyColumn {
+                        col_name,
+                        data_type,
+                        ..
+                    } => (col_name, data_type),
+                    Alter::ChangeColumn {
+                        new_name,
+                        data_type,
+                        ..
+                    } => (new_name, data_type),
+                    _ => continue,
+                };
+                let column = ColumnDef::new(name.value.clone(), map_type(data_type).ok()?, true);
+                schema
+                    .columns
+                    .retain(|c| !predicate::identifier_eq(&c.name, &column.name));
+                schema.columns.push(column);
+            }
+            return Some(schema);
+        }
+        Statement::Update { table, from, .. } => std::iter::once(table).chain(from).collect(),
+        Statement::Delete(delete) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
+            match &delete.using {
+                Some(using) => using.iter().collect(),
+                None => from.iter().collect(),
+            }
+        }
+        _ => return None,
+    };
+    let mut schema = Schema::new(Vec::new());
+    for table in tables {
+        let joined = Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await;
+        schema = combined_join_schema(&schema, &joined.ok()?);
+    }
+    Some(schema)
+}
+
+/// What [`query_sources`] collects of the SELECTs `want` asks for: their
+/// columns' names, or with `schemas` the columns themselves.
+struct Froms {
+    want: fn(&Select, Option<&sqlparser::ast::OrderBy>) -> bool,
+    sources: crate::selectref::Sources,
+    schemas: Option<std::collections::HashMap<String, Option<Schema>>>,
 }
 
 /// The queries directly inside `node`, not those inside them.
@@ -25051,13 +25184,12 @@ async fn query_sources(
     db: &Session,
     query: &SqlQuery,
     inherited: &std::collections::HashMap<String, Schema>,
-    want: fn(&Select, Option<&sqlparser::ast::OrderBy>) -> bool,
-    sources: &mut crate::selectref::Sources,
+    found: &mut Froms,
 ) {
     let mut ctes = inherited.clone();
     if let Some(with) = &query.with {
         for cte in &with.cte_tables {
-            Box::pin(query_sources(db, &cte.query, &ctes, want, sources)).await;
+            Box::pin(query_sources(db, &cte.query, &ctes, found)).await;
             let name = cte.alias.name.value.clone();
             if with.recursive && query_refs_table(&cte.query, &name) {
                 continue;
@@ -25096,12 +25228,12 @@ async fn query_sources(
     let mut nested = Vec::new();
     branches(&query.body, &mut selects, &mut nested);
     for inner in nested {
-        Box::pin(query_sources(db, inner, &ctes, want, sources)).await;
+        Box::pin(query_sources(db, inner, &ctes, found)).await;
     }
     if let Some(order_by) = &query.order_by {
         for order in &order_by.exprs {
             for child in child_queries(&order.expr) {
-                Box::pin(query_sources(db, &child, &ctes, want, sources)).await;
+                Box::pin(query_sources(db, &child, &ctes, found)).await;
             }
         }
     }
@@ -25111,7 +25243,7 @@ async fn query_sources(
         _ => None,
     };
     for select in selects {
-        if want(select, order_by) {
+        if (found.want)(select, order_by) {
             let mut source = Schema::new(Vec::new());
             let mut known = true;
             for table in &select.from {
@@ -25122,6 +25254,23 @@ async fn query_sources(
                         break;
                     }
                 }
+            }
+            // Two FROMs written alike in different scopes (a CTE's name
+            // shadowed) are known only when they agree.
+            if let Some(schemas) = &mut found.schemas {
+                let schema = known.then_some(source);
+                schemas
+                    .entry(crate::selectref::from_key(select))
+                    .and_modify(|first| {
+                        if *first != schema {
+                            *first = None;
+                        }
+                    })
+                    .or_insert(schema);
+                for child in child_queries(select) {
+                    Box::pin(query_sources(db, &child, &ctes, found)).await;
+                }
+                continue;
             }
             // Read only for `HAVING`'s warning (see `selectref::Source`).
             let tables = match known && select.having.is_some() {
@@ -25138,9 +25287,7 @@ async fn query_sources(
                     .collect(),
                 tables,
             });
-            // Two FROMs written alike in different scopes (a CTE's name
-            // shadowed) are known only when they agree.
-            match sources.entry(crate::selectref::from_key(select)) {
+            match found.sources.entry(crate::selectref::from_key(select)) {
                 std::collections::hash_map::Entry::Vacant(entry) => {
                     entry.insert(columns);
                 }
@@ -25151,7 +25298,7 @@ async fn query_sources(
             }
         }
         for child in child_queries(select) {
-            Box::pin(query_sources(db, &child, &ctes, want, sources)).await;
+            Box::pin(query_sources(db, &child, &ctes, found)).await;
         }
     }
 }
@@ -31753,6 +31900,18 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
     if v.is_null() {
         return Ok(Value::Null);
     }
+    // A binary string is read as text by any type but a string's own.
+    let v = match v {
+        Value::Bytes(bytes)
+            if !matches!(
+                ty,
+                ColumnType::Bytes | ColumnType::Text | ColumnType::Json | ColumnType::Vector(_)
+            ) =>
+        {
+            Value::Text(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        v => v,
+    };
     Ok(match (ty, v) {
         (ColumnType::Int, Value::Int(i)) => Value::Int(i),
         (ColumnType::Int, Value::Bool(b)) => Value::Int(b as i64),

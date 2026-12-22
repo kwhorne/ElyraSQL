@@ -730,6 +730,13 @@ pub(crate) fn column_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Optio
     static_type(expr, &column, MAX_DEPTH)
 }
 
+/// The type `expr` has before it runs; `None` for a bare `NULL` and where it
+/// is not known.
+pub(crate) fn expression_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Option<ColumnType> {
+    let column = |e: &Expr| column(e).map(|c| Typed::of_column(&c.ty, &c.result_metadata));
+    static_type(expr, &column, MAX_DEPTH).map(|typed| typed.ty)
+}
+
 /// Give `metadata` what `typed` says of a column.
 pub(crate) fn describe(metadata: &mut ResultColumnMetadata, typed: &Typed) {
     metadata.fractional_digits = match typed.ty {
