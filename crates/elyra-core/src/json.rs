@@ -62,6 +62,10 @@ pub fn canonical(text: &str) -> Option<String> {
 pub const VARCHAR: u8 = 15;
 /// The type of a BLOB.
 pub const BLOB: u8 = 252;
+/// A MEDIUMBLOB.
+pub const MEDIUM_BLOB: u8 = 250;
+/// A LONGBLOB.
+pub const LONG_BLOB: u8 = 251;
 
 pub const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 

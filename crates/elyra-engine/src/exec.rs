@@ -15696,8 +15696,11 @@ fn not_a_member_key(col: &ColumnDef, v: &Value) -> bool {
 /// A constant the planner reads ahead of the rows, to look keys up: read
 /// quietly, as MySQL raises nothing there (`WHERE a = '1x' + 0` over rows
 /// whose `a` is NULL warns of nothing); the filter raises the conditions as
-/// it reads the rows.
+/// it reads the rows. An error for one that is another value for each row.
 fn plan_constant(e: &Expr) -> Result<Value> {
+    if !matches!(e, Expr::Value(_)) && predicate::is_volatile(e) {
+        return Err(Error::Unsupported("a key that changes by the row".into()));
+    }
     diag::quiet(|| eval_expr(e))
 }
 
@@ -18448,6 +18451,10 @@ fn literal_value(e: &Expr) -> Option<Value> {
     // A `COLLATE` literal is not looked up through an index built for the
     // column's own collation; the filter compares it under the one it names.
     if predicate::explicit_collation(e).is_some() {
+        return None;
+    }
+    // Nor is one that is another value for each row.
+    if !matches!(e, Expr::Value(_)) && predicate::is_volatile(e) {
         return None;
     }
     static EMPTY: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();

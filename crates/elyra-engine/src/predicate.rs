@@ -1203,10 +1203,17 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
 
 /// The binary string `bytes`, of `e`, as a value in a document.
 pub(crate) fn opaque(bytes: &[u8], e: &Expr, schema: &Schema) -> String {
-    use elyra_core::json::{Json, BLOB, VARCHAR};
-    let blob = is_column_ref(e)
-        && column_of(e, schema).is_some_and(|c| c.result_metadata.character_max_length.is_none());
-    match Json::opaque(bytes, if blob { BLOB } else { VARCHAR }) {
+    use elyra_core::json::{Json, BLOB, LONG_BLOB, MEDIUM_BLOB, VARCHAR};
+    let column = is_column_ref(e).then(|| column_of(e, schema)).flatten();
+    // A BLOB type is known by its length; a TINYBLOB has a VARBINARY's.
+    let kind = match column.map(|c| c.result_metadata.character_max_length) {
+        None => VARCHAR,
+        Some(None | Some(65_535)) => BLOB,
+        Some(Some(16_777_215)) => MEDIUM_BLOB,
+        Some(Some(u32::MAX)) => LONG_BLOB,
+        Some(Some(_)) => VARCHAR,
+    };
+    match Json::opaque(bytes, kind) {
         Json::Str(text) => text,
         other => other.to_json_string(),
     }
@@ -5955,6 +5962,28 @@ pub(crate) fn is_column_ref(e: &Expr) -> bool {
         Expr::CompoundIdentifier(parts) => parts.first().is_some_and(|p| !p.value.starts_with('@')),
         _ => false,
     }
+}
+
+/// Whether `e` calls a function that MySQL calls again for every row.
+pub(crate) fn is_volatile(e: &Expr) -> bool {
+    const VOLATILE: [&str; 6] = [
+        "rand",
+        "uuid",
+        "uuid_short",
+        "random_bytes",
+        "sleep",
+        "benchmark",
+    ];
+    sqlparser::ast::visit_expressions(e, |e| match e {
+        Expr::Function(f)
+            if matches!(f.name.0.as_slice(), [name]
+                if VOLATILE.iter().any(|v| name.value.eq_ignore_ascii_case(v))) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
 }
 
 /// A literal, possibly signed or parenthesised.
