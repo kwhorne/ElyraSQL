@@ -168,8 +168,13 @@ pub(super) fn window_rows(
         rows = perm.iter().map(|&i| std::mem::take(&mut rows[i])).collect();
     }
 
-    let (mut out_schema, mut out_rows) =
-        project_exprs(&projection, &extended, &rows, default_table.as_deref())?;
+    let (mut out_schema, mut out_rows) = project_exprs(
+        &projection,
+        &extended,
+        &rows,
+        default_table.as_deref(),
+        &mut check,
+    )?;
     let column_of = |expr: &Expr| match expr {
         Expr::Identifier(ident) => {
             predicate::resolve_index_parts(std::slice::from_ref(ident), &extended).ok()
@@ -622,13 +627,13 @@ impl<'a> Partitioned<'a> {
                 Ok(self.rank(&name))
             }
             "ntile" => self.ntile(count_argument(&args, 0, 1, "ntile")?),
-            "lag" | "lead" => self.neighbour(&name, &args),
+            "lag" | "lead" => self.neighbour(&name, &args, check),
             "first_value" | "last_value" | "nth_value" => {
                 let nth = match name.as_str() {
                     "nth_value" => count_argument(&args, 1, 1, "nth_value")?,
                     _ => 1,
                 };
-                let (column, values) = self.argument(&args, 0)?;
+                let (column, values) = self.argument(&args, 0, check)?;
                 let picked = |&(start, end): &Span| {
                     let at = if name == "last_value" {
                         end.checked_sub(1)
@@ -651,12 +656,17 @@ impl<'a> Partitioned<'a> {
     }
 
     /// The `at`th argument: its column, nullable, and its value for each row.
-    fn argument(&self, args: &[&Expr], at: usize) -> Result<(ColumnDef, Vec<Value>)> {
+    fn argument(
+        &self,
+        args: &[&Expr],
+        at: usize,
+        check: &mut CancelCheck,
+    ) -> Result<(ColumnDef, Vec<Value>)> {
         let Some(expr) = args.get(at) else {
             return Err(Error::Unsupported("a window function's argument".into()));
         };
         let item = [SelectItem::UnnamedExpr((*expr).clone())];
-        let (mut schema, rows) = project_exprs(&item, self.schema, self.rows, None)?;
+        let (mut schema, rows) = project_exprs(&item, self.schema, self.rows, None, check)?;
         let mut column = schema
             .columns
             .pop()
@@ -745,15 +755,20 @@ impl<'a> Partitioned<'a> {
     /// `LAG` and `LEAD`: the value so many rows away, or the default, which
     /// is the current row's. The column is of both types, as MySQL aggregates
     /// them for a `CASE`.
-    fn neighbour(&self, name: &str, args: &[&Expr]) -> Result<(ColumnDef, Vec<Value>)> {
+    fn neighbour(
+        &self,
+        name: &str,
+        args: &[&Expr],
+        check: &mut CancelCheck,
+    ) -> Result<(ColumnDef, Vec<Value>)> {
         let away = match args.len() {
             0 | 1 => 1,
             _ => count_argument(args, 1, 0, name)?,
         };
         let away = usize::try_from(away).unwrap_or(usize::MAX);
-        let (mut column, values) = self.argument(args, 0)?;
+        let (mut column, values) = self.argument(args, 0, check)?;
         let default = match args.get(2) {
-            Some(_) => Some(self.argument(args, 2)?),
+            Some(_) => Some(self.argument(args, 2, check)?),
             None => None,
         };
         let mut values: Vec<Vec<Value>> = values.into_iter().map(|v| vec![v]).collect();
@@ -821,7 +836,7 @@ impl<'a> Partitioned<'a> {
             }
             return Ok((column, out));
         }
-        let (argument, values) = self.argument(args, 0)?;
+        let (argument, values) = self.argument(args, 0, check)?;
         // In the window's order, so a frame is a slice.
         let values: Vec<Value> = {
             let mut values = values;
@@ -876,7 +891,7 @@ impl<'a> Partitioned<'a> {
             "json_arrayagg" | "json_objectagg" => {
                 let members = match name {
                     "json_objectagg" => {
-                        let (_, mut second) = self.argument(args, 1)?;
+                        let (_, mut second) = self.argument(args, 1, check)?;
                         Some(
                             self.perm
                                 .iter()

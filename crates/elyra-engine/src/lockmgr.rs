@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use elyra_core::cancel::QueryCancel;
 use elyra_core::{Error, Result};
 use tokio::sync::Notify;
 
@@ -103,14 +104,16 @@ impl LockManager {
         self.notify.notify_waiters();
     }
 
-    /// Acquire `mode` on `table`, blocking up to `timeout`. Returns a guard whose
-    /// drop releases the lock.
+    /// Acquire `mode` on `table`, blocking up to `timeout`, or until `cancel`
+    /// stops the statement that waits. Returns a guard whose drop releases the
+    /// lock.
     pub async fn acquire(
         self: &Arc<Self>,
         table: &str,
         mode: LockMode,
         explicit: bool,
         timeout: Duration,
+        cancel: &QueryCancel,
     ) -> Result<LockGuard> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -125,6 +128,7 @@ impl LockManager {
                     explicit,
                 });
             }
+            cancel.check()?;
             let now = Instant::now();
             if now >= deadline {
                 return Err(Error::Query(
@@ -167,8 +171,29 @@ impl Drop for LockGuard {
 }
 
 /// Acquire a transient (statement-scoped) lock, honouring the wait timeout.
-pub async fn transient(mgr: &Arc<LockManager>, table: &str, mode: LockMode) -> Result<LockGuard> {
-    mgr.acquire(table, mode, false, LOCK_WAIT).await
+pub async fn transient(
+    mgr: &Arc<LockManager>,
+    table: &str,
+    mode: LockMode,
+    cancel: &QueryCancel,
+) -> Result<LockGuard> {
+    mgr.acquire(table, mode, false, LOCK_WAIT, cancel).await
+}
+
+/// What `wait` gives, or the error of `cancel` when that stops the statement
+/// that waits first. For a wait that may be given up at any point: not one for
+/// a write, whose outcome the statement has to learn.
+pub(crate) async fn unless_stopped<T>(
+    cancel: &QueryCancel,
+    wait: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    let mut wait = std::pin::pin!(wait);
+    loop {
+        match tokio::time::timeout(POLL_CAP, &mut wait).await {
+            Ok(got) => return Ok(got),
+            Err(_) => cancel.check()?,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -178,25 +203,32 @@ mod tests {
     #[tokio::test]
     async fn shared_locks_coexist_exclusive_conflicts() {
         let m = Arc::new(LockManager::new());
+        let cancel = QueryCancel::new();
         let a = m
-            .acquire("t", LockMode::Shared, true, LOCK_WAIT)
+            .acquire("t", LockMode::Shared, true, LOCK_WAIT, &cancel)
             .await
             .unwrap();
         assert!(m.explicit_active());
         let b = m
-            .acquire("t", LockMode::Shared, false, LOCK_WAIT)
+            .acquire("t", LockMode::Shared, false, LOCK_WAIT, &cancel)
             .await
             .unwrap();
         // Exclusive must fail fast while shared locks are held.
         let x = m
-            .acquire("t", LockMode::Exclusive, false, Duration::from_millis(80))
+            .acquire(
+                "t",
+                LockMode::Exclusive,
+                false,
+                Duration::from_millis(80),
+                &cancel,
+            )
             .await;
         assert!(x.is_err());
         drop(a);
         drop(b);
         // Now exclusive succeeds.
         let _x = m
-            .acquire("t", LockMode::Exclusive, false, LOCK_WAIT)
+            .acquire("t", LockMode::Exclusive, false, LOCK_WAIT, &cancel)
             .await
             .unwrap();
         assert!(!m.explicit_active());

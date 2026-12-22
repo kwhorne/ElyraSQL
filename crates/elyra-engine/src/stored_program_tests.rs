@@ -505,14 +505,15 @@ async fn a_handler_does_not_take_a_kill() {
                   WHILE 1 DO SET @i = 1; END WHILE; END";
     assert_eq!(run(&e, &s, create).await, [""; 0]);
     let token = s.cancel_token();
+    token.begin();
     let (_, killed) = tokio::join!(
         async {
             tokio::task::yield_now().await;
-            token.cancel();
+            token.kill_query();
         },
         e.execute("CALL p()", Privilege::Admin, &s)
     );
-    assert!(killed.is_err());
+    assert_eq!(killed.err().map(|e| e.mysql_code()), Some(1317));
 }
 
 /// A cursor without a name is an error in a body an earlier version stored

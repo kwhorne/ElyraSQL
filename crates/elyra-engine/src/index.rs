@@ -58,7 +58,9 @@ pub async fn fulltext_lookup(
     let mut cursor: Option<Vec<u8>> = None;
     let mut keys = Vec::new();
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -346,7 +348,9 @@ pub async fn lookup_eq(
     let mut cursor: Option<Vec<u8>> = None;
     let mut keys = Vec::new();
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -398,6 +402,7 @@ pub async fn lookup_range(
 
     let mut keys = Vec::new();
     loop {
+        db.check_stopped()?;
         let batch = db
             .scan_range(start.clone(), Some(end.clone()), 4096)
             .await?;
@@ -444,6 +449,7 @@ pub async fn lookup_prefix_range(
 
     let mut keys = Vec::new();
     loop {
+        db.check_stopped()?;
         let batch = db
             .scan_range(start.clone(), Some(end.clone()), 4096)
             .await?;

@@ -6,9 +6,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use elyra_core::cancel::QueryCancel;
+use elyra_engine::kill::Kill;
 use tracing::warn;
 
 /// Coarse classification of a statement for `Com_*` counters.
@@ -239,6 +241,23 @@ struct ProcEntry {
     connected_at: Instant,
     /// The currently executing statement and when it started, if any.
     current: Option<(String, Instant)>,
+    /// What stops it, or the whole connection: `KILL`.
+    cancel: Arc<QueryCancel>,
+}
+
+/// A statement of a connection, listed and open to `KILL QUERY` until this is
+/// dropped: when its result is sent.
+pub struct RunningStatement {
+    procs: Arc<ProcRegistry>,
+    id: u32,
+    cancel: Arc<QueryCancel>,
+}
+
+impl Drop for RunningStatement {
+    fn drop(&mut self) {
+        self.cancel.end();
+        self.procs.end_query(self.id);
+    }
 }
 
 /// Registry of live connections.
@@ -259,7 +278,7 @@ impl ProcRegistry {
         }
     }
 
-    pub fn register(&self, id: u32, host: String) {
+    pub fn register(&self, id: u32, host: String, cancel: Arc<QueryCancel>) {
         self.inner.lock().unwrap().insert(
             id,
             ProcEntry {
@@ -267,6 +286,7 @@ impl ProcRegistry {
                 host,
                 connected_at: Instant::now(),
                 current: None,
+                cancel,
             },
         );
     }
@@ -282,13 +302,55 @@ impl ProcRegistry {
         self.inner.lock().unwrap().get(&id).map(|e| e.host.clone())
     }
 
-    pub fn begin_query(&self, id: u32, sql: &str) {
+    /// Connection `id`, whose token is `cancel`, starts to run `sql`. `None`
+    /// when it was killed: it runs nothing more.
+    pub fn start(
+        self: &Arc<Self>,
+        id: u32,
+        sql: &str,
+        cancel: Arc<QueryCancel>,
+    ) -> Option<RunningStatement> {
+        let started = cancel.begin();
+        let running = RunningStatement {
+            procs: self.clone(),
+            id,
+            cancel,
+        };
+        if !started {
+            return None;
+        }
         if let Some(e) = self.inner.lock().unwrap().get_mut(&id) {
             e.current = Some((truncate(sql, 1000), Instant::now()));
         }
+        Some(running)
     }
 
-    pub fn end_query(&self, id: u32) {
+    /// Carry out a `KILL`, as MySQL answers it: 1094 for an id no connection
+    /// has, whoever asks, and 1095 for another account's connection unless an
+    /// administrator asks. An account is its name and host, as in the process
+    /// list. A connection may always kill itself.
+    pub fn kill(&self, kill: &Kill) -> elyra_core::Result<()> {
+        let connections = self.inner.lock().unwrap();
+        let target = u32::try_from(kill.id)
+            .ok()
+            .and_then(|id| connections.get(&id))
+            .ok_or(elyra_core::Error::NoSuchThread(kill.id))?;
+        let itself = kill.id == kill.by;
+        let owner = match &kill.user {
+            Some(user) => !user.is_empty() && *user == target.user,
+            None => itself,
+        };
+        if !kill.admin && !owner {
+            return Err(elyra_core::Error::KillDenied(kill.id));
+        }
+        match kill.connection {
+            true => target.cancel.kill_connection(!itself),
+            false => target.cancel.kill_query(),
+        }
+        Ok(())
+    }
+
+    fn end_query(&self, id: u32) {
         if let Some(e) = self.inner.lock().unwrap().get_mut(&id) {
             e.current = None;
         }
@@ -310,6 +372,10 @@ impl ProcRegistry {
                 let (command, secs, info) = match &e.current {
                     Some((sql, since)) => ("Query", since.elapsed().as_secs(), sql.clone()),
                     None => ("Sleep", e.connected_at.elapsed().as_secs(), String::new()),
+                };
+                let command = match e.cancel.connection_killed() {
+                    true => "Killed",
+                    false => command,
                 };
                 vec![
                     id.to_string(),

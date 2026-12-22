@@ -1077,10 +1077,15 @@ impl LimitScan<'_> {
 fn limit_syntax_error(sql: &str, at: usize) -> LimitOperandError {
     let near: String = sql[at..].chars().take(80).collect();
     let line = 1 + sql[..at].matches('\n').count();
-    LimitOperandError::Syntax(format!(
+    LimitOperandError::Syntax(syntax_error_text(&near, line))
+}
+
+/// MySQL's text of a 1064 near `near`, at line `line`.
+pub(crate) fn syntax_error_text(near: &str, line: usize) -> String {
+    format!(
         "You have an error in your SQL syntax; check the manual that corresponds to your \
          MySQL server version for the right syntax to use near '{near}' at line {line}"
-    ))
+    )
 }
 
 /// Byte offset of the first top-level code byte satisfying `want`, which is

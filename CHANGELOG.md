@@ -28,9 +28,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
   check their range, sends no zeros, and cannot read back its own `SHOW CREATE
   TABLE` of them. A function or procedure that uses such a type cannot be run
   there.
+- `ELYRASQL_QUERY_TIMEOUT_MS`, where it is set, now also stops work it did not
+  reach: correlated subqueries, recursive CTEs, projections, lock waits, and
+  the reads of `INSERT ... SELECT`, `UPDATE`, `DELETE`, `ALTER TABLE` and
+  `CREATE INDEX`. The client was already told that the statement timed out;
+  the work went on behind it.
 
 ### Added
 
+- **`KILL [CONNECTION | QUERY] expr`**, as in MySQL 8.4; it was error 1235.
+  `KILL QUERY` interrupts the running statement (1317), whose transaction and
+  connection go on; `KILL` closes the connection and rolls back its
+  transaction. An account may kill its own connections, and others with
+  `ADMIN`. It works on replicas and Raft followers too. A write that has been
+  handed over to be committed is not interrupted. See
+  [KILL](docs/mysql-compatibility.md#kill).
 - **`UNSIGNED` and `ZEROFILL` for `DECIMAL`, `NUMERIC`, `FLOAT`, `DOUBLE` and
   `REAL`**, `FLOAT(m,d)` and `DOUBLE(m,d)`, and `ZEROFILL` for the integer
   types, in tables and in stored programs. They were syntax errors. `SHOW`,
@@ -39,6 +51,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **Aggregates in a transaction lost rows** when a table held an exact
+  multiple of 8192: `BEGIN; SELECT COUNT(*) FROM t` over 8192 rows was 0, and
+  `SUM`, `MIN`, `MAX` and `GROUP BY` lacked the last batches too. Outside a
+  transaction they were right.
 - **A number outside its column's range was stored as it was**: `1234.5` in a
   `DECIMAL(5,2)`, or `1000.00` for `999.995`. INSERT, UPDATE, REPLACE, ON
   DUPLICATE KEY UPDATE, LOAD DATA, ALTER TABLE, triggers, generated columns

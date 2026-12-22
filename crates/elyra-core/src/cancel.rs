@@ -7,15 +7,26 @@
 //! consequence is that a wall-clock timeout alone does not free the CPU.
 //!
 //! The engine therefore checks a shared token at cheap intervals inside its hot
-//! row loops. When the deadline has passed (or the statement was cancelled) the
+//! row loops. When the deadline has passed (or the statement was killed) the
 //! loop stops and the query returns an error, releasing the thread it was using.
+//!
+//! `KILL` sets the same token. A connection has one for its whole life, and says
+//! when a statement of it begins and ends ([`QueryCancel::begin`],
+//! [`QueryCancel::end`]): `KILL QUERY` marks the token only between the two, in
+//! one atomic step with looking, so it stops the statement that was running when
+//! it was sent and never the one after it. `KILL CONNECTION` marks it for good.
+//!
+//! The token only asks. A write already handed to the storage or to the Raft
+//! log is waited for like any other and answered with its own outcome, so a
+//! committed statement is never reported as interrupted.
 //!
 //! Checks must be nearly free, since they sit in per-row loops: callers hold a
 //! [`CancelCheck`], which only consults the clock once every
 //! [`CHECK_INTERVAL`] rows.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
 use crate::Error;
@@ -35,15 +46,36 @@ fn now_ns() -> u64 {
     origin().elapsed().as_nanos() as u64
 }
 
-/// Shared cancellation state for the statement currently running on a session.
+/// A statement of the connection is running.
+const RUNNING: u8 = 1;
+/// The running statement was killed (`KILL QUERY`).
+const QUERY_KILLED: u8 = 2;
+/// The connection was killed (`KILL CONNECTION`).
+const CONNECTION_KILLED: u8 = 4;
+/// It was killed by another connection, and is sent nothing more. One that
+/// kills itself is still sent the error of its `KILL`.
+const CUT_OFF: u8 = 8;
+
+/// The two directions a connection can be waiting on its client in.
+#[derive(Debug, Clone, Copy)]
+pub enum Io {
+    Read,
+    Write,
+}
+
+/// Shared cancellation state of a session: of the statement running on it, and
+/// of the connection it serves.
 #[derive(Debug, Default)]
 pub struct QueryCancel {
     /// Deadline in nanoseconds since [`origin`]; `0` means "no deadline".
     deadline_ns: AtomicU64,
-    /// Set when the statement was cancelled explicitly rather than timing out.
-    cancelled: AtomicBool,
+    /// [`RUNNING`], [`QUERY_KILLED`], [`CONNECTION_KILLED`] and [`CUT_OFF`].
+    state: AtomicU8,
     /// The configured timeout, kept only so the error message can quote it.
     timeout_ms: AtomicU64,
+    /// What waits for the client, by [`Io`]: woken when the connection is
+    /// killed.
+    waiting: Mutex<[Option<Waker>; 2]>,
 }
 
 impl QueryCancel {
@@ -51,10 +83,9 @@ impl QueryCancel {
         Self::default()
     }
 
-    /// Start a statement: apply `timeout` (if any) and clear any previous
-    /// cancellation. Called once per statement, never in a hot loop.
+    /// Start a statement's time budget: `timeout` from now, if any. Called once
+    /// per statement, never in a hot loop.
     pub fn arm(&self, timeout: Option<Duration>) {
-        self.cancelled.store(false, Ordering::Relaxed);
         match timeout {
             Some(d) => {
                 self.timeout_ms
@@ -77,35 +108,109 @@ impl QueryCancel {
         self.deadline_ns.load(Ordering::Relaxed) != 0
     }
 
-    /// End a statement: no deadline applies between statements.
+    /// End a statement's time budget: no deadline applies between statements.
     pub fn disarm(&self) {
         self.deadline_ns.store(0, Ordering::Relaxed);
-        self.cancelled.store(false, Ordering::Relaxed);
     }
 
-    /// Ask the running statement to stop as soon as it reaches its next check.
-    pub fn cancel(&self) {
-        self.cancelled.store(true, Ordering::Relaxed);
+    /// A statement of the connection begins: from here to [`QueryCancel::end`],
+    /// `KILL QUERY` stops it. `false` when the connection was killed: it runs
+    /// nothing more.
+    pub fn begin(&self) -> bool {
+        self.state.fetch_or(RUNNING, Ordering::AcqRel) & CONNECTION_KILLED == 0
     }
 
-    /// Whether execution should stop. Reads the clock, so callers in row loops
-    /// should go through [`CancelCheck`] instead of calling this per row.
+    /// The statement has ended, its result sent. A kill that came too late to
+    /// stop it goes with it.
+    pub fn end(&self) {
+        self.state
+            .fetch_and(!(RUNNING | QUERY_KILLED), Ordering::AcqRel);
+    }
+
+    /// `KILL QUERY`: ask the statement running now to stop at its next check.
+    /// With none running it does nothing.
+    pub fn kill_query(&self) {
+        let mut state = self.state.load(Ordering::Acquire);
+        while state & RUNNING != 0 {
+            match self.state.compare_exchange_weak(
+                state,
+                state | QUERY_KILLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(now) => state = now,
+            }
+        }
+    }
+
+    /// `KILL CONNECTION`: ask the running statement to stop, and wake what waits
+    /// for the client, for the connection to end. `cut_off`: the client is sent
+    /// nothing more.
+    pub fn kill_connection(&self, cut_off: bool) {
+        let kill = CONNECTION_KILLED | if cut_off { CUT_OFF } else { 0 };
+        let waiting = {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            self.state.fetch_or(kill, Ordering::AcqRel);
+            std::mem::take(&mut *waiting)
+        };
+        waiting.into_iter().flatten().for_each(Waker::wake);
+    }
+
+    /// Whether the connection was killed: nothing more is read from it.
+    pub fn connection_killed(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CONNECTION_KILLED != 0
+    }
+
+    /// Whether nothing more is to be sent to the client.
+    pub fn cut_off(&self) -> bool {
+        self.state.load(Ordering::Acquire) & CUT_OFF != 0
+    }
+
+    /// Have a kill of the connection wake the task of `context`, which waits for
+    /// the client. `false` when it is killed already: nothing more is read, or
+    /// ([`QueryCancel::cut_off`]) written.
+    pub fn wake_on_kill(&self, io: Io, context: &Context<'_>) -> bool {
+        // Under the lock the kill is made under: it finds the waker, or this
+        // finds the kill.
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let killed = match io {
+            Io::Read => self.connection_killed(),
+            Io::Write => self.cut_off(),
+        };
+        if killed {
+            return false;
+        }
+        match &mut waiting[io as usize] {
+            Some(waker) => waker.clone_from(context.waker()),
+            none => *none = Some(context.waker().clone()),
+        }
+        true
+    }
+
+    fn killed(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & (QUERY_KILLED | CONNECTION_KILLED) != 0
+    }
+
+    /// Whether execution should stop. Reads the clock when a deadline is set, so
+    /// callers in row loops should go through [`CancelCheck`] instead of calling
+    /// this per row.
     pub fn should_stop(&self) -> bool {
-        if self.cancelled.load(Ordering::Relaxed) {
+        if self.killed() {
             return true;
         }
         let deadline = self.deadline_ns.load(Ordering::Relaxed);
         deadline != 0 && now_ns() >= deadline
     }
 
-    /// `Err` when execution should stop, with a message explaining which limit
-    /// ended the statement.
+    /// `Err` when execution should stop, with a message explaining what ended
+    /// the statement.
     pub fn check(&self) -> Result<(), Error> {
         if !self.should_stop() {
             return Ok(());
         }
-        if self.cancelled.load(Ordering::Relaxed) {
-            return Err(Error::Query("query cancelled".into()));
+        if self.killed() {
+            return Err(Error::Interrupted);
         }
         Err(Error::Query(format!(
             "query exceeded ELYRASQL_QUERY_TIMEOUT_MS ({} ms)",
@@ -188,17 +293,50 @@ mod tests {
         assert!(!t.should_stop());
     }
 
+    /// A kill reaches the statement running when it is sent, and no other.
     #[test]
-    fn explicit_cancel_is_reported_as_cancelled() {
+    fn kill_query_stops_only_the_running_statement() {
         let t = QueryCancel::new();
-        t.arm(Some(Duration::from_secs(60)));
+        // Idle: nothing to stop, now or later.
+        t.kill_query();
         assert!(!t.should_stop());
-        t.cancel();
+        assert!(t.begin());
+        assert!(!t.should_stop());
+        t.kill_query();
         assert!(t.should_stop());
-        assert!(t.check().unwrap_err().to_string().contains("cancelled"));
-        // Re-arming for the next statement clears it.
+        assert_eq!(t.check().unwrap_err().mysql_code(), 1317);
+        // A nested statement's budget changes nothing about it.
         t.arm(Some(Duration::from_secs(60)));
+        t.disarm();
+        assert!(t.should_stop());
+        t.end();
         assert!(!t.should_stop());
+        assert!(t.begin());
+        assert!(!t.should_stop());
+    }
+
+    #[test]
+    fn kill_connection_lasts_and_wakes_what_waits() {
+        struct Woken(std::sync::atomic::AtomicBool);
+        impl std::task::Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let woken = Arc::new(Woken(Default::default()));
+        let waker = Waker::from(woken.clone());
+        let context = Context::from_waker(&waker);
+        let t = QueryCancel::new();
+        assert!(t.wake_on_kill(Io::Read, &context));
+        t.kill_connection(false);
+        assert!(woken.0.load(Ordering::SeqCst));
+        assert!(t.connection_killed() && !t.cut_off());
+        t.kill_connection(true);
+        assert!(t.cut_off());
+        assert!(!t.wake_on_kill(Io::Read, &context));
+        assert!(!t.begin());
+        t.end();
+        assert!(t.should_stop());
     }
 
     #[test]
