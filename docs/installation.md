@@ -17,6 +17,21 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.40"
+
+    A 1.13.39 database opens in 1.13.40 without conversion, and no
+    configuration changes are needed. **Look for numbers outside their
+    `DECIMAL(p,s)` or `FLOAT` column's range before upgrading** (`SELECT * FROM
+    t WHERE ABS(a) >= 1000` for a `DECIMAL(5,2)`): they stay and can be read,
+    but new ones are refused in strict mode (1264), and restoring a
+    `mysqldump` clips the ones there are with no more than a warning. `ALTER
+    TABLE ... MODIFY` makes room. An expression over a `utf8mb4_bin` column is
+    compared exactly: a query that relied on `UPPER(b) = 'a'` returns fewer
+    rows. Results of `COUNT`, `SUM`, `MIN`, `MAX` and `GROUP BY` read inside a
+    transaction may have lacked rows before this release. Where
+    `ELYRASQL_QUERY_TIMEOUT_MS` is set, it stops work it did not reach before.
+    See the changelog for the full list.
+
 !!! note "Upgrading to 1.13.39"
 
     A 1.13.38 database opens in 1.13.39 without conversion, and no
@@ -1284,8 +1299,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.39   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.39
+docker pull ghcr.io/kwhorne/elyrasql:1.13.40   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.40
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

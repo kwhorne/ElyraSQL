@@ -6,6 +6,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.40] - 2026-12-22
+
+`KILL`, `UNSIGNED` and `ZEROFILL` for `DECIMAL` and floating-point columns,
+and hex and bit literals as numbers. Three silent wrong results are fixed:
+aggregates in a transaction lost rows of a table with an exact multiple of
+8192, `WHERE i = 0x05` found none, and an expression over a `utf8mb4_bin`
+column was compared without regard to case. A number outside its column's range
+is refused; it was stored as it was.
+
 ### Upgrading
 
 - **A value outside a `DECIMAL(p,s)` or `FLOAT` column's range is refused**
