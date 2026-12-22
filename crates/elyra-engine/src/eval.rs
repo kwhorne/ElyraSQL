@@ -29,6 +29,7 @@ pub async fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         let (name, expr) = match item {
             SelectItem::UnnamedExpr(e) => (e.to_string(), e),
             SelectItem::ExprWithAlias { expr, alias } => (alias.value.clone(), expr),
+            SelectItem::Wildcard(_) => return Err(no_tables()),
             other => {
                 return Err(Error::Unsupported(format!(
                     "projection item not supported: {other}"
@@ -120,14 +121,17 @@ pub fn eval_expr(expr: &Expr) -> Result<Value> {
     }
 }
 
+/// `SELECT *` without a table.
+pub(crate) fn no_tables() -> Error {
+    Error::Raised(1096, "No tables used".into())
+}
+
 pub(crate) fn literal(v: &SqlValue) -> Result<Value> {
     match v {
         SqlValue::Number(n, _) => number_literal(n),
         SqlValue::SingleQuotedString(s)
         | SqlValue::DoubleQuotedString(s)
-        | SqlValue::NationalStringLiteral(s) => {
-            Ok(Value::Text(s.clone()))
-        }
+        | SqlValue::NationalStringLiteral(s) => Ok(Value::Text(s.clone())),
         SqlValue::HexStringLiteral(hex) => decode_hex_literal(hex).map(Value::Bytes),
         SqlValue::Boolean(b) => Ok(Value::Bool(*b)),
         SqlValue::Null => Ok(Value::Null),

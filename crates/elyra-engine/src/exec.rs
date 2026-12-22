@@ -11592,6 +11592,7 @@ async fn select_inner(
         for (ci, item) in select.projection.iter().enumerate() {
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+                SelectItem::Wildcard(_) => return Err(crate::eval::no_tables()),
                 other => {
                     return Err(Error::Unsupported(format!(
                         "projection item not supported without FROM: {other}"
@@ -28993,11 +28994,7 @@ fn resolve_subqueries<'a>(
 }
 
 /// [`resolve_subqueries`] for each operand of `expr`.
-async fn resolve_operands(
-    db: &Session,
-    vindex: &VectorRegistry,
-    mut expr: Expr,
-) -> Result<Expr> {
+async fn resolve_operands(db: &Session, vindex: &VectorRegistry, mut expr: Expr) -> Result<Expr> {
     for operand in crate::operands::of_mut(&mut expr).into_iter().flatten() {
         let taken = std::mem::replace(operand, Expr::Value(sqlparser::ast::Value::Null));
         *operand = resolve_subqueries(db, vindex, taken).await?;

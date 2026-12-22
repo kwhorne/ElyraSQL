@@ -7,7 +7,7 @@ use std::ops::ControlFlow;
 
 use sqlparser::ast::{
     BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-    FunctionArguments, Ident, ObjectName, Query, SetExpr, Statement, TableFactor,
+    FunctionArguments, Ident, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor,
     Value as SqlValue, VisitMut, VisitorMut,
 };
 use sqlparser::keywords::Keyword;
@@ -66,6 +66,20 @@ pub(crate) fn drop_dual(statements: &mut Vec<Statement>) {
             body(&mut query.body);
             ControlFlow::Continue(())
         }
+        // `EXISTS (SELECT * FROM DUAL)` reads no column.
+        fn post_visit_expr(&mut self, expr: &mut Expr) -> ControlFlow<()> {
+            let Expr::Exists { subquery, .. } = expr else {
+                return ControlFlow::Continue(());
+            };
+            if let SetExpr::Select(select) = subquery.body.as_mut() {
+                let star = matches!(select.projection.as_slice(), [SelectItem::Wildcard(_)]);
+                if select.from.is_empty() && star {
+                    let one = Expr::Value(SqlValue::Number("1".into(), false));
+                    select.projection = vec![SelectItem::UnnamedExpr(one)];
+                }
+            }
+            ControlFlow::Continue(())
+        }
     }
     let _ = statements.visit(&mut Dual);
 }
@@ -98,9 +112,7 @@ pub(crate) fn parse_prefix(parser: &mut Parser) -> Option<Result<Expr, ParserErr
 /// `INTERVAL(n, a, ...)` after the word. With one value in the parentheses it
 /// is the start of an interval, `INTERVAL (1) + 1 DAY`, whose whole value is
 /// `Err`.
-pub(crate) fn parse_interval(
-    parser: &mut Parser,
-) -> Result<Result<Expr, Expr>, ParserError> {
+pub(crate) fn parse_interval(parser: &mut Parser) -> Result<Result<Expr, Expr>, ParserError> {
     if matches!(
         &parser.peek_nth_token(1).token,
         Token::Word(w) if matches!(w.keyword, Keyword::SELECT | Keyword::WITH)
@@ -208,11 +220,7 @@ fn get_format(parser: &mut Parser, name: &str) -> Option<Result<Expr, ParserErro
 }
 
 /// A bit literal in the character set `charset` names.
-fn introduced(
-    parser: &mut Parser,
-    charset: &str,
-    bits: &str,
-) -> Option<Result<Expr, ParserError>> {
+fn introduced(parser: &mut Parser, charset: &str, bits: &str) -> Option<Result<Expr, ParserError>> {
     let hex = crate::hexlit::bits_to_hex(bits)?;
     parser.next_token();
     parser.next_token();

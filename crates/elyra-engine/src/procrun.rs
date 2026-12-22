@@ -672,9 +672,8 @@ impl Runner<'_> {
     /// One with a subquery, or with a function that reads what the session's
     /// last statement did, is a query: the scalar evaluator has neither.
     async fn eval(&self, expr: &str, frame: &Frame<'_>) -> Result<Value> {
-        self.eval_collated(expr, frame)
-            .await
-            .map(|(value, _)| value)
+        let collated = Box::pin(self.eval_collated(expr, frame)).await?;
+        Ok(collated.0)
     }
 
     /// [`Self::eval`], and the collation of a string that has another than
@@ -901,7 +900,7 @@ impl Runner<'_> {
             // A `@user` variable belongs to the session and outlives the
             // CALL (as in MySQL).
             SetTarget::User(name) => {
-                let (value, collation) = self.eval_collated(expr, frame).await?;
+                let (value, collation) = Box::pin(self.eval_collated(expr, frame)).await?;
                 self.sess.set_user_var_as(name, value, collation);
                 return Ok(());
             }

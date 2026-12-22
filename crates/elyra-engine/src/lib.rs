@@ -24,9 +24,9 @@ mod before_trigger_sql_tests;
 mod bits;
 mod builtin;
 mod callform;
-mod charset;
 mod catalog;
 mod cexpr;
+mod charset;
 mod colcache;
 mod collationfn;
 pub mod collmig;
@@ -124,6 +124,7 @@ mod write_privilege_tests;
 pub use sessfn::Identity;
 mod session;
 mod signal;
+mod sleep;
 mod sort;
 pub mod sqllex;
 pub mod sqlprepare;
@@ -131,7 +132,6 @@ pub mod sqlprepare;
 mod stored_function_tests;
 mod storedfn;
 mod stream;
-mod sleep;
 mod strfn;
 mod sysvars;
 mod tableopts;
@@ -1809,7 +1809,8 @@ impl Engine {
                 if let Some(eq) = rest.find('=') {
                     let name = rest[..eq].trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
-                    let (v, collation) = self.scalar_collated(expr, privilege, user, sess).await?;
+                    let (v, collation) =
+                        Box::pin(self.scalar_collated(expr, privilege, user, sess)).await?;
                     sess.set_user_var_as(&name, v, collation);
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
