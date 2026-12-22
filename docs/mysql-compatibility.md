@@ -924,6 +924,12 @@ gaps:
   MySQL describes as utf8mb4 text without the flag. Not yet: a view's or
   derived table's date column keeps the binary charset, where MySQL sends
   utf8mb4.
+- **`ORDER BY` and `LIMIT` in `DELETE` and `UPDATE`** (`DELETE` since the next
+  release: earlier versions ignored its `ORDER BY` and deleted the first rows
+  found). A statement over several tables has neither: `DELETE` is 1064 and
+  `UPDATE` 1235 (1221 in MySQL). `ORDER BY 1` is 1054, as there is no select
+  list. An order other than the primary key's reads every row the `WHERE` lets
+  through, with an index on the column too.
 - **`RETURNING`** (since 1.13.20) on `INSERT`, `REPLACE`, `UPDATE` and
   `DELETE` is refused with 1064, as MySQL refuses it; ElyraSQL does not
   return rows from a write as MariaDB does.
