@@ -1694,6 +1694,20 @@ impl Visitor for Walk<'_, '_> {
                     self.ctx.insert(&**subquery as *const Query, Ctx::In);
                 }
             }
+            // As `rowcmp` writes them.
+            Expr::Function(f)
+                if crate::rowcmp::quantified(f).is_some()
+                    || crate::rowcmp::is_row_membership(f) =>
+            {
+                if let FunctionArguments::List(list) = &f.args {
+                    for arg in list.args.iter().skip(1) {
+                        if let FunctionArg::Unnamed(FunctionArgExpr::Expr(Expr::Subquery(q))) = arg
+                        {
+                            self.ctx.insert(&**q as *const Query, Ctx::In);
+                        }
+                    }
+                }
+            }
             _ => {}
         }
         ControlFlow::Continue(())

@@ -65,6 +65,11 @@ impl CExpr {
     pub(crate) fn compile(expr: &Expr, schema: &Schema) -> CExpr {
         match expr {
             Expr::Nested(e) => CExpr::compile(e, schema),
+            // What it is compared by is asked of the operands themselves.
+            Expr::Collate { .. } => match predicate::read_value(expr) {
+                Some(value) => CExpr::compile(value, schema),
+                None => ast(expr),
+            },
             Expr::Value(v) => match crate::eval::literal(v) {
                 Ok(val) => CExpr::Lit(val),
                 Err(_) => ast(expr),
@@ -216,6 +221,9 @@ impl CExpr {
                 negated,
             } => {
                 // As `predicate::eval_row` evaluates `Expr::InList`.
+                if items.is_empty() {
+                    return Ok(Value::Bool(*negated));
+                }
                 let v = operand.eval(schema, row)?;
                 if v.is_null() {
                     return Ok(Value::Null);

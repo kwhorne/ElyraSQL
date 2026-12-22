@@ -13860,6 +13860,8 @@ mod join_comparison_tests;
 #[cfg(test)]
 mod name_alias_tests;
 #[cfg(test)]
+mod quantified_tests;
+#[cfg(test)]
 mod row_comparison_tests;
 #[cfg(test)]
 mod text_limit_tests;

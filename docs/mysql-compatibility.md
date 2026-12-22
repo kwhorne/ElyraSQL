@@ -858,8 +858,27 @@ gaps:
   a value belongs, are 1241, at `PREPARE` too. The equality of two rows is
   the equality of their columns to the planner: it uses an index or the
   primary key. An ordering, and a comparison with a subquery's row, reads no
-  index, as in MySQL. Not yet: `(SELECT 1, 2) IN (SELECT ...)` is 1235, and
-  so are `> ANY`, `= ALL` and the other quantified comparisons.
+  index, as in MySQL. `(SELECT a, b ...) IN (...)`, over a subquery or a
+  list, is taken since the next release. `> ANY`, `= ALL` and the other
+  quantified comparisons of a row are 1241, as in MySQL.
+- **`ANY`, `SOME` and `ALL`** (since the next release; only `= ANY` and `<>
+  ALL` were taken): `x > ANY (SELECT ...)`, `x >= ALL (SELECT ...)` and every
+  other comparison, correlated or not, wherever an expression may stand. Of
+  no values `ANY` is 0 and `ALL` 1, also for a NULL `x`; otherwise a NULL
+  that could decide gives NULL. The subquery's values are held in memory,
+  as an `IN`'s are (`ELYRASQL_IN_SUBQUERY_MAX`). Different on purpose:
+  MySQL compares `<`, `>`, `<=` and `>=` with the subquery's `MIN` or `MAX`,
+  which is not the answer for strings compared with a number (`9 > ANY
+  (SELECT '10' UNION SELECT '8')` is 0 there, 1 here) or for a BIGINT
+  UNSIGNED above the BIGINT range. A `LIMIT` in the subquery of `IN`, `ANY`
+  or `ALL` is taken, where MySQL gives 1235. Not yet: `TABLE t` and `VALUES
+  ROW(...)` as that subquery (1064).
+- **`_bin` columns read by a subquery** (since the next release): a value of
+  a `utf8mb4_bin` column that a subquery returns, or reads from the outer
+  row, is compared as the column is: `'A' IN (SELECT b ...)` does not match
+  `'a'`. Not yet: a function of such a column (`UPPER(b) = 'a'`, `MAX(b)`)
+  is compared without regard to case, where MySQL keeps the column's
+  collation.
 - **`GROUP BY` a subquery** (since 1.13.38), correlated or not, by
   its alias, its position or written out (`SELECT (SELECT MAX(n) FROM u
   WHERE u.t_id = t.id) m, COUNT(*) FROM t GROUP BY m`), with `HAVING`,

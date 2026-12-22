@@ -19,7 +19,12 @@
 //! * A row against a subquery is a function of this module too, until the
 //!   subquery's row is read ([`with_row`]): the subquery runs once.
 //! * `= ANY` and `= SOME` are `IN`, `<> ALL` is `NOT IN`; a row takes no
-//!   other quantified comparison.
+//!   other quantified comparison. Of a value, the others (`x > ANY (SELECT
+//!   ...)`, `x = ALL (...)`) are a function of this module, whose arguments
+//!   are `x` and the subquery, and then the subquery's values
+//!   ([`quantified`]).
+//! * `(SELECT a, b ...) IN (...)` is one too, until that row is read
+//!   ([`is_row_membership`]).
 //!
 //! A row of rows is the row of all their columns, once both sides are seen
 //! to have the same shape.
@@ -62,7 +67,9 @@ pub(crate) fn renames(expr: &Expr) -> bool {
     match expr {
         Expr::Tuple(_) => true,
         Expr::Function(f) => is_row_constructor(f),
-        Expr::AnyOp { .. } | Expr::AllOp { .. } => as_in_subquery(expr).is_some(),
+        Expr::AnyOp { right, .. } | Expr::AllOp { right, .. } => subquery(right).is_some(),
+        Expr::InSubquery { expr, .. } => subquery_row(expr),
+        Expr::InList { expr, list, .. } => subquery_row(expr) || only_subquery(list).is_some(),
         Expr::BinaryOp { left, op, right } => {
             is_comparison(op) && compares_rows(row_width(left), row_width(right))
         }
@@ -331,6 +338,50 @@ pub(crate) fn subquery_comparison(f: &Function) -> Option<(BinaryOperator, usize
     Some((op, left.parse().ok()?))
 }
 
+/// How the name of a comparison with `ANY` or `ALL` goes on after [`MARK`],
+/// before the operator's place in [`OPERATORS`].
+const ANY: &str = "?any:";
+const ALL: &str = "?all:";
+/// How that of `(SELECT a, b ...) IN (...)` does.
+const IN: &str = "@in";
+
+/// `left op ANY (query)`, or `ALL`, as a function (see the module
+/// documentation).
+fn quantify(op: &BinaryOperator, all: bool, left: Expr, query: Expr) -> Expr {
+    let at = OPERATORS.iter().position(|o| o == op).unwrap_or(0);
+    let quantifier = if all { ALL } else { ANY };
+    call(format!("{MARK}{quantifier}{at}"), vec![left, query])
+}
+
+/// The operator of a comparison with `ANY` or `ALL`, and whether it is `ALL`.
+/// The function's first argument is compared with each of the others: the
+/// subquery's values, or the subquery itself until it is read.
+pub(crate) fn quantified(f: &Function) -> Option<(BinaryOperator, bool)> {
+    let [name] = f.name.0.as_slice() else {
+        return None;
+    };
+    let rest = name.value.strip_prefix(MARK)?;
+    let (at, all) = match (rest.strip_prefix(ANY), rest.strip_prefix(ALL)) {
+        (Some(at), _) => (at, false),
+        (None, Some(at)) => (at, true),
+        (None, None) => return None,
+    };
+    let op = OPERATORS.get(at.parse::<usize>().ok()?)?.clone();
+    Some((op, all))
+}
+
+/// Whether `f` is `(SELECT a, b ...) IN (...)`: its arguments are that
+/// subquery, and the subquery or the rows it is looked for in.
+pub(crate) fn is_row_membership(f: &Function) -> bool {
+    matches!(f.name.0.as_slice(), [name] if name.value.strip_prefix(MARK) == Some(IN))
+}
+
+/// Whether `f` is a comparison that reads subqueries as other than values: as
+/// a row, or as many values. They are not to be read apart from it.
+pub(crate) fn reads_subqueries(f: &Function) -> bool {
+    subquery_comparison(f).is_some() || quantified(f).is_some() || is_row_membership(f)
+}
+
 /// The comparison of a subquery's row (see [`against_subquery`]) once the
 /// rows of both sides are known. 1241 where they differ in width.
 pub(crate) fn with_row(op: &BinaryOperator, left: Vec<Expr>, right: Vec<Expr>) -> Result<Expr> {
@@ -414,9 +465,33 @@ fn as_in_subquery(expr: &Expr) -> Option<Expr> {
     })
 }
 
-/// `(SELECT a, b ...) IN (...)`, which MySQL takes.
-fn subquery_left_of_in() -> Error {
-    Error::Unsupported("a subquery's row on the left of IN; write its columns there".into())
+/// `left IN (...)` of a subquery's row `left`, as a function (see the module
+/// documentation).
+fn row_membership(left: &Expr, candidates: Vec<Expr>, negated: bool) -> Expr {
+    let args = std::iter::once(unnested(left).clone())
+        .chain(candidates)
+        .collect();
+    let found = call(format!("{MARK}{IN}"), args);
+    match negated {
+        true => Expr::Nested(Box::new(Expr::UnaryOp {
+            op: UnaryOperator::Not,
+            expr: Box::new(found),
+        })),
+        false => found,
+    }
+}
+
+/// The subquery that is all of an `IN`'s list.
+fn only_subquery(list: &[Expr]) -> Option<&Query> {
+    match list {
+        [item] => subquery(item),
+        _ => None,
+    }
+}
+
+/// Whether `expr` is a subquery that is, or by its text may be, a row.
+fn subquery_row(expr: &Expr) -> bool {
+    subquery(expr).is_some_and(|query| query_width(query) != Some(1))
 }
 
 /// Below this many columns in all, a statement's comparisons of rows are not
@@ -457,6 +532,8 @@ impl Lower {
             Expr::Function(f) if is_row_constructor(f) && around != Around::Rows => {
                 return Err(Error::OperandColumns(1));
             }
+            // As this module writes them: `NOT` stands before one.
+            Expr::Function(f) if is_row_membership(f) => return Ok(Around::Rows),
             Expr::Subquery(query) if around == Around::Values => {
                 if query_width(query).is_some_and(|width| width != 1) {
                     return Err(Error::OperandColumns(1));
@@ -502,16 +579,46 @@ impl Lower {
                 list,
                 negated,
             } => {
+                // `x IN ((SELECT ...))` is `x IN (SELECT ...)`.
+                if let Some(query) = only_subquery(list) {
+                    let membership = Expr::InSubquery {
+                        expr: expr.clone(),
+                        subquery: Box::new(query.clone()),
+                        negated: *negated,
+                    };
+                    *node = membership;
+                    return self.enter(node);
+                }
                 let width = row_width(expr);
+                if subquery_row(expr) {
+                    for item in list.iter() {
+                        let inner = row(item).and_then(|columns| {
+                            columns.iter().map(|c| row_width(c)).find(|w| *w > 1)
+                        });
+                        if let Some(inner) = inner {
+                            return Err(Error::OperandColumns(inner));
+                        }
+                        let item = row_width(item);
+                        if width > 0 && item > 0 && item != width {
+                            return Err(Error::OperandColumns(width));
+                        }
+                    }
+                    let rows = list
+                        .iter()
+                        .map(|item| match row(item) {
+                            Some(columns) => Expr::Tuple(columns.into_iter().cloned().collect()),
+                            None => unnested(item).clone(),
+                        })
+                        .collect();
+                    let found = row_membership(expr, rows, *negated);
+                    *node = found;
+                    return Ok(Around::Rows);
+                }
                 if width <= 1 {
                     return match list.iter().any(|item| row(item).is_some()) {
                         true => Err(Error::OperandColumns(1)),
                         false => Ok(Around::Values),
                     };
-                }
-                if row(expr).is_none() {
-                    // A subquery's row in a list, which MySQL takes.
-                    return Err(subquery_left_of_in());
                 }
                 // `(a, b) IN ((SELECT x, y ...), (1, 2))`: a comparison each.
                 if list.iter().any(|item| subquery(item).is_some()) {
@@ -542,9 +649,20 @@ impl Lower {
                 }
                 return Ok(Around::Rows);
             }
-            Expr::InSubquery { expr, subquery, .. } => {
-                if row(expr).is_none() && row_width(expr) > 1 {
-                    return Err(subquery_left_of_in());
+            Expr::InSubquery {
+                expr,
+                subquery,
+                negated,
+            } => {
+                if subquery_row(expr) {
+                    let width = row_width(expr);
+                    if width > 0 && query_width(subquery).is_some_and(|w| w != width) {
+                        return Err(Error::OperandColumns(width));
+                    }
+                    let candidates = vec![Expr::Subquery(subquery.clone())];
+                    let found = row_membership(expr, candidates, *negated);
+                    *node = found;
+                    return Ok(Around::Rows);
                 }
                 let width = row(expr).map_or(1, |columns| columns.len());
                 if query_width(subquery).is_some_and(|w| w != width) {
@@ -572,16 +690,34 @@ impl Lower {
             *expr = membership;
             return self.enter(expr);
         }
-        if let Expr::AnyOp { left, right, .. } | Expr::AllOp { left, right, .. } = expr {
-            if row(left).is_some()
-                || subquery(right)
-                    .and_then(query_width)
-                    .is_some_and(|width| width != 1)
-            {
-                return Err(Error::OperandColumns(1));
-            }
+        let (left, op, right, all) = match expr {
+            Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            } => (left, compare_op, right, false),
+            Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            } => (left, compare_op, right, true),
+            _ => return Ok(Around::Values),
+        };
+        let Some(query) = subquery(right) else {
+            return Err(Error::Parse(format!("near '{right}'")));
+        };
+        // The widths are compared first, and then a row is refused.
+        let (left_width, right_width) = (row_width(left), query_width(query));
+        if left_width > 0 && right_width.is_some_and(|width| width != left_width) {
+            return Err(Error::OperandColumns(left_width));
         }
-        Ok(Around::Values)
+        if left_width > 1 || right_width.is_some_and(|width| width > 1) {
+            return Err(Error::OperandColumns(1));
+        }
+        let compared = quantify(op, all, (**left).clone(), unnested(right).clone());
+        *expr = compared;
+        Ok(Around::Subqueries)
     }
 }
 
