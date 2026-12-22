@@ -2959,8 +2959,14 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
             // padded with 0x00 to it. A plain `CAST(x AS BINARY)` keeps x.
             if let D::Binary(Some(n)) = ty {
                 if bytes.len() as u64 > *n {
-                    let shown = String::from_utf8_lossy(&bytes);
                     crate::diag::warn_or_fail(1292, || {
+                        let shown: String = bytes
+                            .iter()
+                            .map(|b| match b {
+                                b' '..=b'~' => char::from(*b).to_string(),
+                                b => format!("\\x{b:02X}"),
+                            })
+                            .collect();
                         format!("Truncated incorrect BINARY({n}) value: '{shown}'")
                     })?;
                 }

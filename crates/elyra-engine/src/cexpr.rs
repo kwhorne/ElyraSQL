@@ -231,13 +231,19 @@ impl CExpr {
                 }
                 let as_integer = *column && matches!(v, Value::Int(_) | Value::UInt(_));
                 let mut saw_null = false;
+                // A string is read as a number once for the whole list.
+                let mut read = false;
                 for (value, integer) in items {
                     let rv = if as_integer { integer } else { value };
                     if rv.is_null() {
                         saw_null = true;
                         continue;
                     }
-                    crate::convert::check_comparison(&v, rv)?;
+                    let number = !matches!(rv, Value::Text(_) | Value::Bytes(_));
+                    if !(read && number && matches!(v, Value::Text(_) | Value::Bytes(_))) {
+                        crate::convert::check_comparison(&v, rv)?;
+                    }
+                    read |= number;
                     if v.compare_sql(rv, *collation) == Some(std::cmp::Ordering::Equal) {
                         return Ok(Value::Bool(!*negated));
                     }

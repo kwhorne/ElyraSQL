@@ -361,6 +361,18 @@ mod tests {
     }
 
     #[test]
+    fn the_budget_outlasts_the_statement_until_the_next() {
+        let t = QueryCancel::new();
+        t.arm(Some(Duration::from_millis(1)));
+        t.disarm();
+        std::thread::sleep(Duration::from_millis(15));
+        assert!(t.check().is_ok());
+        assert!(t.check_budget().is_err());
+        t.arm(None);
+        assert!(t.check_budget().is_ok());
+    }
+
+    #[test]
     fn check_samples_at_the_interval() {
         let t = Arc::new(QueryCancel::new());
         t.arm(Some(Duration::from_millis(1)));

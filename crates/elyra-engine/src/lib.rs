@@ -17,6 +17,8 @@ mod account_session_tests;
 #[cfg(test)]
 mod account_statement_tests;
 mod aggregate;
+#[cfg(test)]
+mod aggregate_function_tests;
 mod aggspill;
 mod aiembed;
 #[cfg(test)]
@@ -44,6 +46,10 @@ mod ft;
 mod fullgroup;
 #[cfg(test)]
 mod function_compat_tests;
+#[cfg(test)]
+mod function_net_date_tests;
+#[cfg(test)]
+mod function_string_tests;
 #[cfg(test)]
 mod group_alias_tests;
 #[cfg(test)]
@@ -73,6 +79,8 @@ mod nestjoin;
 mod numtype;
 #[cfg(test)]
 mod only_full_group_by_tests;
+#[cfg(test)]
+mod operand_tests;
 mod operands;
 mod opprec;
 pub mod params;
@@ -89,6 +97,8 @@ mod privilege_error_tests;
 mod proc;
 mod procrun;
 mod regexfn;
+#[cfg(test)]
+mod regexp_function_tests;
 mod renameuser;
 #[cfg(test)]
 mod role_host_tests;
@@ -3582,7 +3592,12 @@ impl Engine {
             // And so does one that calls a stored function, which is not to
             // write a table the statement uses either.
             let calls = Box::pin(storedfn::called(sess, &stmt)).await?;
-            if calls || matches!(*stmt, Statement::CreateTable(_) | Statement::AlterTable { .. }) {
+            if calls
+                || matches!(
+                    *stmt,
+                    Statement::CreateTable(_) | Statement::AlterTable { .. }
+                )
+            {
                 storedfn::refuse_in_definition(&stmt)?;
             }
             let _running = calls.then(|| storedfn::run(sess, &stmt, privilege, user));

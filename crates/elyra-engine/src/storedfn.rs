@@ -940,7 +940,11 @@ pub(crate) fn refuse_in_definition(stmt: &Statement) -> Result<()> {
             })
         }
         Statement::CreateIndex(index) => {
-            if index.columns.iter().any(|c| call(&c.expr, Kept::Generated).is_some()) {
+            if index
+                .columns
+                .iter()
+                .any(|c| call(&c.expr, Kept::Generated).is_some())
+            {
                 return Err(sp_error(
                     3758,
                     format!(
