@@ -1099,12 +1099,21 @@ gaps:
   UNSIGNED above the BIGINT range. A `LIMIT` in the subquery of `IN`, `ANY`
   or `ALL` is taken, where MySQL gives 1235. Not yet: `TABLE t` and `VALUES
   ROW(...)` as that subquery (1064).
-- **`_bin` columns read by a subquery** (since 1.13.39): a value of
-  a `utf8mb4_bin` column that a subquery returns, or reads from the outer
-  row, is compared as the column is: `'A' IN (SELECT b ...)` does not match
-  `'a'`. Not yet: a function of such a column (`UPPER(b) = 'a'`, `MAX(b)`)
-  is compared without regard to case, where MySQL keeps the column's
-  collation.
+- **The collation of an expression** (since the next release; of a
+  value a subquery returns or reads from the outer row since 1.13.39) is
+  decided as in MySQL, by coercibility: an explicit `COLLATE` outranks a
+  column, a column a literal, and of equals `utf8mb4_bin` wins. `UPPER(b) =
+  'a'`, `CONCAT(b, c)`, `IF(1, b, 'q')`, `CASE`, `COALESCE` and the like over a
+  `utf8mb4_bin` column `b` compare, sort, group and join exactly, and a
+  derived table's, a view's or a `CREATE TABLE ... AS SELECT`'s column keeps
+  the collation of its expression. `REPLACE`, `INSERT`, `LPAD`, `RPAD`, `TRIM`,
+  `SUBSTRING_INDEX` and `NULLIF` take that of their first argument, as in
+  MySQL. Differences: a user variable compares as a literal (coercibility 4,
+  in MySQL 2), without the collation of what it was set from; a `latin1_bin`
+  column is a `utf8mb4_bin` one; and two different explicit collations that
+  meet inside one function, in a `UNION` or in the columns of a derived table
+  are taken, where MySQL gives 1267. `GREATEST` of equal strings that are
+  written differently returns the first, MySQL the last.
 - **`GROUP BY` a subquery** (since 1.13.38), correlated or not, by
   its alias, its position or written out (`SELECT (SELECT MAX(n) FROM u
   WHERE u.t_id = t.id) m, COUNT(*) FROM t GROUP BY m`), with `HAVING`,

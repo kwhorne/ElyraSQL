@@ -14,7 +14,8 @@
 //! compiled form is evaluated by `eval_row` itself, so a compiled expression
 //! returns what the interpreter returns, error for error.
 
-use crate::predicate::{self, binary, cmp_collation, unary_value};
+use crate::collationfn::cmp_collation;
+use crate::predicate::{self, binary, unary_value};
 use elyra_core::{Collation, Result, Schema, Value};
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator};
 
@@ -408,13 +409,7 @@ fn compile_in_list(
         };
         items.push((value, integer));
     }
-    // The column's collation, or an explicit COLLATE on either side, as the
-    // interpreter picks it: the first item whose comparison is not `Ci`.
-    let collation = list
-        .iter()
-        .map(|item| cmp_collation(operand, item, schema))
-        .find(|c| *c != Collation::Ci)
-        .unwrap_or(Collation::Ci);
+    let collation = predicate::in_list_collation(operand, list, schema);
     CExpr::InList {
         operand: Box::new(CExpr::compile(operand, schema)),
         column: predicate::is_column_ref(operand),

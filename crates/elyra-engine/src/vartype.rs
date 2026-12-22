@@ -385,9 +385,9 @@ impl VarType {
             }
             // A document, and not the text of one.
             (Value::Json(_), Kind::Json) => Some(format!("CAST({} AS JSON)", quoted(value))),
-            (Value::Text(_), _) if self.collation == Collation::Bin => {
-                Some(format!("({} COLLATE utf8mb4_bin)", quoted(value)))
-            }
+            (Value::Text(_), _) if self.collation == Collation::Bin => Some(
+                crate::predicate::read_literal(value, self.collation, quoted(value)),
+            ),
             _ => None,
         }
     }

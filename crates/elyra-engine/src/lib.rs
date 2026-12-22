@@ -14031,6 +14031,8 @@ mod prepared_plan_tests;
 #[cfg(test)]
 mod conversion_warnings_tests;
 #[cfg(test)]
+mod expression_collation_tests;
+#[cfg(test)]
 mod group_by_subquery_tests;
 #[cfg(test)]
 mod insert_column_count_tests;

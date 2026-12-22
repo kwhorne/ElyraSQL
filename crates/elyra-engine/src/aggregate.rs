@@ -5,6 +5,7 @@
 //! [`GroupAggregator`] (the OLAP path in `exec`). The mergeable aggregation
 //! kernel itself lives in `elyra-olap`.
 
+use crate::collationfn;
 use elyra_core::{ColumnDef, ColumnType, Error, Result, Schema, Value};
 use elyra_olap::{AggFunc, AggSpec, GroupAggregator};
 use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem};
@@ -723,7 +724,7 @@ pub fn build_plan(
                 ty: agg_types[slot].clone(),
                 nullable: true,
                 // `MAX(doc->>'$.s')` keeps the `_bin` of its argument.
-                collation: crate::predicate::derived_collation(expr).unwrap_or(ci),
+                collation: ci,
                 qualifier: Vec::new(),
                 // `MAX(b)` over a `DATETIME(3)` is a `DATETIME(3)` too, and
                 // `MAX(v + INTERVAL 1 DAY)` over a VARCHAR an interval's text.
@@ -786,6 +787,7 @@ pub fn build_plan(
                     }
                 },
             });
+            describe_last(&mut out_cols, expr, schema);
             plan.push(OutCol::Agg(slot));
             continue;
         }
@@ -808,9 +810,7 @@ pub fn build_plan(
                     name: alias.unwrap_or_else(|| expr.to_string()),
                     ty: infer_computed_type(expr, schema),
                     nullable: true,
-                    collation: crate::predicate::explicit_collation(expr)
-                        .or_else(|| crate::predicate::derived_collation(expr))
-                        .unwrap_or(ci),
+                    collation: ci,
                     qualifier: Vec::new(),
                     // `YEAR(d)` here is an integer: grouped, MySQL sends it
                     // as one, not as a YEAR. `v + INTERVAL 1 DAY` over a
@@ -837,6 +837,7 @@ pub fn build_plan(
                 settle_hybrid(&mut out_cols, expr, &|e| {
                     ident_index(e, schema).map(|i| schema.columns[i].clone())
                 });
+                describe_last(&mut out_cols, expr, schema);
                 plan.push(OutCol::Computed(Box::new(expr.clone())));
             }
             continue;
@@ -857,9 +858,7 @@ pub fn build_plan(
             name: alias.unwrap_or_else(|| expr.to_string()),
             ty,
             nullable: true,
-            collation: crate::predicate::explicit_collation(expr)
-                .or_else(|| crate::predicate::derived_collation(expr))
-                .unwrap_or(ci),
+            collation: ci,
             qualifier: Vec::new(),
             // `MAX(v) + INTERVAL 1 DAY` over a VARCHAR is an interval's text.
             result_metadata: crate::predicate::with_interval_text(
@@ -876,6 +875,7 @@ pub fn build_plan(
             }
             _ => ident_index(e, schema).map(|i| schema.columns[i].clone()),
         });
+        describe_last(&mut out_cols, expr, schema);
         plan.push(OutCol::Computed(Box::new(rewritten)));
     }
 
@@ -893,17 +893,10 @@ pub fn build_plan(
         .iter()
         .map(|&c| match schema.columns.get(c) {
             Some(col) => col.collation,
-            // An appended computed group column has no stored collation: an
-            // explicit `COLLATE` gives it one, or the function computing it
-            // (`GROUP BY doc->>'$.s'` groups under `utf8mb4_bin`), else
-            // case-insensitive.
+            // An appended computed group column has that of its expression.
             None => arg_exprs
                 .get(c - schema.columns.len())
-                .and_then(|e| {
-                    crate::predicate::explicit_collation(e)
-                        .or_else(|| crate::predicate::derived_collation(e))
-                })
-                .unwrap_or(elyra_core::Collation::Ci),
+                .map_or(ci, |e| collationfn::of(e, schema)),
         })
         .collect();
     let out_tables = plan
@@ -1157,11 +1150,7 @@ fn register_agg(
     let mut order = Vec::new();
     let mut order_collations = Vec::new();
     for (e, asc) in agg_order(f) {
-        order_collations.push(
-            crate::predicate::explicit_collation(&e)
-                .or_else(|| ident_index(&e, schema).map(|ci| schema.columns[ci].collation))
-                .unwrap_or_default(),
-        );
+        order_collations.push(collationfn::of(&e, schema));
         let idx = match ident_index(&e, schema) {
             Some(i) => i,
             None => {
@@ -1172,13 +1161,7 @@ fn register_agg(
         };
         order.push((idx, asc));
     }
-    let collation = arg_expr
-        .and_then(|e| {
-            crate::predicate::explicit_collation(e)
-                .or_else(|| ident_index(e, schema).map(|ci| schema.columns[ci].collation))
-                .or_else(|| crate::predicate::derived_collation(e))
-        })
-        .unwrap_or_default();
+    let collation = arg_expr.map_or_else(Default::default, |e| collationfn::of(e, schema));
     // `JSON_OBJECTAGG(k, v)`: `v` is a second fed column.
     let value_col = match (func, &f.args) {
         (AggFunc::JsonObjectAgg, FunctionArguments::List(list)) => match list.args.get(1) {
@@ -1790,7 +1773,8 @@ fn second_arg_int(f: &sqlparser::ast::Function) -> Option<i64> {
 }
 
 /// The column the aggregate in `slot` is to an expression over it: of its
-/// type, with the digits `MIN` and `MAX` keep of a DATETIME or TIME column.
+/// type, with the digits `MIN` and `MAX` keep of a DATETIME or TIME column, and
+/// text with the collation of what it is made of.
 fn aggregate_column(
     slot: usize,
     aggs: &[AggSpec],
@@ -1801,6 +1785,19 @@ fn aggregate_column(
     let ty = agg_types.get(slot)?.clone();
     let mut column = ColumnDef::new(format!("__agg_{slot}"), ty, true);
     let spec = aggs.get(slot)?;
+    if let Some(arg) = spec.arg_col {
+        match schema.columns.get(arg) {
+            Some(c) => {
+                column.collation = c.collation;
+                column.result_metadata.coercibility = c.result_metadata.coercibility;
+            }
+            None => collationfn::describe(
+                &mut column,
+                arg_exprs.get(arg - schema.columns.len())?,
+                schema,
+            ),
+        }
+    }
     if matches!(spec.func, AggFunc::Min | AggFunc::Max) {
         let arg = spec.arg_col?;
         column.result_metadata.fractional_digits = match schema.columns.get(arg) {
@@ -1812,6 +1809,13 @@ fn aggregate_column(
         };
     }
     Some(column)
+}
+
+/// Give the last of `out_cols` the collation of `expr`, which it holds.
+fn describe_last(out_cols: &mut [ColumnDef], expr: &Expr, schema: &Schema) {
+    if let Some(column) = out_cols.last_mut() {
+        collationfn::describe(column, expr, schema);
+    }
 }
 
 /// Type the last of `out_cols`, computed by `expr`, by the type its branches

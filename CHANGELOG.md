@@ -33,6 +33,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
   the reads of `INSERT ... SELECT`, `UPDATE`, `DELETE`, `ALTER TABLE` and
   `CREATE INDEX`. The client was already told that the statement timed out;
   the work went on behind it.
+- **An expression over a `utf8mb4_bin` column is compared exactly**, as in
+  MySQL. A query that relied on `UPPER(b) = 'a'` or `CONCAT(b, '') = 'A'`
+  matching without regard to case returns fewer rows now, and `GROUP BY`,
+  `DISTINCT` and `COUNT(DISTINCT ...)` over such an expression more groups.
+  Write `COLLATE utf8mb4_0900_ai_ci` where that is wanted. CHECK constraints,
+  triggers and procedures follow the same rule from the first start;
+  a STORED generated column keeps its values until its row is written.
+- `CREATE TABLE ... AS SELECT` gives a column the collation of its source,
+  and `information_schema.COLUMNS` shows a view's: a copied `utf8mb4_bin`
+  column became `utf8mb4_0900_ai_ci`. A table made before keeps what it has.
+- Two different explicit collations are 1267 also inside a function:
+  `CONCAT(a COLLATE utf8mb4_bin, '') = b COLLATE utf8mb4_0900_ai_ci`.
+- `INSTR`, `LOCATE`, `POSITION` and `FIND_IN_SET` over case-insensitive
+  strings find a string in other case, as in MySQL; they looked for the exact
+  bytes.
 
 ### Added
 
@@ -62,6 +77,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
   column is note 1265.
 - **`ALTER TABLE ... ADD` of a generated column gives the rows there are its
   value.** They had NULL in it until they were next updated.
+- **An expression over a `utf8mb4_bin` column keeps its collation.** `UPPER(b)
+  = 'a'`, `CONCAT(b, c) = 'aa'`, `COALESCE(b, 'z')`, `IF`, `CASE`,
+  `SUBSTRING`, `TRIM`, `REPLACE` and the rest compared without regard to case,
+  and returned rows MySQL does not, without an error. So did `IN`, `LIKE`,
+  `BETWEEN`, joins, `ORDER BY`, `GROUP BY`, `DISTINCT`, `COUNT(DISTINCT ...)`,
+  `MIN`, `MAX`, `UNION` and windows over one, a computed column of a derived
+  table or view, `NEW` and `OLD` in triggers, and `UPDATE` and `DELETE`. One
+  rule, MySQL's coercibility, now decides them all, and it is the one
+  `COLLATION()` answers by.
+- A comparison of several operands (`IN`, `BETWEEN`, `CASE x WHEN`,
+  `GREATEST`, `LEAST`) is made under one collation, that of all of them.
+- `INSTR`, `LOCATE`, `POSITION`, `FIELD` and `FIND_IN_SET` compare under the
+  collation of their arguments: `INSTR('ABC', 'b')` is 2; it was 0.
+- `s = x'41'` and `s = _binary 'A'` over a column `s` compare under the
+  column's collation, and find `'a'` too when it is case-insensitive.
 - **A write that a Raft leader could not confirm says so** (`commit not
   confirmed`) however the leadership ended. When the leader lost contact with
   its quorum the client was told `lost quorum contact (lease expired)`, and in

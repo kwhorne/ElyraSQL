@@ -4,6 +4,7 @@
 //! Inserts are batched into one group-commit; scans stream.
 
 use crate::cexpr::CExpr;
+use crate::collationfn;
 use crate::diag::{self, Level};
 use crate::numtype::NumberType;
 use crate::session::Session;
@@ -3102,6 +3103,22 @@ async fn view_column_sources(
     };
     let ungrouped_aggregate = aggregate::projection_has_aggregate(&select.projection)
         && matches!(&select.group_by, sqlparser::ast::GroupByExpr::Expressions(e, _) if e.is_empty());
+    // The relations' columns as an expression over them compares them.
+    let schema = Schema::new(
+        relations
+            .iter()
+            .flat_map(|(known_as, columns)| {
+                columns.iter().flatten().map(move |c| ColumnDef {
+                    name: format!("{known_as}.{}", c.name),
+                    ty: crate::viewtype::storage_kind(c),
+                    nullable: c.nullable,
+                    collation: c.collation,
+                    qualifier: vec![known_as.clone()],
+                    result_metadata: Default::default(),
+                })
+            })
+            .collect(),
+    );
     let mut sources = Vec::new();
     for item in &select.projection {
         match item {
@@ -3125,6 +3142,9 @@ async fn view_column_sources(
             }
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                 let mut source = crate::viewtype::expr_column(expr, &column_of);
+                if let Some(source) = source.as_mut() {
+                    source.collation = collationfn::of(expr, &schema);
+                }
                 // Without GROUP BY, an aggregating view returns its one row over
                 // no rows too, with NULL in every column but a count.
                 if ungrouped_aggregate {
@@ -5330,7 +5350,10 @@ async fn create_table_as(
                 name: column_name(c).to_owned(),
                 ty: c.ty.clone(),
                 nullable: true,
-                collation: elyra_core::Collation::Ci,
+                collation: match c.ty {
+                    ColumnType::Text => c.collation,
+                    _ => elyra_core::Collation::default(),
+                },
                 qualifier: Vec::new(),
                 result_metadata: Default::default(),
             })
@@ -5338,11 +5361,21 @@ async fn create_table_as(
     } else {
         let mut v = Vec::with_capacity(ct.columns.len());
         for c in &ct.columns {
+            let options: Vec<ColumnOption> = c.options.iter().map(|o| o.option.clone()).collect();
+            let ty = map_type(&c.data_type)?;
             v.push(ColumnDef {
                 name: c.name.value.clone(),
-                ty: map_type(&c.data_type)?,
+                collation: column_collation(
+                    c.collation.as_ref().map(map_collation),
+                    &options,
+                    &ty,
+                    ct.collation
+                        .as_deref()
+                        .map(elyra_core::Collation::from_name)
+                        .unwrap_or_default(),
+                ),
+                ty,
                 nullable: true,
-                collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
                 result_metadata: Default::default(),
             });
@@ -9551,7 +9584,7 @@ fn bind_values(expr: &Expr, insert_row: &[Value], schema: &Schema) -> Expr {
                         .iter()
                         .position(|c| predicate::identifier_eq(&c.name, col))
                     {
-                        return Some(value_to_expr(&insert_row[i]));
+                        return Some(column_value_to_expr(&insert_row[i], &schema.columns[i]));
                     }
                 }
             }
@@ -10065,7 +10098,12 @@ pub(crate) fn substitute_newold(
         })?;
         let at = trigger_column(schema, &col, row_name)?;
         out.push_str(&body[copied..row.start]);
-        out.push_str(&typed_sql_literal(values.get(at).unwrap_or(&Value::Null)));
+        let value = values.get(at).unwrap_or(&Value::Null);
+        out.push_str(&predicate::read_literal(
+            value,
+            schema.columns[at].collation,
+            typed_sql_literal(value),
+        ));
         copied = name.end;
     }
     out.push_str(&body[copied..]);
@@ -11281,23 +11319,6 @@ async fn select_inner(
             let QueryResult::Rows(mut stream) = res else {
                 return Ok(res);
             };
-            // A select-list expression whose function gives its result a
-            // collation (`DISTINCT doc->>'$.s'` is `utf8mb4_bin`) de-duplicates
-            // under it; the projection paths leave computed columns at the
-            // default.
-            if s.projection.len() == stream.schema.columns.len() {
-                for (item, column) in s.projection.iter().zip(&mut stream.schema.columns) {
-                    if let sqlparser::ast::SelectItem::UnnamedExpr(e)
-                    | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } = item
-                    {
-                        if let Some(c) = predicate::explicit_collation(e)
-                            .or_else(|| predicate::derived_collation(e))
-                        {
-                            column.collation = c;
-                        }
-                    }
-                }
-            }
             // An interval's text de-duplicated is a VARCHAR(29), as MySQL's
             // temporary table makes it, no longer a STRING.
             stored_interval_texts(&mut stream.schema);
@@ -11655,6 +11676,7 @@ async fn select_inner(
                 qualifier: Vec::new(),
                 result_metadata: expression_metadata(&e, &|_| None),
             };
+            collationfn::describe(&mut column, &e, &empty);
             let mut values = [vec![v]];
             crate::hybrid::settle(&mut column, &e, &|_| None, &mut values, 0);
             cols.push(column);
@@ -12382,7 +12404,7 @@ async fn select_inner(
             let asc: Vec<bool> = resolved.iter().map(|(_, a)| *a).collect();
             let colls: Vec<elyra_core::Collation> = resolved
                 .iter()
-                .map(|(e, _)| expr_collation(e, &def.schema))
+                .map(|(e, _)| collationfn::of(e, &def.schema))
                 .collect();
             let text_keys =
                 predicate::interval_text_keys(resolved.iter().map(|(e, _)| e), &def.schema);
@@ -13098,7 +13120,7 @@ async fn build_join_chain(
             // with SQL's coercions, instead of hashing to keys that never meet.
             Some(on) => match hashable_equi_keys(on, &left_schema, &pschema) {
                 Some((lkey, rkey)) => {
-                    let coll = join_key_collation(&lkey, &left_schema, &rkey, &pschema);
+                    let coll = collationfn::join(&lkey, &left_schema, &rkey, &pschema);
                     (Some((lkey, rkey, coll)), None)
                 }
                 None => {
@@ -13112,7 +13134,7 @@ async fn build_join_chain(
                             let (lkey, rkey) =
                                 hashable_equi_keys(&parts[i], &left_schema, &pschema)
                                     .expect("position() just matched");
-                            let coll = join_key_collation(&lkey, &left_schema, &rkey, &pschema);
+                            let coll = collationfn::join(&lkey, &left_schema, &rkey, &pschema);
                             parts.remove(i);
                             let residual = parts.into_iter().reduce(|a, b| Expr::BinaryOp {
                                 left: Box::new(a),
@@ -13865,7 +13887,7 @@ async fn streaming_join_order(
     }
     let order_colls: Vec<elyra_core::Collation> = resolved
         .iter()
-        .map(|(e, _)| expr_collation(e, &schema))
+        .map(|(e, _)| collationfn::of(e, &schema))
         .collect();
     let asc: Vec<bool> = resolved.iter().map(|(_, a)| *a).collect();
 
@@ -14759,16 +14781,43 @@ fn bind_in_subqueries(expr: &Expr, bind: &dyn Fn(&Expr) -> Result<Expr>) -> Resu
     }
 }
 
-/// The result column for a projected expression evaluated per row: a column
-/// reference keeps its source column's type, nullability, collation and
+/// Of the forms an expression with subqueries takes, one for each row, one that
+/// tells how its values compare: a subquery's value has the collation of its
+/// column, which a NULL does not show.
+#[derive(Default)]
+struct Compared(Option<(Expr, elyra_core::Collation)>);
+
+impl Compared {
+    fn see(&mut self, resolved: Expr, schema: &Schema) {
+        use elyra_core::Collation;
+        if matches!(self.0, Some((_, Collation::Bin))) {
+            return;
+        }
+        let collation = collationfn::of(&resolved, schema);
+        if self.0.is_none() || collation == Collation::Bin {
+            self.0 = Some((resolved, collation));
+        }
+    }
+
+    /// That form of `expr`, itself where there were no rows.
+    fn form<'e>(&'e self, expr: &'e Expr) -> &'e Expr {
+        self.0.as_ref().map_or(expr, |(resolved, _)| resolved)
+    }
+}
+
+/// The result column for a projected expression evaluated per row over
+/// `schema`: a column reference keeps its source column's type, nullability, collation and
 /// metadata; any other expression is typed by its first non-NULL value, or,
-/// all NULL, by what it computes, and carries its own metadata.
+/// all NULL, by what it computes, carries its own metadata and compares as
+/// `compared` does.
 fn per_row_column<'v>(
     name: String,
     expr: &Expr,
+    compared: &Expr,
     source: Option<&ColumnDef>,
     mut values: impl Iterator<Item = &'v Value>,
     column_of: &dyn Fn(&Expr) -> Option<ColumnDef>,
+    schema: &Schema,
 ) -> ColumnDef {
     if let Some(source) = source {
         return ColumnDef {
@@ -14787,17 +14836,19 @@ fn per_row_column<'v>(
             .or_else(|| predicate::time_arith_type(expr, column_of))
             .unwrap_or(ColumnType::Text)
     };
-    ColumnDef {
+    let mut column = ColumnDef {
         name,
         ty,
         nullable: true,
-        collation: predicate::explicit_collation(expr).unwrap_or(elyra_core::Collation::Ci),
+        collation: elyra_core::Collation::Ci,
         qualifier: Vec::new(),
         result_metadata: elyra_core::ResultColumnMetadata {
             fractional_digits: predicate::fractional_digits_with(expr, column_of),
             ..expression_metadata(expr, column_of)
         },
-    }
+    };
+    collationfn::describe(&mut column, compared, schema);
+    column
 }
 
 /// Execute a join whose WHERE or SELECT list has a correlated subquery: build
@@ -14975,9 +15026,10 @@ async fn join_correlated_select(
     }
 
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(kept.len());
+    let mut compared: Vec<Compared> = projection.iter().map(|_| Compared::default()).collect();
     for row in &kept {
         let mut vals = Vec::with_capacity(projection.len());
-        for item in &projection {
+        for (item, compared) in projection.iter().zip(&mut compared) {
             match item {
                 Projection::Column(index) => vals.push(row[*index].clone()),
                 Projection::Expr(expr) => {
@@ -14985,6 +15037,7 @@ async fn join_correlated_select(
                     let resolved =
                         resolve_subqueries_with_outer(db, vindex, bound, &schema, row).await?;
                     vals.push(predicate::eval_row(&resolved, &schema, row)?);
+                    compared.see(resolved, &schema);
                 }
             }
         }
@@ -15000,9 +15053,11 @@ async fn join_correlated_select(
         outcols[index] = per_row_column(
             name,
             expr,
+            compared[index].form(expr),
             column_of(expr).as_ref(),
             out_rows.iter().map(|row| &row[index]),
             &column_of,
+            &schema,
         );
         if column_of(expr).is_none() {
             crate::hybrid::settle(&mut outcols[index], expr, &column_of, &mut out_rows, index);
@@ -15652,7 +15707,7 @@ fn as_range(
     };
     let coerce_col = |col: usize, constant: &Expr, v: &Value| {
         let c = &def.schema.columns[col];
-        if not_a_member_key(c, v) || predicate::other_order(constant, c.collation) {
+        if not_a_member_key(c, v) || predicate::other_order(constant, c) {
             return None;
         }
         coerce(v.clone(), &c.ty, &c.name).ok()
@@ -15717,7 +15772,7 @@ fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value
         return Ok(None);
     };
     let c = &def.schema.columns[col];
-    if predicate::other_order(low, c.collation) || predicate::other_order(high, c.collation) {
+    if predicate::other_order(low, c) || predicate::other_order(high, c) {
         return Ok(None);
     }
     match (plan_constant(low), plan_constant(high)) {
@@ -17515,7 +17570,7 @@ fn combine(
                 // The merge join compares keys under the default collation,
                 // so skip it for a `_bin` join key (fall through to the
                 // collation-aware hash join below).
-                let bin_key = join_key_collation(lkey, lschema, rkey, rschema).is_bin();
+                let bin_key = collationfn::join(lkey, lschema, rkey, rschema).is_bin();
                 if !bin_key
                     && kind == JoinKind::Inner
                     && lrows.len() >= MERGE_MIN
@@ -17692,7 +17747,7 @@ fn resolved_key_pairs_match(
     for (left, right) in keys {
         let left_value = predicate::eval_row(left, left_schema, left_row)?;
         let right_value = predicate::eval_row(right, right_schema, right_row)?;
-        let collation = join_key_collation(left, left_schema, right, right_schema);
+        let collation = collationfn::join(left, left_schema, right, right_schema);
         if !left_value
             .compare_sql(&right_value, collation)
             .is_some_and(std::cmp::Ordering::is_eq)
@@ -17747,7 +17802,7 @@ fn hash_join(
     let outer = !matches!(kind, JoinKind::Inner);
     let collations = keys
         .iter()
-        .map(|(left, right)| join_key_collation(left, lschema, right, rschema))
+        .map(|(left, right)| collationfn::join(left, lschema, right, rschema))
         .collect::<Vec<_>>();
     let left_keys = keys.iter().map(|(left, _)| left).collect::<Vec<_>>();
     let right_keys = keys.iter().map(|(_, right)| right).collect::<Vec<_>>();
@@ -17962,22 +18017,6 @@ fn key_bytes_coll(v: &Value, coll: elyra_core::Collation) -> Option<Vec<u8>> {
     }
 }
 
-/// The comparison collation for an equi-join on two key expressions: binary if
-/// either side is a `_bin` column (matching MySQL's coercibility rule), else the
-/// default case-insensitive collation.
-fn join_key_collation(
-    lkey: &Expr,
-    lschema: &Schema,
-    rkey: &Expr,
-    rschema: &Schema,
-) -> elyra_core::Collation {
-    if expr_collation(lkey, lschema).is_bin() || expr_collation(rkey, rschema).is_bin() {
-        elyra_core::Collation::Bin
-    } else {
-        elyra_core::Collation::Ci
-    }
-}
-
 /// If `on` is `A = B` with one operand referencing only the left relation and
 /// the other only the right, return `(left_key_expr, right_key_expr)`.
 fn equi_keys(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<(Expr, Expr)> {
@@ -18096,7 +18135,7 @@ fn cross_comparison(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<Cro
     };
     let left_col = expr_col_index(lexpr, lschema)?;
     let right_col = expr_col_index(rexpr, rschema)?;
-    let bin = expr_collation(lexpr, lschema).is_bin() || expr_collation(rexpr, rschema).is_bin();
+    let bin = collationfn::join(lexpr, lschema, rexpr, rschema).is_bin();
     Some(CrossComparison {
         left_col,
         right_col,
@@ -18201,7 +18240,7 @@ fn simple_conjunct(expr: &Expr, schema: &Schema) -> Option<SimpleConjunct> {
     };
     let li = expr_col_index(left, schema)?;
     let ri = expr_col_index(right, schema)?;
-    let bin = expr_collation(left, schema).is_bin() || expr_collation(right, schema).is_bin();
+    let bin = collationfn::cmp_collation(left, right, schema).is_bin();
     Some(SimpleConjunct {
         left: li,
         right: ri,
@@ -18435,7 +18474,7 @@ fn eq_col_literal(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
     let Ok(original) = plan_constant(lit_expr) else {
         return Ok(None);
     };
-    if not_a_member_key(col, &original) || predicate::other_order(lit_expr, col.collation) {
+    if not_a_member_key(col, &original) || predicate::other_order(lit_expr, col) {
         return Ok(None);
     }
     match coerce(original.clone(), &col.ty, &col.name) {
@@ -18519,7 +18558,7 @@ fn in_list_lookup(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
         let mut vals = Vec::with_capacity(list.len());
         let mut usable = true;
         for item in list.iter() {
-            match literal_value(item).filter(|_| !predicate::other_order(item, coldef.collation)) {
+            match literal_value(item).filter(|_| !predicate::other_order(item, coldef)) {
                 // A NULL never matches, and only affects the three-valued outcome
                 // of a non-match, which the residual filter re-applies -- so it can
                 // be skipped for lookup purposes.
@@ -22582,9 +22621,8 @@ fn project_exprs(
                     .or_else(|| crate::aggregate::is_predicate(e).then_some(ColumnType::Int))
                     .unwrap_or(ColumnType::Text),
                     true,
-                    // `x COLLATE utf8mb4_bin AS k` keeps its collation, so
-                    // `DISTINCT` and `ORDER BY k` compare it that way.
-                    predicate::explicit_collation(e).unwrap_or(elyra_core::Collation::Ci),
+                    // Described below.
+                    elyra_core::Collation::Ci,
                 ),
             },
         };
@@ -22623,6 +22661,9 @@ fn project_exprs(
         if let (None, Proj::Expr(e)) = (source_column, p) {
             let column_of = |arg: &Expr| direct_column(arg).map(|i| schema.columns[i].clone());
             if let Some(column) = cols.last_mut() {
+                // `DISTINCT` and `ORDER BY k` of the column, and a query over
+                // it, compare it as the expression compares.
+                collationfn::describe(column, e, schema);
                 crate::hybrid::settle(column, e, &column_of, &mut out_rows, ci);
             }
         }
@@ -27368,9 +27409,14 @@ async fn correlated_select(
     // Correlated SELECT-list subqueries: resolve the projection per row.
     use sqlparser::ast::SelectItem;
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(matched.len());
+    let mut compared: Vec<Compared> = select
+        .projection
+        .iter()
+        .map(|_| Compared::default())
+        .collect();
     for row in &matched {
         let mut vals = Vec::with_capacity(select.projection.len());
-        for item in &select.projection {
+        for (item, compared) in select.projection.iter().zip(&mut compared) {
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
                 // `*` / `table.*`: expand to all base columns of the (single) table.
@@ -27386,13 +27432,14 @@ async fn correlated_select(
             let resolved =
                 resolve_subqueries_with_outer(db, vindex, bound, &def.schema, row).await?;
             vals.push(predicate::eval_row(&resolved, &def.schema, row)?);
+            compared.see(resolved, &def.schema);
         }
         out_rows.push(vals);
     }
 
     // Output schema: names from the projection, types from the first row.
     let mut cols = Vec::new();
-    for item in &select.projection {
+    for (item, compared) in select.projection.iter().zip(&compared) {
         match item {
             // Wildcards expand to the base table's columns, in order.
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
@@ -27436,9 +27483,11 @@ async fn correlated_select(
                 let mut column = per_row_column(
                     name,
                     expr,
+                    compared.form(expr),
                     source.as_ref(),
                     out_rows.iter().filter_map(|r| r.get(ci)),
                     &column_of,
+                    &def.schema,
                 );
                 if source.is_none() {
                     crate::hybrid::settle(&mut column, expr, &column_of, &mut out_rows, ci);
@@ -27938,6 +27987,7 @@ async fn sort_rows_with_subqueries(
     let mut check = db.cancel_check();
     let mut keyed = Vec::with_capacity(rows.len());
     let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
+    let mut compared: Vec<Compared> = order.iter().map(|_| Compared::default()).collect();
     for (position, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
@@ -27946,10 +27996,15 @@ async fn sort_rows_with_subqueries(
             let resolved = resolve_subqueries_with_outer(db, vindex, bound, schema, row).await?;
             let v = predicate::eval_row(&resolved, schema, row)?;
             keys.push(predicate::text_key(text_keys.as_deref(), at, v));
+            compared[at].see(resolved, schema);
         }
         keyed.push((keys, position));
     }
-    let collations = order_key_collations(order, schema);
+    let collations: Vec<_> = order
+        .iter()
+        .zip(&compared)
+        .map(|((expr, _), compared)| collationfn::of(compared.form(expr), schema))
+        .collect();
     sort_keyed_coll(&mut keyed, order, &collations);
     reorder(rows, &keyed);
     Ok(())
@@ -28752,7 +28807,7 @@ async fn materialize_query_result(result: QueryResult) -> Result<(Schema, Vec<Ve
 /// The value `v` of `column` as an expression that compares as the column
 /// does.
 fn column_value_to_expr(v: &Value, column: &ColumnDef) -> Expr {
-    predicate::read_from(value_to_expr(v), column.collation)
+    predicate::read_from(value_to_expr(v), column)
 }
 
 fn value_to_expr(v: &Value) -> Expr {
@@ -28847,9 +28902,9 @@ fn resolve_subqueries<'a>(
                     // the column's.
                     let values = || rows.iter().filter_map(|r| r.first());
                     let mut list: Vec<Expr> = values().map(value_to_expr).collect();
-                    let text = values().position(|v| matches!(v, Value::Text(_)));
+                    let text = values().position(|v| matches!(v, Value::Text(_) | Value::Bytes(_)));
                     if let (Some(at), Some(column)) = (text, schema.columns.first()) {
-                        list[at] = predicate::read_from(list[at].clone(), column.collation);
+                        list[at] = predicate::read_from(list[at].clone(), column);
                     }
                     list
                 };
@@ -30888,7 +30943,7 @@ fn is_col_eq_literal(e: &Expr, schema: &Schema, out: &mut Vec<usize>) -> bool {
             .iter()
             .position(|c| predicate::identifier_eq(&c.name, &name))
     };
-    let lit = |x: &Expr| matches!(x, Expr::Value(_));
+    let lit = |x: &Expr| matches!(predicate::read_value(x).unwrap_or(x), Expr::Value(_));
     if let (Some(ci), true) = (ident(left), lit(right)) {
         out.push(ci);
         return true;
@@ -31389,34 +31444,12 @@ fn apply_offset_limit(rows: &mut Vec<Vec<Value>>, offset: usize, limit: Option<u
 }
 
 /// Sort full table rows by ORDER BY expressions evaluated against the row.
-/// Resolve the text collation to use for each ORDER BY key: if the key is a
-/// direct reference to a `_bin` column, sort case-sensitively; otherwise the
-/// default case-insensitive collation.
+/// The collation each ORDER BY key sorts under.
 fn order_key_collations(order: &[(Expr, bool)], schema: &Schema) -> Vec<elyra_core::Collation> {
     order
         .iter()
-        .map(|(e, _)| expr_collation(e, schema))
+        .map(|(e, _)| collationfn::of(e, schema))
         .collect()
-}
-
-/// The collation of a direct column-reference expression, else the default.
-fn expr_collation(e: &Expr, schema: &Schema) -> elyra_core::Collation {
-    if let Some(explicit) = predicate::explicit_collation(e) {
-        return explicit;
-    }
-    let index = match e {
-        Expr::Identifier(id) => predicate::resolve_index(&id.value, schema).ok(),
-        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
-        Expr::Nested(inner) => return expr_collation(inner, schema),
-        Expr::Collate { .. } => {
-            return predicate::explicit_collation(e).unwrap_or(elyra_core::Collation::Ci)
-        }
-        _ => None,
-    };
-    index
-        .map(|index| schema.columns[index].collation)
-        .or_else(|| predicate::derived_collation(e))
-        .unwrap_or(elyra_core::Collation::Ci)
 }
 
 fn sort_full_rows(
@@ -31532,7 +31565,7 @@ fn order_output_rows(
         .iter()
         .map(|key| match key {
             Key::Column(c) => schema.columns[*c].collation,
-            Key::Expr(e) => predicate::cmp_collation(e, e, schema),
+            Key::Expr(e) => collationfn::of(e, schema),
         })
         .collect();
     // Whether each key sorts by an interval's text, decided once.
