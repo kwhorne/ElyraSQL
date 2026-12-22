@@ -54,7 +54,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.38`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.39`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -104,7 +104,7 @@ Since 1.13.38, measured against MySQL 8.4.3:
 
 ## Types of local variables and parameters
 
-Since the next release, measured against MySQL 8.4.3: a local variable or
+Since 1.13.39, measured against MySQL 8.4.3: a local variable or
 parameter of a procedure or trigger has its declared type, and what is
 assigned to it is converted as MySQL converts it. Before, only dates and times
 were converted, and a `CHAR(3)` kept any text.
@@ -153,7 +153,7 @@ Not as in MySQL:
 
 ## Triggers
 
-Since the next release, measured against MySQL 8.4.3:
+Since 1.13.39, measured against MySQL 8.4.3:
 
 - **BEFORE triggers run SQL**: queries and subqueries (`SET NEW.seq = (SELECT
   MAX(seq) + 1 FROM t)`), `SELECT ... INTO`, cursors, DML, and `CALL`, also
@@ -184,7 +184,7 @@ Since the next release, measured against MySQL 8.4.3:
 
 ## Stored functions
 
-Since the next release, measured against MySQL 8.4.3. `CREATE FUNCTION` was
+Since 1.13.39, measured against MySQL 8.4.3. `CREATE FUNCTION` was
 refused (1235).
 
 - **`CREATE FUNCTION [IF NOT EXISTS]`, `DROP FUNCTION [IF EXISTS]`, `SHOW
@@ -764,8 +764,8 @@ gaps:
   (since the next version), but, as in MySQL, one that is no valid date or
   time is the string itself, not an error; `{fn f()}` and any other
   `{name expr}` is `expr`. Not yet: `{oj …}` around a join.
-- **`COLLATION()`, `CHARSET()` and `COERCIBILITY()`** (since the next
-  version) answer from the argument's type, as in MySQL, for columns,
+- **`COLLATION()`, `CHARSET()` and `COERCIBILITY()`** (since
+  1.13.35) answer from the argument's type, as in MySQL, for columns,
   literals, operators and functions. Differences: a column's collation is
   the one ElyraSQL compares by, so a `latin1` or `utf8mb4_general_ci` column
   answers `utf8mb4_0900_ai_ci`; `@v` and `@@v` answer as the literal of
@@ -985,9 +985,9 @@ gaps:
   the equality of their columns to the planner: it uses an index or the
   primary key. An ordering, and a comparison with a subquery's row, reads no
   index, as in MySQL. `(SELECT a, b ...) IN (...)`, over a subquery or a
-  list, is taken since the next release. `> ANY`, `= ALL` and the other
+  list, is taken since 1.13.39. `> ANY`, `= ALL` and the other
   quantified comparisons of a row are 1241, as in MySQL.
-- **`ANY`, `SOME` and `ALL`** (since the next release; only `= ANY` and `<>
+- **`ANY`, `SOME` and `ALL`** (since 1.13.39; only `= ANY` and `<>
   ALL` were taken): `x > ANY (SELECT ...)`, `x >= ALL (SELECT ...)` and every
   other comparison, correlated or not, wherever an expression may stand. Of
   no values `ANY` is 0 and `ALL` 1, also for a NULL `x`; otherwise a NULL
@@ -999,7 +999,7 @@ gaps:
   UNSIGNED above the BIGINT range. A `LIMIT` in the subquery of `IN`, `ANY`
   or `ALL` is taken, where MySQL gives 1235. Not yet: `TABLE t` and `VALUES
   ROW(...)` as that subquery (1064).
-- **`_bin` columns read by a subquery** (since the next release): a value of
+- **`_bin` columns read by a subquery** (since 1.13.39): a value of
   a `utf8mb4_bin` column that a subquery returns, or reads from the outer
   row, is compared as the column is: `'A' IN (SELECT b ...)` does not match
   `'a'`. Not yet: a function of such a column (`UPPER(b) = 'a'`, `MAX(b)`)
@@ -1110,8 +1110,8 @@ gaps:
   `Undeclared variable: n`. `EXECUTE` refuses a `LIMIT ?` value that is a
   string, a decimal or a float (1210) or negative (1690); NULL is 0. In a
   routine a NULL variable is 0 and a negative one is read as unsigned
-  (`LIMIT n` with `n = -1` is every row), as in MySQL. Since the
-  next release, a variable or parameter of a type that is no integer is 1064
+  (`LIMIT n` with `n = -1` is every row), as in MySQL. Since
+  1.13.39, a variable or parameter of a type that is no integer is 1064
   at `CREATE` (`The variable "n" has a non-integer based type near ...`); a
   routine an earlier version stored with one still runs. A `LIMIT ?` value of the binary
   protocol's `COM_STMT_EXECUTE` is taken as MySQL takes it there: a
@@ -1240,8 +1240,8 @@ gaps:
   COLUMNS` and `information_schema`, but `LONGTEXT` in `SHOW CREATE TABLE`,
   so a dump (mysqldump too) restores its long rows. `ALTER TABLE ... MODIFY
   c TEXT` gives it the limit. A table without stored declarations (from
-  before ElyraSQL stored them, or from `CREATE TABLE ... SELECT` before this
-  release) has no length limit on any column, and `MODIFY c TEXT` there
+  before ElyraSQL stored them, or from `CREATE TABLE ... SELECT` before
+  1.13.35) has no length limit on any column, and `MODIFY c TEXT` there
   leaves its rows as they are. Not yet: `TEXT(n)`
   past 4294967295 is 1064, where MySQL gives 1439; `TEXT(n) CHARACTER SET
   binary` is a TEXT type, where MySQL makes it a BLOB type.

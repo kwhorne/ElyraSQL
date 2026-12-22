@@ -6,6 +6,14 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.39] - 2026-12-22
+
+Stored functions, SQL statements and subqueries in BEFORE triggers, and
+comparisons with `ANY`, `SOME` and `ALL` of a subquery. Local variables and
+parameters of stored programs take their declared type. Two silent wrong
+results are fixed: `NULL NOT IN` an empty set lost rows, and a `utf8mb4_bin`
+value from a subquery was compared without regard to case.
+
 ### Upgrading
 
 - **A trigger that writes a table in use by the statement that fired it is

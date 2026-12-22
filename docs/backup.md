@@ -217,5 +217,5 @@ they are, arrive byte for byte. With `--databases`, the dump's `CREATE DATABASE
 IF NOT EXISTS ... DEFAULT CHARACTER SET ...` is accepted and changes nothing,
 as in MySQL for a database that exists.
 
-Stored functions are restored since the next release. Earlier versions stop
+Stored functions are restored since 1.13.39. Earlier versions stop
 at the first `CREATE FUNCTION` of a dump made with `--routines`.
