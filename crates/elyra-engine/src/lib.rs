@@ -19,6 +19,8 @@ mod account_statement_tests;
 mod aggregate;
 mod aggspill;
 mod aiembed;
+#[cfg(test)]
+mod before_trigger_sql_tests;
 mod catalog;
 mod cexpr;
 mod colcache;
@@ -111,6 +113,9 @@ mod signal;
 mod sort;
 pub mod sqllex;
 pub mod sqlprepare;
+#[cfg(test)]
+mod stored_function_tests;
+mod storedfn;
 mod stream;
 mod sysvars;
 mod tableopts;
@@ -557,6 +562,7 @@ impl Engine {
         Session::new(self.db.clone(), self.locks.clone())
             .with_globals(self.globals.clone())
             .with_startup_accounts(self.startup_accounts.clone())
+            .with_engine(self.clone())
     }
 
     /// Drop every temporary table left in the database by a run that ended
@@ -1229,35 +1235,49 @@ impl Engine {
         Ok(out)
     }
 
+    /// The value of the expression `expr`, outside a query: with the user
+    /// variables of the session, and with the stored functions it calls.
+    async fn scalar(
+        &self,
+        expr: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Value> {
+        let expr = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
+        if !storedfn::text_calls(&expr) {
+            return exec::eval_scalar_as(sess, &expr);
+        }
+        let query = format!("SELECT {expr}");
+        let row = Box::pin(self.select_into_row(&query, 1, privilege, user, sess)).await?;
+        Ok(row.1.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
+    }
+
     /// Run any trigger bodies queued by the last DML (with definer/admin rights),
     /// depth-guarded against runaway recursion.
     ///
     /// What a trigger's statements raise is not the statement's that fired
     /// it: as in MySQL, once they succeed the diagnostics area is as it was.
-    async fn fire_triggers(&self, sess: &Session) -> Result<()> {
+    pub(crate) async fn fire_triggers(&self, sess: &Session) -> Result<()> {
         let pending = sess.take_triggers();
         if pending.is_empty() {
             return Ok(());
         }
         sess.enter_call()?;
         let _definer = sess.as_definer();
-        let area = sess.diagnostics().snapshot();
-        let row_count = sess.row_count();
+        let around = trigger::Around::new(sess);
         let mut result = Ok(());
         for queued in pending {
             // Under the trigger's own sql_mode; the statement's comes back after.
             let _sql_mode = sess.switch_sql_mode(queued.sql_mode());
-            result = Box::pin(queued.run(self, sess)).await;
+            let _strict = diag::strict_write(diag::in_strict_write() && sess.strict_sql_mode());
+            result = trigger::WithStack(Box::pin(queued.run(self, sess))).await;
             if result.is_err() {
                 break;
             }
         }
         sess.leave_call();
-        if result.is_ok() {
-            sess.diagnostics().restore(area);
-            sess.set_row_count(row_count);
-        }
-        result
+        around.end(result)
     }
 
     pub async fn execute(
@@ -1481,6 +1501,9 @@ impl Engine {
             }
             return Ok(vec![show_diagnostics(sess.diagnostics(), statement)]);
         }
+        if !storedfn::is_current(sess) {
+            Box::pin(storedfn::refresh(self, sess, sess.diagnostics())).await;
+        }
         if diag::in_scope() {
             return body.await;
         }
@@ -1604,6 +1627,12 @@ impl Engine {
         // transaction first, as in MySQL -- even when the statement then fails.
         // They used to run inside it, so a ROLLBACK undid the transaction's
         // earlier writes too, and a second BEGIN discarded them.
+        // A trigger's statements may not: the statement that fired it is one
+        // unit with them. (What its own body says was refused when it was
+        // created; a procedure it calls may say it too.)
+        if sess.in_trigger() && sess.implicit_commit_allowed() {
+            routine_check::restricted_in_trigger(trimmed)?;
+        }
         if sess.in_txn() && sess.implicit_commit_allowed() && text_commits_implicitly(&head) {
             sess.commit().await?;
         }
@@ -1731,8 +1760,7 @@ impl Engine {
                 if let Some(eq) = rest.find('=') {
                     let name = rest[..eq].trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
-                    let subst = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
-                    let v = exec::eval_scalar_as(sess, &subst)?;
+                    let v = self.scalar(expr, privilege, user, sess).await?;
                     sess.set_user_var(&name, v);
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
@@ -2417,31 +2445,38 @@ impl Engine {
             .await?;
             return Ok(vec![QueryResult::empty_ok()]);
         }
-        // Stored functions are not supported, so none exists: `DROP FUNCTION IF
-        // EXISTS`, which mysqldump writes before every function, has nothing to
-        // do, and the plain form fails as MySQL's does for a missing one.
         if head.starts_with("drop function") {
             require_privilege(
                 self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::DropProcedure,
+                PrivilegedAction::DropFunction,
             )?;
+            storedfn::check_drop(trimmed)?;
             let function = mysql_named_object(trimmed, "function")?;
-            let missing = match routine_ident(sess, &function, "FUNCTION") {
-                Ok(name) => {
-                    Error::RoutineMissing("FUNCTION", format!("{}.{name}", sess.database()))
-                }
-                Err(e) => e,
+            let found = match routine_ident(sess, &function, "FUNCTION") {
+                Ok(name) => match sess.get(catalog::func_key(&name)).await? {
+                    Some(_) => Ok(name),
+                    None => Err(Error::RoutineMissing(
+                        "FUNCTION",
+                        format!("{}.{name}", sess.database()),
+                    )),
+                },
+                Err(e) => Err(e),
             };
-            if matches!(missing, Error::RoutineMissing(..)) && drop_if_exists(trimmed) {
-                diag::note(1305, || missing.to_string());
-                return Ok(vec![QueryResult::empty_ok()]);
+            match found {
+                Ok(name) => {
+                    sess.commit_write(vec![], vec![catalog::func_key(&name)])
+                        .await?
+                }
+                Err(e @ Error::RoutineMissing(..)) if drop_if_exists(trimmed) => {
+                    diag::note(1305, || e.to_string())
+                }
+                Err(e) => return Err(e),
             }
-            return Err(missing);
+            return Ok(vec![QueryResult::empty_ok()]);
         }
         // `ALTER PROCEDURE|FUNCTION name characteristic ...`: a missing
-        // routine is MySQL's 1305 (no stored function exists). Changing an
-        // existing procedure's characteristics is not supported; it was a
-        // syntax error either way.
+        // routine is MySQL's 1305. Changing an existing one's
+        // characteristics is not supported.
         if head.starts_with("alter procedure") || head.starts_with("alter function") {
             require_privilege(
                 self.statement_privilege(privilege, user, sess).await?,
@@ -2454,20 +2489,46 @@ impl Engine {
             };
             let object = mysql_named_object(trimmed, keyword)?;
             let name = routine_ident(sess, &object, kind)?;
-            if kind == "FUNCTION" || sess.get(catalog::proc_key(&name)).await?.is_none() {
+            let key = match kind {
+                "FUNCTION" => catalog::func_key(&name),
+                _ => catalog::proc_key(&name),
+            };
+            if sess.get(key).await?.is_none() {
                 return Err(Error::RoutineMissing(
                     kind,
                     format!("{}.{name}", sess.database()),
                 ));
             }
-            return Err(Error::Unsupported("ALTER PROCEDURE".into()));
+            return Err(Error::Unsupported(format!("ALTER {kind}")));
         }
-        // Stored functions are not supported: `CREATE FUNCTION` is MySQL's
-        // not-supported error (1235), not the syntax error (1064) it was.
-        if head.starts_with("create function") || head.starts_with("create aggregate function") {
-            return Err(Error::Unsupported(
-                "CREATE FUNCTION (stored functions)".into(),
-            ));
+        if head.starts_with("create function") {
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::CreateFunction,
+            )?;
+            Box::pin(storedfn::create(self, sess, trimmed)).await?;
+            return Ok(vec![QueryResult::empty_ok()]);
+        }
+        if head.starts_with("create aggregate ") {
+            return Err(Error::Unsupported("CREATE AGGREGATE FUNCTION".into()));
+        }
+        // `DO expression, ...`: a SELECT whose row nobody reads.
+        if sqllex::keyword_at(trimmed, 0, "do") {
+            let expressions = trimmed[2..].trim().trim_end_matches(';');
+            if sqllex::find_top_level(expressions, |s, c| {
+                ["from", "into"]
+                    .iter()
+                    .any(|kw| sqllex::keyword_at(s, c.index, kw))
+            })
+            .is_some()
+            {
+                return Err(Error::Parse(format!("near '{expressions}'")));
+            }
+            let query = format!("SELECT {expressions}");
+            sess.set_row_count(-1);
+            Box::pin(self.materialize_rows(&query, privilege, user, sess)).await?;
+            sess.set_row_count(0);
+            return Ok(vec![QueryResult::empty_ok()]);
         }
         // SIGNAL, RESIGNAL and GET DIAGNOSTICS outside a stored program.
         if signal::is_statement(trimmed) {
@@ -2498,7 +2559,6 @@ impl Engine {
                 Some(ty) => ty.store(parameter, value, source, strict),
                 None => Ok(value),
             };
-            let uvars = sess.user_vars_snapshot();
             let parens = (call.find('('), call.rfind(')'));
             if !matches!(parens, (Some(_), Some(_))) {
                 check_call_arguments(sess, &name, &def, &[])?;
@@ -2521,8 +2581,7 @@ impl Engine {
                     let a = a.trim();
                     match mode {
                         proc::ParamMode::In => {
-                            let value =
-                                exec::eval_scalar_as(sess, &exec::substitute_uvars(a, &uvars))?;
+                            let value = self.scalar(a, privilege, user, sess).await?;
                             let source = vartype::Source::of_literal(a);
                             env.insert(pname.clone(), argument(pname, value, &source)?);
                         }
@@ -2562,6 +2621,7 @@ impl Engine {
                 env,
                 ctx,
                 row: None,
+                returns: None,
             };
             let r = {
                 let _definer = sess.as_definer();
@@ -3381,12 +3441,17 @@ impl Engine {
             // `execute_stmt` -- about half of the 18 KB the attempt's future
             // allocated and copied for every statement.
             let mut stmt = Box::new(stmt);
+            storedfn::name_calls(&mut *stmt);
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
             // One instant per statement, so every NOW()-family read agrees,
             // and a TIME read as a date is on CURDATE()'s date.
-            let now = predicate::wall_micros();
+            // A trigger's statements have the instant of the one that fired it.
+            let now = match diag::statement_clock() {
+                Some((started, _)) if sess.in_trigger() => started,
+                _ => predicate::wall_micros(),
+            };
             sess.diagnostics()
                 .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
             rewrite_session_functions(&mut stmt, sess, &database, now);
@@ -3451,6 +3516,28 @@ impl Engine {
             // So does one that fires triggers: a trigger that fails undoes
             // the statement, and what the triggers before it wrote.
             let fires = trigger::fired_by(sess, &stmt).await?;
+            // What a trigger runs may not write a table that a statement
+            // around it uses.
+            if sess.in_trigger() {
+                for table in write_targets(&stmt) {
+                    if sess.table_in_use(&sess.temp_table(&table).unwrap_or(table.clone())) {
+                        return Err(table_used_outside(&table));
+                    }
+                }
+            }
+            //
+            // And so does one that calls a stored function, which is not to
+            // write a table the statement uses either.
+            let calls = Box::pin(storedfn::called(sess, &stmt)).await?;
+            if calls {
+                storedfn::refuse_in_definition(&stmt)?;
+            }
+            let _running = calls.then(|| storedfn::run(sess, &stmt, privilege, user));
+            let fires = fires || calls;
+            let used_tables = match fires {
+                true => Some(Box::pin(used_tables(sess, &stmt)).await?),
+                false => None,
+            };
             let statement_transaction = !sess.in_txn() && (fires || reads_then_writes_rows(&stmt));
             let undo = if fires && sess.in_txn() {
                 Some(sess.transaction_checkpoint()?)
@@ -3476,6 +3563,7 @@ impl Engine {
                     dml_limit,
                     statement_transaction,
                     columns_checked,
+                    used_tables.as_deref(),
                 ))
                 .await;
                 match outcome {
@@ -3566,6 +3654,7 @@ impl Engine {
         dml_limit: Option<usize>,
         statement_transaction: bool,
         columns_checked: Option<&ColumnsChecked>,
+        used_tables: Option<&[String]>,
     ) -> Result<QueryResult> {
         if statement_transaction {
             sess.begin_statement()?;
@@ -3639,10 +3728,22 @@ impl Engine {
                     _guards.push(lockmgr::transient(&self.locks, &t, mode).await?);
                 }
             }
+            // Once its own locks are taken: what its triggers run need not
+            // wait for them.
+            let _used = used_tables.map(|tables| sess.use_tables(tables.to_vec()));
             // The constants this statement reads once are its own.
             let _once = diag::once_scope();
-            self.execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
-                .await
+            let result = self
+                .execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
+                .await?;
+            // The rows of a query that calls a stored function are read while
+            // it can be called, and in the statement's transaction.
+            match result {
+                QueryResult::Rows(rows) if used_tables.is_some() => {
+                    rows.read_all().await.map(QueryResult::Rows)
+                }
+                result => Ok(result),
+            }
         }
         .await;
 
@@ -3973,8 +4074,7 @@ impl Engine {
                     },
                     ShowCreateObject::Trigger => exec::show_create_trigger(sess, &name).await,
                     ShowCreateObject::Procedure => exec::show_create_procedure(sess, &name).await,
-                    // Stored functions are not supported, so none exists.
-                    ShowCreateObject::Function => Err(Error::RoutineMissing("FUNCTION", name)),
+                    ShowCreateObject::Function => exec::show_create_function(&name),
                     ShowCreateObject::Event => {
                         Err(Error::Unsupported("events are not supported".into()))
                     }
@@ -4000,7 +4100,7 @@ impl Engine {
             Statement::SetVariable {
                 variables, value, ..
             } => {
-                self.apply_session_variables(sess, variables, value).await?;
+                Box::pin(self.apply_session_variables(sess, variables, value)).await?;
                 Ok(QueryResult::empty_ok())
             }
             // ElyraSQL always uses utf8mb4, so changing its connection encoding
@@ -4134,6 +4234,10 @@ impl Engine {
                 // The global value, as in MySQL.
                 None if is_default_keyword(&expr) && name == "max_sp_recursion_depth" => {
                     Value::Int(sess.globals().max_sp_recursion_depth() as i64)
+                }
+                None if storedfn::text_calls(&expr.to_string()) => {
+                    let query = exec::parse_query(&format!("SELECT {expr}"))?;
+                    self.set_value_from_query(sess, &query).await?
                 }
                 None => set_expression_value(&expr)?,
             };
@@ -6003,8 +6107,32 @@ async fn transient_locks(
     );
     Ok(strongest_locks(locks)
         .into_iter()
-        .filter(|(t, _)| sess.held_lock(t).is_none())
+        .filter(|(t, _)| sess.held_lock(t).is_none() && !sess.table_in_use(t))
         .collect())
+}
+
+/// The tables `stmt` uses, those its views read included.
+async fn used_tables(sess: &Session, stmt: &Statement) -> Result<Vec<String>> {
+    let access = lock_access(sess, stmt).await?;
+    let mut tables = base_tables(sess, &access.reads).await?;
+    tables.extend(access.writes);
+    tables.extend(access.reads);
+    for table in &mut tables {
+        if let Some(stored) = sess.temp_table(table) {
+            *table = stored;
+        }
+    }
+    Ok(tables)
+}
+
+/// MySQL's error for a trigger that writes a table in use around it.
+fn table_used_outside(table: &str) -> Error {
+    Error::Raised(
+        1442,
+        format!(
+            "Can't update table '{table}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger."
+        ),
+    )
 }
 
 /// One lock per table, the strongest asked for, in name order.
@@ -6728,6 +6856,8 @@ enum PrivilegedAction {
     PurgeBinaryLogs,
     CreateProcedure,
     DropProcedure,
+    CreateFunction,
+    DropFunction,
     Statement(Privilege),
 }
 
@@ -6745,7 +6875,9 @@ impl PrivilegedAction {
             | Self::DropTrigger
             | Self::PurgeBinaryLogs
             | Self::CreateProcedure
-            | Self::DropProcedure => Privilege::Admin,
+            | Self::DropProcedure
+            | Self::CreateFunction
+            | Self::DropFunction => Privilege::Admin,
         }
     }
 
@@ -6763,6 +6895,8 @@ impl PrivilegedAction {
             Self::PurgeBinaryLogs => "PURGE BINARY LOGS",
             Self::CreateProcedure => "CREATE PROCEDURE",
             Self::DropProcedure => "DROP PROCEDURE",
+            Self::CreateFunction => "CREATE FUNCTION",
+            Self::DropFunction => "DROP FUNCTION",
             Self::Statement(_) => "statement",
         }
     }
@@ -11865,6 +11999,22 @@ mod schema_cache_tests {
         fails("INSERT INTO fw VALUES (2, 'abcdef')").await;
         ok("ALTER TABLE fw MODIFY s VARCHAR(10)").await;
         ok("INSERT INTO fw VALUES (2, 'abcdef')").await;
+    }
+
+    /// A stored function that arrives below the session is called.
+    #[tokio::test]
+    async fn a_function_written_below_the_session_is_called() {
+        let primary = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let p = primary.session();
+        let create = "CREATE FUNCTION inc(a INT) RETURNS INT RETURN a + 1";
+        setup(&primary, &p, &[create]).await;
+        let follower = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let f = follower.session();
+        let call = "SELECT inc(1)";
+        let missing = follower.execute(call, Privilege::Admin, &f).await;
+        assert_eq!(missing.err().map(|e| e.mysql_code()), Some(1305));
+        replicate(&p, &f, crate::catalog::FUNCTION_PREFIX).await;
+        setup(&follower, &f, &[call]).await;
     }
 
     /// A trigger that arrives below the session fires: a cluster follower that

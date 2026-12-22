@@ -326,7 +326,8 @@ impl VarType {
         if let (true, Some(number)) = (target.is_numeric(), self.number(&value)) {
             return (number, Source::Computed);
         }
-        let source = match self.is_varchar() {
+        // Text of another collation is converted, as a computed one is.
+        let source = match self.is_varchar() && self.collation == target.collation {
             true => Source::Varchar,
             false => Source::Computed,
         };
@@ -358,7 +359,8 @@ impl VarType {
             && about
                 .character_max_length
                 .is_some_and(|length| u64::from(length) <= MAX_VARCHAR)
-            && about.members.is_none();
+            && about.members.is_none()
+            && column.collation == self.collation;
         let source = match varchar {
             true => Source::Varchar,
             false => Source::Computed,

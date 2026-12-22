@@ -132,14 +132,14 @@ async fn create_drop_and_call_errors_have_mysqls_codes() {
     }
 }
 
-/// What ElyraSQL does not run is MySQL's not-supported error, 1235: this was
-/// a syntax error (1064).
+/// A loadable function is MySQL's plugin interface: refused.
 #[tokio::test]
-async fn stored_functions_are_1235() {
+async fn loadable_functions_are_refused() {
     let (e, s) = engine().await;
-    let sql = "CREATE FUNCTION f1() RETURNS INT DETERMINISTIC RETURN 1";
-    let err = run(&e, &s, sql).await.unwrap_err();
-    assert_eq!(err.mysql_code(), 1235, "{err}");
+    let sql = "CREATE FUNCTION f1 RETURNS INTEGER SONAME 'f1.so'";
+    assert!(run(&e, &s, sql).await.is_err());
+    let sql = "CREATE AGGREGATE FUNCTION f1 RETURNS INTEGER SONAME 'f1.so'";
+    assert_eq!(run(&e, &s, sql).await.unwrap_err().mysql_code(), 1235);
 }
 
 /// MySQL checks what a body declares and names when the procedure is

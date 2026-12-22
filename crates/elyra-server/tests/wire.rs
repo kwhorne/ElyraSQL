@@ -10030,7 +10030,7 @@ async fn information_schema_client_metadata_shapes() {
 
     // Adminer lists routines with DTD_IDENTIFIER. Procedures have no return
     // type, so the value is the empty type identifier rather than an error.
-    let routines: Vec<(String, String, String, String)> = c
+    let routines: Vec<(String, String, String, Option<String>)> = c
         .query(
             "SELECT specific_name, routine_name, routine_type, dtd_identifier
              FROM information_schema.routines WHERE routine_schema = DATABASE()",
@@ -10043,7 +10043,8 @@ async fn information_schema_client_metadata_shapes() {
             "client_catalog_routine".into(),
             "client_catalog_routine".into(),
             "PROCEDURE".into(),
-            String::new(),
+            // MySQL's NULL for a procedure, which returns nothing.
+            None,
         )]
     );
 
@@ -22400,4 +22401,65 @@ async fn the_clock_with_a_precision_is_the_statements() {
             "{err}"
         );
     }
+}
+
+/// A stored function in a prepared statement: its result has the declared
+/// type in the binary protocol, over no rows too, and many connections call
+/// functions that write at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_functions_over_the_binary_protocol() {
+    use mysql_async::consts::ColumnType::*;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE fw (id INT AUTO_INCREMENT PRIMARY KEY, m INT)",
+        "CREATE FUNCTION fi(a INT) RETURNS INT DETERMINISTIC RETURN a * 2",
+        "CREATE FUNCTION fd(a INT) RETURNS DATETIME DETERMINISTIC \
+         RETURN DATE_ADD('2024-01-01', INTERVAL a DAY)",
+        "CREATE FUNCTION fs(a VARCHAR(20)) RETURNS VARCHAR(20) DETERMINISTIC RETURN UPPER(a)",
+        "CREATE FUNCTION fw1(a INT) RETURNS INT BEGIN INSERT INTO fw (m) VALUES (a); \
+         RETURN LAST_INSERT_ID(); END",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let query = "SELECT fi(?), CAST(fd(?) AS CHAR), fs(?), fi(1) + 1";
+    let row: (i32, String, String, i64) =
+        c.exec_first(query, (4, 5, "abc")).await.unwrap().unwrap();
+    assert_eq!(row, (8, "2024-01-06 00:00:00".into(), "ABC".into(), 3));
+    let none = c
+        .exec_iter("SELECT fi(id), fd(id), fs(id) FROM fw", ())
+        .await
+        .unwrap();
+    let types: Vec<_> = none.columns_ref().iter().map(|c| c.column_type()).collect();
+    none.drop_result().await.unwrap();
+    assert_eq!(
+        types,
+        [MYSQL_TYPE_LONG, MYSQL_TYPE_DATETIME, MYSQL_TYPE_VAR_STRING]
+    );
+
+    let mut calls = Vec::new();
+    for k in 0..24 {
+        let mut c = srv.conn().await;
+        calls.push(tokio::spawn(async move {
+            for i in 0..10 {
+                let sql = "SELECT m FROM fw WHERE id = ?";
+                let id: i64 = c
+                    .exec_first("SELECT fw1(?)", (k * 100 + i,))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let m: i32 = c.exec_first(sql, (id,)).await.unwrap().unwrap();
+                assert_eq!(m, k * 100 + i);
+            }
+        }));
+    }
+    for call in calls {
+        call.await.unwrap();
+    }
+    let count: i64 = c
+        .query_first("SELECT COUNT(DISTINCT m) FROM fw")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 240);
 }

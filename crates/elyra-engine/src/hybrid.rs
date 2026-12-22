@@ -233,6 +233,13 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
             let number = |e: &Expr| static_type(e, column, depth).map(numeric);
             known(arithmetic(op, number(left)?, number(right)?)?)
         }
+        Expr::Function(f) if crate::storedfn::return_column(f).is_some() => {
+            let column = crate::storedfn::return_column(f)?;
+            Some(Operand::Of(Typed::of_column(
+                &column.ty,
+                &column.result_metadata,
+            )))
+        }
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = f.name.0[0].value.to_ascii_lowercase();
             if let Some(ty) = function_type(&name) {
@@ -716,7 +723,9 @@ fn may_differ(expr: &Expr) -> bool {
 /// The type a result column of `expr` has when `expr` is one of these
 /// functions and its common type is known.
 pub(crate) fn column_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Option<Typed> {
-    branches(expr)?;
+    if !matches!(expr, Expr::Function(f) if crate::storedfn::of_call(f).is_some()) {
+        branches(expr)?;
+    }
     let column = |e: &Expr| column(e).map(|c| Typed::of_column(&c.ty, &c.result_metadata));
     static_type(expr, &column, MAX_DEPTH)
 }

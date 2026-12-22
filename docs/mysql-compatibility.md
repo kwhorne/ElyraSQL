@@ -149,6 +149,83 @@ Not as in MySQL:
   json_array`), and `SHOW WARNINGS` after a `CALL` has no warnings about
   arguments once the body has run a statement.
 
+## Triggers
+
+Since the next release, measured against MySQL 8.4.3:
+
+- **BEFORE triggers run SQL**: queries and subqueries (`SET NEW.seq = (SELECT
+  MAX(seq) + 1 FROM t)`), `SELECT ... INTO`, cursors, DML, and `CALL`, also
+  with `NEW.col` as an `OUT` argument. They were refused (1235).
+- **Row by row**: each row is written with its BEFORE and AFTER triggers
+  around it before the next one, so a trigger that reads its own table sees
+  the rows before it, in INSERT, UPDATE and DELETE, `REPLACE`, `ON DUPLICATE
+  KEY UPDATE` and the multi-table forms. AFTER triggers used to run when all
+  rows were written.
+- **1442** for a trigger -- or a procedure it calls, or a trigger it fires --
+  that writes a table a statement around it uses, by the name of the table or
+  through a view. It may read it.
+- **One unit**: a statement that fails is undone with what its triggers
+  wrote, in a transaction too, which goes on. A trigger's error fails an
+  `INSERT IGNORE` too. A procedure called from a trigger may not commit
+  (1422) or return rows (1415).
+- **`NEW.id` is 0** in a BEFORE INSERT trigger for a row that is to have its
+  next `AUTO_INCREMENT` value; it takes it afterwards, unless the trigger set
+  one. `LAST_INSERT_ID()` in a trigger is the one from before the statement
+  until the trigger's own INSERTs change it, and is the statement's again
+  after it.
+- Generated columns are computed from what a BEFORE trigger set.
+- `NOW()` in a trigger is the time of the statement that fired it.
+- They run as `root@%`, whoever's statement fires them, as before.
+- Not yet: `FOLLOWS` and `PRECEDES` (1235); a value out of its column's range
+  that a trigger sets in an `INSERT IGNORE` is clipped with a warning, where
+  MySQL fails with 1264; more than 32 triggers that fire one another.
+
+## Stored functions
+
+Since the next release, measured against MySQL 8.4.3. `CREATE FUNCTION` was
+refused (1235).
+
+- **`CREATE FUNCTION [IF NOT EXISTS]`, `DROP FUNCTION [IF EXISTS]`, `SHOW
+  CREATE FUNCTION`, `SHOW FUNCTION STATUS`**, and
+  `information_schema.ROUTINES` and `PARAMETERS`, which has the parameters of
+  procedures too. A mysqldump with `--routines` restores, and dumps, them.
+- **A call stands wherever an expression may**: in every clause of a query,
+  in views, CTEs and subqueries, under aggregates and windows, in INSERT,
+  UPDATE and DELETE, in `SET` and `DO`, in triggers, procedures and other
+  functions, and in prepared statements. It runs once for each row that needs
+  its value.
+- **The body** may do what a trigger's may: queries, DML, cursors, handlers,
+  `CALL`, temporary tables. MySQL's rules are checked when it is created: a
+  `RETURN` (1320), no result set (1415), no commit (1422), no dynamic SQL
+  (1336). One that ends without `RETURN` is 1321.
+- **Types.** Arguments and the result are converted to the declared types, as
+  a column is assigned: an error in strict mode, a warning without it. The
+  result has its declared type in result sets, views and `CREATE TABLE ...
+  SELECT`.
+- **One unit**: a statement that fails is undone with what its functions
+  wrote, in a transaction too. A function may read a table the calling
+  statement uses, and not write it (1442). It may not call itself, also not
+  through another (1424).
+- **Names.** A built-in function hides a stored one of its name from a call
+  without the database: `elyra.abs(x)` calls the stored one.
+- **Refused in definitions**, as in MySQL: generated columns (3763), CHECK
+  (3814), DEFAULT (3770) and index expressions (3758).
+- **Rights.** Creating and dropping one needs `ADMIN`. Anyone may call one,
+  and it runs with the rights of the account that calls it, whatever `SQL
+  SECURITY` says, as procedures do: there is no `EXECUTE` privilege, and a
+  view that calls a function reads the function's tables as the account that
+  queries the view.
+- **Differences.** ElyraSQL has no binary log, so a function that says none of
+  `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is created, as in MySQL with
+  `log_bin_trust_function_creators` on (1418 without). `ALTER FUNCTION`,
+  `CREATE AGGREGATE FUNCTION` and loadable functions (`SONAME`) are refused.
+  A user variable a function sets is read in the same statement as it was
+  before it (`SELECT f(), @v`). A `VARCHAR` variable returned as a shorter
+  `VARCHAR` is 1406, where MySQL says 1265. A view whose function was dropped
+  is 1305, not 1356.
+- A statement that calls one evaluates its rows on one thread, and holds the
+  result in memory. A call took about 3 microseconds in our measurements.
+
 ## Warnings
 
 Since 1.13.34 each session has MySQL's diagnostics area, measured against
@@ -395,8 +472,8 @@ gaps:
 - Views, **materialized views**, row-level triggers, and stored procedures
   (parameters, local and session variables, `IF`/`CASE`/`WHILE`/`LOOP`/
   `REPEAT`, cursors, condition handlers, `SIGNAL`, `RESIGNAL`, `GET
-  DIAGNOSTICS`) are supported; user-defined functions and
-  scheduled events are not. A `WRITE` account may create and refresh a
+  DIAGNOSTICS`) are supported, and so are
+  [stored functions](#stored-functions); scheduled events are not. A `WRITE` account may create and refresh a
   materialized view (MySQL has none), reading through it only what it may
   read itself. Its query must be a single `SELECT`.
 - **Roles work as MySQL's with `activate_all_roles_on_login = ON`**: every

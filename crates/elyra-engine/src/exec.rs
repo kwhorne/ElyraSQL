@@ -21,8 +21,10 @@ use sqlparser::ast::{
 };
 use std::ops::ControlFlow;
 
+mod declared;
 pub(crate) mod groups;
 mod windows;
+pub(crate) use declared::Declared;
 
 use crate::aggregate;
 use crate::aggregate::AggPlan;
@@ -2303,6 +2305,68 @@ pub(crate) struct ProcedureListing {
     pub sql_mode: String,
 }
 
+impl ProcedureListing {
+    /// The stored function `function`, whose definition has what it returns
+    /// between its parameters and its characteristics.
+    fn of_function(function: &crate::storedfn::StoredFunction) -> ProcedureListing {
+        let source = &function.source;
+        ProcedureListing {
+            name: source.name.clone(),
+            definition: source.definition.clone(),
+            created: Some(source.created),
+            sql_mode: source.sql_mode().to_string(),
+        }
+    }
+}
+
+/// `DATA_TYPE` to `DTD_IDENTIFIER` of `information_schema.routines` and
+/// `parameters`; of a procedure, which returns nothing, `''` and NULLs.
+fn type_columns(declared: Option<&Declared>) -> Vec<Value> {
+    let Some(declared) = declared else {
+        let mut row = vec![Value::Text(String::new())];
+        row.resize(9, Value::Null);
+        return row;
+    };
+    let column = declared.column();
+    let about = &declared.declaration;
+    let number = |n: Option<u64>| n.map_or(Value::Null, |n| Value::Text(n.to_string()));
+    let text = column.ty == ColumnType::Text;
+    let characters = about.character_maximum_length;
+    let bytes = if text && !about.data_type.ends_with("text") {
+        characters.map(|n| n * 4)
+    } else {
+        characters
+    };
+    let temporal = matches!(column.ty, ColumnType::DateTime | ColumnType::Time);
+    let digits = column.result_metadata.fractional_digits;
+    let named = |name: &str| match text {
+        true => Value::Text(name.into()),
+        false => Value::Null,
+    };
+    vec![
+        Value::Text(about.data_type.clone()),
+        number(characters),
+        number(bytes),
+        number(about.numeric_precision),
+        number(about.numeric_scale),
+        number(temporal.then(|| u64::from(digits.unwrap_or(0)))),
+        named("utf8mb4"),
+        named(match column.collation {
+            elyra_core::Collation::Bin => "utf8mb4_bin",
+            _ => "utf8mb4_0900_ai_ci",
+        }),
+        Value::Text(about.column_type.clone()),
+    ]
+}
+
+/// Every stored function, by name.
+fn all_functions() -> Vec<ProcedureListing> {
+    crate::storedfn::all()
+        .iter()
+        .map(|function| ProcedureListing::of_function(function))
+        .collect()
+}
+
 /// What `information_schema.routines` and `SHOW PROCEDURE STATUS` say of a
 /// procedure, read from its definition.
 struct RoutineAttributes {
@@ -2310,15 +2374,18 @@ struct RoutineAttributes {
     body: Option<String>,
     data_access: &'static str,
     security: &'static str,
+    deterministic: bool,
     comment: String,
 }
 
 impl RoutineAttributes {
     fn of(procedure: &ProcedureListing) -> RoutineAttributes {
-        let parts = crate::proc::definition_parts(&procedure.definition);
-        let (about, body) = match parts {
-            Some((_, about, body)) => (about, Some(body.to_string())),
-            None => (crate::proc::Characteristics::default(), None),
+        let sql = &procedure.definition;
+        let function = crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql));
+        let (about, body) = match (function, crate::proc::definition_parts(sql)) {
+            (Ok(f), _) => (f.about, Some(sql[f.body_start..f.body.end].to_string())),
+            (_, Some((_, about, body))) => (about, Some(body.to_string())),
+            _ => (crate::proc::Characteristics::default(), None),
         };
         // The comment is a string literal, read as any other.
         let comment = about
@@ -2331,6 +2398,7 @@ impl RoutineAttributes {
             body,
             data_access: about.data_access.unwrap_or("CONTAINS SQL"),
             security: if about.invoker { "INVOKER" } else { "DEFINER" },
+            deterministic: about.deterministic,
             comment,
         }
     }
@@ -2391,9 +2459,7 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
 }
 
 /// `SHOW {FUNCTION|PROCEDURE} STATUS [LIKE ... | WHERE ...]`: one row per
-/// routine of that kind. There are no stored functions, so that listing is
-/// empty. mysqldump finds the procedures it dumps here; this used to be empty
-/// for both, and a dump left every procedure out.
+/// routine of that kind. mysqldump finds the routines it dumps here.
 pub async fn show_routine_status(
     db: &Session,
     procedures: bool,
@@ -2414,14 +2480,19 @@ pub async fn show_routine_status(
         "Database Collation",
     ]);
     let mut rows = Vec::new();
-    if procedures {
-        for p in all_procedures(db).await? {
+    let listed = if procedures {
+        all_procedures(db).await?
+    } else {
+        all_functions()
+    };
+    {
+        for p in listed {
             let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
             let about = RoutineAttributes::of(&p);
             let mut row = vec![
                 Value::Text(db.database()),
                 Value::Text(p.name),
-                Value::Text("PROCEDURE".into()),
+                Value::Text(if procedures { "PROCEDURE" } else { "FUNCTION" }.into()),
                 Value::Text("SQL".into()),
                 Value::Text(crate::sessfn::DEFINER.into()),
                 created.clone(),
@@ -2444,43 +2515,85 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
         .into_iter()
         .find(|p| p.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| Error::RoutineMissing("PROCEDURE", name.to_string()))?;
-    // As MySQL writes it: the parameters as they were given, then what
-    // differs from the defaults, each on a line, and the body.
     let definition = match crate::proc::definition_parts(&procedure.definition) {
-        Some((params, about, body)) => {
-            let mut text = params.to_string();
-            if let Some(access) = about.data_access.filter(|a| *a != "CONTAINS SQL") {
-                text.push_str(&format!("\n    {access}"));
-            }
-            if about.deterministic {
-                text.push_str("\n    DETERMINISTIC");
-            }
-            if about.invoker {
-                text.push_str("\n    SQL SECURITY INVOKER");
-            }
-            let comment = RoutineAttributes::of(&procedure).comment;
-            if !comment.is_empty() {
-                let comment = comment
-                    .replace('\\', "\\\\")
-                    .replace('\n', "\\n")
-                    .replace('\'', "''");
-                text.push_str(&format!("\n    COMMENT '{comment}'"));
-            }
-            text.push('\n');
-            text.push_str(body);
-            text
-        }
+        Some((params, about, body)) => shown_definition(
+            params,
+            &about,
+            &RoutineAttributes::of(&procedure).comment,
+            body,
+        ),
         None => procedure.definition.clone(),
     };
+    Ok(shown_routine("Procedure", procedure, &definition))
+}
+
+/// `SHOW CREATE FUNCTION name`.
+pub(crate) fn show_create_function(name: &str) -> Result<QueryResult> {
+    let functions = crate::storedfn::all();
+    let function = functions
+        .iter()
+        .find(|f| f.source.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| Error::RoutineMissing("FUNCTION", name.to_string()))?;
+    let listing = ProcedureListing::of_function(function);
+    let sql = &listing.definition;
+    let definition = match (
+        crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql)),
+        function.types(),
+    ) {
+        (Ok(parsed), Some((returns, _))) => shown_definition(
+            &format!("{} RETURNS {}", &sql[parsed.list], returns.text()),
+            &parsed.about,
+            &RoutineAttributes::of(&listing).comment,
+            &sql[parsed.body_start..parsed.body.end],
+        ),
+        _ => listing.definition.clone(),
+    };
+    Ok(shown_routine("Function", listing, &definition))
+}
+
+/// A routine's definition as MySQL writes it: `declared`, its parameters as
+/// they were given and what it returns, then what differs from the defaults,
+/// each on a line, and the body.
+fn shown_definition(
+    declared: &str,
+    about: &crate::proc::Characteristics,
+    comment: &str,
+    body: &str,
+) -> String {
+    let mut text = declared.to_string();
+    if let Some(access) = about.data_access.filter(|a| *a != "CONTAINS SQL") {
+        text.push_str(&format!("\n    {access}"));
+    }
+    if about.deterministic {
+        text.push_str("\n    DETERMINISTIC");
+    }
+    if about.invoker {
+        text.push_str("\n    SQL SECURITY INVOKER");
+    }
+    if !comment.is_empty() {
+        let comment = comment
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('\'', "''");
+        text.push_str(&format!("\n    COMMENT '{comment}'"));
+    }
+    text.push('\n');
+    text.push_str(body);
+    text
+}
+
+/// What `SHOW CREATE PROCEDURE` or `FUNCTION`, as `kind` says, answers.
+fn shown_routine(kind: &str, procedure: ProcedureListing, definition: &str) -> QueryResult {
     let statement = format!(
-        "CREATE DEFINER={} PROCEDURE {}{definition}",
+        "CREATE DEFINER={} {} {}{definition}",
         quoted_account(crate::sessfn::DEFINER),
+        kind.to_ascii_uppercase(),
         quoted_name(&procedure.name),
     );
     let schema = text_schema(&[
-        "Procedure",
+        kind,
         "sql_mode",
-        "Create Procedure",
+        &format!("Create {kind}"),
         "character_set_client",
         "collation_connection",
         "Database Collation",
@@ -2491,7 +2604,7 @@ pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResu
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
-    Ok(QueryResult::Rows(RowStream::literal(schema, vec![row])))
+    QueryResult::Rows(RowStream::literal(schema, vec![row]))
 }
 
 /// `SHOW CREATE VIEW name`, and `SHOW CREATE TABLE` of a view, which answers
@@ -3447,6 +3560,7 @@ const INFORMATION_SCHEMA_VIEWS: &[&str] = &[
     "engines",
     "triggers",
     "routines",
+    "parameters",
     "views",
     "events",
     "schemata",
@@ -3922,9 +4036,22 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "ROUTINE_NAME",
             "ROUTINE_TYPE",
             "DATA_TYPE",
+            "CHARACTER_MAXIMUM_LENGTH",
+            "CHARACTER_OCTET_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+            "CHARACTER_SET_NAME",
+            "COLLATION_NAME",
+            "DTD_IDENTIFIER",
             "ROUTINE_BODY",
             "ROUTINE_DEFINITION",
+            "EXTERNAL_NAME",
+            "EXTERNAL_LANGUAGE",
+            "PARAMETER_STYLE",
+            "IS_DETERMINISTIC",
             "SQL_DATA_ACCESS",
+            "SQL_PATH",
             "SECURITY_TYPE",
             "CREATED",
             "LAST_ALTERED",
@@ -3934,7 +4061,24 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "CHARACTER_SET_CLIENT",
             "COLLATION_CONNECTION",
             "DATABASE_COLLATION",
+        ]),
+        "parameters" => text_columns(&[
+            "SPECIFIC_CATALOG",
+            "SPECIFIC_SCHEMA",
+            "SPECIFIC_NAME",
+            "ORDINAL_POSITION",
+            "PARAMETER_MODE",
+            "PARAMETER_NAME",
+            "DATA_TYPE",
+            "CHARACTER_MAXIMUM_LENGTH",
+            "CHARACTER_OCTET_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+            "CHARACTER_SET_NAME",
+            "COLLATION_NAME",
             "DTD_IDENTIFIER",
+            "ROUTINE_TYPE",
         ]),
         "views" => text_columns(&[
             "TABLE_CATALOG",
@@ -4615,22 +4759,39 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "routines" => {
-            let rows = all_procedures(db)
-                .await?
-                .into_iter()
-                .map(|p| {
+            let functions = crate::storedfn::all();
+            let listed = functions
+                .iter()
+                .map(|f| (ProcedureListing::of_function(f), Some(f.types())))
+                .chain(all_procedures(db).await?.into_iter().map(|p| (p, None)));
+            let rows = listed
+                .map(|(p, function)| {
                     let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
                     let about = RoutineAttributes::of(&p);
-                    vec![
+                    let mut row = vec![
                         Value::Text(p.name.clone()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(p.name),
-                        Value::Text("PROCEDURE".into()),
-                        Value::Text(String::new()),
+                        Value::Text(
+                            match function {
+                                Some(_) => "FUNCTION",
+                                None => "PROCEDURE",
+                            }
+                            .into(),
+                        ),
+                    ];
+                    let returns = function.flatten().map(|(returns, _)| returns);
+                    row.extend(type_columns(returns));
+                    row.extend([
                         Value::Text("SQL".into()),
                         about.body.map_or(Value::Null, Value::Text),
+                        Value::Null,
+                        Value::Text("SQL".into()),
+                        Value::Text("SQL".into()),
+                        Value::Text(if about.deterministic { "YES" } else { "NO" }.into()),
                         Value::Text(about.data_access.into()),
+                        Value::Null,
                         Value::Text(about.security.into()),
                         created.clone(),
                         created,
@@ -4640,10 +4801,66 @@ async fn information_schema(
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
-                        Value::Text(String::new()),
-                    ]
+                    ]);
+                    row
                 })
                 .collect();
+            Ok((schema, rows))
+        }
+        "parameters" => {
+            let mut rows = Vec::new();
+            let mut add = |routine: &str,
+                           kind: &str,
+                           position: usize,
+                           parameter: Option<(&str, &str)>,
+                           declared: Option<&Declared>| {
+                let text = |text: &str| Value::Text(text.to_string());
+                let mut row = vec![
+                    text("def"),
+                    text(&database),
+                    text(routine),
+                    Value::Text(position.to_string()),
+                    parameter.map_or(Value::Null, |(mode, _)| text(mode)),
+                    parameter.map_or(Value::Null, |(_, name)| text(name)),
+                ];
+                row.extend(type_columns(declared));
+                row.push(text(kind));
+                rows.push(row);
+            };
+            for f in crate::storedfn::all() {
+                let Some((returns, params)) = f.types() else {
+                    continue;
+                };
+                add(&f.source.name, "FUNCTION", 0, None, Some(returns));
+                for (i, (name, declared)) in params.iter().enumerate() {
+                    let parameter = Some(("IN", name.as_str()));
+                    add(&f.source.name, "FUNCTION", i + 1, parameter, Some(declared));
+                }
+            }
+            for p in all_procedures(db).await? {
+                let params = crate::proc::Parameter::stored(&p.definition);
+                for (i, parameter) in params.into_iter().enumerate() {
+                    let mode = match parameter.mode {
+                        crate::proc::ParamMode::In => "IN",
+                        crate::proc::ParamMode::Out => "OUT",
+                        crate::proc::ParamMode::Inout => "INOUT",
+                    };
+                    let typed = crate::proc::Typed {
+                        text: parameter.text,
+                        ty: parameter.ty,
+                    };
+                    let declared = db
+                        .engine()
+                        .and_then(|e| crate::storedfn::declared(e, db, typed).ok());
+                    add(
+                        &p.name,
+                        "PROCEDURE",
+                        i + 1,
+                        Some((mode, &parameter.name)),
+                        declared.as_ref(),
+                    );
+                }
+            }
             Ok((schema, rows))
         }
         "views" => {
@@ -4819,6 +5036,36 @@ async fn selected_declarations(
             sources = None;
         }
     }
+    // A stored function's result has the type the function declares.
+    let calls = plain_select(query)
+        .map(|select| select.projection.as_slice())
+        .filter(|items| items.len() == schema.columns.len());
+    let called = |i: usize| {
+        use sqlparser::ast::SelectItem;
+        let (SelectItem::UnnamedExpr(Expr::Function(f))
+        | SelectItem::ExprWithAlias {
+            expr: Expr::Function(f),
+            ..
+        }) = calls?.get(i)?
+        else {
+            return None;
+        };
+        let declaration = crate::storedfn::return_declaration(f)?;
+        let data_type = parse_declared_type(&declaration.column_type)?;
+        // An ENUM's or SET's member is text.
+        let length = declaration.character_maximum_length;
+        Some(match data_type {
+            DataType::Enum(..) | DataType::Set(..) => {
+                let text = format!("varchar({})", length?);
+                let data_type = parse_declared_type(&text)?;
+                (
+                    self::declaration("varchar", text, length, None, None),
+                    data_type,
+                )
+            }
+            data_type => (declaration, data_type),
+        })
+    };
     let mut declarations = Vec::with_capacity(schema.columns.len());
     let mut data_types = Vec::with_capacity(schema.columns.len());
     for (i, column) in schema.columns.iter().enumerate() {
@@ -4838,7 +5085,8 @@ async fn selected_declarations(
                 // falls back to its storage type.
                 (map_type(&data_type).ok()? == column.ty)
                     .then(|| (source.declaration.clone(), data_type))
-            });
+            })
+            .or_else(|| called(i).filter(|(_, ty)| map_type(ty).is_ok_and(|ty| ty == column.ty)));
         match source {
             Some((declaration, data_type)) => {
                 declarations.push(declaration);
@@ -7498,8 +7746,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let name = stored_table_ident(db, &ins.table_name)?;
     let def = catalog::load(db, &name).await?;
 
-    let target_columns = insert_target(&ins, &def)?;
-    let target = target_columns.clone();
+    let target = insert_target(&ins, &def)?;
 
     let source = ins
         .source
@@ -7537,8 +7784,120 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     };
     // MySQL's OK info ("Records: 3  Duplicates: 1  Warnings: 0") comes with
     // an INSERT of several rows or from a SELECT; one row's VALUES has none.
+    let with_info = from_select || rows.len() > 1;
+
+    // A row whose triggers run SQL is written, its triggers run around it,
+    // before the next one is looked at: the trigger of one row sees the rows
+    // before it, and what their triggers wrote, as in MySQL.
+    let trigs = catalog::load_triggers(db, &name).await?;
+    let mut events = vec![catalog::TrigEvent::Insert];
+    if ins.on.is_some() {
+        events.push(catalog::TrigEvent::Update);
+    }
+    if ins.replace_into {
+        events.push(catalog::TrigEvent::Delete);
+    }
+    let insert = InsertInto {
+        ins: &ins,
+        name: &name,
+        def: &def,
+        target: &target,
+        from_select,
+        trigs: &trigs,
+        row_by_row: !rows.is_empty() && trigger::row_by_row(db, &trigs, &events)?,
+    };
+    let mut done = Inserted::default();
+    if insert.row_by_row {
+        let cancel = db.cancel_token();
+        for (index, row) in rows.into_iter().enumerate() {
+            cancel.check()?;
+            let one = Box::pin(insert_rows(db, &insert, vec![row], index)).await?;
+            done.add(one);
+        }
+    } else {
+        done = Box::pin(insert_rows(db, &insert, rows, 0)).await?;
+    }
+    match done.assigned_insert_id {
+        Some(id) => db.assign_last_insert_id(id),
+        None => db.set_last_insert_id(done.first_generated_id),
+    }
+    Ok(QueryResult::Insert {
+        affected_rows: done.affected,
+        // `LAST_INSERT_ID(expr)` in the assignments sets it, and is the id
+        // the OK reports; or else the first id generated, or the last value
+        // stored in the AUTO_INCREMENT column.
+        last_insert_id: match done.assigned_insert_id {
+            Some(id) => id as u64,
+            None if done.first_generated_id != 0 => done.first_generated_id as u64,
+            None => done.last_stored_id.unwrap_or(0),
+        },
+        info: if with_info {
+            records_info(done.records, done.duplicates)
+        } else {
+            String::new()
+        },
+    })
+}
+
+/// An INSERT or REPLACE, its rows evaluated.
+struct InsertInto<'a> {
+    ins: &'a Insert,
+    name: &'a str,
+    def: &'a TableDef,
+    target: &'a [usize],
+    from_select: bool,
+    trigs: &'a [catalog::TriggerDef],
+    /// Its triggers run as each row is written (see [`trigger::row_by_row`]).
+    row_by_row: bool,
+}
+
+/// What an INSERT did.
+#[derive(Default)]
+struct Inserted {
+    affected: u64,
+    /// MySQL's "Records" and "Duplicates".
+    records: u64,
+    duplicates: u64,
+    /// The first id AUTO_INCREMENT gave a row that was inserted, or 0.
+    first_generated_id: i64,
+    /// The value the last `LAST_INSERT_ID(expr)` of the assignments took.
+    assigned_insert_id: Option<i64>,
+    /// The last value stored in the AUTO_INCREMENT column.
+    last_stored_id: Option<u64>,
+}
+
+impl Inserted {
+    /// Count the rows of `next`, written after these.
+    fn add(&mut self, next: Inserted) {
+        self.affected += next.affected;
+        self.records += next.records;
+        self.duplicates += next.duplicates;
+        if self.first_generated_id == 0 {
+            self.first_generated_id = next.first_generated_id;
+        }
+        self.assigned_insert_id = next.assigned_insert_id.or(self.assigned_insert_id);
+        self.last_stored_id = next.last_stored_id.or(self.last_stored_id);
+    }
+}
+
+/// Write `rows` of an INSERT; the first is row number `first_row`, from 0, of
+/// the statement.
+async fn insert_rows(
+    db: &Session,
+    insert: &InsertInto<'_>,
+    rows: Vec<Vec<Value>>,
+    first_row: usize,
+) -> Result<Inserted> {
+    let InsertInto {
+        ins,
+        name,
+        def,
+        target,
+        from_select,
+        trigs,
+        row_by_row,
+    } = *insert;
     let mut records = rows.len() as u64;
-    let with_info = from_select || records > 1;
 
     // Upsert mode: REPLACE INTO, INSERT IGNORE, ON DUPLICATE KEY UPDATE.
     let replace = ins.replace_into;
@@ -7546,6 +7905,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let dup_sets: Vec<(usize, Expr)> = match &ins.on {
         Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(assigns)) => {
             let mut v = Vec::with_capacity(assigns.len());
+            let columns = target;
             let target = ins
                 .table_alias
                 .as_ref()
@@ -7557,7 +7917,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             let qualifier = canonical_relation_qualifier(db, Some(&ins.table_name), &target);
             let validation_schema = qualify_relation_schema(def.schema.clone(), &qualifier);
             let ctes = std::collections::HashMap::new();
-            let row_alias = insert_row_alias(&ins, &def.schema, &target_columns, &target.value)?;
+            let row_alias = insert_row_alias(ins, &def.schema, columns, &target.value)?;
             for a in assigns {
                 let value = match &row_alias {
                     Some(alias) => alias.as_values(&a.value, &def.schema)?,
@@ -7627,14 +7987,14 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let rowids = if has_pk {
         None
     } else {
-        Some(crate::idalloc::counter(db, rowid_key(&name)).await?)
+        Some(crate::idalloc::counter(db, rowid_key(name)).await?)
     };
 
     // Column defaults, AUTO_INCREMENT, and (stored) generated columns.
     let ncols = def.schema.columns.len();
     let has_meta = def.has_col_meta();
     let mut provided = vec![false; ncols];
-    for &s in &target {
+    for &s in target {
         provided[s] = true;
     }
     let mut default_exprs: Vec<Option<Expr>> = vec![None; ncols];
@@ -7664,7 +8024,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         }
     }
     let autoinc = if auto_col.is_some() {
-        Some(crate::idalloc::counter(db, autoinc_key(&name)).await?)
+        Some(crate::idalloc::counter(db, autoinc_key(name)).await?)
     } else {
         None
     };
@@ -7718,19 +8078,21 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // Every id AUTO_INCREMENT gave a row, for an upsert to tell which of its
     // new rows took one.
     let mut generated_ids = std::collections::HashSet::new();
-    let checks = parse_checks(&def)?;
+    let checks = parse_checks(def)?;
     // `BINARY(n)` values are padded before keys are built from them, so
     // `'a'` and `X'610000'` are one key, as they are one value.
-    let binary_widths = binary_widths(db, &def).await?;
-    let leniency = Leniency::load(db, &def, ignore).await?;
-    let trigs = catalog::load_triggers(db, &name).await?;
-    let before_ins = trigger::of(&trigs, true, catalog::TrigEvent::Insert)?;
-    let after_ins = trigger::of(&trigs, false, catalog::TrigEvent::Insert)?;
-    let row_schema = trigger_schema(&trigs, &def);
+    let binary_widths = binary_widths(db, def).await?;
+    let leniency = Leniency::load(db, def, ignore).await?;
+    let before_ins = trigger::of(trigs, true, catalog::TrigEvent::Insert)?;
+    let after_ins = trigger::of(trigs, false, catalog::TrigEvent::Insert)?;
+    let row_schema = trigger_schema(trigs, def);
     for (row_index, vals) in rows.into_iter().enumerate() {
+        let row_index = first_row + row_index;
         check_value_count(vals.len(), target.len(), row_index + 1)?;
 
         let mut row = vec![Value::Null; def.schema.columns.len()];
+        // The AUTO_INCREMENT column when the row is to have its next id.
+        let mut takes_id = None;
         for (slot, v) in target.iter().zip(vals) {
             let col = &def.schema.columns[*slot];
             row[*slot] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
@@ -7749,51 +8111,90 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 let is_zero = matches!(row[ai], Value::Int(0)) || matches!(row[ai], Value::UInt(0));
                 let need =
                     !provided[ai] || row[ai].is_null() || (is_zero && !db.no_auto_value_on_zero());
-                let col = &def.schema.columns[ai];
-                let counter = autoinc
-                    .as_ref()
-                    .expect("an AUTO_INCREMENT column has a counter");
                 if need {
-                    let id = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    // Coerce to the column type so a UInt (BIGINT UNSIGNED) PK
-                    // stores/looks up with the same key encoding as the value.
-                    row[ai] = coerce(Value::Int(id), &col.ty, &col.name)?;
-                    generated_ids.insert(id);
-                    if first_generated_id == 0 {
-                        first_generated_id = id;
-                    }
-                } else {
-                    let explicit_id = match &row[ai] {
-                        Value::Int(n) => u64::try_from(*n).ok(),
-                        Value::UInt(u) => Some(*u),
-                        _ => None,
-                    };
-                    if let Some(explicit_id) = explicit_id {
-                        if let Ok(n) = i64::try_from(explicit_id) {
-                            counter.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
-                }
-            }
-            for i in 0..ncols {
-                if let Some(ge) = &generated_exprs[i] {
-                    let col = &def.schema.columns[i];
-                    row[i] = coerce_into(predicate::eval_row(ge, &def.schema, &row)?, col)?;
+                    takes_id = Some(ai);
                 }
             }
         }
+        // The row takes its id once its BEFORE triggers have run, and only if
+        // they gave it none: to them `NEW.id` is 0, as in MySQL.
+        let give_id = |row: &mut Vec<Value>,
+                       takes_id: Option<usize>,
+                       generated_ids: &mut std::collections::HashSet<i64>,
+                       first_generated_id: &mut i64|
+         -> Result<()> {
+            let (Some(ai), Some(counter)) = (auto_col, &autoinc) else {
+                return Ok(());
+            };
+            if takes_id.is_some() {
+                let col = &def.schema.columns[ai];
+                let id = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                // Coerce to the column type so a UInt (BIGINT UNSIGNED) PK
+                // stores/looks up with the same key encoding as the value.
+                row[ai] = coerce(Value::Int(id), &col.ty, &col.name)?;
+                generated_ids.insert(id);
+                if *first_generated_id == 0 {
+                    *first_generated_id = id;
+                }
+            } else {
+                let explicit_id = match &row[ai] {
+                    Value::Int(n) => u64::try_from(*n).ok(),
+                    Value::UInt(u) => Some(*u),
+                    _ => None,
+                };
+                if let Some(Ok(n)) = explicit_id.map(i64::try_from) {
+                    counter.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        };
+        let generate = |row: &mut Vec<Value>| -> Result<()> {
+            for i in 0..ncols {
+                if let Some(ge) = &generated_exprs[i] {
+                    let col = &def.schema.columns[i];
+                    row[i] = coerce_into(predicate::eval_row(ge, &def.schema, row)?, col)?;
+                }
+            }
+            Ok(())
+        };
+        if before_ins.is_empty() {
+            give_id(
+                &mut row,
+                takes_id,
+                &mut generated_ids,
+                &mut first_generated_id,
+            )?;
+        } else if let Some(ai) = takes_id {
+            let col = &def.schema.columns[ai];
+            row[ai] = coerce(Value::Int(0), &col.ty, &col.name)?;
+        }
+        generate(&mut row)?;
 
         if !before_ins.is_empty() {
-            let row = trigger::Row {
+            let new = trigger::Row {
                 schema: &def.schema,
                 new: Some(&mut row),
                 old: None,
                 number: row_index + 1,
             };
-            Box::pin(trigger::before(db, &before_ins, row)).await?;
+            Box::pin(trigger::before(db, &before_ins, new)).await?;
+            if let Some(ai) = auto_col {
+                let zero = matches!(row[ai], Value::Int(0) | Value::UInt(0));
+                let none = row[ai].is_null()
+                    || (zero && (takes_id.is_some() || !db.no_auto_value_on_zero()));
+                takes_id = none.then_some(ai);
+            }
+            give_id(
+                &mut row,
+                takes_id,
+                &mut generated_ids,
+                &mut first_generated_id,
+            )?;
+            // What the triggers set, the generated columns are computed from.
+            generate(&mut row)?;
         }
         if let Some(leniency) = &leniency {
-            leniency.fix(&def, &mut row, row_index + 1, &target_columns, None);
+            leniency.fix(def, &mut row, row_index + 1, target, None);
         }
         pad_binary_row(&mut row, &binary_widths);
 
@@ -7809,7 +8210,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         }
         // INSERT IGNORE leaves out a row that breaks a CHECK constraint.
         let lenient = ignore || !db.strict_sql_mode();
-        match check_row(&checks, &def, &mut row, None, row_index + 1, lenient) {
+        match check_row(&checks, def, &mut row, None, row_index + 1, lenient) {
             Err(error @ Error::CheckViolated(_)) if ignore => {
                 ignored(&error);
                 // MySQL counts it in neither Records nor Duplicates.
@@ -7840,7 +8241,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // INSERT IGNORE leaves out a row whose foreign key has no parent, before
     // keys are claimed: a row that is not written holds no unique value.
     if ignore && db.foreign_key_checks() && !def.foreign_keys.is_empty() {
-        let violations = fk_violations(db, &def, &built).await?;
+        let violations = fk_violations(db, def, &built).await?;
         built = built
             .into_iter()
             .zip(violations)
@@ -7848,7 +8249,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 // Left out with MySQL's warning 1452; it went silently.
                 Some(fk) => {
                     ignored(&Error::ForeignKey(foreign_key_text(
-                        &def,
+                        def,
                         &def.foreign_keys[fk],
                     )));
                     None
@@ -7867,19 +8268,19 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // INSERT IGNORE skips a row that collides on any unique key, not only the
     // primary key: checking the primary key alone wrote the duplicate. The
     // fast path finds a collision as it writes, and checks only then.
-    if ignore && !on_dup && !fast && index::has_unique(&def) {
-        built = skip_unique_conflicts(db, &def, built).await?;
+    if ignore && !on_dup && !fast && index::has_unique(def) {
+        built = skip_unique_conflicts(db, def, built).await?;
     }
     // REPLACE deletes every row the new row collides with, as a DELETE would,
     // then writes it; it is resolved here, row by row, instead of in pass 2.
     let mut replaced = None;
     let mut replaced_rows: Vec<Vec<Value>> = Vec::new();
     if replace {
-        let children = referencing_children(db, &name).await?;
+        let children = referencing_children(db, name).await?;
         let has_delete_triggers = trigs.iter().any(|t| t.event == catalog::TrigEvent::Delete);
         let plan = replace_conflicts(
             db,
-            &def,
+            def,
             std::mem::take(&mut built),
             children.is_empty() && !has_delete_triggers,
         )
@@ -7887,7 +8288,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         // Each row it deletes fires the DELETE triggers, as in MySQL.
         before_delete(
             db,
-            &trigs,
+            trigs,
             &def.schema,
             plan.removed.iter().map(|(_, row)| row),
         )
@@ -7896,12 +8297,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             replaced_rows = plan.removed.iter().map(|(_, row)| row.clone()).collect();
         }
         let mut cascade_puts = Vec::new();
-        let mut wcounts = vec![name.clone()];
+        let mut wcounts = vec![name.to_string()];
         if db.foreign_key_checks() && !plan.removed.is_empty() {
             let scheduled = plan.removed.iter().map(|(k, _)| k.clone()).collect();
             cascade_parent_delete(
                 db,
-                &def,
+                def,
                 &plan.removed,
                 &mut cascade_puts,
                 &mut deletes,
@@ -7911,14 +8312,27 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             .await?;
         }
         for (key, row) in &plan.removed {
-            deletes.extend(index::entry_keys_for_row(&def, row, key)?);
+            deletes.extend(index::entry_keys_for_row(def, row, key)?);
             deletes.push(key.clone());
         }
-        for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(&name)) {
+        for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(name)) {
             cascade_puts.push(bump_wcount(db, t).await?);
         }
         batch = plan.rows;
         affected = plan.affected;
+        // AFTER DELETE runs with the row gone and the new one not there yet.
+        if row_by_row && !replaced_rows.is_empty() {
+            db.commit_write(
+                std::mem::take(&mut cascade_puts),
+                std::mem::take(&mut deletes),
+            )
+            .await?;
+            let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
+            for row in std::mem::take(&mut replaced_rows) {
+                trigger::queue_after(db, &after_del, &row_schema, None, Some(&row))?;
+            }
+            trigger::run_queued(db).await?;
+        }
         replaced = Some(cascade_puts);
     }
 
@@ -7932,9 +8346,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // and the rows go the way below, in the transaction, which leaves the
     // colliding ones out.
     if fast {
-        check_widths_batch(db, &def, &built, &[]).await?;
+        check_widths_batch(db, def, &built, &[]).await?;
         if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
-            check_fk_batch(db, &def, &built).await?;
+            check_fk_batch(db, def, &built).await?;
         }
         let mut new_puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(built.len());
         let mut aux_puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -7943,17 +8357,17 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             // Non-unique index entries may coexist (aux); the data key and any
             // unique index entries must be new, so a duplicate PK or unique
             // value is caught inside the write transaction.
-            let (nonuniq, uniq) = index::partition_entries_for_row(&def, row, key)?;
+            let (nonuniq, uniq) = index::partition_entries_for_row(def, row, key)?;
             aux_puts.extend(nonuniq);
             new_puts.push((key.clone(), enc));
             new_puts.extend(uniq);
         }
-        aux_puts.push(bump_wcount(db, &name).await?);
+        aux_puts.push(bump_wcount(db, name).await?);
         // Persist the advanced AUTO_INCREMENT counter (otherwise a later insert
         // would reuse ids).
         if let Some(counter) = &autoinc {
             let high = counter.load(std::sync::atomic::Ordering::SeqCst);
-            aux_puts.push((autoinc_key(&name), high.to_le_bytes().to_vec()));
+            aux_puts.push((autoinc_key(name), high.to_le_bytes().to_vec()));
         }
         // redb's B-tree writer benefits materially from monotonic key order.
         // These sets have order-independent semantics: every `new` key must be
@@ -7961,13 +8375,6 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         new_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         aux_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let affected = built.len() as u64;
-        // The rows IGNORE left out before the write are its duplicates, as
-        // the slow path counts them (MySQL's info).
-        let info = if with_info {
-            records_info(records, records.saturating_sub(affected))
-        } else {
-            String::new()
-        };
         // Storage refuses a duplicate key without knowing whose it is; find
         // the row and key so the error names them, as MySQL's does.
         let committed = match db
@@ -7980,7 +8387,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             Err(error) => {
                 return Err(match error {
                     Error::Duplicate(DuplicateError::Entry, _) => {
-                        insert_duplicate(db, &def, &built).await?.unwrap_or(error)
+                        insert_duplicate(db, def, &built).await?.unwrap_or(error)
                     }
                     other => other,
                 })
@@ -7992,24 +8399,20 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                     trigger::queue_after(db, &after_ins, &row_schema, Some(row), None)?;
                 }
             }
-            db.set_last_insert_id(first_generated_id);
-            return Ok(QueryResult::Insert {
-                affected_rows: affected,
-                last_insert_id: if first_generated_id != 0 {
-                    first_generated_id as u64
-                } else {
-                    built
-                        .iter()
-                        .rev()
-                        .find_map(|(_, row)| stored_auto_id(row))
-                        .unwrap_or(0)
-                },
-                info,
+            return Ok(Inserted {
+                affected,
+                records,
+                // The rows IGNORE left out before the write are its
+                // duplicates, as the slow path counts them (MySQL's info).
+                duplicates: records.saturating_sub(affected),
+                first_generated_id,
+                assigned_insert_id: None,
+                last_stored_id: built.iter().rev().find_map(|(_, row)| stored_auto_id(row)),
             });
         }
         // A collision: the rows go the way below, the colliding ones left out.
-        if ignore && index::has_unique(&def) {
-            built = skip_unique_conflicts(db, &def, built).await?;
+        if ignore && index::has_unique(def) {
+            built = skip_unique_conflicts(db, def, built).await?;
         }
     }
 
@@ -8019,11 +8422,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     if on_dup {
         let plan = resolve_upserts(
             db,
-            &def,
+            def,
             std::mem::take(&mut built),
             &apply_dup,
             ignore,
-            &trigs,
+            trigs,
+            first_row,
         )
         .await?;
         deletes.extend(plan.deletes);
@@ -8073,9 +8477,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 let previous = std::mem::replace(&mut batch[pos].1, row);
                 affected += replaced_row_count(&previous, &batch[pos].1);
             } else if !ignore {
-                return Err(duplicate_entry(&def, &row, &key));
+                return Err(duplicate_entry(def, &row, &key));
             } else {
-                ignored(&duplicate_entry(&def, &row, &key));
+                ignored(&duplicate_entry(def, &row, &key));
             }
             continue;
         }
@@ -8084,13 +8488,13 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         if let Some(old_enc) = existing.get(i).and_then(|o| o.as_ref()) {
             if !replace {
                 if ignore {
-                    ignored(&duplicate_entry(&def, &row, &key));
+                    ignored(&duplicate_entry(def, &row, &key));
                     continue;
                 }
-                return Err(duplicate_entry(&def, &row, &key));
+                return Err(duplicate_entry(def, &row, &key));
             }
             let old_row: Vec<Value> = rowdec::decode_row(old_enc)?;
-            deletes.extend(index::entry_keys_for_row(&def, &old_row, &key)?);
+            deletes.extend(index::entry_keys_for_row(def, &old_row, &key)?);
             affected += replaced_row_count(&old_row, &row);
             pos_of.insert(key.clone(), batch.len());
             batch.push((key, row));
@@ -8122,12 +8526,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     };
     // Enforce unique secondary indexes for plain INSERT on the slow path
     // (transactions, rowid tables) where writer-side detection is not used.
-    if !replace && !on_dup && !ignore && index::has_unique(&def) {
-        check_unique_batch(db, &def, &batch).await?;
+    if !replace && !on_dup && !ignore && index::has_unique(def) {
+        check_unique_batch(db, def, &batch).await?;
     }
-    check_widths_batch(db, &def, &batch, &batch_originals).await?;
+    check_widths_batch(db, def, &batch, &batch_originals).await?;
     if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
-        check_fk_batch(db, &def, &batch).await?;
+        check_fk_batch(db, def, &batch).await?;
     }
 
     // Materialise the batch into data + index puts.
@@ -8136,7 +8540,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     for (key, row) in &batch {
         let encoded = bincode::serialize(row).map_err(|e| Error::Storage(e.to_string()))?;
         puts.push((key.clone(), encoded));
-        puts.extend(index::entries_for_row(&def, row, key)?);
+        puts.extend(index::entries_for_row(def, row, key)?);
     }
 
     // Persist the advanced rowid / auto-increment counters in the same commit.
@@ -8144,13 +8548,13 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // took; storage keeps the stored value from moving backwards.
     if let Some(counter) = &rowids {
         let high = counter.load(std::sync::atomic::Ordering::SeqCst) as u64;
-        puts.push((rowid_key(&name), high.to_le_bytes().to_vec()));
+        puts.push((rowid_key(name), high.to_le_bytes().to_vec()));
     }
     if let Some(counter) = &autoinc {
         let high = counter.load(std::sync::atomic::Ordering::SeqCst);
-        puts.push((autoinc_key(&name), high.to_le_bytes().to_vec()));
+        puts.push((autoinc_key(name), high.to_le_bytes().to_vec()));
     }
-    puts.push(bump_wcount(db, &name).await?);
+    puts.push(bump_wcount(db, name).await?);
     // A key an update changed applies its ON UPDATE actions to the rows
     // that reference it, as an UPDATE does.
     let upsert_after = match upsert {
@@ -8159,7 +8563,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 let mut wcounts = Vec::new();
                 cascade_parent_update(
                     db,
-                    &def,
+                    def,
                     &parent_changes,
                     &mut puts,
                     &mut deletes,
@@ -8168,7 +8572,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 .await?;
                 wcounts.sort();
                 wcounts.dedup();
-                for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(&name)) {
+                for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(name)) {
                     puts.push(bump_wcount(db, t).await?);
                 }
             }
@@ -8178,15 +8582,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     };
 
     db.commit_write(puts, deletes).await?;
-    // `LAST_INSERT_ID(expr)` in the assignments sets it, and is the id the
-    // OK reports.
-    let assigned_insert_id = assigned_insert_id.into_inner().expect("not poisoned");
-    match assigned_insert_id {
-        Some(id) => db.assign_last_insert_id(id),
-        None => db.set_last_insert_id(first_generated_id),
-    }
     if !replaced_rows.is_empty() {
-        let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
+        let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
         for row in &replaced_rows {
             trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
         }
@@ -8195,7 +8592,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         // Each new row fires AFTER INSERT and each updated row, changed or
         // not, AFTER UPDATE, in the statement's order.
         Some(after) => {
-            let after_upd = trigger::of(&trigs, false, catalog::TrigEvent::Update)?;
+            let after_upd = trigger::of(trigs, false, catalog::TrigEvent::Update)?;
             for row in &after {
                 match row {
                     UpsertAfter::Inserted(new) => {
@@ -8214,24 +8611,16 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         }
         None => {}
     }
-    Ok(QueryResult::Insert {
-        affected_rows: affected,
-        last_insert_id: if let Some(id) = assigned_insert_id {
-            id as u64
-        } else if first_generated_id != 0 {
-            first_generated_id as u64
-        } else {
-            batch
-                .iter()
-                .rev()
-                .find_map(|(_, row)| stored_auto_id(row))
-                .unwrap_or(0)
-        },
-        info: if with_info {
-            records_info(records, duplicates)
-        } else {
-            String::new()
-        },
+    if row_by_row {
+        trigger::run_queued(db).await?;
+    }
+    Ok(Inserted {
+        affected,
+        records,
+        duplicates,
+        first_generated_id,
+        assigned_insert_id: assigned_insert_id.into_inner().expect("not poisoned"),
+        last_stored_id: batch.iter().rev().find_map(|(_, row)| stored_auto_id(row)),
     })
 }
 
@@ -8452,6 +8841,7 @@ async fn resolve_upserts(
     apply_dup: &ApplyDup<'_>,
     ignore: bool,
     trigs: &[catalog::TriggerDef],
+    first_row: usize,
 ) -> Result<UpsertPlan> {
     let generated: Vec<(usize, Expr)> = if def.has_col_meta() {
         let mut v = Vec::new();
@@ -8503,6 +8893,7 @@ async fn resolve_upserts(
         dup_unchanged: 0,
     };
     for (row_index, (key, row)) in built.into_iter().enumerate() {
+        let row_index = first_row + row_index;
         let probes = upsert_probes(def, &key, &row)?;
         state
             .load_owners(db, &probes[usize::from(def.has_pk())..])
@@ -8542,10 +8933,14 @@ async fn resolve_upserts(
             .cloned()
             .expect("a collision is with a row that exists");
         let mut new = apply_dup(&old, &row)?;
-        for (i, ge) in &generated {
-            let v = predicate::eval_row(ge, &def.schema, &new)?;
-            new[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore, row_index + 1)?;
-        }
+        let generate = |row: &mut Vec<Value>| -> Result<()> {
+            for (i, ge) in &generated {
+                let v = predicate::eval_row(ge, &def.schema, row)?;
+                row[*i] = coerce_assigned(db, v, &def.schema.columns[*i], ignore, row_index + 1)?;
+            }
+            Ok(())
+        };
+        generate(&mut new)?;
         if !before_upd.is_empty() {
             let row = trigger::Row {
                 schema: &def.schema,
@@ -8554,6 +8949,7 @@ async fn resolve_upserts(
                 number: row_index + 1,
             };
             Box::pin(trigger::before(db, &before_upd, row)).await?;
+            generate(&mut new)?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new, row_index + 1, &[], Some(&old));
@@ -12782,7 +13178,7 @@ async fn build_join_chain(
 /// setup where no query timeout is set. Falls back to calling `f` directly on a
 /// current-thread runtime (used by unit tests), where `block_in_place` is not
 /// permitted.
-fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
@@ -19515,14 +19911,8 @@ pub async fn update(
         });
     }
     let mut writes = UpdateWrites::default();
-    stage_row_updates(db, &def, changes, ignore, &mut writes).await?;
-    for t in std::mem::take(&mut writes.wcounts) {
-        writes.puts.push(bump_wcount(db, &t).await?);
-    }
-    db.commit_write(writes.puts, writes.deletes).await?;
-    for (triggers, schema, old_row, new_row) in &writes.after {
-        trigger::queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
-    }
+    Box::pin(writes.update_rows(db, &def, changes, ignore)).await?;
+    writes.write(db).await?;
     Ok(update_result(db, writes.matched, writes.affected))
 }
 
@@ -19875,6 +20265,12 @@ fn is_numeric_column(ty: &ColumnType) -> bool {
 /// strict mode: 1265 when it starts with a number (`'12x'`), and for any
 /// string in a DOUBLE; 1366 when an integer or DECIMAL gets none (`'abc'`).
 fn numeric_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
+    let (code, message) = numeric_text_condition(col, text, row_number);
+    diag::warning(code, || message);
+}
+
+/// The code and the text of that condition.
+fn numeric_text_condition(col: &ColumnDef, text: &str, row_number: usize) -> (u16, String) {
     let trimmed = text.trim_start();
     let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
     let unsigned = unsigned.strip_prefix('.').unwrap_or(unsigned);
@@ -19884,19 +20280,21 @@ fn numeric_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
         _ => "integer",
     };
     if leading_number || matches!(col.ty, ColumnType::Float) {
-        diag::warning(1265, || {
+        (
+            1265,
             format!(
                 "Data truncated for column '{}' at row {row_number}",
                 col.name
-            )
-        });
+            ),
+        )
     } else {
-        diag::warning(1366, || {
+        (
+            1366,
             format!(
                 "Incorrect {kind} value: '{text}' for column '{}' at row {row_number}",
                 col.name
-            )
-        });
+            ),
+        )
     }
 }
 
@@ -19951,6 +20349,53 @@ struct UpdateWrites {
     after: Vec<AfterUpdate>,
 }
 
+impl UpdateWrites {
+    /// Write what is staged, and queue the AFTER triggers of its rows.
+    async fn write(&mut self, db: &Session) -> Result<()> {
+        let mut wcounts = std::mem::take(&mut self.wcounts);
+        wcounts.sort_by_key(|name| name.to_ascii_lowercase());
+        wcounts.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+        for t in wcounts {
+            self.puts.push(bump_wcount(db, &t).await?);
+        }
+        db.commit_write(
+            std::mem::take(&mut self.puts),
+            std::mem::take(&mut self.deletes),
+        )
+        .await?;
+        for (triggers, schema, old_row, new_row) in self.after.drain(..) {
+            trigger::queue_after(db, &triggers, &schema, Some(&new_row), Some(&old_row))?;
+        }
+        Ok(())
+    }
+
+    /// Stage the updates of one table, or -- when its triggers run SQL --
+    /// write each and run its triggers before the next one is staged, as
+    /// MySQL does: a row's trigger sees the rows changed before it.
+    async fn update_rows(
+        &mut self,
+        db: &Session,
+        def: &TableDef,
+        changes: Vec<RowUpdate>,
+        ignore: bool,
+    ) -> Result<()> {
+        let trigs = catalog::load_triggers(db, &def.name).await?;
+        if !trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Update])? {
+            return stage_row_updates(db, def, changes, ignore, self, 0).await;
+        }
+        // What the statement has staged for its other tables first.
+        self.write(db).await?;
+        let cancel = db.cancel_token();
+        for (index, change) in changes.into_iter().enumerate() {
+            cancel.check()?;
+            stage_row_updates(db, def, vec![change], ignore, self, index).await?;
+            self.write(db).await?;
+            trigger::run_queued(db).await?;
+        }
+        Ok(())
+    }
+}
+
 /// AFTER UPDATE triggers to queue for one changed row: the triggers, the
 /// table's schema, the old row and the new row.
 type AfterUpdate = (
@@ -19972,12 +20417,15 @@ type AfterUpdate = (
 /// warning: a value its column cannot hold is replaced by the nearest one it
 /// can (see `Leniency`), and a row that breaks a CHECK, a key or a foreign key
 /// is left as it was while the others are written.
+///
+/// The first of `changes` is row number `first_row`, from 0, of the statement.
 async fn stage_row_updates(
     db: &Session,
     def: &TableDef,
     changes: Vec<RowUpdate>,
     ignore: bool,
     writes: &mut UpdateWrites,
+    first_row: usize,
 ) -> Result<()> {
     writes.matched += changes.len() as u64;
     // Stored generated columns are recomputed after each update.
@@ -20008,11 +20456,16 @@ async fn stage_row_updates(
             old_row,
             mut new_row,
         } = change;
-        for (i, ge) in &generated {
-            let v = predicate::eval_row(ge, &def.schema, &new_row)?;
-            let col = &def.schema.columns[*i];
-            new_row[*i] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
-        }
+        let row_index = first_row + row_index;
+        let generate = |row: &mut Vec<Value>| -> Result<()> {
+            for (i, ge) in &generated {
+                let v = predicate::eval_row(ge, &def.schema, row)?;
+                let col = &def.schema.columns[*i];
+                row[*i] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
+            }
+            Ok(())
+        };
+        generate(&mut new_row)?;
         if !before_upd.is_empty() {
             let row = trigger::Row {
                 schema: &def.schema,
@@ -20021,6 +20474,7 @@ async fn stage_row_updates(
                 number: row_index + 1,
             };
             Box::pin(trigger::before(db, &before_upd, row)).await?;
+            generate(&mut new_row)?;
         }
         if let Some(leniency) = &leniency {
             leniency.fix(def, &mut new_row, row_index + 1, &[], Some(&old_row));
@@ -20455,19 +20909,60 @@ pub async fn delete(
 
     let matches =
         mutation_matches(db, vindex, &def, &qualifier, del.selection.as_ref(), limit).await?;
-    let affected = matches.len() as u64;
     let trigs = catalog::load_triggers(db, &name).await?;
-    before_delete(db, &trigs, &def.schema, matches.iter().map(|(_, row)| row)).await?;
+    if !trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Delete])? {
+        let affected = matches.len() as u64;
+        Box::pin(delete_rows(db, &def, &name, &trigs, matches)).await?;
+        return Ok(QueryResult::Affected(affected));
+    }
+    let affected = Box::pin(delete_row_by_row(db, &def, &name, &trigs, matches)).await?;
+    Ok(QueryResult::Affected(affected))
+}
+
+/// Delete `rows` of a table whose triggers run SQL: each is deleted, its
+/// triggers run around it, before the next one, as in MySQL. How many; a row
+/// a cascade from an earlier one deleted is not there to delete.
+async fn delete_row_by_row(
+    db: &Session,
+    def: &TableDef,
+    name: &str,
+    trigs: &[catalog::TriggerDef],
+    rows: Vec<(Vec<u8>, Vec<Value>)>,
+) -> Result<u64> {
+    let cancel = db.cancel_token();
+    let mut affected = 0;
+    for (index, (key, row)) in rows.into_iter().enumerate() {
+        cancel.check()?;
+        if index > 0 && db.get(key.clone()).await?.is_none() {
+            continue;
+        }
+        affected += 1;
+        delete_rows(db, def, name, trigs, vec![(key, row)]).await?;
+        trigger::run_queued(db).await?;
+    }
+    Ok(affected)
+}
+
+/// Delete the stored rows `matches` of a table, with what references them,
+/// and queue their AFTER DELETE triggers.
+async fn delete_rows(
+    db: &Session,
+    def: &TableDef,
+    name: &str,
+    trigs: &[catalog::TriggerDef],
+    matches: Vec<(Vec<u8>, Vec<Value>)>,
+) -> Result<()> {
+    before_delete(db, trigs, &def.schema, matches.iter().map(|(_, row)| row)).await?;
 
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
-    let mut wcounts: Vec<String> = vec![name.clone()];
+    let mut wcounts: Vec<String> = vec![name.to_string()];
 
     // Foreign keys referencing this table: RESTRICT / CASCADE / SET NULL.
     if db.foreign_key_checks() {
         cascade_parent_delete(
             db,
-            &def,
+            def,
             &matches,
             &mut puts,
             &mut deletes,
@@ -20477,24 +20972,24 @@ pub async fn delete(
         .await?;
     }
 
-    let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
+    let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
     let mut deleted_rows: Vec<Vec<Value>> = Vec::new();
     for (key, row) in matches {
-        if !after_del.is_empty() {
-            deleted_rows.push(row.clone());
-        }
-        deletes.extend(index::entry_keys_for_row(&def, &row, &key)?);
+        deletes.extend(index::entry_keys_for_row(def, &row, &key)?);
         deletes.push(key);
+        if !after_del.is_empty() {
+            deleted_rows.push(row);
+        }
     }
     for t in wcounts {
         puts.push(bump_wcount(db, &t).await?);
     }
     db.commit_write(puts, deletes).await?;
-    let row_schema = trigger_schema(&trigs, &def);
+    let row_schema = trigger_schema(trigs, def);
     for row in &deleted_rows {
         trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
     }
-    Ok(QueryResult::Affected(affected))
+    Ok(())
 }
 
 /// Run a table's BEFORE DELETE triggers for `rows`, which the statement is
@@ -21105,18 +21600,9 @@ async fn multi_update(
     let mut writes = UpdateWrites::default();
     for target in per_target {
         let info = &targets[&target.qual];
-        stage_row_updates(db, &info.def, target.changes, ignore, &mut writes).await?;
+        Box::pin(writes.update_rows(db, &info.def, target.changes, ignore)).await?;
     }
-    let mut wcounts = std::mem::take(&mut writes.wcounts);
-    wcounts.sort_by_key(|name| name.to_ascii_lowercase());
-    wcounts.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-    for t in wcounts {
-        writes.puts.push(bump_wcount(db, &t).await?);
-    }
-    db.commit_write(writes.puts, writes.deletes).await?;
-    for (triggers, schema, old_row, new_row) in &writes.after {
-        trigger::queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
-    }
+    writes.write(db).await?;
     Ok(update_result(db, writes.matched, writes.affected))
 }
 
@@ -21179,10 +21665,14 @@ async fn multi_delete(
         }
     }
 
-    let mut per_table: std::collections::HashMap<
-        Vec<String>,
-        std::collections::HashMap<Vec<u8>, Vec<Value>>,
-    > = std::collections::HashMap::new();
+    // Each target's rows, in the order the join first reaches them.
+    #[derive(Default)]
+    struct TargetRows {
+        seen: std::collections::HashSet<Vec<u8>>,
+        rows: Vec<(Vec<u8>, Vec<Value>)>,
+    }
+    let mut per_table: std::collections::HashMap<Vec<String>, TargetRows> =
+        std::collections::HashMap::new();
     for joined in rows {
         if let Some(f) = &filter {
             if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
@@ -21197,15 +21687,18 @@ async fn multi_delete(
                 &info.def.storage_name(),
                 &keyenc::encode_key_coll(&pk_vals, &info.def.pk_collations())?,
             );
-            per_table.entry(q.clone()).or_default().insert(pk_key, base);
+            let target = per_table.entry(q.clone()).or_default();
+            if target.seen.insert(pk_key.clone()) {
+                target.rows.push((pk_key, base));
+            }
         }
     }
 
     let scheduled_deletes = per_table
         .values()
-        .flat_map(|rows| rows.keys().cloned())
+        .flat_map(|target| target.seen.iter().cloned())
         .collect::<std::collections::HashSet<_>>();
-    let affected = scheduled_deletes.len() as u64;
+    let mut affected = scheduled_deletes.len() as u64;
     let mut processed_deletes = std::collections::HashSet::new();
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
@@ -21216,19 +21709,33 @@ async fn multi_delete(
         Vec<Vec<Value>>,
     )> = Vec::new();
     for q in &del_quals {
-        let Some(rowsmap) = per_table.get(q) else {
+        let Some(target) = per_table.remove(q) else {
             continue;
         };
         let info = &targets[q];
-        let matches = rowsmap
-            .iter()
-            .filter(|&(key, _)| processed_deletes.insert(key.clone()))
-            .map(|(key, row)| (key.clone(), row.clone()))
+        let matches = target
+            .rows
+            .into_iter()
+            .filter(|(key, _)| processed_deletes.insert(key.clone()))
             .collect::<Vec<_>>();
         if matches.is_empty() {
             continue;
         }
         let trigs = catalog::load_triggers(db, &info.name).await?;
+        if trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Delete])? {
+            // What was deleted of the tables before is written first.
+            for table in std::mem::take(&mut wcounts) {
+                puts.push(bump_wcount(db, &table).await?);
+            }
+            db.commit_write(std::mem::take(&mut puts), std::mem::take(&mut deletes))
+                .await?;
+            affected -= matches.len() as u64;
+            affected += Box::pin(delete_row_by_row(
+                db, &info.def, &info.name, &trigs, matches,
+            ))
+            .await?;
+            continue;
+        }
         before_delete(
             db,
             &trigs,
@@ -23644,9 +24151,22 @@ const AGGREGATE_FUNCTIONS: FunctionContext = FunctionContext {
     clause: "aggregate expression",
 };
 
+/// Whether `name` is a function of ElyraSQL's own, which hides a stored one
+/// of the name.
+pub(crate) fn is_function_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    predicate::scalar_function_supported(&name)
+        || aggregate_function(&name)
+        || window_only_function(&name)
+        || matches!(name.as_str(), "grouping" | "any_value" | "hybrid")
+}
+
 fn validate_function(function: &sqlparser::ast::Function, context: FunctionContext) -> Result<()> {
     if crate::rowcmp::is_internal(function) {
         return Ok(());
+    }
+    if let Some(checked) = crate::storedfn::check_call(function) {
+        return checked;
     }
     let name = function_name(function);
     let arity = function_argument_count(function)?;
@@ -30376,7 +30896,13 @@ async fn parallel_aggregate(
     // twice. COUNT(DISTINCT) is safe because merging unions the distinct set and
     // the result is that union.s size, so it keeps its parallelism.
 
-    let workers = if plan.has_unmergeable_distinct() {
+    // Nor is one that calls a stored function: the function runs in the
+    // session, which does one thing at a time.
+    let calls = filter
+        .iter()
+        .chain(plan.arg_exprs())
+        .any(crate::storedfn::calls);
+    let workers = if calls || plan.has_unmergeable_distinct() {
         1
     } else {
         std::thread::available_parallelism()

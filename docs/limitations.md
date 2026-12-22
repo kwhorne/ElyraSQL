@@ -28,7 +28,9 @@ judge fit before deploying.
   `GET DIAGNOSTICS` are supported (see
   [MySQL compatibility](mysql-compatibility.md#signal-and-handlers)).
   Statements may be nested 64 deep. **Stored functions** (`CREATE FUNCTION`)
-  are refused (1235). **`OPEN` buffers
+  are supported since the next release (see
+  [MySQL compatibility](mysql-compatibility.md#stored-functions)); aggregate
+  and loadable ones are refused. **`OPEN` buffers
   the cursor's full result set in memory** (it is not a streaming server-side
   cursor), so cursors are intended for the modest result sets typical of
   procedural logic, not for iterating huge tables. **`CALL` returns every
@@ -40,12 +42,12 @@ judge fit before deploying.
 - Row-level triggers are supported: `CREATE TRIGGER name {BEFORE|AFTER}
   {INSERT|UPDATE|DELETE} ON t FOR EACH ROW <body>`, with `NEW.col`/`OLD.col`.
   A body is a stored procedure's: a statement or a block with variables,
-  control flow, handlers and `SIGNAL`. A BEFORE trigger's may set
-  `NEW.col`, but not run SQL statements, `SELECT ... INTO` and subqueries
-  included: the write that fires it is refused (1235). AFTER bodies run
-  arbitrary DML. Firing is depth-guarded against runaway recursion. A trigger
-  that fails undoes the statement that fired it, and what the triggers
-  before it wrote. Triggers fire on INSERT, UPDATE and DELETE, multi-table
+  control flow, handlers, `SIGNAL`, queries and DML, and a BEFORE trigger's
+  may set `NEW.col`. A trigger may read a table that a statement around it
+  uses, and not write it (1442). Triggers that fire triggers nest at most 32
+  deep. A trigger that fails undoes the statement that fired it, and what the
+  triggers before it wrote. A table whose triggers run SQL is written one row
+  at a time. Triggers fire on INSERT, UPDATE and DELETE, multi-table
   UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
   and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` are refused
   (1235).
@@ -64,7 +66,7 @@ judge fit before deploying.
 - **Named windows** are supported: `... OVER w ... WINDOW w AS (PARTITION BY ...
   ORDER BY ...)`, including `OVER (w ...)` inheriting a named window.
 - `RANGE` frames with a number or an `INTERVAL`, and `GROUPS` frames (which
-  MySQL refuses), are supported. Other gaps include user-defined functions and
+  MySQL refuses), are supported. Other gaps include scheduled
   events.
 - **A correlated subquery inside an aggregate expression** is not supported —
   `SUM(CASE WHEN t.col IN (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`,

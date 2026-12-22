@@ -50,6 +50,7 @@ pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statemen
     }
     // `DATE '2024-01-15'` and the other typed temporal literals (see the module).
     crate::temporal::rewrite(&mut statements);
+    crate::storedfn::name_calls(&mut statements);
     refuse_returning(sql, &statements)?;
     Ok(statements)
 }

@@ -225,6 +225,17 @@ fn kind(e: &Expr, schema: Option<&Schema>) -> Result<Kind> {
         Expr::CompoundIdentifier(parts) => column(parts, schema, e)?,
         Expr::Nested(inner) => of(inner)?,
         Expr::Collate { .. } if crate::predicate::read_value(e).is_some() => text("utf8mb4_bin", 2),
+        Expr::Function(f) if crate::storedfn::of_call(f).is_some() => {
+            let column = crate::storedfn::return_column(f).ok_or_else(|| unknown(e))?;
+            match column.ty {
+                ColumnType::Text => match column.collation {
+                    Collation::Ci => text(DEFAULT, 4),
+                    Collation::Bin => text(BIN, 4),
+                },
+                ColumnType::Json => text(BIN, 4),
+                _ => text(BINARY, 4),
+            }
+        }
         Expr::Collate { collation, .. } => {
             let name = collation.0.last().ok_or_else(|| unknown(e))?;
             Collation::explicit(&name.value)?;

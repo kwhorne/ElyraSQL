@@ -26,8 +26,8 @@ use crate::{Engine, IntoTarget, QueryResult, Session};
 const CASE_OPERAND: &str = "__elyra_case_operand";
 
 /// Runs a body as an account, with an engine for its SQL statements. A
-/// BEFORE trigger runs inside the statement that writes the row, where there
-/// is none: an SQL statement in it is refused (1235).
+/// BEFORE trigger's is its session's; without one (`Session::new`) an SQL
+/// statement in it is refused (1235).
 pub(crate) struct Runner<'a> {
     pub(crate) engine: Option<&'a Engine>,
     pub(crate) sess: &'a Session,
@@ -42,6 +42,16 @@ pub(crate) struct Frame<'r> {
     pub(crate) env: HashMap<String, Value>,
     pub(crate) ctx: ProcCtx,
     pub(crate) row: Option<TriggerRow<'r>>,
+    pub(crate) returns: Option<Returns<'r>>,
+}
+
+/// What a function returns.
+pub(crate) struct Returns<'r> {
+    pub(crate) declared: &'r exec::Declared,
+    /// What an error of the conversion to its type calls the result.
+    pub(crate) name: &'r str,
+    /// The value, once `RETURN` has run.
+    pub(crate) value: Option<Value>,
 }
 
 /// The row a trigger runs for.
@@ -62,7 +72,39 @@ enum Checked<T> {
     Handled(Flow),
 }
 
+/// What an OUT or INOUT argument of a `CALL` in a body names.
+enum OutTarget {
+    /// A local variable or parameter.
+    Local(String),
+    /// `NEW.column` in a BEFORE trigger.
+    New(String),
+}
+
 impl Frame<'_> {
+    /// The local variable or `NEW` column that `arg`, an OUT or INOUT
+    /// argument, is, and its value; `None` when it is neither.
+    fn out_target(&self, arg: &str) -> Result<Option<(OutTarget, Value)>> {
+        let name = crate::user_var_name(arg);
+        if let Some(value) = self.env.get(&name.to_ascii_lowercase()) {
+            return Ok(Some((OutTarget::Local(name), value.clone())));
+        }
+        let Some(row) = self.row.as_ref().filter(|row| row.before) else {
+            return Ok(None);
+        };
+        let mut tokens = proc::Tokens::new(arg);
+        if !tokens.is_word("new") || tokens.kind(1) != Some(crate::SpanTok::Punct(b'.')) {
+            return Ok(None);
+        }
+        tokens.advance(2);
+        let Some(column) = tokens.name() else {
+            return Ok(None);
+        };
+        let at = exec::trigger_column(row.schema, &column, "NEW")?;
+        let new = row.new.as_deref().ok_or_else(no_new_row)?;
+        let value = new.get(at).cloned().unwrap_or(Value::Null);
+        Ok(Some((OutTarget::New(column), value)))
+    }
+
     /// `sql` with the trigger's `NEW.col` and `OLD.col` as literals.
     fn with_row(&self, sql: &str) -> Result<String> {
         match &self.row {
@@ -251,9 +293,16 @@ impl Runner<'_> {
         if reads_area && outcome.is_ok() {
             return Ok(Flow::Normal);
         }
-        self.handle(outcome, rest, frame)
-            .await
-            .map(|flow| flow.unwrap_or(Flow::Normal))
+        let returned = matches!(stmt, ProcStmt::Return(_)) && outcome.is_ok();
+        let flow = self
+            .handle(outcome, rest, frame)
+            .await?
+            .unwrap_or(Flow::Normal);
+        Ok(match flow {
+            // Whatever a handler did for a warning of it.
+            Flow::Normal if returned => Flow::Return,
+            flow => flow,
+        })
     }
 
     /// Offer what an instruction raised to the handlers: its error, or else
@@ -394,7 +443,7 @@ impl Runner<'_> {
         ctx.handlers.extend(inactive);
         Ok(match ran? {
             // An outer block's EXIT handler took a condition of the action.
-            flow @ Flow::Exit(_) => flow,
+            flow @ (Flow::Exit(_) | Flow::Return) => flow,
             _ => match kind {
                 HandlerKind::Exit => Flow::Exit(depth),
                 HandlerKind::Continue => Flow::Normal,
@@ -795,9 +844,38 @@ impl Runner<'_> {
                 }
                 None => self.sql(sql, frame).await,
             },
+            ProcStmt::Return(expr) => {
+                let Some((declared, name)) = frame.returns.as_ref().map(|r| (r.declared, r.name))
+                else {
+                    return Err(crate::routine_check::return_outside_function());
+                };
+                let _strict = diag::strict_write(self.sess.strict_sql_mode());
+                let (value, source) = match declared.var().and_then(|ty| frame.field(expr, ty)) {
+                    Some(field) => field,
+                    None => (self.eval(expr, frame).await?, Source::of_literal(expr)),
+                };
+                let value = declared.hold(self.sess, value, &source, name)?;
+                if let Some(returns) = &mut frame.returns {
+                    returns.value = Some(value);
+                }
+                Ok(())
+            }
             // Control flow and declarations: `run` has them.
             _ => Ok(()),
         }
+    }
+
+    /// Set `NEW.column` of a BEFORE trigger's row.
+    fn set_new(&self, column: &str, value: Value, frame: &mut Frame<'_>) -> Result<()> {
+        let Some(row) = frame.row.as_mut().filter(|row| row.before) else {
+            return Err(match frame.row {
+                Some(_) => new_not_changeable(),
+                None => sysvars::unknown(&format!("NEW.{column}")),
+            });
+        };
+        let (schema, number) = (row.schema, row.row_number);
+        let new = row.new.as_deref_mut().ok_or_else(no_new_row)?;
+        exec::set_new_column(self.sess, schema, new, column, value, number)
     }
 
     async fn set(&self, target: &SetTarget, expr: &str, frame: &mut Frame<'_>) -> Result<()> {
@@ -815,15 +893,7 @@ impl Runner<'_> {
                     let _strict = diag::strict_write(self.sess.strict_sql_mode());
                     self.eval(expr, frame).await?
                 };
-                let Some(row) = frame.row.as_mut().filter(|row| row.before) else {
-                    return Err(match frame.row {
-                        Some(_) => new_not_changeable(),
-                        None => sysvars::unknown(&format!("NEW.{column}")),
-                    });
-                };
-                let (schema, number) = (row.schema, row.row_number);
-                let new = row.new.as_deref_mut().ok_or_else(no_new_row)?;
-                return exec::set_new_column(self.sess, schema, new, column, value, number);
+                return self.set_new(column, value, frame);
             }
             // A bare name is a variable of the program when it has one of the
             // name, and a system variable otherwise. An earlier version made
@@ -873,6 +943,11 @@ impl Runner<'_> {
                 }
             }
         }
+        // A local variable is stored as a column is, and so is the query that
+        // gives it its value: `CAST('x' AS SIGNED)` is an error in strict mode.
+        let local = targets.iter().any(|t| matches!(t, IntoTarget::Local(_)));
+        let _strict =
+            diag::strict_write(diag::in_strict_write() || local && self.sess.strict_sql_mode());
         let query = frame.with_variables(query)?;
         let (schema, row, more) = Box::pin(self.engine()?.select_into_row(
             &query,
@@ -917,7 +992,7 @@ impl Runner<'_> {
         &self,
         sql: &str,
         frame: &Frame<'_>,
-    ) -> Result<Option<(String, Vec<(String, String)>)>> {
+    ) -> Result<Option<(String, Vec<(OutTarget, String)>)>> {
         static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (Some(open), Some(close)) = (sql.find('('), sql.rfind(')')) else {
             return Ok(None);
@@ -932,15 +1007,14 @@ impl Runner<'_> {
             if *mode == crate::proc::ParamMode::In {
                 continue;
             }
-            let name = crate::user_var_name(arg);
-            let Some(value) = frame.env.get(&name.to_ascii_lowercase()) else {
+            let Some((target, value)) = frame.out_target(arg)? else {
                 continue;
             };
             let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let variable = format!("__elyra_out_{call}");
-            self.sess.set_user_var(&variable, value.clone());
+            self.sess.set_user_var(&variable, value);
             *arg = format!("@{variable}");
-            locals.push((name, variable));
+            locals.push((target, variable));
         }
         let text = format!("{}{}{}", &sql[..=open], args.join(","), &sql[close..]);
         Ok((!locals.is_empty()).then_some((text, locals)))
@@ -962,8 +1036,23 @@ impl Runner<'_> {
             let value = self.sess.user_var(variable);
             self.sess.remove_user_var(variable);
             if ran.is_ok() {
-                // The parameter it comes from is a variable too.
-                self.assign(local, value, &Source::Varchar, frame)?;
+                match local {
+                    // The parameter it comes from is a variable too.
+                    OutTarget::Local(name) => self.assign(name, value, &Source::Varchar, frame)?,
+                    OutTarget::New(column) => self.set_new(column, value, frame)?,
+                }
+            }
+        }
+        if self.sess.in_trigger() {
+            if let Ok(results) = &ran {
+                if results.iter().any(|r| matches!(r, QueryResult::Rows(_))) {
+                    return Err(crate::routine_check::result_set_in(
+                        match self.sess.in_function() {
+                            true => "function",
+                            false => "trigger",
+                        },
+                    ));
+                }
             }
         }
         let results = match ran {
@@ -1081,6 +1170,9 @@ pub(crate) fn no_new_row() -> Error {
 fn is_query(expr: &str) -> bool {
     const FUNCTIONS: [&str; 3] = ["row_count", "last_insert_id", "found_rows"];
     let lower = expr.to_ascii_lowercase();
+    if crate::storedfn::text_calls(expr) {
+        return true;
+    }
     if !lower.contains("select") && !FUNCTIONS.iter().any(|f| lower.contains(f)) {
         return false;
     }

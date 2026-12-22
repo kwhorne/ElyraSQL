@@ -181,6 +181,8 @@ pub struct Diagnostics {
     /// (see [`statement_clock`]).
     started: AtomicI64,
     offset: AtomicI64,
+    /// The stored functions the statement may call (see `crate::storedfn`).
+    functions: Mutex<crate::storedfn::Held>,
 }
 
 impl Default for Diagnostics {
@@ -204,6 +206,7 @@ impl Default for Diagnostics {
             today: AtomicI64::new(i64::MIN),
             started: AtomicI64::new(i64::MIN),
             offset: AtomicI64::new(0),
+            functions: Mutex::default(),
         }
     }
 }
@@ -211,6 +214,12 @@ impl Default for Diagnostics {
 impl Diagnostics {
     fn kept(&self) -> std::sync::MutexGuard<'_, Vec<Condition>> {
         self.conditions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The stored functions the statement may call, and what it calls them
+    /// from.
+    pub(crate) fn functions_mut(&self) -> std::sync::MutexGuard<'_, crate::storedfn::Held> {
+        self.functions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// A statement from the client starts: the area is cleared unless the
