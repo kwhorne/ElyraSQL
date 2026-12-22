@@ -3588,6 +3588,50 @@ pub async fn show_index(db: &Session, name: &str) -> Result<QueryResult> {
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
+/// 1176 for an index hint that names an index its table does not have. What is
+/// not a stored table -- a CTE, or a table that is not there, which the
+/// statement itself reports -- has nothing to look in.
+pub(crate) async fn check_index_hints(
+    db: &Session,
+    hints: &[crate::stmtform::IndexHint],
+) -> Result<()> {
+    for hint in hints {
+        let Ok(table) = stored_table_ident(db, &hint.relation) else {
+            continue;
+        };
+        // A view has no index to name.
+        let indexes = match catalog::load(db, &table).await {
+            Ok(def) => {
+                let primary = (!def.pk_cols.is_empty()).then(|| "PRIMARY".to_string());
+                let names = def.indexes.iter().map(|index| index.name.clone());
+                primary.into_iter().chain(names).collect()
+            }
+            Err(_) if catalog::load_view(db, &table).await?.is_some() => Vec::new(),
+            Err(_) => continue,
+        };
+        let missing = hint
+            .indexes
+            .iter()
+            .find(|index| !indexes.iter().any(|have| have.eq_ignore_ascii_case(index)));
+        if let Some(index) = missing {
+            let shown = match (&hint.alias, hint.relation.0.last()) {
+                (Some(alias), _) => alias.value.as_str(),
+                (None, Some(name)) => name.value.as_str(),
+                (None, None) => table.as_str(),
+            };
+            return Err(Error::Raised(
+                1176,
+                format!("Key '{index}' doesn't exist in table '{shown}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn no_derived_alias() -> Error {
+    Error::Raised(1248, "Every derived table must have its own alias".into())
+}
+
 /// The working relation `tf` names, if it names one of this session's (a
 /// recursive CTE's rows; see `Session::local_relation`).
 fn local_relation(db: &Session, tf: &TableFactor) -> Option<crate::session::LocalRelation> {
@@ -5382,10 +5426,18 @@ async fn create_table_as(
         }
         v
     };
-    if columns.len() != qschema.columns.len() {
-        // MySQL has the declared columns beside the query's.
+    // MySQL has the declared columns beside the query's, but for those of one
+    // name. A query's column was stored in the declared one at its place.
+    let same = columns.len() == qschema.columns.len()
+        && columns
+            .iter()
+            .zip(&qschema.columns)
+            .all(|(declared, selected)| {
+                predicate::identifier_eq(&declared.name, column_name(selected))
+            });
+    if !same {
         return Err(Error::Unsupported(
-            "CREATE TABLE (columns) SELECT with another number of columns than the query".into(),
+            "CREATE TABLE (columns) SELECT whose columns are not the query's, in its order".into(),
         ));
     }
 
@@ -7944,6 +7996,123 @@ pub(crate) async fn check_insert_columns(db: &Session, ins: &Insert) -> Result<(
     check_generated_targets(&target, &def)
 }
 
+/// What the word `DEFAULT` in a list of values stands for in the column at
+/// `at`: its default; NULL where the row is to be given its value, as in an
+/// `AUTO_INCREMENT` column or a generated one; and 1364 where there is none.
+fn written_default(db: &Session, def: &TableDef, at: usize) -> Result<Expr> {
+    let column = &def.schema.columns[at];
+    let null = Expr::Value(sqlparser::ast::Value::Null);
+    if def.has_col_meta() {
+        let meta = def.meta(at);
+        if let Some(default) = &meta.default {
+            let mut default = parse_scalar_expr(default)?;
+            crate::sessfn::rewrite_identity(
+                &mut default,
+                &db.identity(),
+                db.definer(),
+                &db.current_role(),
+            );
+            return Ok(default);
+        }
+        if meta.auto_increment || meta.generated.is_some() {
+            return Ok(null);
+        }
+    }
+    if column.nullable {
+        return Ok(null);
+    }
+    Err(Error::NoDefault(column.name.clone()))
+}
+
+/// The row a value of an INSERT's list reads when it names a column, as
+/// MySQL has it: the `values` before it in their columns, and in the others
+/// their defaults, or what stands for none.
+fn row_so_far(
+    db: &Session,
+    def: &TableDef,
+    target: &[usize],
+    values: &[Value],
+    ignore: bool,
+) -> Result<Vec<Value>> {
+    let mut row = Vec::with_capacity(def.schema.columns.len());
+    for (at, column) in def.schema.columns.iter().enumerate() {
+        let assigned = target.iter().zip(values).find(|(slot, _)| **slot == at);
+        row.push(match assigned {
+            Some((_, value)) => coerce_assigned(db, value.clone(), column, ignore, 1)?,
+            None => match written_default(db, def, at) {
+                Ok(default) => coerce(eval_expr(&default)?, &column.ty, &column.name)?,
+                Err(_) => implicit_column_value(&column.ty).unwrap_or(Value::Null),
+            },
+        });
+    }
+    Ok(row)
+}
+
+/// The condition the rows written to `PARTITION (...)` are held to.
+async fn written_partitions(
+    db: &Session,
+    name: &str,
+    ins: &Insert,
+    named: &[Expr],
+) -> Result<Expr> {
+    let (column, condition) = crate::partsel::written(db, name, named).await?;
+    if let Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(sets)) = &ins.on {
+        let moves = |a: &Assignment| {
+            matches!(&a.target, AssignmentTarget::ColumnName(name)
+                if name.0.last().is_some_and(|c| c.value.eq_ignore_ascii_case(&column)))
+        };
+        if sets.iter().any(moves) {
+            return Err(Error::Unsupported(
+                "INSERT INTO t PARTITION (...) that updates the partitioning column".into(),
+            ));
+        }
+    }
+    Ok(condition)
+}
+
+/// The rows of an INSERT's list of values, evaluated.
+async fn listed_rows(
+    db: &Session,
+    vindex: &VectorRegistry,
+    ins: &Insert,
+    def: &TableDef,
+    target: &[usize],
+    expr_rows: &[Vec<Expr>],
+) -> Result<Vec<Vec<Value>>> {
+    let mut out = Vec::with_capacity(expr_rows.len());
+    let mut defaults: Vec<Option<Expr>> = vec![None; target.len()];
+    for exprs in expr_rows {
+        let mut row = Vec::with_capacity(exprs.len());
+        for (at, expr) in exprs.iter().enumerate() {
+            if is_default_keyword(expr) && at < target.len() {
+                if defaults[at].is_none() {
+                    defaults[at] = Some(written_default(db, def, target[at])?);
+                }
+                row.push(defaults[at].as_ref().map_or(Ok(Value::Null), eval_expr)?);
+                continue;
+            }
+            let resolved;
+            let expr = if expr_has_subquery(expr) {
+                resolved = resolve_subqueries(db, vindex, expr.clone()).await?;
+                &resolved
+            } else {
+                expr
+            };
+            let value = match eval_expr(expr) {
+                // It names a column: of the row as far as it is made.
+                Err(error) if error.mysql_code() == 1054 => {
+                    let made = row_so_far(db, def, target, &row, ins.ignore)?;
+                    predicate::eval_row(expr, &def.schema, &made)
+                }
+                value => value,
+            };
+            row.push(value?);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
 pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Result<QueryResult> {
     // In strict mode, without IGNORE, MySQL makes some warnings errors.
     let _strict = diag::strict_write(db.strict_sql_mode() && !ins.ignore);
@@ -7960,22 +8129,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // here) or from `INSERT ... SELECT` (executed through the query engine).
     let mut from_select = false;
     let rows: Vec<Vec<Value>> = match source_rows(source)? {
-        Some(expr_rows) => {
-            let mut out = Vec::with_capacity(expr_rows.len());
-            for exprs in expr_rows {
-                let mut row = Vec::with_capacity(exprs.len());
-                for expr in exprs {
-                    if expr_has_subquery(expr) {
-                        let resolved = resolve_subqueries(db, vindex, expr.clone()).await?;
-                        row.push(eval_expr(&resolved)?);
-                    } else {
-                        row.push(eval_expr(expr)?);
-                    }
-                }
-                out.push(row);
-            }
-            out
-        }
+        Some(rows) => Box::pin(listed_rows(db, vindex, &ins, &def, &target, rows)).await?,
         None => {
             from_select = true;
             // Counted whether or not the query has rows.
@@ -8001,7 +8155,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     if ins.replace_into {
         events.push(catalog::TrigEvent::Delete);
     }
+    let partitions = match &ins.partitioned {
+        Some(named) => Some(Box::pin(written_partitions(db, &name, &ins, named)).await?),
+        None => None,
+    };
     let insert = InsertInto {
+        partitions: partitions.as_ref(),
         ins: &ins,
         name: &name,
         def: &def,
@@ -8046,6 +8205,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
 /// An INSERT or REPLACE, its rows evaluated.
 struct InsertInto<'a> {
     ins: &'a Insert,
+    /// What `PARTITION (...)` holds the rows to.
+    partitions: Option<&'a Expr>,
     name: &'a str,
     def: &'a TableDef,
     target: &'a [usize],
@@ -8094,6 +8255,7 @@ async fn insert_rows(
 ) -> Result<Inserted> {
     let InsertInto {
         ins,
+        partitions,
         name,
         def,
         target,
@@ -8428,6 +8590,20 @@ async fn insert_rows(
                 continue;
             }
             other => other?,
+        }
+
+        if let Some(condition) = partitions {
+            if !predicate::truthy(&predicate::eval_row(condition, &def.schema, &row)?) {
+                let error = Error::Raised(
+                    1748,
+                    "Found a row not matching the given partition set".into(),
+                );
+                if ignore {
+                    ignored(&error);
+                    continue;
+                }
+                return Err(error);
+            }
         }
 
         let key = if has_pk {
@@ -9615,6 +9791,7 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
         sess.definer(),
         &sess.current_role(),
     );
+    crate::sessfn::rewrite_scalar(&mut e, sess);
     predicate::eval_row(&e, &Schema::new(vec![]), &[])
 }
 
@@ -11230,6 +11407,39 @@ fn factor_names(factor: &TableFactor) -> Vec<String> {
     }
 }
 
+/// `query`, whose body is `inner` in parentheses. The ORDER BY and LIMIT
+/// written after them apply to what `inner`'s own leave; they were dropped.
+async fn select_in_parentheses(
+    db: &Session,
+    vindex: &VectorRegistry,
+    query: &SqlQuery,
+    inner: &SqlQuery,
+) -> Result<QueryResult> {
+    let bare = query.order_by.is_none() && query.limit.is_none() && query.offset.is_none();
+    let locks = !query.locks.is_empty() && inner.locks.is_empty();
+    if bare && !locks {
+        return Box::pin(select(db, vindex, inner)).await;
+    }
+    let mut merged = Box::new(inner.clone());
+    if locks {
+        merged.locks = query.locks.clone();
+    }
+    if bare {
+        return Box::pin(select(db, vindex, &merged)).await;
+    }
+    if merged.limit.is_none() && merged.offset.is_none() {
+        if query.order_by.is_some() {
+            merged.order_by = query.order_by.clone();
+        }
+        merged.limit = query.limit.clone();
+        merged.offset = query.offset.clone();
+        return Box::pin(select(db, vindex, &merged)).await;
+    }
+    let (schema, mut rows) = Box::pin(run_subquery_capped(db, vindex, &merged, usize::MAX)).await?;
+    finish_rows(query, &schema, &mut rows)?;
+    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
+}
+
 async fn select_inner(
     db: &Session,
     vindex: &VectorRegistry,
@@ -11284,9 +11494,9 @@ async fn select_inner(
     if matches!(query.body.as_ref(), SetExpr::SetOperation { .. }) {
         return Box::pin(execute_set_query(db, vindex, query)).await;
     }
-    // A parenthesised subquery as the whole body.
+    // A parenthesised query as the whole body.
     if let SetExpr::Query(inner) = query.body.as_ref() {
-        return Box::pin(select(db, vindex, inner)).await;
+        return Box::pin(select_in_parentheses(db, vindex, query, inner)).await;
     }
 
     // SELECT DISTINCT: applied after projection and before OFFSET/LIMIT. Run the
@@ -14678,6 +14888,13 @@ fn bind_qualified_wildcards(db: &Session, query: &SqlQuery) -> Result<Option<Sql
     Ok(Some(bound))
 }
 
+/// The columns of a set operation, `VALUES ROW(...), ...` among them, without
+/// running it.
+pub(crate) async fn describe_set_query(db: &Session, query: &SqlQuery) -> Result<Schema> {
+    let normalized = qualifiers_normalized(query, &db.database())?;
+    Box::pin(static_query_schema(db, &normalized, None)).await
+}
+
 pub(crate) async fn describe_relation_schema(
     db: &Session,
     relation: &TableFactor,
@@ -15145,9 +15362,7 @@ async fn load_relation(
         ..
     } = tf
     {
-        let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| {
-            Error::Query("a derived table (FROM (SELECT ...)) needs an alias".into())
-        })?;
+        let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| no_derived_alias())?;
         let (mut schema, rows) = run_subquery_schema(db, vindex, subquery).await?;
         if !merged_by_mysql(subquery) {
             stored_interval_texts(&mut schema);
@@ -15158,9 +15373,7 @@ async fn load_relation(
     }
 
     if matches!(tf, TableFactor::Derived { .. }) {
-        return Err(Error::Query(
-            "a derived table (FROM (SELECT ...)) needs an alias".into(),
-        ));
+        return Err(no_derived_alias());
     }
 
     // A join in parentheses that `nestjoin::flatten` could not take apart --
@@ -20253,21 +20466,23 @@ pub async fn update(
         check.tick()?;
         let mut new_row = old_row.clone();
         for (idx, value) in &values {
-            // Assignment RHS may reference existing column values.
+            // Left to right, as in MySQL: a value reads the columns the
+            // assignments before it have set. It read the row as it was, so
+            // `SET a = a + 1, b = a` gave `b` the old `a`.
             let expr = match value {
                 RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
                 RowExpr::PerRow(expr) => {
-                    let bound = bind_outer(db, expr, &qualifier, &def.schema, &old_row);
+                    let bound = bind_outer(db, expr, &qualifier, &def.schema, &new_row);
                     std::borrow::Cow::Owned(
-                        resolve_subqueries_with_outer(db, vindex, bound, &def.schema, &old_row)
+                        resolve_subqueries_with_outer(db, vindex, bound, &def.schema, &new_row)
                             .await?,
                     )
                 }
             };
-            let v = predicate::eval_row(&expr, &def.schema, &old_row)?;
+            let v = predicate::eval_row(&expr, &def.schema, &new_row)?;
             let col = &def.schema.columns[*idx];
             new_row[*idx] =
-                coerce_assigned_over(db, v, &old_row[*idx], col, ignore, row_index + 1)?;
+                coerce_assigned_over(db, v, &new_row[*idx], col, ignore, row_index + 1)?;
         }
         changes.push(RowUpdate {
             old_key,
@@ -24897,9 +25112,7 @@ async fn static_factor_schema(
             subquery, alias, ..
         } => {
             let schema = Box::pin(static_query_schema_scoped(db, subquery, outer, ctes)).await?;
-            let alias = alias.as_ref().ok_or_else(|| {
-                Error::Query("a derived table (FROM (SELECT ...)) needs an alias".into())
-            })?;
+            let alias = alias.as_ref().ok_or_else(|| no_derived_alias())?;
             let alias_columns = alias
                 .columns
                 .iter()
@@ -28532,6 +28745,29 @@ fn flatten_union_chain<'a>(
     branches
 }
 
+/// `query`'s ORDER BY, OFFSET and LIMIT over `rows`, the result of its body.
+fn finish_rows(query: &SqlQuery, schema: &Schema, rows: &mut Vec<Vec<Value>>) -> Result<()> {
+    let order: Vec<(Expr, bool)> = match &query.order_by {
+        Some(ob) => ob
+            .exprs
+            .iter()
+            .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
+            .collect(),
+        None => Vec::new(),
+    };
+    order_output_rows(rows, schema, &order)?;
+    let offset = match &query.offset {
+        Some(o) => eval_usize(&o.value)?,
+        None => 0,
+    };
+    let limit = match &query.limit {
+        Some(e) => Some(eval_usize(e)?),
+        None => None,
+    };
+    apply_offset_limit(rows, offset, limit);
+    Ok(())
+}
+
 async fn execute_set_query(
     db: &Session,
     vindex: &VectorRegistry,
@@ -28667,24 +28903,7 @@ async fn execute_set_query(
     }
 
     // Outer ORDER BY / LIMIT / OFFSET over the combined result.
-    let order_exprs: Vec<(Expr, bool)> = match &query.order_by {
-        Some(ob) => ob
-            .exprs
-            .iter()
-            .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
-            .collect(),
-        None => Vec::new(),
-    };
-    order_output_rows(&mut out, &schema, &order_exprs)?;
-    let offset = match &query.offset {
-        Some(o) => eval_usize(&o.value)?,
-        None => 0,
-    };
-    let limit = match &query.limit {
-        Some(e) => Some(eval_usize(e)?),
-        None => None,
-    };
-    apply_offset_limit(&mut out, offset, limit);
+    finish_rows(query, &schema, &mut out)?;
     // Any branch can put a NULL in a column NOT NULL in every branch's
     // description; such a column is nullable, as MySQL describes it.
     let mut schema = schema;

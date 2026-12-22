@@ -482,6 +482,8 @@ pub struct State {
     last_insert_id: std::sync::atomic::AtomicI64,
     /// `ROW_COUNT()` -- rows changed by the last DML (-1 after a SELECT/DDL).
     row_count: std::sync::atomic::AtomicI64,
+    /// `FOUND_ROWS()`; the last result's stream counts in it as it is read.
+    found_rows: Arc<std::sync::atomic::AtomicU64>,
     /// The client connected with `CLIENT_FOUND_ROWS`: an UPDATE, and an
     /// `ON DUPLICATE KEY UPDATE` that hits a row, count the rows they matched
     /// instead of the rows they changed (see [`Session::client_found_rows`]).
@@ -679,6 +681,7 @@ impl Session {
             kept_global_locks: Mutex::new(Vec::new()),
             last_insert_id: std::sync::atomic::AtomicI64::new(0),
             row_count: std::sync::atomic::AtomicI64::new(-1),
+            found_rows: Arc::default(),
             client_found_rows: std::sync::atomic::AtomicBool::new(false),
             cancel: Arc::new(elyra_core::cancel::QueryCancel::new()),
             identity: Mutex::new(crate::sessfn::Identity::default()),
@@ -1323,6 +1326,22 @@ impl Session {
     pub fn set_row_count(&self, n: i64) {
         self.row_count
             .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Value returned by `FOUND_ROWS()`.
+    pub fn found_rows(&self) -> u64 {
+        self.found_rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_found_rows(&self, n: u64) {
+        self.found_rows
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Let `FOUND_ROWS()` count the rows of `stream`, whose query left out the
+    /// first `skipped`.
+    pub(crate) fn count_found_rows(&self, stream: &mut crate::RowStream, skipped: usize) {
+        stream.count_in(self.found_rows.clone(), skipped);
     }
 
     /// Whether the client asked for found rows (`CLIENT_FOUND_ROWS`) when it

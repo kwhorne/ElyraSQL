@@ -36,6 +36,9 @@ mod dialect;
 pub mod embedix;
 mod eval;
 mod exec;
+#[cfg(test)]
+mod found_rows_tests;
+mod foundrows;
 mod ft;
 mod fullgroup;
 #[cfg(test)]
@@ -50,6 +53,8 @@ mod hexlit_tests;
 mod hybrid;
 mod idalloc;
 mod index;
+#[cfg(test)]
+mod index_hint_tests;
 mod indexddl;
 mod interval;
 #[cfg(test)]
@@ -72,6 +77,9 @@ mod only_full_group_by_tests;
 mod opprec;
 pub mod params;
 #[cfg(test)]
+mod partition_selection_tests;
+mod partsel;
+#[cfg(test)]
 mod pasted_mark_tests;
 mod plancache;
 mod predicate;
@@ -83,6 +91,8 @@ mod prepared_full_group_by_tests;
 mod privilege_error_tests;
 mod proc;
 mod procrun;
+#[cfg(test)]
+mod recorded;
 mod renameuser;
 #[cfg(test)]
 mod role_host_tests;
@@ -106,6 +116,8 @@ mod stored_program_tests;
 mod temporal;
 mod uniontype;
 #[cfg(test)]
+mod value_list_tests;
+#[cfg(test)]
 mod variable_type_tests;
 #[cfg(test)]
 mod window_from_tests;
@@ -120,6 +132,7 @@ mod signal;
 mod sort;
 pub mod sqllex;
 pub mod sqlprepare;
+mod stmtform;
 #[cfg(test)]
 mod stored_function_tests;
 mod storedfn;
@@ -1265,11 +1278,14 @@ impl Engine {
         sess: &Session,
     ) -> Result<Value> {
         let expr = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
-        if !storedfn::text_calls(&expr) {
+        if !procrun::is_query(&expr) {
             return exec::eval_scalar_as(sess, &expr);
         }
         let query = format!("SELECT {expr}");
+        let (row_count, found_rows) = (sess.row_count(), sess.found_rows());
         let row = Box::pin(self.select_into_row(&query, 1, privilege, user, sess)).await?;
+        sess.set_row_count(row_count);
+        sess.set_found_rows(found_rows);
         Ok(row.1.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
     }
 
@@ -1332,6 +1348,9 @@ impl Engine {
         let Statement::Query(q) = &stmts[0] else {
             return None;
         };
+        if matches!(q.body.as_ref(), SetExpr::SetOperation { .. }) {
+            return exec::describe_set_query(sess, q).await.ok();
+        }
         let SetExpr::Select(sel) = q.body.as_ref() else {
             return None;
         };
@@ -1555,9 +1574,17 @@ impl Engine {
         match &mut result {
             Err(error) => diagnostics.push_error(error),
             Ok(results) => {
+                let called = sqllex::keyword_at(sql.trim_start(), 0, "call");
                 for result in results.iter_mut() {
                     match result {
-                        QueryResult::Rows(rows) => rows.set_diagnostics(diagnostics.clone()),
+                        QueryResult::Rows(rows) => {
+                            rows.set_diagnostics(diagnostics.clone());
+                            // A SHOW's rows. (A CALL's statements were counted
+                            // as they ran.)
+                            if !rows.is_counted() && !called {
+                                sess.count_found_rows(rows, 0);
+                            }
+                        }
                         QueryResult::Insert { info, .. }
                         | QueryResult::AffectedInfo { info, .. } => {
                             count_warnings(info, diagnostics.warning_count())
@@ -2724,7 +2751,7 @@ impl Engine {
         // @user variables are substituted below, which used to turn `INTO @y`
         // into `INTO <value of @y>` -- a syntax error, or an INTO the parser
         // took and the engine ignored, returning the row instead.
-        if head.starts_with("select") {
+        if starts_query(&head) {
             if let Some(split) = split_select_into(trimmed) {
                 let (query, targets) = split?;
                 // Outside a procedure only @variables exist, as in MySQL.
@@ -2736,6 +2763,7 @@ impl Engine {
                 let (_, row, more) = self
                     .select_into_row(&query, targets.len(), privilege, user, sess)
                     .await?;
+                let found = u64::from(row.is_some());
                 if let Some(row) = row {
                     for (target, value) in targets.iter().zip(row) {
                         if let IntoTarget::User(name) = target {
@@ -2746,29 +2774,18 @@ impl Engine {
                 if more {
                     return Err(Error::TooManyRows);
                 }
-                return Ok(vec![QueryResult::empty_ok()]);
+                sess.set_row_count(found as i64);
+                return Ok(vec![QueryResult::Affected(found)]);
             }
         }
 
-        let Frontend {
-            mut statements,
-            update_modifiers,
-            dml_limit,
-        } = self.parse_frontend(sql, sess)?;
+        let mut frontend = self.parse_frontend(sql, sess)?;
         // A prepared statement run from its text, its values put in.
         if let Some(names) = sess.take_parameter_names() {
-            sqlprepare::name_parameter_items(&mut statements, &names);
+            sqlprepare::name_parameter_items(&mut frontend.statements, &names);
         }
-        self.run_statements(
-            statements,
-            privilege,
-            user,
-            sess,
-            update_modifiers,
-            dml_limit,
-            None,
-        )
-        .await
+        self.run_statements(frontend, privilege, user, sess, None)
+            .await
     }
 
     /// What a text as a client wrote it is checked for before it runs
@@ -2884,14 +2901,14 @@ impl Engine {
             .unwrap_or("");
         if !matches!(
             first,
-            "select" | "insert" | "replace" | "update" | "delete" | "with"
+            "select" | "insert" | "replace" | "update" | "delete" | "with" | "table" | "values"
         ) {
             return None;
         }
         // `SELECT ... INTO @var` assigns, through a path of its own. `BINARY
         // <operand>` is rewritten as text, which can lose an operand's
         // parameter.
-        if (head.starts_with("select") && split_select_into(sql.trim_start()).is_some())
+        if (starts_query(&head) && split_select_into(sql.trim_start()).is_some())
             || contains_ci(sql, "binary")
         {
             return None;
@@ -3003,25 +3020,22 @@ impl Engine {
                     if plan.writes && sess.read_only_now() {
                         return Err(Error::ReadOnlyTransaction);
                     }
-                    let Frontend {
-                        mut statements,
-                        update_modifiers,
-                        dml_limit,
-                    } = plan.frontend.clone();
+                    let mut frontend = plan.frontend.clone();
+                    let statements = &mut frontend.statements;
                     let value_of = |placeholder: &str| {
                         let k = placeholder.strip_prefix('?')?.parse::<usize>().ok()?;
                         values.get(k.checked_sub(1)?).cloned()
                     };
                     if parameters {
                         if let Some(names) = sess.take_parameter_names() {
-                            sqlprepare::name_parameter_items(&mut statements, &names);
+                            sqlprepare::name_parameter_items(statements, &names);
                         }
-                        selectref::bind_position_parameters(&mut statements, &value_of);
+                        selectref::bind_position_parameters(statements, &value_of);
                         // A parameter an interval moves is typed by its value,
                         // not as the text literal it is bound as.
-                        temporal::parenthesize_interval_parameters(&mut statements);
+                        temporal::parenthesize_interval_parameters(statements);
                     }
-                    let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
+                    let _ = sqlparser::ast::visit_expressions_mut(statements, |e| {
                         if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) =
                             e
                         {
@@ -3034,11 +3048,11 @@ impl Engine {
                         std::ops::ControlFlow::<()>::Continue(())
                     });
                     if plan.windows && !parameters {
-                        windowspec::check_grammar(&statements, false)?;
+                        windowspec::check_grammar(statements, false)?;
                     }
                     // A select item named by its text names it with the
                     // values, as the query wrote them.
-                    temporal::bind_item_names(&mut statements, &plan.item_names, &|k| {
+                    temporal::bind_item_names(statements, &plan.item_names, &|k| {
                         if parameters {
                             Some("?".into())
                         } else {
@@ -3048,12 +3062,10 @@ impl Engine {
                         }
                     });
                     self.run_statements(
-                        statements,
+                        frontend,
                         privilege,
                         user,
                         sess,
-                        update_modifiers,
-                        dml_limit,
                         plan.columns_checked.as_deref(),
                     )
                     .await
@@ -3136,6 +3148,12 @@ impl Engine {
         if let Some(rewritten) = rewrite_multi_set(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
+        // Index hints, `TABLE t`, `VALUES ROW(...)`, a SELECT's modifiers: before
+        // the passes that look for an `ORDER BY` or a `SET` of the statement's.
+        let forms = stmtform::rewrite(&subst_sql)?;
+        if let Some(rewritten) = &forms.sql {
+            subst_sql = Cow::Owned(rewritten.clone());
+        }
         // `LOCK IN SHARE MODE` is a synonym for `FOR SHARE` (not parsed by the
         // MySQL dialect on its own).
         if contains_ci(&subst_sql, "lock in share mode") {
@@ -3216,9 +3234,6 @@ impl Engine {
         if let Some(rewritten) = rewrite_tilde(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
-        if let Some(rewritten) = strip_sql_no_cache(&subst_sql) {
-            subst_sql = Cow::Owned(rewritten);
-        }
         if let Some(rewritten) = strip_update_histogram(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
@@ -3241,7 +3256,7 @@ impl Engine {
                 message
             })
         };
-        let mut statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
+        let mut statements = match opprec::parse_rewritten(&dialect, subst_sql.as_ref()) {
             Ok(s) => s,
             Err(e) => {
                 // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP` and the
@@ -3253,13 +3268,14 @@ impl Engine {
                     || subst_sql.contains("<<")
                     || subst_sql.contains(">>")
                 {
-                    opprec::parse_sql(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
+                    opprec::parse_rewritten(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
                         .map_err(|_| parse_error(&e))?
                 } else {
                     return Err(parse_error(&e));
                 }
             }
         };
+        let extras = stmtform::finish(&mut statements, &forms)?;
         // An invalid `DATE '…'` / `TIME '…'` / `TIMESTAMP '…'` is an error
         // before the statement runs, as in MySQL (1525), even where it would
         // never be evaluated.
@@ -3281,6 +3297,7 @@ impl Engine {
             statements,
             update_modifiers,
             dml_limit,
+            extras,
         })
     }
 
@@ -3429,8 +3446,12 @@ impl Engine {
                     short.cols = columns[..fields].to_vec();
                     exec::load_insert(&short, run)?
                 };
+                let frontend = Frontend {
+                    statements: vec![stmt],
+                    ..Default::default()
+                };
                 for r in self
-                    .run_statements(vec![stmt], privilege, user, sess, None, None, None)
+                    .run_statements(frontend, privilege, user, sess, None)
                     .await?
                 {
                     total += r.affected_rows().unwrap_or(0);
@@ -3451,17 +3472,20 @@ impl Engine {
     ///
     /// `columns_checked`: a plan's record of its query's column check (see
     /// [`ColumnsChecked`]); `None` checks every time.
-    #[allow(clippy::too_many_arguments)]
     async fn run_statements(
         &self,
-        statements: Vec<Statement>,
+        frontend: Frontend,
         privilege: Privilege,
         user: &str,
         sess: &Session,
-        update_modifiers: Option<UpdateModifiers>,
-        dml_limit: Option<usize>,
         columns_checked: Option<&ColumnsChecked>,
     ) -> Result<Vec<QueryResult>> {
+        let Frontend {
+            statements,
+            update_modifiers,
+            dml_limit,
+            extras,
+        } = frontend;
         let mut out = Vec::with_capacity(statements.len());
         for stmt in statements {
             // Boxed: a statement is 1.9 KB, and held by value it was copied
@@ -3490,6 +3514,12 @@ impl Engine {
             selectref_resolve(sess, &mut stmt).await?;
             predicate::check_collations(&stmt)?;
             let need = self.check_privileges(&stmt, privilege, user, sess).await?;
+            if !extras.hints.is_empty() {
+                Box::pin(exec::check_index_hints(sess, &extras.hints)).await?;
+            }
+            if extras.partitions {
+                Box::pin(partsel::apply(sess, &mut stmt)).await?;
+            }
             // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
             // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
             // A prepared statement was checked when it was prepared, under the
@@ -3574,6 +3604,14 @@ impl Engine {
             } else {
                 None
             };
+            // `SQL_CALC_FOUND_ROWS`: every row is made, to be counted, and
+            // those of the LIMIT are kept.
+            let kept = if extras.calc_found_rows {
+                foundrows::take_limit(&mut stmt)?
+            } else {
+                None
+            };
+            let counted = foundrows::Counted::of(&stmt);
             let mut attempt: u32 = 0;
             let mut retry_gates = Vec::new();
             let mut pending = Some(stmt);
@@ -3628,6 +3666,7 @@ impl Engine {
             // Track ROW_COUNT(): rows changed by DML, or -1 after a result set
             // (matches MySQL).
             sess.set_row_count(r.affected_rows().map_or(-1, |n| n as i64));
+            let r = Box::pin(self.count_found_rows(sess, kept, counted, r)).await?;
             out.push(r);
         }
         Ok(out)
@@ -4609,11 +4648,12 @@ fn quote_ident(name: &str) -> String {
 
 /// A statement through the text passes and the parse (see
 /// `Engine::parse_frontend`).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Frontend {
     statements: Vec<Statement>,
     update_modifiers: Option<UpdateModifiers>,
     dml_limit: Option<usize>,
+    extras: stmtform::Extras,
 }
 
 /// The query inside `(SELECT ...)` when a SET value is a scalar subquery.
@@ -5087,6 +5127,14 @@ enum IntoTarget {
     Local(String),
 }
 
+/// Whether a statement whose first letters, in lower case, are `head` is a
+/// query [`split_select_into`] reads.
+fn starts_query(head: &str) -> bool {
+    ["select", "table", "values", "with"]
+        .iter()
+        .any(|word| head.starts_with(word))
+}
+
 /// Split `SELECT ... INTO a [, @b ...] ...` into the query without the INTO
 /// clause and its targets. MySQL accepts the clause after the select list or at
 /// the end; either way it is the top-level `INTO`, outside literals, comments
@@ -5095,7 +5143,10 @@ enum IntoTarget {
 fn split_select_into(sql: &str) -> Option<Result<(String, Vec<IntoTarget>)>> {
     use crate::sqllex::{find_top_level, keyword_at};
     let sql = sql.trim().trim_end_matches(';').trim_end();
-    if !keyword_at(sql, 0, "select") {
+    if !["select", "table", "values", "with"]
+        .iter()
+        .any(|word| keyword_at(sql, 0, word))
+    {
         return None;
     }
     let into = find_top_level(sql, |s, c| keyword_at(s, c.index, "into"))?;
@@ -7192,6 +7243,7 @@ fn rewrite_session_functions(
             stmt,
             sess.last_insert_id(),
             sess.row_count(),
+            sess.found_rows(),
             database,
             now,
             // The session offset: the local now-family and
@@ -7750,62 +7802,6 @@ fn mysql_show_create_database(sql: &str) -> Result<(sqlparser::ast::ObjectName, 
     let name = mysql_table_name(&tokens, position, position + 1)
         .ok_or_else(|| Error::Parse("SHOW CREATE DATABASE has an invalid name".into()))?;
     Ok((name, if_not_exists))
-}
-
-/// Take `SQL_NO_CACHE` out of a select's modifiers. MySQL 8 has no query cache
-/// and accepts the word, deprecated, to change nothing; mysqldump reads every
-/// table with `SELECT /*!40001 SQL_NO_CACHE */ * FROM ...`. It is a keyword
-/// there, so it is only taken where a modifier can stand: right after `SELECT`
-/// or another modifier.
-fn strip_sql_no_cache(sql: &str) -> Option<String> {
-    const WORD: &str = "sql_no_cache";
-    const AFTER: &[&str] = &[
-        "select",
-        "all",
-        "distinct",
-        "distinctrow",
-        "high_priority",
-        "straight_join",
-        "sql_small_result",
-        "sql_big_result",
-        "sql_buffer_result",
-        "sql_calc_found_rows",
-    ];
-    if !contains_ci(sql, WORD) {
-        return None;
-    }
-    let bytes = sql.as_bytes();
-    let mut cuts = Vec::new();
-    for c in crate::sqllex::code_bytes(sql) {
-        if !crate::sqllex::keyword_at(sql, c.index, WORD) {
-            continue;
-        }
-        let mut end = c.index;
-        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-            end -= 1;
-        }
-        let mut start = end;
-        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-            start -= 1;
-        }
-        if AFTER
-            .iter()
-            .any(|word| sql[start..end].eq_ignore_ascii_case(word))
-        {
-            cuts.push(c.index);
-        }
-    }
-    if cuts.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(sql.len());
-    let mut last = 0;
-    for cut in cuts {
-        out.push_str(&sql[last..cut]);
-        last = cut + WORD.len();
-    }
-    out.push_str(&sql[last..]);
-    Some(out)
 }
 
 /// MySQL's `BINARY expr` operator as `CAST(expr AS BINARY)`, which is what it
@@ -8734,6 +8730,15 @@ fn strip_create_table_options(sql: &str) -> Option<String> {
     if tail_up.contains("PARTITION") || tail_up.contains("SELECT") || tail_up.starts_with("LIKE") {
         return None;
     }
+    // `CREATE TABLE t (...) VALUES ROW(...)` and `... TABLE u` have a query.
+    let queries = crate::sqllex::find_top_level(tail, |s, c| {
+        ["values", "table"]
+            .iter()
+            .any(|word| crate::sqllex::keyword_at(s, c.index, word))
+    });
+    if queries.is_some() {
+        return None;
+    }
     // Everything after the column list is table options -> drop it, but for
     // the table's collation when it compares exactly: written back in the one
     // spelling the parser reads, it reaches the columns (see `create_table`).
@@ -9286,9 +9291,6 @@ pub fn fuzz_preprocess_parse(sql: &str) {
     if let Some(x) = rewrite_tilde(&s) {
         s = x;
     }
-    if let Some(x) = strip_sql_no_cache(&s) {
-        s = x;
-    }
     if let Some(x) = strip_update_histogram(&s) {
         s = x;
     }
@@ -9316,7 +9318,25 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     crate::sqllex::split_top_level(s, sep)
 }
 
-/// Rewrite MySQL's `INSERT [options] INTO t SET a = 1, b = 2
+/// Whether the table of `insert`, the text before an INSERT's `SET`, is what
+/// `qualifier` names.
+fn ends_with_name(insert: &str, qualifier: &str) -> bool {
+    let names = |text: &str| -> Vec<String> {
+        let tokens = spanned_tokens(text);
+        tokens
+            .iter()
+            .filter(|(kind, _)| matches!(kind, SpanTok::Word | SpanTok::Quoted))
+            .map(|(_, at)| text[at.clone()].trim_matches('`').to_string())
+            .take_while(|name| !name.eq_ignore_ascii_case("partition"))
+            .collect()
+    };
+    match (names(insert).last(), names(qualifier).last()) {
+        (Some(table), Some(named)) => table == named,
+        _ => false,
+    }
+}
+
+/// Rewrite MySQL's `{INSERT | REPLACE} [options] INTO t SET a = 1, b = 2
 /// [ON DUPLICATE KEY UPDATE ...]` into the standard
 /// `INSERT [options] INTO t (a, b) VALUES (1, 2) [ON DUPLICATE KEY UPDATE ...]`,
 /// which the parser accepts. Returns None if the statement is not an
@@ -9324,12 +9344,10 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
 /// unchanged. Quote- and paren-aware, so commas/`=` inside string literals or
 /// function calls are respected.
 fn rewrite_insert_set(sql: &str) -> Option<String> {
+    use crate::sqllex::{find_top_level, keyword_at};
     let head = sql.trim_start();
-    if !head
-        .as_bytes()
-        .get(..6)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"INSERT"))
-    {
+    let replaces = crate::sqllex::keyword_at(head, 0, "REPLACE");
+    if !replaces && !crate::sqllex::keyword_at(head, 0, "INSERT") {
         return None;
     }
     let mut set_pos: Option<usize> = None;
@@ -9357,7 +9375,7 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
     // Split off a trailing ON DUPLICATE KEY UPDATE clause (kept verbatim).
     let mut odku: Option<usize> = None;
     for c in crate::sqllex::code_bytes(after) {
-        if c.depth != 0 || !crate::sqllex::keyword_at(after, c.index, "ON") {
+        if replaces || c.depth != 0 || !crate::sqllex::keyword_at(after, c.index, "ON") {
             continue;
         }
         // Require "ON DUPLICATE" to avoid false positives.
@@ -9395,7 +9413,11 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
         if eqs.len() < 2 {
             return None; // not a clean `col = expr`
         }
-        let col = eqs[0].trim();
+        // `t.a = 1`, of the table inserted into, is `a = 1`.
+        let col = match eqs[0].trim().rsplit_once('.') {
+            Some((qualifier, col)) if ends_with_name(prefix, qualifier) => col.trim(),
+            _ => eqs[0].trim(),
+        };
         if col.is_empty() {
             return None;
         }
@@ -9410,8 +9432,14 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
         return None;
     }
 
+    // The parser reads the columns before a `PARTITION (...)`.
+    let (table, partitions) =
+        match find_top_level(prefix, |s, c| keyword_at(s, c.index, "PARTITION")) {
+            Some(at) => (&prefix[..at], format!("{} ", &prefix[at..])),
+            None => (prefix, String::new()),
+        };
     let mut out = format!(
-        "{prefix} ({}) VALUES ({})",
+        "{table} ({}) {partitions}VALUES ({})",
         cols.join(", "),
         vals.join(", ")
     );
@@ -10835,25 +10863,6 @@ mod binary_operator_tests {
 #[cfg(test)]
 mod mysqldump_statement_tests {
     use super::*;
-
-    #[test]
-    fn sql_no_cache_is_taken_out_where_a_modifier_stands() {
-        for (sql, want) in [
-            ("SELECT  SQL_NO_CACHE  * FROM t", Some("SELECT    * FROM t")),
-            (
-                "select distinct sql_no_cache a FROM t",
-                Some("select distinct  a FROM t"),
-            ),
-            (
-                "SELECT a FROM (SELECT SQL_NO_CACHE a FROM t) x",
-                Some("SELECT a FROM (SELECT  a FROM t) x"),
-            ),
-            ("SELECT 'SQL_NO_CACHE', `sql_no_cache` FROM t", None),
-            ("SELECT a, sql_no_cache FROM t", None),
-        ] {
-            assert_eq!(strip_sql_no_cache(sql).as_deref(), want, "{sql}");
-        }
-    }
 
     #[test]
     fn update_histogram_is_an_analyze() {
