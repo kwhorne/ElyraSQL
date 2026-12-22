@@ -98,3 +98,27 @@ async fn session_variables() {
     ])
     .await;
 }
+
+/// Gone from MySQL 8, which refuses it; what sets it still connects here.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_auto_create_user_is_taken_with_a_warning() {
+    check(&[
+        (
+            "SET SESSION sql_mode = 'STRICT_TRANS_TABLES,NO_AUTO_CREATE_USER,NO_ENGINE_SUBSTITUTION'",
+            "ok 0",
+        ),
+        (
+            "SHOW WARNINGS",
+            "Warning,3090,Changing sql mode 'NO_AUTO_CREATE_USER' is deprecated. It will be removed in a future release. Warning,3135,'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' sql modes should be used with strict mode. They will be merged with strict mode in a future release.",
+        ),
+        ("SELECT @@sql_mode", "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"),
+        ("SET sql_mode = 'NO_AUTO_CREATE_USERS'", "error 1231"),
+        ("SET sql_mode = 'ANSI'", "ok 0"),
+        ("SELECT 'a' || 'b'", "ab"),
+        (
+            "SELECT @@sql_mode",
+            "REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI",
+        ),
+    ])
+    .await;
+}

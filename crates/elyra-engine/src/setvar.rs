@@ -532,9 +532,20 @@ fn sql_mode(value: &Value) -> std::result::Result<String, String> {
             false => Err(text),
         };
     }
-    match text.split(',').find(|m| !m.is_empty() && !known(m)) {
+    // MySQL 8 has it no more (1231). Older frameworks set it as they connect,
+    // and it asks for nothing: no GRANT creates an account here.
+    const GONE: &str = "NO_AUTO_CREATE_USER";
+    let modes = || text.split(',').filter(|m| !m.eq_ignore_ascii_case(GONE));
+    if modes().count() < text.split(',').count() {
+        diag::warning(3090, || {
+            format!(
+                "Changing sql mode '{GONE}' is deprecated. It will be removed in a future release."
+            )
+        });
+    }
+    match modes().find(|m| !m.is_empty() && !known(m)) {
         Some(mode) => Err(mode.to_string()),
-        None => Ok(text),
+        None => Ok(modes().collect::<Vec<_>>().join(",")),
     }
 }
 

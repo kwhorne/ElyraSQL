@@ -34,8 +34,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `LIMIT` after `SQL_CALC_FOUND_ROWS`.
 - `SET` checks the names, scopes and values of everything in its list before
   it sets anything. An unknown variable is 1193 (was 1235), and `sql_mode`
-  with a mode MySQL 8.4 does not have, such as `NO_AUTO_CREATE_USER`, is 1231:
-  it was taken.
+  with an unknown mode is 1231: it was taken. `NO_AUTO_CREATE_USER`, which
+  older frameworks set and MySQL 8 refuses, is still taken, with warning 3090.
 - An unqualified column in an `UPDATE` over a join belongs to the table that
   has it, and is 1052 when several do. `UPDATE` and `DELETE` over a join with
   `ORDER BY` or `LIMIT` are 1221.
