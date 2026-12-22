@@ -6,12 +6,6 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
-## [1.13.41] - 2026-12-22
-
-Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,
-and so was the `LIMIT` of a `DELETE` over several tables. Every earlier version
-is affected. Upgrade before running such statements.
-
 ### Upgrading
 
 - `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
@@ -87,6 +81,33 @@ is affected. Upgrade before running such statements.
   was ignored.
 - `CREATE`, `ALTER` and `DROP` of a routine with a comment, a newline or
   several spaces between its first words; they were 1064 or 1235.
+- **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
+  checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
+  the first 100 rows found, most often those with the lowest primary keys.
+  Every earlier version does this. An `UPDATE` sorted its rows.
+- **`DELETE a FROM a JOIN b ... LIMIT n` deleted every row the join found.**
+- `DELETE ... WHERE <correlated subquery> LIMIT 0` deleted one row.
+- `ORDER BY` a subquery in `UPDATE` and `DELETE`; it was 1235 in an `UPDATE`.
+- Rows are deleted in the order given, which triggers see, and which lets
+  `DELETE FROM tree ORDER BY id DESC` delete a table that references itself.
+- `UPDATE ... LIMIT` stops reading at the limit, and `ORDER BY ... LIMIT` no
+  longer holds every matching row in memory.
+
+## [1.13.41] - 2026-12-22
+
+Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,
+and so was the `LIMIT` of a `DELETE` over several tables. Every earlier version
+is affected. Upgrade before running such statements.
+
+### Upgrading
+
+- `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
+  in MySQL. It ran without them.
+- `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
+  select list for it to be a position in.
+
+### Fixed
+
 - **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
   checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
   the first 100 rows found, most often those with the lowest primary keys.
