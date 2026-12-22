@@ -458,11 +458,18 @@ impl Value {
             (Json(a), Text(b)) | (Text(b), Json(a)) => Some(fold_cmp(a, b)),
             (Bool(a), Bool(b)) => Some(a.cmp(b)),
             (Bytes(a), Bytes(b)) => Some(a.cmp(b)),
-            // A binary string against a text one compares as bytes, as in MySQL:
-            // `CAST(s AS BINARY) = 'cafe'` is an exact match. It fell through to
-            // the numeric comparison below and never matched.
-            (Bytes(a), Text(b)) | (Bytes(a), Json(b)) => Some(a.as_slice().cmp(b.as_bytes())),
-            (Text(a), Bytes(b)) | (Json(a), Bytes(b)) => Some(a.as_bytes().cmp(b.as_slice())),
+            // A binary string against a text one compares as bytes, as in MySQL
+            // (`CAST(s AS BINARY) = 'cafe'` is an exact match), unless the
+            // text's collation outranks the bytes: `s = x'41'` over a column
+            // compares as text.
+            (Bytes(a), Text(b) | Json(b)) => Some(match std::str::from_utf8(a) {
+                Ok(a) if !coll.is_bin() => fold_cmp(a, b),
+                _ => a.as_slice().cmp(b.as_bytes()),
+            }),
+            (Text(a) | Json(a), Bytes(b)) => Some(match std::str::from_utf8(b) {
+                Ok(b) if !coll.is_bin() => fold_cmp(a, b),
+                _ => a.as_bytes().cmp(b.as_slice()),
+            }),
             // Exact integer comparisons (avoid f64 precision loss above 2^53).
             (UInt(a), UInt(b)) => Some(a.cmp(b)),
             (Int(a), Int(b)) => Some(a.cmp(b)),

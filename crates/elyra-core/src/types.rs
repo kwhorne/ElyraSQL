@@ -188,6 +188,11 @@ pub struct ResultColumnMetadata {
     /// MySQL's `Item_date_add_interval` makes it text, a `VARCHAR(29)`. Only
     /// read for a `Text` column. See [`IntervalText`].
     pub interval_text: Option<IntervalText>,
+    /// The coercibility of a text expression's collation, where it is not a
+    /// column's: 0 after an explicit `COLLATE`, 3 or 4 for a function's own or
+    /// a literal's. `None` is a column's, 2. A derived table's column keeps
+    /// it, as in MySQL.
+    pub coercibility: Option<u8>,
 }
 
 /// What a column holding an interval's text (see
@@ -442,6 +447,7 @@ mod schema_metadata_tests {
                     number: None,
                     members: None,
                     interval_text: None,
+                    coercibility: Some(4),
                 };
                 column
             })

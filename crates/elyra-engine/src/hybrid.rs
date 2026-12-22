@@ -640,7 +640,11 @@ pub(crate) fn extreme(
             convert(v.clone(), Some(own), ty)
         })
         .collect();
-    let best = pick(greatest, keys.len(), |i, j| keys[i].compare(&keys[j]));
+    let best = pick(greatest, keys.len(), |i, j| {
+        predicate::compare_under(&keys[i], &keys[j], || {
+            crate::collationfn::among(args.iter().copied(), schema)
+        })
+    });
     Some(convert(
         values[best].clone(),
         Some(&types[best]),

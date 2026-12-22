@@ -1737,3 +1737,72 @@ async fn intervals_and_extract_read_text_as_mysql_does() {
         vec!["8 2024-01-02".to_string()]
     );
 }
+
+/// `v + 1`, `v = 7` and the like over a VARBINARY or BINARY column read it as
+/// they read text, with 1292 where it is not all a number, which fails a
+/// strict write.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_string_is_read_as_a_number_with_the_same_warnings() {
+    let (e, s) = engine().await;
+    run(
+        &e,
+        &s,
+        "CREATE TABLE wb (id INT PRIMARY KEY, v VARBINARY(5), b BINARY(3), n INT)",
+    )
+    .await;
+    run(
+        &e,
+        &s,
+        "INSERT INTO wb VALUES (1,'a','a',NULL),(2,'5x','5',NULL),(3,'7','777',NULL)",
+    )
+    .await;
+    let (a, five) = (truncated("DOUBLE", "a"), truncated("DOUBLE", "5x"));
+    let padded = |c: &str| truncated("DOUBLE", &format!("{c}\\x00\\x00"));
+    let both = vec![a.clone(), five.clone()];
+    for (sql, want, warnings) in [
+        (
+            "SELECT id, v + 1, b + 1 FROM wb ORDER BY id",
+            vec!["1 1 1", "2 6 6", "3 8 778"],
+            vec![a.clone(), padded("a"), five.clone(), padded("5")],
+        ),
+        (
+            "SELECT id, v = 7 FROM wb ORDER BY id",
+            vec!["1 0", "2 0", "3 1"],
+            both.clone(),
+        ),
+        ("SELECT id FROM wb WHERE v = 7", vec!["3"], both.clone()),
+        (
+            "SELECT id FROM wb WHERE v ORDER BY id",
+            vec!["2", "3"],
+            both.clone(),
+        ),
+        (
+            "SELECT SQRT(v) FROM wb WHERE id = 1",
+            vec!["0"],
+            vec![a.clone()],
+        ),
+    ] {
+        let (rows, noted) = answer(&e, &s, sql).await;
+        assert_eq!(rows, want, "{sql}");
+        assert_eq!(noted, warnings, "{sql}");
+    }
+    assert_eq!(run(&e, &s, "SELECT SUM(v) FROM wb").await, vec!["12"]);
+    for sql in [
+        "UPDATE wb SET n = v + 1 WHERE id = 1",
+        "UPDATE wb SET n = 1 WHERE v = 7",
+        "DELETE FROM wb WHERE v = 7",
+        "INSERT INTO wb (id, n) SELECT 9, v + 1 FROM wb WHERE id = 1",
+    ] {
+        let (code, error, _) = fails(&e, &s, sql).await;
+        assert_eq!(
+            (code, error.as_str()),
+            (1292, "Truncated incorrect DOUBLE value: 'a'"),
+            "{sql}"
+        );
+    }
+    run(&e, &s, "UPDATE wb SET n = v + 1 WHERE id = 3").await;
+    assert_eq!(
+        run(&e, &s, "SELECT id, n FROM wb WHERE n IS NOT NULL").await,
+        vec!["3 8"]
+    );
+}

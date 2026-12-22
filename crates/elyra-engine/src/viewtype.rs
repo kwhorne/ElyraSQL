@@ -193,6 +193,20 @@ fn is_string(c: &ViewColumn) -> bool {
     )
 }
 
+/// A storage type of the kind `c` has, which tells how it compares: text,
+/// bytes, a document, or none of them.
+pub(crate) fn storage_kind(c: &ViewColumn) -> elyra_core::ColumnType {
+    use elyra_core::ColumnType;
+    match c.declaration.data_type.as_str() {
+        _ if is_string(c) => ColumnType::Text,
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+            ColumnType::Bytes
+        }
+        "json" => ColumnType::Json,
+        _ => ColumnType::Int,
+    }
+}
+
 fn is_null(c: &ViewColumn) -> bool {
     c.declaration.data_type == "varbinary" && c.declaration.character_maximum_length == Some(0)
 }

@@ -75,25 +75,10 @@ pub(crate) fn set_operation_schema(branches: &[(&Schema, Vec<bool>)]) -> Schema 
                 ..Default::default()
             }
         };
-        if !same {
-            // Text made of a number and a string compares as the string does.
-            column.collation = typed
-                .iter()
-                .find(|c| c.ty == ty)
-                .map_or(elyra_core::Collation::Ci, |c| c.collation);
-        }
-        // A `_bin` branch makes the column `_bin`, as MySQL aggregates a
-        // case-insensitive and a binary collation of one character set. It
-        // kept the first branch's.
-        if column.ty == ColumnType::Text
-            && typed
-                .iter()
-                .any(|c| c.ty == ColumnType::Text && c.collation.is_bin())
-        {
-            column.collation = elyra_core::Collation::Bin;
-        }
         column.ty = ty;
         column.result_metadata = metadata;
+        // Every branch's collation decides, not the first one's.
+        crate::collationfn::describe_merged(column, typed.iter().copied());
     }
     schema
 }

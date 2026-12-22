@@ -334,7 +334,7 @@ impl Sorted {
     ) -> Result<Self> {
         let collations: Vec<_> = keys
             .iter()
-            .map(|(expr, _)| expr_collation(expr, schema))
+            .map(|(expr, _)| collationfn::of(expr, schema))
             .collect();
         let mut values = Vec::with_capacity(rows.len().saturating_mul(keys.len()));
         if !keys.is_empty() {
@@ -882,9 +882,6 @@ impl<'a> Partitioned<'a> {
                     result_metadata: argument.result_metadata,
                     ..column
                 };
-                if !matches!(args[0], Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
-                    column.collation = expr_collation(args[0], self.schema);
-                }
                 let least = name == "min";
                 extremes(&values, spans, least, column.collation, check, &mut put)?;
             }
@@ -1919,11 +1916,11 @@ fn sort_output(
             predicate::is_interval_text_key(expr, out_schema)
                 || predicate::is_interval_text_key(expr, schema),
         );
-        let collation = expr_collation(expr, out_schema);
+        let collation = collationfn::of(expr, out_schema);
         collations.push(if collation.is_bin() {
             collation
         } else {
-            expr_collation(expr, schema)
+            collationfn::of(expr, schema)
         });
         keys.push(if let Some(at) = window_at(expr) {
             Key::Source(at)

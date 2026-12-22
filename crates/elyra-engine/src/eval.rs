@@ -23,6 +23,7 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
 
     let mut columns = Vec::new();
     let mut row = Vec::new();
+    let no_columns = Schema::new(Vec::new());
 
     for (i, item) in select.projection.iter().enumerate() {
         let (name, expr) = match item {
@@ -65,6 +66,7 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
                 },
             ),
         };
+        crate::collationfn::describe(&mut column, expr, &no_columns);
         // `COALESCE(NULL, 1.5, 2)` is of the type its arguments share.
         let mut values = [vec![value]];
         crate::hybrid::settle(&mut column, expr, &|_| None, &mut values, 0);

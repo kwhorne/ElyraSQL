@@ -640,8 +640,9 @@ fn reads_group(node: &Expr) -> bool {
 /// `node` with the group's values put in for the `__elyra_g<k>` its
 /// subqueries read. Its own (outer) part keeps the names, read from the row
 /// with their types.
-fn with_group_values(node: &Expr, row: &[Value]) -> Expr {
+fn with_group_values(node: &Expr, schema: &Schema, row: &[Value]) -> Expr {
     struct Put<'r> {
+        schema: &'r Schema,
         row: &'r [Value],
         depth: usize,
     }
@@ -664,15 +665,23 @@ fn with_group_values(node: &Expr, row: &[Value]) -> Expr {
                     .value
                     .strip_prefix("__elyra_g")
                     .and_then(|k| k.parse::<usize>().ok());
-                if let Some(value) = at.and_then(|at| self.row.get(at)) {
-                    *expr = value_to_expr(value);
+                let group = at.and_then(|at| self.row.get(at).zip(self.schema.columns.get(at)));
+                if let Some((value, column)) = group {
+                    *expr = column_value_to_expr(value, column);
                 }
             }
             ControlFlow::Continue(())
         }
     }
     let mut node = node.clone();
-    let _ = VisitMut::visit(&mut node, &mut Put { row, depth: 0 });
+    let _ = VisitMut::visit(
+        &mut node,
+        &mut Put {
+            schema,
+            row,
+            depth: 0,
+        },
+    );
     node
 }
 
@@ -1734,19 +1743,21 @@ pub(super) async fn over_groups(
         .collect();
     if !nodes.is_empty() {
         let mut check = db.cancel_check();
+        let mut compared: Vec<Compared> = nodes.iter().map(|_| Compared::default()).collect();
         for row in &mut rows {
             check.tick()?;
             let empty = implicit_count
                 .is_some_and(|at| matches!(row.get(at), Some(Value::Int(0) | Value::UInt(0))));
             let mut values = Vec::with_capacity(nodes.len());
-            for (node, in_select) in &nodes {
+            for ((node, in_select), compared) in nodes.iter().zip(&mut compared) {
                 if empty && *in_select {
                     values.push(Value::Null);
                     continue;
                 }
-                let bound = with_group_values(node, row);
+                let bound = with_group_values(node, &schema, row);
                 let resolved = Box::pin(resolve_subqueries(db, vindex, bound)).await?;
                 values.push(predicate::eval_row(&resolved, &schema, row)?);
+                compared.see(resolved, &schema);
             }
             row.extend(values);
         }
@@ -1757,9 +1768,11 @@ pub(super) async fn over_groups(
             let column = per_row_column(
                 format!("__elyra_s{at}"),
                 node,
+                compared[at].form(node),
                 None,
                 rows.iter().filter_map(|row| row.get(width + at)),
                 &|_| None,
+                &schema,
             );
             columns.push(column);
             if !tables.is_empty() {

@@ -3,8 +3,10 @@
 //! Unlike [`crate::eval`] (literals only), this evaluates expressions that
 //! reference columns, resolved against a row + its schema.
 
-use elyra_core::{CatalogError, Collation, Error, Result, Schema, Value};
+use elyra_core::{CatalogError, Collation, ColumnDef, Error, Result, Schema, Value};
 use sqlparser::ast::{BinaryOperator, Expr, UnaryOperator, Value as SqlValue};
+
+use crate::collationfn::cmp_collation;
 
 enum IdentifierLowercase {
     Standard(std::char::ToLowercase),
@@ -242,13 +244,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             // the result is NULL (UNKNOWN), not FALSE -- e.g. `1 IN (NULL, 2)`.
             let mut found = false;
             let mut saw_null = false;
-            // The column's collation, or an explicit COLLATE on either side: a
-            // `_bin` column compared every item case-insensitively.
-            let coll = list
-                .iter()
-                .map(|item| cmp_collation(expr, item, schema))
-                .find(|c| *c != Collation::Ci)
-                .unwrap_or(Collation::Ci);
+            let of_list = std::cell::OnceCell::new();
+            let coll = || *of_list.get_or_init(|| in_list_collation(expr, list, schema));
             for item in list {
                 let rv = against_integer_column(expr, &v, item, eval_row(item, schema, row)?);
                 if rv.is_null() {
@@ -258,7 +255,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 // An ENUM or SET against a number is its index.
                 if matches!(v, Value::Text(_)) && is_number(&rv) && is_member_column(expr, schema) {
                     let n = member_number(expr, v.clone(), &rv, schema);
-                    if n.compare_sql(&rv, coll) == Some(std::cmp::Ordering::Equal) {
+                    if n.compare_sql(&rv, Collation::Ci) == Some(std::cmp::Ordering::Equal) {
                         found = true;
                         break;
                     }
@@ -277,7 +274,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 if !compared_with_constant(expr, v, item, &rv)? {
                     crate::convert::check_comparison(v, &rv)?;
                 }
-                if v.compare_sql(&rv, coll) == Some(std::cmp::Ordering::Equal) {
+                if compare_sql_under(v, &rv, coll) == Some(std::cmp::Ordering::Equal) {
                     found = true;
                     break;
                 }
@@ -338,13 +335,11 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 }
                 _ => v,
             };
-            let coll = explicit_collation(low)
-                .or_else(|| explicit_collation(high))
-                .or_else(|| read_collation(low))
-                .or_else(|| read_collation(high))
-                .or_else(|| expr_collation(expr, schema))
-                .or_else(|| derived_collation(expr))
-                .unwrap_or(Collation::Ci);
+            let against = |bound: &Value| {
+                compare_under(&v, bound, || {
+                    crate::collationfn::among([&**expr, &**low, &**high], schema)
+                })
+            };
             // `x BETWEEN a AND b` is `x >= a AND x <= b` with three-valued logic:
             // a NULL bound yields NULL unless the other test already forces FALSE.
             // Not `cmp`: MySQL's BETWEEN does not convert a bound to JSON, so
@@ -358,8 +353,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             {
                 crate::convert::check_comparison(&v, &hi)?;
             }
-            let ge = v.compare_coll(&lo, coll).map(|o| o.is_ge());
-            let le = v.compare_coll(&hi, coll).map(|o| o.is_le());
+            let ge = against(&lo).map(|o| o.is_ge());
+            let le = against(&hi).map(|o| o.is_le());
             let inside = match (ge, le) {
                 (Some(false), _) | (_, Some(false)) => Some(false),
                 (Some(true), Some(true)) => Some(true),
@@ -567,10 +562,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let sub = eval_row(expr, schema, row)?.to_wire_string();
             let s = eval_row(r#in, schema, row)?.to_wire_string();
             Ok(match (sub, s) {
-                (Some(sub), Some(s)) => Value::Int(match s.find(&sub) {
-                    Some(b) => s[..b].chars().count() as i64 + 1,
-                    None => 0,
-                }),
+                (Some(sub), Some(s)) => {
+                    let coll = || crate::collationfn::among([&**r#in], schema);
+                    Value::Int(position_of(&s, &sub, coll))
+                }
                 _ => Value::Null,
             })
         }
@@ -581,15 +576,18 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             else_result,
         } => {
             let op = match operand {
-                Some(o) => Some(eval_row(o, schema, row)?),
+                Some(o) => Some((&**o, eval_row(o, schema, row)?)),
                 None => None,
             };
             for (cond, res) in conditions.iter().zip(results.iter()) {
                 let hit = match &op {
-                    Some(ov) => {
+                    Some((o, ov)) => {
                         let when = eval_row(cond, schema, row)?;
                         crate::convert::check_comparison(ov, &when)?;
-                        when.compare(ov) == Some(std::cmp::Ordering::Equal)
+                        compare_under(&when, ov, || {
+                            let operands = std::iter::once(*o).chain(conditions);
+                            crate::collationfn::among(operands, schema)
+                        }) == Some(std::cmp::Ordering::Equal)
                     }
                     None => truthy(&eval_row(cond, schema, row)?),
                 };
@@ -697,6 +695,37 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             "expression not supported: {other}"
         ))),
     }
+}
+
+/// The collation `operand IN (list)` compares under, one for the whole list.
+pub(crate) fn in_list_collation(operand: &Expr, list: &[Expr], schema: &Schema) -> Collation {
+    crate::collationfn::among(std::iter::once(operand).chain(list), schema)
+}
+
+/// Where `sub` first is in `s`, in characters from 1, or 0. Under the default
+/// collation as MySQL looks: for as many bytes as `sub` has, so `Å` is found
+/// as `å`, but `é` not as `e`.
+fn position_of(s: &str, sub: &str, collation: impl FnOnce() -> Collation) -> i64 {
+    if sub.is_empty() {
+        return 1;
+    }
+    let folded = match s.is_ascii() && sub.is_ascii() {
+        true => s
+            .as_bytes()
+            .windows(sub.len())
+            .position(|part| part.eq_ignore_ascii_case(sub.as_bytes())),
+        false => s.char_indices().map(|(at, _)| at).find(|&at| {
+            s.get(at..at + sub.len())
+                .is_some_and(|part| elyra_core::value::fold_cmp(part, sub).is_eq())
+        }),
+    };
+    // Where the exact string is not even found folded, or is what was found,
+    // the collation does not matter.
+    let at = match folded {
+        Some(at) if !s[at..].starts_with(sub) && collation().is_bin() => s.find(sub),
+        folded => folded,
+    };
+    at.map_or(0, |at| s[..at].chars().count() as i64 + 1)
 }
 
 enum LikeTok {
@@ -964,7 +993,8 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             {
                 return Ok(v);
             }
-            return Ok(eval_scalar(&name, &values)?.unwrap_or(Value::Null));
+            let collation = || crate::collationfn::among(args_exprs.iter().copied(), schema);
+            return Ok(eval_scalar(&name, &values, &collation)?.unwrap_or(Value::Null));
         }
         "isnull" if args_exprs.len() == 1 => {
             let v = eval_row(args_exprs[0], schema, row)?;
@@ -976,7 +1006,9 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             if a.is_null() || b.is_null() {
                 return Ok(Value::Null);
             }
-            let o = a.compare_coll(&b, cmp_collation(args_exprs[0], args_exprs[1], schema));
+            let o = compare_under(&a, &b, || {
+                cmp_collation(args_exprs[0], args_exprs[1], schema)
+            });
             return Ok(match o {
                 Some(std::cmp::Ordering::Less) => Value::Int(-1),
                 Some(std::cmp::Ordering::Greater) => Value::Int(1),
@@ -995,10 +1027,12 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         "nullif" if args_exprs.len() == 2 => {
             let a = eval_row(args_exprs[0], schema, row)?;
             let b = eval_row(args_exprs[1], schema, row)?;
-            return Ok(if a.compare(&b) == Some(std::cmp::Ordering::Equal) {
-                Value::Null
-            } else {
-                a
+            let order = compare_under(&a, &b, || {
+                cmp_collation(args_exprs[0], args_exprs[1], schema)
+            });
+            return Ok(match order {
+                Some(std::cmp::Ordering::Equal) => Value::Null,
+                _ => a,
             });
         }
         "if" if args_exprs.len() == 3 => {
@@ -1056,7 +1090,8 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             *v = crate::hybrid::temporal_text(std::mem::replace(v, Value::Null), e, schema);
         }
     }
-    if let Some(v) = eval_scalar(&name, &argv)? {
+    let collation = || crate::collationfn::of_search(&name, &args_exprs, schema);
+    if let Some(v) = eval_scalar(&name, &argv, &collation)? {
         return Ok(v);
     }
 
@@ -1392,7 +1427,7 @@ fn niladic_fn(name: &str) -> Option<Value> {
             | "curdate"
             | "curtime"
     )
-    .then(|| eval_scalar(&n, &[]).ok().flatten())
+    .then(|| eval_scalar(&n, &[], &|| Collation::Ci).ok().flatten())
     .flatten()
 }
 
@@ -1659,12 +1694,8 @@ fn nnum(a: &[Value], i: usize) -> Option<f64> {
 /// [`nnum`] for a function MySQL computes on as a DOUBLE: text that is not
 /// all a number raises 1292 (`SQRT('4x')`).
 fn dnum(a: &[Value], i: usize) -> Option<f64> {
-    if let Some(Value::Text(text)) = a.get(i) {
-        if !crate::convert::is_double_text(text) {
-            crate::diag::warning(1292, || {
-                format!("Truncated incorrect DOUBLE value: '{text}'")
-            });
-        }
+    if let Some(value) = a.get(i) {
+        crate::convert::note_truth_text(value);
     }
     nnum(a, i)
 }
@@ -1754,7 +1785,11 @@ fn math2(a: &[Value], f: impl Fn(f64, f64) -> f64) -> Value {
 
 /// Dispatch scalar functions with eager, already-evaluated arguments. Returns
 /// `Ok(None)` when the name is not a known scalar function.
-fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
+fn eval_scalar(
+    name: &str,
+    a: &[Value],
+    collation: &dyn Fn() -> Collation,
+) -> Result<Option<Value>> {
     use std::cmp::Ordering;
     let out = match name {
         // ---- date / time ----
@@ -1907,9 +1942,9 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             if a.is_empty() || a[0].is_null() {
                 Value::Int(0)
             } else {
-                let pos = a[1..]
-                    .iter()
-                    .position(|v| a[0].compare(v) == Some(std::cmp::Ordering::Equal));
+                let pos = a[1..].iter().position(|v| {
+                    compare_under(&a[0], v, collation) == Some(std::cmp::Ordering::Equal)
+                });
                 Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
             }
         }
@@ -2028,17 +2063,11 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         },
         "substr" | "substring" | "mid" => substring(a),
         "instr" => match (sstr(a, 0), sstr(a, 1)) {
-            (Some(s), Some(sub)) => Value::Int(match s.find(&sub) {
-                Some(b) => s[..b].chars().count() as i64 + 1,
-                None => 0,
-            }),
+            (Some(s), Some(sub)) => Value::Int(position_of(&s, &sub, collation)),
             _ => Value::Null,
         },
         "locate" | "position" => match (sstr(a, 0), sstr(a, 1)) {
-            (Some(sub), Some(s)) => Value::Int(match s.find(&sub) {
-                Some(b) => s[..b].chars().count() as i64 + 1,
-                None => 0,
-            }),
+            (Some(sub), Some(s)) => Value::Int(position_of(&s, &sub, collation)),
             _ => Value::Null,
         },
         "lpad" => pad(a, true),
@@ -2191,7 +2220,8 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
                 };
                 let mut best = a[0].clone();
                 for v in &a[1..] {
-                    if let Some(ord) = as_text(v).compare(&as_text(&best)) {
+                    let (text, than) = (as_text(v), as_text(&best));
+                    if let Some(ord) = compare_under(&text, &than, collation) {
                         if (want_max && ord == Ordering::Greater)
                             || (!want_max && ord == Ordering::Less)
                         {
@@ -2272,19 +2302,14 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
             None => Value::Null,
         },
         "regexp_replace" => match (sstr(a, 0), sstr(a, 1), sstr(a, 2)) {
-            // These receive already-evaluated values, so the operand's collation is
-            // no longer available; use MySQL's default (case-insensitive), which is
-            // what it returns for `REGEXP_REPLACE('a1B2','[b]','x')` -> `a1x2`.
-            // MySQL rejects a binary-charset argument here outright, so the `_bin`
-            // case is not a silent divergence.
-            (Some(s), Some(pat), Some(rep)) => match compiled_regex(&pat, true) {
+            (Some(s), Some(pat), Some(rep)) => match compiled_regex(&pat, !collation().is_bin()) {
                 Ok(re) => Value::Text(re.replace_all(&s, rep.as_str()).into_owned()),
                 Err(_) => Value::Null,
             },
             _ => Value::Null,
         },
         "regexp_substr" => match (sstr(a, 0), sstr(a, 1)) {
-            (Some(s), Some(pat)) => match compiled_regex(&pat, true) {
+            (Some(s), Some(pat)) => match compiled_regex(&pat, !collation().is_bin()) {
                 Ok(re) => re
                     .find(&s)
                     .map(|m| Value::Text(m.as_str().to_string()))
@@ -2377,7 +2402,13 @@ fn eval_scalar(name: &str, a: &[Value]) -> Result<Option<Value>> {
         },
         "find_in_set" => match (sstr(a, 0), sstr(a, 1)) {
             (Some(needle), Some(set)) => {
-                let pos = set.split(',').position(|x| x == needle);
+                let folded = set
+                    .split(',')
+                    .position(|x| elyra_core::value::fold_cmp(x, &needle).is_eq());
+                let pos = match folded {
+                    Some(_) if collation().is_bin() => set.split(',').position(|x| x == needle),
+                    folded => folded,
+                };
                 Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
             }
             _ => Value::Null,
@@ -2490,7 +2521,7 @@ pub(crate) fn scalar_function_supported(name: &str) -> bool {
         return true;
     }
     let dummy = [Value::Null, Value::Null, Value::Null, Value::Null];
-    matches!(eval_scalar(&name, &dummy), Ok(Some(_)))
+    matches!(eval_scalar(&name, &dummy, &|| Collation::Ci), Ok(Some(_)))
 }
 
 /// Validate arities that the scalar dispatcher treats as part of a function's
@@ -6031,6 +6062,52 @@ fn whole_number(v: i128) -> Option<Value> {
         .or_else(|| u64::try_from(v).ok().map(Value::UInt))
 }
 
+/// `l` compared with `r` under the collation of the operands they are the
+/// values of. `collation`, which finds it from their expressions, is asked only
+/// where it decides: not for numbers, dates and NULL, nor for two strings that
+/// every collation orders alike, as most are.
+pub(crate) fn compare_under(
+    l: &Value,
+    r: &Value,
+    collation: impl FnOnce() -> Collation,
+) -> Option<std::cmp::Ordering> {
+    match (l, r) {
+        (Value::Text(l), Value::Text(r)) => Some(text_order(l, r, collation)),
+        _ => l.compare_coll(r, of_strings(l, r, collation)),
+    }
+}
+
+/// [`compare_under`] as a comparison operator compares: a document with
+/// another value as JSON.
+fn compare_sql_under(
+    l: &Value,
+    r: &Value,
+    collation: impl FnOnce() -> Collation,
+) -> Option<std::cmp::Ordering> {
+    match (l, r) {
+        (Value::Text(l), Value::Text(r)) => Some(text_order(l, r, collation)),
+        _ => l.compare_sql(r, of_strings(l, r, collation)),
+    }
+}
+
+fn text_order(l: &str, r: &str, collation: impl FnOnce() -> Collation) -> std::cmp::Ordering {
+    let folded = elyra_core::value::fold_cmp(l, r);
+    let exact = l.cmp(r);
+    match folded == exact || !collation().is_bin() {
+        true => folded,
+        false => exact,
+    }
+}
+
+/// The collation to compare two values under, which only strings have.
+fn of_strings(l: &Value, r: &Value, collation: impl FnOnce() -> Collation) -> Collation {
+    let string = |v: &Value| matches!(v, Value::Text(_) | Value::Json(_) | Value::Bytes(_));
+    match string(l) && string(r) {
+        true => collation(),
+        false => Collation::Ci,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 /// Apply a binary operator. `collation` gives the comparison collation of the
 /// two operands; it is only called for comparisons, so the row evaluator derives
@@ -6085,9 +6162,7 @@ pub(crate) fn binary(
             return Ok(Value::Bool(match (l.is_null(), r.is_null()) {
                 (true, true) => true,
                 (true, false) | (false, true) => false,
-                (false, false) => cmp(&l, &r, collation())?
-                    .map(|o| o.is_eq())
-                    .unwrap_or(false),
+                (false, false) => cmp(&l, &r, collation)?.map(|o| o.is_eq()).unwrap_or(false),
             }));
         }
         _ => {}
@@ -6104,30 +6179,24 @@ pub(crate) fn binary(
     if matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq) && (l.is_null() || r.is_null()) {
         return Ok(Value::Null);
     }
-    // A binary-collation column operand makes the text comparison case-sensitive.
-    let coll = if matches!(op, Eq | NotEq | Lt | LtEq | Gt | GtEq) {
-        collation()
-    } else {
-        Collation::Ci
-    };
     match op {
         Eq => Ok(Value::Bool(
-            cmp(&l, &r, coll)?.map(|o| o.is_eq()).unwrap_or(false),
+            cmp(&l, &r, collation)?.map(|o| o.is_eq()).unwrap_or(false),
         )),
         NotEq => Ok(Value::Bool(
-            cmp(&l, &r, coll)?.map(|o| o.is_ne()).unwrap_or(true),
+            cmp(&l, &r, collation)?.map(|o| o.is_ne()).unwrap_or(true),
         )),
         Lt => Ok(Value::Bool(
-            cmp(&l, &r, coll)?.map(|o| o.is_lt()).unwrap_or(false),
+            cmp(&l, &r, collation)?.map(|o| o.is_lt()).unwrap_or(false),
         )),
         LtEq => Ok(Value::Bool(
-            cmp(&l, &r, coll)?.map(|o| o.is_le()).unwrap_or(false),
+            cmp(&l, &r, collation)?.map(|o| o.is_le()).unwrap_or(false),
         )),
         Gt => Ok(Value::Bool(
-            cmp(&l, &r, coll)?.map(|o| o.is_gt()).unwrap_or(false),
+            cmp(&l, &r, collation)?.map(|o| o.is_gt()).unwrap_or(false),
         )),
         GtEq => Ok(Value::Bool(
-            cmp(&l, &r, coll)?.map(|o| o.is_ge()).unwrap_or(false),
+            cmp(&l, &r, collation)?.map(|o| o.is_ge()).unwrap_or(false),
         )),
         Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide => arith(l, op, r),
         BitwiseAnd | BitwiseOr | BitwiseXor | PGBitwiseShiftLeft | PGBitwiseShiftRight => {
@@ -6393,11 +6462,15 @@ fn arith_symbol(op: &BinaryOperator) -> &'static str {
 /// Three-way compare as a comparison operator compares, with SQL cross-type
 /// coercion and JSON against a non-JSON value as JSON; `None` when either
 /// side is NULL. Delegates to the shared [`Value::compare_sql`].
-fn cmp(l: &Value, r: &Value, coll: Collation) -> Result<Option<std::cmp::Ordering>> {
+fn cmp(
+    l: &Value,
+    r: &Value,
+    collation: impl FnOnce() -> Collation,
+) -> Result<Option<std::cmp::Ordering>> {
     if !COMPARISON_CHECKED.with(std::cell::Cell::get) {
         crate::convert::check_comparison(l, r)?;
     }
-    Ok(l.compare_sql(r, coll))
+    Ok(compare_sql_under(l, r, collation))
 }
 
 std::thread_local! {
@@ -6438,63 +6511,72 @@ fn first_read(e: &Expr, v: &Value) -> bool {
     crate::diag::once(hasher.finish())
 }
 
-/// Collation of a bare/qualified column reference, or of an explicit
-/// `COLLATE`, if the expression is one.
-fn expr_collation(e: &Expr, schema: &Schema) -> Option<Collation> {
-    let index = match e {
-        Expr::Identifier(identifier) => {
-            resolve_index_parts(std::slice::from_ref(identifier), schema)
+/// What a value read from a column is written with where it takes the column's
+/// place, for it to compare as the column does: a collation whose name no
+/// statement can write, the column's after its coercibility. Not a `COLLATE`:
+/// an explicit one outranks it, as it does the column.
+const READ: &str = "\0";
+
+/// `value`, read from `column`, as an operand that compares as the column
+/// does.
+pub(crate) fn read_from(value: Expr, column: &ColumnDef) -> Expr {
+    let level = column.result_metadata.coercibility.unwrap_or(2);
+    let collation = match (&value, column.collation) {
+        (Expr::Value(SqlValue::HexStringLiteral(_)), _) => "binary",
+        (Expr::Value(SqlValue::SingleQuotedString(_) | SqlValue::DoubleQuotedString(_)), c) => {
+            match c {
+                Collation::Bin => "utf8mb4_bin",
+                // As a literal compares.
+                Collation::Ci if level == 4 => return value,
+                Collation::Ci => "utf8mb4_0900_ai_ci",
+            }
         }
-        Expr::CompoundIdentifier(parts) => resolve_index_parts(parts, schema),
-        Expr::Nested(inner) => return expr_collation(inner, schema),
-        Expr::Collate { .. } => return explicit_collation(e).or_else(|| read_collation(e)),
-        _ => return None,
-    }
-    .ok()?;
-    schema.columns.get(index).map(|column| column.collation)
-}
-
-/// The collation of a value read from a `_bin` column, which the value is
-/// written with where it takes the column's place: a name no statement can
-/// write. Not a `COLLATE`: an explicit one outranks it, as it does the column.
-const READ_BIN: &str = "\0utf8mb4_bin";
-
-/// `value`, read from a column of `collation`, as an operand that compares as
-/// the column does. The default collation needs no saying.
-pub(crate) fn read_from(value: Expr, collation: Collation) -> Expr {
-    let text = matches!(
-        value,
-        Expr::Value(SqlValue::SingleQuotedString(_) | SqlValue::DoubleQuotedString(_))
-    );
-    if !text || collation != Collation::Bin {
-        return value;
-    }
+        _ => return value,
+    };
+    let name = sqlparser::ast::Ident::new(format!("{READ}{level}{collation}"));
     Expr::Collate {
         expr: Box::new(value),
-        collation: sqlparser::ast::ObjectName(vec![sqlparser::ast::Ident::new(READ_BIN)]),
+        collation: sqlparser::ast::ObjectName(vec![name]),
     }
+}
+
+/// `literal`, the text of the value `v` of a column or variable of
+/// `collation`, to put into a statement's text in its place: as [`read_from`]
+/// has it in an expression.
+pub(crate) fn read_literal(v: &Value, collation: Collation, literal: String) -> String {
+    let collation = match (v, collation) {
+        (Value::Bytes(_), _) => "binary",
+        (Value::Text(_), Collation::Bin) => "utf8mb4_bin",
+        _ => return literal,
+    };
+    format!("({literal} COLLATE `{READ}2{collation}`)")
+}
+
+/// The collation and coercibility [`read_from`] wrote a value with.
+pub(crate) fn read_collation(collation: &sqlparser::ast::ObjectName) -> Option<(&str, i64)> {
+    let [name] = collation.0.as_slice() else {
+        return None;
+    };
+    let written = name.value.strip_prefix(READ)?;
+    let (level, collation) = written.split_at_checked(1)?;
+    Some((collation, level.parse().ok()?))
 }
 
 /// The value [`read_from`] wrote with its column's collation.
 pub(crate) fn read_value(e: &Expr) -> Option<&Expr> {
     match e {
-        Expr::Collate { expr, collation } if matches!(collation.0.as_slice(), [name] if name.value == READ_BIN) => {
-            Some(expr)
-        }
+        Expr::Collate { expr, collation } => read_collation(collation).map(|_| expr.as_ref()),
         Expr::Nested(inner) => read_value(inner),
         _ => None,
     }
 }
 
-fn read_collation(e: &Expr) -> Option<Collation> {
-    read_value(e).map(|_| Collation::Bin)
-}
-
-/// Whether `constant` is compared with a column of `collation` by an order
-/// other than the column's, which an index on the column is of no use for.
-pub(crate) fn other_order(constant: &Expr, collation: Collation) -> bool {
+/// Whether `constant` is compared with `column` by an order other than the
+/// column's, which an index on the column is of no use for.
+pub(crate) fn other_order(constant: &Expr, column: &ColumnDef) -> bool {
     explicit_collation(constant).is_some()
-        || collation != Collation::Bin && read_value(constant).is_some()
+        || column.ty == elyra_core::ColumnType::Text
+            && crate::collationfn::with_column(column.collation, constant) != column.collation
 }
 
 /// The collation an explicit `COLLATE` gives an expression, or a binary string
@@ -6543,7 +6625,8 @@ impl sqlparser::ast::Visitor for CollateNames<'_> {
     type Break = ();
     fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
         if let Expr::Collate { collation, .. } = e {
-            if let Some(name) = collation.0.last() {
+            let written = read_collation(collation).is_none();
+            if let Some(name) = collation.0.last().filter(|_| written) {
                 if let Err(error) = Collation::explicit(&name.value) {
                     *self.0 = Some(error);
                     return std::ops::ControlFlow::Break(());
@@ -6555,6 +6638,7 @@ impl sqlparser::ast::Visitor for CollateNames<'_> {
             return std::ops::ControlFlow::Break(());
         }
         // Two different explicit collations cannot be compared (MySQL 1267).
+        use crate::collationfn::explicit_name;
         let pairs: Vec<(&Expr, &Expr, String)> = match e {
             Expr::BinaryOp { left, op, right } if is_comparison(op) => {
                 vec![(left, right, op.to_string())]
@@ -6567,8 +6651,9 @@ impl sqlparser::ast::Visitor for CollateNames<'_> {
             _ => Vec::new(),
         };
         for (left, right, operation) in pairs {
-            if let (Some(l), Some(r)) = (collate_name(left), collate_name(right)) {
-                if !l.eq_ignore_ascii_case(&r) {
+            if let (Some(l), Some(r)) = (explicit_name(left), explicit_name(right)) {
+                if !l.eq_ignore_ascii_case(r) {
+                    let (l, r) = (l.to_ascii_lowercase(), r.to_ascii_lowercase());
                     *self.0 = Some(Error::CollationMix(l, r, operation));
                     return std::ops::ControlFlow::Break(());
                 }
@@ -6589,91 +6674,6 @@ fn is_comparison(op: &BinaryOperator) -> bool {
             | BinaryOperator::GtEq
             | BinaryOperator::Spaceship
     )
-}
-
-/// The collation name an explicit `COLLATE` gives, as written in lower case.
-fn collate_name(e: &Expr) -> Option<String> {
-    match e {
-        Expr::Collate { collation, .. } => collation.0.last().map(|n| n.value.to_ascii_lowercase()),
-        Expr::Nested(inner) => collate_name(inner),
-        _ => None,
-    }
-}
-
-/// The comparison collation for two operands. An explicit `COLLATE` on either
-/// decides it, as in MySQL, where it outranks a column's collation; otherwise
-/// case-sensitive if either is a binary-collation column, else the default
-/// case-insensitive collation.
-pub(crate) fn cmp_collation(l: &Expr, r: &Expr, schema: &Schema) -> Collation {
-    if let Some(explicit) = explicit_collation(l).or_else(|| explicit_collation(r)) {
-        return explicit;
-    }
-    let (lc, rc) = (expr_collation(l, schema), expr_collation(r, schema));
-    if lc == Some(Collation::Bin) || rc == Some(Collation::Bin) {
-        return Collation::Bin;
-    }
-    // A column's collation outranks one a function derives, as MySQL's
-    // coercibility has it: `doc->>'$.name' = name_col` compares under the
-    // column's `utf8mb4_0900_ai_ci`, `doc->>'$.name' = 'abc'` under the
-    // `utf8mb4_bin` of `->>`.
-    if lc.is_some() || rc.is_some() {
-        return Collation::Ci;
-    }
-    derived_collation(l)
-        .or_else(|| derived_collation(r))
-        .unwrap_or(Collation::Ci)
-}
-
-/// The collation a string function gives its result, where it is not the
-/// default: `utf8mb4_bin` for `->>`, `JSON_UNQUOTE` and `JSON_TYPE`, as in
-/// MySQL, and carried through the string functions that keep their
-/// argument's collation (`CONCAT(doc->>'$.s', '')` is still `_bin`).
-/// Outranked by a column's collation (see [`cmp_collation`]).
-pub(crate) fn derived_collation(e: &Expr) -> Option<Collation> {
-    match e {
-        Expr::Nested(inner) => derived_collation(inner),
-        Expr::BinaryOp {
-            op: BinaryOperator::LongArrow,
-            ..
-        } => Some(Collation::Bin),
-        Expr::Function(f) => {
-            if let Some(column) = crate::storedfn::return_column(f) {
-                return (column.collation == Collation::Bin).then_some(Collation::Bin);
-            }
-            let name = f
-                .name
-                .0
-                .last()
-                .map(|i| i.value.to_ascii_lowercase())
-                .unwrap_or_default();
-            match name.as_str() {
-                "json_unquote" | "json_type" => Some(Collation::Bin),
-                "json_value" => matches!(
-                    crate::jsonvalue::returning(f),
-                    crate::jsonvalue::Ret::Text(_)
-                )
-                .then_some(Collation::Bin),
-                "concat" | "concat_ws" | "lower" | "lcase" | "upper" | "ucase" | "substring"
-                | "substr" | "mid" | "left" | "right" | "trim" | "ltrim" | "rtrim" | "replace"
-                | "reverse" | "lpad" | "rpad" | "ifnull" | "coalesce" | "min" | "max" => {
-                    match &f.args {
-                        sqlparser::ast::FunctionArguments::List(list) => {
-                            list.args.iter().find_map(|arg| match arg {
-                                sqlparser::ast::FunctionArg::Unnamed(
-                                    sqlparser::ast::FunctionArgExpr::Expr(a),
-                                ) => derived_collation(a),
-                                _ => None,
-                            })
-                        }
-                        _ => None,
-                    }
-                }
-                _ => None,
-            }
-        }
-        Expr::Substring { expr, .. } | Expr::Trim { expr, .. } => derived_collation(expr),
-        _ => None,
-    }
 }
 
 fn num(v: &Value) -> Option<f64> {
@@ -7108,7 +7108,9 @@ mod utc_and_convert_tz_tests {
     use elyra_core::Value;
 
     fn call(name: &str, args: &[Value]) -> Value {
-        eval_scalar(name, args).unwrap().unwrap()
+        eval_scalar(name, args, &|| elyra_core::Collation::Ci)
+            .unwrap()
+            .unwrap()
     }
     fn dt(s: &str) -> Value {
         Value::DateTime(elyra_core::datetime::parse_datetime(s).unwrap())
