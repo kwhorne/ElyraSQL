@@ -64,7 +64,10 @@ mod indexddl;
 mod interval;
 #[cfg(test)]
 mod interval_tests;
+#[cfg(test)]
+mod json_table_tests;
 mod jsonerror;
+mod jsontable;
 mod jsonvalue;
 mod keyenc;
 pub mod kill;

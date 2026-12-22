@@ -340,7 +340,7 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
 }
 
 /// Inclusive range a value must fall in for a column of `bits` width.
-fn int_bounds(bits: u8, unsigned: bool) -> (i128, i128) {
+pub(crate) fn int_bounds(bits: u8, unsigned: bool) -> (i128, i128) {
     if unsigned {
         (0, (1i128 << bits) - 1)
     } else {
@@ -410,7 +410,7 @@ fn check_number_defaults(
 
 /// The column `name` of type `data_type`, with what its declaration says of
 /// its values.
-fn declared_column(name: &str, data_type: &DataType) -> Result<ColumnDef> {
+pub(crate) fn declared_column(name: &str, data_type: &DataType) -> Result<ColumnDef> {
     let mut column = ColumnDef::new(name, map_type(data_type)?, true);
     declaration_from_data_type(data_type)?.describe(&mut column, true);
     Ok(column)
@@ -11251,7 +11251,7 @@ async fn aggregation_strategy(
         || select
             .from
             .first()
-            .is_some_and(|f| matches!(f.relation, sqlparser::ast::TableFactor::Derived { .. }));
+            .is_some_and(|f| computed_factor(&f.relation));
     if is_join {
         return Ok(Some("Aggregate: materialised over join".into()));
     }
@@ -11702,7 +11702,7 @@ async fn select_inner(
         || select
             .from
             .iter()
-            .any(|t| !t.joins.is_empty() || matches!(t.relation, TableFactor::Derived { .. }));
+            .any(|t| !t.joins.is_empty() || computed_factor(&t.relation));
     if is_join {
         // A subquery that references one of the join's tables is correlated;
         // evaluate it per joined row.
@@ -14217,9 +14217,9 @@ fn join_qualifier_bindings(db: &Session, from: &[TableWithJoins]) -> Vec<(Vec<St
             return;
         };
         let explicit_alias = match relation {
-            TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } => {
-                alias.is_some()
-            }
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::JsonTable { alias, .. } => alias.is_some(),
             _ => false,
         };
         bindings.push((object_name_parts(&qualifier), explicit_alias));
@@ -14299,10 +14299,12 @@ fn relation_qualifier(factor: &TableFactor, selected_database: &str) -> Option<R
         }
         // MySQL accepts a two-part prefix for a derived/CTE column reference.
         // Qualified wildcards are validated separately and remain alias-only.
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| RelationQualifier {
-            canonical: vec![Ident::new(selected_database), alias.name.clone()],
-            policy: RelationQualifierPolicy::QueryScoped,
-        }),
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => {
+            alias.as_ref().map(|alias| RelationQualifier {
+                canonical: vec![Ident::new(selected_database), alias.name.clone()],
+                policy: RelationQualifierPolicy::QueryScoped,
+            })
+        }
         _ => None,
     }
 }
@@ -14528,7 +14530,7 @@ fn factor_qualifier_object(db: &Session, relation: &TableFactor) -> Option<Objec
                 .or_else(|| name.0.last().cloned())?;
             Some(canonical_relation_qualifier(db, Some(name), &relation_name))
         }
-        TableFactor::Derived { alias, .. } => alias
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => alias
             .as_ref()
             .map(|alias| canonical_relation_qualifier(db, None, &alias.name)),
         _ => None,
@@ -14541,6 +14543,9 @@ pub(crate) fn wildcard_matches_relation(
     relation: &TableFactor,
 ) -> bool {
     if let TableFactor::Derived {
+        alias: Some(alias), ..
+    }
+    | TableFactor::JsonTable {
         alias: Some(alias), ..
     } = relation
     {
@@ -15388,6 +15393,23 @@ async fn load_relation(
         return Err(no_derived_alias());
     }
 
+    // One whose document reads the tables before it is `lateral_join`'s.
+    if let TableFactor::JsonTable { .. } = tf {
+        let (doc, table) = json_table(tf)?;
+        let doc = json_table_doc(doc, &Schema::default(), &[])?;
+        let mut budget = JoinBudget::new();
+        let mut check = db.cancel_check();
+        let mut rows = Vec::new();
+        table.rows(&doc, &mut |row| {
+            check.tick()?;
+            budget.sample(&row);
+            rows.push(row);
+            budget.account(rows.len())
+        })?;
+        let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
+        return Ok((qualify_columns(&table.schema, &qualifier), rows));
+    }
+
     // A join in parentheses that `nestjoin::flatten` could not take apart --
     // the right operand of an outer join, or one holding an outer join -- is
     // joined on its own first, and its columns keep their tables' qualifiers.
@@ -15440,6 +15462,132 @@ async fn load_relation(
 
 fn qualify_columns(schema: &Schema, qualifier: &ObjectName) -> Vec<ColumnDef> {
     qualify_relation_schema(schema.clone(), qualifier).columns
+}
+
+/// Whether the rows of `tf` are computed: no stored table's.
+fn computed_factor(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Derived { .. } | TableFactor::JsonTable { .. }
+    )
+}
+
+/// The document of the `JSON_TABLE` `tf`, and what it makes of one.
+fn json_table(tf: &TableFactor) -> Result<(&Expr, crate::jsontable::Table)> {
+    let TableFactor::JsonTable {
+        json_expr,
+        json_path,
+        columns,
+        alias,
+    } = tf
+    else {
+        return Err(Error::Unsupported("not a JSON_TABLE".into()));
+    };
+    let alias = alias
+        .as_ref()
+        .ok_or_else(|| Error::Raised(3667, "Every table function must have an alias".into()))?;
+    if !alias.columns.is_empty() {
+        return Err(Error::Parse(
+            "the alias of a JSON_TABLE takes no list of columns".into(),
+        ));
+    }
+    if expr_has_subquery(json_expr) {
+        return Err(Error::Raised(
+            1210,
+            "Incorrect arguments to JSON_TABLE".into(),
+        ));
+    }
+    let table = crate::jsontable::Table::new(json_path, columns, &alias.name.value)?;
+    Ok((json_expr, table))
+}
+
+/// The document for one row of the tables before the `JSON_TABLE`.
+fn json_table_doc(doc: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
+    predicate::eval_row(doc, schema, row)
+}
+
+/// Whether `tf` is a `JSON_TABLE` whose document reads other tables' columns.
+fn is_lateral(tf: &TableFactor) -> bool {
+    let TableFactor::JsonTable { json_expr, .. } = tf else {
+        return false;
+    };
+    let reads = std::cell::Cell::new(false);
+    let _ = map_expr(json_expr, &|e| {
+        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            reads.set(true);
+        }
+        None
+    });
+    reads.get()
+}
+
+/// `rows` joined with the `JSON_TABLE` `tf`, whose document is read from each
+/// of them.
+fn lateral_join(
+    db: &Session,
+    schema: &Schema,
+    rows: Vec<Vec<Value>>,
+    tf: &TableFactor,
+    operator: &JoinOperator,
+) -> Result<(Schema, Vec<Vec<Value>>)> {
+    let (kind, on) = join_kind(operator)?;
+    let (doc, table) = json_table(tf)?;
+    let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
+    let partner = Schema::new(qualify_columns(&table.schema, &qualifier));
+    let joined = combined_join_schema(schema, &partner);
+    if let Some(on) = &on {
+        validate_join_on_refs(on, &joined)?;
+    }
+    if rows.is_empty() {
+        // What does not resolve is refused all the same.
+        validate_join_on_refs(doc, schema)?;
+    }
+    let using = resolve_using_keys(operator, schema, &partner)?;
+    let on = match &using {
+        Some(keys) => using_key_pairs(keys, schema, &partner)
+            .into_iter()
+            .map(|(left, right)| Expr::BinaryOp {
+                left: Box::new(left),
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right: Box::new(right),
+            })
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: sqlparser::ast::BinaryOperator::And,
+                right: Box::new(right),
+            }),
+        None => on,
+    };
+    let mut budget = JoinBudget::new();
+    let mut check = db.cancel_check();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for left in rows {
+        let doc = json_table_doc(doc, schema, &left)?;
+        let before = out.len();
+        table.rows(&doc, &mut |right| {
+            check.tick()?;
+            let mut row = Vec::with_capacity(left.len() + right.len());
+            row.extend_from_slice(&left);
+            row.extend(right);
+            if let Some(on) = &on {
+                if !predicate::matches(on, &joined, &row)? {
+                    return Ok(());
+                }
+            }
+            budget.sample(&row);
+            out.push(row);
+            budget.account(out.len())
+        })?;
+        if kind == JoinKind::Left && out.len() == before {
+            let mut row = left;
+            row.resize(joined.columns.len(), Value::Null);
+            out.push(row);
+        }
+    }
+    Ok(match using {
+        Some(keys) => coalesce_using_join(schema, &partner, joined, out, kind, &keys),
+        None => (joined, out),
+    })
 }
 
 /// Driving-side row count at or below which we prefer an index nested-loop
@@ -16294,29 +16442,36 @@ async fn build_from(
     };
 
     for (ti, twj) in ordered {
-        let base_conjuncts = if pushdown_safe[ti][0] { conjuncts } else { &[] };
-        let (bc, mut br) = load_relation(db, vindex, &twj.relation, base_conjuncts).await?;
-        br = apply_pushdown(br, &bc, base_conjuncts)?;
-        let base_schema = Schema::new(bc);
-        if first {
-            cur_schema = base_schema;
-            cur_rows = br;
-            first = false;
+        if !first && is_lateral(&twj.relation) {
+            let rows = std::mem::take(&mut cur_rows);
+            let join = &JoinOperator::CrossJoin;
+            (cur_schema, cur_rows) =
+                cpu_bound(|| lateral_join(db, &cur_schema, rows, &twj.relation, join))?;
         } else {
-            let cancel = db.cancel_token();
-            let (c, r) = cpu_bound(|| {
-                combine(
-                    &cur_schema,
-                    &cur_rows,
-                    &base_schema,
-                    &br,
-                    JoinKind::Inner,
-                    None,
-                    &cancel,
-                )
-            })?;
-            cur_schema = c;
-            cur_rows = r;
+            let base_conjuncts = if pushdown_safe[ti][0] { conjuncts } else { &[] };
+            let (bc, mut br) = load_relation(db, vindex, &twj.relation, base_conjuncts).await?;
+            br = apply_pushdown(br, &bc, base_conjuncts)?;
+            let base_schema = Schema::new(bc);
+            if first {
+                cur_schema = base_schema;
+                cur_rows = br;
+                first = false;
+            } else {
+                let cancel = db.cancel_token();
+                let (c, r) = cpu_bound(|| {
+                    combine(
+                        &cur_schema,
+                        &cur_rows,
+                        &base_schema,
+                        &br,
+                        JoinKind::Inner,
+                        None,
+                        &cancel,
+                    )
+                })?;
+                cur_schema = c;
+                cur_rows = r;
+            }
         }
         for (ji, join) in twj.joins.iter().enumerate() {
             // Index nested-loop join: when the driving side is small and the
@@ -16328,6 +16483,19 @@ async fn build_from(
 
             // An ON whose subquery reads the joined row (an uncorrelated one was
             // resolved to literals before planning) is evaluated per joined row.
+            // Those before an outer join's right side are not in its sight.
+            if is_lateral(&join.relation) && matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                if on.as_ref().is_some_and(expr_has_subquery) {
+                    return Err(Error::Unsupported(
+                        "a subquery in the ON of a JSON_TABLE that reads another table".into(),
+                    ));
+                }
+                let rows = std::mem::take(&mut cur_rows);
+                (cur_schema, cur_rows) = cpu_bound(|| {
+                    lateral_join(db, &cur_schema, rows, &join.relation, &join.join_operator)
+                })?;
+                continue;
+            }
             if let Some(on) = on.as_ref().filter(|on| expr_has_subquery(on)) {
                 let (jc, jr) = load_relation(db, vindex, &join.relation, &[]).await?;
                 let partner_schema = Schema::new(jc);
@@ -23260,7 +23428,9 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
             .as_ref()
             .map(|alias| alias.name.value.clone())
             .or_else(|| name.0.last().map(|name| name.value.clone())),
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => {
+            alias.as_ref().map(|alias| alias.name.value.clone())
+        }
         _ => None,
     }
 }
@@ -25333,6 +25503,10 @@ async fn static_factor_schema(
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => static_table_with_joins_schema(db, table_with_joins, outer, ctes).await,
+        TableFactor::JsonTable { .. } => {
+            let (_, table) = json_table(factor)?;
+            qualify_static_schema(db, table.schema, factor)
+        }
         _ => Err(Error::Unsupported(
             "only plain and derived table references can be validated".into(),
         )),
@@ -29810,6 +29984,7 @@ fn rewrite_table_factor(table: &mut TableFactor, f: &dyn Fn(&Expr) -> Option<Exp
         TableFactor::Derived { subquery, .. } => {
             **subquery = rewrite_query(subquery, f);
         }
+        TableFactor::JsonTable { json_expr, .. } => *json_expr = map_expr(json_expr, f),
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
@@ -32501,7 +32676,7 @@ fn source_rows(source: &SqlQuery) -> Result<Option<&[Vec<sqlparser::ast::Expr>]>
 /// (`'10:30:00.5'` in a `DATETIME` is 10:30:01). Comparisons and key lookups
 /// use [`coerce`], which does not round: MySQL compares a constant at its own
 /// precision.
-fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
+pub(crate) fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
     coerce_to_column(v, col, true)
 }
 

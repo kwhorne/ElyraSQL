@@ -83,7 +83,10 @@ pub(crate) fn join(head: Frontend, mut frontend: Frontend) -> Result<Frontend> {
     if let Some(TableFactor::Table { name, alias, .. }) = target {
         if named(&with, name) {
             let called = alias.as_ref().map_or(&name.0[0], |alias| &alias.name);
-            return Err(exec::not_updatable(std::slice::from_ref(&called.value), operation));
+            return Err(exec::not_updatable(
+                std::slice::from_ref(&called.value),
+                operation,
+            ));
         }
     }
     match statement {

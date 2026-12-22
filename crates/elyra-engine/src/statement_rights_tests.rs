@@ -8,6 +8,8 @@ const SETUP: &[&str] = &[
     "CREATE TABLE s1 (id INT PRIMARY KEY, a INT, secret INT, KEY ka (a))",
     "CREATE TABLE s2 (id INT, b INT, secret INT)",
     "CREATE TABLE s4 (id INT, a INT, d INT)",
+    "CREATE TABLE s5 (id INT, j JSON)",
+    "INSERT INTO s5 VALUES (1, '[1]')",
     "INSERT INTO s1 VALUES (1, 1, 111), (2, 2, 222)",
     "INSERT INTO s2 VALUES (1, 1, 111), (2, 2, 222)",
     "INSERT INTO s4 VALUES (1, 1, 1)",
@@ -17,6 +19,8 @@ const SETUP: &[&str] = &[
     "CREATE USER writes IDENTIFIED BY 'Rights-Test-41x'",
     "GRANT SELECT ON elyra.s1 TO reads",
     "GRANT SELECT ON elyra.s2 TO reads",
+    "GRANT SELECT ON elyra.s5 TO reads",
+    "GRANT SELECT (id) ON elyra.s5 TO cols",
     "GRANT SELECT (id, a) ON elyra.s1 TO cols",
     "GRANT SELECT, UPDATE ON elyra.s4 TO cols",
     "GRANT SELECT ON elyra.s1 TO writes",
@@ -82,6 +86,37 @@ async fn queries() {
         (
             "SELECT SQL_CALC_FOUND_ROWS secret FROM s1 LIMIT 1",
             &["reads", "writes"],
+        ),
+    ])
+    .await;
+}
+
+/// The document is read from the table before it.
+#[tokio::test(flavor = "multi_thread")]
+async fn json_table_documents() {
+    check(&[
+        (
+            "SELECT * FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) t",
+            &["none", "reads", "cols", "writes"],
+        ),
+        ("SELECT id FROM s5", &["reads", "cols"]),
+        (
+            "SELECT x FROM s5, JSON_TABLE(s5.j, '$[*]' COLUMNS (x INT PATH '$')) t",
+            &["reads"],
+        ),
+        (
+            "SELECT x FROM s5 JOIN JSON_TABLE(j, '$[*]' COLUMNS (x INT PATH '$')) t",
+            &["reads"],
+        ),
+        (
+            "SELECT id FROM s5 WHERE EXISTS \
+             (SELECT 1 FROM JSON_TABLE(s5.j, '$[*]' COLUMNS (x INT PATH '$')) t WHERE x = 1)",
+            &["reads"],
+        ),
+        (
+            "SELECT id, (SELECT MAX(x) FROM JSON_TABLE(j, '$[*]' COLUMNS (x INT PATH '$')) t) \
+             FROM s5",
+            &["reads"],
         ),
     ])
     .await;
