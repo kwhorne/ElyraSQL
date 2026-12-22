@@ -237,7 +237,7 @@ impl Put {
 
     /// Move the conditions of `from` into `selection`; the partitioning
     /// columns they are on.
-    fn into_where(
+    fn move_to_where(
         &self,
         from: &mut [TableWithJoins],
         selection: &mut Option<Expr>,
@@ -270,7 +270,7 @@ impl Put {
                 let Select {
                     from, selection, ..
                 } = select.as_mut();
-                self.into_where(from, selection).map(|_| ())
+                self.move_to_where(from, selection).map(|_| ())
             }
             SetExpr::SetOperation { left, right, .. } => {
                 self.query(left)?;
@@ -295,7 +295,7 @@ impl Put {
                 if !only_inner(from) {
                     return if uses(from) { Err(outer()) } else { Ok(()) };
                 }
-                let columns = self.into_where(from, selection)?;
+                let columns = self.move_to_where(from, selection)?;
                 let moves = |a: &Assignment| {
                     matches!(&a.target, AssignmentTarget::ColumnName(name)
                         if name.0.last().is_some_and(|c| columns
@@ -321,7 +321,7 @@ impl Put {
                         }
                         continue;
                     }
-                    self.into_where(from, selection)?;
+                    self.move_to_where(from, selection)?;
                 }
                 Ok(())
             }

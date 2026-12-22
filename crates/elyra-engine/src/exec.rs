@@ -3775,8 +3775,23 @@ fn character_octet_length(declaration: &catalog::ColumnDeclaration) -> Option<u6
 /// obtains their schema and rows from [`information_schema`].
 fn stored_table_factor(tf: &TableFactor) -> bool {
     matches!(tf, TableFactor::Table { .. })
+        && !carries_row_key(tf)
         && information_schema_view(tf).is_none()
         && !names_local_relation(tf)
+}
+
+/// Whether the rows of `tf` are to carry their storage keys: it is the target
+/// of a multi-table UPDATE or DELETE and has no primary key to find them by
+/// (see [`mark_keyless_targets`]). Only [`load_relation`] gives them. The mark
+/// is a flag of the parser's that MySQL has no syntax for.
+fn carries_row_key(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Table {
+            with_ordinality: true,
+            ..
+        }
+    )
 }
 
 /// The `Key` letter (PRI/UNI/MUL/empty) for column `i` of a table.
@@ -15362,7 +15377,7 @@ async fn load_relation(
         ..
     } = tf
     {
-        let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| no_derived_alias())?;
+        let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
         let (mut schema, rows) = run_subquery_schema(db, vindex, subquery).await?;
         if !merged_by_mysql(subquery) {
             stored_interval_texts(&mut schema);
@@ -15402,6 +15417,18 @@ async fn load_relation(
     let accel = conjuncts
         .iter()
         .find(|c| refs_in_schema(c, &rel_schema) && is_accelerable(&def, c).unwrap_or(false));
+
+    if carries_row_key(tf) {
+        let mut cols = cols;
+        let key = row_key_column(&cols);
+        cols.push(key);
+        let rows = collect_matches(db, &def, accel, None).await?;
+        let rows = rows.into_iter().map(|(key, mut row)| {
+            row.push(Value::Bytes(key));
+            row
+        });
+        return Ok((cols, rows.collect()));
+    }
 
     let rows = match accel {
         Some(c) => collect_matches(db, &def, Some(c), None)
@@ -16993,6 +17020,9 @@ async fn stored_base_table_name(db: &Session, factor: &TableFactor) -> Result<Op
     let TableFactor::Table { name, .. } = factor else {
         return Ok(None);
     };
+    if carries_row_key(factor) {
+        return Ok(None);
+    }
     let table = match stored_table_ident(db, name) {
         Ok(table) => table,
         Err(Error::Catalog(..) | Error::UnknownDatabase(_)) => return Ok(None),
@@ -20375,9 +20405,15 @@ pub async fn update(
         }
     }
     if !table.joins.is_empty() {
-        if !order_by.is_empty() || limit.is_some() {
-            return Err(Error::Unsupported(
-                "ORDER BY / LIMIT is supported only for single-table UPDATE".into(),
+        let clause = match (order_by.is_empty(), limit) {
+            (false, _) => Some("ORDER BY"),
+            (true, Some(_)) => Some("LIMIT"),
+            (true, None) => None,
+        };
+        if let Some(clause) = clause {
+            return Err(Error::Raised(
+                1221,
+                format!("Incorrect usage of UPDATE and {clause}"),
             ));
         }
         return multi_update(db, vindex, table, assignments, selection, ignore).await;
@@ -21976,6 +22012,191 @@ struct TargetInfo {
     name: String,
     def: TableDef,
     col_idx: Vec<usize>,
+    /// Where the joined row has the row's storage key, for a table without a
+    /// primary key to make it from.
+    key_idx: Option<usize>,
+    /// Its place in the FROM: the targets are written in that order.
+    place: usize,
+}
+
+impl TargetInfo {
+    /// The storage key of the target's row in `joined`; `None` when an outer
+    /// join found no row of it.
+    fn row_key(&self, joined: &[Value]) -> Result<Option<Vec<u8>>> {
+        if let Some(at) = self.key_idx {
+            return Ok(match &joined[at] {
+                Value::Bytes(key) => Some(key.clone()),
+                _ => None,
+            });
+        }
+        if !self.def.has_pk() {
+            return Err(Error::Query(format!(
+                "the rows of {} came without their keys",
+                self.name
+            )));
+        }
+        let key: Vec<Value> = self
+            .def
+            .pk_cols
+            .iter()
+            .map(|&i| joined[self.col_idx[i]].clone())
+            .collect();
+        if key.iter().any(Value::is_null) {
+            return Ok(None);
+        }
+        Ok(Some(data_key(
+            &self.def.storage_name(),
+            &keyenc::encode_key_coll(&key, &self.def.pk_collations())?,
+        )))
+    }
+}
+
+const ROW_KEY: &str = "__elyra_row_key";
+
+/// The column that holds the storage keys of the rows whose columns are
+/// `cols`. Its name has the table's, or a NATURAL JOIN would join two tables
+/// on their keys.
+fn row_key_column(cols: &[ColumnDef]) -> ColumnDef {
+    let qualifier = cols.first().map_or(Vec::new(), |c| c.qualifier.clone());
+    let table = qualifier.join(".");
+    ColumnDef {
+        name: format!("{table}.{ROW_KEY} {table}"),
+        ty: ColumnType::Bytes,
+        nullable: true,
+        collation: elyra_core::Collation::Bin,
+        qualifier,
+        result_metadata: Default::default(),
+    }
+}
+
+/// The FROM of a multi-table UPDATE or DELETE as it is run: its views
+/// expanded, and the tables without a primary key that it may write marked to
+/// give the storage keys of their rows (see [`carries_row_key`]). `writes`
+/// tells of a table and the name it goes by whether it may be one: the others
+/// are still found by their indexes.
+async fn mutation_from(
+    db: &Session,
+    vindex: &VectorRegistry,
+    from: &[TableWithJoins],
+    writes: &(dyn Fn(&TableDef, &str) -> bool + Sync),
+) -> Result<Vec<TableWithJoins>> {
+    fn factors<'a>(from: &'a mut [TableWithJoins], out: &mut Vec<&'a mut TableFactor>) {
+        for table in from {
+            let joined = table.joins.iter_mut().map(|join| &mut join.relation);
+            for relation in std::iter::once(&mut table.relation).chain(joined) {
+                match relation {
+                    TableFactor::NestedJoin {
+                        table_with_joins,
+                        alias: None,
+                    } => factors(std::slice::from_mut(&mut **table_with_joins), out),
+                    other => out.push(other),
+                }
+            }
+        }
+    }
+    let mut from = match resolve_join_on_subqueries(db, vindex, from).await? {
+        Some(resolved) => resolved,
+        None => from.to_vec(),
+    };
+    let mut relations = Vec::new();
+    factors(&mut from, &mut relations);
+    for relation in relations {
+        Box::pin(expand_view_factor(db, relation)).await?;
+        if !stored_table_factor(relation) {
+            continue;
+        }
+        if let TableFactor::Table {
+            name,
+            alias,
+            with_ordinality,
+            ..
+        } = relation
+        {
+            let def = catalog::load(db, &stored_table_ident(db, name)?).await?;
+            let called = match alias {
+                Some(alias) => Some(&alias.name),
+                None => name.0.last(),
+            };
+            *with_ordinality =
+                !def.has_pk() && called.is_some_and(|name| writes(&def, &name.value));
+        }
+    }
+    Ok(from)
+}
+
+/// 1288 where `named`, what an UPDATE or DELETE is to write, is a derived
+/// table or a view.
+fn refuse_derived_target(
+    targets: &std::collections::HashMap<Vec<String>, TargetInfo>,
+    schema: &Schema,
+    named: &[String],
+    operation: &str,
+) -> Result<()> {
+    let derived = schema.columns.iter().find(|c| {
+        !c.qualifier.is_empty()
+            && !targets.contains_key(&c.qualifier)
+            && qualifier_component_suffix(&c.qualifier, named)
+    });
+    match derived {
+        Some(_) => Err(not_updatable(named, operation)),
+        None => Ok(()),
+    }
+}
+
+fn not_updatable(named: &[String], operation: &str) -> Error {
+    let table = named.last().map_or("", String::as_str);
+    Error::Raised(
+        1288,
+        format!("The target table {table} of the {operation} is not updatable"),
+    )
+}
+
+/// The table and the column that `name`, assigned in a multi-table UPDATE,
+/// is of.
+fn assigned_column(
+    targets: &std::collections::HashMap<Vec<String>, TargetInfo>,
+    schema: &Schema,
+    name: &ObjectName,
+) -> Result<(Vec<String>, usize)> {
+    let unknown = || Error::UnknownColumn(object_name_text(name));
+    let (column, table) = name.0.split_last().ok_or_else(unknown)?;
+    let position = |info: &TargetInfo| {
+        info.def
+            .schema
+            .columns
+            .iter()
+            .position(|c| predicate::identifier_eq(&c.name, &column.value))
+    };
+    if !table.is_empty() {
+        let named: Vec<String> = table.iter().map(|part| part.value.clone()).collect();
+        refuse_derived_target(targets, schema, &named, "UPDATE")?;
+        let table = resolve_target_qualifier(targets, &named, "UPDATE").map_err(|e| match e {
+            Error::UnknownTable(_) => unknown(),
+            e => e,
+        })?;
+        let at = position(&targets[&table]).ok_or_else(unknown)?;
+        return Ok((table, at));
+    }
+    // Of whichever table has it, and one only.
+    let mut found: Vec<(Vec<String>, usize)> = targets
+        .iter()
+        .filter_map(|(table, info)| Some((table.clone(), position(info)?)))
+        .collect();
+    let derived = schema.columns.iter().find(|c| {
+        !targets.contains_key(&c.qualifier)
+            && predicate::identifier_eq(column_name(c), &column.value)
+    });
+    if found.len() + usize::from(derived.is_some()) > 1 {
+        return Err(Error::Raised(
+            1052,
+            format!("Column '{}' in field list is ambiguous", column.value),
+        ));
+    }
+    match (found.pop(), derived) {
+        (Some(found), _) => Ok(found),
+        (None, Some(column)) => Err(not_updatable(&column.qualifier, "UPDATE")),
+        (None, None) => Err(unknown()),
+    }
 }
 
 fn resolve_target_qualifier(
@@ -22018,7 +22239,7 @@ async fn collect_targets(
     for_each_relation(from, &mut |relation| factors.push(relation));
     let mut map: std::collections::HashMap<Vec<String>, TargetInfo> =
         std::collections::HashMap::new();
-    for tf in factors {
+    for (place, tf) in factors.into_iter().enumerate() {
         if let TableFactor::Table { name, .. } = tf {
             let tname = stored_table_ident(db, name)?;
             let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| {
@@ -22038,6 +22259,10 @@ async fn collect_targets(
                 ));
             }
             let def = catalog::load(db, &tname).await?;
+            let key_idx = schema.columns.iter().position(|column| {
+                qualifier_components_equal(&column.qualifier, &qualifier)
+                    && column_name(column).starts_with(ROW_KEY)
+            });
             let mut col_idx = Vec::with_capacity(def.schema.columns.len());
             for c in &def.schema.columns {
                 let i = schema
@@ -22062,6 +22287,8 @@ async fn collect_targets(
                     name: tname,
                     def,
                     col_idx,
+                    key_idx,
+                    place,
                 },
             );
         }
@@ -22082,142 +22309,137 @@ async fn multi_update(
     selection: Option<&Expr>,
     ignore: bool,
 ) -> Result<QueryResult> {
-    let resolved_from = resolve_join_on_subqueries(db, vindex, std::slice::from_ref(table)).await?;
-    let from = resolved_from
-        .as_deref()
-        .unwrap_or(std::slice::from_ref(table));
-    let (schema, rows) = build_from(db, vindex, from, &[]).await?;
+    let writes = |def: &TableDef, called: &str| {
+        assignments.iter().any(|a| match &a.target {
+            AssignmentTarget::ColumnName(ObjectName(name)) => match name.as_slice() {
+                [.., table, _] => table.value.eq_ignore_ascii_case(called),
+                [column] => {
+                    let mut columns = def.schema.columns.iter();
+                    columns.any(|c| predicate::identifier_eq(&c.name, &column.value))
+                }
+                [] => false,
+            },
+            AssignmentTarget::Tuple(_) => false,
+        })
+    };
+    let from = mutation_from(db, vindex, std::slice::from_ref(table), &writes).await?;
+    let (schema, rows) = build_from(db, vindex, &from, &[]).await?;
     let filter = match selection {
         Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
         None => None,
     };
-    let targets = collect_targets(db, from, &schema).await?;
-    let primary = factor_qualifier_object(db, &table.relation).map(|qualifier| {
-        qualifier
-            .0
-            .iter()
-            .map(|part| part.value.clone())
-            .collect::<Vec<_>>()
-    });
+    let targets = collect_targets(db, &from, &schema).await?;
 
-    struct SetOp {
+    /// The assignments to one table of the FROM, and its rows.
+    struct Target<'a> {
         qual: Vec<String>,
-        col: usize,
-        value: RowExpr,
+        info: &'a TargetInfo,
+        sets: Vec<(usize, RowExpr)>,
+        seen: std::collections::HashSet<Vec<u8>>,
+        changes: Vec<RowUpdate>,
     }
-    let quals = join_qualifiers(db, from);
-    let mut sets: Vec<SetOp> = Vec::new();
+    let quals = join_qualifiers(db, &from);
+    let mut written: Vec<Target> = Vec::new();
     for a in assignments {
-        let n = match &a.target {
-            AssignmentTarget::ColumnName(n) => n,
+        let name = match &a.target {
+            AssignmentTarget::ColumnName(name) => name,
             AssignmentTarget::Tuple(_) => {
                 return Err(Error::Unsupported(
                     "tuple assignment is not supported".into(),
                 ))
             }
         };
-        let (requested, colname) = if n.0.len() >= 2 {
-            (
-                n.0[..n.0.len() - 1]
-                    .iter()
-                    .map(|part| part.value.clone())
-                    .collect::<Vec<_>>(),
-                n.0.last().unwrap().value.clone(),
-            )
-        } else {
-            (
-                primary.clone().ok_or_else(|| {
-                    Error::Query("cannot resolve target table for assignment".into())
-                })?,
-                n.0.last().unwrap().value.clone(),
-            )
-        };
-        let qual = resolve_target_qualifier(&targets, &requested, "UPDATE")?;
-        let info = &targets[&qual];
-        if !info.def.has_pk() {
-            return Err(Error::Unsupported(
-                "multi-table UPDATE requires a primary key on the target table".into(),
-            ));
+        let (qual, column) = assigned_column(&targets, &schema, name)?;
+        let value = prepare_row_expr(db, vindex, &a.value, &quals).await?;
+        match written.iter_mut().find(|target| target.qual == qual) {
+            Some(target) => target.sets.push((column, value)),
+            None => written.push(Target {
+                info: &targets[&qual],
+                qual,
+                sets: vec![(column, value)],
+                seen: Default::default(),
+                changes: Vec::new(),
+            }),
         }
-        let col = info
-            .def
-            .schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, &colname))
-            .ok_or_else(|| Error::UnknownColumn(colname.clone()))?;
-        sets.push(SetOp {
-            qual,
-            col,
-            value: prepare_row_expr(db, vindex, &a.value, &quals).await?,
-        });
     }
+    written.sort_by_key(|target| target.info.place);
 
-    // Per target table, in the order the join first reaches it: its rows, in
-    // the order the join reaches them, with their assignments applied. A base
-    // row hit by several joined rows is updated once (first match).
-    struct TargetRows {
-        qual: Vec<String>,
-        seen: std::collections::HashSet<Vec<u8>>,
-        changes: Vec<RowUpdate>,
-    }
-    let mut per_target: Vec<TargetRows> = Vec::new();
+    // Each target's rows, in the order the join reaches them, with their
+    // assignments applied. A row joined with several others is updated once,
+    // from the first; a row an outer join has none of is none to update. The
+    // values are read from the joined row as it was found.
+    let mut check = db.cancel_check();
     for joined in rows {
+        check.tick()?;
         if let Some(f) = &filter {
             if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
-        for (qual, info) in &targets {
-            if !sets.iter().any(|s| &s.qual == qual) {
+        for target in &mut written {
+            let info = target.info;
+            let Some(key) = info.row_key(&joined)? else {
                 continue;
-            }
-            let base = extract_base_row(&joined, &info.col_idx);
-            let pk_vals: Vec<Value> = info.def.pk_cols.iter().map(|&i| base[i].clone()).collect();
-            let pk_key = data_key(
-                &info.def.storage_name(),
-                &keyenc::encode_key_coll(&pk_vals, &info.def.pk_collations())?,
-            );
-            let slot = match per_target.iter().position(|t| &t.qual == qual) {
-                Some(slot) => slot,
-                None => {
-                    per_target.push(TargetRows {
-                        qual: qual.clone(),
-                        seen: Default::default(),
-                        changes: Vec::new(),
-                    });
-                    per_target.len() - 1
-                }
             };
-            let target = &mut per_target[slot];
-            if !target.seen.insert(pk_key.clone()) {
+            if !target.seen.insert(key.clone()) {
                 continue;
             }
             let row_number = target.changes.len() + 1;
+            let base = extract_base_row(&joined, &info.col_idx);
             let mut new_base = base.clone();
-            for s in &sets {
-                if &s.qual == qual {
-                    let expr = match &s.value {
-                        RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
-                        RowExpr::PerRow(expr) => {
-                            let bound = bind_row(db, expr, &schema, &joined)?;
-                            std::borrow::Cow::Owned(
-                                resolve_subqueries_with_outer(db, vindex, bound, &schema, &joined)
-                                    .await?,
-                            )
-                        }
-                    };
-                    let v = predicate::eval_row(&expr, &schema, &joined)?;
-                    let col = &info.def.schema.columns[s.col];
-                    new_base[s.col] =
-                        coerce_assigned_over(db, v, &base[s.col], col, ignore, row_number)?;
-                }
+            for (column, value) in &target.sets {
+                let expr = match value {
+                    RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
+                    RowExpr::PerRow(expr) => {
+                        let bound = bind_row(db, expr, &schema, &joined)?;
+                        std::borrow::Cow::Owned(
+                            resolve_subqueries_with_outer(db, vindex, bound, &schema, &joined)
+                                .await?,
+                        )
+                    }
+                };
+                let v = predicate::eval_row(&expr, &schema, &joined)?;
+                let col = &info.def.schema.columns[*column];
+                new_base[*column] =
+                    coerce_assigned_over(db, v, &base[*column], col, ignore, row_number)?;
             }
             target.changes.push(RowUpdate {
-                old_key: pk_key,
+                old_key: key,
                 old_row: base,
                 new_row: new_base,
             });
+        }
+    }
+
+    // One table under two names: a row changed under both takes the
+    // assignments of the first and then those of the second. Written apart,
+    // the second put the first's columns back.
+    let (mut matched_again, mut changed_again) = (0, 0);
+    let mut at = 1;
+    while at < written.len() {
+        let first = (0..at).find(|&n| written[n].info.name == written[at].info.name);
+        let Some(first) = first else {
+            at += 1;
+            continue;
+        };
+        let later = written.remove(at);
+        let earlier = &mut written[first];
+        let places: std::collections::HashMap<Vec<u8>, usize> = earlier
+            .changes
+            .iter()
+            .enumerate()
+            .map(|(place, change)| (change.old_key.clone(), place))
+            .collect();
+        for change in later.changes {
+            let Some(&place) = places.get(&change.old_key) else {
+                earlier.changes.push(change);
+                continue;
+            };
+            matched_again += 1;
+            changed_again += u64::from(change.new_row != change.old_row);
+            for (column, _) in &later.sets {
+                earlier.changes[place].new_row[*column] = change.new_row[*column].clone();
+            }
         }
     }
 
@@ -22225,11 +22447,12 @@ async fn multi_update(
     // UPDATE -- keys, foreign keys and their ON UPDATE actions, CHECK
     // constraints, triggers -- and the whole statement commits at once.
     let mut writes = UpdateWrites::default();
-    for target in per_target {
-        let info = &targets[&target.qual];
-        Box::pin(writes.update_rows(db, &info.def, target.changes, ignore)).await?;
+    for target in written {
+        Box::pin(writes.update_rows(db, &target.info.def, target.changes, ignore)).await?;
     }
     writes.write(db).await?;
+    writes.matched += matched_again;
+    writes.affected += changed_again;
     Ok(update_result(db, writes.matched, writes.affected))
 }
 
@@ -22241,15 +22464,6 @@ async fn multi_delete(
     relations: &[TableWithJoins],
 ) -> Result<QueryResult> {
     let source_relations = del.using.as_deref().unwrap_or(relations);
-    let resolved_sources = resolve_join_on_subqueries(db, vindex, source_relations).await?;
-    let source_relations = resolved_sources.as_deref().unwrap_or(source_relations);
-    let (schema, rows) = build_from(db, vindex, source_relations, &[]).await?;
-    let filter = match &del.selection {
-        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
-        None => None,
-    };
-    let targets = collect_targets(db, source_relations, &schema).await?;
-
     let requested_quals: Vec<Vec<String>> = if del.tables.is_empty() {
         let target_relations = if del.using.is_some() {
             relations
@@ -22270,27 +22484,30 @@ async fn multi_delete(
             .map(|table| table.0.iter().map(|part| part.value.clone()).collect())
             .collect()
     };
+    let writes = |_: &TableDef, called: &str| {
+        let mut names = requested_quals.iter().filter_map(|name| name.last());
+        names.any(|name| name.eq_ignore_ascii_case(called))
+    };
+    let source_relations = &mutation_from(db, vindex, source_relations, &writes).await?;
+    let (schema, rows) = build_from(db, vindex, source_relations, &[]).await?;
+    let filter = match &del.selection {
+        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
+        None => None,
+    };
+    let targets = collect_targets(db, source_relations, &schema).await?;
+
     let mut del_quals = requested_quals
         .iter()
         .map(|qualifier| {
+            refuse_derived_target(&targets, &schema, qualifier, "DELETE")?;
             resolve_target_qualifier(&targets, qualifier, "DELETE").map_err(|error| match error {
                 Error::UnknownTable(_) => no_delete_target(qualifier),
                 error => error,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    del_quals.sort();
+    del_quals.sort_by_key(|q| targets[q].place);
     del_quals.dedup();
-    for q in &del_quals {
-        let info = targets
-            .get(q)
-            .ok_or_else(|| Error::UnknownTable(q.join(".")))?;
-        if !info.def.has_pk() {
-            return Err(Error::Unsupported(
-                "multi-table DELETE requires a primary key on the target table".into(),
-            ));
-        }
-    }
 
     // Each target's rows, in the order the join first reaches them.
     #[derive(Default)]
@@ -22308,15 +22525,13 @@ async fn multi_delete(
         }
         for q in &del_quals {
             let info = &targets[q];
-            let base = extract_base_row(&joined, &info.col_idx);
-            let pk_vals: Vec<Value> = info.def.pk_cols.iter().map(|&i| base[i].clone()).collect();
-            let pk_key = data_key(
-                &info.def.storage_name(),
-                &keyenc::encode_key_coll(&pk_vals, &info.def.pk_collations())?,
-            );
+            let Some(key) = info.row_key(&joined)? else {
+                continue;
+            };
             let target = per_table.entry(q.clone()).or_default();
-            if target.seen.insert(pk_key.clone()) {
-                target.rows.push((pk_key, base));
+            if target.seen.insert(key.clone()) {
+                let base = extract_base_row(&joined, &info.col_idx);
+                target.rows.push((key, base));
             }
         }
     }
@@ -25112,7 +25327,7 @@ async fn static_factor_schema(
             subquery, alias, ..
         } => {
             let schema = Box::pin(static_query_schema_scoped(db, subquery, outer, ctes)).await?;
-            let alias = alias.as_ref().ok_or_else(|| no_derived_alias())?;
+            let alias = alias.as_ref().ok_or_else(no_derived_alias)?;
             let alias_columns = alias
                 .columns
                 .iter()

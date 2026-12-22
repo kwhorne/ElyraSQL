@@ -10,6 +10,7 @@
 //! - `TABLE t`, which is `SELECT * FROM t`;
 //! - `VALUES ROW(...), ...` as a query, which is a `UNION ALL` of its rows
 //!   with the columns `column_0`, `column_1`, ...
+//! - `DELETE a.*, b.* FROM ...`, which is `DELETE a, b FROM ...`.
 //!
 //! [`rewrite`] does what can be done to the text before the parse, and
 //! [`finish`] the rest to the tree.
@@ -109,7 +110,7 @@ fn may_have_forms(sql: &str) -> bool {
                 is("straight_join") || (word.len() > 9 && word[..4].eq_ignore_ascii_case(b"sql_"))
             }
             b'h' => is("high_priority"),
-            b'd' => is("distinctrow"),
+            b'd' => is("distinctrow") || (is("delete") && sql.contains(".*")),
             b't' => is("table"),
             b'r' => is("row") && b.get(blank(i)) == Some(&b'('),
             b'p' => is("partition") && b.get(blank(i)) == Some(&b'('),
@@ -380,6 +381,19 @@ impl Text<'_> {
         end
     }
 
+    /// Take the `.*` off the tables a DELETE names.
+    fn delete_targets(&mut self) {
+        const AFTER: [&str; 5] = ["WHERE", "JOIN", "USING", "ORDER", "LIMIT"];
+        let mut at = 1;
+        while at + 1 < self.tokens.len() && !self.any_word(at, &AFTER) {
+            if self.name(at - 1) && self.punct(at, b'.') && self.punct(at + 1, b'*') {
+                let all = self.tokens[at].1.start..self.tokens[at + 1].1.end;
+                self.edits.push((all, String::new()));
+            }
+            at += 1;
+        }
+    }
+
     /// Every row of the list at `i`, the first `ROW` of `VALUES ROW(...)`,
     /// is written `ROW(...)`: MySQL does not mix the two spellings.
     fn check_rows(&self, i: usize) -> Result<()> {
@@ -419,6 +433,9 @@ pub(crate) fn rewrite(sql: &str) -> Result<Rewritten> {
     };
     let inserts = text.any_word(0, &["INSERT", "REPLACE"]);
     let creates = text.word(0, "CREATE");
+    if text.word(0, "DELETE") {
+        text.delete_targets();
+    }
     let explains = text.any_word(0, &["EXPLAIN", "DESCRIBE", "DESC"]);
     let with = text.word(0, "WITH");
     // For each open parenthesis, whether what is in it may be the statement's
@@ -536,6 +553,8 @@ pub(crate) fn rewrite(sql: &str) -> Result<Rewritten> {
     if text.edits.is_empty() {
         return Ok(out);
     }
+    // The targets of a DELETE come before what else was found in it.
+    text.edits.sort_by_key(|(at, _)| at.start);
     let mut written = String::with_capacity(sql.len() + 32);
     let mut last = 0;
     for (at, with) in &text.edits {

@@ -69,6 +69,8 @@ pub mod lockmgr;
 #[cfg(test)]
 mod matview_privilege_tests;
 #[cfg(test)]
+mod multi_table_dml_tests;
+#[cfg(test)]
 mod mysql_syntax_tests;
 mod nestjoin;
 mod numtype;
@@ -687,7 +689,7 @@ impl Engine {
             && !user.is_empty()
             && users::is_stored_account(sess, user).await?
         {
-            let targets = stmt_targets(stmt);
+            let targets = privilege_targets(sess, stmt).await?;
             if targets.is_empty() {
                 let have = users::effective_global_privset(sess, user).await?;
                 if have & need_bits != need_bits {
@@ -3887,7 +3889,7 @@ impl Engine {
         if need <= Privilege::Read {
             return Ok(global.max(Privilege::Read));
         }
-        let targets = stmt_targets(stmt);
+        let targets = privilege_targets(sess, stmt).await?;
         if targets.is_empty() {
             return Ok(global);
         }
@@ -6466,32 +6468,14 @@ async fn check_subquery_targets(sess: &Session, stmt: &Statement) -> Result<()> 
 /// table, if a column is unqualified), and a multi-table `DELETE` the tables
 /// it names before `FROM`.
 fn write_targets(stmt: &Statement) -> Vec<String> {
-    use sqlparser::ast::{AssignmentTarget, FromTable, TableFactor, TableWithJoins};
+    write_targets_by(stmt, &|_| None)
+}
 
-    /// `(alias or name, table)` for each table in `twj`, nested joins included.
-    fn factors(twj: &TableWithJoins, out: &mut Vec<(String, String)>) {
-        fn factor(tf: &TableFactor, out: &mut Vec<(String, String)>) {
-            match tf {
-                TableFactor::Table { name, alias, .. } => {
-                    if let Some(table) = object_name_last(name) {
-                        let key = alias
-                            .as_ref()
-                            .map(|a| a.name.value.clone())
-                            .unwrap_or_else(|| table.clone());
-                        out.push((key, table));
-                    }
-                }
-                TableFactor::NestedJoin {
-                    table_with_joins, ..
-                } => factors(table_with_joins, out),
-                _ => {}
-            }
-        }
-        factor(&twj.relation, out);
-        for join in &twj.joins {
-            factor(&join.relation, out);
-        }
-    }
+/// [`write_targets`], with `owner` naming the table that has an unqualified
+/// column, if it is one.
+fn write_targets_by(stmt: &Statement, owner: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    use sqlparser::ast::{AssignmentTarget, FromTable};
+
     fn resolve(names: &[(String, String)], qualifier: &str) -> Option<String> {
         names
             .iter()
@@ -6499,6 +6483,7 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
             .map(|(_, table)| table.clone())
     }
 
+    let names = joined_tables(stmt);
     let mut out: Vec<String> = match stmt {
         Statement::Update {
             table,
@@ -6506,20 +6491,16 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
             assignments,
             ..
         } if from.is_some() || !table.joins.is_empty() => {
-            let mut names = Vec::new();
-            factors(table, &mut names);
-            if let Some(from) = from {
-                factors(from, &mut names);
-            }
             let mut out = Vec::new();
             for a in assignments {
-                let qualified = match &a.target {
+                let written = match &a.target {
                     AssignmentTarget::ColumnName(n) if n.0.len() >= 2 => {
                         resolve(&names, &n.0[n.0.len() - 2].value)
                     }
+                    AssignmentTarget::ColumnName(n) => n.0.last().and_then(|c| owner(&c.value)),
                     _ => None,
                 };
-                match qualified {
+                match written {
                     Some(t) => out.push(t),
                     None => {
                         out.extend(names.iter().map(|(_, t)| t.clone()));
@@ -6529,20 +6510,22 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
             }
             out
         }
-        Statement::Delete(del) if !del.tables.is_empty() => {
-            let mut names = Vec::new();
+        Statement::Delete(del) if !del.tables.is_empty() => del
+            .tables
+            .iter()
+            .filter_map(object_name_last)
+            .map(|t| resolve(&names, &t).unwrap_or(t))
+            .collect(),
+        Statement::Delete(del) if del.using.is_some() => {
+            let mut named = Vec::new();
             match &del.from {
                 FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => {
-                    v.iter().for_each(|t| factors(t, &mut names))
+                    v.iter().for_each(|t| table_factors(t, &mut named))
                 }
             }
-            if let Some(using) = &del.using {
-                using.iter().for_each(|t| factors(t, &mut names));
-            }
-            del.tables
-                .iter()
-                .filter_map(object_name_last)
-                .map(|t| resolve(&names, &t).unwrap_or(t))
+            named
+                .into_iter()
+                .map(|(_, t)| resolve(&names, &t).unwrap_or(t))
                 .collect()
         }
         _ => stmt_targets(stmt),
@@ -6550,6 +6533,81 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
     out.sort_unstable_by_key(|t| t.to_ascii_lowercase());
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     out
+}
+
+/// `(alias or name, table)` for each table in `twj`, nested joins included.
+fn table_factors(twj: &sqlparser::ast::TableWithJoins, out: &mut Vec<(String, String)>) {
+    use sqlparser::ast::TableFactor;
+    fn factor(tf: &TableFactor, out: &mut Vec<(String, String)>) {
+        match tf {
+            TableFactor::Table { name, alias, .. } => {
+                if let Some(table) = object_name_last(name) {
+                    let key = alias
+                        .as_ref()
+                        .map(|a| a.name.value.clone())
+                        .unwrap_or_else(|| table.clone());
+                    out.push((key, table));
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => table_factors(table_with_joins, out),
+            _ => {}
+        }
+    }
+    factor(&twj.relation, out);
+    for join in &twj.joins {
+        factor(&join.relation, out);
+    }
+}
+
+/// The tables a multi-table UPDATE or DELETE joins, as [`table_factors`] has
+/// them. None for any other statement.
+fn joined_tables(stmt: &Statement) -> Vec<(String, String)> {
+    use sqlparser::ast::FromTable;
+    let mut names = Vec::new();
+    match stmt {
+        Statement::Update { table, from, .. } if from.is_some() || !table.joins.is_empty() => {
+            table_factors(table, &mut names);
+            if let Some(from) = from {
+                table_factors(from, &mut names);
+            }
+        }
+        Statement::Delete(del) if !del.tables.is_empty() || del.using.is_some() => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &del.from;
+            for table in del.using.as_ref().unwrap_or(from) {
+                table_factors(table, &mut names);
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+/// The tables whose privileges a write needs. As [`stmt_targets`], but for a
+/// multi-table UPDATE or DELETE the tables it writes, an unqualified column
+/// being the one table's that has it.
+async fn privilege_targets(sess: &Session, stmt: &Statement) -> Result<Vec<String>> {
+    let joined = joined_tables(stmt);
+    if joined.is_empty() {
+        return Ok(stmt_targets(stmt));
+    }
+    let mut columns: Vec<(String, String)> = Vec::new();
+    for (_, table) in &joined {
+        if catalog::exists(sess, table).await? {
+            let def = catalog::load(sess, table).await?;
+            let names = def.schema.columns.iter().map(|c| c.name.clone());
+            columns.extend(names.map(|c| (c, table.clone())));
+        }
+    }
+    let owner = |column: &str| {
+        let mut having = columns
+            .iter()
+            .filter(|(c, _)| c.eq_ignore_ascii_case(column))
+            .map(|(_, table)| table.clone());
+        having.next().filter(|_| having.next().is_none())
+    };
+    Ok(write_targets_by(stmt, &owner))
 }
 
 /// The base tables a write/DDL statement targets (that must satisfy its
@@ -6563,8 +6621,9 @@ fn stmt_targets(stmt: &Statement) -> Vec<String> {
             table, from: None, ..
         } => single_base_table(table).into_iter().collect(),
         Statement::Delete(del) => {
-            // Only a simple single-table DELETE has a determinable target.
-            if !del.tables.is_empty() {
+            // Only a simple single-table DELETE has a determinable target:
+            // `DELETE FROM a USING t a` names an alias.
+            if !del.tables.is_empty() || del.using.is_some() {
                 return vec![];
             }
             let froms = match &del.from {
@@ -7025,8 +7084,8 @@ fn statement_denial(stmt: &Statement) -> Option<(&'static str, String)> {
             },
             object_name_last(&ins.table_name),
         ),
-        Statement::Update { table, .. } => ("UPDATE", single_base_table(table)),
-        Statement::Delete(_) => ("DELETE", stmt_targets(stmt).into_iter().next()),
+        Statement::Update { .. } => ("UPDATE", write_targets(stmt).into_iter().next()),
+        Statement::Delete(_) => ("DELETE", write_targets(stmt).into_iter().next()),
         Statement::CreateTable(ct) => ("CREATE", object_name_last(&ct.name)),
         Statement::CreateView { name, .. } => ("CREATE VIEW", object_name_last(name)),
         Statement::AlterTable { name, .. } => ("ALTER", object_name_last(name)),
