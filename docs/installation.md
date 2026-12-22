@@ -17,6 +17,17 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.41"
+
+    A 1.13.40 database opens in 1.13.41 without conversion, and no
+    configuration changes are needed. **Upgrade before running `DELETE ...
+    ORDER BY ... LIMIT` or a `DELETE` over several tables with `LIMIT`**: every
+    earlier version ignored the `ORDER BY` of the first and deleted other rows
+    than asked for, and ignored the `LIMIT` of the second and deleted every
+    row the join found. If you have run them, in a clean-up job for example,
+    check what is left. The second is refused now (1064), as in MySQL: name
+    the rows in a derived table instead.
+
 !!! note "Upgrading to 1.13.40"
 
     A 1.13.39 database opens in 1.13.40 without conversion, and no
@@ -1299,8 +1310,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.40   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.40
+docker pull ghcr.io/kwhorne/elyrasql:1.13.41   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.41
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

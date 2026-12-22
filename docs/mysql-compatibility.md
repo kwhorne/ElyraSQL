@@ -55,7 +55,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.40`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.41`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -1001,9 +1001,8 @@ gaps:
   MySQL describes as utf8mb4 text without the flag. Not yet: a view's or
   derived table's date column keeps the binary charset, where MySQL sends
   utf8mb4.
-- **`ORDER BY` and `LIMIT` in `DELETE` and `UPDATE`** (`DELETE` since the next
-  release: earlier versions ignored its `ORDER BY` and deleted the first rows
-  found). A statement over several tables has neither: `DELETE` is 1064 and
+- **`ORDER BY` and `LIMIT` in `DELETE` and `UPDATE`** (`DELETE` since 1.13.41;
+  earlier versions ignored its `ORDER BY` and deleted the first rows found). A statement over several tables has neither: `DELETE` is 1064 and
   `UPDATE` 1235 (1221 in MySQL). `ORDER BY 1` is 1054, as there is no select
   list. An order other than the primary key's reads every row the `WHERE` lets
   through, with an index on the column too.
