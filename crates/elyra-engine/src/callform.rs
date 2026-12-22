@@ -93,6 +93,16 @@ pub(crate) fn parse_prefix(parser: &mut Parser) -> Option<Result<Expr, ParserErr
         return None;
     }
     let next = parser.peek_nth_token(1).token;
+    if !matches!(next, Token::LParen | Token::Period)
+        && ["utc_date", "utc_time", "utc_timestamp"]
+            .iter()
+            .any(|name| word.value.eq_ignore_ascii_case(name))
+    {
+        parser.next_token();
+        let mut clock = function(&word.value, Vec::new());
+        clock.args = sqlparser::ast::FunctionArguments::None;
+        return Some(Ok(Expr::Function(clock)));
+    }
     match next {
         Token::LParen if word.keyword == Keyword::CHAR => Some(char_using(parser, &word.value)),
         Token::LParen if word.keyword == Keyword::CAST => Some(cast(parser)),

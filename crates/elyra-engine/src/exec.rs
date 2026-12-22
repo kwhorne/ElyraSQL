@@ -33353,7 +33353,7 @@ mod numeric_evaluation_coercion_tests {
                 Value::Float(0.0),
                 Value::Float(0.0),
                 Value::Float(0.0),
-                Value::Int(0),
+                Value::Decimal(0, 6),
                 Value::Null,
             ]]
         );

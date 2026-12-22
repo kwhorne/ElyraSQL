@@ -359,7 +359,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             // `doc BETWEEN 'a' AND 'c'` compares the document's text.
             // A string operand is read once, as MySQL reads it.
             if number && !matches!(v, Value::Date(_) | Value::DateTime(_) | Value::Time(_)) {
-                for value in [&v, &lo, &hi] {
+                // Nothing is read for a NULL.
+                for value in [&v, &lo, &hi].into_iter().take_while(|_| !v.is_null()) {
                     crate::convert::check_double(value)?;
                 }
             } else if !compared_with_constant(expr, &v, low, &lo)? {
@@ -1111,6 +1112,10 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         // `TIMESTAMPADD(unit, n, d)` is `d + INTERVAL n unit`, and
         // `ADDDATE(d, n)` is `d + INTERVAL n DAY`: the value is read as an
         // interval's, so `1.5` is two days and a NULL is NULL.
+        "rand" if args_exprs.len() == 1 => {
+            let seed = eval_row(args_exprs[0], schema, row)?;
+            return Ok(Value::Float(seeded_random(args_exprs[0], &seed)));
+        }
         "unix_timestamp" if args_exprs.len() == 1 => {
             let v = eval_row(args_exprs[0], schema, row)?;
             let column = |e: &Expr| column_of(e, schema).cloned();
@@ -3845,6 +3850,35 @@ fn fill_random(buf: &mut [u8]) {
             *b = bytes[i];
         }
     }
+}
+
+/// `RAND(seed)`: MySQL's generator, so that the numbers are the same ones. A
+/// constant seeds the sequence once a statement, a column each row.
+fn seeded_random(e: &Expr, seed: &Value) -> f64 {
+    const MAX: u64 = 0x3FFF_FFFF;
+    let n = crate::strfn::integer(seed).unwrap_or(0) as u32;
+    let start = |by: u32, add: u32| u64::from(n.wrapping_mul(by).wrapping_add(add)) % MAX;
+    let start = start(0x10001, 55_555_555) << 32 | start(0x1000_0001, 0);
+    let next = |state: u64| {
+        let first = ((state >> 32) * 3 + (state & MAX)) % MAX;
+        first << 32 | (first + (state & MAX) + 33) % MAX
+    };
+    let mut constant = true;
+    let _ = sqlparser::ast::visit_expressions(e, |e| {
+        constant &= !is_column_ref(e) && !matches!(e, Expr::Subquery(_));
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let state = match constant {
+        true => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (std::ptr::from_ref(e) as usize, n).hash(&mut hasher);
+            crate::diag::sequence(hasher.finish(), start, next)
+        }
+        false => None,
+    };
+    let state = state.unwrap_or_else(|| next(start));
+    (state >> 32) as f64 / MAX as f64
 }
 
 fn rand_f64() -> f64 {

@@ -224,7 +224,7 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
             Some(name) if name.value.eq_ignore_ascii_case("binary") => T::Bytes,
             _ => T::Text,
         }),
-        Expr::Extract { .. } => known(T::Int),
+        Expr::Extract { .. } | Expr::Position { .. } => known(T::Int),
         Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
             known(match number(expr, column, depth)? {
                 T::Decimal(p, s) if p.saturating_sub(s) > 18 => T::Decimal(p - s, 0),
