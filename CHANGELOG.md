@@ -6,6 +6,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A write that a Raft leader could not confirm says so** (`commit not
+  confirmed`) however the leadership ended. When the leader lost contact with
+  its quorum the client was told `lost quorum contact (lease expired)`, and in
+  a narrow race `not the leader`, as if the write had been refused; the next
+  leader may still commit it, and a client that wrote again without a unique
+  key stored its row twice.
+
 ## [1.13.39] - 2026-12-22
 
 Stored functions, SQL statements and subqueries in BEFORE triggers, and

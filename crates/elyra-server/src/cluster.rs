@@ -562,11 +562,14 @@ impl Node {
         let _ = self.leader_tx.send(leader);
     }
 
-    /// Fail every pending client proposal (called on step-down / leadership loss).
-    fn drain_pending(&self, err: &str) {
+    /// Fail every pending client proposal (called on step-down / leadership
+    /// loss). Their entries are in this node's log and may be in others', so a
+    /// later leader may still commit them: whatever the reason, the clients are
+    /// told that the outcome is unknown.
+    fn drain_pending(&self, reason: &str) {
         let mut p = self.pending.lock().unwrap();
         for (_, tx) in p.drain() {
-            let _ = tx.send(Err(elyra_core::Error::Storage(err.into())));
+            let _ = tx.send(Err(unconfirmed(reason)));
         }
     }
 
@@ -844,7 +847,7 @@ impl Node {
         // leader. Their outcome is unknown now -- a later leader may still
         // commit them -- and they are told so.
         if deposed {
-            self.drain_pending("commit not confirmed: a later term deposed this leader");
+            self.drain_pending("a later term deposed this leader");
             self.publish(None);
         }
         Msg::Vote {
@@ -940,7 +943,7 @@ impl Node {
             let saved = self.save_state(&mut s);
             if was_leader {
                 drop(s);
-                self.drain_pending("stepped down: no longer leader");
+                self.drain_pending("a later leader took over");
             }
             saved?;
         }
@@ -1378,7 +1381,7 @@ impl Node {
                                                           // prior terms become committable in this term (Raft §5.4.2).
                                                           // Waiters of an earlier leadership of this node are not this one's:
                                                           // their indexes may be filled by other entries now.
-            self.drain_pending("commit not confirmed: leadership changed");
+            self.drain_pending("leadership changed");
             let last = self.log.lock().unwrap().last_index();
             {
                 let mut prog = self.progress.lock().unwrap();
@@ -1635,9 +1638,7 @@ impl Node {
                         s.voted_for = None;
                         let _ = self.save_state(&mut s);
                         drop(s);
-                        self.drain_pending(
-                            "commit not confirmed: a later term deposed this leader",
-                        );
+                        self.drain_pending("a later term deposed this leader");
                         self.publish(None);
                     }
                     return ReplyOutcome::SteppedDown;
@@ -1769,6 +1770,12 @@ impl Node {
     }
 }
 
+/// The error of a write whose entry was logged but not committed while this
+/// node led. It may yet be stored, so it must not read as a refusal.
+fn unconfirmed(reason: &str) -> elyra_core::Error {
+    elyra_core::Error::Storage(format!("commit not confirmed: {reason}"))
+}
+
 #[async_trait::async_trait]
 impl Consensus for Node {
     async fn propose(&self, op: WriteOp) -> elyra_core::Result<()> {
@@ -1809,16 +1816,15 @@ impl Consensus for Node {
             if s.role != Role::Leader || s.term != term {
                 drop(s);
                 self.pending.lock().unwrap().remove(&index);
-                return Err(lost());
+                // The entry is in the log, and may have been sent already.
+                return Err(unconfirmed("leadership changed"));
             }
         }
         self.replicate.notify_one();
         let _ = index;
         match rx.await {
             Ok(r) => r,
-            Err(_) => Err(elyra_core::Error::Storage(
-                "commit not confirmed (leadership change)".into(),
-            )),
+            Err(_) => Err(unconfirmed("leadership changed")),
         }
     }
 }
@@ -3016,6 +3022,61 @@ mod tests {
             .expect("the transfer went on");
         assert!(stopped.unwrap_err().is_cancelled());
         assert!(repl.snapshots.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_write_left_unconfirmed_says_so_however_the_leadership_ended() {
+        // A leader that lost its quorum answered "lost quorum contact", which
+        // reads as a refusal: a client that wrote again stored its row twice
+        // when the next leader committed the first one.
+        for how in ["lost quorum", "a later leader"] {
+            let node = Arc::new(
+                Node::new(
+                    ClusterConfig {
+                        id: 1,
+                        control_listen: String::new(),
+                        replication_addr: String::new(),
+                        peers: Vec::new(),
+                        state_path: None,
+                        log_path: None,
+                    },
+                    Db::in_memory().unwrap(),
+                )
+                .unwrap(),
+            );
+            {
+                let mut s = node.state.lock().unwrap();
+                s.role = Role::Leader;
+                s.term = 1;
+                s.leader = Some(1);
+            }
+            let write = tokio::spawn({
+                let node = node.clone();
+                async move {
+                    node.propose(WriteOp::Plain {
+                        puts: vec![(b"k".to_vec(), b"v".to_vec())],
+                        deletes: vec![],
+                    })
+                    .await
+                }
+            });
+            while node.pending.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            match how {
+                "lost quorum" => node.step_down("lost quorum contact (lease expired)"),
+                _ => assert_eq!(node.follow(2, 3, String::new(), &[]).unwrap(), None),
+            }
+            let err = tokio::time::timeout(Duration::from_secs(2), write)
+                .await
+                .expect("the write was left waiting")
+                .unwrap()
+                .expect_err("an unconfirmed write reported success");
+            assert!(
+                err.to_string().contains("commit not confirmed: "),
+                "{how}: {err}"
+            );
+        }
     }
 
     #[tokio::test]

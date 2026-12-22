@@ -265,8 +265,13 @@ async fn a_follower_caught_up_by_snapshot_applies_a_later_alter_table() {
     // which went on without the key.
     let mut c = compacting(Cluster::new("alter", 3));
     c.start_all();
+    // `v` is unique, so that an INSERT tried again after a change of leader
+    // finds its row instead of writing it twice.
     let leader = c
-        .write("CREATE TABLE t (id INT, v INT)", Duration::from_secs(30))
+        .write(
+            "CREATE TABLE t (id INT, v INT, UNIQUE (v))",
+            Duration::from_secs(30),
+        )
         .await
         .unwrap_or_else(|| panic!("no leader accepted a write\n{}", c.logs()));
     let rows = |ids: std::ops::RangeInclusive<i64>| {
