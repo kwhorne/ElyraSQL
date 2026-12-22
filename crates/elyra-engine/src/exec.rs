@@ -9,6 +9,7 @@ use crate::diag::{self, Level};
 use crate::numtype::NumberType;
 use crate::session::Session;
 use crate::trigger;
+use crate::uservar::UserVars;
 use crate::vartype::VarType;
 use crate::viewtype::ViewColumn;
 use elyra_core::{
@@ -9607,7 +9608,14 @@ fn map_ref_action(a: &Option<sqlparser::ast::ReferentialAction>) -> RefAction {
 /// `USER()`, `CURRENT_USER()` and `CONNECTION_ID()` answer for the connection
 /// (or, inside a procedure, its definer).
 pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
+    eval_scalar_collated(sess, sql).map(|(value, _)| value)
+}
+
+/// [`eval_scalar_as`], and the collation of a string that has another than the
+/// default.
+pub(crate) fn eval_scalar_collated(sess: &Session, sql: &str) -> Result<(Value, Option<String>)> {
     let mut e = parse_scalar_expr(sql)?;
+    let collation = crate::collationfn::other_name(&e);
     crate::hexlit::resolve_scalar(&mut e)?;
     crate::sessfn::rewrite_identity(
         &mut e,
@@ -9615,7 +9623,8 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
         sess.definer(),
         &sess.current_role(),
     );
-    crate::sleep::answering(|| predicate::eval_row(&e, &Schema::new(vec![]), &[]))
+    let value = crate::sleep::answering(|| predicate::eval_row(&e, &Schema::new(vec![]), &[]))?;
+    Ok((value, collation))
 }
 
 /// Replace bare identifiers that name a procedure variable with the variable's
@@ -9816,27 +9825,20 @@ pub(crate) fn contains_uvar_reference(sql: &str) -> bool {
     false
 }
 
-pub(crate) fn substitute_uvars(
-    sql: &str,
-    vars: &std::collections::HashMap<String, Value>,
-) -> String {
+pub(crate) fn substitute_uvars(sql: &str, vars: &UserVars) -> String {
     substitute_uvars_with(sql, vars, value_sql_literal)
 }
 
 /// [`substitute_uvars`] for a statement's text before its parse: the values
 /// are marked as pasted ([`pasted_sql_literal`]).
-pub(crate) fn substitute_uvars_pasted(
-    sql: &str,
-    vars: &std::collections::HashMap<String, Value>,
-) -> String {
+pub(crate) fn substitute_uvars_pasted(sql: &str, vars: &UserVars) -> String {
     substitute_uvars_with(sql, vars, pasted_sql_literal)
 }
 
-fn substitute_uvars_with(
-    sql: &str,
-    vars: &std::collections::HashMap<String, Value>,
-    literal: fn(&Value) -> String,
-) -> String {
+fn substitute_uvars_with(sql: &str, vars: &UserVars, literal: fn(&Value) -> String) -> String {
+    let names_collations = ["collation", "charset", "coercibility"]
+        .iter()
+        .any(|name| crate::contains_ci(sql, name));
     let cs: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -9859,9 +9861,9 @@ fn substitute_uvars_with(
                 j += 1;
             }
             if j > start {
-                let name = cs[start..j].iter().collect::<String>().to_ascii_lowercase();
-                let v = vars.get(&name).cloned().unwrap_or(Value::Null);
-                out.push_str(&literal(&v));
+                let name = cs[start..j].iter().collect::<String>();
+                let asked = UserVars::asked(&out, names_collations);
+                out.push_str(&vars.literal(&name, literal, asked));
                 i = j;
                 continue;
             }
@@ -33417,7 +33419,7 @@ mod substitution_tests {
         let sql = r#"SELECT 'otilia@example.com', 'O\'Keefe', "quoted@example", `column@example`, @answer"#;
 
         assert_eq!(
-            substitute_uvars(sql, &vars),
+            substitute_uvars(sql, &vars.into()),
             r#"SELECT 'otilia@example.com', 'O\'Keefe', "quoted@example", `column@example`, 42"#
         );
     }

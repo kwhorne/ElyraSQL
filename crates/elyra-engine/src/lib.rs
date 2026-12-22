@@ -138,6 +138,7 @@ mod tableopts;
 mod trigger;
 mod unknownfn;
 mod users;
+mod uservar;
 mod vartype;
 mod viewtype;
 mod vindex;
@@ -1273,13 +1274,28 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Value> {
+        let collated = self.scalar_collated(expr, privilege, user, sess).await?;
+        Ok(collated.0)
+    }
+
+    /// [`Self::scalar`], and the collation of a string that has another than
+    /// the default.
+    async fn scalar_collated(
+        &self,
+        expr: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<(Value, Option<String>)> {
         let expr = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
-        if !storedfn::text_calls(&expr) {
-            return exec::eval_scalar_as(sess, &expr);
+        if !procrun::is_query(&expr) && !contains_ci(&expr, "binary ") {
+            return exec::eval_scalar_collated(sess, &expr);
         }
         let query = format!("SELECT {expr}");
-        let row = Box::pin(self.select_into_row(&query, 1, privilege, user, sess)).await?;
-        Ok(row.1.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
+        let (schema, row, _) =
+            Box::pin(self.select_into_row(&query, 1, privilege, user, sess)).await?;
+        let value = row.and_then(|mut row| row.pop()).unwrap_or(Value::Null);
+        Ok((value, collationfn::other_name_of_column(&schema.columns[0])))
     }
 
     /// Run any trigger bodies queued by the last DML (with definer/admin rights),
@@ -1793,8 +1809,8 @@ impl Engine {
                 if let Some(eq) = rest.find('=') {
                     let name = rest[..eq].trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
-                    let v = self.scalar(expr, privilege, user, sess).await?;
-                    sess.set_user_var(&name, v);
+                    let (v, collation) = self.scalar_collated(expr, privilege, user, sess).await?;
+                    sess.set_user_var_as(&name, v, collation);
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
             }
@@ -2742,13 +2758,15 @@ impl Engine {
                 {
                     return Err(Error::UndeclaredVariable(name.clone()));
                 }
-                let (_, row, more) = self
+                let (schema, row, more) = self
                     .select_into_row(&query, targets.len(), privilege, user, sess)
                     .await?;
                 if let Some(row) = row {
-                    for (target, value) in targets.iter().zip(row) {
+                    let row = schema.columns.iter().zip(row);
+                    for (target, (column, value)) in targets.iter().zip(row) {
                         if let IntoTarget::User(name) = target {
-                            sess.set_user_var(name, value);
+                            let collation = collationfn::other_name_of_column(column);
+                            sess.set_user_var_as(name, value, collation);
                         }
                     }
                 }

@@ -464,7 +464,7 @@ pub struct State {
     /// See [`Session::take_results_before_error`].
     partial_results: Mutex<Vec<PartialResult>>,
     /// Session user variables (`@name`).
-    user_vars: Mutex<std::collections::HashMap<String, elyra_core::Value>>,
+    user_vars: Mutex<crate::uservar::UserVars>,
     /// Statements made by SQL-level `PREPARE`, by lowercased name.
     sql_prepared:
         Mutex<std::collections::HashMap<String, std::sync::Arc<crate::sqlprepare::SqlPrepared>>>,
@@ -674,7 +674,7 @@ impl Session {
             startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             partial_results: Mutex::default(),
-            user_vars: Mutex::new(std::collections::HashMap::new()),
+            user_vars: Mutex::default(),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
             locks,
             held_locks: Mutex::new(Vec::new()),
@@ -1659,31 +1659,29 @@ impl Session {
     }
 
     pub fn set_user_var(&self, name: &str, value: elyra_core::Value) {
-        self.user_vars
-            .lock()
-            .unwrap()
-            .insert(name.to_ascii_lowercase(), value);
+        self.set_user_var_as(name, value, None);
+    }
+
+    /// Set a session user variable to a string of `collation`.
+    pub(crate) fn set_user_var_as(
+        &self,
+        name: &str,
+        value: elyra_core::Value,
+        collation: Option<String>,
+    ) {
+        self.user_vars.lock().unwrap().set(name, value, collation);
     }
 
     /// Forget a session user variable.
     pub fn remove_user_var(&self, name: &str) {
-        self.user_vars
-            .lock()
-            .unwrap()
-            .remove(&name.to_ascii_lowercase());
+        self.user_vars.lock().unwrap().remove(name);
     }
 
     /// Get a session user variable (NULL if unset).
     pub fn user_var(&self, name: &str) -> elyra_core::Value {
-        self.user_vars
-            .lock()
-            .unwrap()
-            .get(&name.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or(elyra_core::Value::Null)
+        self.user_vars.lock().unwrap().value(name)
     }
 
-    /// Snapshot of all user variables (for substitution).
     pub(crate) fn sql_prepared(
         &self,
         name: &str,
@@ -1704,7 +1702,8 @@ impl Session {
         self.sql_prepared.lock().unwrap().remove(name).is_some()
     }
 
-    pub fn user_vars_snapshot(&self) -> std::collections::HashMap<String, elyra_core::Value> {
+    /// Snapshot of all user variables (for substitution).
+    pub(crate) fn user_vars_snapshot(&self) -> crate::uservar::UserVars {
         self.user_vars.lock().unwrap().clone()
     }
 

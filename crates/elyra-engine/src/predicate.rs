@@ -6196,6 +6196,11 @@ pub(crate) fn read_literal(v: &Value, collation: Collation, literal: String) -> 
         (Value::Text(_), Collation::Bin) => "utf8mb4_bin",
         _ => return literal,
     };
+    read_as(&literal, collation)
+}
+
+/// [`read_literal`] for the collation of that name.
+pub(crate) fn read_as(literal: &str, collation: &str) -> String {
     format!("({literal} COLLATE `{READ}2{collation}`)")
 }
 

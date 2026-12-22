@@ -141,6 +141,27 @@ fn of_column(column: &ColumnDef) -> Kind<'static> {
     }
 }
 
+/// The collation of `e`, an expression over no row, when it is a string of
+/// another than the default.
+pub(crate) fn other_name(e: &Expr) -> Option<String> {
+    let rule = Rule {
+        schema: None,
+        strict: false,
+    };
+    match rule.kind(e) {
+        Ok(Kind::Text(name, _)) if name != DEFAULT => Some(name.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// [`other_name`] of a result column.
+pub(crate) fn other_name_of_column(column: &ColumnDef) -> Option<String> {
+    match of_column(column) {
+        Kind::Text(name, _) if name != DEFAULT => Some(name.into()),
+        _ => None,
+    }
+}
+
 /// The collation `l` and `r` compare under.
 pub(crate) fn cmp_collation(l: &Expr, r: &Expr, schema: &Schema) -> Collation {
     among([l, r], schema)
