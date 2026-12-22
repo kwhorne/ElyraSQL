@@ -57,14 +57,14 @@ pub(crate) fn eval(name: &str, a: &[Value], written: Written<'_>) -> Result<Opti
         // The logarithm of the second to the base of the first.
         "log" => match (dnum(a, 0), dnum(a, 1)) {
             (Some(base), Some(x)) => match logarithm(base, f64::ln) {
-                Value::Float(b) if b == 0.0 => {
+                Value::Float(0.0) => {
                     logarithm(0.0, f64::ln);
                     Value::Null
                 }
                 Value::Null => Value::Null,
                 Value::Float(_) => logarithm(x, |x| match base {
-                    b if b == 2.0 => x.log2(),
-                    b if b == 10.0 => x.log10(),
+                    2.0 => x.log2(),
+                    10.0 => x.log10(),
                     b => x.ln() / b.ln(),
                 }),
                 other => other,
@@ -700,7 +700,9 @@ fn ipv6(s: &[u8]) -> Option<[u8; 16]> {
 /// left out, even one of a single group, and an IPv4 address in it as one.
 fn ipv6_text(b: &[u8]) -> String {
     let groups: Vec<u16> = b
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|g| u16::from_be_bytes([g[0], g[1]]))
         .collect();
     let (mut gap, mut gap_length) = (0, 0);
@@ -821,7 +823,7 @@ fn unhex(digits: &[u8]) -> Option<Vec<u8>> {
     for b in first {
         out.push(digit(b)?);
     }
-    for pair in rest.chunks_exact(2) {
+    for pair in rest.as_chunks::<2>().0 {
         out.push(digit(&pair[0])? << 4 | digit(&pair[1])?);
     }
     Some(out)

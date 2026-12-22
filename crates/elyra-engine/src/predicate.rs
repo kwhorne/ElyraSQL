@@ -992,7 +992,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                     "json_array" => true,
                     "json_object" => i % 2 == 1,
                     "json_set" | "json_insert" | "json_replace" | "json_array_append"
-                    | "json_array_insert" => i > 0 && i % 2 == 0,
+                    | "json_array_insert" => i > 0 && i.is_multiple_of(2),
                     _ => false,
                 };
                 for (i, (v, e)) in vals.iter_mut().zip(&args).enumerate() {
@@ -3871,10 +3871,10 @@ fn seeded_random(e: &Expr, seed: &Value) -> f64 {
     const MAX: u64 = 0x3FFF_FFFF;
     let n = crate::strfn::integer(seed).unwrap_or(0) as u32;
     let start = |by: u32, add: u32| u64::from(n.wrapping_mul(by).wrapping_add(add)) % MAX;
-    let start = start(0x10001, 55_555_555) << 32 | start(0x1000_0001, 0);
+    let start = (start(0x10001, 55_555_555) << 32) | start(0x1000_0001, 0);
     let next = |state: u64| {
         let first = ((state >> 32) * 3 + (state & MAX)) % MAX;
-        first << 32 | (first + (state & MAX) + 33) % MAX
+        (first << 32) | ((first + (state & MAX) + 33) % MAX)
     };
     let mut constant = true;
     let _ = sqlparser::ast::visit_expressions(e, |e| {
@@ -6936,7 +6936,7 @@ pub(crate) fn truthy(v: &Value) -> bool {
         Value::Decimal(u, _) => *u != 0,
         Value::Null => false,
         // Any document but the number 0.
-        Value::Json(text) => text.parse::<f64>().map_or(true, |f| f != 0.0),
+        Value::Json(text) => text.parse::<f64>().ne(&Ok(0.0)),
         other => {
             crate::convert::note_truth_text(other);
             other.as_mysql_f64().map(|f| f != 0.0).unwrap_or(false)
