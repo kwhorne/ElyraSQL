@@ -562,6 +562,8 @@ programs, and with the privileges its plain form takes:
   then reads every row, whatever its `LIMIT`.
 - **`TABLE t`** and **`VALUES ROW(...), ...`** as statements, in derived
   tables, `UNION`, subqueries, `INSERT` and `CREATE TABLE ... AS`.
+  `VALUES ROW(3), ROW(1) ORDER BY column_0` is sorted; MySQL 8.4.3 takes the
+  `ORDER BY` and returns the rows as written.
 - **`t PARTITION (p0, ...)`** reads and writes only those partitions; an
   unknown one is 1735, and a row written outside them 1748.
 - **`REPLACE ... SET`**, `REPLACE ... VALUES ROW(...)`, `DEFAULT` and the

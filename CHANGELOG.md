@@ -27,9 +27,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `ORDER BY` or `LIMIT` are 1221.
 - `UPDATE` and `DELETE` over a join take privileges on the tables they name;
   they took global ones. Accounts with table grants can now run them.
-- `CREATE TABLE t (a INT) SELECT ...` whose query has columns of other names is
-  refused. A derived table without an alias is 1248 (was 1105), and an unknown
-  savepoint 1305. Savepoint names have no case.
+- **`CREATE TABLE t (a INT) SELECT b FROM u` is refused** (1235) when the
+  query's columns are not named as the declared ones, in their order. `b` was
+  stored in `a`; MySQL makes a table with both. Write `SELECT b AS a`.
+- A derived table without an alias is 1248 (was 1105), and an unknown savepoint
+  1305. Savepoint names have no case.
 - `SELECT ... INTO @v` reports one affected row, as in MySQL.
 - The database files are as they were. After a downgrade, a view or a stored
   program that uses one of the forms added here fails when it is used.
