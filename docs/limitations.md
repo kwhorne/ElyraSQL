@@ -20,7 +20,7 @@ judge fit before deploying.
   flow: `IF`/`ELSEIF`/`ELSE`, `CASE`, `WHILE`, `LOOP`, `REPEAT ... UNTIL`,
   with labeled `LEAVE`/`ITERATE`. `OUT`/`INOUT` arguments must be `@user`
   variables (written back on return). Variables and parameters have their
-  declared type since the next release (see
+  declared type since 1.13.39 (see
   [MySQL compatibility](mysql-compatibility.md#types-of-local-variables-and-parameters)).
   **Cursors** (`DECLARE ...
   CURSOR FOR`, `OPEN`, `FETCH ... INTO`, `CLOSE`), **condition handlers**
@@ -28,7 +28,7 @@ judge fit before deploying.
   `GET DIAGNOSTICS` are supported (see
   [MySQL compatibility](mysql-compatibility.md#signal-and-handlers)).
   Statements may be nested 64 deep. **Stored functions** (`CREATE FUNCTION`)
-  are supported since the next release (see
+  are supported since 1.13.39 (see
   [MySQL compatibility](mysql-compatibility.md#stored-functions)); aggregate
   and loadable ones are refused. **`OPEN` buffers
   the cursor's full result set in memory** (it is not a streaming server-side

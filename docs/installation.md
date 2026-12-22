@@ -17,6 +17,20 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.39"
+
+    A 1.13.38 database opens in 1.13.39 without conversion, and no
+    configuration changes are needed. **Look through `SHOW TRIGGERS` before
+    upgrading**: a trigger that writes a table in use by the statement that
+    fired it is refused with 1442, as in MySQL, and every such write fails;
+    and BEFORE triggers with SQL statements, whose writes were refused
+    (1235), run now. Local variables and parameters of procedures and
+    triggers have their declared type: a value that does not fit is an error
+    in strict mode. AFTER triggers run after each row, and `NEW.id` is 0 in a
+    BEFORE INSERT trigger when the row takes the next `AUTO_INCREMENT` value.
+    Stored functions can be created: restore the ones that a dump with
+    `--routines` left out. See the changelog for the full list.
+
 !!! note "Upgrading to 1.13.38"
 
     A 1.13.37 database opens in 1.13.38 without conversion, and no
@@ -1270,8 +1284,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.38   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.38
+docker pull ghcr.io/kwhorne/elyrasql:1.13.39   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.39
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
