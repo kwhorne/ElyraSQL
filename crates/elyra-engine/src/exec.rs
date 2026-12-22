@@ -15396,13 +15396,19 @@ fn equi_nlj(on: &Expr, driving: &Schema, partner: &Schema) -> Option<(Expr, usiz
             _ => None,
         }
     };
+    // An index holds text by its column's collation, and finds nothing else
+    // than a comparison under that one would.
+    let usable = |key: &Expr, column: &Expr, index: usize| {
+        let ColumnDef { ty, collation, .. } = &partner.columns[index];
+        *ty != ColumnType::Text || collationfn::join(key, driving, column, partner) == *collation
+    };
     if refs_in_schema(left, driving) {
-        if let Some(index) = plain_index(right, partner) {
+        if let Some(index) = plain_index(right, partner).filter(|at| usable(left, right, *at)) {
             return Some(((**left).clone(), index));
         }
     }
     if refs_in_schema(right, driving) {
-        if let Some(index) = plain_index(left, partner) {
+        if let Some(index) = plain_index(left, partner).filter(|at| usable(right, left, *at)) {
             return Some(((**right).clone(), index));
         }
     }
