@@ -135,7 +135,8 @@ were converted, and a `CHAR(3)` kept any text.
 Not as in MySQL:
 
 - `FLOAT` has the precision of a `DOUBLE`, a `DECIMAL` at most 38 digits
-  (as in columns), `ZEROFILL` does not pad, and `latin1` and `ascii` variables
+  (as in columns), the value of a `ZEROFILL` variable is read without its
+  zeros, and `latin1` and `ascii` variables
   hold utf8mb4.
 - A `BIT` variable is sent as an integer. An `ENUM` or `SET` variable in
   arithmetic, or compared with a number, is its text (`v + 0`, `v = 2`); one
@@ -150,6 +151,51 @@ Not as in MySQL:
 - 3156 names the variable where MySQL names the function (`from column
   json_array`), and `SHOW WARNINGS` after a `CALL` has no warnings about
   arguments once the body has run a statement.
+
+## Numeric columns
+
+Since the next release, measured against MySQL 8.4.3.
+
+- **A value outside a `DECIMAL(p,s)` column's range is not stored.** In
+  strict mode it is 1264 `Out of range value for column 'a' at row 1`; without
+  it, or with `IGNORE`, the nearest value of the type is stored (`999.99` in a
+  `DECIMAL(5,2)`) with warning 1264. Up to 1.13.39 `1234.5` was stored in a
+  `DECIMAL(5,2)` as `1234.50`. The same holds for `FLOAT` (`1e39`) and for
+  `FLOAT(m,d)` and `DOUBLE(m,d)`. Decimals that are rounded away are note 1265
+  for a `DECIMAL`, and nothing for the others.
+- **Wherever a value gets into a column**: `INSERT`, `REPLACE`, `UPDATE`,
+  `ON DUPLICATE KEY UPDATE`, `LOAD DATA`, prepared statements, `SET NEW.col`
+  (an error there with `IGNORE` too, as in MySQL), generated columns,
+  `CREATE TABLE t (a DECIMAL(5,2)) SELECT ...`, and `ALTER TABLE` that gives a
+  column another type. A literal `DEFAULT` out of range is 1067.
+- **Values stored out of range by an earlier version** are read, compared and
+  indexed as before. An `UPDATE` of other columns keeps them, as does one that
+  assigns the value the row has. A new value has to fit. `ALTER TABLE ...
+  MODIFY` keeps them when the type stays the same, and refuses (strict mode)
+  or clips them when it changes. Changing only the `(m,d)` of a `FLOAT` or
+  `DOUBLE` checks no values, as in MySQL. **A dump clips them when it is restored**,
+  with a warning only: `mysqldump` files turn strict mode off. Find them with
+  `SELECT * FROM t WHERE ABS(a) >= 1000` for a `DECIMAL(5,2)`, and give the
+  column a type that holds them.
+- **`UNSIGNED` and `ZEROFILL`** on `DECIMAL`, `NUMERIC`, `FIXED`, `FLOAT`,
+  `DOUBLE` and `REAL`, `FLOAT(m,d)` and `DOUBLE(m,d)`, and `ZEROFILL` on the
+  integer types were 1064. A negative value is out of range. `a - 2` on an
+  `UNSIGNED DECIMAL` may be negative, unlike on a `BIGINT UNSIGNED`. `SHOW`,
+  `information_schema`, `LIKE`, `CREATE TABLE ... SELECT` and `mysqldump` keep
+  the declaration, and results have the `UNSIGNED` and `ZEROFILL` flags.
+- **A `ZEROFILL` column is sent with its zeros** (`0004.50` for a
+  `DECIMAL(6,2)`): the column itself, also through a view, a derived table or
+  `GROUP BY`; not an expression over it. A `FLOAT(m,d)` or `DOUBLE(m,d)` is
+  sent with its `d` decimals. The binary protocol carries plain numbers, but a
+  `DECIMAL` is text there and has its zeros.
+- Not as in MySQL: a `ZEROFILL` column used as text (`CONCAT(d)`,
+  `CAST(d AS CHAR)`, `d LIKE '0%'`) has no zeros; `FLOAT` keeps the precision
+  of a `DOUBLE` and is sent as one; an expression over a `DOUBLE(m,d)` has no
+  fixed number of decimals (`f + 0` is `5.5`, MySQL `5.50`); a recursive CTE's
+  column may outgrow the type its first `SELECT` gave it (MySQL: 1264); a
+  `VIRTUAL` generated column is stored, so adding one checks the rows there are
+  (MySQL checks a `STORED` one only); and
+  the deprecation warnings (1681) are not given.
 
 ## Triggers
 
@@ -221,8 +267,9 @@ refused (1235).
   `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is created, as in MySQL with
   `log_bin_trust_function_creators` on (1418 without). `ALTER FUNCTION`,
   `CREATE AGGREGATE FUNCTION` and loadable functions (`SONAME`) are refused.
-  `UNSIGNED` on a `DECIMAL`, `FLOAT` or `DOUBLE` parameter or result is 1064,
-  as in a table. A user variable a function sets is read in the same statement
+  `UNSIGNED` and `ZEROFILL` on a `DECIMAL`, `FLOAT` or `DOUBLE` parameter,
+  variable or result work since the next release (1064 before); the result of
+  a `ZEROFILL` function is sent without its zeros. A user variable a function sets is read in the same statement
   as it was before it (`SELECT f(), @v`). A view whose function was dropped is
   1305, not 1356.
 - A statement that calls one evaluates its rows on one thread, and holds the
@@ -1267,7 +1314,7 @@ gaps:
   is utf8mb4), the byte limit for binary strings and the TEXT and BLOB
   families, NULL for other types. Not yet: a column declared with another
   character set (`latin1`, `ascii`) is reported as utf8mb4, `BIT` as `bigint`,
-  `FLOAT` as `double`; `COLUMN_DEFAULT` is quoted (`'x'`), and
+  a `FLOAT` column created up to 1.13.39 as `double`; `COLUMN_DEFAULT` is quoted (`'x'`), and
   `GENERATION_EXPRESSION` is the parser's text.
 - **One database, under any name.** Every table lives in one database. A
   connection selects it as `elyra`, or under its own name (`USE app_test`, or the

@@ -439,10 +439,10 @@ pub(crate) fn decimal_precision(info: &sqlparser::ast::ExactNumberInfo) -> (u64,
     (if precision == 0 { 10 } else { precision }, scale)
 }
 
-fn too_big_precision(precision: u64, name: &str) -> elyra_core::Error {
+fn too_big_precision(precision: u64, max: u64, name: &str) -> elyra_core::Error {
     elyra_core::Error::Raised(
         1426,
-        format!("Too-big precision {precision} specified for '{name}'. Maximum is 65."),
+        format!("Too-big precision {precision} specified for '{name}'. Maximum is {max}."),
     )
 }
 
@@ -460,6 +460,34 @@ fn scale_over_precision(column: &str) -> elyra_core::Error {
     )
 }
 
+/// MySQL's 1439 for an integer's, a BIT's or a FLOAT's width.
+pub(crate) fn width_out_of_range(max: u64, column: &str) -> elyra_core::Error {
+    elyra_core::Error::Raised(
+        1439,
+        format!("Display width out of range for column '{column}' (max = {max})"),
+    )
+}
+
+/// MySQL's errors for the `(precision, scale)` a DECIMAL (up to 65 digits), a
+/// FLOAT or a DOUBLE (up to 255) named `column` is declared with: 1425 past
+/// 30 places, then 1426 or 1439 past its digits, then 1427 for more places
+/// than digits.
+pub(crate) fn check_digits(precision: u64, scale: u64, max: u64, column: &str) -> Result<()> {
+    if scale > 30 {
+        return Err(too_big_scale(scale, column));
+    }
+    if precision > max {
+        return Err(match max {
+            255 => width_out_of_range(255, column),
+            _ => too_big_precision(precision, max, column),
+        });
+    }
+    if scale > precision {
+        return Err(scale_over_precision(column));
+    }
+    Ok(())
+}
+
 /// `CAST(x AS DECIMAL(...))`'s precision and scale, refused as MySQL refuses
 /// them: 1426 past 65 digits, then 1425 past 30 places, then 1427 for more
 /// places than digits. `name` is the expression cast, as the errors name it.
@@ -473,7 +501,7 @@ pub(crate) fn check_cast_decimal(
     };
     let (precision, scale) = decimal_precision(info);
     if precision > 65 {
-        return Err(too_big_precision(precision, &name()));
+        return Err(too_big_precision(precision, 65, &name()));
     }
     if scale > 30 {
         return Err(too_big_scale(scale, &name()));
@@ -484,25 +512,39 @@ pub(crate) fn check_cast_decimal(
     Ok(())
 }
 
-/// A DECIMAL column's declared type, refused as MySQL refuses it: 1425 past
-/// 30 places, then 1426 past 65 digits, then 1427 for more places than
-/// digits. Any other type passes.
-pub(crate) fn check_decimal_column(column: &str, ty: &sqlparser::ast::DataType) -> Result<()> {
+/// A numeric column's declared type, refused as MySQL refuses it (see
+/// [`check_digits`]). Any other type passes.
+pub(crate) fn check_number_column(column: &str, ty: &sqlparser::ast::DataType) -> Result<()> {
     use sqlparser::ast::DataType as D;
+    if let Some(number) = crate::numtype::NumberType::of(ty) {
+        return number.check(column);
+    }
     let (D::Decimal(info) | D::Numeric(info) | D::Dec(info)) = ty else {
         return Ok(());
     };
     let (precision, scale) = decimal_precision(info);
-    if scale > 30 {
-        return Err(too_big_scale(scale, column));
+    check_digits(precision, scale, 65, column)
+}
+
+/// `units / 10^from` as a `DECIMAL(precision, scale)`, rounded half away from
+/// zero, and whether digits were lost to that. `None` when it is out of the
+/// type's range, or too long to be computed with here.
+pub(crate) fn fit_decimal(
+    units: i128,
+    from: u8,
+    precision: u8,
+    scale: u8,
+    unsigned: bool,
+) -> Option<(i128, bool)> {
+    if unsigned && units < 0 {
+        return None;
     }
-    if precision > 65 {
-        return Err(too_big_precision(precision, column));
+    let fitted = elyra_core::value::rescale_decimal(units, from, scale)?;
+    if fitted.unsigned_abs() > decimal_max(precision).unsigned_abs() {
+        return None;
     }
-    if scale > precision {
-        return Err(scale_over_precision(column));
-    }
-    Ok(())
+    let rounded = from > scale && units % 10i128.pow(u32::from(from - scale)) != 0;
+    Some((fitted, rounded))
 }
 
 #[cfg(test)]

@@ -191,6 +191,7 @@ impl TableDef {
                 zerofill: false,
                 hybrid: false,
                 declared_int: None,
+                number: None,
                 members: None,
                 interval_text: None,
             })
@@ -630,6 +631,17 @@ impl ColumnDeclarations {
             .map_err(|e| Error::Storage(format!("column declarations: {e}")))
     }
 
+    /// A DOUBLE has 22 digits, as MySQL reports it. It was declared with 53,
+    /// its bits.
+    fn with_double_digits(mut self) -> Self {
+        for column in &mut self.columns {
+            if column.data_type == "double" && column.numeric_scale.is_none() {
+                column.numeric_precision = Some(22);
+            }
+        }
+        self
+    }
+
     /// The declarations [`encode`](Self::encode) wrote, or a sidecar from
     /// before the flags: there a `text` was also what a spatial column, an
     /// ENUM or SET and some `CREATE TABLE ... SELECT` columns were declared
@@ -647,13 +659,13 @@ impl ColumnDeclarations {
                     None => column.data_type == "text",
                 };
             }
-            return Some(Self { columns });
+            return Some(Self { columns }.with_double_digits());
         }
         let mut columns: Vec<ColumnDeclaration> = bincode::deserialize(bytes).ok()?;
         for column in &mut columns {
             column.unlimited_text = column.data_type == "text";
         }
-        Some(Self { columns })
+        Some(Self { columns }.with_double_digits())
     }
 }
 
@@ -706,6 +718,7 @@ impl ColumnDeclaration {
         metadata.year = self.data_type == "year";
         metadata.zerofill = metadata.year;
         metadata.declared_int = self.declared_int(&column.ty);
+        metadata.number = crate::numtype::declared_number(self);
         metadata.members = self.members();
     }
 

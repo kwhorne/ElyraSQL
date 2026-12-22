@@ -155,8 +155,7 @@ judge fit before deploying.
   SIGNED)`; a date with a zero month or day kept as it is without
   `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265); 1048 for
   NULL in a NOT NULL column of a multi-row INSERT outside strict mode
-  (ElyraSQL refuses the statement, as MySQL refuses a single row), the
-  warnings of a DECIMAL value rounded or clamped in a column, and
+  (ElyraSQL refuses the statement, as MySQL refuses a single row), and
   1007/1305/1360 for `CREATE DATABASE IF NOT EXISTS` and `DROP
   PROCEDURE|FUNCTION|TRIGGER IF EXISTS`. An UPDATE's warnings name the row
   by its place among the rows it matched; MySQL counts the rows it read.
