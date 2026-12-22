@@ -165,12 +165,38 @@ pub(crate) fn check_double_text(text: &str) -> Result<()> {
     truncated("DOUBLE", text)
 }
 
-/// [`check_double_text`] for a value: only text is checked.
-pub(crate) fn check_double(value: &elyra_core::Value) -> Result<()> {
+/// The text of a string a number is read from, a binary one's too. MySQL's
+/// messages write a byte that is no character as `\xFF`.
+fn string_text(value: &elyra_core::Value) -> Option<std::borrow::Cow<'_, str>> {
     match value {
-        elyra_core::Value::Text(text) => check_double_text(text),
-        _ => Ok(()),
+        elyra_core::Value::Text(text) => Some(text.as_str().into()),
+        elyra_core::Value::Bytes(bytes) => Some(match std::str::from_utf8(bytes) {
+            Ok(text) if !text.contains('\0') => text.into(),
+            _ => escaped(bytes).into(),
+        }),
+        _ => None,
     }
+}
+
+fn escaped(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '\0' => out.push_str("\\x00"),
+                c => out.push(c),
+            }
+        }
+        for byte in chunk.invalid() {
+            out.push_str(&format!("\\x{byte:02X}"));
+        }
+    }
+    out
+}
+
+/// [`check_double_text`] for a value: only strings are checked.
+pub(crate) fn check_double(value: &elyra_core::Value) -> Result<()> {
+    string_text(value).map_or(Ok(()), |text| check_double_text(&text))
 }
 
 /// A string compared with a number is read as a DOUBLE, as in MySQL: 1292
@@ -181,7 +207,11 @@ pub(crate) fn check_comparison(l: &elyra_core::Value, r: &elyra_core::Value) -> 
     let numeric =
         |v: &elyra_core::Value| matches!(v, Int(_) | UInt(_) | Float(_) | Decimal(..) | Bool(_));
     match (l, r) {
-        (Text(text), other) | (other, Text(text)) if numeric(other) => check_double_text(text),
+        (string @ (Text(_) | Bytes(_)), other) | (other, string @ (Text(_) | Bytes(_)))
+            if numeric(other) =>
+        {
+            check_double(string)
+        }
         // A string that is no date, against a date (`d = s`), is read as
         // none with 1292. A constant one was refused before (1525).
         (Text(text), Date(_) | DateTime(_)) | (Date(_) | DateTime(_), Text(text)) => {
@@ -198,8 +228,8 @@ pub(crate) fn check_comparison(l: &elyra_core::Value, r: &elyra_core::Value) -> 
 /// is a DOUBLE, as in MySQL: 1292 when it is not all a number. A warning
 /// only: the readers cannot fail.
 pub(crate) fn note_truth_text(value: &elyra_core::Value) {
-    if let elyra_core::Value::Text(text) = value {
-        if !is_double_text(text) {
+    if let Some(text) = string_text(value) {
+        if !is_double_text(&text) {
             crate::diag::warning(1292, || {
                 format!("Truncated incorrect DOUBLE value: '{text}'")
             });

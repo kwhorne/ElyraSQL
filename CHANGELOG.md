@@ -105,6 +105,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `INSERT INTO t (i) VALUES (0x05)` failed with 1366. Bytes that are not
   written as a literal (a column, a parameter, `_binary '...'`) are text, as
   before.
+- **A binary string is read as a number** where a text one is: `vb + 1`,
+  `vb = 7`, `IF(vb, ...)`, `SQRT(vb)` and `SUM(vb)` over a `VARBINARY`
+  column. Arithmetic was refused with 1366, and the others gave no rows, false
+  or NULL. One that is not all a number raises 1292, an error in a strict
+  write.
 - **`b'101'` and `0b101`** are read; `b'101'` was refused with 1235 and `0b101`
   was an unknown column. A literal of other digits (`b'2'`, `x'abc'`) is 1064.
 - **`HEX()` of an unsigned, DECIMAL or DOUBLE number** writes the number; it

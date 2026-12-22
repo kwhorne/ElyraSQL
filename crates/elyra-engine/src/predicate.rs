@@ -1694,12 +1694,8 @@ fn nnum(a: &[Value], i: usize) -> Option<f64> {
 /// [`nnum`] for a function MySQL computes on as a DOUBLE: text that is not
 /// all a number raises 1292 (`SQRT('4x')`).
 fn dnum(a: &[Value], i: usize) -> Option<f64> {
-    if let Some(Value::Text(text)) = a.get(i) {
-        if !crate::convert::is_double_text(text) {
-            crate::diag::warning(1292, || {
-                format!("Truncated incorrect DOUBLE value: '{text}'")
-            });
-        }
+    if let Some(value) = a.get(i) {
+        crate::convert::note_truth_text(value);
     }
     nnum(a, i)
 }

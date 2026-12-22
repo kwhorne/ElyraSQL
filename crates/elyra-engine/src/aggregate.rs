@@ -1135,7 +1135,7 @@ fn register_agg(
             }
             // Text sums as the numbers it reads as, a DOUBLE in MySQL. Typed
             // as text, `SUM(v)` over a VARCHAR was sent as a string.
-            Some(ColumnType::Text) => ColumnType::Float,
+            Some(ColumnType::Text) | Some(ColumnType::Bytes) => ColumnType::Float,
             other => other.unwrap_or(ColumnType::Float),
         },
         // MIN and MAX return one of their values, so they are typed as the
