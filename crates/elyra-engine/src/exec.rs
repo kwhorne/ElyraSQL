@@ -25888,6 +25888,138 @@ fn is_default_keyword(e: &Expr) -> bool {
 /// the first SELECT's items, which name a `UNION`'s columns too, as aliases;
 /// one with a `*` as a derived table's columns. 1353 where the list has
 /// another number of names, 1060 where it has one twice.
+/// `query`, a view's, with the columns a `*` stands for in its place, as
+/// MySQL stores a view: a column its tables get, lose or move later does not
+/// change the view's. It is left as it is where they cannot be named.
+async fn wildcards_named(db: &Session, query: SqlQuery) -> Result<SqlQuery> {
+    use sqlparser::ast::{JoinConstraint, JoinOperator, SelectItem};
+    fn selects<'a>(body: &'a mut SetExpr, out: &mut Vec<&'a mut Select>) {
+        match body {
+            SetExpr::Select(select) => out.push(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                selects(left, out);
+                selects(right, out);
+            }
+            SetExpr::Query(query) => selects(&mut query.body, out),
+            _ => {}
+        }
+    }
+    let wild = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    async fn columns(db: &Session, query: &SqlQuery) -> Result<Vec<ColumnDef>> {
+        let query = qualifiers_normalized(query, &db.database())?;
+        let schema = Box::pin(static_query_schema(db, &query, None)).await?;
+        let shown = schema.unqualified_indices();
+        Ok(shown.map(|i| schema.columns[i].clone()).collect())
+    }
+    async fn from_columns(
+        db: &Session,
+        query: &SqlQuery,
+        item: &SelectItem,
+    ) -> Result<Vec<ColumnDef>> {
+        let query = qualifiers_normalized(query, &db.database())?;
+        let mut source = Schema::new(Vec::new());
+        if let SetExpr::Select(select) = query.body.as_ref() {
+            for table in &select.from {
+                let ctes = std::collections::HashMap::new();
+                let joined = Box::pin(static_table_with_joins_schema(db, table, None, &ctes));
+                let depth = std::cell::Cell::new(0);
+                let joined = QUERY_NESTING.scope(depth, joined).await;
+                let joined = joined?;
+                source = combined_join_schema(&source, &joined);
+            }
+        }
+        let of = match item {
+            SelectItem::QualifiedWildcard(name, _) => name.0.last(),
+            _ => None,
+        };
+        let shown: Vec<usize> = match of {
+            None => source.unqualified_indices().collect(),
+            Some(_) => (0..source.columns.len()).collect(),
+        };
+        Ok(shown
+            .into_iter()
+            .map(|i| source.columns[i].clone())
+            .filter(|column| {
+                of.is_none_or(|of| {
+                    let table = column.qualifier.last();
+                    table.is_some_and(|table| predicate::identifier_eq(table, &of.value))
+                })
+            })
+            .collect())
+    }
+    let mut named = query.clone();
+    let mut found = Vec::new();
+    selects(&mut named.body, &mut found);
+    let mut changed = false;
+    for select in found {
+        // The shared column of a RIGHT JOIN ... USING is the right table's.
+        let right_shared = select.from.iter().flat_map(|from| &from.joins).any(|join| {
+            matches!(
+                &join.join_operator,
+                JoinOperator::RightOuter(JoinConstraint::Using(_) | JoinConstraint::Natural)
+            )
+        });
+        if right_shared || !select.projection.iter().any(wild) {
+            continue;
+        }
+        let mut items = Vec::new();
+        for item in &select.projection {
+            if !wild(item) {
+                items.push(item.clone());
+                continue;
+            }
+            let mut only = parse_query("SELECT 1")?;
+            only.with = query.with.clone();
+            if let SetExpr::Select(body) = only.body.as_mut() {
+                body.projection = vec![item.clone()];
+                body.from = select.from.clone();
+            }
+            // The FROM's own columns know their tables; one that reads a
+            // common table expression is typed as a query.
+            let columns = match query.with.is_none() {
+                true => from_columns(db, &only, item).await,
+                false => columns(db, &only).await,
+            };
+            let Ok(columns) = columns else {
+                return Ok(query);
+            };
+            let quoted = |name: &str| Ident::with_quote('`', name.replace('`', "``"));
+            for column in columns {
+                items.push(SelectItem::UnnamedExpr(match column.qualifier.last() {
+                    Some(table) => {
+                        Expr::CompoundIdentifier(vec![quoted(table), quoted(column_name(&column))])
+                    }
+                    None => Expr::Identifier(quoted(column_name(&column))),
+                }));
+            }
+        }
+        select.projection = items;
+        changed = true;
+    }
+    if !changed {
+        return Ok(query);
+    }
+    // As it is read back, with the names' quotes; and only where it is the
+    // same query still.
+    let Ok(named) = parse_query(&named.to_string()) else {
+        return Ok(query);
+    };
+    let names = |columns: Vec<ColumnDef>| -> Vec<String> {
+        columns.into_iter().map(|column| column.name).collect()
+    };
+    let before = columns(db, &query).await.map(names);
+    let after = columns(db, &named).await.map(names);
+    Ok(match (before, after) {
+        (Ok(before), Ok(after)) if before == after => named,
+        _ => query,
+    })
+}
+
 async fn name_view_columns(
     db: &Session,
     query: &mut SqlQuery,
@@ -25979,6 +26111,7 @@ pub async fn create_view(
     crate::sessfn::keeping_column_names(&mut q, crate::sessfn::call_current_user);
     validated_query_relations(db, &q, Some(&name)).await?;
     validate_query_columns(db, &q).await?;
+    q = Box::pin(wildcards_named(db, q)).await?;
 
     // Apply an explicit column list by aliasing the projection.
     if !columns.is_empty() {
