@@ -267,7 +267,7 @@ impl Reader {
                 if !most.is_empty() && number(least)? > number(most)? {
                     return Err(raised(
                         3693,
-                        "The maximum is less than the minimum in a {min,max} interval.",
+                        "The maximum is less than the minumum in a {min,max} interval.",
                     ));
                 }
                 self.out.push('{');

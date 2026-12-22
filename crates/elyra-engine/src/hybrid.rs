@@ -239,6 +239,16 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
             T::UInt | T::Bool => T::Int,
             ty => ty,
         }),
+        Expr::BinaryOp { left, op, right } if makes_bytes(left, op, right, column, depth) => {
+            known(T::Bytes)
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::PGBitwiseNot,
+            expr,
+        } => known(match static_type(expr, column, depth)?.ty {
+            T::Bytes => T::Bytes,
+            _ => T::UInt,
+        }),
         Expr::BinaryOp { left, op, right } => {
             let number = |e: &Expr| static_type(e, column, depth).map(numeric);
             known(arithmetic(op, number(left)?, number(right)?)?)
@@ -265,6 +275,10 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
                 return known(ty);
             }
             let args = function_arg_exprs(f).ok()?;
+            if let ("mod", [a, b]) = (name.as_str(), args.as_slice()) {
+                let number = |e: &Expr| static_type(e, column, depth).map(numeric);
+                return known(arithmetic(&BinaryOperator::Modulo, number(a)?, number(b)?)?);
+            }
             let first = static_type(args.first()?, column, depth);
             match name.as_str() {
                 "min" | "max" | "any_value" => first.map(Operand::Of),
@@ -349,16 +363,31 @@ fn numeric(typed: Typed) -> ColumnType {
     }
 }
 
+/// Whether a bit operator works on the bytes of its operands.
+fn makes_bytes(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    column: &dyn Fn(&Expr) -> Option<Typed>,
+    depth: usize,
+) -> bool {
+    use BinaryOperator as B;
+    let bytes = |e: &Expr| {
+        static_type(e, column, depth).is_some_and(|typed| typed.ty == ColumnType::Bytes)
+    };
+    match op {
+        B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor => bytes(left) && bytes(right),
+        B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight => bytes(left),
+        _ => false,
+    }
+}
+
 fn arithmetic(op: &BinaryOperator, a: ColumnType, b: ColumnType) -> Option<ColumnType> {
     use BinaryOperator as B;
     use ColumnType as T;
     let unsigned = a == T::UInt || b == T::UInt;
     let integer = if unsigned { T::UInt } else { T::Int };
-    if matches!(
-        op,
-        B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor | B::PGBitwiseShiftLeft
-    ) || matches!(op, B::PGBitwiseShiftRight)
-    {
+    if crate::bits::is_bitwise(op) {
         return Some(T::UInt);
     }
     if !predicate::is_arithmetic(op) {
@@ -789,8 +818,13 @@ pub(crate) fn column_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Optio
 /// The type `expr` has before it runs; `None` for a bare `NULL` and where it
 /// is not known.
 pub(crate) fn expression_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Option<ColumnType> {
+    expression_typed(expr, column).map(|typed| typed.ty)
+}
+
+/// [`expression_type`], with the fractional digits of a time.
+pub(crate) fn expression_typed(expr: &Expr, column: predicate::ColumnOf<'_>) -> Option<Typed> {
     let column = |e: &Expr| column(e).map(|c| Typed::of_column(&c.ty, &c.result_metadata));
-    static_type(expr, &column, MAX_DEPTH).map(|typed| typed.ty)
+    static_type(expr, &column, MAX_DEPTH)
 }
 
 /// Give `metadata` what `typed` says of a column.

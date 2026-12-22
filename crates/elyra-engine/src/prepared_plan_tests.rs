@@ -295,7 +295,7 @@ async fn a_plan_runs_as_the_text_with_its_literals() {
     }
     // The shapes the plan is for all get one; a refused one would only be
     // slower, but the point is that they are not.
-    let expected_text_only = ["SELECT id FROM t WHERE name LIKE ? ESCAPE ?", "SELECT ~?"];
+    let expected_text_only = ["SELECT id FROM t WHERE name LIKE ? ESCAPE ?"];
     assert_eq!(text_only, expected_text_only);
 }
 
@@ -467,13 +467,10 @@ async fn the_plan_cache_runs_a_query_as_the_text_path_does() {
         [
             // Type parameters are not values: `DECIMAL(?1, ?2)` does not parse.
             "SELECT CAST('12abc' AS SIGNED), CONVERT(42, CHAR), CAST('3.14159' AS DECIMAL(5,1))",
-            // `~` is rewritten as text, around an operand `?k` is not.
-            "SELECT ~0",
             // UPDATE's LIMIT is taken out as text, a number only.
             "UPDATE t SET name = 'last' WHERE id > 2 ORDER BY id DESC LIMIT 2",
             "UPDATE t SET name = 'lim' WHERE id > 1 LIMIT 1",
             "SELECT CAST(score AS DECIMAL(10,1)), CAST('7' AS CHAR(3)) FROM t WHERE id = 1",
-            "SELECT ~1",
             // Comments, an intercepted query, two statements.
             "SELECT 3--2",
             "SELECT 1 -- comment",

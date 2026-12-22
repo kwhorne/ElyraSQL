@@ -281,6 +281,18 @@ impl Numbers {
         }
     }
 
+    /// Whether `expr`, no marked literal, is a binary string before it runs.
+    fn is_bytes(&self, expr: &Expr) -> bool {
+        marked(expr).is_none() && self.type_in(expr, None) == Some(ColumnType::Bytes)
+    }
+
+    fn type_in(&self, expr: &Expr, inner: Option<&Scope>) -> Option<ColumnType> {
+        let scopes = || inner.into_iter().chain(self.scopes.iter().rev());
+        let column =
+            |e: &Expr| scopes().find_map(|scope| predicate::column_of(e, &scope.columns).cloned());
+        hybrid::expression_type(expr, &column)
+    }
+
     /// Whether `expr` is a number before it runs.
     fn is_number(&self, expr: &Expr) -> bool {
         self.is_number_in(expr, None)
@@ -288,9 +300,7 @@ impl Numbers {
 
     fn is_number_in(&self, expr: &Expr, inner: Option<&Scope>) -> bool {
         let scopes = || inner.into_iter().chain(self.scopes.iter().rev());
-        let column =
-            |e: &Expr| scopes().find_map(|scope| predicate::column_of(e, &scope.columns).cloned());
-        if hybrid::expression_type(expr, &column).is_some_and(|ty| is_numeric(&ty)) {
+        if self.type_in(expr, inner).is_some_and(|ty| is_numeric(&ty)) {
             return true;
         }
         matches!(expr, Expr::Identifier(name) if scopes().any(|scope| scope
@@ -351,6 +361,9 @@ impl Numbers {
                 B::Plus | B::Minus
                     if matches!(**left, Expr::Interval(_))
                         || matches!(**right, Expr::Interval(_)) => {}
+                // Beside a binary string it is one.
+                B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor
+                    if self.is_bytes(left) || self.is_bytes(right) => {}
                 B::Plus
                 | B::Minus
                 | B::Multiply

@@ -93,10 +93,7 @@ pub(crate) fn unary_value(op: &UnaryOperator, v: Value) -> Result<Value> {
         .map(|n| Value::Float(-n))
         .unwrap_or(Value::Null)),
         (UnaryOperator::Plus, v) => Ok(v),
-        (UnaryOperator::PGBitwiseNot, v) => Ok(match v.as_mysql_f64() {
-            Some(x) => Value::Int(!(x as i64)),
-            None => Value::Null,
-        }),
+        (UnaryOperator::PGBitwiseNot, v) => Ok(crate::bits::not(&v)),
         _ => Err(Error::Unsupported("unsupported unary operator".into())),
     }
 }
@@ -246,6 +243,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let mut saw_null = false;
             let of_list = std::cell::OnceCell::new();
             let coll = || *of_list.get_or_init(|| in_list_collation(expr, list, schema));
+            // A string is read as a number once for the whole list.
+            let mut read = false;
             for item in list {
                 let rv = against_integer_column(expr, &v, item, eval_row(item, schema, row)?);
                 if rv.is_null() {
@@ -271,7 +270,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     &v
                 };
                 temporal_against_constant(expr, v, item, &rv)?;
-                if !compared_with_constant(expr, v, item, &rv)? {
+                let again = matches!(v, Value::Text(_) | Value::Bytes(_))
+                    && is_number(&rv)
+                    && std::mem::replace(&mut read, true);
+                if !again && !compared_with_constant(expr, v, item, &rv)? {
                     crate::convert::check_comparison(v, &rv)?;
                 }
                 if compare_sql_under(v, &rv, coll) == Some(std::cmp::Ordering::Equal) {
@@ -306,7 +308,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_row(expr, schema, row)?;
             // `-e` of an ENUM is its index negated, as `e + 0` is its index.
             let v = match op {
-                UnaryOperator::Minus if is_member_column(expr, schema) => {
+                UnaryOperator::Minus | UnaryOperator::PGBitwiseNot
+                    if is_member_column(expr, schema) =>
+                {
                     member_number(expr, v, &Value::Int(0), schema)
                 }
                 _ => v,
@@ -414,6 +418,15 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             | BinaryOperator::Gt
             | BinaryOperator::GtEq
             | BinaryOperator::Spaceship => eval_comparison(left, op, right, schema, row),
+            _ if crate::bits::is_bitwise(op)
+                && (is_member_column(left, schema) || is_member_column(right, schema)) =>
+            {
+                let index = |e: &Expr| -> Result<Value> {
+                    let v = eval_row(e, schema, row)?;
+                    Ok(member_number(e, v, &Value::Int(0), schema))
+                };
+                crate::bits::binary(index(left)?, op, index(right)?)
+            }
             _ if is_arithmetic(op)
                 && (is_quiet_string_function(left)
                     || is_quiet_string_function(right)
@@ -558,11 +571,20 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 Some(o) => Some((&**o, eval_row(o, schema, row)?)),
                 None => None,
             };
+            let mut read = false;
             for (cond, res) in conditions.iter().zip(results.iter()) {
                 let hit = match &op {
                     Some((o, ov)) => {
                         let when = eval_row(cond, schema, row)?;
-                        crate::convert::check_comparison(ov, &when)?;
+                        let again = matches!(ov, Value::Text(_) | Value::Bytes(_))
+                            && is_number(&when)
+                            && std::mem::replace(&mut read, true);
+                        let index = is_number(&when)
+                            .then(|| member_number(o, ov.clone(), &when, schema));
+                        let ov = index.as_ref().unwrap_or(ov);
+                        if !again {
+                            crate::convert::check_comparison(ov, &when)?;
+                        }
                         compare_under(&when, ov, || {
                             let operands = std::iter::once(*o).chain(conditions);
                             crate::collationfn::among(operands, schema)
@@ -1881,10 +1903,7 @@ fn eval_scalar(
         | "rpad" | "elt" | "make_set" | "export_set" | "quote" => {
             return crate::strfn::eval(name, a)
         }
-        "bit_count" => match crate::strfn::integer(&a[0]) {
-            Some(n) => Value::Int(i64::from((n as u64).count_ones())),
-            None => Value::Null,
-        },
+        "bit_count" => crate::bits::count(&a[0]),
         // TO_DAYS: MySQL's day number (TO_DAYS('1970-01-01') = 719528), which
         // counts year 0 as a common year: TO_DAYS('0000-01-01') is 1.
         "to_days" => match to_micros(&a[0])? {
@@ -5861,7 +5880,7 @@ pub(crate) fn binary(
         )),
         Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide => arith(l, op, r),
         BitwiseAnd | BitwiseOr | BitwiseXor | PGBitwiseShiftLeft | PGBitwiseShiftRight => {
-            bitwise(l, op, r)
+            crate::bits::binary(l, op, r)
         }
         // `||` under PIPES_AS_CONCAT: string concatenation, NULL if either side
         // is NULL, exactly like CONCAT(). The statement pre-pass rewrites `||`
@@ -5872,39 +5891,6 @@ pub(crate) fn binary(
         },
         _ => Err(Error::Unsupported(format!("operator not supported: {op}"))),
     }
-}
-
-fn bitwise(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
-    use BinaryOperator::*;
-    // MySQL bitwise operators work on 64-bit **unsigned** integers and return
-    // BIGINT UNSIGNED. Coerce each operand to u64 (preserving the bit pattern of
-    // a signed value) and return a UInt so large results display correctly.
-    let to_u64 = |v: &Value| -> Option<u64> {
-        match v {
-            Value::UInt(u) => Some(*u),
-            Value::Int(i) => Some(*i as u64),
-            Value::Bool(b) => Some(*b as u64),
-            _ => v.as_mysql_f64().map(|f| f as i64 as u64),
-        }
-    };
-    let (a, b) = match (to_u64(&l), to_u64(&r)) {
-        (Some(a), Some(b)) => (a, b),
-        _ => return Ok(Value::Null),
-    };
-    Ok(Value::UInt(match op {
-        BitwiseAnd => a & b,
-        BitwiseOr => a | b,
-        BitwiseXor => a ^ b,
-        // A shift by the width or more empties the value (MySQL), where Rust's
-        // shift would take the count modulo 64: `1 << 64` is 0, not 1.
-        PGBitwiseShiftLeft => a
-            .checked_shl(u32::try_from(b).unwrap_or(u32::MAX))
-            .unwrap_or(0),
-        PGBitwiseShiftRight => a
-            .checked_shr(u32::try_from(b).unwrap_or(u32::MAX))
-            .unwrap_or(0),
-        _ => return Err(Error::Unsupported(format!("operator not supported: {op}"))),
-    }))
 }
 
 fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {

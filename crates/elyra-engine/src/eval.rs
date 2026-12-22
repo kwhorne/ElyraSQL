@@ -123,7 +123,9 @@ pub fn eval_expr(expr: &Expr) -> Result<Value> {
 pub(crate) fn literal(v: &SqlValue) -> Result<Value> {
     match v {
         SqlValue::Number(n, _) => number_literal(n),
-        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
+        SqlValue::SingleQuotedString(s)
+        | SqlValue::DoubleQuotedString(s)
+        | SqlValue::NationalStringLiteral(s) => {
             Ok(Value::Text(s.clone()))
         }
         SqlValue::HexStringLiteral(hex) => decode_hex_literal(hex).map(Value::Bytes),

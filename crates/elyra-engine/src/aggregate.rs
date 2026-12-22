@@ -600,6 +600,12 @@ pub(crate) fn check_arguments(f: &sqlparser::ast::Function) -> Result<()> {
         list.duplicate_treatment,
         Some(sqlparser::ast::DuplicateTreatment::Distinct)
     );
+    let takes_distinct = ["count", "sum", "avg", "min", "max", "group_concat"];
+    if distinct && !takes_distinct.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        let near = f.args.to_string();
+        let near = near.trim_start_matches('(');
+        return Err(Error::Parse(crate::sqllex::syntax_error_text(near, 1)));
+    }
     let near = match list.args.as_slice() {
         [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if distinct => "*)".to_string(),
         [_, second, ..] => {
@@ -1038,6 +1044,51 @@ fn interval_number(func: AggFunc, distinct: bool, e: &Expr, schema: &Schema) -> 
     })
 }
 
+/// The argument `e` of `func` as the number the function reads it as, when it
+/// is a string: `e + 0e0`, or `e | 0` for the bits, which gives MySQL's 1292
+/// for one that is not all a number.
+fn text_number(func: AggFunc, e: &Expr, schema: &Schema) -> Result<Option<Expr>> {
+    use sqlparser::ast::{BinaryOperator, Value as SqlValue};
+    let (op, zero) = match func {
+        AggFunc::Sum
+        | AggFunc::Avg
+        | AggFunc::StddevPop
+        | AggFunc::StddevSamp
+        | AggFunc::VarPop
+        | AggFunc::VarSamp => (BinaryOperator::Plus, "0e0"),
+        AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor => (BinaryOperator::BitwiseOr, "0"),
+        _ => return Ok(None),
+    };
+    let bits = zero == "0";
+    let column_of = |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+    if bits && crate::hybrid::expression_type(e, &column_of) == Some(ColumnType::Bytes) {
+        return Err(Error::Unsupported(
+            "BIT_AND, BIT_OR and BIT_XOR over binary strings".into(),
+        ));
+    }
+    // An ENUM or SET is its index.
+    let op = match bits && crate::predicate::is_member_column(e, schema) {
+        true => BinaryOperator::Plus,
+        false => op,
+    };
+    let text = matches!(
+        crate::hybrid::expression_type(e, &column_of),
+        Some(ColumnType::Text | ColumnType::Bytes)
+    );
+    let whole = ident_index(e, schema).is_some_and(|i| {
+        matches!(
+            schema.columns[i].ty,
+            ColumnType::Int | ColumnType::UInt | ColumnType::Bool
+        )
+    });
+    // The bits of any number are those `|` reads.
+    Ok((text || bits && !whole).then(|| Expr::BinaryOp {
+        left: Box::new(Expr::Nested(Box::new(e.clone()))),
+        op,
+        right: Box::new(Expr::Value(SqlValue::Number(zero.into(), false))),
+    }))
+}
+
 fn register_agg(
     mut func: AggFunc,
     f: &sqlparser::ast::Function,
@@ -1098,13 +1149,19 @@ fn register_agg(
             e => e,
         },
     };
-    // MySQL's grammar has no DISTINCT for the JSON aggregates (a 1064 there).
-    if distinct && matches!(func, AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg) {
-        return Err(Error::Parse(format!(
-            "DISTINCT is not allowed in {}",
-            name.to_ascii_uppercase()
-        )));
-    }
+    let number;
+    // MySQL has no warning for a string of `SUM(DISTINCT s)`.
+    let read = arg_expr
+        .filter(|_| !distinct)
+        .map(|e| text_number(func, e, schema))
+        .transpose()?;
+    let arg_expr = match read.flatten() {
+        Some(e) => {
+            number = e;
+            Some(&number)
+        }
+        None => arg_expr,
+    };
     if arg_expr
         .is_some_and(|expression| contains_aggregate(expression) || contains_window(expression))
     {
@@ -1112,6 +1169,7 @@ fn register_agg(
             "aggregate function {name} cannot contain an aggregate or window function"
         )));
     }
+    let mut expression_digits = None;
     let (arg, arg_ty): (Option<usize>, Option<ColumnType>) = match arg_expr {
         None => (None, None),
         Some(e) => match ident_index(e, schema) {
@@ -1133,22 +1191,17 @@ fn register_agg(
                     Some(typed.ty)
                 } else if is_integer_expr(e, schema) {
                     Some(ColumnType::Int)
-                } else if matches!(
-                    e,
-                    Expr::BinaryOp {
-                        op: sqlparser::ast::BinaryOperator::BitwiseAnd
-                            | sqlparser::ast::BinaryOperator::BitwiseOr
-                            | sqlparser::ast::BinaryOperator::BitwiseXor
-                            | sqlparser::ast::BinaryOperator::PGBitwiseShiftLeft
-                            | sqlparser::ast::BinaryOperator::PGBitwiseShiftRight,
-                        ..
-                    }
-                ) {
-                    // Bit arithmetic is BIGINT UNSIGNED in MySQL.
-                    Some(ColumnType::UInt)
                 } else {
                     decimal_scale_of(e, schema)
                         .map(|scale| ColumnType::Decimal(MAX_DECIMAL_PRECISION, scale))
+                        .or_else(|| {
+                            let typed = crate::hybrid::expression_typed(e, &column_of)?;
+                            expression_digits = typed.digits;
+                            match typed.ty {
+                                ColumnType::Text | ColumnType::Bytes | ColumnType::Json => None,
+                                ty => Some(ty),
+                            }
+                        })
                 };
                 arg_exprs.push(e.clone());
                 (Some(ci), ty)
@@ -1165,6 +1218,7 @@ fn register_agg(
     let temporal_digits = arg
         .and_then(|ci| schema.columns.get(ci))
         .and_then(|c| c.result_metadata.fractional_digits)
+        .or(expression_digits)
         .unwrap_or(0);
     let ty = match func {
         AggFunc::CountStar | AggFunc::Count => ColumnType::Int,
@@ -1305,151 +1359,10 @@ fn register_agg(
     Ok(slot)
 }
 
-/// The operands of the scalar forms an aggregate can sit in, for
-/// `contains_aggregate` and `rewrite_aggregates` alike, so the two agree on
-/// which expressions are evaluated per group. None for any other form (a
-/// subquery's aggregates are its own).
-fn operands(expr: &Expr) -> Option<Vec<&Expr>> {
-    Some(match expr {
-        Expr::Nested(e)
-        | Expr::Collate { expr: e, .. }
-        | Expr::UnaryOp { expr: e, .. }
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e)
-        | Expr::IsUnknown(e)
-        | Expr::IsNotUnknown(e) => vec![e.as_ref()],
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right)
-        | Expr::Like {
-            expr: left,
-            pattern: right,
-            ..
-        }
-        | Expr::ILike {
-            expr: left,
-            pattern: right,
-            ..
-        }
-        | Expr::RLike {
-            expr: left,
-            pattern: right,
-            ..
-        } => vec![left.as_ref(), right.as_ref()],
-        Expr::Between {
-            expr, low, high, ..
-        } => vec![expr.as_ref(), low.as_ref(), high.as_ref()],
-        Expr::InList { expr, list, .. } => std::iter::once(expr.as_ref()).chain(list).collect(),
-        Expr::Tuple(items) => items.iter().collect(),
-        Expr::Function(f) => match &f.args {
-            FunctionArguments::List(list) => list
-                .args
-                .iter()
-                .filter_map(|a| match a {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } => Some(e),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        },
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => operand
-            .as_deref()
-            .into_iter()
-            .chain(conditions)
-            .chain(results)
-            .chain(else_result.as_deref())
-            .collect(),
-        _ => return None,
-    })
-}
-
-/// `operands`, to change in place.
-fn operands_mut(expr: &mut Expr) -> Option<Vec<&mut Expr>> {
-    Some(match expr {
-        Expr::Nested(e)
-        | Expr::Collate { expr: e, .. }
-        | Expr::UnaryOp { expr: e, .. }
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e)
-        | Expr::IsTrue(e)
-        | Expr::IsNotTrue(e)
-        | Expr::IsFalse(e)
-        | Expr::IsNotFalse(e)
-        | Expr::IsUnknown(e)
-        | Expr::IsNotUnknown(e) => vec![e.as_mut()],
-        Expr::BinaryOp { left, right, .. }
-        | Expr::IsDistinctFrom(left, right)
-        | Expr::IsNotDistinctFrom(left, right)
-        | Expr::Like {
-            expr: left,
-            pattern: right,
-            ..
-        }
-        | Expr::ILike {
-            expr: left,
-            pattern: right,
-            ..
-        }
-        | Expr::RLike {
-            expr: left,
-            pattern: right,
-            ..
-        } => vec![left.as_mut(), right.as_mut()],
-        Expr::Between {
-            expr, low, high, ..
-        } => vec![expr.as_mut(), low.as_mut(), high.as_mut()],
-        Expr::InList { expr, list, .. } => std::iter::once(expr.as_mut()).chain(list).collect(),
-        Expr::Tuple(items) => items.iter_mut().collect(),
-        Expr::Function(f) => match &mut f.args {
-            FunctionArguments::List(list) => list
-                .args
-                .iter_mut()
-                .filter_map(|a| match a {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } => Some(e),
-                    _ => None,
-                })
-                .collect(),
-            _ => Vec::new(),
-        },
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => operand
-            .as_deref_mut()
-            .into_iter()
-            .chain(conditions)
-            .chain(results)
-            .chain(else_result.as_deref_mut())
-            .collect(),
-        _ => return None,
-    })
-}
-
 /// Does `expr` contain an aggregate function anywhere?
 pub(crate) fn contains_aggregate(expr: &Expr) -> bool {
     agg_of(expr).is_some()
-        || operands(expr).is_some_and(|ops| ops.into_iter().any(contains_aggregate))
+        || crate::operands::of(expr).is_some_and(|ops| ops.into_iter().any(contains_aggregate))
 }
 
 fn contains_window(expr: &Expr) -> bool {
@@ -1499,7 +1412,7 @@ fn rewrite_aggregates(
     }
     let mut e = expr.clone();
     // `contains_aggregate` found one among the operands, so there are some.
-    let Some(ops) = operands_mut(&mut e) else {
+    let Some(ops) = crate::operands::of_mut(&mut e) else {
         return Err(Error::Unsupported(
             "aggregate nested in an unsupported expression".into(),
         ));
@@ -1937,6 +1850,12 @@ fn settle_hybrid(
     }
 }
 
+/// The type of `expr`, a bit operator: bytes between binary strings.
+fn static_or_uint(expr: &Expr, schema: &Schema) -> ColumnType {
+    let column_of = |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+    crate::hybrid::expression_type(expr, &column_of).unwrap_or(ColumnType::UInt)
+}
+
 fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
     // `MAX(COALESCE(d, dt))` is a DATETIME, whichever of the two it found.
     if let Some(typed) = crate::hybrid::column_type(expr, &|arg| {
@@ -1976,7 +1895,7 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 Plus | Minus | Multiply | Divide | Modulo => ColumnType::Float,
                 MyIntegerDivide => ColumnType::Int,
                 BitwiseAnd | BitwiseOr | BitwiseXor | PGBitwiseShiftLeft | PGBitwiseShiftRight => {
-                    ColumnType::UInt
+                    static_or_uint(expr, schema)
                 }
                 _ => ColumnType::Text,
             }
@@ -1988,7 +1907,7 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 // especially important for native prepared statements, whose
                 // binary rows must agree with the declared result metadata.
                 Not | BangNot => ColumnType::Int,
-                PGBitwiseNot => ColumnType::UInt,
+                PGBitwiseNot => static_or_uint(expr, schema),
                 PGSquareRoot | PGCubeRoot => ColumnType::Float,
                 Plus | Minus | PGPostfixFactorial | PGPrefixFactorial | PGAbs => {
                     infer_computed_type(e, schema)
@@ -2092,8 +2011,11 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 | "json_array_insert"
                 | "json_keys"
                 | "json_search" => ColumnType::Json,
-                // A string, as in MySQL: the quoted text, not a JSON value.
-                _ => ColumnType::Text,
+                _ => {
+                    let column_of =
+                        |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+                    crate::hybrid::expression_type(expr, &column_of).unwrap_or(ColumnType::Text)
+                }
             }
         }
         _ => ColumnType::Text,

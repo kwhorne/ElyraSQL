@@ -319,6 +319,15 @@ fn as_decimal(num: Num) -> (u64, u64) {
     }
 }
 
+/// Whether a bit operator reads `e`, of type `c`, as bytes: a binary string,
+/// but not a bare `x'0F'`, a number there, nor NULL.
+fn is_bytes(e: &Expr, c: &ViewColumn) -> bool {
+    matches!(
+        c.declaration.data_type.as_str(),
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob"
+    ) && !matches!(e, Expr::Value(_))
+}
+
 /// `a + b`, `a - b`, `a * b`, `a / b`, `a % b`, as MySQL types them.
 fn arithmetic(op: &BinaryOperator, a: Num, b: Num, nullable: bool) -> ViewColumn {
     if a == Num::Float || b == Num::Float {
@@ -638,11 +647,26 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
                     num => Some(of_num(num, operand.nullable)),
                 }
             }
+            UnaryOperator::PGBitwiseNot => match ty(inner)? {
+                bytes if is_bytes(inner, &bytes) => Some(bytes),
+                number => Some(bigint_unsigned(number.nullable)),
+            },
             _ => None,
         },
         Expr::BinaryOp { left, op, right } => {
             use BinaryOperator as B;
             match op {
+                op if crate::bits::is_bitwise(op) => {
+                    let (l, r) = (ty(left)?, ty(right)?);
+                    let shift = matches!(op, B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight);
+                    if is_bytes(left, &l) && (shift || is_bytes(right, &r)) {
+                        return Some(ViewColumn {
+                            nullable: l.nullable || r.nullable,
+                            ..l
+                        });
+                    }
+                    Some(bigint_unsigned(l.nullable || r.nullable))
+                }
                 B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo | B::MyIntegerDivide => {
                     let (l, r) = (ty(left)?, ty(right)?);
                     let nullable = l.nullable

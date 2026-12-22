@@ -114,6 +114,30 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
     if let Some(parsed) = crate::temporal::parse_odbc(parser) {
         return Some(parsed);
     }
+    // `~x`, and `~~x` and `!~x`, whose signs are one token.
+    use sqlparser::ast::UnaryOperator::{BangNot, PGBitwiseNot};
+    let outer = match parser.peek_token().token {
+        Token::Tilde => Some(None),
+        Token::DoubleTilde => Some(Some(PGBitwiseNot)),
+        Token::ExclamationMarkTilde => Some(Some(BangNot)),
+        _ => None,
+    };
+    if let Some(outer) = outer {
+        parser.next_token();
+        let of = |op, operand| Expr::UnaryOp {
+            op,
+            expr: Box::new(operand),
+        };
+        return Some(
+            parser
+                .parse_subexpr(dialect.prec_value(Precedence::MulDivModOp))
+                .map(|operand| of(PGBitwiseNot, operand))
+                .map(|not| match outer {
+                    Some(op) => of(op, not),
+                    None => not,
+                }),
+        );
+    }
     // MySQL's `!x`: logical NOT, binding as tightly as unary minus, so
     // `!a = b` is `(!a) = b`, not `NOT (a = b)`, and `!-1` and `SUM(!b)`
     // parse. MySQL's lexer reads `!!` as one `!` (`!!1` is 0), so it is one
@@ -148,7 +172,7 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
     None
 }
 
-/// `v MEMBER OF (doc)` and `a SOUNDS LIKE b`.
+/// `v MEMBER OF (doc)`, `a SOUNDS LIKE b`, `a << b` and `a >> b`.
 fn infix(
     parser: &mut Parser,
     expr: &Expr,
@@ -160,7 +184,21 @@ fn infix(
     if jsonvalue::at_member_of(parser) {
         return Some(jsonvalue::parse_member_of(parser, expr));
     }
-    None
+    let op = match parser.peek_token().token {
+        Token::ShiftLeft => sqlparser::ast::BinaryOperator::PGBitwiseShiftLeft,
+        Token::ShiftRight => sqlparser::ast::BinaryOperator::PGBitwiseShiftRight,
+        _ => return None,
+    };
+    parser.next_token();
+    Some(
+        parser
+            .parse_subexpr(precedence)
+            .map(|right| Expr::BinaryOp {
+                left: Box::new(expr.clone()),
+                op,
+                right: Box::new(right),
+            }),
+    )
 }
 
 /// MySQL's precedence for `->`, `->>`, `MEMBER OF` and `SOUNDS LIKE`.

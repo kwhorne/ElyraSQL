@@ -139,9 +139,18 @@ pub(crate) fn integer(v: &Value) -> Option<i128> {
         Value::Int(i) => i128::from(*i),
         Value::UInt(u) => i128::from(*u),
         Value::Bool(b) => i128::from(*b),
-        Value::Decimal(units, scale) => elyra_core::value::rescale_decimal(*units, *scale, 0)
-            .unwrap_or(*units)
-            .clamp(i128::from(i64::MIN), i128::from(i64::MAX)),
+        Value::Decimal(units, scale) => {
+            let whole = elyra_core::value::rescale_decimal(*units, *scale, 0).unwrap_or(*units);
+            let within = whole.clamp(i128::from(i64::MIN), i128::from(u64::MAX));
+            if whole != within {
+                let text = v.to_wire_string().unwrap_or_default();
+                crate::diag::warning(1292, || {
+                    format!("Truncated incorrect DECIMAL value: '{text}'")
+                });
+                return Some(whole.clamp(i128::from(i64::MIN), i128::from(i64::MAX)));
+            }
+            within
+        }
         Value::Float(f) => i128::from(f.round_ties_even() as i64),
         Value::Text(s) => text(s),
         Value::Bytes(b) => text(&String::from_utf8_lossy(b)),
