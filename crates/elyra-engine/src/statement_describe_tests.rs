@@ -81,7 +81,7 @@ const QUERIES: &[&str] = &[
     "SAVEPOINT a",
 ];
 
-/// A read-only node caps every account at `Read`.
+/// A read-only node caps every account at `Read`, and refuses with 1105.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_read_only_node_refuses_the_writes() {
     let (e, s) = engine().await;
@@ -95,7 +95,7 @@ async fn a_read_only_node_refuses_the_writes() {
             .await
             .err()
             .map(|e| e.mysql_code());
-        assert_eq!(code, Some(1142), "{sql}");
+        assert_eq!(code, Some(1105), "{sql}");
     }
     for sql in QUERIES {
         let done = e.execute(sql, Privilege::Read, &s).await;
