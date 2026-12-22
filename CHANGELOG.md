@@ -31,6 +31,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   refused. A derived table without an alias is 1248 (was 1105), and an unknown
   savepoint 1305. Savepoint names have no case.
 - `SELECT ... INTO @v` reports one affected row, as in MySQL.
+- The database files are as they were. After a downgrade, a view or a stored
+  program that uses one of the forms added here fails when it is used.
 
 ### Security
 
