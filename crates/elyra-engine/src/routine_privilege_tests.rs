@@ -837,3 +837,20 @@ async fn a_routine_from_before_keeps_running_as_its_caller() {
     ])
     .await;
 }
+
+/// MySQL has no `CREATE OR REPLACE` of a routine or a trigger.
+#[tokio::test]
+async fn create_or_replace_is_refused() {
+    let mut server =
+        Server::new(&["CREATE TABLE t (a INT)", "CREATE PROCEDURE p() SELECT 1"]).await;
+    for sql in [
+        "CREATE OR REPLACE PROCEDURE p() SELECT 2",
+        "CREATE  OR  REPLACE  PROCEDURE q() SELECT 2",
+        "CREATE OR REPLACE FUNCTION f() RETURNS INT DETERMINISTIC RETURN 1",
+        "CREATE OR REPLACE TRIGGER g BEFORE INSERT ON t FOR EACH ROW SET NEW.a = 1",
+    ] {
+        let answer = server.run("root", sql).await;
+        assert!(answer.starts_with("ERR 1064 "), "{sql}\n  -> {answer}");
+    }
+    server.check(&[("root", "CALL p()", "1")]).await;
+}

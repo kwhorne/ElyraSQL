@@ -6580,7 +6580,6 @@ fn routine_statement(head: &str) -> Option<(&'static str, elyra_core::users::Rou
     use elyra_core::users::RoutineKind::{Function, Procedure};
     [
         ("create procedure", "create", Procedure),
-        ("create or replace procedure", "create", Procedure),
         ("create function", "create", Function),
         ("drop procedure", "drop", Procedure),
         ("drop function", "drop", Function),
@@ -6588,8 +6587,7 @@ fn routine_statement(head: &str) -> Option<(&'static str, elyra_core::users::Rou
         ("alter function", "alter", Function),
     ]
     .into_iter()
-    // The head is cut at 24 characters.
-    .find(|(start, _, _)| head.starts_with(&start[..start.len().min(24)]))
+    .find(|(start, _, _)| head.starts_with(start))
     .map(|(_, verb, kind)| (verb, kind))
 }
 

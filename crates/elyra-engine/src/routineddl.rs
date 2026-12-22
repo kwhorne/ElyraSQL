@@ -8,7 +8,6 @@ use elyra_core::{Error, Privilege, Result};
 use crate::catalog::{self, ProcSource};
 use crate::proc::{self, Characteristics};
 use crate::runas::Caller;
-use crate::sqllex::keyword_at;
 use crate::{
     diag, drop_if_exists, exec, mysql_named_object, parse_create_procedure, predicate,
     require_privilege, routine_check, routine_ident, routinegrant, runas, session, storedfn, users,
@@ -47,7 +46,6 @@ pub(crate) fn plain_head(sql: &str) -> Option<String> {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     let head = match words[..] {
         ["create" | "alter" | "drop", "procedure" | "function", ..] => words[..2].join(" "),
-        ["create", "or", "replace", "procedure"] => words.join(" "),
         _ => return None,
     };
     if sql
@@ -129,7 +127,7 @@ impl Engine {
         Err(routinegrant::denied(sess, account, "alter routine", name).await)
     }
 
-    /// `CREATE [OR REPLACE] PROCEDURE` or `CREATE FUNCTION`.
+    /// `CREATE PROCEDURE` or `CREATE FUNCTION`.
     pub(crate) async fn create_routine(
         &self,
         sql: &str,
@@ -178,16 +176,8 @@ impl Engine {
         source.definer = Some(runas::definer_of_new(sess, admin).await?);
 
         let _change = users::changes().lock().await;
-        // An existing routine is MySQL's 1304, a note with `IF NOT EXISTS`;
-        // `CREATE OR REPLACE PROCEDURE` replaces it, and leaves what was
-        // granted on it, as in MariaDB, whose statement it is.
-        let replace = kind == RoutineKind::Procedure
-            && !{
-                let after = sql.trim_start()["create".len()..].trim_start();
-                keyword_at(after, 0, "procedure")
-            };
-        let exists = routinegrant::exists(sess, kind, &name).await?;
-        if exists && !replace {
+        // An existing routine is MySQL's 1304, a note with `IF NOT EXISTS`.
+        if routinegrant::exists(sess, kind, &name).await? {
             let message = format!("{} {name} already exists", kind.name());
             if if_not_exists {
                 diag::note(1304, || message);
@@ -195,20 +185,13 @@ impl Engine {
             }
             return Err(routine_check::sp_error(1304, message));
         }
-        if exists {
-            self.authorize_change(caller, sess, action, kind, &name)
-                .await?;
-        }
         let mut puts = vec![(source_key(kind, &name), encoded(&source)?)];
         puts.extend(procedure.map(|def| (catalog::proc_key(&name), def)));
-        let mut deletes = Vec::new();
-        if !exists {
-            // What an older version, which knew no such grants, left of them
-            // when it dropped a routine of that name.
-            deletes = routinegrant::keys_of(sess, kind, &name).await?;
-            puts.extend(routinegrant::creators(sess, caller.user, kind, &name).await?);
-            deletes.retain(|key| !puts.iter().any(|(put, _)| put == key));
-        }
+        // What an older version, which knew no such grants, left of them when
+        // it dropped a routine of that name.
+        let mut deletes = routinegrant::keys_of(sess, kind, &name).await?;
+        puts.extend(routinegrant::creators(sess, caller.user, kind, &name).await?);
+        deletes.retain(|key| !puts.iter().any(|(put, _)| put == key));
         sess.commit_write(puts, deletes).await?;
         // Only a call that names the database reaches it.
         if kind == RoutineKind::Function && exec::is_function_name(&name) {
