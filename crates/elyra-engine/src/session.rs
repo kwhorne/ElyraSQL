@@ -81,6 +81,10 @@ struct Savepoint {
     ranges_len: usize,
 }
 
+fn no_savepoint(name: &str) -> Error {
+    Error::Raised(1305, format!("SAVEPOINT {name} does not exist"))
+}
+
 /// Opaque marker used to make an engine-internal operation atomic inside an
 /// existing transaction without entering the user-visible savepoint namespace.
 pub(crate) struct TransactionCheckpoint {
@@ -168,6 +172,24 @@ fn undo_entry_size(entry: &UndoEntry) -> usize {
 /// Guard from [`Session::internal_statements`].
 pub(crate) struct InternalStatements<'a>(&'a Session);
 
+/// Whether `SET time_zone` takes `zone`: a numeric offset, or UTC by a name.
+pub(crate) fn check_time_zone(zone: &str) -> Result<()> {
+    let zone = zone.trim();
+    let utc = ["SYSTEM", "UTC", "GMT", "Z"];
+    if utc.iter().any(|name| name.eq_ignore_ascii_case(zone))
+        || parse_utc_offset_minutes(zone).is_some()
+    {
+        return Ok(());
+    }
+    Err(Error::Raised(
+        1298,
+        format!(
+            "Unknown or incorrect time zone: '{zone}' (it takes a numeric offset like +02:00, \
+             or SYSTEM/UTC)"
+        ),
+    ))
+}
+
 /// A session's temporary tables go when it does, as in MySQL. The drop runs
 /// on a session of its own, after this one's transaction is gone: a table
 /// created in it and never committed has nothing to drop. Without a runtime
@@ -177,18 +199,30 @@ pub(crate) struct InternalStatements<'a>(&'a Session);
 /// sessions; a new session takes its own from them.
 #[derive(Debug, Default)]
 pub struct GlobalVars {
-    max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
+    /// The values set, by name. The others have their defaults.
+    values: std::sync::RwLock<Arc<Kept>>,
 }
 
+/// Values of system variables, by name.
+type Kept = std::collections::HashMap<&'static str, Value>;
+
 impl GlobalVars {
-    pub fn max_sp_recursion_depth(&self) -> usize {
-        self.max_sp_recursion_depth
-            .load(std::sync::atomic::Ordering::Relaxed)
+    fn values(&self) -> Arc<Kept> {
+        self.values
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    pub fn set_max_sp_recursion_depth(&self, depth: usize) {
-        self.max_sp_recursion_depth
-            .store(depth, std::sync::atomic::Ordering::Relaxed);
+    /// The value of `name`, a variable `SET` takes.
+    pub(crate) fn get(&self, name: &str) -> Option<Value> {
+        let set = self.values().get(name).cloned();
+        set.or_else(|| crate::setvar::default_value(name))
+    }
+
+    pub(crate) fn set(&self, setting: &crate::setvar::Setting) {
+        let mut values = self.values.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut values).insert(setting.name, setting.value.clone());
     }
 }
 
@@ -446,6 +480,9 @@ pub struct State {
     max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
     /// The server's global system variables, which `SET GLOBAL` changes.
     globals: Arc<GlobalVars>,
+    /// The values of variables that decide nothing here, which are shown: the
+    /// global ones of when the session began, and those it set.
+    kept_vars: std::sync::Mutex<Arc<Kept>>,
     /// The server's accounts that are stored nowhere, for whom a view's
     /// definer names.
     startup_accounts: crate::SharedStartupAccounts,
@@ -670,6 +707,7 @@ impl Session {
             procedures: Mutex::new(Vec::new()),
             max_sp_recursion_depth: std::sync::atomic::AtomicUsize::new(0),
             globals: Arc::new(GlobalVars::default()),
+            kept_vars: Default::default(),
             startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             partial_results: Mutex::default(),
@@ -1140,15 +1178,7 @@ impl Session {
     /// resolve, including the DST rules a fixed offset cannot express.
     pub fn set_time_zone(&self, zone: &str) -> Result<()> {
         let trimmed = zone.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        let recognised = matches!(upper.as_str(), "SYSTEM" | "UTC" | "GMT" | "Z")
-            || parse_utc_offset_minutes(trimmed).is_some();
-        if !recognised {
-            return Err(Error::Unsupported(format!(
-                "time_zone = {trimmed:?}: not a recognised time zone; \
-                 use a numeric offset like +02:00, or SYSTEM/UTC"
-            )));
-        }
+        check_time_zone(trimmed)?;
         // Keep the client's spelling: a driver that sets '+00:00' expects to
         // read '+00:00' back, not a canonicalised synonym.
         *self.time_zone.lock().unwrap() = trimmed.to_string();
@@ -1253,12 +1283,53 @@ impl Session {
     /// This session, of a server whose global variables are `globals`: a
     /// session's own start from them, as in MySQL.
     pub(crate) fn with_globals(mut self, globals: Arc<GlobalVars>) -> Self {
-        self.set_max_sp_recursion_depth(globals.max_sp_recursion_depth());
-        self.state_mut().globals = globals;
+        let values = globals.values();
+        for (name, value) in values.iter() {
+            let setting = crate::setvar::Setting::kept(name, value);
+            if setting.name == "autocommit" {
+                self.autocommit
+                    .store(setting.number() == 1, std::sync::atomic::Ordering::Relaxed);
+            } else if setting.sets() {
+                // It was checked when it was set.
+                let _ = self.take_setting(&setting);
+            }
+        }
+        let state = self.state_mut();
+        state.kept_vars = std::sync::Mutex::new(values);
+        state.globals = globals;
         self
     }
 
-    /// The server's global system variables.
+    /// Set a variable of this session that decides something, but for
+    /// `autocommit`, which may have a transaction to commit.
+    pub(crate) fn take_setting(&self, setting: &crate::setvar::Setting) -> Result<()> {
+        let on = || setting.number() == 1;
+        match setting.name {
+            "sql_mode" => self.set_sql_mode(setting.text()),
+            "foreign_key_checks" => self.set_foreign_key_checks(on()),
+            "group_concat_max_len" => self.set_group_concat_max_len(setting.number()),
+            "max_sp_recursion_depth" => self.set_max_sp_recursion_depth(setting.number()),
+            "cte_max_recursion_depth" => self.set_cte_max_recursion_depth(setting.number()),
+            "transaction_isolation" => self.set_transaction_isolation(&setting.text())?,
+            "transaction_read_only" => self.set_session_read_only(on()),
+            "time_zone" => self.set_time_zone(&setting.text())?,
+            "max_error_count" => self.diagnostics.set_max_error_count(setting.number()),
+            "sql_notes" => self.diagnostics.set_sql_notes(on()),
+            name => {
+                return Err(Error::Unsupported(format!(
+                    "session variable is not supported: {name}"
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the value of a variable that decides nothing, to show it.
+    pub(crate) fn keep_setting(&self, setting: &crate::setvar::Setting) {
+        let mut kept = self.kept_vars.lock().unwrap();
+        Arc::make_mut(&mut kept).insert(setting.name, setting.value.clone());
+    }
+
     /// This session, of the engine whose startup accounts these are.
     pub(crate) fn with_startup_accounts(mut self, accounts: crate::SharedStartupAccounts) -> Self {
         self.state_mut().startup_accounts = accounts;
@@ -1270,10 +1341,6 @@ impl Session {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    pub(crate) fn globals(&self) -> &GlobalVars {
-        &self.globals
     }
 
     pub fn cte_max_recursion_depth(&self) -> usize {
@@ -1891,14 +1958,11 @@ impl Session {
             _ => (None, scoped.as_str()),
         };
         if scope == Some("global") {
-            return match name {
-                "group_concat_max_len" => Value::Int(1024),
-                "cte_max_recursion_depth" => Value::Int(1000),
-                "max_sp_recursion_depth" => {
-                    Value::Int(self.globals.max_sp_recursion_depth() as i64)
-                }
-                _ => crate::predicate::system_var(name),
-            };
+            let name = crate::setvar::canonical(name);
+            return self
+                .globals
+                .get(name)
+                .unwrap_or_else(|| crate::predicate::system_var(name));
         }
         match name {
             "autocommit" => Value::Int(i64::from(self.autocommit())),
@@ -1929,7 +1993,10 @@ impl Session {
                 Value::Int(i64::try_from(self.diagnostics.max_error_count()).unwrap_or(i64::MAX))
             }
             "sql_notes" => Value::Int(i64::from(self.diagnostics.sql_notes())),
-            _ => crate::predicate::system_var(raw),
+            _ => {
+                let kept = self.kept_vars.lock().unwrap().get(name).cloned();
+                kept.unwrap_or_else(|| crate::predicate::system_var(raw))
+            }
         }
     }
 
@@ -2140,12 +2207,15 @@ impl Session {
     }
 
     /// Establish (or redefine) a savepoint within the current transaction.
+    /// Without one it does nothing, as in MySQL: each statement commits.
     pub fn savepoint(&self, name: &str) -> Result<()> {
+        self.begin_implicit_transaction()?;
         let mut g = self.txn.lock().unwrap();
-        let tx = g
-            .as_mut()
-            .ok_or_else(|| Error::Query("SAVEPOINT outside a transaction".into()))?;
-        tx.savepoints.retain(|s| s.name != name);
+        let Some(tx) = g.as_mut() else {
+            return Ok(());
+        };
+        tx.savepoints
+            .retain(|s| !crate::predicate::identifier_eq(&s.name, name));
         tx.savepoints.push(Savepoint {
             name: name.to_string(),
             undo_mark: tx.undo.len(),
@@ -2158,14 +2228,12 @@ impl Session {
     /// remains); savepoints established after it are discarded.
     pub fn rollback_to(&self, name: &str) -> Result<()> {
         let mut g = self.txn.lock().unwrap();
-        let tx = g
-            .as_mut()
-            .ok_or_else(|| Error::Query("ROLLBACK TO SAVEPOINT outside a transaction".into()))?;
+        let tx = g.as_mut().ok_or_else(|| no_savepoint(name))?;
         let pos = tx
             .savepoints
             .iter()
-            .position(|s| s.name == name)
-            .ok_or_else(|| Error::Query(format!("no such savepoint: {name}")))?;
+            .position(|s| crate::predicate::identifier_eq(&s.name, name))
+            .ok_or_else(|| no_savepoint(name))?;
         let mark = tx.savepoints[pos].undo_mark;
         let ranges_len = tx.savepoints[pos].ranges_len;
         rollback_tx_to(tx, mark, ranges_len);
@@ -2177,14 +2245,12 @@ impl Session {
     /// rolling back.
     pub fn release_savepoint(&self, name: &str) -> Result<()> {
         let mut g = self.txn.lock().unwrap();
-        let tx = g
-            .as_mut()
-            .ok_or_else(|| Error::Query("RELEASE SAVEPOINT outside a transaction".into()))?;
+        let tx = g.as_mut().ok_or_else(|| no_savepoint(name))?;
         let pos = tx
             .savepoints
             .iter()
-            .position(|s| s.name == name)
-            .ok_or_else(|| Error::Query(format!("no such savepoint: {name}")))?;
+            .position(|s| crate::predicate::identifier_eq(&s.name, name))
+            .ok_or_else(|| no_savepoint(name))?;
         tx.savepoints.truncate(pos);
         // With no savepoints left, the undo log is no longer needed.
         if tx.savepoints.is_empty() && tx.checkpoints == 0 {

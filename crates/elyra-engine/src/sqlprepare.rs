@@ -1234,17 +1234,29 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn statements_hold_a_slot_in_the_budget() {
         let _turn = TURN.lock().await;
-        let before = StmtPermit::live();
-        {
-            let (e, s) = engine().await;
-            run(&e, &s, "PREPARE a FROM 'SELECT 1'").await.unwrap();
-            run(&e, &s, "PREPARE b FROM 'SELECT 2'").await.unwrap();
-            run(&e, &s, "PREPARE b FROM 'SELECT 3'").await.unwrap();
-            assert_eq!(StmtPermit::live(), before + 2);
-            run(&e, &s, "DEALLOCATE PREPARE a").await.unwrap();
-            assert_eq!(StmtPermit::live(), before + 1);
+        // Tests in other files prepare statements too, without a turn: one
+        // undisturbed run is asked for.
+        let mut seen = Vec::new();
+        for _ in 0..50 {
+            let before = StmtPermit::live() as i64;
+            let held = || StmtPermit::live() as i64 - before;
+            let mut counts = Vec::new();
+            {
+                let (e, s) = engine().await;
+                run(&e, &s, "PREPARE a FROM 'SELECT 1'").await.unwrap();
+                run(&e, &s, "PREPARE b FROM 'SELECT 2'").await.unwrap();
+                run(&e, &s, "PREPARE b FROM 'SELECT 3'").await.unwrap();
+                counts.push(held());
+                run(&e, &s, "DEALLOCATE PREPARE a").await.unwrap();
+                counts.push(held());
+            }
+            counts.push(held());
+            if counts == [2, 1, 0] {
+                return;
+            }
+            seen.push(counts);
         }
-        assert_eq!(StmtPermit::live(), before);
+        panic!("{seen:?}");
     }
 
     /// A negative user variable after a minus: `3-@b` was `3--2`, a comment.

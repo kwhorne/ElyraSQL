@@ -2046,29 +2046,26 @@ fn show_filter_pattern(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> 
 pub fn show_variables(
     db: &Session,
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
+    global: bool,
 ) -> Result<QueryResult> {
     let pat = show_filter_pattern(filter);
-    let rows: Vec<Vec<Value>> = system_variables()
+    let mut variables = system_variables();
+    let listed: std::collections::HashSet<&str> = variables.iter().map(|(name, _)| *name).collect();
+    variables.extend(
+        crate::setvar::names()
+            .filter(|name| !listed.contains(name))
+            .map(|name| (name, String::new())),
+    );
+    variables.sort_by_key(|(name, _)| *name);
+    let rows: Vec<Vec<Value>> = variables
         .into_iter()
         .filter(|(name, _)| pat.as_deref().is_none_or(|p| show_like(name, p)))
         .map(|(name, val)| {
-            let value = match name {
-                "autocommit" => if db.autocommit() { "ON" } else { "OFF" }.into(),
-                "foreign_key_checks" => if db.foreign_key_checks() { "ON" } else { "OFF" }.into(),
-                "group_concat_max_len" => db.group_concat_max_len().to_string(),
-                "cte_max_recursion_depth" => db.cte_max_recursion_depth().to_string(),
-                "max_sp_recursion_depth" => db.max_sp_recursion_depth().to_string(),
-                "sql_mode" => db.sql_mode(),
-                "max_error_count" => db.diagnostics().max_error_count().to_string(),
-                "sql_notes" => if db.diagnostics().sql_notes() {
-                    "ON"
-                } else {
-                    "OFF"
-                }
-                .into(),
-                "transaction_isolation" | "tx_isolation" => db.transaction_isolation(),
-                _ => val,
+            let current = match global {
+                true => db.system_var(&format!("global.{name}")),
+                false => db.system_var(name),
             };
+            let value = crate::setvar::shown(name, &current).unwrap_or(val);
             vec![Value::Text(name.to_string()), Value::Text(value)]
         })
         .collect();

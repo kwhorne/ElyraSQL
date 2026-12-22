@@ -47,6 +47,8 @@ mod fullgroup;
 #[cfg(test)]
 mod function_compat_tests;
 #[cfg(test)]
+mod global_variable_tests;
+#[cfg(test)]
 mod group_alias_tests;
 #[cfg(test)]
 mod group_subquery_tests;
@@ -111,11 +113,17 @@ mod routine_lock_load_error_tests;
 mod routine_sql_mode_tests;
 mod rowcmp;
 mod rowdec;
+#[cfg(test)]
+mod savepoint_tests;
 mod schemacache;
 #[cfg(test)]
 mod select_position_tests;
 mod selectref;
 mod sessfn;
+#[cfg(test)]
+mod session_variable_tests;
+#[cfg(test)]
+mod statement_rights_tests;
 #[cfg(test)]
 mod stored_program_tests;
 mod temporal;
@@ -133,6 +141,7 @@ mod windowspec;
 mod write_privilege_tests;
 pub use sessfn::Identity;
 mod session;
+mod setvar;
 mod signal;
 mod sort;
 pub mod sqllex;
@@ -362,7 +371,7 @@ impl Engine {
     /// The name of every stored account (users and roles), once per
     /// account: a name stored at two hosts is listed twice.
     pub async fn stored_account_names(&self) -> elyra_core::Result<Vec<String>> {
-        let sess = self.session();
+        let sess = self.own_session();
         let prefix = elyra_core::users::USER_PREFIX.to_vec();
         let mut names = Vec::new();
         let mut after = None;
@@ -585,14 +594,20 @@ impl Engine {
     /// Must run before the server accepts connections: no query may observe a
     /// half-migrated keyspace.
     pub async fn migrate_collation(&self) -> elyra_core::Result<()> {
-        crate::collmig::migrate(&self.session()).await?;
-        crate::collmig::migrate_index_keys(&self.session()).await?;
+        crate::collmig::migrate(&self.own_session()).await?;
+        crate::collmig::migrate_index_keys(&self.own_session()).await?;
         crate::exec::resume_generation_cleanup(&self.db).await
     }
 
+    /// A session for a client: its variables start from the global ones.
     pub fn session(&self) -> Session {
+        self.own_session().with_globals(self.globals.clone())
+    }
+
+    /// A session for the server's own work, which what `SET GLOBAL` says --
+    /// `autocommit = 0`, a mode -- is not for.
+    fn own_session(&self) -> Session {
         Session::new(self.db.clone(), self.locks.clone())
-            .with_globals(self.globals.clone())
             .with_startup_accounts(self.startup_accounts.clone())
             .with_engine(self.clone())
     }
@@ -602,7 +617,7 @@ impl Engine {
     /// session: a temporary table belongs to a session, and none survives
     /// its run. Returns how many were dropped.
     pub async fn drop_orphan_temp_tables(&self) -> elyra_core::Result<usize> {
-        exec::drop_orphan_temp_tables(&self.session()).await
+        exec::drop_orphan_temp_tables(&self.own_session()).await
     }
 
     /// Drop `sess`'s temporary tables now, as its end does. For a caller
@@ -624,7 +639,7 @@ impl Engine {
     /// application, a test, an operator filling in a backlog by hand.
     pub async fn sweep_embeddings(&self) -> elyra_core::Result<Option<embedix::SweepReport>> {
         let embedder = embedix::live_embedder();
-        embedix::sweep_all(&self.session(), &embedder).await
+        embedix::sweep_all(&self.own_session(), &embedder).await
     }
 
     /// Keep every declared embedding index in step, sweeping on `interval`.
@@ -645,7 +660,7 @@ impl Engine {
             let embedder = embedix::live_embedder();
             loop {
                 tokio::time::sleep(interval).await;
-                let session = engine.session();
+                let session = engine.own_session();
                 match embedix::sweep_all(&session, &embedder).await {
                     Ok(None) => {}
                     Ok(Some(report)) => {
@@ -1748,20 +1763,12 @@ impl Engine {
         // statement (`SET @x = 1, @y = @x` gives `@y` the old `@x`), and then
         // the assignments are made left to right.
         if head.starts_with("set") {
-            if let Some(assignments) = set_assignment_list(trimmed) {
-                let uvars = sess.user_vars_snapshot();
-                let resolved: Vec<String> = assignments
-                    .iter()
-                    .map(|(target, value)| {
-                        let value = exec::substitute_uvars(value, &uvars);
-                        let value =
-                            exec::substitute_system_vars(&value, |name| sess.system_var(name));
-                        format!("SET {target} = {value}")
-                    })
-                    .collect();
-                for one in resolved {
-                    Box::pin(self.execute_as(&one, privilege, user, sess)).await?;
-                }
+            let list = setvar::assignments(trimmed).filter(|list| {
+                let mut scopes = list.iter().filter_map(|a| a.variable.as_ref());
+                list.len() > 1 || scopes.any(|(scope, _)| *scope != setvar::Scope::Session)
+            });
+            if let Some(list) = list {
+                Box::pin(self.set_variables(list, privilege, user, sess)).await?;
                 return Ok(vec![QueryResult::empty_ok()]);
             }
         }
@@ -1789,9 +1796,27 @@ impl Engine {
             if let Some(characteristics) = set_transaction_characteristics(trimmed) {
                 let TransactionCharacteristics {
                     session,
+                    global,
                     isolation,
                     read_only,
                 } = characteristics?;
+                if global {
+                    self.require_variables_admin(privilege, user, sess).await?;
+                    let level = isolation.map(|level| Value::Text(level.replace(' ', "-")));
+                    let read_only = read_only.map(|on| Value::Int(i64::from(on)));
+                    let set = [
+                        ("transaction_isolation", level),
+                        ("transaction_read_only", read_only),
+                    ];
+                    for (name, value) in set {
+                        if let Some(value) = value {
+                            let scope = setvar::Scope::Global;
+                            let setting = setvar::check_value(scope, name, value, Value::Null)?;
+                            self.globals.set(&setting);
+                        }
+                    }
+                    return Ok(vec![QueryResult::empty_ok()]);
+                }
                 // Unscoped, it is aimed at the next transaction: MySQL refuses it
                 // while one is open.
                 if !session && sess.in_txn() {
@@ -2169,21 +2194,13 @@ impl Engine {
             return Box::pin(self.materialized_view(trimmed, privilege, granted, user, sess)).await;
         }
 
-        // `SET GLOBAL max_sp_recursion_depth`: the server's value, which new
-        // sessions start from, as in MySQL. It was a syntax error.
-        if let Some(value) = set_global_sp_recursion_depth(trimmed) {
-            if self.statement_privilege(privilege, user, sess).await? < Privilege::Admin {
-                return Err(Error::SpecificAccessDenied(
-                    "SUPER or SYSTEM_VARIABLES_ADMIN",
-                ));
+        // `RESET PERSIST`: nothing is persisted (`SET PERSIST` is refused).
+        if head.starts_with("reset persist") {
+            if let Some(reset) = reset_persist(trimmed) {
+                self.require_variables_admin(privilege, user, sess).await?;
+                reset?;
+                return Ok(vec![QueryResult::empty_ok()]);
             }
-            let depth = if value.eq_ignore_ascii_case("default") {
-                0
-            } else {
-                sp_recursion_depth(&exec::eval_scalar_as(sess, value)?)?
-            };
-            self.globals.set_max_sp_recursion_depth(depth);
-            return Ok(vec![QueryResult::empty_ok()]);
         }
 
         // LOAD DATA INFILE '<server-side path>' INTO TABLE t ... — reads a file on
@@ -4250,7 +4267,9 @@ impl Engine {
                 drop_database_result(&sess.database(), if_exists, target.as_deref())
             }
             // Session/introspection queries GUI tools and ORMs fire on connect.
-            Statement::ShowVariables { filter, .. } => exec::show_variables(sess, filter.as_ref()),
+            Statement::ShowVariables { filter, global, .. } => {
+                exec::show_variables(sess, filter.as_ref(), global)
+            }
             Statement::ShowStatus { filter, .. } => exec::show_status(filter.as_ref()),
             Statement::ShowCollation { filter } => exec::show_collation(filter.as_ref()),
             Statement::ShowDatabases { .. } => exec::show_databases(sess),
@@ -4298,6 +4317,8 @@ impl Engine {
         }
         for (variable, expr) in variables.into_iter().zip(values) {
             let name = session_variable_name(&variable);
+            let scope = setvar::Scope::Session;
+            setvar::check_target(scope, &name)?;
             let value = match scalar_subquery(&expr) {
                 // `SET sql_mode = (SELECT CONCAT(@@sql_mode, ',...'))` is how
                 // sqlx opens every connection. The scalar evaluator has no
@@ -4308,102 +4329,99 @@ impl Engine {
                 // in this position is a query like any other: run it, and
                 // require the one row and one column MySQL requires.
                 Some(query) => self.set_value_from_query(sess, query).await?,
-                // `SET sql_mode = DEFAULT` is the server's default, as in
-                // MySQL. It set the mode to the word: no mode at all.
-                None if is_default_keyword(&expr) && name == "sql_mode" => {
-                    Value::Text(crate::session::DEFAULT_SQL_MODE.into())
-                }
-                None if is_default_keyword(&expr)
-                    && matches!(
-                        name.as_str(),
-                        "autocommit" | "foreign_key_checks" | "sql_notes"
-                    ) =>
-                {
-                    Value::Text("ON".into())
-                }
-                None if is_default_keyword(&expr) && name == "max_error_count" => {
-                    Value::Int(crate::diag::DEFAULT_MAX_ERROR_COUNT as i64)
-                }
-                // The global value, as in MySQL.
-                None if is_default_keyword(&expr) && name == "max_sp_recursion_depth" => {
-                    Value::Int(sess.globals().max_sp_recursion_depth() as i64)
-                }
+                None if is_default_keyword(&expr) => sess.system_var(&format!("global.{name}")),
                 None if storedfn::text_calls(&expr.to_string()) => {
                     let query = exec::parse_query(&format!("SELECT {expr}"))?;
                     self.set_value_from_query(sess, &query).await?
                 }
                 None => set_expression_value(&expr)?,
             };
-            match name.as_str() {
-                "autocommit" => {
-                    sess.set_autocommit(session_bool(&value, "autocommit")?)
-                        .await?
-                }
-                "sql_mode" => sess.set_sql_mode(session_text(value, "sql_mode")?),
-                "foreign_key_checks" => {
-                    sess.set_foreign_key_checks(session_bool(&value, "foreign_key_checks")?)
-                }
-                "group_concat_max_len" => {
-                    sess.set_group_concat_max_len(session_usize(&value, "group_concat_max_len")?)
-                }
-                // MySQL's range, 0 to 255; a larger value is clamped, with
-                // its warning.
-                "max_sp_recursion_depth" => {
-                    sess.set_max_sp_recursion_depth(sp_recursion_depth(&value)?)
-                }
-                // MySQL's range, 0 to 2^32 - 1; a larger value is clamped.
-                "cte_max_recursion_depth" => sess.set_cte_max_recursion_depth(
-                    session_usize(&value, "cte_max_recursion_depth")?.min(u32::MAX as usize),
-                ),
-                "transaction_isolation" | "tx_isolation" => {
-                    sess.set_transaction_isolation(&session_text(value, "transaction_isolation")?)?
-                }
-                "transaction_read_only" | "tx_read_only" => {
-                    sess.set_session_read_only(session_bool(&value, "transaction_read_only")?)
-                }
-                "time_zone" => sess.set_time_zone(&session_text(value, "time_zone")?)?,
-                // MySQL's range, 0 to 65,535.
-                "max_error_count" => sess
-                    .diagnostics()
-                    .set_max_error_count(session_usize(&value, "max_error_count")?.min(65_535)),
-                "sql_notes" => sess
-                    .diagnostics()
-                    .set_sql_notes(session_bool(&value, "sql_notes")?),
-                // The connection's character sets, as `SET NAMES` sets them:
-                // accepted, and the server goes on speaking utf8mb4, which is
-                // what `@@character_set_client` and the rest report.
-                // `unique_checks` (keys are always checked) is accepted the
-                // same way. mysqldump saves,
-                // sets and restores all of them around every table and view.
-                // `information_schema_stats_expiry` is how long MySQL may serve
-                // cached table statistics; ElyraSQL computes them on every
-                // read, so any expiry is already met. mysqldump sets it to 0
-                // before anything else, and then raises the network timeouts
-                // to a day; ElyraSQL never closes a connection for a slow read
-                // or write, so there is nothing to raise.
-                "character_set_client"
-                | "character_set_results"
-                | "character_set_connection"
-                | "collation_connection"
-                | "information_schema_stats_expiry"
-                | "net_read_timeout"
-                | "net_write_timeout"
-                | "unique_checks" => {}
-                // `SHOW CREATE` always quotes names, which is what 1 asks for;
-                // mysqldump sets it before every table.
-                "sql_quote_show_create" => {
-                    if !session_bool(&value, "sql_quote_show_create")? {
-                        return Err(Error::Unsupported(
-                            "sql_quote_show_create = 0: SHOW CREATE always quotes names".into(),
-                        ));
+            let setting = setvar::check_value(scope, &name, value, sess.system_var(&name))?;
+            take_session_setting(sess, &setting).await?;
+        }
+        Ok(())
+    }
+
+    /// `SET` of several variables, or of global ones. As in MySQL, every name
+    /// and value is checked, and every value read, before any is set.
+    async fn set_variables(
+        &self,
+        list: Vec<setvar::Assignment>,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<()> {
+        use setvar::Scope;
+        let variables = || list.iter().filter_map(|a| a.variable.as_ref());
+        for (scope, name) in variables() {
+            setvar::check_target(*scope, name)?;
+        }
+        if variables().any(|(scope, _)| *scope != Scope::Session) {
+            self.require_variables_admin(privilege, user, sess).await?;
+        }
+        if variables().any(|(scope, _)| *scope == Scope::Persist) {
+            return Err(Error::Unsupported(
+                "SET PERSIST: a global value lasts until the server stops; use SET GLOBAL".into(),
+            ));
+        }
+        let uvars = sess.user_vars_snapshot();
+        let mut settings = Vec::with_capacity(list.len());
+        for assignment in &list {
+            let text = exec::substitute_uvars(&assignment.value, &uvars);
+            let text = exec::substitute_system_vars(&text, |name| sess.system_var(name));
+            let Some((scope, name)) = &assignment.variable else {
+                let value = self.scalar(&text, privilege, user, sess).await?;
+                settings.push((assignment, Err(value)));
+                continue;
+            };
+            let global = sess.system_var(&format!("global.{name}"));
+            let now = match scope {
+                Scope::Session => sess.system_var(name),
+                _ => global.clone(),
+            };
+            let value = match spanned_tokens(&text).as_slice() {
+                [(SpanTok::Word, _)] if text.trim().eq_ignore_ascii_case("default") => {
+                    match scope {
+                        Scope::Session => global,
+                        _ => setvar::default_value(name).unwrap_or(Value::Null),
                     }
                 }
-                unsupported => {
-                    return Err(Error::Unsupported(format!(
-                        "session variable is not supported: {unsupported}"
-                    )))
+                // A bare word is its own value: `SET autocommit = ON`.
+                [(SpanTok::Word, range)] if is_bare_word(&text[range.clone()]) => {
+                    Value::Text(text[range.clone()].to_string())
                 }
+                _ => self.scalar(&text, privilege, user, sess).await?,
+            };
+            let setting = setvar::check_value(*scope, name, value, now)?;
+            settings.push((assignment, Ok(setting)));
+        }
+        for (assignment, setting) in settings {
+            match (setting, &assignment.variable) {
+                (Err(value), _) => {
+                    let name = assignment.target.trim_start_matches('@').trim();
+                    sess.set_user_var(name, value);
+                }
+                (Ok(setting), Some((Scope::Session, _))) => {
+                    take_session_setting(sess, &setting).await?;
+                }
+                (Ok(setting), _) if setting.is_kept() => self.globals.set(&setting),
+                _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// 1227 unless the account may set global variables.
+    async fn require_variables_admin(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<()> {
+        if self.statement_privilege(privilege, user, sess).await? < Privilege::Admin {
+            return Err(Error::SpecificAccessDenied(
+                "SUPER or SYSTEM_VARIABLES_ADMIN",
+            ));
         }
         Ok(())
     }
@@ -4754,50 +4772,44 @@ fn set_expression_value(expr: &sqlparser::ast::Expr) -> Result<Value> {
     eval::eval_expr(expr)
 }
 
-/// The assignments of `SET a = 1, @b = 2, ...` when it has more than one, as
-/// `(target, value)`; `None` for a single assignment, and for the `SET` forms
-/// whose commas do not separate assignments (`SET ROLE a, b`, `SET NAMES ...`,
-/// `SET TRANSACTION ...`, `SET PASSWORD ...`).
-fn set_assignment_list(sql: &str) -> Option<Vec<(String, String)>> {
-    let body = sql.trim().trim_end_matches(';');
-    if !crate::sqllex::keyword_at(body, 0, "set") {
-        return None;
+/// Whether `word`, the whole value of a variable, stands for itself.
+fn is_bare_word(word: &str) -> bool {
+    !word.starts_with(|c: char| c.is_ascii_digit())
+        && !["null", "true", "false"]
+            .iter()
+            .any(|literal| word.eq_ignore_ascii_case(literal))
+}
+
+/// Set a variable of the session.
+async fn take_session_setting(sess: &Session, setting: &setvar::Setting) -> Result<()> {
+    if setting.name == "autocommit" {
+        sess.set_autocommit(setting.number() == 1).await?;
+    } else if setting.sets() {
+        sess.take_setting(setting)?;
+    } else if setting.is_kept() {
+        sess.keep_setting(setting);
     }
-    let rest = body[3..].trim_start();
-    for form in [
-        "names",
-        "character",
-        "charset",
-        "role",
-        "default",
-        "password",
-        "transaction",
-    ] {
-        if crate::sqllex::keyword_at(rest, 0, form) {
-            return None;
+    Ok(())
+}
+
+/// `RESET PERSIST [[IF EXISTS] name]`: 3615 for a name, a warning with `IF
+/// EXISTS`, since no variable is persisted. `None` for anything else.
+fn reset_persist(sql: &str) -> Option<Result<()>> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let words: Vec<&str> = sql.split_ascii_whitespace().collect();
+    let missing = |name: &str| {
+        let name = name.trim_matches('`');
+        format!("Variable {name} does not exist in persisted config file")
+    };
+    Some(match words[2..] {
+        [] => Ok(()),
+        [name] => Err(Error::Raised(3615, missing(name))),
+        [a, b, name] if a.eq_ignore_ascii_case("if") && b.eq_ignore_ascii_case("exists") => {
+            diag::warning(3615, || missing(name));
+            Ok(())
         }
-    }
-    for scope in ["session", "global", "local", "persist"] {
-        if crate::sqllex::keyword_at(rest, 0, scope)
-            && crate::sqllex::keyword_at(rest[scope.len()..].trim_start(), 0, "transaction")
-        {
-            return None;
-        }
-    }
-    let parts = crate::sqllex::split_top_level(rest, ',');
-    if parts.len() < 2 {
-        return None;
-    }
-    // Every part must be an assignment; otherwise this is not a list.
-    parts
-        .iter()
-        .map(|p| {
-            let eq = crate::sqllex::find_top_level(p, |_, c| c.byte == b'=')?;
-            // `@a := 1` is the same assignment.
-            let target = p[..eq].trim().trim_end_matches(':').trim();
-            Some((target.to_string(), p[eq + 1..].trim().to_string()))
-        })
-        .collect()
+        _ => return None,
+    })
 }
 
 /// The table of `ALTER TABLE t {DISABLE|ENABLE} KEYS`, unquoted, or `None`.
@@ -4826,118 +4838,14 @@ fn alter_table_keys(sql: &str) -> Option<String> {
     Some(original.to_string())
 }
 
-fn session_bool(value: &Value, variable: &str) -> Result<bool> {
-    match value {
-        Value::Bool(value) => Ok(*value),
-        Value::Int(0) | Value::UInt(0) => Ok(false),
-        Value::Int(1) | Value::UInt(1) => Ok(true),
-        Value::Text(value) | Value::Json(value)
-            if matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
-            ) =>
-        {
-            Ok(false)
-        }
-        Value::Text(value) | Value::Json(value)
-            if matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            ) =>
-        {
-            Ok(true)
-        }
-        _ => Err(Error::Query(format!(
-            "{variable} expects ON/OFF or 0/1, got {value:?}"
-        ))),
-    }
-}
-
-fn session_text(value: Value, variable: &str) -> Result<String> {
-    match value {
-        Value::Null => Ok(String::new()),
-        value @ (Value::Text(_) | Value::Json(_)) => Ok(value.to_wire_string().unwrap_or_default()),
-        other => Err(Error::Query(format!(
-            "{variable} expects a string, got {other:?}"
-        ))),
-    }
-}
-
-/// A value for `@@max_sp_recursion_depth`: MySQL's range is 0 to 255, and a
-/// value outside it is clamped with warning 1292.
-fn sp_recursion_depth(value: &Value) -> Result<usize> {
-    let truncated = |written: String| {
-        diag::warning(1292, || {
-            format!("Truncated incorrect max_sp_recursion_depth value: '{written}'")
-        })
-    };
-    if let Value::Int(n) = value {
-        if *n < 0 {
-            truncated(n.to_string());
-            return Ok(0);
-        }
-    }
-    let depth = session_usize(value, "max_sp_recursion_depth")?;
-    if depth > 255 {
-        truncated(depth.to_string());
-    }
-    Ok(depth.min(255))
-}
-
-/// `SET GLOBAL max_sp_recursion_depth = v` or `SET @@global.
-/// max_sp_recursion_depth = v`: the text of `v`, or `None` for any other
-/// statement. The parser takes no `SET GLOBAL`.
-fn set_global_sp_recursion_depth(sql: &str) -> Option<&str> {
-    let body = sql.trim().trim_end_matches(';').trim_end();
-    if !crate::sqllex::keyword_at(body, 0, "set") {
-        return None;
-    }
-    let rest = body[3..].trim_start();
-    let rest = if crate::sqllex::keyword_at(rest, 0, "global") {
-        rest["global".len()..].trim_start()
-    } else {
-        let lower = rest.get(..9)?.to_ascii_lowercase();
-        (lower == "@@global.").then(|| &rest[9..])?
-    };
-    let name = "max_sp_recursion_depth";
-    if !crate::sqllex::keyword_at(rest, 0, name) {
-        return None;
-    }
-    let rest = rest[name.len()..].trim_start();
-    let value = rest
-        .strip_prefix(":=")
-        .or_else(|| rest.strip_prefix('='))?
-        .trim();
-    (!value.is_empty() && !value.contains(',')).then_some(value)
-}
-
-fn session_usize(value: &Value, variable: &str) -> Result<usize> {
-    let value = match value {
-        Value::Int(value) if *value >= 0 => *value as u64,
-        Value::UInt(value) => *value,
-        Value::Text(value) | Value::Json(value) => value.trim().parse::<u64>().map_err(|_| {
-            Error::Query(format!(
-                "{variable} expects a non-negative integer, got {value:?}"
-            ))
-        })?,
-        _ => {
-            return Err(Error::Query(format!(
-                "{variable} expects a non-negative integer, got {value:?}"
-            )))
-        }
-    };
-    usize::try_from(value)
-        .map_err(|_| Error::OutOfRange(format!("{variable} is too large: {value}")))
-}
-
-/// `SET [SESSION | LOCAL] TRANSACTION <characteristic> [, <characteristic>]`,
+/// `SET [SESSION | LOCAL | GLOBAL] TRANSACTION <characteristic> [, <characteristic>]`,
 /// where a characteristic is `ISOLATION LEVEL <level>`, `READ ONLY` or `READ
 /// WRITE`. `session` is false for the unscoped form, which MySQL aims at the
 /// next transaction only. sqlparser does not accept MySQL's spellings of these,
-/// so they are read here. `None` when the statement is not this form at all
-/// (`SET GLOBAL TRANSACTION` included, which stays unsupported).
+/// so they are read here. `None` when the statement is not this form at all.
 struct TransactionCharacteristics {
     session: bool,
+    global: bool,
     isolation: Option<String>,
     read_only: Option<bool>,
 }
@@ -4950,7 +4858,8 @@ fn set_transaction_characteristics(sql: &str) -> Option<Result<TransactionCharac
     }
     let mut word = words.next()?;
     let session = word.eq_ignore_ascii_case("session") || word.eq_ignore_ascii_case("local");
-    if session {
+    let global = word.eq_ignore_ascii_case("global");
+    if session || global {
         word = words.next()?;
     }
     if !word.eq_ignore_ascii_case("transaction") {
@@ -4959,6 +4868,7 @@ fn set_transaction_characteristics(sql: &str) -> Option<Result<TransactionCharac
     let rest = words.collect::<Vec<_>>().join(" ");
     let mut characteristics = TransactionCharacteristics {
         session,
+        global,
         isolation: None,
         read_only: None,
     };
@@ -11234,7 +11144,7 @@ mod sqlx_session_setup_tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("not a recognised time zone"), "{bad}: {err}");
+            assert!(err.contains("incorrect time zone"), "{bad}: {err}");
         }
         // Refused means unchanged.
         assert_eq!(
