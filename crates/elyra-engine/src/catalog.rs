@@ -358,7 +358,7 @@ impl ProcSource {
             .unwrap_or(crate::session::LEGACY_ROUTINE_SQL_MODE)
     }
 
-    fn decode(bytes: &[u8]) -> Option<ProcSource> {
+    pub(crate) fn decode(bytes: &[u8]) -> Option<ProcSource> {
         if let Ok(source) = bincode::deserialize::<ProcSource>(bytes) {
             return Some(source);
         }
@@ -371,6 +371,15 @@ impl ProcSource {
         })
     }
 }
+
+/// The key of the stored function `name`: its [`ProcSource`], whose
+/// definition is everything after the name in its `CREATE FUNCTION`.
+pub fn func_key(name: &str) -> Vec<u8> {
+    [FUNCTION_PREFIX, name.to_ascii_lowercase().as_bytes()].concat()
+}
+
+/// The prefix of every [`func_key`].
+pub const FUNCTION_PREFIX: &[u8] = b"sys::func::";
 
 pub fn procsrc_key(name: &str) -> Vec<u8> {
     format!("sys::procsrc::{}", name.to_ascii_lowercase()).into_bytes()
@@ -687,6 +696,19 @@ impl PartialEq for ColumnDeclaration {
 }
 
 impl ColumnDeclaration {
+    /// Give `column`, a column of this type, what its results are sent with.
+    pub(crate) fn describe(&self, column: &mut elyra_core::ColumnDef, time_marked: bool) {
+        let metadata = &mut column.result_metadata;
+        metadata.character_max_length = self
+            .character_maximum_length
+            .and_then(|length| u32::try_from(length).ok());
+        metadata.fractional_digits = self.fractional_digits(time_marked);
+        metadata.year = self.data_type == "year";
+        metadata.zerofill = metadata.year;
+        metadata.declared_int = self.declared_int(&column.ty);
+        metadata.members = self.members();
+    }
+
     /// The narrower-than-BIGINT integer type of a column stored as an
     /// integer, and its display width as MySQL reports it: the `1` of
     /// `tinyint(1)`, else 4 for a `tinyint`, 6 for a `smallint`, 9 for a
@@ -1154,14 +1176,7 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             .iter_mut()
             .zip(declarations.columns.iter())
         {
-            column.result_metadata.character_max_length = declaration
-                .character_maximum_length
-                .and_then(|length| u32::try_from(length).ok());
-            column.result_metadata.fractional_digits = declaration.fractional_digits(time_marked);
-            column.result_metadata.year = declaration.data_type == "year";
-            column.result_metadata.zerofill = column.result_metadata.year;
-            column.result_metadata.declared_int = declaration.declared_int(&column.ty);
-            column.result_metadata.members = declaration.members();
+            declaration.describe(column, time_marked);
         }
     }
     if db.schema_cache_ok() {

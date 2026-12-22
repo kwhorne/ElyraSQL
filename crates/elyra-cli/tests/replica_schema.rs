@@ -129,6 +129,40 @@ async fn a_replica_follows_ddl_and_grants_made_after_it_looked() {
             == Some(7)
     );
 
+    // Stored functions, one replacing another, and a view that calls one.
+    for sql in [
+        "CREATE FUNCTION rf(a INT) RETURNS INT DETERMINISTIC RETURN a + 1",
+        "CREATE FUNCTION rn() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM rt)",
+        "CREATE FUNCTION rw() RETURNS INT BEGIN INSERT INTO rt VALUES (9, 'x', 'y', 1); RETURN 1; END",
+        "CREATE VIEW rv AS SELECT id, rf(id) AS f FROM rt",
+    ] {
+        p.query_drop(sql).await.unwrap();
+    }
+    eventually!(
+        "called the stored functions",
+        r.query_first::<(i64, i64, i64), _>("SELECT f, rf(10), rn() FROM rv")
+            .await
+            .ok()
+            .flatten()
+            == Some((2, 11, 1))
+    );
+    assert!(
+        r.query_drop("SELECT rw()").await.is_err(),
+        "a replica wrote"
+    );
+    p.query_drop("DROP FUNCTION rf").await.unwrap();
+    p.query_drop("CREATE FUNCTION rf(a INT) RETURNS INT DETERMINISTIC RETURN a + 2")
+        .await
+        .unwrap();
+    eventually!(
+        "called the replaced function",
+        r.query_first::<i64, _>("SELECT rf(10)")
+            .await
+            .ok()
+            .flatten()
+            == Some(12)
+    );
+
     // A column restriction on the primary.
     p.query_drop("GRANT SELECT(public) ON rt TO lim")
         .await

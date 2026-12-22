@@ -34,6 +34,8 @@ pub(crate) fn check_procedure(
     }
     let mut checker = Checker {
         trigger: None,
+        function: false,
+        returns: false,
         params: seen,
         scopes: vec![Scope {
             label: label.map(str::to_ascii_lowercase),
@@ -49,6 +51,8 @@ pub(crate) fn check_procedure(
 pub(crate) fn check_trigger(before: bool, label: Option<&str>, body: &[ProcStmt]) -> Result<()> {
     Checker {
         trigger: Some(before),
+        function: false,
+        returns: false,
         params: HashSet::new(),
         scopes: vec![Scope {
             label: label.map(str::to_ascii_lowercase),
@@ -57,6 +61,46 @@ pub(crate) fn check_trigger(before: bool, label: Option<&str>, body: &[ProcStmt]
         loops: Vec::new(),
     }
     .block(body)
+}
+
+/// Check the body of the function `name`, with the parameters `params`, as
+/// [`check_procedure`] checks a procedure's.
+pub(crate) fn check_function(
+    name: &str,
+    params: &[String],
+    label: Option<&str>,
+    body: &[ProcStmt],
+) -> Result<()> {
+    let mut seen = HashSet::new();
+    for name in params {
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(sp_error(1330, format!("Duplicate parameter: {name}")));
+        }
+    }
+    let mut checker = Checker {
+        trigger: None,
+        function: true,
+        returns: false,
+        params: seen,
+        scopes: vec![Scope {
+            label: label.map(str::to_ascii_lowercase),
+            ..Scope::default()
+        }],
+        loops: Vec::new(),
+    };
+    checker.block(body)?;
+    if !checker.returns {
+        return Err(sp_error(
+            1320,
+            format!("No RETURN found in FUNCTION {name}"),
+        ));
+    }
+    Ok(())
+}
+
+/// `RETURN` in a procedure or a trigger.
+pub(crate) fn return_outside_function() -> Error {
+    sp_error(1313, "RETURN is only allowed in a FUNCTION".into())
 }
 
 /// `SET OLD.col`
@@ -91,6 +135,10 @@ struct Checker {
     /// Whether the trigger being checked is a BEFORE one; `None` for a
     /// procedure.
     trigger: Option<bool>,
+    /// A function is.
+    function: bool,
+    /// It has a RETURN.
+    returns: bool,
     params: HashSet<String>,
     scopes: Vec<Scope>,
     /// The labels of the loops being checked, innermost last.
@@ -277,6 +325,13 @@ impl Checker {
                 }
                 checked?;
             }
+            ProcStmt::Return(_) => {
+                self.statement_starts();
+                if !self.function {
+                    return Err(return_outside_function());
+                }
+                self.returns = true;
+            }
             ProcStmt::Leave(label) => {
                 self.statement_starts();
                 if !self.label_in_use(&label.to_ascii_lowercase()) {
@@ -367,7 +422,7 @@ impl Checker {
             SetTarget::User(_) => Ok(()),
             SetTarget::Name(name) if self.variable_declared(name) => Ok(()),
             SetTarget::Name(name) | SetTarget::System(name)
-                if self.trigger.is_some()
+                if (self.trigger.is_some() || self.function)
                     && system_name(name).eq_ignore_ascii_case("autocommit") =>
             {
                 Err(sp_error(
@@ -397,12 +452,16 @@ impl Checker {
     fn sql(&mut self, sql: &str) -> Result<()> {
         self.statement_starts();
         restricted_statement(sql)?;
-        if self.trigger.is_some() {
+        if self.trigger.is_some() || self.function {
             restricted_in_trigger(sql)?;
         }
         let into = crate::split_select_into(sql);
-        if self.trigger.is_some() && into.is_none() && returns_rows(sql) {
-            return Err(result_set_in_trigger());
+        if (self.trigger.is_some() || self.function) && into.is_none() && returns_rows(sql) {
+            return Err(result_set_in(if self.function {
+                "function"
+            } else {
+                "trigger"
+            }));
         }
         if let Some(Ok((_, targets))) = into {
             for target in targets {
@@ -435,11 +494,11 @@ fn system_name(written: &str) -> &str {
     name.trim_matches('`')
 }
 
-/// A `SELECT` without `INTO` in a trigger.
-pub(crate) fn result_set_in_trigger() -> Error {
+/// A `SELECT` without `INTO` in a trigger or function, as `routine` says.
+pub(crate) fn result_set_in(routine: &str) -> Error {
     sp_error(
         1415,
-        "Not allowed to return a result set from a trigger".into(),
+        format!("Not allowed to return a result set from a {routine}"),
     )
 }
 

@@ -208,7 +208,7 @@ mysql -h elyrasql.example.com -P 3307 -u root -p elyra < shop.sql
 ```
 
 Tables, rows, indexes, foreign keys, views (with their definer and `SQL
-SECURITY`), triggers and stored procedures arrive as they were; this was
+SECURITY`), triggers, stored procedures and functions arrive as they were; this was
 checked with MySQL 8.4's `mysqldump`. The dump's version comments
 (`/*!50001 ... */`) and session settings run as they do in MySQL.
 
@@ -217,9 +217,5 @@ they are, arrive byte for byte. With `--databases`, the dump's `CREATE DATABASE
 IF NOT EXISTS ... DEFAULT CHARACTER SET ...` is accepted and changes nothing,
 as in MySQL for a database that exists.
 
-One thing to know:
-
-- **Stored functions are not supported yet.** A dump with `--routines`
-  contains every `CREATE FUNCTION`, and the restore stops at the first one.
-  Leave them out of the dump, or restore with `mysql --force`, which reports
-  each and carries on.
+Stored functions are restored since the next release. Earlier versions stop
+at the first `CREATE FUNCTION` of a dump made with `--routines`.

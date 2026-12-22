@@ -27,7 +27,9 @@ judge fit before deploying.
   `GET DIAGNOSTICS` are supported (see
   [MySQL compatibility](mysql-compatibility.md#signal-and-handlers)).
   Statements may be nested 64 deep. **Stored functions** (`CREATE FUNCTION`)
-  are refused (1235). **`OPEN` buffers
+  are supported since the next release (see
+  [MySQL compatibility](mysql-compatibility.md#stored-functions)); aggregate
+  and loadable ones are refused. **`OPEN` buffers
   the cursor's full result set in memory** (it is not a streaming server-side
   cursor), so cursors are intended for the modest result sets typical of
   procedural logic, not for iterating huge tables. **`CALL` returns every
@@ -63,7 +65,7 @@ judge fit before deploying.
 - **Named windows** are supported: `... OVER w ... WINDOW w AS (PARTITION BY ...
   ORDER BY ...)`, including `OVER (w ...)` inheriting a named window.
 - `RANGE` frames with a number or an `INTERVAL`, and `GROUPS` frames (which
-  MySQL refuses), are supported. Other gaps include user-defined functions and
+  MySQL refuses), are supported. Other gaps include scheduled
   events.
 - **A correlated subquery inside an aggregate expression** is not supported —
   `SUM(CASE WHEN t.col IN (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`,

@@ -45,6 +45,8 @@ pub enum Flow {
     /// An EXIT handler declared in the block at this depth fired: unwind to
     /// the end of that block (0, the procedure's own, ends the procedure).
     Exit(usize),
+    /// `RETURN` ran: the function is done (see `procrun::Returns`).
+    Return,
 }
 
 /// A condition a handler responds to.
@@ -310,6 +312,8 @@ pub enum ProcStmt {
     },
     Leave(String),
     Iterate(String),
+    /// `RETURN expression`, in a function
+    Return(String),
     /// A nested `[label:] BEGIN ... END [label]` block, or a handler's.
     Block {
         label: Option<String>,
@@ -970,6 +974,18 @@ impl Parser<'_> {
                     "leave" => ProcStmt::Leave(target),
                     _ => ProcStmt::Iterate(target),
                 });
+            }
+            "return" => {
+                self.t.advance(1);
+                let (first, start) = (self.t.pos, self.t.at());
+                while !self.t.at_statement_end() {
+                    self.t.advance(1);
+                }
+                if self.t.pos == first {
+                    return self.here();
+                }
+                self.check_end(first, false)?;
+                out.push(ProcStmt::Return(self.slice(start..self.t.end())));
             }
             "open" => {
                 self.t.advance(1);
@@ -1733,6 +1749,169 @@ pub(crate) fn definition_parts(definition: &str) -> Option<(&str, Characteristic
     ))
 }
 
+/// What a `CREATE FUNCTION` says after the function's name.
+pub(crate) struct Function {
+    /// Each parameter's name and the text of its type.
+    pub(crate) params: Vec<(String, String)>,
+    /// The parameter list, `(...)`, in the text.
+    pub(crate) list: std::ops::Range<usize>,
+    /// The text of the type it returns.
+    pub(crate) returns: String,
+    pub(crate) about: Characteristics,
+    /// The byte the body starts at.
+    pub(crate) body_start: usize,
+    pub(crate) body: Body,
+}
+
+impl Function {
+    /// The one `t` is at the parameter list of, as MySQL's grammar has it.
+    pub(crate) fn parse(t: &mut Tokens<'_>) -> std::result::Result<Function, Fail> {
+        // `CREATE FUNCTION name RETURNS INTEGER SONAME ...`, a loadable one,
+        // is what the grammar reads without a parameter list.
+        if t.is_word("returns") {
+            t.advance(1);
+            type_text(t)?;
+            return Err(Fail::At(t.at()));
+        }
+        let open = t.at();
+        t.expect_punct(b'(')?;
+        let mut params = Vec::new();
+        while !t.is_punct(b')') {
+            if !params.is_empty() {
+                t.expect_punct(b',')?;
+            }
+            // A function's parameters are all IN, and say so with no word.
+            if t.is_word("in") || t.is_word("out") || t.is_word("inout") {
+                return Err(Fail::At(t.at()));
+            }
+            let name = t.name().ok_or(Fail::At(t.at()))?;
+            params.push((name, type_text(t)?));
+        }
+        t.expect_punct(b')')?;
+        let list = open..t.end();
+        if !t.take_word("returns") {
+            return Err(Fail::At(t.at()));
+        }
+        let returns = type_text(t)?;
+        let about = Characteristics::parse(t)?;
+        let body_start = t.at();
+        Ok(Function {
+            params,
+            list,
+            returns,
+            about,
+            body_start,
+            body: body_of(t.clone())?,
+        })
+    }
+}
+
+/// The text of the data type `t` is at, with what may follow its name: `(n)`
+/// or an ENUM's members, `UNSIGNED`, a character set, a collation.
+fn type_text(t: &mut Tokens<'_>) -> Parsed<String> {
+    const TYPES: &[&str] = &[
+        "tinyint",
+        "smallint",
+        "mediumint",
+        "int",
+        "integer",
+        "bigint",
+        "int1",
+        "int2",
+        "int3",
+        "int4",
+        "int8",
+        "middleint",
+        "bit",
+        "bool",
+        "boolean",
+        "decimal",
+        "dec",
+        "numeric",
+        "fixed",
+        "float",
+        "float4",
+        "float8",
+        "double",
+        "real",
+        "char",
+        "character",
+        "nchar",
+        "varchar",
+        "varcharacter",
+        "nvarchar",
+        "national",
+        "binary",
+        "varbinary",
+        "tinytext",
+        "text",
+        "mediumtext",
+        "longtext",
+        "tinyblob",
+        "blob",
+        "mediumblob",
+        "longblob",
+        "long",
+        "enum",
+        "set",
+        "json",
+        "date",
+        "time",
+        "datetime",
+        "timestamp",
+        "year",
+        "geometry",
+        "point",
+        "linestring",
+        "polygon",
+        "multipoint",
+        "multilinestring",
+        "multipolygon",
+        "geometrycollection",
+        "geomcollection",
+        "vector",
+    ];
+    let start = t.at();
+    let first = t.word(0).unwrap_or_default().to_ascii_lowercase();
+    if !TYPES.contains(&first.as_str()) {
+        return Err(Fail::At(start));
+    }
+    t.advance(1);
+    let second: &[&str] = match first.as_str() {
+        "national" => &["char", "character", "varchar"],
+        "long" => &["varchar", "varbinary"],
+        "double" => &["precision"],
+        "char" | "character" | "nchar" => &["varying", "varchar"],
+        _ => &[],
+    };
+    if second.iter().any(|kw| t.is_word(kw)) {
+        t.advance(1);
+        t.take_word("varying");
+    }
+    if t.is_punct(b'(') {
+        let open = t.at();
+        skip_parens(t).ok_or(Fail::At(open))?;
+    }
+    loop {
+        if [
+            "unsigned", "signed", "zerofill", "binary", "ascii", "unicode",
+        ]
+        .iter()
+        .any(|kw| t.is_word(kw))
+        {
+            t.advance(1);
+        } else if t.is_word("charset") || t.is_word("collate") {
+            t.advance(1);
+            t.name().ok_or(Fail::At(t.at()))?;
+        } else if (t.is_word("character") || t.is_word("char")) && t.word_is(1, "set") {
+            t.advance(2);
+            t.name().ok_or(Fail::At(t.at()))?;
+        } else {
+            return Ok(text_without_comments(t.sql, start..t.end()));
+        }
+    }
+}
+
 /// Finds where the routines a text of several statements defines end: each
 /// at the end of its body, whose `;` do not end the statement.
 pub(crate) struct RoutineEnds<'a>(Tokens<'a>);
@@ -1742,17 +1921,26 @@ impl<'a> RoutineEnds<'a> {
         RoutineEnds(Tokens::new(sql))
     }
 
-    /// Where the `CREATE PROCEDURE` or `CREATE TRIGGER` at byte `start` ends;
+    /// Where the `CREATE PROCEDURE`, `FUNCTION` or `TRIGGER` at byte `start` ends;
     /// `None` when that is not known: its body is not as the grammar has it,
     /// or it is another kind of routine.
     pub(crate) fn end_of(&self, start: usize) -> Option<usize> {
         let mut t = self.0.clone();
         t.pos = t.toks.partition_point(|(_, range)| range.start < start);
-        while !t.is_word("procedure") && !t.is_word("trigger") {
-            if t.at_statement_end() || t.is_word("function") || t.is_word("event") {
+        while !t.is_word("procedure") && !t.is_word("trigger") && !t.is_word("function") {
+            if t.at_statement_end() || t.is_word("event") {
                 return None;
             }
             t.advance(1);
+        }
+        if t.is_word("function") {
+            while !t.is_punct(b'(') {
+                if t.at_statement_end() {
+                    return None;
+                }
+                t.advance(1);
+            }
+            return Function::parse(&mut t).ok().map(|f| f.body.end);
         }
         if t.is_word("procedure") {
             while !t.is_punct(b'(') {
