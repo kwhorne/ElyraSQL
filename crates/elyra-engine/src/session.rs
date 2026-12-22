@@ -232,6 +232,19 @@ impl Drop for DefinerGuard<'_> {
     }
 }
 
+/// Holds what [`Session::use_tables`] noted.
+pub(crate) struct UsedTables<'a>(&'a Session);
+
+impl Drop for UsedTables<'_> {
+    fn drop(&mut self) {
+        self.0
+            .used_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop();
+    }
+}
+
 /// What `CURRENT_ROLE()` answers, and for whom and when it was read.
 struct RoleMemo {
     generation: u64,
@@ -396,6 +409,12 @@ pub struct Session {
     /// Ready-to-run trigger-body SQL queued by the last DML, fired by the engine,
     /// each with the sql_mode its trigger was created under.
     pending_triggers: Mutex<Vec<crate::trigger::Queued>>,
+    /// The engine that made this session, for the statements a trigger runs
+    /// while the statement that fired it is writing its rows.
+    engine: std::sync::OnceLock<crate::Engine>,
+    /// The tables of each running statement that has fired a trigger,
+    /// outermost first (see [`Session::use_tables`]).
+    used_tables: Mutex<Vec<Vec<String>>>,
     /// See [`Session::take_results_before_error`].
     partial_results: Mutex<Vec<PartialResult>>,
     /// Session user variables (`@name`).
@@ -627,7 +646,41 @@ impl Session {
             temp_created_in_txn: Mutex::new(Vec::new()),
             temp_dropped_in_txn: Mutex::new(Vec::new()),
             diagnostics: Arc::default(),
+            engine: std::sync::OnceLock::new(),
+            used_tables: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn with_engine(self, engine: crate::Engine) -> Self {
+        let _ = self.engine.set(engine);
+        self
+    }
+
+    /// The engine that made this session; `None` for one made without
+    /// (`Session::new`), whose BEFORE triggers can run no SQL statements.
+    pub(crate) fn engine(&self) -> Option<&crate::Engine> {
+        self.engine.get()
+    }
+
+    /// Note, until the guard is dropped, that the running statement uses
+    /// `tables`: what its triggers run may not write them (1442).
+    pub(crate) fn use_tables(&self, tables: Vec<String>) -> UsedTables<'_> {
+        self.used_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(tables);
+        UsedTables(self)
+    }
+
+    /// Whether a running statement, one around the statement asking, uses
+    /// `table`.
+    pub(crate) fn table_in_use(&self, table: &str) -> bool {
+        self.used_tables
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .flatten()
+            .any(|t| t.eq_ignore_ascii_case(table))
     }
 
     /// This session's diagnostics area (see `crate::diag`).

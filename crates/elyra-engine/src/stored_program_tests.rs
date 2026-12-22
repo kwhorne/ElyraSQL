@@ -58,7 +58,7 @@ async fn run(e: &Engine, s: &Session, sql: &str) -> Vec<String> {
 }
 
 /// Runs `cases` in turn on one session.
-async fn check(cases: &[(&str, &[&str])]) {
+pub(crate) async fn check(cases: &[(&str, &[&str])]) {
     let (e, s) = session();
     for (sql, want) in cases {
         assert_eq!(run(&e, &s, sql).await, *want, "{sql}");
