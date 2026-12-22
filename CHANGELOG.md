@@ -38,8 +38,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `ON UPDATE CURRENT_TIMESTAMP` works on new columns; it was accepted and
   ignored. An existing column gets it with `ALTER TABLE ... MODIFY`.
 - Refused now, as in MySQL: two foreign keys of the same name in a table
-  (1826), a CHECK name that is taken (3822), a prefix length on a column that
-  is not a string (1089), and a primary key column declared `NULL` (1171).
+  (1826), two CHECKs of the same name in a table (3822), a prefix length on a
+  column that is not a string (1089), a primary key column declared `NULL`
+  (1171), and an integer column's `DEFAULT` that is no number (1067).
+- Dropping a column takes it out of an index over several columns, as in
+  MySQL; such an index was dropped. A `UNIQUE` one that has duplicates without
+  the column refuses the `ALTER` (1062).
 - Refused now, because it was accepted and dropped: a key, a CHECK, a foreign
   key, `AUTO_INCREMENT` or a generated column in `CREATE TABLE (columns) AS
   SELECT` (1235). Add it with `ALTER TABLE` afterwards. `NOT NULL`, `DEFAULT`
@@ -67,9 +71,17 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **`ALTER TABLE ... ADD`, `MODIFY` and `CHANGE` ignored `FIRST` and `AFTER
   c`**, so `INSERT INTO t VALUES (...)` and `SELECT *` had another column
   order than MySQL. An unknown column after `AFTER` is 1054.
-- **An `INSERT` that ran beside an `ALTER TABLE` could store its row by the
-  old definition.** It is repeated or refused with 1213 now.
+- **A statement beside an `ALTER TABLE` could use the old definition for new
+  rows.** An `INSERT` stored values in the wrong columns, and a `SELECT` gave
+  another column's values or ended the connection. The query is run again from
+  one snapshot now; the `INSERT` is repeated or refused with 1213.
+- **A join could use an index of another collation than it compares under**, in
+  a transaction and with `DISTINCT`, `LIMIT`, `GROUP BY` or an outer join: `ON
+  x.ci_column = t.bin_column` also gave rows that differ in case, and `ON
+  x.bin_column = t.c COLLATE utf8mb4_0900_ai_ci` lost some.
 - `BIT(64)` with all bits set was -1 in arithmetic.
+- A scan in a transaction that has written very many rows took time by the
+  square of their number.
 - An index over an expression (`KEY k ((a + 1))`) is 1235 in `CREATE TABLE`,
   `CREATE INDEX` and `ALTER TABLE`.
 - An unnamed CHECK is numbered from 1 (`t_chk_1`), as MySQL does.

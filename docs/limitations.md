@@ -134,8 +134,12 @@ judge fit before deploying.
 - `ALTER TABLE` cannot drop a primary key or one of its columns, and `NOT
   ENFORCED` and `INVISIBLE` columns are refused.
 - `ALTER TABLE ... FIRST | AFTER c` rewrites the table's rows, in one
-  transaction: a table larger than `ELYRASQL_TXN_MAX_BYTES` is refused and
-  left as it was.
+  transaction: a table larger than `ELYRASQL_TXN_MAX_BYTES`, or with more than
+  `ELYRASQL_SERIALIZABLE_MAX_RANGE` rows (5 million), is refused and left as it
+  was.
+- A `DEFAULT` expression that reads another column (`DEFAULT (a + 1)`) is
+  accepted, but an `INSERT` that needs it is 1054.
+- `CHECK` constraint names are unique in their table, in MySQL in the database.
 - Multi-level `ON DELETE` cascades are supported, including self-referencing
   hierarchies. Delete cascades run to a fixed point with cycle detection and a
   depth guard. `ON UPDATE` cascades are currently single-level, and deferred

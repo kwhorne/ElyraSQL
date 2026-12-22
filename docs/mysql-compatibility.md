@@ -208,7 +208,7 @@ Since the next release, measured against MySQL 8.4.3:
 - **A column created before stays the `bigint` it was declared as.** `ALTER
   TABLE t MODIFY b BIT(4)` converts it.
 - Not as in MySQL: a string function over a `BIT` column (`CONCAT(b)`,
-  `CAST(b AS CHAR)`) and `JSON_OBJECT` read its number, where MySQL reads its
+  `LENGTH(b)`, `CAST(b AS CHAR)`) and `JSON_OBJECT` read its number, where MySQL reads its
   bytes; `IF`, `CASE`, `COALESCE` and a scalar subquery over one give a
   number; a value over 64 bits is 1406, not 1264.
 
