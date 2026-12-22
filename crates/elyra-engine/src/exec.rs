@@ -27930,7 +27930,15 @@ fn resolve_subqueries<'a>(
                         .map(|r| Expr::Tuple(row_to_exprs(r, &schema)))
                         .collect()
                 } else {
-                    rows.iter().flat_map(|r| row_to_exprs(r, &schema)).collect()
+                    // One collation compares the whole list, so one value says
+                    // the column's.
+                    let values = || rows.iter().filter_map(|r| r.first());
+                    let mut list: Vec<Expr> = values().map(value_to_expr).collect();
+                    let text = values().position(|v| matches!(v, Value::Text(_)));
+                    if let (Some(at), Some(column)) = (text, schema.columns.first()) {
+                        list[at] = predicate::read_from(list[at].clone(), column.collation);
+                    }
+                    list
                 };
                 Expr::InList {
                     expr: Box::new(inner),
