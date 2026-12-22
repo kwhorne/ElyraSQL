@@ -16481,9 +16481,8 @@ async fn build_from(
             let (kind, on) = join_kind(&join.join_operator)?;
             let left_outer = kind == JoinKind::Left;
 
-            // An ON whose subquery reads the joined row (an uncorrelated one was
-            // resolved to literals before planning) is evaluated per joined row.
-            // Those before an outer join's right side are not in its sight.
+            // A JSON_TABLE that reads the row joined so far. The right side of a
+            // RIGHT or FULL join does not see it.
             if is_lateral(&join.relation) && matches!(kind, JoinKind::Inner | JoinKind::Left) {
                 if on.as_ref().is_some_and(expr_has_subquery) {
                     return Err(Error::Unsupported(
@@ -16496,6 +16495,8 @@ async fn build_from(
                 })?;
                 continue;
             }
+            // An ON whose subquery reads the joined row (an uncorrelated one was
+            // resolved to literals before planning) is evaluated per joined row.
             if let Some(on) = on.as_ref().filter(|on| expr_has_subquery(on)) {
                 let (jc, jr) = load_relation(db, vindex, &join.relation, &[]).await?;
                 let partner_schema = Schema::new(jc);
