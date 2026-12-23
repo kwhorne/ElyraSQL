@@ -29,14 +29,18 @@ pub struct RowStream {
     cancel: Option<std::sync::Arc<elyra_core::cancel::QueryCancel>>,
     /// Its row is there, whatever was killed while it was computed.
     settled: bool,
+    /// `FOUND_ROWS()` of the session that reads the rows, and the rows the
+    /// query left out or has returned.
+    found: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, usize)>,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum Source {
     /// Small, already-computed rows (literal SELECTs, PK point-lookups, ...).
     Literal(std::vec::IntoIter<Vec<Value>>),
     /// Bounded-memory clustered scan over a table.
-    Scan(Scan),
+    /// Boxed: every result is moved through the statement's futures, whose
+    /// frames would hold its many fields each time.
+    Scan(Box<Scan>),
     /// Length-prefixed, bincode-encoded rows owned by this stream.
     Spill(Spill),
 }
@@ -164,6 +168,7 @@ impl RowStream {
             diagnostics: None,
             cancel: None,
             settled: false,
+            found: None,
             src: Source::Literal(rows.into_iter()),
         }
     }
@@ -190,7 +195,8 @@ impl RowStream {
             diagnostics: None,
             cancel: Some(cancel),
             settled: false,
-            src: Source::Scan(Scan {
+            found: None,
+            src: Source::Scan(Box::new(Scan {
                 snapshot: db.snapshot()?,
                 prefix,
                 end,
@@ -211,7 +217,7 @@ impl RowStream {
                 offset: spec.offset,
                 limit: spec.limit,
                 done: false,
-            }),
+            })),
         })
     }
 
@@ -231,6 +237,7 @@ impl RowStream {
             diagnostics: None,
             cancel: None,
             settled: false,
+            found: None,
             src: Source::Spill(Spill {
                 reader: BufReader::new(file),
                 path,
@@ -251,6 +258,52 @@ impl RowStream {
     pub(crate) fn settled(mut self) -> Self {
         self.settled = true;
         self
+    }
+
+    /// Whether [`count_in`](Self::count_in) was asked for already.
+    pub(crate) fn is_counted(&self) -> bool {
+        self.found.is_some()
+    }
+
+    /// The number of rows, when they are all made already.
+    pub(crate) fn known_len(&self) -> Option<usize> {
+        match &self.src {
+            Source::Literal(rows) => Some(rows.len()),
+            _ => None,
+        }
+    }
+
+    /// Keep `counter` at what `FOUND_ROWS()` is after this result: its rows,
+    /// and the `skipped` its OFFSET left out before them.
+    pub(crate) fn count_in(
+        &mut self,
+        counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        skipped: usize,
+    ) {
+        let now = match &self.src {
+            Source::Literal(rows) if rows.len() > 0 => skipped + rows.len(),
+            _ => 0,
+        };
+        counter.store(now as u64, std::sync::atomic::Ordering::Relaxed);
+        self.found = Some((counter, skipped));
+    }
+
+    /// Count the `rows` just read. A scan knows how many its OFFSET really
+    /// left out, which may be all there were.
+    fn count_read(&mut self, rows: usize) {
+        let Some((counter, seen)) = &mut self.found else {
+            return;
+        };
+        let skipping = match &self.src {
+            Source::Literal(_) => return,
+            Source::Scan(scan) => scan.offset,
+            Source::Spill(_) => 0,
+        };
+        *seen += rows;
+        counter.store(
+            seen.saturating_sub(skipping) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     /// Raise the conditions of the rows read from here on in `diagnostics`.
@@ -276,11 +329,13 @@ impl RowStream {
         if let Some(cancel) = cancel {
             cancel.check()?;
         }
-        match &mut self.src {
-            Source::Literal(iter) => Ok(iter.by_ref().take(n).collect()),
-            Source::Scan(scan) => scan.next_batch(n, cancel).await,
-            Source::Spill(spill) => spill.next_batch(n),
-        }
+        let rows = match &mut self.src {
+            Source::Literal(iter) => iter.by_ref().take(n).collect(),
+            Source::Scan(scan) => scan.next_batch(n, cancel).await?,
+            Source::Spill(spill) => spill.next_batch(n)?,
+        };
+        self.count_read(rows.len());
+        Ok(rows)
     }
 }
 

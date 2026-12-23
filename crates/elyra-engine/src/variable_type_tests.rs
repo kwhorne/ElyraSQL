@@ -391,12 +391,11 @@ async fn a_routine_an_earlier_version_stored_runs() {
             params: vec![("a".into(), mode), ("b".into(), mode)],
             body: body.into(),
         };
-        let source = catalog::ProcSource {
-            name: "old".into(),
-            definition: format!("{parameters}\nBEGIN {body}; END"),
-            created: 0,
-            sql_mode: None,
-        };
+        let source = catalog::ProcSource::unrecorded(
+            "old".into(),
+            format!("{parameters}\nBEGIN {body}; END"),
+            0,
+        );
         s.commit_write(
             vec![
                 (catalog::proc_key("old"), bincode::serialize(&def).unwrap()),

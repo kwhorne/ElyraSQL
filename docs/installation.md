@@ -17,6 +17,25 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.42"
+
+    A 1.13.41 database opens in 1.13.42 without conversion, and no
+    configuration changes are needed. **Upgrade before running `ALTER TABLE
+    ... DROP PARTITION` or `TRUNCATE PARTITION`**: every version since 0.8.8
+    could delete every row of the table when a partition's bound was not a
+    plain whole number, such as a date or `TO_DAYS(...)`. `DELETE` and `UPDATE`
+    with `PARTITION (p0)` wrote to every partition. If you have run any of
+    them, check what is left. A table with such bounds has lost them: create it
+    again before you drop or select its partitions, which are refused until
+    then (1235).
+
+    Routines and triggers in the database run as before. Those you create from
+    now on follow MySQL: a routine takes `EXECUTE` and runs as its definer, and
+    a trigger runs as its definer. An application whose account is no
+    administrator gets 1370 for a routine that was created again, until you
+    grant it: `GRANT EXECUTE ON *.* TO app`. Look also for `UPDATE t SET a = a
+    + 1, b = a`, which gives `b` the new `a` now, as in MySQL.
+
 !!! note "Upgrading to 1.13.41"
 
     A 1.13.40 database opens in 1.13.41 without conversion, and no
@@ -1310,8 +1329,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.41   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.41
+docker pull ghcr.io/kwhorne/elyrasql:1.13.42   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.42
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

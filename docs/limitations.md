@@ -49,8 +49,8 @@ judge fit before deploying.
   triggers before it wrote. A table whose triggers run SQL is written one row
   at a time. Triggers fire on INSERT, UPDATE and DELETE, multi-table
   UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
-  and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` are refused
-  (1235).
+  and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` give their
+  order since 1.13.42.
 - **Materialized views**: `CREATE MATERIALIZED VIEW v AS <select>` stores the
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base
@@ -80,7 +80,11 @@ judge fit before deploying.
   `ON DUPLICATE KEY UPDATE` and a row alias (`SET a = 1 AS new`).
 - Comma-style multi-table `UPDATE t1, t2 SET ... WHERE ...` is supported — it is
   rewritten to `UPDATE t1 CROSS JOIN t2 SET ... WHERE ...` (the WHERE supplies
-  the join condition) before parsing.
+  the join condition) before parsing. The tables need no primary key (since
+  1.13.42).
+- Index hints are taken and change no plan, and so is `STRAIGHT_JOIN`: the
+  server chooses the join order. See [statement
+  forms](mysql-compatibility.md#statement-forms).
 - `GROUP BY ... WITH ROLLUP` is supported: it adds a subtotal row for each
   grouping prefix and a grand-total row (dropped group columns are NULL --
   everywhere in the projection, so `CONCAT(region, '!')` is NULL on the
@@ -317,17 +321,26 @@ judge fit before deploying.
 
 ## Partitioning
 
-- `CREATE TABLE ... PARTITION BY RANGE|LIST|HASH (<pk column>) (...)` records a
-  partitioning scheme over the primary key, exposed in
+- `CREATE TABLE ... PARTITION BY {RANGE | LIST} [COLUMNS] (...) (...)` and `HASH
+  (...)`, over a column or an expression (`TO_DAYS(d)`), records a
+  partitioning scheme, exposed in
   `information_schema.partitions` (one row per partition, in MySQL's columns)
   and written back by `SHOW CREATE TABLE`. Partitions are **managed primary-key ranges**
   (metadata over the clustered PK), not physically separate files:
-  `ALTER TABLE t DROP PARTITION p` / `TRUNCATE PARTITION p` cheaply delete a
+  `ALTER TABLE t DROP PARTITION p` / `TRUNCATE PARTITION {p | ALL}` delete a
   partition's rows (a range/`IN` delete, with index cleanup), and queries with a
   PK predicate prune automatically via clustered range scans. Boundaries are not
   enforced on INSERT, and this is single-node (partitioning does **not** shard
   writes across nodes — horizontal write scale-out would require distributed
   sharding, which is out of scope by design).
+- Partitions of a table partitioned by several columns cannot be dropped,
+  emptied or selected (1235). Nor can those of a table that a version before
+  1.13.42 created with a bound that is no plain number, a date for
+  example: that version did not keep the bound. Create the table again.
+- `KEY` partitioning is refused; `ADD`, `REORGANIZE`, `COALESCE` and `EXCHANGE
+  PARTITION` are not read (1064). Subpartitions are accepted and not kept.
+  With `HASH` over an expression, a row for which it is NULL is in `p0`; MySQL
+  may place it in another.
 
 ## Transactions & locking
 
@@ -339,6 +352,9 @@ judge fit before deploying.
   (default 5,000,000) aborts the commit (fail-safe against unbounded memory)
   rather than materializing without limit.
 - `SAVEPOINT` / `ROLLBACK TO SAVEPOINT` / `RELEASE SAVEPOINT` are supported.
+- `SET GLOBAL` values last until the server stops and hold on one node;
+  `SET PERSIST` is refused. See [system
+  variables](mysql-compatibility.md#differences-and-gaps).
 - `SELECT ... FOR UPDATE` / `FOR SHARE` provide **optimistic** row locking: a
   locked row that another transaction changes aborts your commit. Row locking is
   applied to single-table locking selects.
@@ -469,7 +485,8 @@ judge fit before deploying.
   the table, or on the columns read, as in MySQL. (DDL such as
   `CREATE`/`DROP`/`ALTER`/`CREATE INDEX` and administrative statements are gated
   at the `ADMIN` tier rather than by their individual `CREATE`/`DROP`/`ALTER`
-  privileges.)
+  privileges; stored procedures and functions have `EXECUTE`, `CREATE ROUTINE`
+  and `ALTER ROUTINE`.)
   **Roles** are supported: `CREATE ROLE` / `DROP ROLE`, `GRANT <role> TO <user>`
   / `REVOKE <role> FROM <user>`; a user inherits the global and per-table grants
   of every role granted to them, in every statement and for the
@@ -479,9 +496,9 @@ judge fit before deploying.
   `SET ROLE {DEFAULT | NONE | ALL | ALL EXCEPT ... | role, ...}` changes which
   of them count on the session, `SET DEFAULT ROLE {NONE | ALL | role, ...} TO
   user` sets what `SET ROLE DEFAULT` activates, and `CURRENT_ROLE()` lists the
-  active ones (`` `r1`@`%`,`r2`@`%` `` or `NONE`); in a procedure or trigger,
-  which run as `root@%`, it is `NONE`, and `SET ROLE` there lasts for the body
-  alone. Unlike MySQL, a role granted
+  active ones (`` `r1`@`%`,`r2`@`%` `` or `NONE`); in a routine or trigger
+  that runs as its definer it is `NONE`, and `SET ROLE` there lasts for the
+  body alone. Unlike MySQL, a role granted
   to an account while it is connected counts at once on a session that has not
   narrowed its roles with `SET ROLE` (MySQL activates it at the next login or
   `SET ROLE ALL`). `GRANT ... ON db.*` is accepted and maps to a
@@ -624,9 +641,10 @@ judge fit before deploying.
   drivers pipelining commands — e.g. PDO/mysqlnd with
   `PDO::ATTR_EMULATE_PREPARES => false` — is fixed). By default `PREPARE`
   reports no result columns; with `ELYRASQL_STMT_DESCRIBE` on it reports the
-  exact columns for single **and** joined/multi-table SELECTs, so `SELECT *`
-  over a join resolves its columns (not a `USING`/`NATURAL` join or a set
-  operation). Qualified wildcards (`SELECT a.*`) and projections over
+  exact columns for single **and** joined/multi-table SELECTs, set operations,
+  and (since 1.13.42) derived tables, CTEs, `TABLE`, `VALUES ROW()`
+  and `JSON_TABLE`, so `SELECT *` over a join resolves its columns (not a
+  `USING`/`NATURAL` join). Qualified wildcards (`SELECT a.*`) and projections over
   `information_schema` are supported at both prepare and execution time.
   Client-side (emulated) prepared statements remain the widest-compatibility
   default; PyMySQL and sqlx bind client-side and are unaffected.

@@ -85,8 +85,6 @@ A full Eloquent workload runs cleanly:
 
 ### Known caveats
 
-- `GROUP BY ... WITH ROLLUP` and comma-style multi-table `UPDATE t1, t2 SET ...`
-  are not parsed (use a `JOIN` for the latter). These are rare in Eloquent.
 - Keep `PDO::ATTR_EMULATE_PREPARES => true` for the widest coverage; native
   prepared statements handle common shapes but not yet every query.
 

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use elyra_core::{Error, Privilege, Result, Schema, Value};
+use elyra_core::{Error, Result, Schema, Value};
 use sqlparser::ast::Statement;
 
 use crate::catalog::{self, TrigEvent, TriggerDef};
@@ -15,6 +15,8 @@ use crate::{diag, exec, routine_check, Engine, Session, SpanTok};
 #[derive(Debug)]
 pub(crate) struct RowTrigger {
     sql_mode: String,
+    /// See [`TriggerDef::definer`].
+    definer: Option<String>,
     body: Body,
     /// See [`runs_sql`].
     runs_sql: bool,
@@ -102,7 +104,8 @@ impl RowTrigger {
     /// The trigger `t`, parsed once for as long as its text stays. A
     /// statement that writes row by row asks for each row.
     fn of(t: &TriggerDef) -> Result<Arc<RowTrigger>> {
-        type Parsed = std::collections::HashMap<(bool, u64, String, String), Arc<RowTrigger>>;
+        type Key = (bool, u64, String, String, Option<String>);
+        type Parsed = std::collections::HashMap<Key, Arc<RowTrigger>>;
         static PARSED: std::sync::OnceLock<std::sync::RwLock<Parsed>> = std::sync::OnceLock::new();
         let parsed = PARSED.get_or_init(Default::default);
         // Whether it runs SQL depends on the stored functions there are.
@@ -112,6 +115,7 @@ impl RowTrigger {
             functions,
             t.sql_mode().to_string(),
             t.body.clone(),
+            t.definer.clone(),
         );
         if let Some(trigger) = parsed.read().unwrap_or_else(|e| e.into_inner()).get(&key) {
             return Ok(trigger.clone());
@@ -165,6 +169,7 @@ impl RowTrigger {
         };
         Ok(RowTrigger {
             sql_mode: t.sql_mode().to_string(),
+            definer: t.definer.clone(),
             body,
             runs_sql,
         })
@@ -217,7 +222,7 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
         // Under the trigger's own sql_mode, the statement's back afterwards,
         // and as its definer.
         let _sql_mode = sess.switch_sql_mode(&t.sql_mode);
-        let _definer = sess.as_definer();
+        let program = crate::runas::trigger(sess, t.definer.as_deref()).await?;
         match &t.body {
             Body::Assign(assignments) => {
                 for (column, expr) in assignments {
@@ -234,8 +239,8 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
                 let runner = Runner {
                     engine: sess.engine(),
                     sess,
-                    privilege: Privilege::Admin,
-                    user: "",
+                    privilege: program.privilege,
+                    user: &program.user,
                 };
                 sess.enter_call()?;
                 let around = Around::new(sess);
@@ -300,8 +305,8 @@ impl<F: std::future::Future + Unpin> std::future::Future for WithStack<F> {
 /// An AFTER trigger waiting to run for one row.
 #[derive(Debug)]
 pub(crate) enum Queued {
-    /// SQL text, the row's values in it, and the trigger's sql_mode.
-    Sql(String, String),
+    /// SQL text, the row's values in it, and the trigger it is of.
+    Sql(String, Arc<RowTrigger>),
     Program {
         trigger: Arc<RowTrigger>,
         schema: Arc<Schema>,
@@ -321,10 +326,9 @@ pub(crate) fn queue_after(
 ) -> Result<()> {
     for t in triggers.iter() {
         sess.queue_trigger(match &t.body {
-            Body::Sql(text) => Queued::Sql(
-                exec::substitute_newold(text, schema, new, old)?,
-                t.sql_mode.clone(),
-            ),
+            Body::Sql(text) => {
+                Queued::Sql(exec::substitute_newold(text, schema, new, old)?, t.clone())
+            }
             _ => Queued::Program {
                 trigger: t.clone(),
                 schema: schema.clone(),
@@ -337,17 +341,23 @@ pub(crate) fn queue_after(
 }
 
 impl Queued {
-    pub(crate) fn sql_mode(&self) -> &str {
+    fn trigger(&self) -> &Arc<RowTrigger> {
         match self {
-            Queued::Sql(_, sql_mode) => sql_mode,
-            Queued::Program { trigger, .. } => &trigger.sql_mode,
+            Queued::Sql(_, trigger) | Queued::Program { trigger, .. } => trigger,
         }
+    }
+
+    pub(crate) fn sql_mode(&self) -> &str {
+        &self.trigger().sql_mode
     }
 
     /// Run it, with its definer's rights.
     pub(crate) async fn run(self, engine: &Engine, sess: &Session) -> Result<()> {
+        let trigger = self.trigger().clone();
+        let program = crate::runas::trigger(sess, trigger.definer.as_deref()).await?;
+        let (privilege, user) = (program.privilege, &*program.user);
         match self {
-            Queued::Sql(sql, _) => Box::pin(engine.execute_as(&sql, Privilege::Admin, "", sess))
+            Queued::Sql(sql, _) => Box::pin(engine.execute_as(&sql, privilege, user, sess))
                 .await
                 .map(|_| ()),
             Queued::Program {
@@ -362,8 +372,8 @@ impl Queued {
                 let runner = Runner {
                     engine: Some(engine),
                     sess,
-                    privilege: Privilege::Admin,
-                    user: "",
+                    privilege,
+                    user,
                 };
                 let mut frame = Frame {
                     row: Some(TriggerRow {
@@ -427,11 +437,6 @@ fn check_body(sql: &str, t: &TriggerDef) -> Result<Vec<(&'static str, String)>> 
     let failed = |fail: proc::Fail| fail.into_error(sql);
     let mut tokens = proc::Tokens::new(sql);
     let start = proc::trigger_header(&mut tokens).map_err(failed)?.body;
-    if tokens.is_word("follows") || tokens.is_word("precedes") {
-        return Err(Error::Unsupported(
-            "FOLLOWS and PRECEDES in CREATE TRIGGER".into(),
-        ));
-    }
     let body = proc::parse_body(sql, start, &[]).map_err(failed)?;
     let mut columns = Vec::new();
     while tokens.kind(0).is_some() {

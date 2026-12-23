@@ -81,6 +81,10 @@ struct Savepoint {
     ranges_len: usize,
 }
 
+fn no_savepoint(name: &str) -> Error {
+    Error::Raised(1305, format!("SAVEPOINT {name} does not exist"))
+}
+
 /// Opaque marker used to make an engine-internal operation atomic inside an
 /// existing transaction without entering the user-visible savepoint namespace.
 pub(crate) struct TransactionCheckpoint {
@@ -168,6 +172,24 @@ fn undo_entry_size(entry: &UndoEntry) -> usize {
 /// Guard from [`Session::internal_statements`].
 pub(crate) struct InternalStatements<'a>(&'a Session);
 
+/// Whether `SET time_zone` takes `zone`: a numeric offset, or UTC by a name.
+pub(crate) fn check_time_zone(zone: &str) -> Result<()> {
+    let zone = zone.trim();
+    let utc = ["SYSTEM", "UTC", "GMT", "Z"];
+    if utc.iter().any(|name| name.eq_ignore_ascii_case(zone))
+        || parse_utc_offset_minutes(zone).is_some()
+    {
+        return Ok(());
+    }
+    Err(Error::Raised(
+        1298,
+        format!(
+            "Unknown or incorrect time zone: '{zone}' (it takes a numeric offset like +02:00, \
+             or SYSTEM/UTC)"
+        ),
+    ))
+}
+
 /// A session's temporary tables go when it does, as in MySQL. The drop runs
 /// on a session of its own, after this one's transaction is gone: a table
 /// created in it and never committed has nothing to drop. Without a runtime
@@ -177,18 +199,30 @@ pub(crate) struct InternalStatements<'a>(&'a Session);
 /// sessions; a new session takes its own from them.
 #[derive(Debug, Default)]
 pub struct GlobalVars {
-    max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
+    /// The values set, by name. The others have their defaults.
+    values: std::sync::RwLock<Arc<Kept>>,
 }
 
+/// Values of system variables, by name.
+type Kept = std::collections::HashMap<&'static str, Value>;
+
 impl GlobalVars {
-    pub fn max_sp_recursion_depth(&self) -> usize {
-        self.max_sp_recursion_depth
-            .load(std::sync::atomic::Ordering::Relaxed)
+    fn values(&self) -> Arc<Kept> {
+        self.values
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
-    pub fn set_max_sp_recursion_depth(&self, depth: usize) {
-        self.max_sp_recursion_depth
-            .store(depth, std::sync::atomic::Ordering::Relaxed);
+    /// The value of `name`, a variable `SET` takes.
+    pub(crate) fn get(&self, name: &str) -> Option<Value> {
+        let set = self.values().get(name).cloned();
+        set.or_else(|| crate::setvar::default_value(name))
+    }
+
+    pub(crate) fn set(&self, setting: &crate::setvar::Setting) {
+        let mut values = self.values.write().unwrap_or_else(|e| e.into_inner());
+        Arc::make_mut(&mut values).insert(setting.name, setting.value.clone());
     }
 }
 
@@ -229,9 +263,48 @@ pub struct DefinerGuard<'a>(&'a Session);
 
 impl Drop for DefinerGuard<'_> {
     fn drop(&mut self) {
+        let mut programs = self.0.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs.pop();
         self.0
             .definer_depth
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .store(programs.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What the body of a stored program runs as, while it runs, when that is
+/// not the session's account (see `crate::runas`).
+#[derive(Debug)]
+pub(crate) struct Program {
+    /// What `CURRENT_USER()` answers, `user@host`.
+    pub(crate) account: std::sync::Arc<str>,
+    /// The stored account its statements run as, by id: its roles are its
+    /// own here, not those the session has active. `None` for one that has
+    /// none -- the server's administrator, or whoever called it.
+    pub(crate) id: Option<std::sync::Arc<str>>,
+    /// The most its statements may do, whatever the account holds.
+    pub(crate) cap: elyra_core::Privilege,
+    /// Its statements run with its caller's rights, whatever `CURRENT_USER()`
+    /// answers: a routine from before definers were recorded.
+    pub(crate) callers: bool,
+    /// It is the server's own upkeep (a materialized view's refresh), which
+    /// lends its rights to no function (see `crate::storedfn`).
+    pub(crate) upkeep: bool,
+    /// What `SET ROLE` in it made active of `id`'s roles.
+    roles: RoleSelection,
+    role_memo: Option<RoleMemo>,
+}
+
+impl Program {
+    pub(crate) fn new(account: &str) -> Self {
+        Program {
+            account: account.into(),
+            id: None,
+            cap: elyra_core::Privilege::Admin,
+            callers: false,
+            upkeep: false,
+            roles: RoleSelection::All,
+            role_memo: None,
+        }
     }
 }
 
@@ -271,6 +344,7 @@ impl Drop for UsedTables<'_> {
 }
 
 /// What `CURRENT_ROLE()` answers, and for whom and when it was read.
+#[derive(Debug)]
 struct RoleMemo {
     generation: u64,
     user: String,
@@ -446,6 +520,9 @@ pub struct State {
     max_sp_recursion_depth: std::sync::atomic::AtomicUsize,
     /// The server's global system variables, which `SET GLOBAL` changes.
     globals: Arc<GlobalVars>,
+    /// The values of variables that decide nothing here, which are shown: the
+    /// global ones of when the session began, and those it set.
+    kept_vars: std::sync::Mutex<Arc<Kept>>,
     /// The server's accounts that are stored nowhere, for whom a view's
     /// definer names.
     startup_accounts: crate::SharedStartupAccounts,
@@ -482,6 +559,8 @@ pub struct State {
     last_insert_id: std::sync::atomic::AtomicI64,
     /// `ROW_COUNT()` -- rows changed by the last DML (-1 after a SELECT/DDL).
     row_count: std::sync::atomic::AtomicI64,
+    /// `FOUND_ROWS()`; the last result's stream counts in it as it is read.
+    found_rows: Arc<std::sync::atomic::AtomicU64>,
     /// The client connected with `CLIENT_FOUND_ROWS`: an UPDATE, and an
     /// `ON DUPLICATE KEY UPDATE` that hits a row, count the rows they matched
     /// instead of the rows they changed (see [`Session::client_found_rows`]).
@@ -509,9 +588,12 @@ pub struct State {
     /// What `CURRENT_ROLE()` answers on this session, resolved before a
     /// statement runs (see [`Session::current_role`]).
     role_memo: Mutex<Option<RoleMemo>>,
-    /// How many procedure or trigger bodies are running: inside one,
-    /// `CURRENT_USER()` is the definer's account, as in MySQL.
+    /// The stored programs running as another account than the session's,
+    /// outermost first, and how many there are: every statement asks.
+    programs: Mutex<Vec<Program>>,
     definer_depth: std::sync::atomic::AtomicUsize,
+    /// Whom definers name, and what they may run (see `crate::runas`).
+    pub(crate) run_as_memo: Mutex<crate::runas::Memo>,
     /// The definer clauses taken out of the statement being run, for the
     /// `CREATE VIEW` in it (see `crate::definer`).
     view_clauses: Mutex<Option<crate::definer::Clauses>>,
@@ -671,6 +753,7 @@ impl Session {
             procedures: Mutex::new(Vec::new()),
             max_sp_recursion_depth: std::sync::atomic::AtomicUsize::new(0),
             globals: Arc::new(GlobalVars::default()),
+            kept_vars: Default::default(),
             startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             partial_results: Mutex::default(),
@@ -682,6 +765,7 @@ impl Session {
             kept_global_locks: Mutex::new(Vec::new()),
             last_insert_id: std::sync::atomic::AtomicI64::new(0),
             row_count: std::sync::atomic::AtomicI64::new(-1),
+            found_rows: Arc::default(),
             client_found_rows: std::sync::atomic::AtomicBool::new(false),
             cancel,
             identity: Mutex::new(crate::sessfn::Identity::default()),
@@ -690,7 +774,9 @@ impl Session {
             login_privilege: Mutex::new(elyra_core::Privilege::Read),
             role_selection: Mutex::new(None),
             role_memo: Mutex::new(None),
+            programs: Mutex::default(),
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
+            run_as_memo: Mutex::default(),
             view_clauses: Mutex::new(None),
             local_relations: Mutex::new(std::collections::HashMap::new()),
             temp_tables: Mutex::new(std::collections::HashMap::new()),
@@ -1011,8 +1097,8 @@ impl Session {
         // kept; MySQL canonicalises to its own internal order, which is a
         // cosmetic difference this does not try to close.
         //
-        // `TRADITIONAL` is MySQL's name for a set of modes, which it lists
-        // when read (`SELECT @@sql_mode`), and which it sets.
+        // `TRADITIONAL` and `ANSI` are MySQL's names for sets of modes, which it
+        // lists when read (`SELECT @@sql_mode`), and which it sets.
         let mut seen: Vec<String> = Vec::new();
         let mut kept: Vec<&str> = Vec::new();
         for item in sql_mode.split(',') {
@@ -1029,6 +1115,15 @@ impl Session {
                     "ERROR_FOR_DIVISION_BY_ZERO",
                     "TRADITIONAL",
                     "NO_ENGINE_SUBSTITUTION",
+                ]
+            } else if item.eq_ignore_ascii_case("ANSI") {
+                &[
+                    "REAL_AS_FLOAT",
+                    "PIPES_AS_CONCAT",
+                    "ANSI_QUOTES",
+                    "IGNORE_SPACE",
+                    "ONLY_FULL_GROUP_BY",
+                    "ANSI",
                 ]
             } else {
                 std::slice::from_ref(&item)
@@ -1142,15 +1237,7 @@ impl Session {
     /// resolve, including the DST rules a fixed offset cannot express.
     pub fn set_time_zone(&self, zone: &str) -> Result<()> {
         let trimmed = zone.trim();
-        let upper = trimmed.to_ascii_uppercase();
-        let recognised = matches!(upper.as_str(), "SYSTEM" | "UTC" | "GMT" | "Z")
-            || parse_utc_offset_minutes(trimmed).is_some();
-        if !recognised {
-            return Err(Error::Unsupported(format!(
-                "time_zone = {trimmed:?}: not a recognised time zone; \
-                 use a numeric offset like +02:00, or SYSTEM/UTC"
-            )));
-        }
+        check_time_zone(trimmed)?;
         // Keep the client's spelling: a driver that sets '+00:00' expects to
         // read '+00:00' back, not a canonicalised synonym.
         *self.time_zone.lock().unwrap() = trimmed.to_string();
@@ -1255,12 +1342,53 @@ impl Session {
     /// This session, of a server whose global variables are `globals`: a
     /// session's own start from them, as in MySQL.
     pub(crate) fn with_globals(mut self, globals: Arc<GlobalVars>) -> Self {
-        self.set_max_sp_recursion_depth(globals.max_sp_recursion_depth());
-        self.state_mut().globals = globals;
+        let values = globals.values();
+        for (name, value) in values.iter() {
+            let setting = crate::setvar::Setting::kept(name, value);
+            if setting.name == "autocommit" {
+                self.autocommit
+                    .store(setting.number() == 1, std::sync::atomic::Ordering::Relaxed);
+            } else if setting.sets() {
+                // It was checked when it was set.
+                let _ = self.take_setting(&setting);
+            }
+        }
+        let state = self.state_mut();
+        state.kept_vars = std::sync::Mutex::new(values);
+        state.globals = globals;
         self
     }
 
-    /// The server's global system variables.
+    /// Set a variable of this session that decides something, but for
+    /// `autocommit`, which may have a transaction to commit.
+    pub(crate) fn take_setting(&self, setting: &crate::setvar::Setting) -> Result<()> {
+        let on = || setting.number() == 1;
+        match setting.name {
+            "sql_mode" => self.set_sql_mode(setting.text()),
+            "foreign_key_checks" => self.set_foreign_key_checks(on()),
+            "group_concat_max_len" => self.set_group_concat_max_len(setting.number()),
+            "max_sp_recursion_depth" => self.set_max_sp_recursion_depth(setting.number()),
+            "cte_max_recursion_depth" => self.set_cte_max_recursion_depth(setting.number()),
+            "transaction_isolation" => self.set_transaction_isolation(&setting.text())?,
+            "transaction_read_only" => self.set_session_read_only(on()),
+            "time_zone" => self.set_time_zone(&setting.text())?,
+            "max_error_count" => self.diagnostics.set_max_error_count(setting.number()),
+            "sql_notes" => self.diagnostics.set_sql_notes(on()),
+            name => {
+                return Err(Error::Unsupported(format!(
+                    "session variable is not supported: {name}"
+                )))
+            }
+        }
+        Ok(())
+    }
+
+    /// Keep the value of a variable that decides nothing, to show it.
+    pub(crate) fn keep_setting(&self, setting: &crate::setvar::Setting) {
+        let mut kept = self.kept_vars.lock().unwrap();
+        Arc::make_mut(&mut kept).insert(setting.name, setting.value.clone());
+    }
+
     /// This session, of the engine whose startup accounts these are.
     pub(crate) fn with_startup_accounts(mut self, accounts: crate::SharedStartupAccounts) -> Self {
         self.state_mut().startup_accounts = accounts;
@@ -1272,10 +1400,6 @@ impl Session {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
-    }
-
-    pub(crate) fn globals(&self) -> &GlobalVars {
-        &self.globals
     }
 
     pub fn cte_max_recursion_depth(&self) -> usize {
@@ -1328,6 +1452,22 @@ impl Session {
     pub fn set_row_count(&self, n: i64) {
         self.row_count
             .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Value returned by `FOUND_ROWS()`.
+    pub fn found_rows(&self) -> u64 {
+        self.found_rows.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn set_found_rows(&self, n: u64) {
+        self.found_rows
+            .store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Let `FOUND_ROWS()` count the rows of `stream`, whose query left out the
+    /// first `skipped`.
+    pub(crate) fn count_found_rows(&self, stream: &mut crate::RowStream, skipped: usize) {
+        stream.count_in(self.found_rows.clone(), skipped);
     }
 
     /// Whether the client asked for found rows (`CLIENT_FOUND_ROWS`) when it
@@ -1530,8 +1670,16 @@ impl Session {
         *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Record `SET ROLE` for `user`.
+    /// Record `SET ROLE` for `user`: in a stored program that runs as that
+    /// account, for the program alone.
     pub fn set_role_selection(&self, user: &str, selection: RoleSelection) {
+        if self.in_program(|program| program.id.as_deref() == Some(user)) == Some(true) {
+            self.in_program(|program| {
+                program.roles = selection;
+                program.role_memo = None;
+            });
+            return;
+        }
         *self
             .role_selection
             .lock()
@@ -1543,6 +1691,11 @@ impl Session {
     /// `generation` (which a grant, a revoke or a role change anywhere moves
     /// on), and so still holds.
     pub(crate) fn role_memo_holds(&self, user: &str, generation: u64) -> bool {
+        let holds = |memo: &RoleMemo| memo.generation == generation && memo.user == user;
+        if let Some(held) = self.in_program(|program| program.role_memo.as_ref().is_some_and(holds))
+        {
+            return held;
+        }
         self.role_memo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1552,21 +1705,29 @@ impl Session {
 
     /// Keep what `CURRENT_ROLE()` answers for `user`, read at `generation`.
     pub(crate) fn set_role_memo(&self, user: &str, generation: u64, roles: String) {
-        *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some(RoleMemo {
+        let memo = RoleMemo {
             generation,
             user: user.to_string(),
             roles: roles.into(),
-        });
+        };
+        let mut programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        match programs.last_mut() {
+            Some(program) => program.role_memo = Some(memo),
+            None => {
+                *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some(memo);
+            }
+        }
     }
 
     /// What `CURRENT_ROLE()` answers here: the roles active on the session,
     /// as resolved before the statement (`Engine::resolve_current_role`), or
-    /// -- in a procedure or trigger, which run as their definer, `root@%` --
-    /// the definer's, which are none. MySQL answers the definer's default
-    /// roles there too.
+    /// -- in a stored program that runs as its definer -- the definer's.
     pub fn current_role(&self) -> std::sync::Arc<str> {
-        if self.definer().is_some() {
-            return "NONE".into();
+        if let Some(roles) = self.in_program(|program| {
+            let memo = program.role_memo.as_ref();
+            memo.map_or_else(|| "NONE".into(), |memo| memo.roles.clone())
+        }) {
+            return roles;
         }
         self.role_memo
             .lock()
@@ -1578,6 +1739,21 @@ impl Session {
     /// Which of `user`'s granted roles count on this session: what `SET ROLE`
     /// chose for that account, or all of them.
     pub fn role_selection(&self, user: &str) -> RoleSelection {
+        // Whichever program running is that account's, the innermost first.
+        if self
+            .definer_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            let programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(program) = programs
+                .iter()
+                .rev()
+                .find(|p| p.id.as_deref() == Some(user))
+            {
+                return program.roles.clone();
+            }
+        }
         match &*self
             .role_selection
             .lock()
@@ -1627,14 +1803,83 @@ impl Session {
             .clone()
     }
 
-    /// The account `CURRENT_USER()` answers with inside a procedure or trigger
-    /// body, or `None` outside one.
-    pub fn definer(&self) -> Option<&'static str> {
-        (self
+    /// The account `CURRENT_USER()` answers with inside a stored program that
+    /// runs as its definer, or `None` outside one.
+    pub fn definer(&self) -> Option<std::sync::Arc<str>> {
+        self.in_program(|program| program.account.clone())
+    }
+
+    /// What `of` says of the innermost stored program that runs as its
+    /// definer; `None` outside one.
+    fn in_program<T>(&self, of: impl FnOnce(&mut Program) -> T) -> Option<T> {
+        if self
             .definer_depth
             .load(std::sync::atomic::Ordering::Relaxed)
-            > 0)
-        .then_some(crate::sessfn::DEFINER)
+            == 0
+        {
+            return None;
+        }
+        let mut programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs.last_mut().map(of)
+    }
+
+    /// The account statements run as here has roles of its own: always,
+    /// but in a program that runs as the server's administrator.
+    pub(crate) fn has_roles(&self) -> bool {
+        self.in_program(|program| program.id.is_some())
+            .unwrap_or(true)
+    }
+
+    /// The most a statement may do here, whatever its account holds.
+    pub(crate) fn privilege_cap(&self) -> elyra_core::Privilege {
+        self.in_program(|program| program.cap)
+            .unwrap_or(elyra_core::Privilege::Admin)
+    }
+
+    /// Whether what runs is the server's own upkeep ([`Program::upkeep`]).
+    pub(crate) fn in_upkeep(&self) -> bool {
+        self.in_program(|program| program.upkeep).unwrap_or(false)
+    }
+
+    /// The account the statement running runs as, by id: `None` for the
+    /// server's own administrator, and an embedded session without one.
+    pub(crate) fn acting_account(&self) -> Option<String> {
+        if self
+            .definer_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            let programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+            // One that runs with its caller's rights is that caller.
+            for program in programs.iter().rev() {
+                if let Some(id) = &program.id {
+                    return Some(id.to_string());
+                }
+                if !program.callers {
+                    return None;
+                }
+            }
+        }
+        let memo = self.role_memo.lock().unwrap_or_else(|e| e.into_inner());
+        memo.as_ref().map(|memo| memo.user.clone())
+    }
+
+    /// A statement of no account is about to run: what was resolved for the
+    /// one before it is not its.
+    pub(crate) fn forget_role_memo(&self) {
+        if self
+            .definer_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// `CURRENT_USER()`, the account that creates what is created now.
+    pub(crate) fn current_account(&self) -> String {
+        self.definer()
+            .map_or_else(|| self.identity().account(), |account| account.to_string())
     }
 
     /// Hold the definer clauses of the statement about to run; `None` clears
@@ -1651,10 +1896,12 @@ impl Session {
             .take()
     }
 
-    /// Run inside a procedure or trigger body until the guard is dropped.
-    pub fn as_definer(&self) -> DefinerGuard<'_> {
+    /// Run as `program` until the guard is dropped.
+    pub(crate) fn enter_program(&self, program: Program) -> DefinerGuard<'_> {
+        let mut programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs.push(program);
         self.definer_depth
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .store(programs.len(), std::sync::atomic::Ordering::Relaxed);
         DefinerGuard(self)
     }
 
@@ -1876,14 +2123,11 @@ impl Session {
             _ => (None, scoped.as_str()),
         };
         if scope == Some("global") {
-            return match name {
-                "group_concat_max_len" => Value::Int(1024),
-                "cte_max_recursion_depth" => Value::Int(1000),
-                "max_sp_recursion_depth" => {
-                    Value::Int(self.globals.max_sp_recursion_depth() as i64)
-                }
-                _ => crate::predicate::system_var(name),
-            };
+            let name = crate::setvar::canonical(name);
+            return self
+                .globals
+                .get(name)
+                .unwrap_or_else(|| crate::predicate::system_var(name));
         }
         match name {
             "autocommit" => Value::Int(i64::from(self.autocommit())),
@@ -1914,7 +2158,10 @@ impl Session {
                 Value::Int(i64::try_from(self.diagnostics.max_error_count()).unwrap_or(i64::MAX))
             }
             "sql_notes" => Value::Int(i64::from(self.diagnostics.sql_notes())),
-            _ => crate::predicate::system_var(raw),
+            _ => {
+                let kept = self.kept_vars.lock().unwrap().get(name).cloned();
+                kept.unwrap_or_else(|| crate::predicate::system_var(raw))
+            }
         }
     }
 
@@ -2125,12 +2372,15 @@ impl Session {
     }
 
     /// Establish (or redefine) a savepoint within the current transaction.
+    /// Without one it does nothing, as in MySQL: each statement commits.
     pub fn savepoint(&self, name: &str) -> Result<()> {
+        self.begin_implicit_transaction()?;
         let mut g = self.txn.lock().unwrap();
-        let tx = g
-            .as_mut()
-            .ok_or_else(|| Error::Query("SAVEPOINT outside a transaction".into()))?;
-        tx.savepoints.retain(|s| s.name != name);
+        let Some(tx) = g.as_mut() else {
+            return Ok(());
+        };
+        tx.savepoints
+            .retain(|s| !crate::predicate::identifier_eq(&s.name, name));
         tx.savepoints.push(Savepoint {
             name: name.to_string(),
             undo_mark: tx.undo.len(),
@@ -2143,14 +2393,12 @@ impl Session {
     /// remains); savepoints established after it are discarded.
     pub fn rollback_to(&self, name: &str) -> Result<()> {
         let mut g = self.txn.lock().unwrap();
-        let tx = g
-            .as_mut()
-            .ok_or_else(|| Error::Query("ROLLBACK TO SAVEPOINT outside a transaction".into()))?;
+        let tx = g.as_mut().ok_or_else(|| no_savepoint(name))?;
         let pos = tx
             .savepoints
             .iter()
-            .position(|s| s.name == name)
-            .ok_or_else(|| Error::Query(format!("no such savepoint: {name}")))?;
+            .position(|s| crate::predicate::identifier_eq(&s.name, name))
+            .ok_or_else(|| no_savepoint(name))?;
         let mark = tx.savepoints[pos].undo_mark;
         let ranges_len = tx.savepoints[pos].ranges_len;
         rollback_tx_to(tx, mark, ranges_len);
@@ -2162,14 +2410,12 @@ impl Session {
     /// rolling back.
     pub fn release_savepoint(&self, name: &str) -> Result<()> {
         let mut g = self.txn.lock().unwrap();
-        let tx = g
-            .as_mut()
-            .ok_or_else(|| Error::Query("RELEASE SAVEPOINT outside a transaction".into()))?;
+        let tx = g.as_mut().ok_or_else(|| no_savepoint(name))?;
         let pos = tx
             .savepoints
             .iter()
-            .position(|s| s.name == name)
-            .ok_or_else(|| Error::Query(format!("no such savepoint: {name}")))?;
+            .position(|s| crate::predicate::identifier_eq(&s.name, name))
+            .ok_or_else(|| no_savepoint(name))?;
         tx.savepoints.truncate(pos);
         // With no savepoints left, the undo log is no longer needed.
         if tx.savepoints.is_empty() && tx.checkpoints == 0 {

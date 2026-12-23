@@ -43,6 +43,24 @@ const XOR_MARK: &str = "__elyra_xor__";
 /// Parse `sql` with `DIV` and `MOD` at their MySQL precedence. Use this, not
 /// `Parser::parse_sql`, for any SQL that may contain them.
 pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statement>, ParserError> {
+    let refused = |e: elyra_core::Error| {
+        ParserError::ParserError(match e {
+            elyra_core::Error::Parse(message) => message,
+            e => e.to_string(),
+        })
+    };
+    let forms = crate::stmtform::rewrite(sql).map_err(refused)?;
+    let mut statements = parse_rewritten(dialect, forms.sql.as_deref().unwrap_or(sql))?;
+    crate::stmtform::finish(&mut statements, &forms).map_err(refused)?;
+    Ok(statements)
+}
+
+/// [`parse_sql`] for a text `stmtform::rewrite` has been over, whose caller
+/// has what `stmtform::finish` finds to look after.
+pub(crate) fn parse_rewritten(
+    dialect: &dyn Dialect,
+    sql: &str,
+) -> Result<Vec<Statement>, ParserError> {
     let rewritten = rewrite(sql);
     let mut statements = Parser::parse_sql(dialect, rewritten.as_deref().unwrap_or(sql))?;
     if rewritten.is_some() {

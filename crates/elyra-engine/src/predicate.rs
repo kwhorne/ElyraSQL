@@ -1655,7 +1655,7 @@ pub fn system_var(raw: &str) -> Value {
         // session. Not settable.
         "activate_all_roles_on_login" => Value::Int(1),
         "information_schema_stats_expiry" => Value::Int(0),
-        _ => Value::Null,
+        name => crate::setvar::default_value(name).unwrap_or(Value::Null),
     }
 }
 

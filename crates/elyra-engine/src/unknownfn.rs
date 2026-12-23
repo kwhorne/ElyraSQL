@@ -5,9 +5,6 @@
 use elyra_core::Error;
 use sqlparser::ast::ObjectName;
 
-/// The database an unqualified name is in: ElyraSQL has the one.
-pub(crate) const DATABASE: &str = "elyra";
-
 /// The functions MySQL 8.4.3 has that ElyraSQL lacks, sorted. Read from the
 /// server: the names a call of which is not 1305. Those of the server's own
 /// `INFORMATION_SCHEMA` views are left out, as a client cannot call them.
@@ -183,14 +180,15 @@ pub(crate) fn error(name: &ObjectName) -> Error {
         }
     }
     // A name with its database in one: see `storedfn::name_calls`.
-    if name.0.len() == 1 && function.value.contains('.') {
-        return Error::RoutineMissing("FUNCTION", function.value.clone());
+    let written = crate::storedfn::shown_name(&function.value);
+    if name.0.len() == 1 && written.contains('.') {
+        return Error::RoutineMissing("FUNCTION", written.to_string());
     }
     let database = match name.0.as_slice() {
-        [.., database, _] => database.value.as_str(),
-        _ => DATABASE,
+        [.., database, _] => database.value.clone(),
+        _ => crate::storedfn::database(),
     };
-    Error::RoutineMissing("FUNCTION", format!("{database}.{}", function.value))
+    Error::RoutineMissing("FUNCTION", format!("{database}.{written}"))
 }
 
 #[cfg(test)]

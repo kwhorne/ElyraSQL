@@ -473,14 +473,21 @@ pub(crate) async fn quoted_id(sess: &Session, id: &str) -> Result<String> {
 
 /// The client's host for MySQL's privilege errors (1142, 1143): `USER()`'s
 /// host when `user` is the account the session logged in as, `localhost`
-/// otherwise (a session that runs as an account without a login).
+/// otherwise (a session that runs as an account without a login). In a
+/// stored program that runs as another account, that one's own.
 pub(crate) fn client_host(sess: &Session, user: &str) -> String {
     let identity = sess.identity();
     if identity.user == user && !identity.host.is_empty() {
-        identity.host
-    } else {
-        "localhost".into()
+        return identity.host;
     }
+    if let Some(definer) = sess.definer() {
+        if let Some((name, host)) = definer.rsplit_once('@') {
+            if name == id_name(user) {
+                return host.to_string();
+            }
+        }
+    }
+    "localhost".into()
 }
 
 /// MySQL's 1142 for the account `user` (an id): `privileges` refused on
@@ -824,6 +831,7 @@ pub(crate) async fn account_keys(sess: &Session, name: &str) -> Result<Vec<Vec<u
     ];
     for prefix in [
         table_grant_prefix(name),
+        elyra_core::users::routine_grant_prefix(name),
         format!("sys::colgrant::{name}::").into_bytes(),
         role_member_prefix(name),
         default_role_prefix(name),
@@ -949,7 +957,7 @@ async fn own_global_privset(sess: &Session, name: &str) -> Result<u32> {
         return Ok(0);
     }
     match crate::schemacache::get(sess, elyra_core::users::ugrant_key(name)).await? {
-        Some(b) => Ok(elyra_core::users::decode_privset(&b)),
+        Some(b) => Ok(elyra_core::users::decode_global_privset(&b)),
         None => Ok(stored_privilege(sess, name)
             .await?
             .map_or(0, elyra_core::users::privset_from_tier)),
@@ -1001,6 +1009,16 @@ pub async fn effective_table_privset(sess: &Session, user: &str, table: &str) ->
     Ok(bits)
 }
 
+/// Held by each statement that reads accounts or grants and writes what it
+/// made of them. One at a time: a GRANT that read an account before a RENAME
+/// USER or DROP USER of it and wrote after would put it back, and a RENAME
+/// USER would carry over a grant revoked meanwhile. The grants on a routine
+/// change with it too, when it is created and dropped.
+pub(crate) fn changes() -> &'static tokio::sync::Mutex<()> {
+    static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &CHANGES
+}
+
 /// Run one account statement for `caller` (empty: the server itself),
 /// holding `privilege`.
 ///
@@ -1026,16 +1044,26 @@ pub async fn execute(
         return Box::pin(show_grants(&toks, sess, caller, privilege, reads_all)).await;
     }
 
+    // On a routine: an account with GRANT OPTION on it may grant what it has
+    // of it, as in MySQL.
+    let granting = toks.first().is_some_and(|t| t.is_word("grant"));
+    if granting || toks.first().is_some_and(|t| t.is_word("revoke")) {
+        if let Some(object) = crate::routinegrant::object(&toks) {
+            let _change = changes().lock().await;
+            let all = privilege >= Privilege::Admin;
+            Box::pin(crate::routinegrant::grant_revoke(
+                &toks, sess, object, granting, caller, all,
+            ))
+            .await?;
+            return Ok(QueryResult::Affected(0));
+        }
+    }
+
     if privilege < Privilege::Admin {
         return Err(Box::pin(account_statement_denied(sql, &toks, sess, caller)).await?);
     }
 
-    // Each statement below reads accounts and writes what it made of them. One
-    // at a time: a GRANT that read an account before a RENAME USER or DROP
-    // USER of it and wrote after would put it back, and a RENAME USER would
-    // carry over a grant revoked meanwhile.
-    static CHANGES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    let _change = CHANGES.lock().await;
+    let _change = changes().lock().await;
 
     // RENAME USER old TO new [, old TO new ...]
     if toks.first().is_some_and(|t| t.is_word("rename")) {
@@ -1151,6 +1179,7 @@ pub async fn execute(
         let mut puts = Vec::new();
         let mut deletes = Vec::new();
         let mut queued: Vec<String> = Vec::new();
+        let mut created = Vec::new();
         let mut skipped = Vec::new();
         // Every account named, each with its own password. Only the first
         // used to be read: `CREATE USER a ..., b ...` answered OK without
@@ -1184,6 +1213,7 @@ pub async fn execute(
                 }
                 skipped.push((name, host));
             } else {
+                let called = name;
                 let name = id;
                 let rec = UserRecord {
                     digest: credential.digest()?,
@@ -1207,6 +1237,7 @@ pub async fn execute(
                 deletes.extend(stale_account_keys(sess, &name, &account_puts).await?);
                 puts.extend(account_puts);
                 queued.push(name);
+                created.push((called, host));
             }
             if matches!(toks.get(i), Some(Tok::Sym(','))) {
                 i += 1;
@@ -1221,6 +1252,7 @@ pub async fn execute(
             }
         }
         sess.commit_write(puts, deletes).await?;
+        crate::runas::warn_definers(sess, created).await?;
         skipped_notes(3163, "already exists", &skipped);
         return Ok(QueryResult::Affected(0));
     }
@@ -1272,6 +1304,7 @@ async fn drop_accounts(toks: &[Tok], sess: &Session, op: &'static str) -> Result
     }
     let mut deletes = Vec::new();
     let mut dropped: Vec<String> = Vec::new();
+    let mut gone = Vec::new();
     let mut skipped = Vec::new();
     let mut named = false;
     while let Some((name, host, j)) = parse_account(toks, i) {
@@ -1281,6 +1314,7 @@ async fn drop_accounts(toks: &[Tok], sess: &Session, op: &'static str) -> Result
             Some(id) if !dropped.contains(&id) => {
                 deletes.extend(account_keys(sess, &id).await?);
                 dropped.push(id);
+                gone.push((name, host));
             }
             _ => {
                 if !if_exists {
@@ -1300,6 +1334,7 @@ async fn drop_accounts(toks: &[Tok], sess: &Session, op: &'static str) -> Result
         return Err(Error::Parse(format!("{op}: expected a {what} name")));
     }
     sess.commit_write(vec![], deletes).await?;
+    crate::runas::warn_definers(sess, gone).await?;
     skipped_notes(3162, "does not exist", &skipped);
     Ok(QueryResult::Affected(0))
 }
@@ -1414,6 +1449,14 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
     let mut cols: Vec<String> = Vec::new();
     while i < toks.len() && !toks[i].is_word("on") {
         match &toks[i] {
+            // Two words, one privilege: `CREATE ROUTINE` is no CREATE.
+            Tok::Word(s)
+                if (toks[i].is_word("create") || toks[i].is_word("alter"))
+                    && toks.get(i + 1).is_some_and(|t| t.is_word("routine")) =>
+            {
+                actions.push(format!("{s} ROUTINE"));
+                i += 1;
+            }
             Tok::Word(s) => actions.push(s.clone()),
             Tok::Sym('(') => {
                 i += 1;
@@ -1438,6 +1481,20 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
         }
     }
     let scoped_table = crate::mysql_grant_scope(sql, sess, sep)?;
+    if scoped_table.is_some() {
+        // MySQL has no routine privilege on a table; stored, it would be
+        // shown and give nothing.
+        let on_table = elyra_core::users::privset_from_actions(
+            actions.iter().filter(|a| !a.eq_ignore_ascii_case("all")),
+        );
+        if on_table & elyra_core::users::priv_bits::ROUTINE != 0 {
+            return Err(Error::Raised(
+                1144,
+                "Illegal GRANT/REVOKE command; please consult the manual to see which privileges can be used"
+                    .into(),
+            ));
+        }
+    }
     while i < toks.len() && !toks[i].is_word(sep) {
         i += 1;
     }
@@ -1516,7 +1573,8 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
                 ),
                 None => 0,
             };
-            let delta = elyra_core::users::privset_from_actions(&actions);
+            let delta = elyra_core::users::privset_from_actions(&actions)
+                & elyra_core::users::priv_bits::TABLE_ALL;
             let flags = if grant {
                 current | delta
             } else {
@@ -1548,7 +1606,7 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
         // resulting set for enforcement and backward compatibility.
         let ugkey = elyra_core::users::ugrant_key(&name);
         let current = match sess.get(ugkey.clone()).await? {
-            Some(b) => elyra_core::users::decode_privset(&b),
+            Some(b) => elyra_core::users::decode_global_privset(&b),
             // Account created before per-privilege tracking: migrate its tier.
             None => elyra_core::users::privset_from_tier(rec.privilege),
         };
@@ -1561,7 +1619,7 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
         rec.privilege = elyra_core::users::tier_from_privset(flags);
         sess.commit_write(
             vec![
-                (ugkey, elyra_core::users::encode_privset(flags)),
+                (ugkey, elyra_core::users::encode_global_privset(flags)),
                 (user_key(&name), encode_user(&rec)),
             ],
             vec![],
@@ -1848,7 +1906,7 @@ async fn show_grants(
     // A user's global flag set (migrating legacy accounts from their tier).
     async fn global_flags(sess: &Session, user: &str, tier: Privilege) -> Result<u32> {
         Ok(match sess.get(elyra_core::users::ugrant_key(user)).await? {
-            Some(b) => elyra_core::users::decode_privset(&b),
+            Some(b) => elyra_core::users::decode_global_privset(&b),
             None => elyra_core::users::privset_from_tier(tier),
         })
     }
@@ -1867,7 +1925,7 @@ async fn show_grants(
             // The flag set used to be read as a tier, so `GRANT SELECT ON t`
             // was shown as SELECT, INSERT, UPDATE, DELETE.
             let privs = if v.len() == 4 {
-                elyra_core::users::privset_to_names(elyra_core::users::decode_privset(v))
+                elyra_core::users::table_privset_to_names(elyra_core::users::decode_privset(v))
             } else {
                 match decode_privilege(v).unwrap_or(Privilege::Read) {
                     Privilege::Admin => "ALL PRIVILEGES",
@@ -1880,6 +1938,8 @@ async fn show_grants(
                 "GRANT {privs} ON `{table}` TO {to}"
             ))]);
         }
+        let routines = crate::routinegrant::shown(sess, user).await?;
+        rows.extend(routines.into_iter().map(|line| vec![Value::Text(line)]));
         Ok(())
     }
 

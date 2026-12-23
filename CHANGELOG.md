@@ -73,6 +73,158 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - A string is read as a number once for an `IN` list, with one warning.
 - `SELECT *` without a table is 1096.
 
+## [1.13.42] - 2026-12-23
+
+Fixes statements that deleted or changed rows they were not to: `DROP` and
+`TRUNCATE PARTITION` could empty the whole table, `PARTITION (p0)` in a
+`DELETE` or `UPDATE` was ignored, and a joined `DELETE` with a misleading alias
+got past the check of its rights. Stored routines and triggers get MySQL's
+rights, and many statement forms are new. Upgrade before you use partitions.
+
+### Upgrading
+
+- **A stored procedure or function created since 1.13.42 takes
+  `EXECUTE`, and runs as its definer**, as in MySQL. What is in the database
+  before the upgrade keeps running as it did: every account may call it, with
+  its own rights. So nothing changes until a routine is created again, by a
+  migration, by a restored dump or by hand. An application whose account is no
+  administrator then gets 1370 until you grant it: `GRANT EXECUTE ON *.* TO
+  app`, or `GRANT EXECUTE ON PROCEDURE p TO app`. The grant
+  can be given right after the upgrade, before that happens. Accounts configured at startup
+  (`--user`, `--auth`) need no grant.
+- **Look through your routines before you create them again**: without `SQL
+  SECURITY INVOKER` they now read and write what their definer may, for
+  everyone with `EXECUTE`. They used to stop at what the caller may.
+- A routine from before is shown as `SQL SECURITY INVOKER`, which is how it
+  runs; it was shown as `DEFINER`. A dump restores it as such, and it then
+  takes `EXECUTE`. `ALTER PROCEDURE p SQL SECURITY {DEFINER | INVOKER}` makes
+  it one like any other, too.
+- **`GRANT EXECUTE` was accepted and ignored, and `CREATE ROUTINE` and `ALTER
+  ROUTINE` were stored as `CREATE` and `ALTER`.** Give them again, and revoke
+  `CREATE` and `ALTER` where they were not meant (they show in `SHOW GRANTS`).
+- **A trigger created since 1.13.42 runs as its definer**, not as an
+  administrator. `DEFINER = app` was ignored: such a trigger now needs that
+  account to have the rights its body uses. Triggers from before go on as
+  administrator.
+- **A definer that is no account is 1449 when the routine or trigger runs**, as
+  in MySQL: a dump with ``DEFINER=`shop`@`localhost` `` needs that account
+  first, or every write to a table with such a trigger fails. The `CREATE`
+  gives note 1449. An account configured at startup is found by its name, on
+  any host. The same happens when the server is started with another `--user`
+  than the one that created them, or with its first: create an account of the
+  old name, with `ACCOUNT LOCK` if no one is to log in with it.
+- `information_schema.ROUTINES`, `SHOW PROCEDURE STATUS` and `SHOW CREATE
+  PROCEDURE` show an account the new routines it has a privilege on, and the
+  body only of its own or with `SELECT` on `*.*`.
+- `Com_select` in `SHOW STATUS` no longer counts `SHOW` and `EXPLAIN t`, nor
+  `Com_insert` `REPLACE` and `INSERT ... SELECT`: they have MySQL's counters of
+  their own. `SHOW STATUS` gives the connection's `Com_` counters, and `SHOW
+  GLOBAL STATUS` the server's. The Prometheus metrics are unchanged.
+- **`UPDATE t SET a = a + 1, b = a` gives `b` the new `a`**, as in MySQL: the
+  assignments of a single-table `UPDATE` run from left to right. `b` got the
+  old value.
+- **`t PARTITION (p0)` reads and writes that partition only.** The clause was
+  read and dropped, so a `SELECT` returned, and a `DELETE` deleted, the rows of
+  every partition.
+- **`ALTER TABLE t DROP PARTITION p` and `TRUNCATE PARTITION p` could delete
+  every row of the table.** That happened when a partition's bound was not a
+  plain whole number: `RANGE COLUMNS (d) (... LESS THAN ('2010-01-01'))`,
+  `RANGE (TO_DAYS(d)) (... LESS THAN (TO_DAYS('2010-01-01')))`, `LESS THAN
+  (5+5)`. Every version since 0.8.8 is affected. **If you have run them on such
+  a table, check what is left.** They work now for tables created from here on.
+  A table created before did not keep its bounds, and its partitions are
+  refused (1235): create it again, or delete the rows with a `WHERE`.
+- NULL in a `LIST` partition is kept, and `DROP PARTITION` of the first `RANGE`
+  partition deletes the rows with NULL, as in MySQL.
+- `CREATE TABLE IF NOT EXISTS t ... PARTITION BY` leaves the partitioning of a
+  table that is there; it replaced it.
+- `sql_mode = 'ANSI'` sets its modes (`||` joins strings, `"a"` is a name); it
+  was stored and did nothing.
+- **An `ORDER BY` or `LIMIT` after a query in parentheses is applied**:
+  `(SELECT ... LIMIT 5) ORDER BY a LIMIT 1` returned five rows.
+- `FOUND_ROWS()` is the number of rows of the last `SELECT`, and without its
+  `LIMIT` after `SQL_CALC_FOUND_ROWS`.
+- `SET` checks the names, scopes and values of everything in its list before
+  it sets anything. An unknown variable is 1193 (was 1235), and `sql_mode`
+  with an unknown mode is 1231: it was taken. `NO_AUTO_CREATE_USER`, which
+  older frameworks set and MySQL 8 refuses, is still taken, with warning 3090.
+- An unqualified column in an `UPDATE` over a join belongs to the table that
+  has it, and is 1052 when several do. `UPDATE` and `DELETE` over a join with
+  `ORDER BY` or `LIMIT` are 1221.
+- `UPDATE` and `DELETE` over a join take privileges on the tables they name;
+  they took global ones. Accounts with table grants can now run them.
+- **`CREATE TABLE t (a INT) SELECT b FROM u` is refused** (1235) when the
+  query's columns are not named as the declared ones, in their order. `b` was
+  stored in `a`; MySQL makes a table with both. Write `SELECT b AS a`.
+- A derived table without an alias is 1248 (was 1105), and an unknown savepoint
+  1305. Savepoint names have no case.
+- `SELECT ... INTO @v` reports one affected row, as in MySQL.
+- The database files are as they were. After a downgrade, a view or a stored
+  program that uses one of the forms added here fails when it is used.
+
+### Security
+
+- **`DELETE FROM b USING a b JOIN ...` was checked against the alias.** It
+  deletes from `a`, which is called `b` there, but asked for `DELETE` on the
+  table `b`: an account with `DELETE` on one table could delete rows of any
+  table it had `SELECT` on. The table's own name decides now. 1.13.41 is
+  affected; older versions were not tested.
+
+### Added
+
+- **`ALTER PROCEDURE` and `ALTER FUNCTION`** with `COMMENT`, `SQL SECURITY`,
+  the data access and `LANGUAGE SQL`.
+- **`EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`**, on `*.*`, `db.*` and `ON
+  {PROCEDURE | FUNCTION} name`, also `WITH GRANT OPTION`, through roles, and in
+  `SHOW GRANTS`. Who creates a routine may run, alter and drop it. The grants
+  go with the routine and the account, and follow `RENAME USER`.
+- **`CREATE TRIGGER ... {FOLLOWS | PRECEDES} other`**, and the order in
+  `ACTION_ORDER`. `CREATED` and `DEFINER` of a trigger are its own.
+- `SHOW STATUS` has MySQL's `Com_` counters: `Com_call_procedure`,
+  `Com_alter_function`, `Com_kill` and some hundred others, for the server and
+  for each connection, and takes any `LIKE` pattern and `WHERE`.
+- Warning 4005 when an account that is a definer is created, dropped or
+  renamed.
+- `USE`, `FORCE` and `IGNORE INDEX`, `STRAIGHT_JOIN`, `HIGH_PRIORITY` and the
+  `SQL_*` modifiers of a `SELECT`. The hints change no plan; an unknown index
+  is 1176.
+- `SQL_CALC_FOUND_ROWS`, with `UNION` and prepared statements.
+- `TABLE t` and `VALUES ROW(...)`, as statements, in derived tables, `UNION`,
+  subqueries, `INSERT`, `REPLACE` and `CREATE TABLE ... AS`; `REPLACE ... SET`;
+  `DEFAULT` and columns in a `VALUES` list.
+- `UPDATE` and `DELETE` over a join when the table has no primary key.
+- `PARTITION BY` over an expression and with `COLUMNS`, `DROP` and `TRUNCATE
+  PARTITION` of several partitions, `TRUNCATE PARTITION ALL`, and MySQL's
+  errors for a partitioning that makes no sense.
+- `WITH ... UPDATE`, `WITH ... DELETE` and `INSERT INTO t (WITH ...)`.
+- `SET GLOBAL`, `SET @@GLOBAL.x`, `x = DEFAULT`, `SET GLOBAL TRANSACTION` and
+  `SHOW GLOBAL VARIABLES`, for the sessions that connect afterwards and until
+  the server stops. `SET PERSIST` stays refused: nothing would keep the value.
+  So does every variable whose promise ElyraSQL would not keep.
+- `JSON_TABLE` in `FROM`, with `NESTED PATH`, and with a document from a table
+  before it.
+- With `ELYRASQL_STMT_DESCRIBE`, a prepare describes the columns of derived
+  tables, CTEs and the forms above.
+
+### Fixed
+
+- **`SQL SECURITY DEFINER`, the default, was accepted and ignored**: the body
+  ran with the rights of the caller, while `CURRENT_USER()` said `root@%`,
+  and it did so for `INVOKER` too.
+- **`DEFINER` of a trigger was accepted and ignored**: every trigger ran as
+  administrator, and was shown as ``DEFINER=`root`@`%` ``.
+- A stored function called with the name of the current database (`SELECT
+  shop.f(1)`) was 1305 unless that was `elyra`, and errors about routines named
+  `elyra` whatever the current database is.
+- `SHOW CREATE PROCEDURE other.p` is 1305, as in MySQL, not 1049.
+- `LANGUAGE` other than SQL in `CREATE PROCEDURE` or `FUNCTION` is refused; it
+  was ignored.
+- `CREATE`, `ALTER` and `DROP` of a routine with a comment, a newline or
+  several spaces between its first words; they were 1064 or 1235.
+- `SAVEPOINT` outside a transaction was 1105. It does nothing, as in MySQL.
+- `SET @x = LAST_INSERT_ID()`, `ROW_COUNT()`, `FOUND_ROWS()` and `DATABASE()`
+  read the session's values.
+
 ## [1.13.41] - 2026-12-22
 
 Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,

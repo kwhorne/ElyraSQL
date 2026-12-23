@@ -13,7 +13,9 @@ use elyra_core::cancel::QueryCancel;
 use elyra_engine::kill::Kill;
 use tracing::warn;
 
-/// Coarse classification of a statement for `Com_*` counters.
+use crate::commands::{self, Commands};
+
+/// Coarse classification of a statement for the Prometheus counters.
 fn classify(sql: &str) -> &'static str {
     let s = sql.trim_start();
     let kw: String = s
@@ -22,7 +24,11 @@ fn classify(sql: &str) -> &'static str {
         .collect::<String>()
         .to_ascii_lowercase();
     match kw.as_str() {
-        "select" | "with" | "show" | "describe" | "desc" | "explain" => "select",
+        "with" => match elyra_engine::write_after_with(s) {
+            Some(write) => classify(write),
+            None => "select",
+        },
+        "select" | "show" | "describe" | "desc" | "explain" => "select",
         "insert" | "replace" => "insert",
         "update" => "update",
         "delete" | "truncate" => "delete",
@@ -39,6 +45,8 @@ pub struct Metrics {
     com_update: AtomicU64,
     com_delete: AtomicU64,
     com_other: AtomicU64,
+    /// `SHOW STATUS`'s `Com_*`; the five above are the Prometheus endpoint's.
+    commands: Commands,
     errors: AtomicU64,
     slow: AtomicU64,
     conns_current: AtomicU64,
@@ -57,6 +65,7 @@ impl Metrics {
             com_update: AtomicU64::new(0),
             com_delete: AtomicU64::new(0),
             com_other: AtomicU64::new(0),
+            commands: Commands::default(),
             errors: AtomicU64::new(0),
             slow: AtomicU64::new(0),
             conns_current: AtomicU64::new(0),
@@ -79,6 +88,13 @@ impl Metrics {
     /// so operators can alert on hitting the limit rather than guessing.
     pub fn refused(&self) {
         self.conns_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a statement in its `Com_*`, the server's and its `connection`'s.
+    pub fn count(&self, connection: &Commands, sql: &str) {
+        let kind = commands::kind(sql);
+        self.commands.count(kind);
+        connection.count(kind);
     }
 
     /// Record a completed query: bump counters, and slow-log if over threshold.
@@ -199,23 +215,21 @@ impl Metrics {
         )
     }
 
-    /// `(Variable_name, Value)` rows for `SHOW STATUS`.
-    pub fn status_rows(&self) -> Vec<(String, String)> {
+    /// `(Variable_name, Value)` rows for `SHOW STATUS`: the `Com_*` are those
+    /// of `connection`, or the server's.
+    pub fn status_rows(&self, connection: Option<&Commands>) -> Vec<(String, String)> {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed).to_string();
-        vec![
+        let mut rows = vec![
             ("Uptime".into(), self.start.elapsed().as_secs().to_string()),
             ("Threads_connected".into(), g(&self.conns_current)),
             ("Connections".into(), g(&self.conns_total)),
             ("Questions".into(), g(&self.questions)),
             ("Queries".into(), g(&self.questions)),
-            ("Com_select".into(), g(&self.com_select)),
-            ("Com_insert".into(), g(&self.com_insert)),
-            ("Com_update".into(), g(&self.com_update)),
-            ("Com_delete".into(), g(&self.com_delete)),
-            ("Com_other".into(), g(&self.com_other)),
-            ("Errors".into(), g(&self.errors)),
-            ("Slow_queries".into(), g(&self.slow)),
-        ]
+        ];
+        rows.extend(connection.unwrap_or(&self.commands).status_rows());
+        rows.push(("Errors".into(), g(&self.errors)));
+        rows.push(("Slow_queries".into(), g(&self.slow)));
+        rows
     }
 }
 

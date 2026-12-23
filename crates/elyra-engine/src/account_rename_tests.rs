@@ -8,6 +8,7 @@ use super::{Engine, Identity, Privilege, QueryResult, Session, StartupAccounts};
 async fn engine() -> (Engine, Session) {
     let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
     e.set_startup_accounts(StartupAccounts {
+        tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|name: &str| name == "admin"),
         open: std::sync::Arc::new(|| false),
         root_is_admin: false,
@@ -358,6 +359,7 @@ async fn root_keeps_its_name_on_a_server_without_accounts() {
     )
     .await;
     e.set_startup_accounts(StartupAccounts {
+        tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|_: &str| false),
         open: std::sync::Arc::new(|| false),
         root_is_admin: true,

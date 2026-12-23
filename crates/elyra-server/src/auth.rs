@@ -342,6 +342,11 @@ impl Auth {
         self.bootstrap.contains_key(name)
     }
 
+    /// The tier the account `name` was configured with at startup.
+    pub fn startup_tier(&self, name: &str) -> Option<Privilege> {
+        self.bootstrap.get(name).map(|(_, privilege)| *privilege)
+    }
+
     /// Whether any account is configured at startup (`--user`, `--auth`).
     pub fn has_startup_accounts(&self) -> bool {
         !self.bootstrap.is_empty()

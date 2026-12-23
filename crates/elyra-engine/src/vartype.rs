@@ -1562,7 +1562,7 @@ fn charset(t: &mut Tokens<'_>) -> Parsed<Charset> {
     }
 }
 
-fn is_charset(name: &str) -> bool {
+pub(crate) fn is_charset(name: &str) -> bool {
     const CHARSETS: &[&str] = &[
         "armscii8", "ascii", "big5", "binary", "cp1250", "cp1251", "cp1256", "cp1257", "cp850",
         "cp852", "cp866", "cp932", "dec8", "eucjpms", "euckr", "gb18030", "gb2312", "gbk",

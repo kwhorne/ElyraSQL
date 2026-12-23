@@ -2597,6 +2597,9 @@ fn relation_name(factor: &TableFactor) -> Option<&str> {
         | TableFactor::Derived {
             alias: Some(alias), ..
         }
+        | TableFactor::JsonTable {
+            alias: Some(alias), ..
+        }
         | TableFactor::NestedJoin {
             alias: Some(alias), ..
         } => Some(&alias.name.value),
@@ -2622,6 +2625,7 @@ fn rename_factor(factor: &mut TableFactor, table: &str, name: &str) {
     }
     if let TableFactor::Table { alias, .. }
     | TableFactor::Derived { alias, .. }
+    | TableFactor::JsonTable { alias, .. }
     | TableFactor::NestedJoin { alias, .. } = factor
     {
         match alias {

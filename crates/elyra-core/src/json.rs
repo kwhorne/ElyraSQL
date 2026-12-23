@@ -1177,7 +1177,7 @@ fn mysql_key_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// An object's members in the order MySQL stores and prints them (see
 /// [`mysql_key_cmp`]); a duplicated key keeps its last value.
-fn mysql_key_order(pairs: &[(String, Json)]) -> Vec<&(String, Json)> {
+pub fn mysql_key_order(pairs: &[(String, Json)]) -> Vec<&(String, Json)> {
     let mut order: Vec<&(String, Json)> = pairs.iter().collect();
     // Stable, so of a duplicated key the last one written comes last.
     order.sort_by(|(a, _), (b, _)| mysql_key_cmp(a, b));
