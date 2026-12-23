@@ -23,7 +23,7 @@ SHOW STATUS LIKE 'Com_%';
 | `Errors` | Statements that returned an error |
 | `Slow_queries` | Statements at or above the slow threshold |
 
-`LIKE` and `WHERE` filter the rows. Since the next release the `Com_` counters
+`LIKE` and `WHERE` filter the rows. Since 1.13.42 the `Com_` counters
 are the connection's own, and the server's with `SHOW GLOBAL STATUS`; the others
 are always the server's. They count what clients send, a statement that fails
 included, unless it is a syntax error. Unlike MySQL's they do not count what a
