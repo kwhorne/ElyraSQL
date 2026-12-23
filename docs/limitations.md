@@ -103,7 +103,7 @@ judge fit before deploying.
   and `1 << 63` is `9223372036854775808`. Unsigned integer arithmetic (`+`,
   `-`, `*`, `%`) on such values is also exact. Between two binary
   strings `&`, `|` and `^` work on their bytes, as `~`, `<<` and `>>` of one do
-  (since the next release).
+  (since 1.13.43).
 - Supported beyond the basics: multi-table `UPDATE`/`DELETE` via `JOIN`,
   `INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `COUNT(DISTINCT a, ...)`,
   `UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE`, row/tuple `IN` and
@@ -132,7 +132,7 @@ judge fit before deploying.
   `VISIBLE` / `INVISIBLE`, `KEY_BLOCK_SIZE`, and `ALGORITHM` / `LOCK` -- but
   every index is a full-value B-tree read in either direction. The direction,
   prefix length, comment and visibility are kept and shown by `SHOW CREATE
-  TABLE` and `SHOW INDEX` (since the next release), and change nothing else:
+  TABLE` and `SHOW INDEX` (since 1.13.43), and change nothing else:
   an `INVISIBLE` index is used, and a `UNIQUE KEY (s(3))` compares whole
   values, where MySQL compares the first three characters. The type is not
   kept.

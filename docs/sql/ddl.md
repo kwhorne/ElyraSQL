@@ -170,7 +170,7 @@ CREATE TABLE items (
   the counter. The counter persists in the database file.
 - **`ON UPDATE CURRENT_TIMESTAMP`** — on a `DATETIME` or `TIMESTAMP`: set to
   the statement's time in every row an `UPDATE` changes, unless the statement
-  assigns the column (since the next release; ignored before).
+  assigns the column (since 1.13.43; ignored before).
 - **`GENERATED ALWAYS AS (<expr>) STORED`** — computed from other columns on
   every `INSERT` and `UPDATE`; any supplied value is ignored. `VIRTUAL`
   generated columns are treated as stored.
@@ -203,7 +203,7 @@ ALTER TABLE users MODIFY email VARCHAR(200) FIRST;
 ALTER TABLE users ADD (a INT, b VARCHAR(5));
 ```
 
-`FIRST` and `AFTER` place the column (since the next release; they were
+`FIRST` and `AFTER` place the column (since 1.13.43; they were
 ignored before). Each clause sees the columns as the ones before it left them.
 Moving a column, or adding one anywhere but last, rewrites the table's rows.
 The statement takes effect as a whole or not at all.
