@@ -50,7 +50,7 @@ judge fit before deploying.
   at a time. Triggers fire on INSERT, UPDATE and DELETE, multi-table
   UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
   and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` give their
-  order since the next release.
+  order since 1.13.42.
 - **Materialized views**: `CREATE MATERIALIZED VIEW v AS <select>` stores the
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base
@@ -81,7 +81,7 @@ judge fit before deploying.
 - Comma-style multi-table `UPDATE t1, t2 SET ... WHERE ...` is supported — it is
   rewritten to `UPDATE t1 CROSS JOIN t2 SET ... WHERE ...` (the WHERE supplies
   the join condition) before parsing. The tables need no primary key (since
-  the next release).
+  1.13.42).
 - Index hints are taken and change no plan, and so is `STRAIGHT_JOIN`: the
   server chooses the join order. See [statement
   forms](mysql-compatibility.md#statement-forms).
@@ -332,7 +332,7 @@ judge fit before deploying.
   sharding, which is out of scope by design).
 - Partitions of a table partitioned by several columns cannot be dropped,
   emptied or selected (1235). Nor can those of a table that a version before
-  the next release created with a bound that is no plain number, a date for
+  1.13.42 created with a bound that is no plain number, a date for
   example: that version did not keep the bound. Create the table again.
 - `KEY` partitioning is refused; `ADD`, `REORGANIZE`, `COALESCE` and `EXCHANGE
   PARTITION` are not read (1064). Subpartitions are accepted and not kept.
@@ -639,7 +639,7 @@ judge fit before deploying.
   `PDO::ATTR_EMULATE_PREPARES => false` — is fixed). By default `PREPARE`
   reports no result columns; with `ELYRASQL_STMT_DESCRIBE` on it reports the
   exact columns for single **and** joined/multi-table SELECTs, set operations,
-  and (since the next release) derived tables, CTEs, `TABLE`, `VALUES ROW()`
+  and (since 1.13.42) derived tables, CTEs, `TABLE`, `VALUES ROW()`
   and `JSON_TABLE`, so `SELECT *` over a join resolves its columns (not a
   `USING`/`NATURAL` join). Qualified wildcards (`SELECT a.*`) and projections over
   `information_schema` are supported at both prepare and execution time.

@@ -192,7 +192,7 @@ Things to know:
   definer has to be an account where the dump is restored: without it, a call,
   and every write to a table with such a trigger, is 1449. The dump has no
   accounts and no grants: give `EXECUTE` again to those who call the routines.
-  Routines from before the next release are dumped with `SQL SECURITY INVOKER`
+  Routines from before 1.13.42 are dumped with `SQL SECURITY INVOKER`
   and ``DEFINER=`root`@`%` ``, which is how they run.
 - **Into MySQL:** a `DATETIME` column declared without fractional seconds keeps
   them in ElyraSQL, and MySQL rounds them away on restore.

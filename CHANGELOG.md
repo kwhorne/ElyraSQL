@@ -6,9 +6,17 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.42] - 2026-12-23
+
+Fixes statements that deleted or changed rows they were not to: `DROP` and
+`TRUNCATE PARTITION` could empty the whole table, `PARTITION (p0)` in a
+`DELETE` or `UPDATE` was ignored, and a joined `DELETE` with a misleading alias
+got past the check of its rights. Stored routines and triggers get MySQL's
+rights, and many statement forms are new. Upgrade before you use partitions.
+
 ### Upgrading
 
-- **A stored procedure or function created since the next release takes
+- **A stored procedure or function created since 1.13.42 takes
   `EXECUTE`, and runs as its definer**, as in MySQL. What is in the database
   before the upgrade keeps running as it did: every account may call it, with
   its own rights. So nothing changes until a routine is created again, by a
@@ -27,7 +35,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **`GRANT EXECUTE` was accepted and ignored, and `CREATE ROUTINE` and `ALTER
   ROUTINE` were stored as `CREATE` and `ALTER`.** Give them again, and revoke
   `CREATE` and `ALTER` where they were not meant (they show in `SHOW GRANTS`).
-- **A trigger created since the next release runs as its definer**, not as an
+- **A trigger created since 1.13.42 runs as its definer**, not as an
   administrator. `DEFINER = app` was ignored: such a trigger now needs that
   account to have the rights its body uses. Triggers from before go on as
   administrator.

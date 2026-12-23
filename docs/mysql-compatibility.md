@@ -55,7 +55,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.41`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.42`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -225,12 +225,12 @@ Since 1.13.39, measured against MySQL 8.4.3:
   after it.
 - Generated columns are computed from what a BEFORE trigger set.
 - `NOW()` in a trigger is the time of the statement that fired it.
-- **Order**, since the next release: `{FOLLOWS | PRECEDES} other` puts a
+- **Order**, since 1.13.42: `{FOLLOWS | PRECEDES} other` puts a
   trigger beside another of its table, timing and event (3011 when there is no
   such trigger); without it, it is the last. `ACTION_ORDER` has the place, a
   restart, a dump and `RENAME TABLE` keep it, and one that is dropped leaves no
   gap. Triggers from before run in the order they did, by name.
-- **Rights**, since the next release: a trigger runs as its definer, the
+- **Rights**, since 1.13.42: a trigger runs as its definer, the
   account that creates it or the one `DEFINER` names, whoever's statement fires
   it; one that is no account is 1449 when the trigger fires. Creating one takes
   `ADMIN`. MySQL also asks the definer for `TRIGGER` on the table and for
@@ -285,7 +285,7 @@ refused (1235).
 
 ## Rights of stored routines
 
-Since the next release, measured against MySQL 8.4.3, for procedures and
+Since 1.13.42, measured against MySQL 8.4.3, for procedures and
 functions:
 
 - **`EXECUTE`** to call one, **`ALTER ROUTINE`** to alter or drop it (both
@@ -310,7 +310,7 @@ functions:
   allows: a `read` account writes nothing through any routine. The same goes
   for the MCP server and embedded connections with a tier, and nothing is
   written through a routine on a replica or a follower.
-- **Routines from before the next release** run as they did, until they are
+- **Routines from before 1.13.42** run as they did, until they are
   created again or `ALTER ... SQL SECURITY` says how: anyone may call one, with
   the caller's own rights, and `CURRENT_USER()` is `root@%`. They are shown as
   `INVOKER`, to everyone.
@@ -588,7 +588,7 @@ unbounded width for character and binary columns.
 
 ## Statement forms
 
-Since the next release, each in text and prepared statements and in stored
+Since 1.13.42, each in text and prepared statements and in stored
 programs, and with the privileges its plain form takes:
 
 - **Index hints**: `USE|FORCE|IGNORE {INDEX|KEY} [FOR JOIN|ORDER BY|GROUP BY]
@@ -837,8 +837,8 @@ gaps:
 - **System variables.** `SET x`, `SET SESSION|LOCAL x`, `SET @@session.x`, `SET
   GLOBAL x` and `SET @@GLOBAL.x`, alone or in a list, with `DEFAULT`, an
   expression or a scalar subquery as the value (`SET sql_mode=(SELECT
-  CONCAT(@@sql_mode, ',...'))`, which is how sqlx opens a connection). Since the
-  next release a list is checked before anything in it is set, and the errors
+  CONCAT(@@sql_mode, ',...'))`, which is how sqlx opens a connection). Since 1.13.42
+  a list is checked before anything in it is set, and the errors
   are MySQL's: 1193 (unknown), 1238 (read-only), 1228 and 1229 (wrong scope),
   1231 and 1232 (wrong value), 1227 (`SET GLOBAL` without ADMIN). What a
   variable does decides what `SET` does:

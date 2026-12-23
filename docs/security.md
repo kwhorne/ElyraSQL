@@ -129,7 +129,7 @@ Notes and current limitations:
   `ALTER ROUTINE`, on `*.*` or, the first and the last, on one of them: `GRANT
   EXECUTE ON PROCEDURE p TO 'app'`. A routine runs with its definer's rights
   unless it says `SQL SECURITY INVOKER`: whoever may call it does what its
-  definer may. Routines created before the next release are open to every
+  definer may. Routines created before 1.13.42 are open to every
   account and run with the caller's rights; see [MySQL
   compatibility](mysql-compatibility.md#rights-of-stored-routines).
 - **Scope:** `GRANT ... ON *.*` (or `db.*`) sets the account's **global**
@@ -155,7 +155,7 @@ Notes and current limitations:
 - Enforcement is deny-safe: a write/DDL statement whose target table can't be
   determined requires the **global** privilege. A multi-table `UPDATE` or
   `DELETE` takes `UPDATE` or `DELETE` on the tables it writes and `SELECT` on
-  those it reads, `WITH` included (since the next release; it took the global
+  those it reads, `WITH` included (since 1.13.42; it took the global
   privilege). An alias does not decide: `DELETE FROM b USING a b JOIN ...`
   takes `DELETE` on `a`. In 1.13.41 it took `DELETE` on `b` and `SELECT` on
   `a`, so an account with those could delete from `a`.
