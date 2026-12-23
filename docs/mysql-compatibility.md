@@ -55,7 +55,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.43`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.44`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -209,8 +209,8 @@ Since 1.13.43, measured against MySQL 8.4.3:
   arithmetic and comparisons it is an unsigned number.
 - **A column created before stays the `bigint` it was declared as.** `ALTER
   TABLE t MODIFY b BIT(4)` converts it.
-- **Where text is read it is a binary string of its bytes**, since the next
-  release: over 65, `CONCAT(b)`, `CAST(b AS CHAR)` and `IF(c, b, 'x')` are
+- **Where text is read it is a binary string of its bytes**, since 1.13.44:
+  over 65, `CONCAT(b)`, `CAST(b AS CHAR)` and `IF(c, b, 'x')` are
   `A`, `LENGTH(b)` is 1, `b LIKE 'A'` and `b REGEXP 'A'` are true, and
   `JSON_ARRAY(b)` is `["base64:type16:QQ=="]`. `HEX(b)`, `GROUP_CONCAT(b)`,
   arithmetic and comparisons still read the number, as in MySQL: `b = 65`
@@ -410,7 +410,7 @@ with the ids of `CONNECTION_ID()` and `SHOW PROCESSLIST`:
 
 ### Clients that leave, and shutdown
 
-Since the next release:
+Since 1.13.44:
 
 - **A query whose client has disconnected is stopped**, as by `KILL
   CONNECTION`, a second or two after the client left. The server looks once a
@@ -1684,7 +1684,7 @@ gaps:
   'db.t'*, naming every missing one), as in MySQL, and drops none of the
   others. It was 1146.
 - **A table that another table's foreign key refers to is not dropped or
-  truncated**, since the next release: 3730 for `DROP TABLE`, 1701 for
+  truncated**, since 1.13.44: 3730 for `DROP TABLE`, 1701 for
   `TRUNCATE`, as in MySQL. Drop the referring tables first or in the same
   statement, or `SET foreign_key_checks = 0`. With the parent gone, an insert
   into the child is 1452. The check is made when the statement starts: a child

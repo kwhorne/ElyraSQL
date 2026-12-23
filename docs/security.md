@@ -123,7 +123,7 @@ Notes and current limitations:
   (global ∪ per-table ∪ role-inherited), so a user granted only `INSERT` cannot
   `UPDATE`/`DELETE`, and revoking one write privilege blocks *only* that action.
 - **Changing tables** takes the privileges it takes in MySQL, on `*.*` or on
-  the table, since the next release: `ALTER` for `ALTER TABLE`, `INDEX` for
+  the table, since 1.13.44: `ALTER` for `ALTER TABLE`, `INDEX` for
   `CREATE INDEX` and `DROP INDEX`, `DROP` for `DROP TABLE` and `TRUNCATE`,
   `ALTER` and `DROP` for dropping or truncating a partition, and `CREATE` for
   `CREATE TABLE` -- with `INSERT` for `CREATE TABLE ... AS SELECT`, `SELECT` on
@@ -135,7 +135,7 @@ Notes and current limitations:
   DATA`, ...) are gated at the `admin` tier (`GRANT ALL`/`GRANT
   OPTION`/`SUPER`).
 - `REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'app'` takes every privilege from
-  the account, on `*.*`, tables, columns and routines, since the next release.
+  the account, on `*.*`, tables, columns and routines, since 1.13.44.
   Its roles stay, as in MySQL.
 - **Stored procedures and functions** take `EXECUTE`, `CREATE ROUTINE` and
   `ALTER ROUTINE`, on `*.*` or, the first and the last, on one of them: `GRANT

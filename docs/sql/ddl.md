@@ -264,8 +264,8 @@ SHOW CREATE DATABASE elyra;
 
 `SHOW CREATE TABLE` reconstructs the `CREATE TABLE` DDL (columns, defaults,
 auto-increment, generated columns, primary key, indexes, `CHECK` and foreign
-key constraints, and partitioning) in the form MySQL prints (since the next
-release). Of a view, it answers
+key constraints, and partitioning) in the form MySQL prints (since
+1.13.44). Of a view, it answers
 as `SHOW CREATE VIEW` does, with the view's definer and `SQL SECURITY`. `SHOW
 CREATE PROCEDURE` gives the procedure back as it was written, parameter types
 included (a procedure created before 1.12.9, when they were not yet recorded,
