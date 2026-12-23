@@ -6,6 +6,93 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
+  in MySQL. It ran without them.
+- `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
+  select list for it to be a position in.
+- **A stored procedure or function created since the next release takes
+  `EXECUTE`, and runs as its definer**, as in MySQL. What is in the database
+  before the upgrade keeps running as it did: every account may call it, with
+  its own rights. So nothing changes until a routine is created again, by a
+  migration, by a restored dump or by hand. An application whose account is no
+  administrator then gets 1370 until you grant it: `GRANT EXECUTE ON *.* TO
+  app`, or `GRANT EXECUTE ON PROCEDURE p TO app`. The grant
+  can be given right after the upgrade, before that happens. Accounts configured at startup
+  (`--user`, `--auth`) need no grant.
+- **Look through your routines before you create them again**: without `SQL
+  SECURITY INVOKER` they now read and write what their definer may, for
+  everyone with `EXECUTE`. They used to stop at what the caller may.
+- A routine from before is shown as `SQL SECURITY INVOKER`, which is how it
+  runs; it was shown as `DEFINER`. A dump restores it as such, and it then
+  takes `EXECUTE`. `ALTER PROCEDURE p SQL SECURITY {DEFINER | INVOKER}` makes
+  it one like any other, too.
+- **`GRANT EXECUTE` was accepted and ignored, and `CREATE ROUTINE` and `ALTER
+  ROUTINE` were stored as `CREATE` and `ALTER`.** Give them again, and revoke
+  `CREATE` and `ALTER` where they were not meant (they show in `SHOW GRANTS`).
+- **A trigger created since the next release runs as its definer**, not as an
+  administrator. `DEFINER = app` was ignored: such a trigger now needs that
+  account to have the rights its body uses. Triggers from before go on as
+  administrator.
+- **A definer that is no account is 1449 when the routine or trigger runs**, as
+  in MySQL: a dump with ``DEFINER=`shop`@`localhost` `` needs that account
+  first, or every write to a table with such a trigger fails. The `CREATE`
+  gives note 1449. An account configured at startup is found by its name, on
+  any host. The same happens when the server is started with another `--user`
+  than the one that created them, or with its first: create an account of the
+  old name, with `ACCOUNT LOCK` if no one is to log in with it.
+- `information_schema.ROUTINES`, `SHOW PROCEDURE STATUS` and `SHOW CREATE
+  PROCEDURE` show an account the new routines it has a privilege on, and the
+  body only of its own or with `SELECT` on `*.*`.
+- `Com_select` in `SHOW STATUS` no longer counts `SHOW` and `EXPLAIN t`, nor
+  `Com_insert` `REPLACE` and `INSERT ... SELECT`: they have MySQL's counters of
+  their own. `SHOW STATUS` gives the connection's `Com_` counters, and `SHOW
+  GLOBAL STATUS` the server's. The Prometheus metrics are unchanged.
+
+### Added
+
+- **`ALTER PROCEDURE` and `ALTER FUNCTION`** with `COMMENT`, `SQL SECURITY`,
+  the data access and `LANGUAGE SQL`.
+- **`EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`**, on `*.*`, `db.*` and `ON
+  {PROCEDURE | FUNCTION} name`, also `WITH GRANT OPTION`, through roles, and in
+  `SHOW GRANTS`. Who creates a routine may run, alter and drop it. The grants
+  go with the routine and the account, and follow `RENAME USER`.
+- **`CREATE TRIGGER ... {FOLLOWS | PRECEDES} other`**, and the order in
+  `ACTION_ORDER`. `CREATED` and `DEFINER` of a trigger are its own.
+- `SHOW STATUS` has MySQL's `Com_` counters: `Com_call_procedure`,
+  `Com_alter_function`, `Com_kill` and some hundred others, for the server and
+  for each connection, and takes any `LIKE` pattern and `WHERE`.
+- Warning 4005 when an account that is a definer is created, dropped or
+  renamed.
+
+### Fixed
+
+- **`SQL SECURITY DEFINER`, the default, was accepted and ignored**: the body
+  ran with the rights of the caller, while `CURRENT_USER()` said `root@%`,
+  and it did so for `INVOKER` too.
+- **`DEFINER` of a trigger was accepted and ignored**: every trigger ran as
+  administrator, and was shown as ``DEFINER=`root`@`%` ``.
+- A stored function called with the name of the current database (`SELECT
+  shop.f(1)`) was 1305 unless that was `elyra`, and errors about routines named
+  `elyra` whatever the current database is.
+- `SHOW CREATE PROCEDURE other.p` is 1305, as in MySQL, not 1049.
+- `LANGUAGE` other than SQL in `CREATE PROCEDURE` or `FUNCTION` is refused; it
+  was ignored.
+- `CREATE`, `ALTER` and `DROP` of a routine with a comment, a newline or
+  several spaces between its first words; they were 1064 or 1235.
+- **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
+  checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
+  the first 100 rows found, most often those with the lowest primary keys.
+  Every earlier version does this. An `UPDATE` sorted its rows.
+- **`DELETE a FROM a JOIN b ... LIMIT n` deleted every row the join found.**
+- `DELETE ... WHERE <correlated subquery> LIMIT 0` deleted one row.
+- `ORDER BY` a subquery in `UPDATE` and `DELETE`; it was 1235 in an `UPDATE`.
+- Rows are deleted in the order given, which triggers see, and which lets
+  `DELETE FROM tree ORDER BY id DESC` delete a table that references itself.
+- `UPDATE ... LIMIT` stops reading at the limit, and `ORDER BY ... LIMIT` no
+  longer holds every matching row in memory.
+
 ## [1.13.41] - 2026-12-22
 
 Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,

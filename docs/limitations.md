@@ -49,8 +49,8 @@ judge fit before deploying.
   triggers before it wrote. A table whose triggers run SQL is written one row
   at a time. Triggers fire on INSERT, UPDATE and DELETE, multi-table
   UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
-  and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` are refused
-  (1235).
+  and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` give their
+  order since the next release.
 - **Materialized views**: `CREATE MATERIALIZED VIEW v AS <select>` stores the
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base
@@ -466,7 +466,8 @@ judge fit before deploying.
   the table, or on the columns read, as in MySQL. (DDL such as
   `CREATE`/`DROP`/`ALTER`/`CREATE INDEX` and administrative statements are gated
   at the `ADMIN` tier rather than by their individual `CREATE`/`DROP`/`ALTER`
-  privileges.)
+  privileges; stored procedures and functions have `EXECUTE`, `CREATE ROUTINE`
+  and `ALTER ROUTINE`.)
   **Roles** are supported: `CREATE ROLE` / `DROP ROLE`, `GRANT <role> TO <user>`
   / `REVOKE <role> FROM <user>`; a user inherits the global and per-table grants
   of every role granted to them, in every statement and for the
@@ -476,9 +477,9 @@ judge fit before deploying.
   `SET ROLE {DEFAULT | NONE | ALL | ALL EXCEPT ... | role, ...}` changes which
   of them count on the session, `SET DEFAULT ROLE {NONE | ALL | role, ...} TO
   user` sets what `SET ROLE DEFAULT` activates, and `CURRENT_ROLE()` lists the
-  active ones (`` `r1`@`%`,`r2`@`%` `` or `NONE`); in a procedure or trigger,
-  which run as `root@%`, it is `NONE`, and `SET ROLE` there lasts for the body
-  alone. Unlike MySQL, a role granted
+  active ones (`` `r1`@`%`,`r2`@`%` `` or `NONE`); in a routine or trigger
+  that runs as its definer it is `NONE`, and `SET ROLE` there lasts for the
+  body alone. Unlike MySQL, a role granted
   to an account while it is connected counts at once on a session that has not
   narrowed its roles with `SET ROLE` (MySQL activates it at the next login or
   `SET ROLE ALL`). `GRANT ... ON db.*` is accepted and maps to a

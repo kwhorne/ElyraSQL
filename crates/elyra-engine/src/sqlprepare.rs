@@ -504,7 +504,7 @@ fn prepare_error(error: Error) -> Option<Error> {
     matches!(
         error.mysql_code(),
         // Privileges, and views that lack them.
-        1044 | 1045 | 1142 | 1143 | 1227 | 1356 | 1449
+        1044 | 1045 | 1142 | 1143 | 1227 | 1356 | 1370 | 1449
         // Names: a database, a column (missing, ambiguous), tables, a function.
         | 1049 | 1051 | 1052 | 1054 | 1109 | 1305
         // A row's or a UNION's number of values, a function's arguments.
@@ -642,6 +642,14 @@ impl Engine {
         sess: &Session,
     ) -> Result<Option<PreparedGroupBy>> {
         use sqlparser::ast::Statement;
+        // Of a CALL, whether the account may make it: 1370, now.
+        if crate::is_call_text(numbered_sql) {
+            let called = Box::pin(self.called_procedure(numbered_sql, user, sess)).await;
+            return match called {
+                Err(error) if error.mysql_code() == 1370 => Err(error),
+                _ => Ok(None),
+            };
+        }
         let mut into = false;
         let mut order_by = Vec::new();
         let mut stmt = match plan {
@@ -807,6 +815,7 @@ impl Engine {
                     Ok(true)
                 }
                 Err(error) => {
+                    let error = self.hide_function(error, user, sess).await;
                     // Read as the execution reads it, which is refused by the
                     // groups first (see `run_statements`).
                     if error.mysql_code() == 1052 && sess.only_full_group_by() {

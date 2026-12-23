@@ -25,6 +25,7 @@ use tracing::{error, info, warn};
 
 pub mod auth;
 pub mod cluster;
+mod commands;
 mod killable;
 mod observ;
 mod prepared;
@@ -217,6 +218,8 @@ pub struct ElyraShim {
     multi_statements: Option<bool>,
     next_id: u32,
     metrics: Arc<Metrics>,
+    /// This connection's `Com_*` counters.
+    commands: commands::Commands,
     procs: Arc<ProcRegistry>,
     conn_id: u32,
     /// Authenticated user name (for per-table grant checks).
@@ -345,6 +348,7 @@ impl ElyraShim {
             multi_statements: None,
             next_id: 1,
             metrics,
+            commands: commands::Commands::default(),
             procs,
             conn_id,
             user: std::sync::Mutex::new(String::new()),
@@ -390,6 +394,14 @@ impl ElyraShim {
             .ok_or_else(killed)
     }
 
+    /// Count a statement that ran.
+    fn record<T>(&self, sql: &str, res: &elyra_core::Result<T>, elapsed: std::time::Duration) {
+        self.metrics.record(sql, res.is_ok(), elapsed);
+        if !matches!(res, Err(e) if e.mysql_code() == 1064) {
+            self.metrics.count(&self.commands, sql);
+        }
+    }
+
     /// Run one text statement, with its timeout, metrics and audit record.
     async fn run_text(
         &mut self,
@@ -406,7 +418,7 @@ impl ElyraShim {
                     .execute_text(query, privilege, &user, &self.session),
             )
             .await;
-        self.metrics.record(query, res.is_ok(), start.elapsed());
+        self.record(query, &res, start.elapsed());
         if let Some(a) = &self.audit {
             a.record(self.conn_id, &user, query, res.is_ok());
         }
@@ -514,12 +526,13 @@ impl ElyraShim {
     /// and return their column names and rows, if this is one.
     async fn observ_result(&self, query: &str) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
         let t = query.trim().trim_end_matches(';').trim();
-        if t.len() > 96 {
+        if t.len() > 512 {
             return None;
         }
         let lower = t.to_ascii_lowercase();
         let l = lower.as_str();
         if l == "show processlist" || l == "show full processlist" {
+            self.metrics.count(&self.commands, t);
             let admin = self.is_admin().await;
             return Some((
                 vec![
@@ -528,23 +541,24 @@ impl ElyraShim {
                 self.procs.rows_for(self.conn_id, &self.user(), admin),
             ));
         }
-        if l.starts_with("show status")
-            || l.starts_with("show global status")
-            || l.starts_with("show session status")
-        {
-            let mut rows = self.metrics.status_rows();
-            if let Some(pos) = l.find("like") {
-                let pat = t[pos + 4..]
-                    .trim()
-                    .trim_matches(['\'', '"', ';', ' '])
-                    .trim_end_matches('%')
-                    .to_ascii_lowercase();
-                rows.retain(|(k, _)| k.to_ascii_lowercase().starts_with(&pat));
-            }
-            let out = rows.into_iter().map(|(k, v)| vec![k, v]).collect();
-            return Some((vec!["Variable_name", "Value"], out));
+        let scope = l.strip_prefix("show ").map(str::trim_start)?;
+        let global = scope.starts_with("global ");
+        let rest = ["global ", "session ", "local "]
+            .iter()
+            .find_map(|word| scope.strip_prefix(word))
+            .unwrap_or(scope)
+            .trim_start();
+        let filter = rest.strip_prefix("status")?;
+        if filter.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
         }
-        None
+        self.metrics.count(&self.commands, t);
+        let rows = self
+            .metrics
+            .status_rows((!global).then_some(&self.commands));
+        // One it cannot read is the engine's to refuse.
+        let rows = elyra_engine::filter_status_rows(&t[t.len() - filter.len()..], rows)?;
+        Some((vec!["Variable_name", "Value"], rows))
     }
 }
 
@@ -1175,7 +1189,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 (parameter, value)
             })
             .collect();
-        self.metrics.record(&sql, res.is_ok(), start.elapsed());
+        self.record(&sql, &res, start.elapsed());
         if let Some(a) = &self.audit {
             a.record(self.conn_id, &user, &sql, res.is_ok());
         }
@@ -2291,10 +2305,12 @@ pub async fn serve_on(
     {
         let auth = auth.clone();
         let open = auth.clone();
+        let tiers = auth.clone();
         engine.set_startup_accounts(elyra_engine::StartupAccounts {
             root_is_admin: !auth.has_startup_accounts(),
             configured: Arc::new(move |name: &str| auth.is_startup_account(name)),
             open: Arc::new(move || open.is_open()),
+            tier: Arc::new(move |name: &str| tiers.startup_tier(name)),
         });
     }
     warn_ambiguous_account_names(&engine, &auth).await;

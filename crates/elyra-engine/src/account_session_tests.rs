@@ -42,6 +42,7 @@ async fn ok(e: &Engine, s: &Session, sql: &str) {
 /// configured at startup, so `root` is a name like any other.
 fn with_admin(e: &Engine) {
     e.set_startup_accounts(StartupAccounts {
+        tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|name: &str| name == "admin"),
         open: std::sync::Arc::new(|| false),
         root_is_admin: false,
@@ -308,6 +309,7 @@ async fn root_as_a_definer_is_the_administrator_only_without_accounts() {
     // A server started without accounts: `root` with no stored account to
     // match is its administrator, as before.
     e.set_startup_accounts(StartupAccounts {
+        tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|_: &str| false),
         open: std::sync::Arc::new(|| false),
         root_is_admin: true,

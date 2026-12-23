@@ -462,12 +462,24 @@ pub mod priv_bits {
     pub const REFERENCES: u32 = 1 << 9;
     /// GRANT OPTION / SUPER / ADMIN — the admin marker.
     pub const GRANT_OPTION: u32 = 1 << 10;
+    pub const EXECUTE: u32 = 1 << 11;
+    pub const CREATE_ROUTINE: u32 = 1 << 12;
+    pub const ALTER_ROUTINE: u32 = 1 << 13;
 
     /// Data- and schema-modifying privileges (map to the `Write` tier).
     pub const WRITE: u32 =
         INSERT | UPDATE | DELETE | CREATE | DROP | ALTER | INDEX | TRUNCATE | REFERENCES;
+    /// The privileges on stored procedures and functions. They give no tier:
+    /// an account that may call procedures writes nothing by itself.
+    pub const ROUTINE: u32 = EXECUTE | CREATE_ROUTINE | ALTER_ROUTINE;
+    /// Every privilege on a table (what `ALL PRIVILEGES ON t` grants), and
+    /// what `ALL PRIVILEGES` was before the routine privileges.
+    pub const TABLE_ALL: u32 = SELECT | WRITE | GRANT_OPTION;
     /// Every privilege (what `ALL PRIVILEGES` grants).
-    pub const ALL: u32 = SELECT | WRITE | GRANT_OPTION;
+    pub const ALL: u32 = TABLE_ALL | ROUTINE;
+    /// No privilege: the set was written by a version that knows the routine
+    /// privileges. Without it, [`TABLE_ALL`] is that version's `ALL`.
+    pub const KNOWS_ROUTINES: u32 = 1 << 31;
 }
 
 /// Map granted SQL action names to a privilege flag set (parallel to
@@ -483,6 +495,9 @@ where
         bits |= match a.as_ref().to_ascii_uppercase().as_str() {
             "ALL" | "ALL PRIVILEGES" => ALL,
             "GRANT" | "GRANT OPTION" | "SUPER" | "ADMIN" => GRANT_OPTION,
+            "EXECUTE" => EXECUTE,
+            "CREATE ROUTINE" => CREATE_ROUTINE,
+            "ALTER ROUTINE" => ALTER_ROUTINE,
             "SELECT" => SELECT,
             "INSERT" => INSERT,
             "UPDATE" => UPDATE,
@@ -536,12 +551,85 @@ pub fn decode_privset(bytes: &[u8]) -> u32 {
     }
 }
 
+/// A global privilege flag set as it was stored: `ALL PRIVILEGES` granted
+/// before there were routine privileges has them now.
+pub fn decode_global_privset(bytes: &[u8]) -> u32 {
+    use priv_bits::*;
+    let bits = decode_privset(bytes);
+    if bits & KNOWS_ROUTINES == 0 && bits & TABLE_ALL == TABLE_ALL {
+        bits | ROUTINE
+    } else {
+        bits & !KNOWS_ROUTINES
+    }
+}
+
+/// Encode a global privilege flag set ([`decode_global_privset`]).
+pub fn encode_global_privset(bits: u32) -> Vec<u8> {
+    encode_privset(bits | priv_bits::KNOWS_ROUTINES)
+}
+
+/// Whether a routine is a procedure or a function: each kind has its names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RoutineKind {
+    Procedure,
+    Function,
+}
+
+impl RoutineKind {
+    /// `PROCEDURE` or `FUNCTION`.
+    pub fn name(self) -> &'static str {
+        match self {
+            RoutineKind::Procedure => "PROCEDURE",
+            RoutineKind::Function => "FUNCTION",
+        }
+    }
+}
+
+/// Key prefix for one account's grants on single routines. After it comes
+/// `p::` or `f::` and the routine's name in lower case; the value is a
+/// privilege flag set. Versions that predate it do not read it.
+pub fn routine_grant_prefix(user: &str) -> Vec<u8> {
+    [ROUTINE_GRANT_PREFIX, user.as_bytes(), b"::"].concat()
+}
+
+/// The prefix of every [`routine_grant_prefix`].
+pub const ROUTINE_GRANT_PREFIX: &[u8] = b"sys::rgrant::";
+
+/// What [`routine_grant_key`] ends in for one routine, whoever holds the
+/// grant.
+pub fn routine_grant_suffix(kind: RoutineKind, routine: &str) -> Vec<u8> {
+    let kind = match kind {
+        RoutineKind::Procedure => 'p',
+        RoutineKind::Function => 'f',
+    };
+    format!("{kind}::{}", routine.to_ascii_lowercase()).into_bytes()
+}
+
+/// Storage key for a user's grant on one routine.
+pub fn routine_grant_key(user: &str, kind: RoutineKind, routine: &str) -> Vec<u8> {
+    [
+        routine_grant_prefix(user),
+        routine_grant_suffix(kind, routine),
+    ]
+    .concat()
+}
+
 /// Human-readable, comma-separated privilege list for a flag set (for
 /// `SHOW GRANTS`). Returns `"ALL PRIVILEGES"` when every privilege is set,
 /// `"USAGE"` when none.
 pub fn privset_to_names(bits: u32) -> String {
+    names_unless_all(bits, priv_bits::ALL)
+}
+
+/// [`privset_to_names`] for the set held on a table, which has no routine
+/// privileges.
+pub fn table_privset_to_names(bits: u32) -> String {
+    names_unless_all(bits, priv_bits::TABLE_ALL)
+}
+
+fn names_unless_all(bits: u32, all: u32) -> String {
     use priv_bits::*;
-    if bits & ALL == ALL {
+    if bits & all == all {
         return "ALL PRIVILEGES".into();
     }
     let mut parts = Vec::new();
@@ -556,6 +644,9 @@ pub fn privset_to_names(bits: u32) -> String {
         (INDEX, "INDEX"),
         (TRUNCATE, "TRUNCATE"),
         (REFERENCES, "REFERENCES"),
+        (EXECUTE, "EXECUTE"),
+        (CREATE_ROUTINE, "CREATE ROUTINE"),
+        (ALTER_ROUTINE, "ALTER ROUTINE"),
         (GRANT_OPTION, "GRANT OPTION"),
     ] {
         if bits & bit != 0 {

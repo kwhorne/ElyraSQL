@@ -163,6 +163,60 @@ async fn a_replica_follows_ddl_and_grants_made_after_it_looked() {
             == Some(12)
     );
 
+    // Procedures: EXECUTE and SQL SECURITY hold on the replica as they are
+    // set on the primary, and a definer's rights do not write there.
+    for sql in [
+        "CREATE PROCEDURE rp() SELECT COUNT(secret) FROM rt",
+        "CREATE PROCEDURE rwp() INSERT INTO rt VALUES (10, 'x', 'y', 1)",
+        "CREATE USER plain IDENTIFIED BY 'passw0rd'",
+        "GRANT EXECUTE, CREATE ROUTINE ON *.* TO plain",
+    ] {
+        p.query_drop(sql).await.unwrap();
+    }
+    let code = |r: Result<(), mysql_async::Error>| match r {
+        Err(mysql_async::Error::Server(e)) => e.code,
+        _ => 0,
+    };
+    eventually!(
+        "refused the procedure to one without EXECUTE",
+        code(lim.query_drop("CALL rp()").await) == 1370
+    );
+    let mut plain = connect(mysql_r, "plain", "passw0rd").await;
+    eventually!(
+        "ran the procedure with its definer's rights",
+        plain
+            .query_first::<i64, _>("CALL rp()")
+            .await
+            .ok()
+            .flatten()
+            == Some(1)
+    );
+    assert_ne!(code(plain.query_drop("CALL rwp()").await), 0);
+    assert_ne!(
+        code(plain.query_drop("CREATE PROCEDURE own() SELECT 1").await),
+        0
+    );
+    p.query_drop("GRANT EXECUTE ON PROCEDURE rp TO lim")
+        .await
+        .unwrap();
+    eventually!(
+        "let the granted account call it",
+        lim.query_first::<i64, _>("CALL rp()").await.ok().flatten() == Some(1)
+    );
+    p.query_drop("ALTER PROCEDURE rp SQL SECURITY INVOKER")
+        .await
+        .unwrap();
+    eventually!(
+        "ran it with its caller's rights",
+        code(plain.query_drop("CALL rp()").await) == 1142
+    );
+    assert_eq!(
+        r.query_first::<i64, _>("SELECT COUNT(*) FROM rt")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
     // A column restriction on the primary.
     p.query_drop("GRANT SELECT(public) ON rt TO lim")
         .await
