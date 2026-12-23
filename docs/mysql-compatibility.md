@@ -977,7 +977,7 @@ gaps:
   `GET_LOCK` family, `AES_ENCRYPT`/`AES_DECRYPT`, `LOAD_FILE`,
   `EXTRACTVALUE`/`UPDATEXML`, `JSON_SCHEMA_VALID` and its report,
   `JSON_STORAGE_SIZE`/`JSON_STORAGE_FREE` (the size of MySQL's binary form),
-  `JSON_TABLE`, `WEIGHT_STRING`, `STATEMENT_DIGEST` and its text,
+  `WEIGHT_STRING`, `STATEMENT_DIGEST` and its text,
   `VALIDATE_PASSWORD_STRENGTH`, `ICU_VERSION`, `ROLES_GRAPHML`, `NAME_CONST`,
   the `GTID_*`, `*_POS_WAIT` and `PS_*` functions, spatial functions beyond
   those in [limitations](limitations.md), and `DEFAULT(col)` and `VALUES(col)`
