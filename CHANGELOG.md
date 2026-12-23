@@ -6,18 +6,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
-## [1.13.41] - 2026-12-22
-
-Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,
-and so was the `LIMIT` of a `DELETE` over several tables. Every earlier version
-is affected. Upgrade before running such statements.
-
 ### Upgrading
 
-- `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
-  in MySQL. It ran without them.
-- `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
-  select list for it to be a position in.
 - **`ALTER TABLE ... FIRST` and `AFTER c` move the column now.** Migrations
   that have them give new tables another column order than the same migrations
   gave before; tables that exist stay as they are. An `INSERT` without a
@@ -91,6 +81,22 @@ is affected. Upgrade before running such statements.
 - An index over an expression (`KEY k ((a + 1))`) is 1235 in `CREATE TABLE`,
   `CREATE INDEX` and `ALTER TABLE`.
 - An unnamed CHECK is numbered from 1 (`t_chk_1`), as MySQL does.
+
+## [1.13.41] - 2026-12-22
+
+Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,
+and so was the `LIMIT` of a `DELETE` over several tables. Every earlier version
+is affected. Upgrade before running such statements.
+
+### Upgrading
+
+- `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
+  in MySQL. It ran without them.
+- `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
+  select list for it to be a position in.
+
+### Fixed
+
 - **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
   checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
   the first 100 rows found, most often those with the lowest primary keys.
