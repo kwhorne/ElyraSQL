@@ -6,6 +6,49 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Grants of `CREATE`, `DROP`, `ALTER`, `INDEX` and `REFERENCES` have an effect
+  when they are given by this version.** Those given before counted for `RENAME
+  TABLE` and materialized views only, on a table or on `*.*`, and still do, so
+  that an upgrade gives no account new rights: repeat the ones you want. `GRANT
+  ALL` is as before.
+- **`DROP TABLE` and `TRUNCATE` refuse a table that another table's foreign key
+  refers to** (3730, 1701), as in MySQL. Migrations that drop the parent first
+  need `SET foreign_key_checks = 0`, or both tables in one `DROP TABLE`.
+- **A string function reads the bytes of a `BIT` column**, not its digits:
+  `CONCAT(b)`, `LENGTH(b)`, `CAST(b AS CHAR)`, `b LIKE '6%'`, `JSON_ARRAY(b)`.
+  Use `b + 0` for the number.
+- A query is stopped when its client disconnects. It ran to its end.
+
+### Added
+
+- `REVOKE ALL PRIVILEGES, GRANT OPTION FROM account [, ...]`, with `IF EXISTS`
+  and `IGNORE UNKNOWN USER`.
+- `CAST(x AS UNSIGNED INTEGER)` and `SIGNED INTEGER`.
+- `ALTER`, `INDEX`, `DROP`, `CREATE` and `REFERENCES` on one table let an account
+  change that table. They took an administrator.
+
+### Fixed
+
+- **`DROP TABLE` of a table others refer to was carried out**, and left foreign
+  keys without a parent.
+- **A long query held up the server's shutdown** until it was done. SIGTERM
+  stops running statements now.
+- **A query ran on after its client had disconnected**, holding a thread and its
+  memory.
+- `b LIKE 'A'` over a `BIT` column found nothing, and string functions read its
+  digits.
+- An insert into a table whose foreign key's parent does not exist is 1452. It
+  was 1146.
+- A number or a date is stored in a `VARBINARY`, `BINARY` or `BLOB` column as its
+  text from any source; from a column of another table it was refused (1366).
+
+### Security
+
+- `GRANT CREATE VIEW`, `CREATE USER`, `CREATE ROLE`, `CREATE TEMPORARY TABLES` and
+  `DROP ROLE` were recorded as `CREATE` and `DROP`. They are not.
+
 ## [1.13.43] - 2026-12-23
 
 MySQL's built-in functions, `SLEEP` and subqueries as operands; and table

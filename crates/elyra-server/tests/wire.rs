@@ -9924,11 +9924,16 @@ async fn information_schema_client_metadata_shapes() {
         )
     );
 
-    // A foreign key can outlive its parent after a DROP TABLE. Introspection
-    // must retain the row and report that the referenced unique key is unknown.
-    c.query_drop("DROP TABLE client_catalog_parent")
-        .await
-        .unwrap();
+    // A foreign key outlives its parent when that is dropped without foreign key
+    // checks. Introspection must retain the row and report that the referenced
+    // unique key is unknown.
+    for sql in [
+        "SET foreign_key_checks = 0",
+        "DROP TABLE client_catalog_parent",
+        "SET foreign_key_checks = 1",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
     let orphaned: (Option<String>, String, String) = c
         .query_first(
             "SELECT unique_constraint_name, table_name, referenced_table_name

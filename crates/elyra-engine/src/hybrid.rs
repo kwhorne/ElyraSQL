@@ -34,6 +34,8 @@ pub(crate) struct Typed {
     pub digits: Option<u8>,
     pub year: bool,
     pub declared_int: Option<DeclaredInt>,
+    /// The width of a BIT: a number, and a binary string where text is read.
+    pub bit: Option<u8>,
 }
 
 impl Typed {
@@ -43,6 +45,7 @@ impl Typed {
             digits: None,
             year: false,
             declared_int: None,
+            bit: None,
         }
     }
 
@@ -53,7 +56,13 @@ impl Typed {
             digits: metadata.fractional_digits,
             year: metadata.year,
             declared_int: metadata.declared_int,
+            bit: metadata.bit,
         }
+    }
+
+    /// Whether a reader of text gets a binary string.
+    fn is_binary(&self) -> bool {
+        self.ty == ColumnType::Bytes || self.bit.is_some()
     }
 
     fn is_date(&self) -> bool {
@@ -75,9 +84,14 @@ impl Typed {
             .precision()
             .zip(other.precision())
             .map(|(a, b)| a.max(b));
+        let ty = match uniontype::merge_types(&self.ty, &other.ty) {
+            ColumnType::Text if self.bit.or(other.bit).is_some() => ColumnType::Bytes,
+            ty => ty,
+        };
         Typed {
-            ty: uniontype::merge_types(&self.ty, &other.ty),
+            ty,
             digits,
+            bit: self.bit.zip(other.bit).map(|(a, b)| a.max(b)),
             year: same && self.year && other.year,
             declared_int: self
                 .declared_int
@@ -129,6 +143,21 @@ fn branches(expr: &Expr) -> Option<Vec<&Expr>> {
     }
 }
 
+/// Whether the function `expr` gives a BIT as MySQL's `IF`, `CASE` and
+/// `NULLIF` do, which is still the BIT to a reader of text. `COALESCE`,
+/// `IFNULL`, `GREATEST` and `LEAST` give its number.
+fn keeps_bit(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => keeps_bit(e),
+        Expr::Case { .. } => true,
+        Expr::Function(f) => {
+            let is = |n: &str| f.name.0[0].value.eq_ignore_ascii_case(n);
+            is("if") || is("nullif")
+        }
+        _ => false,
+    }
+}
+
 /// The common type of `exprs`, `NULL`s aside. `None` when one is not known.
 fn common<'e>(
     exprs: impl IntoIterator<Item = &'e Expr>,
@@ -177,7 +206,13 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         _ => {}
     }
     if let Some(branches) = branches(expr) {
-        return common(branches, column, depth);
+        return Some(match common(branches, column, depth)? {
+            // Their value is a number's, not the column's own.
+            Operand::Of(typed) if typed.bit.is_some() && !keeps_bit(expr) => {
+                Operand::Of(Typed { bit: None, ..typed })
+            }
+            operand => operand,
+        });
     }
     // A date, a time or an interval, where `predicate` types one.
     let as_column = |e: &Expr| {
@@ -214,7 +249,7 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
             }))
         }
         Expr::Substring { expr, .. } | Expr::Trim { expr, .. } => {
-            let binary = static_type(expr, column, depth).is_some_and(|t| t.ty == T::Bytes);
+            let binary = static_type(expr, column, depth).is_some_and(|t| t.is_binary());
             known(if binary { T::Bytes } else { T::Text })
         }
         Expr::Convert {
@@ -273,9 +308,11 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
             if let Some(read) = binary_with(&name) {
                 let args = function_arg_exprs(f).ok()?;
                 let read = args.get(read.start..read.end.min(args.len()));
-                if read.unwrap_or(&[]).iter().any(|e| {
-                    static_type(e, column, depth).is_some_and(|typed| typed.ty == T::Bytes)
-                }) {
+                if read
+                    .unwrap_or(&[])
+                    .iter()
+                    .any(|e| static_type(e, column, depth).is_some_and(|typed| typed.is_binary()))
+                {
                     return known(T::Bytes);
                 }
             }
@@ -731,8 +768,56 @@ pub(crate) fn temporal_text(v: Value, expr: &Expr, schema: &Schema) -> Value {
     }
 }
 
+/// The bytes of a BIT of `width` bits: as many as hold it.
+pub(crate) fn bit_bytes(bits: u64, width: u8) -> Vec<u8> {
+    let from = 8 - usize::from(width.div_ceil(8).clamp(1, 8));
+    bits.to_be_bytes()[from..].to_vec()
+}
+
+/// The width of the BIT that `expr` is; `None` for anything else.
+pub(crate) fn bit_width(expr: &Expr, schema: &Schema) -> Option<u8> {
+    let bit = |c: &ColumnDef| c.result_metadata.bit.is_some();
+    if !schema.columns.iter().any(bit) {
+        return None;
+    }
+    static_type(expr, &|e| in_schema(e, schema), MAX_DEPTH)?.bit
+}
+
+/// A BIT's value (`v`, of `expr`) as the binary string it is to a reader of
+/// text: `CONCAT(b)` over 65 is `A`. Any other value is as it was.
+pub(crate) fn bit_text(v: Value, expr: &Expr, schema: &Schema) -> Value {
+    match v {
+        Value::UInt(bits) => match bit_width(expr, schema) {
+            Some(width) => Value::Bytes(bit_bytes(bits, width)),
+            None => v,
+        },
+        v => v,
+    }
+}
+
+/// [`bit_text`] for a regular expression, which takes a BIT with text where it
+/// refuses any other binary string.
+pub(crate) fn bit_pattern(v: Value, expr: &Expr, schema: &Schema) -> Value {
+    match bit_text(v, expr, schema) {
+        Value::Bytes(bytes) if bit_width(expr, schema).is_some() => {
+            Value::Text(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        v => v,
+    }
+}
+
+/// `v`, the value of `expr`, as a reader of text gets it (see
+/// [`temporal_text`] and [`bit_text`]).
+pub(crate) fn text_value(v: Value, expr: &Expr, schema: &Schema) -> Value {
+    temporal_text(bit_text(v, expr, schema), expr, schema)
+}
+
 /// `v`, of type `own` where known, as a value of `ty`.
 fn convert(v: Value, own: Option<&Typed>, ty: &ColumnType) -> Value {
+    if let (ColumnType::Bytes, Value::UInt(bits), Some(Typed { bit: Some(n), .. })) = (ty, &v, own)
+    {
+        return Value::Bytes(bit_bytes(*bits, *n));
+    }
     if matches!(ty, ColumnType::Text | ColumnType::Bytes) {
         let text = match (&v, own) {
             (

@@ -60,6 +60,8 @@ pub fn canonical(text: &str) -> Option<String> {
 
 /// The type of a VARBINARY, and of a binary string that is no column's.
 pub const VARCHAR: u8 = 15;
+/// The type of a BIT.
+pub const BIT: u8 = 16;
 /// The type of a BLOB.
 pub const BLOB: u8 = 252;
 /// A MEDIUMBLOB.
@@ -258,7 +260,7 @@ impl Json {
     }
 
     /// A binary string in a document, as MySQL shows it: its base64 after the
-    /// type it is of ([`VARCHAR`] or [`BLOB`]).
+    /// type it is of ([`VARCHAR`], [`BIT`] or [`BLOB`]).
     pub fn opaque(bytes: &[u8], field_type: u8) -> Json {
         Json::Str(format!("base64:type{field_type}:{}", to_base64(bytes)))
     }

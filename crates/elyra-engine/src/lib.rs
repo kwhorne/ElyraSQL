@@ -124,6 +124,7 @@ mod regexfn;
 #[cfg(test)]
 mod regexp_function_tests;
 mod renameuser;
+mod revokeall;
 #[cfg(test)]
 mod role_host_tests;
 mod roles;
@@ -202,7 +203,7 @@ pub use session::{client_table_names, Isolation, PreparedGroupCheck, Session};
 pub use sort::cleanup_stale_tempfiles;
 
 use crate::dialect::MySqlDialect;
-use elyra_core::users::RoutineKind;
+use elyra_core::users::{priv_bits, RoutineKind};
 use elyra_core::{CatalogError, ColumnType, Error, Privilege, Result, Schema, Value};
 use elyra_storage::Db;
 use sqlparser::ast::Statement;
@@ -787,6 +788,44 @@ impl Engine {
                     let missing = elyra_core::users::privset_to_names(need_bits & !have);
                     return Err(users::table_denied(sess, user, &missing, &t));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// What a statement that changes the definition of a table takes: the
+    /// privileges `needs` has on each table, granted on it or on all, as in
+    /// MySQL (1142 naming those missing). It used to take the administrator's
+    /// tier, so `GRANT ALTER ON t` gave nothing.
+    async fn authorize_definition(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+        needs: &[(sqlparser::ast::ObjectName, u32)],
+    ) -> Result<()> {
+        let granted = self.statement_privilege(privilege, user, sess).await?;
+        if granted >= Privilege::Admin {
+            return Ok(());
+        }
+        // No account to ask, or a node or a session that is held below it
+        // whatever the account has.
+        let capped = self.node_read_only() || sess.privilege_cap() < Privilege::Admin;
+        if user.is_empty() || self.node_read_only() {
+            return require_privilege(granted, PrivilegedAction::AlterTable);
+        }
+        let stored = users::is_stored_account(sess, user).await?;
+        for (table, need) in needs {
+            let Some(table) = object_name_last(table) else {
+                return require_privilege(granted, PrivilegedAction::AlterTable);
+            };
+            let have = match stored && !capped {
+                true => users::definition_privset(sess, user, &table).await?,
+                false => 0,
+            };
+            if have & need != *need {
+                let missing = elyra_core::users::privset_to_names(need & !have);
+                return Err(users::table_denied(sess, user, &missing, &table));
             }
         }
         Ok(())
@@ -2006,6 +2045,9 @@ impl Engine {
         if head.starts_with("alter table") {
             if let Some(table) = alter_table_keys(trimmed) {
                 let name = mysql_table_name_fragment(&table)?;
+                let needs = [(name.clone(), priv_bits::ALTER)];
+                self.authorize_definition(privilege, user, sess, &needs)
+                    .await?;
                 let table = exec::stored_table_ident(sess, &name)?;
                 if !catalog::exists(sess, &table).await? {
                     return Err(Error::Catalog(
@@ -2133,13 +2175,9 @@ impl Engine {
         // rejects; see `tableopts`. The other specifications run as usual.
         if head.starts_with("alter table") {
             if let Some(alter) = tableopts::alter_table(trimmed) {
-                require_table_privilege(
-                    self.statement_privilege(privilege, user, sess).await?,
-                    PrivilegedAction::AlterTable,
-                    (sess, user, self.node_read_only()),
-                    "ALTER",
-                    &mysql_table_name_fragment(&alter.table)?,
-                )?;
+                let named = mysql_table_name_fragment(&alter.table)?;
+                self.authorize_definition(privilege, user, sess, &[(named, priv_bits::ALTER)])
+                    .await?;
                 let table =
                     exec::stored_table_ident(sess, &mysql_table_name_fragment(&alter.table)?)?;
                 // As for any ALTER, the table must exist (1146).
@@ -2161,15 +2199,8 @@ impl Engine {
                 if let Some(collation) = alter.options.convert {
                     exec::convert_table_collation(sess, &table, collation).await?;
                 }
-                self.apply_table_options(
-                    &alter.table,
-                    &table,
-                    &alter.options,
-                    privilege,
-                    user,
-                    sess,
-                )
-                .await?;
+                self.apply_table_options(&alter.table, &table, &alter.options, sess)
+                    .await?;
                 sess.set_row_count(0);
                 if let Some(QueryResult::Affected(n)) = out.last() {
                     let n = *n;
@@ -2207,7 +2238,7 @@ impl Engine {
                     let out = Box::pin(self.execute_as(&stripped, privilege, user, sess)).await?;
                     let table = exec::stored_table_ident(sess, &object)?;
                     if !existed {
-                        self.apply_table_options(&name, &table, &options, privilege, user, sess)
+                        self.apply_table_options(&name, &table, &options, sess)
                             .await?;
                         // DDL leaves ROW_COUNT() at 0; the counter's MAX()
                         // query moved it.
@@ -2245,13 +2276,9 @@ impl Engine {
                     Box::pin(exec::rename_tables(sess, &pairs)).await?
                 }
                 MysqlRename::Index { table, old, new } => {
-                    require_table_privilege(
-                        self.statement_privilege(privilege, user, sess).await?,
-                        PrivilegedAction::Rename,
-                        (sess, user, self.node_read_only()),
-                        "ALTER",
-                        &table,
-                    )?;
+                    let needs = [(table.clone(), priv_bits::ALTER)];
+                    self.authorize_definition(privilege, user, sess, &needs)
+                        .await?;
                     let table = exec::stored_table_ident(sess, &table)?;
                     own_write_lock(sess, &table)?;
                     with_records_info(exec::rename_index(sess, &table, &old, &new).await?)
@@ -2288,18 +2315,13 @@ impl Engine {
         // frontend so schema tools can remove indexes and keys.
         if let Some(drop) = parse_mysql_drop(trimmed) {
             // `DROP INDEX i ON t` needs INDEX; `ALTER TABLE t DROP ...`, ALTER.
-            let privileges = if head.starts_with("drop") {
-                "INDEX"
+            let need = if head.starts_with("drop") {
+                priv_bits::INDEX
             } else {
-                "ALTER"
+                priv_bits::ALTER
             };
-            require_table_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::AlterTable,
-                (sess, user, self.node_read_only()),
-                privileges,
-                &drop.table,
-            )?;
+            self.authorize_definition(privilege, user, sess, &[(drop.table.clone(), need)])
+                .await?;
             let table = exec::stored_table_ident(sess, &drop.table)?;
             own_write_lock(sess, &table)?;
             let result = match drop.kind {
@@ -2336,10 +2358,6 @@ impl Engine {
 
         // CREATE FULLTEXT INDEX (not reliably parsed by the frontend).
         if head.starts_with("create fulltext index") {
-            require_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::CreateFulltextIndex,
-            )?;
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
             let name = toks
                 .iter()
@@ -2356,6 +2374,9 @@ impl Engine {
                 .find('(')
                 .ok_or_else(|| Error::Parse("CREATE FULLTEXT INDEX requires (columns)".into()))?;
             let table = mysql_table_name_fragment(rest[..open].trim())?;
+            let needs = [(table.clone(), priv_bits::INDEX)];
+            self.authorize_definition(privilege, user, sess, &needs)
+                .await?;
             let table = exec::stored_table_ident(sess, &table)?;
             let close = rest
                 .rfind(')')
@@ -2404,11 +2425,10 @@ impl Engine {
         // ALTER TABLE t DROP|TRUNCATE PARTITION p
         if head.starts_with("alter table") {
             if let Some(change) = mysql_alter_partition(trimmed) {
-                require_privilege(
-                    self.statement_privilege(privilege, user, sess).await?,
-                    PrivilegedAction::AlterPartition,
-                )?;
                 let change = change?;
+                let needs = [(change.table.clone(), priv_bits::ALTER | priv_bits::DROP)];
+                self.authorize_definition(privilege, user, sess, &needs)
+                    .await?;
                 let table = exec::stored_table_ident(sess, &change.table)?;
                 let def = catalog::load(sess, &table).await?;
                 let Some(spec) = catalog::load_partspec(sess, &table).await? else {
@@ -2421,7 +2441,9 @@ impl Engine {
                 let (rows, left) = partdef::changed(spec, shown, &def.schema, &change)?;
                 let name = table.replace('`', "``");
                 let del = format!("DELETE FROM `{name}` WHERE {rows}");
-                Box::pin(self.execute_as(&del, privilege, user, sess)).await?;
+                // By the rights on the definition, checked above: it takes no
+                // DELETE or SELECT.
+                Box::pin(self.execute_as(&del, Privilege::Admin, "", sess)).await?;
                 if change.drop {
                     let enc =
                         bincode::serialize(&left).map_err(|e| Error::Storage(e.to_string()))?;
@@ -3240,19 +3262,19 @@ impl Engine {
         written: &str,
         table: &str,
         options: &tableopts::TableOptions,
-        privilege: Privilege,
-        user: &str,
         sess: &Session,
     ) -> Result<()> {
         if let Some(comment) = &options.comment {
             exec::set_table_comment(sess, table, comment).await?;
         }
         if let Some(next) = options.auto_increment {
-            // MySQL goes no lower than one past the largest value held.
+            // MySQL goes no lower than one past the largest value held, which
+            // it finds itself: the account needs no SELECT.
             let max = match exec::auto_increment_column(sess, table).await? {
                 Some(column) => {
                     let sql = format!("SELECT MAX(`{}`) FROM {written}", column.replace('`', "``"));
-                    let mut out = Box::pin(self.execute_as(&sql, privilege, user, sess)).await?;
+                    let mut out =
+                        Box::pin(self.execute_as(&sql, Privilege::Admin, "", sess)).await?;
                     let mut largest = 0i64;
                     if let Some(QueryResult::Rows(mut rows)) = out.pop() {
                         if let Some(row) = rows.next_batch(1).await?.first() {
@@ -3849,7 +3871,19 @@ impl Engine {
         let effective = self
             .effective_privilege(privilege, user, stmt, sess)
             .await?;
-        require_privilege(effective, PrivilegedAction::Statement(need)).map_err(|error| {
+        let definition = match effective < need {
+            true => definition_needs(sess, stmt),
+            false => None,
+        };
+        if let Some(needs) = &definition {
+            self.authorize_definition(privilege, user, sess, needs)
+                .await?;
+        }
+        let checked = match definition {
+            Some(_) => Ok(()),
+            None => require_privilege(effective, PrivilegedAction::Statement(need)),
+        };
+        checked.map_err(|error| {
             // A session with no account (the MCP server's) keeps the
             // tier's message, MySQL's naming an account; so does a
             // read-only node, whose cap is no missing privilege.
@@ -4100,6 +4134,11 @@ impl Engine {
         ) {
             check_subquery_targets(sess, &stmt).await?;
         }
+        // From here on it is not stopped for its client being gone. A stored
+        // function may write.
+        if statement_writes(&stmt) || !storedfn::recorded_calls(&stmt).is_empty() {
+            sess.cancel_token().writes();
+        }
         match *stmt {
             Statement::Query(q) => {
                 if query_has_from(&q) {
@@ -4248,6 +4287,12 @@ impl Engine {
                             .join(","),
                     ));
                 }
+                let dropped: Vec<String> = targets
+                    .iter()
+                    .filter(|(_, _, temp)| !temp)
+                    .map(|(_, stored, _)| stored.clone())
+                    .collect();
+                exec::refuse_referenced(sess, &dropped, false).await?;
                 for (client, stored, temp) in targets {
                     if temp {
                         exec::drop_temp_table_storage(sess, &stored).await?;
@@ -7155,9 +7200,7 @@ fn spanned_tokens(sql: &str) -> Vec<(SpanTok, std::ops::Range<usize>)> {
 enum PrivilegedAction {
     Rename,
     AlterTable,
-    AlterPartition,
     Backup,
-    CreateFulltextIndex,
     MaterializedViews,
     LoadDataInfile,
     LockTables,
@@ -7176,12 +7219,11 @@ enum PrivilegedAction {
 impl PrivilegedAction {
     fn required(self) -> Privilege {
         match self {
-            Self::AlterPartition | Self::MaterializedViews | Self::LockTables => Privilege::Write,
+            Self::MaterializedViews | Self::LockTables => Privilege::Write,
             Self::Statement(required) => required,
             Self::Rename
             | Self::AlterTable
             | Self::Backup
-            | Self::CreateFulltextIndex
             | Self::LoadDataInfile
             | Self::CreateTrigger
             | Self::DropTrigger
@@ -7198,9 +7240,8 @@ impl PrivilegedAction {
     fn label(self) -> &'static str {
         match self {
             Self::Rename => "RENAME",
-            Self::AlterTable | Self::AlterPartition => "ALTER TABLE",
+            Self::AlterTable => "ALTER TABLE",
             Self::Backup => "BACKUP",
-            Self::CreateFulltextIndex => "CREATE FULLTEXT INDEX",
             Self::MaterializedViews => "materialized views",
             Self::LoadDataInfile => "LOAD DATA INFILE",
             Self::LockTables => "LOCK TABLES",
@@ -7267,24 +7308,74 @@ fn insert_updates(ins: &sqlparser::ast::Insert) -> bool {
     }
 }
 
-/// [`require_privilege`] for an action on `table`, refused as MySQL refuses
-/// it: 1142 naming `privileges` and the table.
-///
-/// A session with no account, and a read-only node -- whose cap is no
-/// missing privilege -- keep the tier's message.
-fn require_table_privilege(
-    granted: Privilege,
-    action: PrivilegedAction,
-    (sess, user, read_only_node): (&Session, &str, bool),
-    privileges: &str,
-    table: &sqlparser::ast::ObjectName,
-) -> Result<()> {
-    require_privilege(granted, action).map_err(|error| match object_name_last(table) {
-        Some(table) if !user.is_empty() && !read_only_node => {
-            users::table_denied(sess, user, privileges, &table)
+/// The privileges `stmt` takes on each table whose definition it changes, or
+/// `None` for a statement that is none of these.
+fn definition_needs(
+    sess: &Session,
+    stmt: &Statement,
+) -> Option<Vec<(sqlparser::ast::ObjectName, u32)>> {
+    use sqlparser::ast::{AlterTableOperation, ObjectType, TableConstraint};
+    // The parents of a statement's foreign keys. A column's own `REFERENCES`
+    // makes none, as in MySQL.
+    let parent = |constraint: &TableConstraint| match constraint {
+        TableConstraint::ForeignKey { foreign_table, .. } => {
+            Some((foreign_table.clone(), priv_bits::REFERENCES))
         }
-        _ => error,
-    })
+        _ => None,
+    };
+    Some(
+        match stmt {
+            Statement::AlterTable {
+                name, operations, ..
+            } => {
+                let mut needs = vec![(name.clone(), priv_bits::ALTER)];
+                for operation in operations {
+                    if let AlterTableOperation::AddConstraint(constraint) = operation {
+                        needs.extend(parent(constraint));
+                    }
+                }
+                needs
+            }
+            Statement::CreateIndex(index) => vec![(index.table_name.clone(), priv_bits::INDEX)],
+            Statement::Truncate { table_names, .. } => table_names
+                .iter()
+                .map(|t| (t.name.clone(), priv_bits::DROP))
+                .collect(),
+            Statement::Drop {
+                object_type: ObjectType::Table,
+                names,
+                temporary: false,
+                ..
+            } => names
+                .iter()
+                .map(|name| (name.clone(), priv_bits::DROP))
+                .collect(),
+            Statement::CreateTable(table) if !table.temporary && !table.or_replace => {
+                // The rows of `CREATE TABLE ... SELECT` are inserted.
+                let rows = match table.query {
+                    Some(_) => priv_bits::INSERT,
+                    None => 0,
+                };
+                let mut needs = vec![(table.name.clone(), priv_bits::CREATE | rows)];
+                needs.extend(table.constraints.iter().filter_map(parent));
+                // The copy shows how its source is defined.
+                needs.extend(
+                    table
+                        .like
+                        .iter()
+                        .map(|like| (like.clone(), priv_bits::SELECT)),
+                );
+                needs
+            }
+            _ => return None,
+        }
+        .into_iter()
+        // A temporary table is the session's own.
+        .filter(|(name, _)| {
+            !object_name_last(name).is_some_and(|name| sess.temp_table(&name).is_some())
+        })
+        .collect(),
+    )
 }
 
 fn require_privilege(granted: Privilege, action: PrivilegedAction) -> Result<()> {

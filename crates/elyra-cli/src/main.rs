@@ -434,6 +434,8 @@ async fn shutdown_signal() -> &'static str {
 /// process exits and the host is perhaps shut down after it.
 fn shut_down(db: &Db, signal: &str) {
     tracing::info!(signal, "shutting down");
+    // Those still running would hold the process until they are done.
+    elyra_core::cancel::stop_all();
     if let Err(e) = db.flush() {
         tracing::error!(error = %e, "final flush failed");
     }

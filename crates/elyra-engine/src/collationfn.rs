@@ -136,6 +136,8 @@ fn of_column(column: &ColumnDef) -> Kind<'static> {
             column.result_metadata.coercibility.map_or(2, i64::from),
         ),
         ColumnType::Bytes | ColumnType::Vector(_) => text(BINARY, 2),
+        // A number to a comparison, which has no use for a collation.
+        ColumnType::UInt if column.result_metadata.bit.is_some() => text(BINARY, 2),
         ColumnType::Json => Kind::JsonColumn,
         _ => Kind::Number,
     }

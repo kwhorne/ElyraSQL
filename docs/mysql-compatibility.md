@@ -209,10 +209,20 @@ Since 1.13.43, measured against MySQL 8.4.3:
   arithmetic and comparisons it is an unsigned number.
 - **A column created before stays the `bigint` it was declared as.** `ALTER
   TABLE t MODIFY b BIT(4)` converts it.
-- Not as in MySQL: a string function over a `BIT` column (`CONCAT(b)`,
-  `LENGTH(b)`, `CAST(b AS CHAR)`) and `JSON_OBJECT` read its number, where MySQL reads its
-  bytes; `IF`, `CASE`, `COALESCE` and a scalar subquery over one give a
-  number; a value over 64 bits is 1406, not 1264.
+- **Where text is read it is a binary string of its bytes**, since the next
+  release: over 65, `CONCAT(b)`, `CAST(b AS CHAR)` and `IF(c, b, 'x')` are
+  `A`, `LENGTH(b)` is 1, `b LIKE 'A'` and `b REGEXP 'A'` are true, and
+  `JSON_ARRAY(b)` is `["base64:type16:QQ=="]`. `HEX(b)`, `GROUP_CONCAT(b)`,
+  arithmetic and comparisons still read the number, as in MySQL: `b = 65`
+  finds the row, and `b = 'A'` compares with 0.
+- Not as in MySQL: a scalar subquery over a `BIT` column, and a column of the
+  outer query in a correlated one, is a number to a string function too; so is
+  a `BIT` in `JSON_ARRAYAGG(b) OVER (...)`. `IF` and `CASE` over two of
+  different width give the wider one's bytes. A `TEXT` or `BLOB` column that is
+  assigned a `BIT` gets its digits (MySQL: its bytes there, digits in a
+  `VARCHAR`). With an index on `b`, MySQL reads the string in `b = 'A'` as
+  bits and finds 65; here the index makes no difference. A value over 64 bits
+  is 1406, not 1264.
 
 ## Table definitions
 
@@ -396,8 +406,25 @@ with the ids of `CONNECTION_ID()` and `SHOW PROCESSLIST`:
   interrupted either; `KILL CONNECTION` closes the connection after it.
 - **Differences.** `KILL CONNECTION` of a connection that runs a statement
   closes it when the statement stops, not before. "Its own connections" are
-  those of the same `'name'@'host'` account; MySQL compares the name alone. A
-  statement whose client disconnects runs on to its end, unless it is killed.
+  those of the same `'name'@'host'` account; MySQL compares the name alone.
+
+### Clients that leave, and shutdown
+
+Since the next release:
+
+- **A query whose client has disconnected is stopped**, as by `KILL
+  CONNECTION`, a second or two after the client left. The server looks once a
+  second, at queries that have run for a second.
+- **A statement that writes runs to its end** and is committed, as in MySQL,
+  whether or not its client waits: `INSERT ... SELECT`, `CALL`, a `SELECT` that
+  calls a stored function, and the statements before the last of a text with
+  several.
+- A client that closes only its sending side and waits for the answer is taken
+  for one that left. No MySQL client does.
+- **At shutdown (SIGTERM, SIGINT) running statements are stopped** where `KILL`
+  would stop them. One that writes is undone, or finishes if its write was
+  already handed to the storage. The process used to wait for a running query,
+  however long it took.
 
 ## Warnings
 
@@ -1656,6 +1683,14 @@ gaps:
 - `DROP TABLE` of a table that does not exist is 1051 (*Unknown table
   'db.t'*, naming every missing one), as in MySQL, and drops none of the
   others. It was 1146.
+- **A table that another table's foreign key refers to is not dropped or
+  truncated**, since the next release: 3730 for `DROP TABLE`, 1701 for
+  `TRUNCATE`, as in MySQL. Drop the referring tables first or in the same
+  statement, or `SET foreign_key_checks = 0`. With the parent gone, an insert
+  into the child is 1452. The check is made when the statement starts: a child
+  table created in another session at that moment is not seen. `ALTER TABLE p
+  DROP PRIMARY KEY` or `DROP COLUMN` of a key others refer to is 1235 (MySQL:
+  1553, 1829), and `MODIFY` may change its type (MySQL: 3780).
 - `SHOW` and `information_schema` cover what GUI tools and drivers need to
   connect and browse (`tables`, `columns`, `engines`, `schemata`, `views`,
   `routines`, `triggers`, `events`, `statistics`, `partitions`), and what

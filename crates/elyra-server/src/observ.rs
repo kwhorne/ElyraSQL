@@ -6,11 +6,12 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use elyra_core::cancel::QueryCancel;
 use elyra_engine::kill::Kill;
+use tokio::net::TcpStream;
 use tracing::warn;
 
 use crate::commands::{self, Commands};
@@ -257,6 +258,8 @@ struct ProcEntry {
     current: Option<(String, Instant)>,
     /// What stops it, or the whole connection: `KILL`.
     cancel: Arc<QueryCancel>,
+    /// Its client's socket, to see whether the client is still there.
+    socket: Weak<TcpStream>,
 }
 
 /// A statement of a connection, listed and open to `KILL QUERY` until this is
@@ -292,7 +295,13 @@ impl ProcRegistry {
         }
     }
 
-    pub fn register(&self, id: u32, host: String, cancel: Arc<QueryCancel>) {
+    pub fn register(
+        &self,
+        id: u32,
+        host: String,
+        cancel: Arc<QueryCancel>,
+        socket: Weak<TcpStream>,
+    ) {
         self.inner.lock().unwrap().insert(
             id,
             ProcEntry {
@@ -301,6 +310,7 @@ impl ProcRegistry {
                 connected_at: Instant::now(),
                 current: None,
                 cancel,
+                socket,
             },
         );
     }
@@ -333,6 +343,9 @@ impl ProcRegistry {
         if !started {
             return None;
         }
+        if commands::is_query(sql) {
+            running.cancel.reads();
+        }
         if let Some(e) = self.inner.lock().unwrap().get_mut(&id) {
             e.current = Some((truncate(sql, 1000), Instant::now()));
         }
@@ -362,6 +375,35 @@ impl ProcRegistry {
             false => target.cancel.kill_query(),
         }
         Ok(())
+    }
+
+    /// Stop the queries whose clients are gone. Only those that have run for
+    /// `after`: by then a statement that writes has said so
+    /// ([`QueryCancel::writes`]).
+    fn stop_abandoned(&self, after: Duration) {
+        for entry in self.inner.lock().unwrap().values() {
+            let long = matches!(&entry.current, Some((_, since)) if since.elapsed() >= after);
+            if long
+                && entry.cancel.only_reads()
+                && entry
+                    .socket
+                    .upgrade()
+                    .is_some_and(|s| crate::killable::client_gone(&s))
+            {
+                entry.cancel.abandon();
+            }
+        }
+    }
+
+    /// Look for them every second, for as long as the server runs.
+    pub async fn watch_clients(self: Arc<Self>) {
+        const EVERY: Duration = Duration::from_secs(1);
+        let mut tick = tokio::time::interval(EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.stop_abandoned(EVERY);
+        }
     }
 
     fn end_query(&self, id: u32) {

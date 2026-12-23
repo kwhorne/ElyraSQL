@@ -366,3 +366,7 @@ reports both. `DEFINER = account` is also accepted on `CREATE PROCEDURE`,
 DROP TABLE members;
 DROP TABLE IF EXISTS members;
 ```
+
+A table that another table's foreign key refers to is refused (3730), unless
+that table is dropped in the same statement or `foreign_key_checks` is 0.
+`TRUNCATE TABLE` refuses it with 1701.

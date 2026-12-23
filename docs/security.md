@@ -122,9 +122,21 @@ Notes and current limitations:
   `DELETE` are checked individually against the target table's effective grant
   (global ∪ per-table ∪ role-inherited), so a user granted only `INSERT` cannot
   `UPDATE`/`DELETE`, and revoking one write privilege blocks *only* that action.
-  Administrative statements and DDL (`CREATE`/`DROP`/`ALTER`/`CREATE INDEX`,
-  triggers, `BACKUP`, `LOAD DATA`, ...) are gated at the `admin`
-  tier (`GRANT ALL`/`GRANT OPTION`/`SUPER`).
+- **Changing tables** takes the privileges it takes in MySQL, on `*.*` or on
+  the table, since the next release: `ALTER` for `ALTER TABLE`, `INDEX` for
+  `CREATE INDEX` and `DROP INDEX`, `DROP` for `DROP TABLE` and `TRUNCATE`,
+  `ALTER` and `DROP` for dropping or truncating a partition, and `CREATE` for
+  `CREATE TABLE` -- with `INSERT` for `CREATE TABLE ... AS SELECT`, `SELECT` on
+  the source of `LIKE`, and `REFERENCES` on a table a foreign key refers to.
+  **Grants of these made by an earlier version do not count** here: they had
+  an effect on `RENAME TABLE` and materialized views only, and still have, and
+  an upgrade gives no account new rights. Grant them again.
+- Other administrative statements (triggers, `CREATE VIEW`, `BACKUP`, `LOAD
+  DATA`, ...) are gated at the `admin` tier (`GRANT ALL`/`GRANT
+  OPTION`/`SUPER`).
+- `REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'app'` takes every privilege from
+  the account, on `*.*`, tables, columns and routines, since the next release.
+  Its roles stay, as in MySQL.
 - **Stored procedures and functions** take `EXECUTE`, `CREATE ROUTINE` and
   `ALTER ROUTINE`, on `*.*` or, the first and the last, on one of them: `GRANT
   EXECUTE ON PROCEDURE p TO 'app'`. A routine runs with its definer's rights
