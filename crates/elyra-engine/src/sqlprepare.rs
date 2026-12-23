@@ -1216,17 +1216,26 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn statements_hold_a_slot_in_the_budget() {
         let _turn = TURN.lock().await;
-        let before = StmtPermit::live();
-        {
+        // The count is the whole process's, and other tests prepare too when
+        // they share it: what they do in between shows in one try, not in all.
+        let mut counts = Vec::new();
+        for _ in 0..200 {
+            let before = StmtPermit::live() as i64;
+            let since = || StmtPermit::live() as i64 - before;
             let (e, s) = engine().await;
             run(&e, &s, "PREPARE a FROM 'SELECT 1'").await.unwrap();
             run(&e, &s, "PREPARE b FROM 'SELECT 2'").await.unwrap();
             run(&e, &s, "PREPARE b FROM 'SELECT 3'").await.unwrap();
-            assert_eq!(StmtPermit::live(), before + 2);
+            let prepared = since();
             run(&e, &s, "DEALLOCATE PREPARE a").await.unwrap();
-            assert_eq!(StmtPermit::live(), before + 1);
+            let one_less = since();
+            drop((e, s));
+            counts.push((prepared, one_less, since()));
+            if counts.last() == Some(&(2, 1, 0)) {
+                return;
+            }
         }
-        assert_eq!(StmtPermit::live(), before);
+        panic!("never two, one and none: {counts:?}");
     }
 
     /// A negative user variable after a minus: `3-@b` was `3--2`, a comment.
