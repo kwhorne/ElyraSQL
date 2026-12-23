@@ -17,6 +17,22 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.43"
+
+    A 1.13.42 database opens in 1.13.43 without conversion, and no
+    configuration changes are needed. **Migrations with `FIRST` or `AFTER` now
+    give new tables the column order MySQL gives them**; it was ignored.
+    Existing tables stay as they are, so an `INSERT` without a column list may
+    fit one and not the other: name the columns.
+
+    A new `BIT` column reaches drivers as bytes, not as a number. `UNHEX`,
+    `CHAR` and `FROM_BASE64` return binary strings, which are compared exactly.
+    A strict `INSERT ... SELECT` that sums text or cuts a value is refused.
+    `utc_date`, `utc_time` and `utc_timestamp` are functions without
+    parentheses too: quote a column with such a name, also in a view. Tools
+    that compare with saved `SHOW CREATE TABLE` text show every table as
+    changed, once.
+
 !!! note "Upgrading to 1.13.42"
 
     A 1.13.41 database opens in 1.13.42 without conversion, and no
@@ -1329,8 +1345,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.42   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.42
+docker pull ghcr.io/kwhorne/elyrasql:1.13.43   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.43
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

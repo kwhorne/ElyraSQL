@@ -6,6 +6,14 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.43] - 2026-12-23
+
+MySQL's built-in functions, `SLEEP` and subqueries as operands; and table
+definitions as in MySQL: `FIRST` and `AFTER` place the column, `BIT(n)` is a
+type, and `SHOW CREATE TABLE` has MySQL's form. Fixes wrong rows beside an
+`ALTER TABLE` and in joins over an index of another collation. Several results
+change to MySQL's: read the list below before you upgrade.
+
 ### Upgrading
 
 - **Binary strings are compared exactly in more places.** `UNHEX`, `CHAR`,
@@ -21,8 +29,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `GROUP_CONCAT` past `group_concat_max_len` 1260: an `INSERT ... SELECT` that
   stored the result fails, as in MySQL.
 - `RAND(n)` gives MySQL's sequence for `n`. The argument was ignored.
-- **`^` binds more tightly than `*`, `&` and `|`**, as in MySQL: `6 & 5 ^ 3` is 6.
-  It was 7. Parenthesised expressions are unaffected.
+- **`^` binds more tightly than `*`, `&` and `|`, and `<<` and `>>` more
+  tightly than `&`**, as in MySQL: `6 & 5 ^ 3` is 6 (was 7), and `4 & 1 << 2`
+  is 4. Expressions with parentheses are unaffected.
 - `RAND()`, `UUID()`, `NOW()`, `SLEEP()`, `USER()` and the like are refused in
   a new generated column (3763) or CHECK (3814). Existing tables keep theirs,
   but a dump of one is refused until the expression is changed.
