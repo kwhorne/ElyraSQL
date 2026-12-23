@@ -699,6 +699,15 @@ pub(crate) fn clause_sql(spec: &PartitionSpec) -> String {
     if spec.method == "HASH" && spec.parts.is_empty() {
         return format!("{head}\nPARTITIONS {} */", spec.hash_count);
     }
+    // MySQL quotes a partition's name only where it has to.
+    let plain = |name: &str| {
+        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && (name.len() == 1
+                || sqlparser::keywords::ALL_KEYWORDS
+                    .binary_search(&name.to_ascii_uppercase().as_str())
+                    .is_err())
+    };
     let shown = |(at, part): (usize, &PartitionDef)| {
         let bound = shown_bound(spec, at);
         let values = match spec.method.as_str() {
@@ -706,10 +715,11 @@ pub(crate) fn clause_sql(spec: &PartitionSpec) -> String {
             _ if bound == MAXVALUE && !columns => format!("LESS THAN {MAXVALUE}"),
             _ => format!("LESS THAN ({bound})"),
         };
-        format!(
-            "PARTITION `{}` VALUES {values} ENGINE = InnoDB",
-            part.name.replace('`', "``")
-        )
+        let name = match plain(&part.name) {
+            true => part.name.clone(),
+            false => format!("`{}`", part.name.replace('`', "``")),
+        };
+        format!("PARTITION {name} VALUES {values} ENGINE = InnoDB")
     };
     let parts: Vec<String> = spec.parts.iter().enumerate().map(shown).collect();
     format!("{head}\n({}) */", parts.join(",\n "))

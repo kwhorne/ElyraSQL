@@ -20,7 +20,7 @@
 
 use std::any::TypeId;
 
-use sqlparser::ast::{Expr, Statement};
+use sqlparser::ast::{BinaryOperator, Expr, Statement};
 use sqlparser::dialect::{Dialect, Precedence};
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
@@ -181,6 +181,10 @@ fn prefix(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
     None
 }
 
+/// What binds as `<<` and `>>` do in MySQL: below `+` and above `&`, where
+/// sqlparser has them under `&` (`4 & 1 << 2` is 4).
+const SHIFT: u8 = 27;
+
 /// `v MEMBER OF (doc)`, `a SOUNDS LIKE b`, `a << b` and `a >> b`.
 fn infix(parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<Result<Expr, ParserError>> {
     if crate::callform::at_sounds_like(parser) {
@@ -190,23 +194,20 @@ fn infix(parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<Result<Expr
         return Some(jsonvalue::parse_member_of(parser, expr));
     }
     let op = match parser.peek_token().token {
-        Token::ShiftLeft => sqlparser::ast::BinaryOperator::PGBitwiseShiftLeft,
-        Token::ShiftRight => sqlparser::ast::BinaryOperator::PGBitwiseShiftRight,
+        Token::ShiftLeft => BinaryOperator::PGBitwiseShiftLeft,
+        Token::ShiftRight => BinaryOperator::PGBitwiseShiftRight,
         _ => return None,
     };
     parser.next_token();
-    Some(
-        parser
-            .parse_subexpr(precedence)
-            .map(|right| Expr::BinaryOp {
-                left: Box::new(expr.clone()),
-                op,
-                right: Box::new(right),
-            }),
-    )
+    Some(parser.parse_subexpr(SHIFT).map(|right| Expr::BinaryOp {
+        left: Box::new(expr.clone()),
+        op,
+        right: Box::new(right),
+    }))
 }
 
-/// MySQL's precedence for `->`, `->>`, `^`, `MEMBER OF` and `SOUNDS LIKE`.
+/// MySQL's precedence for `->`, `->>`, `^`, `<<`, `>>`, `MEMBER OF` and
+/// `SOUNDS LIKE`.
 fn precedence(dialect: &dyn Dialect, parser: &Parser) -> Option<Result<u8, ParserError>> {
     match parser.peek_token().token {
         // Above multiplication (and unary minus): `column->path` is a
@@ -216,6 +217,7 @@ fn precedence(dialect: &dyn Dialect, parser: &Parser) -> Option<Result<u8, Parse
         // A predicate on a bit expression, as `IN` is in MySQL: above `=`
         // (`a = b MEMBER OF (d)` is `a = (b MEMBER OF (d))`), below `|`
         // and arithmetic (`a + 1 MEMBER OF (d)` tests `a + 1`).
+        Token::ShiftLeft | Token::ShiftRight => Some(Ok(SHIFT)),
         _ if jsonvalue::at_member_of(parser) || crate::callform::at_sounds_like(parser) => {
             Some(Ok(dialect.prec_value(Precedence::Pipe)))
         }
@@ -224,8 +226,8 @@ fn precedence(dialect: &dyn Dialect, parser: &Parser) -> Option<Result<u8, Parse
 }
 
 /// sqlparser's generic dialect with the same additions as [`MySqlDialect`].
-/// A statement the MySQL dialect refuses -- `GROUP BY ... WITH ROLLUP`, the
-/// `<<` and `>>` operators -- is parsed again with this one, and without the
+/// A statement the MySQL dialect refuses -- `GROUP BY ... WITH ROLLUP` -- is
+/// parsed again with this one, and without the
 /// additions `!x`, `->` next to an operator, `MEMBER OF` and `JSON_VALUE`
 /// failed or parsed wrongly there.
 #[derive(Debug, Default, Clone, Copy)]

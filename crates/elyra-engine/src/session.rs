@@ -68,6 +68,9 @@ struct TxnState {
     /// The transaction wrote a schema key: its own reads of the schema must
     /// see that write, which no cache holds.
     schema_writes: bool,
+    /// Whether a table's definition was being changed when the snapshot was
+    /// taken, which the schema caches may not show.
+    past_caches: bool,
     /// The transaction is one statement's own (see
     /// [`Session::begin_statement`]), not the client's.
     statement: bool,
@@ -323,6 +326,37 @@ impl Drop for FunctionCall<'_> {
             .pop();
         self.0.leave_call();
     }
+}
+
+/// Taken shared by a commit of rows and exclusively by one that changes a
+/// table's definition, so that rows laid out by a definition are never
+/// committed after another has taken its place: an INSERT that ran beside
+/// `ALTER TABLE t MODIFY c INT FIRST` would store its values in the wrong
+/// columns.
+static DEFINITIONS: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+/// What a commit fails with whose rows another definition laid out.
+fn definition_changed(table: &str) -> Error {
+    Error::Conflict(format!("the definition of table '{table}' changed"))
+}
+
+/// Where the layout of a table's rows is stored: its definition, and the
+/// generation of its keys.
+fn definition_keys(table: &str) -> Vec<Vec<u8>> {
+    vec![
+        crate::catalog::catalog_key(table),
+        crate::catalog::generation_key(table),
+    ]
+}
+
+/// The table whose row `key` is, by the name its definition is stored under.
+fn row_table(key: &[u8]) -> Option<&[u8]> {
+    let split = |text: &'_ [u8]| text.windows(2).position(|w| w == b"::");
+    let mut rest = key.strip_prefix(b"data::")?;
+    if rest.starts_with(b"\0generation_") {
+        rest = &rest[split(rest)? + 2..];
+    }
+    Some(&rest[..split(rest)?])
 }
 
 /// Whether a write of `key` changes the schema a cache may hold: a table, a
@@ -1552,6 +1586,41 @@ impl Session {
         Ok(())
     }
 
+    /// Have other sessions' writes to `tables` wait until the guards are
+    /// dropped, for a statement that rewrites them. Nothing to take where this
+    /// session has locked tables itself.
+    pub(crate) async fn lock_out_writers(&self, tables: &[String]) -> Result<Vec<LockGuard>> {
+        let mut guards = Vec::with_capacity(tables.len());
+        if self.holds_table_locks() {
+            return Ok(guards);
+        }
+        for table in tables {
+            let wait = std::time::Duration::from_secs(10);
+            guards.push(
+                self.locks
+                    .acquire(table, LockMode::Shared, true, wait, &self.cancel)
+                    .await?,
+            );
+        }
+        Ok(guards)
+    }
+
+    /// The table `old`, which this session has locked, is called `new` now.
+    pub(crate) async fn rename_held_lock(&self, old: &str, new: &str) -> Result<()> {
+        let Some(mode) = self.held_lock(old).filter(|_| self.holds_table_locks()) else {
+            return Ok(());
+        };
+        let wait = std::time::Duration::from_secs(10);
+        let renamed = self
+            .locks
+            .acquire(new, mode, true, wait, &self.cancel)
+            .await?;
+        let mut held = self.held_locks.lock().unwrap();
+        held.retain(|guard| !guard.table().eq_ignore_ascii_case(old));
+        held.push(renamed);
+        Ok(())
+    }
+
     /// Release the table locks of `LOCK TABLES`, not a global read lock, as
     /// a transaction's start does in MySQL.
     pub fn release_table_locks(&self) {
@@ -2217,6 +2286,7 @@ impl Session {
             Some(tx) => {
                 !tx.serializable
                     && !tx.schema_writes
+                    && !tx.past_caches
                     && tx.schema_tag == crate::catalog::cache_tag()
             }
         }
@@ -2318,6 +2388,7 @@ impl Session {
         // the tag on, and the caches are not used (see `schema_cache_ok`).
         let schema_tag = crate::catalog::cache_tag();
         let snapshot = self.db.snapshot()?;
+        let past_caches = self.db.definition_generation().is_none();
         let serializable = *self.isolation.lock().unwrap() == Isolation::Serializable;
         *self.txn.lock().unwrap() = Some(TxnState {
             snapshot,
@@ -2335,6 +2406,7 @@ impl Session {
             mem: 0,
             schema_tag,
             schema_writes: false,
+            past_caches,
             statement: false,
         });
         Ok(())
@@ -2492,6 +2564,49 @@ impl Session {
         Ok(())
     }
 
+    /// Keep `def`, loaded when [`elyra_storage::schema_generation`] was `seen`
+    /// or later, from being changed while rows laid out by it are committed
+    /// outside a transaction. An error when it already has been.
+    pub(crate) async fn hold_definition(
+        &self,
+        def: &crate::catalog::TableDef,
+        seen: u64,
+    ) -> Result<tokio::sync::RwLockReadGuard<'static, ()>> {
+        let held = DEFINITIONS.read().await;
+        if elyra_storage::schema_generation() != seen {
+            let stored = self.db.multi_get(definition_keys(&def.name)).await?;
+            let generation = (def.storage_generation != 0)
+                .then(|| def.storage_generation.to_le_bytes().to_vec());
+            if stored != [Some(def.encode()?), generation] {
+                return Err(definition_changed(&def.name));
+            }
+        }
+        Ok(held)
+    }
+
+    /// Refuse to commit rows of a table whose definition is not the one of
+    /// the transaction's snapshot any more.
+    async fn check_definitions(
+        &self,
+        snapshot: &elyra_storage::Snapshot,
+        keys: impl Iterator<Item = &Vec<u8>>,
+    ) -> Result<()> {
+        let mut tables: Vec<&[u8]> = Vec::new();
+        for table in keys.filter_map(|key| row_table(key)) {
+            if !tables.contains(&table) {
+                tables.push(table);
+            }
+        }
+        for table in tables {
+            let table = String::from_utf8_lossy(table);
+            let keys = definition_keys(&table);
+            if snapshot.multi_get(&keys)? != self.db.multi_get(keys).await? {
+                return Err(definition_changed(&table));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn commit(&self) -> Result<()> {
         let result = self.commit_staged().await;
         self.end_txn_temp_tables(result.is_ok());
@@ -2518,8 +2633,9 @@ impl Session {
             undo: _,
             mem: _,
             undo_mem: _,
-            schema_tag: _,
+            schema_tag,
             schema_writes: _,
+            past_caches: _,
             statement: _,
         } = tx;
         // Nothing written, nothing locked, no reads to validate: there is
@@ -2532,6 +2648,17 @@ impl Session {
         }
         let catalog_changed = puts.keys().any(|key| changes_schema(key))
             || deletes.iter().any(|key| changes_schema(key));
+
+        let (_shared, _exclusive);
+        if catalog_changed {
+            _exclusive = DEFINITIONS.write().await;
+        } else {
+            _shared = DEFINITIONS.read().await;
+        }
+        if elyra_storage::schema_generation() != schema_tag.1 {
+            self.check_definitions(&snapshot, puts.keys().chain(&deletes))
+                .await?;
+        }
 
         let ranges = if serializable {
             coalesce_ranges(ranges)
@@ -2724,48 +2851,90 @@ impl Session {
         end: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        // Snapshot + overlay entries within [start, end), if in a transaction.
-        let plan = {
-            let mut guard = self.txn.lock().unwrap();
-            match guard.as_mut() {
+        if !self.in_txn() {
+            return self.db.scan_range(start, end, limit).await;
+        }
+        // Boxed: every read's future holds this one.
+        Box::pin(self.scan_range_in_txn(start, end, limit)).await
+    }
+
+    async fn scan_range_in_txn(
+        &self,
+        mut start: Vec<u8>,
+        end: Option<Vec<u8>>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let mut recorded = false;
+        loop {
+            // The snapshot, and the first of the transaction's own writes in
+            // [start, end): up to `bound`, if there are more. Taking all of
+            // them for every batch made a scan over many rows the
+            // transaction wrote quadratic.
+            let wanted = limit - out.len();
+            let mut bound: Option<Vec<u8>> = None;
+            let plan = match self.txn.lock().unwrap().as_mut() {
                 None => None,
                 Some(tx) => {
-                    if tx.serializable && !is_meta(&start) {
+                    if tx.serializable && !recorded && !is_meta(&start) {
                         // Record the scanned range for phantom validation.
                         tx.ranges.push((start.clone(), end.clone()));
+                        recorded = true;
                     }
+                    let most = wanted.max(1024);
+                    let in_range = |k: &Vec<u8>| end.as_ref().is_none_or(|e| k < e);
+                    let puts = tx.puts.range(start.clone()..).take_while(|p| in_range(p.0));
+                    let deletes = tx
+                        .deletes
+                        .range(start.clone()..)
+                        .take_while(|k| in_range(k));
                     let mut overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-                    let upper = end.clone();
-                    let in_range =
-                        |k: &Vec<u8>| k >= &start && upper.as_ref().is_none_or(|e| k < e);
-                    for (k, v) in tx.puts.range(start.clone()..) {
-                        if !in_range(k) {
-                            break;
-                        }
+                    let mut taken = 0;
+                    for (k, v) in puts.take(most) {
                         overlay.insert(k.clone(), Some(v.clone()));
+                        taken += 1;
                     }
-                    for k in tx.deletes.range(start.clone()..) {
-                        if !in_range(k) {
-                            break;
-                        }
+                    if taken == most {
+                        bound = overlay.last_key_value().map(|(k, _)| k.clone());
+                    }
+                    let mut last = None;
+                    taken = 0;
+                    for k in deletes.take(most) {
                         overlay.insert(k.clone(), None);
+                        last = Some(k);
+                        taken += 1;
+                    }
+                    if taken == most && bound.as_ref().is_none_or(|b| last.is_some_and(|k| k < b)) {
+                        bound = last.cloned();
                     }
                     Some((tx.snapshot.clone(), overlay))
                 }
+            };
+            let Some((snap, mut overlay)) = plan else {
+                return self.db.scan_range(start, end, limit).await;
+            };
+            // The first key after `bound`.
+            let next = bound.map(|mut key| {
+                key.push(0);
+                key
+            });
+            if let Some(next) = &next {
+                overlay.split_off(next);
             }
-        };
-        match plan {
-            None => self.db.scan_range(start, end, limit).await,
-            Some((snap, overlay)) => {
-                spawn(move || {
-                    merge_overlay(
-                        |from, n| snap.scan_range(from, end.as_deref(), n),
-                        start,
-                        &overlay,
-                        limit,
-                    )
-                })
-                .await
+            let until = next.clone().or_else(|| end.clone());
+            let rows = spawn(move || {
+                merge_overlay(
+                    |from, n| snap.scan_range(from, until.as_deref(), n),
+                    start,
+                    &overlay,
+                    wanted,
+                )
+            })
+            .await?;
+            out.extend(rows);
+            match next {
+                Some(next) if out.len() < limit => start = next,
+                _ => return Ok(out),
             }
         }
     }
@@ -2896,6 +3065,10 @@ impl Session {
             .filter(|k| k.starts_with(b"meta::autoinc::") || k.starts_with(b"meta::rowid::"))
             .cloned()
             .collect();
+        let _exclusive = match catalog_changed {
+            true => Some(DEFINITIONS.write().await),
+            false => None,
+        };
         let result = self.db.commit(puts, deletes).await;
         if result.is_ok() {
             crate::idalloc::forget_deleted(self.db_id(), &forget);
@@ -3204,6 +3377,69 @@ mod time_zone_tests {
             "+14:01", "+15:00", "+2", "02:00", "UTC", "SYSTEM", "+ab:cd", "+00:60", "",
         ] {
             assert_eq!(parse_utc_offset_minutes(bad), None, "{bad:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod own_writes_tests {
+    use super::Session;
+
+    /// A transaction's scan over more of its own writes than one part of the
+    /// scan takes in gives every row once, in order.
+    #[tokio::test]
+    async fn a_scan_reads_a_transactions_own_writes_in_parts() {
+        let db = elyra_storage::Db::in_memory().unwrap();
+        let session = Session::new(
+            db.clone(),
+            std::sync::Arc::new(crate::lockmgr::LockManager::new()),
+        );
+        let key = |i: u32| format!("data::t::{i:06}").into_bytes();
+        // Runs of rows that are committed, added, replaced and deleted, some
+        // of them longer than a part.
+        let state = |i: u32| match i % 9000 {
+            0..=2999 => (true, false, i.is_multiple_of(7)),
+            3000..=5999 => (i.is_multiple_of(2), !i.is_multiple_of(3), false),
+            _ => (true, i % 1500 < 20, i % 1500 >= 20),
+        };
+        let (mut committed, mut puts, mut deletes) = (Vec::new(), Vec::new(), Vec::new());
+        let mut want = Vec::new();
+        for i in 0..18_000 {
+            let (is_committed, is_put, is_deleted) = state(i);
+            if is_committed {
+                committed.push((key(i), b"old".to_vec()));
+            }
+            if is_put {
+                puts.push((key(i), b"new".to_vec()));
+            }
+            if is_deleted {
+                deletes.push(key(i));
+            }
+            if is_put {
+                want.push((key(i), b"new".to_vec()));
+            } else if is_committed && !is_deleted {
+                want.push((key(i), b"old".to_vec()));
+            }
+        }
+        db.commit(committed, vec![]).await.unwrap();
+        session.begin().unwrap();
+        session.commit_write(puts, deletes).await.unwrap();
+        for limit in [7, 1000, 1024, 4096, 100_000] {
+            let mut got = Vec::new();
+            let mut after = None;
+            loop {
+                let batch = session
+                    .scan_batch(b"data::t::".to_vec(), after, limit)
+                    .await
+                    .unwrap();
+                after = batch.last().map(|(key, _)| key.clone());
+                let short = batch.len() < limit;
+                got.extend(batch);
+                if short {
+                    break;
+                }
+            }
+            assert!(got == want, "in batches of {limit}");
         }
     }
 }

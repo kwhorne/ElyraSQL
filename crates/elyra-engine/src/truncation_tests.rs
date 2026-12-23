@@ -559,10 +559,10 @@ async fn show_create_table_round_trips_enum_and_set() {
     .await;
     let shown = create_statement(&e, &s, "en").await;
     assert!(
-        shown.contains("`sz` ENUM('small','Large','it''s') NOT NULL DEFAULT 'small'"),
+        shown.contains("`sz` enum('small','Large','it''s') NOT NULL DEFAULT 'small'"),
         "{shown}"
     );
-    assert!(shown.contains("`st` SET('a','b')"), "{shown}");
+    assert!(shown.contains("`st` set('a','b')"), "{shown}");
     assert_eq!(shown.matches("CHECK").count(), 1, "{shown}");
     // Restored under another name, it is the same table.
     run(&e, &s, &shown.replacen("`en`", "`en2`", 1)).await;
@@ -598,8 +598,8 @@ async fn show_create_table_round_trips_enum_and_set() {
     .unwrap();
     let old = create_statement(&e, &s, "en").await;
     // A `text` of that release holds any length, so it is shown as the
-    // `LONGTEXT` it behaves as (see `text_limit_tests`).
-    assert!(old.contains("`sz` LONGTEXT NOT NULL"), "{old}");
+    // `longtext` it behaves as (see `text_limit_tests`).
+    assert!(old.contains("`sz` longtext NOT NULL"), "{old}");
     assert_eq!(old.matches("CHECK").count(), 3, "{old}");
     run(&e, &s, &old.replacen("`en`", "`en3`", 1)).await;
     assert_eq!(

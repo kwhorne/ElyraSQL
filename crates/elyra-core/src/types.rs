@@ -161,6 +161,9 @@ pub struct ResultColumnMetadata {
     /// `MIN`/`MAX` of one. Its integer value is a year (0 for 0000), written
     /// to a column by MySQL's YEAR rules and sent with the YEAR type code.
     pub year: bool,
+    /// The width of a `BIT(n)` column, and of `MIN`/`MAX` of one. Its value
+    /// is an unsigned integer, sent as the bytes the width takes.
+    pub bit: Option<u8>,
     /// A YEAR column's own value, which MySQL describes as `ZEROFILL` and
     /// sends four digits wide (`0000`); an expression's YEAR goes out as it
     /// is (`0`).
@@ -441,6 +444,7 @@ mod schema_metadata_tests {
                     character_max_length: Some(64),
                     fractional_digits: None,
                     year: false,
+                    bit: None,
                     zerofill: false,
                     hybrid: false,
                     declared_int: None,

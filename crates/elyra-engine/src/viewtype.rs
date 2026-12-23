@@ -29,6 +29,8 @@ pub(crate) struct ViewColumn {
     /// A column taken as it is from a table keeps the table's default; a
     /// computed one that cannot be NULL shows its type's implicit default.
     pub default: Option<String>,
+    /// What `Extra` says of it, for such a column.
+    pub extra: String,
     /// For an integer literal, its digits: `0` is an `int` to show, but one
     /// digit to arithmetic (`IF(c, amt, 0)` is `decimal(10,2)`).
     pub literal_digits: Option<u64>,
@@ -79,6 +81,7 @@ fn column(declaration: ColumnDeclaration, nullable: bool) -> ViewColumn {
         nullable,
         collation: Collation::Ci,
         default: None,
+        extra: String::new(),
         literal_digits: None,
     }
 }
@@ -395,6 +398,7 @@ fn common(values: &[ViewColumn], nullable: bool) -> Option<ViewColumn> {
         return Some(ViewColumn {
             nullable,
             default: None,
+            extra: String::new(),
             literal_digits: None,
             ..first.clone()
         });
@@ -805,7 +809,11 @@ fn with_implicit_default(c: ViewColumn) -> ViewColumn {
     let default = (!c.nullable)
         .then(|| implicit_default(&c.declaration))
         .flatten();
-    ViewColumn { default, ..c }
+    ViewColumn {
+        default,
+        extra: String::new(),
+        ..c
+    }
 }
 
 fn cast(
@@ -882,6 +890,7 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         _ => ViewColumn {
             nullable: true,
             default: None,
+            extra: String::new(),
             ..c
         },
     };
@@ -918,6 +927,7 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         "min" | "max" => ViewColumn {
             nullable: true,
             default: None,
+            extra: String::new(),
             ..arg(0)?
         },
         "group_concat" => named("text", true),
@@ -1135,6 +1145,7 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
                 "date" | "datetime" | "timestamp" => ViewColumn {
                     nullable: true,
                     default: None,
+                    extra: String::new(),
                     ..d
                 },
                 _ => return None,
@@ -1159,6 +1170,7 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
                 _ => ViewColumn {
                     nullable: true,
                     default: None,
+                    extra: String::new(),
                     ..c
                 },
             }
@@ -1275,6 +1287,7 @@ mod tests {
             nullable,
             collation: Collation::Ci,
             default: None,
+            extra: String::new(),
             literal_digits: None,
         })
     }

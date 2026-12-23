@@ -26,6 +26,17 @@ async fn check(cases: &[(&str, &[&str])]) {
         if got != *want {
             wrong.push(format!("{sql}\n  want {want:?}\n  got  {got:?}"));
         }
+        // A query in a transaction takes other paths.
+        if sql.starts_with("SELECT") {
+            run(&e, &s, "BEGIN").await;
+            let got = run(&e, &s, sql).await;
+            run(&e, &s, "COMMIT").await;
+            if got != *want {
+                wrong.push(format!(
+                    "{sql} in a transaction\n  want {want:?}\n  got  {got:?}"
+                ));
+            }
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -340,6 +351,9 @@ async fn an_index_answers_only_comparisons_under_its_collation() {
         ("SELECT t.id, ix.id FROM t JOIN ix ON ix.b=t.c ORDER BY 1,2", &["1\t1", "2\t2", "3\t3"]),
         ("SELECT t.id, ix.id FROM t JOIN ix ON ix.c=t.c ORDER BY 1,2", &["1\t1", "1\t2", "2\t1", "2\t2", "3\t3"]),
         ("SELECT t.id, ix.id FROM t JOIN ix ON ix.c=t.c AND CONCAT(t.b,'')=ix.c ORDER BY 1,2", &["1\t1", "2\t2", "3\t3"]),
+        ("SELECT DISTINCT t.id, ix.id FROM t JOIN ix ON ix.c=t.b ORDER BY 1,2", &["1\t1", "2\t2", "3\t3"]),
+        ("SELECT t.id, ix.id FROM t JOIN ix ON ix.b=t.c COLLATE utf8mb4_0900_ai_ci AND ix.id<2 LIMIT 1", &["1\t1"]),
+        ("SELECT t.id, COUNT(ix.id) FROM t LEFT JOIN ix ON ix.c=t.b GROUP BY t.id", &["1\t1", "2\t1", "3\t1"]),
         ("SELECT id,(SELECT COUNT(*) FROM ix WHERE ix.c=CONCAT(t.b,'')) FROM t ORDER BY id", &["1\t1", "2\t1", "3\t1"]),
         ("SELECT id,(SELECT MIN(id) FROM ix WHERE ix.c=t.b) FROM t ORDER BY id", &["1\t1", "2\t2", "3\t3"]),
         ("SELECT id FROM t WHERE EXISTS (SELECT 1 FROM ix WHERE ix.c=t.b AND ix.id=2)", &["2"]),

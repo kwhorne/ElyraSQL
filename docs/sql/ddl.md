@@ -168,6 +168,9 @@ CREATE TABLE items (
 - **`AUTO_INCREMENT`** — when the column is omitted, `NULL`, or `0`, the next
   value from a per-table counter is assigned. An explicit larger value advances
   the counter. The counter persists in the database file.
+- **`ON UPDATE CURRENT_TIMESTAMP`** — on a `DATETIME` or `TIMESTAMP`: set to
+  the statement's time in every row an `UPDATE` changes, unless the statement
+  assigns the column (since the next release; ignored before).
 - **`GENERATED ALWAYS AS (<expr>) STORED`** — computed from other columns on
   every `INSERT` and `UPDATE`; any supplied value is ignored. `VIRTUAL`
   generated columns are treated as stored.
@@ -181,7 +184,7 @@ CREATE TABLE totals AS SELECT region, SUM(amount) AS total FROM sales GROUP BY r
 
 The new table's columns are derived from the query's output (or an explicit
 column list) and the result rows are copied in. The table has no primary key or
-indexes.
+indexes; declaring one there is refused, so add it with `ALTER TABLE`.
 
 ## CREATE TABLE ... LIKE
 
@@ -191,6 +194,48 @@ CREATE TABLE sales_archive LIKE sales;
 
 Copies the structure (columns, primary key, indexes) of an existing table
 without copying any rows.
+
+## Column order
+
+```sql
+ALTER TABLE users ADD COLUMN email VARCHAR(100) AFTER name;
+ALTER TABLE users MODIFY email VARCHAR(200) FIRST;
+ALTER TABLE users ADD (a INT, b VARCHAR(5));
+```
+
+`FIRST` and `AFTER` place the column (since the next release; they were
+ignored before). Each clause sees the columns as the ones before it left them.
+Moving a column, or adding one anywhere but last, rewrites the table's rows.
+The statement takes effect as a whole or not at all.
+
+## RENAME TABLE
+
+```sql
+RENAME TABLE a TO b;
+RENAME TABLE a TO tmp, b TO a, tmp TO b;   -- swap two tables
+```
+
+The renames are made in order, all of them or none. Views can be renamed too,
+materialized ones cannot. A list of several is one transaction, bound by
+`ELYRASQL_TXN_MAX_BYTES`; a single table is renamed whatever its size.
+
+## CHECK, CHECKSUM, OPTIMIZE, REPAIR and ANALYZE TABLE
+
+```sql
+CHECK TABLE users, orders;
+CHECKSUM TABLE users;
+```
+
+- **`CHECK TABLE`** reads every row, and checks that each index has an entry
+  for each row and no others. Of a view, it checks that its tables and columns
+  exist.
+- **`CHECKSUM TABLE`** gives a number that depends on the rows and not on
+  their order. Use it to compare two ElyraSQL tables with the same columns: it
+  is not the number MySQL gives. With `QUICK` it is `NULL`, as in InnoDB.
+- **`OPTIMIZE TABLE`** updates the statistics, as `ANALYZE TABLE` does, and
+  says so. It does not make the database file smaller.
+- **`REPAIR TABLE`** answers that the storage engine does not support it, as
+  InnoDB does.
 
 ## TRUNCATE TABLE
 
@@ -219,7 +264,8 @@ SHOW CREATE DATABASE elyra;
 
 `SHOW CREATE TABLE` reconstructs the `CREATE TABLE` DDL (columns, defaults,
 auto-increment, generated columns, primary key, indexes, `CHECK` and foreign
-key constraints, and partitioning, as MySQL writes it). Of a view, it answers
+key constraints, and partitioning) in the form MySQL prints (since the next
+release). Of a view, it answers
 as `SHOW CREATE VIEW` does, with the view's definer and `SQL SECURITY`. `SHOW
 CREATE PROCEDURE` gives the procedure back as it was written, parameter types
 included (a procedure created before 1.12.9, when they were not yet recorded,

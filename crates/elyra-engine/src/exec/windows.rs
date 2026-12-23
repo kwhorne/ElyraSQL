@@ -201,6 +201,7 @@ pub(super) fn window_rows(
         // MySQL has written the rows to a temporary table: `YEAR(d)` there
         // is an integer.
         column.result_metadata.year = false;
+        column.result_metadata.bit = None;
         // `COALESCE(LAG(d) OVER w, 0)`: MySQL's type where its rules give a
         // number, not the first row's.
         if let Some(ty) = crate::viewtype::numeric_result_type(expr, &|e| {

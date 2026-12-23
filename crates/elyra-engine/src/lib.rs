@@ -37,6 +37,8 @@ mod cpred;
 #[cfg(test)]
 mod cte_write_tests;
 mod ctewrite;
+#[cfg(test)]
+mod ddl_tests;
 mod definer;
 #[cfg(test)]
 mod delete_order_tests;
@@ -111,6 +113,7 @@ mod predicate;
 mod prepare_check_tests;
 #[cfg(test)]
 mod prepared_full_group_by_tests;
+mod printedexpr;
 #[cfg(test)]
 mod privilege_error_tests;
 mod proc;
@@ -784,6 +787,82 @@ impl Engine {
                     let missing = elyra_core::users::privset_to_names(need_bits & !have);
                     return Err(users::table_denied(sess, user, &missing, &t));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// What renaming the table `old` to `new` takes, as in MySQL: ALTER and
+    /// DROP on the one, CREATE and INSERT on the other.
+    async fn authorize_rename(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        old: &str,
+        new: &str,
+        sess: &Session,
+    ) -> Result<()> {
+        use elyra_core::users::priv_bits::*;
+        let stored = !user.is_empty() && users::is_stored_account(sess, user).await?;
+        if self.node_read_only() || privilege >= Privilege::Admin || !stored {
+            return require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::Rename,
+            );
+        }
+        for (table, need) in [(old, DROP | ALTER), (new, INSERT | CREATE)] {
+            let have = users::effective_table_privset(sess, user, table).await?;
+            if have & need != need {
+                let missing = elyra_core::users::privset_to_names(need & !have);
+                return Err(users::table_denied(sess, user, &missing, table));
+            }
+        }
+        Ok(())
+    }
+
+    /// `CHECK` and `CHECKSUM TABLE` take SELECT on every table they name;
+    /// `OPTIMIZE`, `REPAIR` and `ANALYZE TABLE`, INSERT too.
+    async fn authorize_maintenance(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        what: exec::maintain::Maintenance,
+        tables: &[sqlparser::ast::ObjectName],
+        sess: &Session,
+    ) -> Result<()> {
+        use elyra_core::users::priv_bits::*;
+        let (tier, need) = match what.writes() {
+            true => (Privilege::Write, SELECT | INSERT),
+            false => (Privilege::Read, SELECT),
+        };
+        if what.writes() && sess.read_only_now() {
+            return Err(Error::ReadOnlyTransaction);
+        }
+        let stored = !user.is_empty() && users::is_stored_account(sess, user).await?;
+        if self.node_read_only() && what.writes() || !stored {
+            return require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::Statement(tier),
+            );
+        }
+        if privilege >= Privilege::Admin {
+            return Ok(());
+        }
+        for name in tables {
+            // A table of another database is reported as a row.
+            let Ok(table) = exec::object_ident(sess, name) else {
+                continue;
+            };
+            if sess.temp_table(&table).is_some() {
+                continue;
+            }
+            let have = users::effective_table_privset(sess, user, &table).await?;
+            // CHECK TABLE takes any right on the table, though MySQL's error
+            // names SELECT.
+            let any = what == exec::maintain::Maintenance::Check && have & !GRANT_OPTION != 0;
+            if have & need != need && !any {
+                let missing = elyra_core::users::privset_to_names(need & !have);
+                return Err(users::table_denied(sess, user, &missing, &table));
             }
         }
         Ok(())
@@ -2001,7 +2080,7 @@ impl Engine {
         if head.starts_with("show index") || head.starts_with("show key") {
             let name = mysql_show_index_table(trimmed)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            return Ok(vec![exec::show_index(sess, &name).await?]);
+            return Ok(vec![Box::pin(exec::show_index(sess, &name)).await?]);
         }
 
         // sqlparser flattens SHOW TABLE STATUS into an identifier list and
@@ -2143,32 +2222,36 @@ impl Engine {
         // ALTER TABLE ... RENAME INDEX as a malformed column rename. Handle
         // those narrow MySQL forms before the generic frontend.
         if let Some(rename) = parse_mysql_rename(trimmed) {
-            // RENAME TABLE needs DROP and ALTER on the old name; ALTER TABLE
-            // ... RENAME INDEX, ALTER.
-            let (privileges, table) = match &rename {
-                MysqlRename::Table { old, .. } => ("DROP, ALTER", old),
-                MysqlRename::Index { table, .. } => ("ALTER", table),
-            };
-            require_table_privilege(
-                self.statement_privilege(privilege, user, sess).await?,
-                PrivilegedAction::Rename,
-                (sess, user, self.node_read_only()),
-                privileges,
-                table,
-            )?;
             let result = match rename {
-                MysqlRename::Table { old, new } => {
+                MysqlRename::Tables(named) => {
                     // RENAME TABLE names tables in the database, never a
                     // session's temporary ones (1146 for those), as in MySQL.
-                    let old = exec::object_ident(sess, &old)?;
-                    let new = exec::object_ident(sess, &new)?;
-                    own_write_lock(sess, &old)?;
-                    if session::is_temp_table_name(&new) {
-                        return Err(Error::WrongTableName(new));
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    for (old, new) in &named {
+                        pairs.push((
+                            exec::object_ident(sess, old)?,
+                            exec::object_ident(sess, new)?,
+                        ));
                     }
-                    exec::rename_table(sess, &old, &new).await?
+                    for (old, new) in &pairs {
+                        self.authorize_rename(privilege, user, old, new, sess)
+                            .await?;
+                    }
+                    for (at, (old, _)) in pairs.iter().enumerate() {
+                        if !pairs[..at].iter().any(|(_, new)| new == old) {
+                            own_write_lock(sess, old)?;
+                        }
+                    }
+                    Box::pin(exec::rename_tables(sess, &pairs)).await?
                 }
                 MysqlRename::Index { table, old, new } => {
+                    require_table_privilege(
+                        self.statement_privilege(privilege, user, sess).await?,
+                        PrivilegedAction::Rename,
+                        (sess, user, self.node_read_only()),
+                        "ALTER",
+                        &table,
+                    )?;
                     let table = exec::stored_table_ident(sess, &table)?;
                     own_write_lock(sess, &table)?;
                     with_records_info(exec::rename_index(sess, &table, &old, &new).await?)
@@ -2176,6 +2259,28 @@ impl Engine {
             };
             sess.set_row_count(0);
             return Ok(vec![result]);
+        }
+
+        // CHECK, CHECKSUM, OPTIMIZE, REPAIR and ANALYZE TABLE, over a list.
+        if ["check ", "checksum ", "optimize ", "repair ", "analyze "]
+            .iter()
+            .any(|word| head.starts_with(word))
+        {
+            let read = mysql_ddl_tokens(trimmed).and_then(|t| exec::maintain::parse(&t));
+            if let Some((what, tables)) = read {
+                if sess.in_trigger() {
+                    return Err(Error::Raised(
+                        1415,
+                        "Not allowed to return a result set from a trigger".into(),
+                    ));
+                }
+                self.authorize_maintenance(privilege, user, what, &tables, sess)
+                    .await?;
+                let result =
+                    Box::pin(exec::maintain::run(sess, &self.vindex, what, &tables)).await?;
+                sess.set_row_count(-1);
+                return Ok(vec![result]);
+            }
         }
 
         // sqlparser 0.53 does not recognize MySQL's DROP INDEX / DROP FOREIGN
@@ -3230,6 +3335,9 @@ impl Engine {
         if let Some(stripped) = strip_create_table_options(&subst_sql) {
             subst_sql = Cow::Owned(stripped);
         }
+        if let Some(rewritten) = printedexpr::rewrite(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
+        }
         // Index types, key-part directions and index options sqlparser 0.53
         // rejects (`KEY k (a DESC) USING BTREE COMMENT 'x'`), as mysqldump,
         // Navicat and SHOW CREATE TABLE write them; see `indexddl`.
@@ -3311,15 +3419,10 @@ impl Engine {
         let mut statements = match opprec::parse_rewritten(&dialect, subst_sql.as_ref()) {
             Ok(s) => s,
             Err(e) => {
-                // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP` and the
-                // `<<` / `>>` shift operators; the generic dialect parses both
-                // (ROLLUP into a group-by modifier, shifts into
-                // PGBitwiseShiftLeft/Right, which the evaluator handles). Only
-                // retry for those so all other syntax stays on the MySQL dialect.
-                if contains_ci(&subst_sql, "rollup")
-                    || subst_sql.contains("<<")
-                    || subst_sql.contains(">>")
-                {
+                // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP`; the
+                // generic dialect parses it into a group-by modifier. Only
+                // retry for that so all other syntax stays on the MySQL dialect.
+                if contains_ci(&subst_sql, "rollup") {
                     opprec::parse_rewritten(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
                         .map_err(|_| parse_error(&e))?
                 } else {
@@ -3757,6 +3860,21 @@ impl Engine {
                 _ => error,
             }
         })?;
+        if let Statement::AlterTable {
+            name, operations, ..
+        } = stmt
+        {
+            for operation in operations {
+                if let sqlparser::ast::AlterTableOperation::RenameTable { table_name } = operation {
+                    let old = exec::stored_table_ident(sess, name)?;
+                    if !session::is_temp_table_name(&old) {
+                        let new = exec::object_ident(sess, table_name)?;
+                        self.authorize_rename(privilege, user, &old, &new, sess)
+                            .await?;
+                    }
+                }
+            }
+        }
         // Fine-grained write enforcement, before the reads as in MySQL
         // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
         // SELECT on `s`): within the write tier, require the
@@ -4004,7 +4122,9 @@ impl Engine {
                     eval::eval_literal_select(&q).await
                 }
             }
-            Statement::CreateTable(ct) => exec::create_table(sess, &self.vindex, ct).await,
+            Statement::CreateTable(ct) => {
+                Box::pin(exec::create_table(sess, &self.vindex, ct)).await
+            }
             Statement::Truncate { table_names, .. } => {
                 let name = table_names
                     .first()
@@ -4022,11 +4142,22 @@ impl Engine {
                 or_replace,
                 ..
             } => exec::create_view(sess, &name, &columns, &query, or_replace).await,
-            Statement::CreateIndex(ci) => exec::create_index(sess, ci).await.map(with_records_info),
+            Statement::CreateIndex(ci) => Box::pin(exec::create_index(sess, ci))
+                .await
+                .map(with_records_info),
             Statement::AlterTable {
                 name, operations, ..
             } => {
-                let r = exec::alter_table(sess, &name, &operations).await?;
+                let r = Box::pin(exec::alter_table(sess, &name, &operations)).await?;
+                for operation in &operations {
+                    if let sqlparser::ast::AlterTableOperation::RenameTable { table_name } =
+                        operation
+                    {
+                        let old = exec::object_ident(sess, &name)?;
+                        let new = exec::object_ident(sess, table_name)?;
+                        sess.rename_held_lock(&old, &new).await?;
+                    }
+                }
                 // A rename alone answers without MySQL's info, as MySQL's does.
                 Ok(match operations.as_slice() {
                     [sqlparser::ast::AlterTableOperation::RenameTable { .. }] => r,
@@ -4220,7 +4351,7 @@ impl Engine {
                     // in MySQL; mysqldump asks for every view this way.
                     ShowCreateObject::Table => match exec::show_create_view(sess, &name).await? {
                         Some(view) => Ok(view),
-                        None => exec::show_create_table(sess, &name).await,
+                        None => Box::pin(exec::show_create_table(sess, &name)).await,
                     },
                     ShowCreateObject::View => match exec::show_create_view(sess, &name).await? {
                         Some(view) => Ok(view),
@@ -4244,7 +4375,13 @@ impl Engine {
                     }
                 }
             }
-            Statement::ShowColumns { show_options, .. } => {
+            Statement::ShowColumns {
+                full, show_options, ..
+            } => {
+                use sqlparser::ast::ShowStatementFilterPosition as Position;
+                let filter = show_options.filter_position.map(|position| match position {
+                    Position::Infix(filter) | Position::Suffix(filter) => filter,
+                });
                 let name = show_options
                     .show_in
                     .and_then(|si| si.parent_name)
@@ -4255,11 +4392,18 @@ impl Engine {
                         )
                     })?;
                 let name = exec::stored_table_ident(sess, &name)?;
-                exec::show_columns(sess, &self.vindex, &name).await
+                Box::pin(exec::show_columns(
+                    sess,
+                    &self.vindex,
+                    &name,
+                    full,
+                    filter.as_ref(),
+                ))
+                .await
             }
             Statement::ExplainTable { table_name, .. } => {
                 let name = exec::stored_table_ident(sess, &table_name)?;
-                exec::show_columns(sess, &self.vindex, &name).await
+                Box::pin(exec::show_columns(sess, &self.vindex, &name, false, None)).await
             }
             Statement::SetVariable {
                 variables, value, ..
@@ -7885,7 +8029,7 @@ fn rewrite_binary_operator(sql: &str) -> Option<String> {
     }
     let head = sql.trim_start();
     if ![
-        "select", "with", "insert", "replace", "update", "delete", "(",
+        "select", "with", "insert", "replace", "update", "delete", "(", "create", "alter",
     ]
     .iter()
     .any(|w| head.len() >= w.len() && head[..w.len()].eq_ignore_ascii_case(w))
@@ -8438,10 +8582,8 @@ fn mysql_show_index_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {
 }
 
 enum MysqlRename {
-    Table {
-        old: sqlparser::ast::ObjectName,
-        new: sqlparser::ast::ObjectName,
-    },
+    /// `RENAME TABLE a TO b [, c TO d]`: the old and the new names.
+    Tables(Vec<(sqlparser::ast::ObjectName, sqlparser::ast::ObjectName)>),
     Index {
         table: sqlparser::ast::ObjectName,
         old: String,
@@ -8449,17 +8591,26 @@ enum MysqlRename {
     },
 }
 
-/// Parse MySQL rename forms absent from sqlparser 0.53. The commonly emitted
-/// single-pair `RENAME TABLE` form accepts quoted and schema-qualified names.
+/// Parse MySQL rename forms absent from sqlparser 0.53: `RENAME TABLE a TO b
+/// [, c TO d]`, with quoted and schema-qualified names, and `RENAME INDEX`.
 fn parse_mysql_rename(sql: &str) -> Option<MysqlRename> {
     let tokens = mysql_ddl_tokens(sql)?;
 
-    if mysql_keyword(&tokens, 0, "rename") && mysql_keyword(&tokens, 1, "table") {
-        let to_position = (2..tokens.len()).find(|&i| mysql_keyword(&tokens, i, "to"))?;
-        return Some(MysqlRename::Table {
-            old: mysql_table_name(&tokens, 2, to_position)?,
-            new: mysql_table_name(&tokens, to_position + 1, tokens.len())?,
-        });
+    if mysql_keyword(&tokens, 0, "rename")
+        && (mysql_keyword(&tokens, 1, "table") || mysql_keyword(&tokens, 1, "tables"))
+    {
+        let pairs = tokens[2..].split(|token| *token == Token::Comma);
+        return pairs
+            .map(|pair| {
+                // A table may be called `to`, and is then quoted.
+                let to = (1..pair.len()).find(|&i| mysql_keyword(pair, i, "to"))?;
+                Some((
+                    mysql_table_name(pair, 0, to)?,
+                    mysql_table_name(pair, to + 1, pair.len())?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(MysqlRename::Tables);
     }
 
     if tokens.len() >= 7 && mysql_keyword(&tokens, 0, "alter") && mysql_keyword(&tokens, 1, "table")
@@ -9228,6 +9379,9 @@ pub fn fuzz_preprocess_parse(sql: &str) {
         s = x;
     }
     if let Some(x) = strip_create_table_options(&s) {
+        s = x;
+    }
+    if let Some(x) = printedexpr::rewrite(&s) {
         s = x;
     }
     if let Some(x) = indexddl::normalize(&s) {
@@ -10026,7 +10180,7 @@ mod mysql_ddl_compat_tests {
         engine
             .execute(
                 "CREATE TABLE `prefixes` (\
-                    `id` INT,\
+                    `id` VARCHAR(20),\
                     `select` VARCHAR(255),\
                     `body` VARCHAR(255),\
                     PRIMARY KEY (`id`(8)),\
@@ -10083,7 +10237,10 @@ mod mysql_ddl_compat_tests {
     #[test]
     fn parses_mysql_rename_forms() {
         match parse_mysql_rename("RENAME TABLE `old_table` TO `new_table`") {
-            Some(MysqlRename::Table { old, new }) => {
+            Some(MysqlRename::Tables(pairs)) => {
+                let [(old, new)] = pairs.as_slice() else {
+                    panic!("expected one pair");
+                };
                 assert_eq!(old.to_string(), "old_table");
                 assert_eq!(new.to_string(), "new_table");
             }

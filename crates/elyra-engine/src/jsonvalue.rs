@@ -236,6 +236,15 @@ pub(crate) fn parse_json_value(parser: &mut Parser) -> ParseResult<Expr> {
         Token::Placeholder(p) => Expr::Value(SqlValue::Placeholder(p)),
         _ => return parser.expected("a JSON path string", tok),
     };
+    // Its own arguments, as a stored definition has the call: the clauses
+    // printed as the function they were parsed into.
+    let arg = |e: Expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(e));
+    if parser.consume_token(&Token::Comma) {
+        let clauses = parser.parse_comma_separated(Parser::parse_expr)?;
+        parser.expect_token(&Token::RParen)?;
+        let args = [doc, path].into_iter().chain(clauses).map(arg).collect();
+        return Ok(call(name.value, args));
+    }
     let ret = if parser.parse_keyword(Keyword::RETURNING) {
         Some(parse_type(parser)?)
     } else {
@@ -258,7 +267,6 @@ pub(crate) fn parse_json_value(parser: &mut Parser) -> ParseResult<Expr> {
     }
     parser.expect_token(&Token::RParen)?;
 
-    let arg = |e: Expr| FunctionArg::Unnamed(FunctionArgExpr::Expr(e));
     let text = |s: &str| Expr::Value(SqlValue::SingleQuotedString(s.into()));
     let mut args = vec![arg(doc), arg(path)];
     if ret.is_some() || on_empty.is_some() || on_error.is_some() {
@@ -273,8 +281,12 @@ pub(crate) fn parse_json_value(parser: &mut Parser) -> ParseResult<Expr> {
             args.push(arg(default));
         }
     }
-    Ok(Expr::Function(Function {
-        name: ObjectName(vec![Ident::new(name.value)]),
+    Ok(call(name.value, args))
+}
+
+fn call(name: String, args: Vec<FunctionArg>) -> Expr {
+    Expr::Function(Function {
+        name: ObjectName(vec![Ident::new(name)]),
         uses_odbc_syntax: false,
         parameters: FunctionArguments::None,
         args: FunctionArguments::List(FunctionArgumentList {
@@ -286,7 +298,7 @@ pub(crate) fn parse_json_value(parser: &mut Parser) -> ParseResult<Expr> {
         null_treatment: None,
         over: None,
         within_group: Vec::new(),
-    }))
+    })
 }
 
 enum On {

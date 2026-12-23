@@ -130,9 +130,23 @@ judge fit before deploying.
 - Index definitions are accepted as MySQL writes them -- `USING BTREE` /
   `USING HASH`, `ASC` / `DESC` key parts, prefix lengths, `COMMENT`,
   `VISIBLE` / `INVISIBLE`, `KEY_BLOCK_SIZE`, and `ALGORITHM` / `LOCK` -- but
-  every index is a full-value B-tree read in either direction: the type,
-  direction, prefix length and options are not stored, so `SHOW CREATE TABLE`
-  does not echo them.
+  every index is a full-value B-tree read in either direction. The direction,
+  prefix length, comment and visibility are kept and shown by `SHOW CREATE
+  TABLE` and `SHOW INDEX` (since the next release), and change nothing else:
+  an `INVISIBLE` index is used, and a `UNIQUE KEY (s(3))` compares whole
+  values, where MySQL compares the first three characters. The type is not
+  kept.
+- An index over an expression (`KEY k ((a + 1))`) is refused with 1235. Index
+  a generated column instead.
+- `ALTER TABLE` cannot drop a primary key or one of its columns, and `NOT
+  ENFORCED` and `INVISIBLE` columns are refused.
+- `ALTER TABLE ... FIRST | AFTER c` rewrites the table's rows, in one
+  transaction: a table larger than `ELYRASQL_TXN_MAX_BYTES`, or with more than
+  `ELYRASQL_SERIALIZABLE_MAX_RANGE` rows (5 million), is refused and left as it
+  was.
+- A `DEFAULT` expression that reads another column (`DEFAULT (a + 1)`) is
+  accepted, but an `INSERT` that needs it is 1054.
+- `CHECK` constraint names are unique in their table, in MySQL in the database.
 - Multi-level `ON DELETE` cascades are supported, including self-referencing
   hierarchies. Delete cascades run to a fixed point with cycle detection and a
   depth guard. `ON UPDATE` cascades are currently single-level, and deferred

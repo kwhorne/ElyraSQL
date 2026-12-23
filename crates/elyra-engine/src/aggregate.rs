@@ -829,6 +829,13 @@ pub fn build_plan(
                                     .is_some_and(|i| schema.columns[i].result_metadata.year)
                                     || crate::predicate::is_year_expr(arg)
                             }),
+                        bit: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                                ident_index(arg, schema)
+                                    .and_then(|i| schema.columns[i].result_metadata.bit)
+                            }),
+                            _ => None,
+                        },
                         // `MAX(t)` over a TINYINT or an INT is one too.
                         declared_int: match func {
                             AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {

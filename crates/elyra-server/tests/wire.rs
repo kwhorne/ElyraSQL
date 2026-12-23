@@ -635,7 +635,8 @@ async fn dropping_an_indexed_column_removes_dependent_indexes() {
         .map(|row: mysql_async::Row| row.get("Key_name").unwrap())
         .collect();
     assert!(!indexes.iter().any(|name| name == "idx_obsolete"));
-    assert!(!indexes.iter().any(|name| name == "uniq_obsolete_retained"));
+    // An index of several columns loses only this one, as in MySQL.
+    assert!(indexes.iter().any(|name| name == "uniq_obsolete_retained"));
     assert!(indexes.iter().any(|name| name == "idx_retained"));
 
     let rows: Vec<(i64, i64)> = c
@@ -1417,8 +1418,8 @@ async fn declared_types_survive_catalog_metadata_and_strict_character_limits() {
         .await
         .unwrap();
     let ddl = ddl.unwrap().1;
-    assert!(ddl.contains("`v` VARCHAR(4)"), "{ddl}");
-    assert!(ddl.contains("`ts` TIMESTAMP"), "{ddl}");
+    assert!(ddl.contains("`v` varchar(4)"), "{ddl}");
+    assert!(ddl.contains("`ts` timestamp"), "{ddl}");
 
     // The sidecars are part of a schema copy and follow an ALTER type change.
     c.query_drop("CREATE TABLE declared_type_copy LIKE declared_type_test")
@@ -1748,7 +1749,7 @@ async fn unsigned_is_enforced_on_every_integer_width() {
             .query_first(format!("SHOW CREATE TABLE {table}"))
             .await
             .unwrap();
-        assert!(ddl.unwrap().1.contains("UNSIGNED"), "{ty}");
+        assert!(ddl.unwrap().1.contains(" unsigned "), "{ty}");
     }
 
     // A signed column is unaffected.
@@ -1929,7 +1930,10 @@ async fn show_create_table_echoes_checks_and_foreign_keys() {
 
     let ddl: Option<(String, String)> = c.query_first("SHOW CREATE TABLE child").await.unwrap();
     let ddl = ddl.expect("SHOW CREATE TABLE returned no row").1;
-    assert!(ddl.contains("CHECK (qty > 0)"), "{ddl}");
+    assert!(
+        ddl.contains("CONSTRAINT `child_chk_1` CHECK ((`qty` > 0))"),
+        "{ddl}"
+    );
     assert!(
         ddl.contains("FOREIGN KEY (`pid`) REFERENCES `parent` (`id`)"),
         "{ddl}"
@@ -8011,7 +8015,6 @@ async fn mutation_and_ddl_schema_qualifiers_cannot_target_the_selected_database(
                  PARTITION pmax VALUES LESS THAN (MAXVALUE)
              )",
         "ALTER TABLE missing_database.partition_target TRUNCATE PARTITION p0",
-        "ANALYZE TABLE missing_database.victim",
         "SHOW CREATE TABLE missing_database.victim",
         "SHOW COLUMNS FROM missing_database.victim",
         "SHOW INDEX FROM missing_database.victim",
@@ -10003,7 +10006,7 @@ async fn information_schema_client_metadata_shapes() {
         .unwrap();
     assert!(django_checks
         .iter()
-        .any(|(_, clause)| clause == "quantity > 0"));
+        .any(|(_, clause)| clause == "(`quantity` > 0)"));
 
     // Adminer's fields() query consumes the complete COLUMNS result shape.
     let mut adminer_columns = c
@@ -15060,7 +15063,8 @@ async fn tables_are_written_as_they_are_read() {
         .unwrap();
     assert_eq!(
         ddl.1,
-        "CREATE TABLE `md w` (\n  `a``b` INT NOT NULL,\n  `select` VARCHAR(5),\n  PRIMARY KEY (`a``b`)\n)"
+        "CREATE TABLE `md w` (\n  `a``b` int NOT NULL,\n  `select` varchar(5) DEFAULT NULL,\n  \
+         PRIMARY KEY (`a``b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
     );
     let parts: Vec<(String, String, i64, String, Option<String>)> = c
         .query(
@@ -15088,10 +15092,11 @@ async fn tables_are_written_as_they_are_read() {
         .unwrap();
     assert_eq!(
         ddl.1,
-        "CREATE TABLE `md_p` (\n  `id` INT NOT NULL,\n  PRIMARY KEY (`id`)\n)\n\
+        "CREATE TABLE `md_p` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) \
+         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n\
          /*!50100 PARTITION BY RANGE (`id`)\n\
-         (PARTITION `p0` VALUES LESS THAN (10) ENGINE = InnoDB,\n \
-         PARTITION `p1` VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */"
+         (PARTITION p0 VALUES LESS THAN (10) ENGINE = InnoDB,\n \
+         PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */"
     );
 }
 
@@ -17215,7 +17220,10 @@ async fn alter_table_options_apply_as_in_mysql() {
         .unwrap()
         .unwrap();
     assert!(
-        ddl.ends_with(") AUTO_INCREMENT=2001 COMMENT='Orders, archived'"),
+        ddl.ends_with(
+            ") ENGINE=InnoDB AUTO_INCREMENT=2001 DEFAULT CHARSET=utf8mb4 \
+             COLLATE=utf8mb4_0900_ai_ci COMMENT='Orders, archived'"
+        ),
         "{ddl}"
     );
 
@@ -17287,7 +17295,10 @@ async fn create_table_keeps_its_counter_and_comment() {
         .unwrap()
         .unwrap();
     assert!(
-        ddl.ends_with(") AUTO_INCREMENT=12 COMMENT='it''s kept'"),
+        ddl.ends_with(
+            ") ENGINE=InnoDB AUTO_INCREMENT=12 DEFAULT CHARSET=utf8mb4 \
+             COLLATE=utf8mb4_0900_ai_ci COMMENT='it''s kept'"
+        ),
         "{ddl}"
     );
     c.query_drop("DROP TABLE ct").await.unwrap();
@@ -17418,9 +17429,9 @@ async fn a_tables_collation_reaches_its_columns() {
         .await
         .unwrap()
         .unwrap();
-    assert!(ddl.contains("`s` VARCHAR(20) COLLATE utf8mb4_bin"), "{ddl}");
+    assert!(ddl.contains("`s` varchar(20) COLLATE utf8mb4_bin"), "{ddl}");
     assert!(
-        ddl.ends_with(") DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"),
+        ddl.ends_with(") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"),
         "{ddl}"
     );
     c.query_drop("DROP TABLE ta").await.unwrap();

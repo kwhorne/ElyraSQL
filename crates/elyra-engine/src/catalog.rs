@@ -77,6 +77,93 @@ pub struct TableDef {
     /// serialized `TableDef` remains backward compatible.
     #[serde(skip)]
     pub storage_generation: u64,
+    /// What the statement that made the table said beyond the above; under a
+    /// key of its own ([`tblextra_key`]) for the same reason.
+    #[serde(skip)]
+    pub extras: Box<TableExtras>,
+}
+
+/// The parts of a table's definition [`TableDef`] has no field for. Stored as
+/// JSON under [`tblextra_key`], so a later field needs no new key, and by
+/// name rather than position, so an older version's `ALTER TABLE`, which does
+/// not know of it, leaves the rest of it true. A table from before it was
+/// kept has none.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TableExtras {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub columns: std::collections::BTreeMap<String, ColumnExtra>,
+    /// The CHECK constraints' names with their expressions as in
+    /// [`TableDef::checks`]. One without a name here goes by its number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_names: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub indexes: std::collections::BTreeMap<String, IndexExtra>,
+}
+
+/// What an index was declared with that changes no answer: ElyraSQL indexes
+/// whole values, read in either direction.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct IndexExtra {
+    /// Each key part's prefix length, and whether it is `DESC`; empty when no
+    /// part has either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<(Option<u32>, bool)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invisible: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ColumnExtra {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// `ON UPDATE CURRENT_TIMESTAMP[(n)]`, as SQL text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update: Option<String>,
+    /// A generated column declared STORED or VIRTUAL; `None` where not known.
+    /// Its values are stored either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<bool>,
+}
+
+impl TableExtras {
+    pub fn is_empty(&self) -> bool {
+        *self == TableExtras::default()
+    }
+
+    pub fn column(&self, name: &str) -> Option<&ColumnExtra> {
+        self.columns.get(&name.to_lowercase())
+    }
+
+    pub fn index(&self, name: &str) -> Option<&IndexExtra> {
+        self.indexes.get(&name.to_lowercase())
+    }
+
+    /// Record `extra` for index `name`, replacing what it had.
+    pub fn set_index(&mut self, name: &str, extra: IndexExtra) {
+        let name = name.to_lowercase();
+        if extra == IndexExtra::default() {
+            self.indexes.remove(&name);
+        } else {
+            self.indexes.insert(name, extra);
+        }
+    }
+
+    /// Record `extra` for column `name`, replacing what it had.
+    pub fn set_column(&mut self, name: &str, extra: ColumnExtra) {
+        let name = name.to_lowercase();
+        if extra == ColumnExtra::default() {
+            self.columns.remove(&name);
+        } else {
+            self.columns.insert(name, extra);
+        }
+    }
+}
+
+/// Where a table's [`TableExtras`] are; absent when it has none.
+pub fn tblextra_key(table: &str) -> Vec<u8> {
+    format!("tblextra::{table}").into_bytes()
 }
 
 /// A FOREIGN KEY: `columns` in this table reference `ref_columns` of
@@ -102,7 +189,26 @@ pub enum RefAction {
     SetNull,
 }
 
+/// Keys to write with their values, and keys to delete.
+pub type Writes = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>);
+
 impl TableDef {
+    /// The writes that store this definition: the catalog entry, and its
+    /// extras or their removal.
+    pub fn stored(&self) -> Result<Writes> {
+        let mut puts = vec![(catalog_key(&self.name), self.encode()?)];
+        let mut deletes = Vec::new();
+        let key = tblextra_key(&self.name);
+        if self.extras.is_empty() {
+            deletes.push(key);
+        } else {
+            let json = serde_json::to_vec(&self.extras)
+                .map_err(|e| Error::Storage(format!("definition of '{}': {e}", self.name)))?;
+            puts.push((key, json));
+        }
+        Ok((puts, deletes))
+    }
+
     pub fn storage_name(&self) -> String {
         storage_name(&self.name, self.storage_generation)
     }
@@ -188,6 +294,7 @@ impl TableDef {
                 character_max_length: None,
                 fractional_digits: None,
                 year: false,
+                bit: None,
                 zerofill: false,
                 hybrid: false,
                 declared_int: None,
@@ -879,6 +986,10 @@ impl ColumnDeclaration {
         metadata.fractional_digits = self.fractional_digits(time_marked);
         metadata.year = self.data_type == "year";
         metadata.zerofill = metadata.year;
+        metadata.bit = match self.data_type.as_str() {
+            "bit" => self.numeric_precision.and_then(|n| u8::try_from(n).ok()),
+            _ => None,
+        };
         metadata.declared_int = self.declared_int(&column.ty);
         metadata.number = crate::numtype::declared_number(self);
         metadata.members = self.members();
@@ -1358,7 +1469,11 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
         }
     }
     let mut values = db
-        .multi_get(vec![catalog_key(table), generation_key(table)])
+        .multi_get(vec![
+            catalog_key(table),
+            generation_key(table),
+            tblextra_key(table),
+        ])
         .await?
         .into_iter();
     let mut def = match values.next().flatten() {
@@ -1376,6 +1491,10 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
         .and_then(|bytes| bytes.as_slice().try_into().ok())
         .map(u64::from_le_bytes)
         .unwrap_or(0);
+    if let Some(bytes) = values.next().flatten() {
+        def.extras = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Storage(format!("definition of table '{table}': {e}")))?;
+    }
     // Declared widths live in their own key, so they are merged in here rather
     // than in `TableDef::decode`. The result is cached with the definition, so
     // this costs one extra read per cache miss, not per query.
