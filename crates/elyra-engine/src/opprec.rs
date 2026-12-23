@@ -66,6 +66,10 @@ pub(crate) fn parse_rewritten(
     if rewritten.is_some() {
         restore(&mut statements);
     }
+    let dual = |word: &[u8]| word.eq_ignore_ascii_case(b"dual");
+    if sql.as_bytes().windows(4).any(dual) {
+        crate::callform::drop_dual(&mut statements);
+    }
     // `DATE '2024-01-15'` and the other typed temporal literals (see the module).
     crate::temporal::rewrite(&mut statements);
     crate::storedfn::name_calls(&mut statements);

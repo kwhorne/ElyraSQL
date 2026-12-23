@@ -672,6 +672,17 @@ impl Runner<'_> {
     /// One with a subquery, or with a function that reads what the session's
     /// last statement did, is a query: the scalar evaluator has neither.
     async fn eval(&self, expr: &str, frame: &Frame<'_>) -> Result<Value> {
+        let collated = Box::pin(self.eval_collated(expr, frame)).await?;
+        Ok(collated.0)
+    }
+
+    /// [`Self::eval`], and the collation of a string that has another than
+    /// the default.
+    async fn eval_collated(
+        &self,
+        expr: &str,
+        frame: &Frame<'_>,
+    ) -> Result<(Value, Option<String>)> {
         let expr = frame.with_row(expr)?;
         match self.engine {
             Some(engine) if is_query(&expr) => {
@@ -688,9 +699,12 @@ impl Runner<'_> {
                 .await;
                 self.sess.set_row_count(row_count);
                 self.sess.set_found_rows(found_rows);
-                Ok(row?.1.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
+                let (schema, row, _) = row?;
+                let value = row.and_then(|mut row| row.pop()).unwrap_or(Value::Null);
+                let collation = crate::collationfn::other_name_of_column(&schema.columns[0]);
+                Ok((value, collation))
             }
-            _ => exec::eval_scalar_as(
+            _ => exec::eval_scalar_collated(
                 self.sess,
                 &subst_proc(&expr, &frame.env, &frame.ctx.var_types, self.sess),
             ),
@@ -856,6 +870,8 @@ impl Runner<'_> {
                     Some(field) => field,
                     None => (self.eval(expr, frame).await?, Source::of_literal(expr)),
                 };
+                // A sleep killed in it answers, and the function ends.
+                self.sess.check_stopped()?;
                 let value = declared.hold(self.sess, value, &source, name)?;
                 if let Some(returns) = &mut frame.returns {
                     returns.value = Some(value);
@@ -886,8 +902,8 @@ impl Runner<'_> {
             // A `@user` variable belongs to the session and outlives the
             // CALL (as in MySQL).
             SetTarget::User(name) => {
-                let value = self.eval(expr, frame).await?;
-                self.sess.set_user_var(name, value);
+                let (value, collation) = Box::pin(self.eval_collated(expr, frame)).await?;
+                self.sess.set_user_var_as(name, value, collation);
                 return Ok(());
             }
             SetTarget::New(column) => {
@@ -964,7 +980,10 @@ impl Runner<'_> {
         let row = schema.columns.iter().zip(row.unwrap_or_default());
         for (target, (column, value)) in targets.iter().zip(row) {
             match target {
-                IntoTarget::User(name) => self.sess.set_user_var(name, value),
+                IntoTarget::User(name) => {
+                    let collation = crate::collationfn::other_name_of_column(column);
+                    self.sess.set_user_var_as(name, value, collation);
+                }
                 IntoTarget::Local(name) => {
                     let ty = frame.ctx.var_types.get(&name.to_ascii_lowercase());
                     let (value, source) = match ty {

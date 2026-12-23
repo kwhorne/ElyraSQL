@@ -970,8 +970,52 @@ gaps:
   column, a `DEFAULT` included. Bytes that are not written as such a literal
   -- a `VARBINARY` column, a parameter, `_binary x'2A'`, a user variable --
   are read as text by a number. More than eight bytes are no number: 0 with
-  warning 1292. Not yet: an introducer before a bit literal (`_binary
-  b'101'`), and `NULLIF(x'05', 5)`, which returns the bytes.
+  warning 1292. An introducer may stand before either (`_binary b'101'`,
+  `_utf8mb4 x'41'`; before a bit literal since the next release).
+- **MySQL 8.4's built-in functions** (since the next release) are there, with
+  its results, NULLs, warnings and errors, but for these, which are 1235: the
+  `GET_LOCK` family, `AES_ENCRYPT`/`AES_DECRYPT`, `LOAD_FILE`,
+  `EXTRACTVALUE`/`UPDATEXML`, `JSON_SCHEMA_VALID` and its report,
+  `JSON_STORAGE_SIZE`/`JSON_STORAGE_FREE` (the size of MySQL's binary form),
+  `WEIGHT_STRING`, `STATEMENT_DIGEST` and its text,
+  `VALIDATE_PASSWORD_STRENGTH`, `ICU_VERSION`, `ROLES_GRAPHML`, `NAME_CONST`,
+  the `GTID_*`, `*_POS_WAIT` and `PS_*` functions, spatial functions beyond
+  those in [limitations](limitations.md), and `DEFAULT(col)` and `VALUES(col)`
+  outside `ON DUPLICATE KEY UPDATE`.
+  `FORMAT` knows the locales it can write and refuses another (1235).
+  Functions that give another value each time or depend on the session are
+  refused in a generated column (3763), a CHECK (3814) and, where MySQL does,
+  a `DEFAULT` (3770).
+  Differences: `COMPRESS` may give other bytes than MySQL's zlib, which each
+  server reads; a scalar subquery with `RAND()` or `UUID()` in it that reads
+  no outer row runs once, not for each row; and `SELECT RAND() r ... ORDER BY
+  r` sorts by another draw than it shows.
+- **`SLEEP(n)` and `BENCHMARK(n, expr)`** (since the next release) end at
+  `KILL` and at `ELYRASQL_QUERY_TIMEOUT_MS`, also in rows already being sent.
+  A killed `SELECT SLEEP(n)`, `DO SLEEP(n)` or `SET @a = SLEEP(n)` gives 1 and
+  the statement succeeds; one over the rows of a table is 1317. Differences:
+  MySQL also answers for a sleep over a table of one row found by its key,
+  under `LIMIT 1`, in a scalar subquery and in `INSERT ... VALUES`, where
+  ElyraSQL gives 1317. No more than 256 may sleep in the rows of tables at
+  once.
+- **Regular expressions** (`REGEXP`, `RLIKE`, `REGEXP_LIKE`, `REGEXP_INSTR`,
+  `REGEXP_SUBSTR`, `REGEXP_REPLACE`) take MySQL's optional position,
+  occurrence, return option and match type (since the next release), and match
+  by the collation of their arguments. A binary string with a text one is
+  3995 and an empty pattern 3685, as in MySQL. Refused with 1235, as they
+  could not run in linear time: look-around, back-references, and possessive
+  and atomic groups.
+- **Bit operators** (since the next release) work as in MySQL: a DECIMAL or
+  DOUBLE is rounded, a string read as an integer with 1292, an ENUM is its
+  index, and two binary strings (`VARBINARY`, `_binary '…'`; not two bare hex
+  literals) are combined byte by byte, 3513 when their lengths differ.
+  `BIT_AND`, `BIT_OR` and `BIT_XOR` over binary strings are 1235.
+- **Binary strings** (since the next release) keep their bytes: `UPPER` and
+  `LOWER` leave them, and `UNHEX`, `FROM_BASE64`, `CHAR`, `CONVERT(s USING
+  binary)`, `COMPRESS` and `INET6_ATON` return them, so what they give is
+  compared exactly. In a JSON document one is `base64:typeN:…`, as in MySQL
+  (a `TINYBLOB` and a `BINARY(n)` as 15, where MySQL has 249 and 254); as a document,
+  a path or a key it is refused with 3144.
 - **Temporal literals.** `DATE '2024-01-15'`, `TIME '10:30:00'` and
   `TIMESTAMP '2024-01-15 10:30:00'` work as in MySQL (since 1.13.15), in every
   form MySQL takes: any punctuation between the parts (`DATE '2024/01/15'`),
@@ -988,8 +1032,8 @@ gaps:
   1.13.35) answer from the argument's type, as in MySQL, for columns,
   literals, operators and functions. Differences: a column's collation is
   the one ElyraSQL compares by, so a `latin1` or `utf8mb4_general_ci` column
-  answers `utf8mb4_0900_ai_ci`; `@v` and `@@v` answer as the literal of
-  their value (coercibility 4, 5 or 6, where MySQL has 2 or 3); `SET NAMES`
+  answers `utf8mb4_0900_ai_ci`; `@@v` answers as the literal of its value;
+  `SET NAMES`
   does not change the answer for a literal. Refused with 1235: a subquery, a
   window function, `MIN`, `MAX` and `GROUP_CONCAT` as (part of) the argument.
 - **A function that does not exist** is MySQL's 1305, `FUNCTION elyra.f does
@@ -1233,12 +1277,22 @@ gaps:
   derived table's, a view's or a `CREATE TABLE ... AS SELECT`'s column keeps
   the collation of its expression. `REPLACE`, `INSERT`, `LPAD`, `RPAD`, `TRIM`,
   `SUBSTRING_INDEX` and `NULLIF` take that of their first argument, as in
-  MySQL. Differences: a user variable compares as a literal (coercibility 4,
-  in MySQL 2), without the collation of what it was set from; a `latin1_bin`
+  MySQL. A user variable has the collation of the string it was set from (since
+  the next release): after `SET @u = 'A' COLLATE utf8mb4_bin`, `@u = 'a'` is
+  false. Differences: a `latin1_bin`
   column is a `utf8mb4_bin` one; and two different explicit collations that
   meet inside one function, in a `UNION` or in the columns of a derived table
-  are taken, where MySQL gives 1267. `GREATEST` of equal strings that are
-  written differently returns the first, MySQL the last.
+  are taken, where MySQL gives 1267.
+- **A subquery as any operand** (since the next release), correlated or not:
+  of `LIKE`, `REGEXP`, `IN`, `BETWEEN`, `CASE`, arithmetic, a function or `SET
+  @v = (SELECT ...)`. They were 1235.
+- **`COUNT(DISTINCT a, b)`** (since the next release) counts the rows whose
+  values are all given. As a window it is 1235, as in MySQL.
+  **`GROUP_CONCAT`** takes a position in `ORDER BY` as one of its own
+  arguments, joins them all, warns with 1260 when it cuts and has the
+  collation of its arguments. `SUM`, `AVG` and the `BIT_` aggregates warn with
+  1292 of each string that is not a number, which a strict `INSERT ... SELECT`
+  refuses.
 - **`GROUP BY` a subquery** (since 1.13.38), correlated or not, by
   its alias, its position or written out (`SELECT (SELECT MAX(n) FROM u
   WHERE u.t_id = t.id) m, COUNT(*) FROM t GROUP BY m`), with `HAVING`,

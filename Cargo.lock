@@ -568,6 +568,8 @@ dependencies = [
  "elyra-olap",
  "elyra-storage",
  "elyra-vector",
+ "flate2",
+ "getrandom 0.2.17",
  "md-5",
  "proptest",
  "regex",

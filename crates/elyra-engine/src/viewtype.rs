@@ -148,6 +148,19 @@ fn varchar(length: u64, nullable: bool) -> ViewColumn {
     )
 }
 
+fn varbinary(length: u64) -> ViewColumn {
+    column(
+        decl(
+            "varbinary",
+            format!("varbinary({length})"),
+            Some(length),
+            None,
+            None,
+        ),
+        true,
+    )
+}
+
 fn named(data_type: &str, nullable: bool) -> ViewColumn {
     let length = match data_type {
         "text" => Some(65_535),
@@ -184,6 +197,11 @@ fn numeric(c: &ViewColumn) -> Option<Num> {
         "float" | "double" => Some(Num::Float),
         _ => None,
     }
+}
+
+/// [`numeric`] for SUM and AVG, which read a string as a DOUBLE.
+fn summed(c: &ViewColumn) -> Option<Num> {
+    numeric(c).or_else(|| is_string(c).then_some(Num::Float))
 }
 
 fn is_string(c: &ViewColumn) -> bool {
@@ -304,6 +322,15 @@ fn as_decimal(num: Num) -> (u64, u64) {
         Num::Decimal { precision, scale } => (precision, scale),
         Num::Float => (17, 0),
     }
+}
+
+/// Whether a bit operator reads `e`, of type `c`, as bytes: a binary string,
+/// but not a bare `x'0F'`, a number there, nor NULL.
+fn is_bytes(e: &Expr, c: &ViewColumn) -> bool {
+    matches!(
+        c.declaration.data_type.as_str(),
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob"
+    ) && !matches!(e, Expr::Value(_))
 }
 
 /// `a + b`, `a - b`, `a * b`, `a / b`, `a % b`, as MySQL types them.
@@ -469,8 +496,21 @@ fn literal(value: &SqlValue) -> Option<ViewColumn> {
                 },
             }
         }
-        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
-            varchar(s.chars().count() as u64, false)
+        SqlValue::SingleQuotedString(s)
+        | SqlValue::DoubleQuotedString(s)
+        | SqlValue::NationalStringLiteral(s) => varchar(s.chars().count() as u64, false),
+        SqlValue::HexStringLiteral(digits) => {
+            let length = digits.len().div_ceil(2) as u64;
+            column(
+                decl(
+                    "varbinary",
+                    format!("varbinary({length})"),
+                    Some(length),
+                    None,
+                    None,
+                ),
+                false,
+            )
         }
         SqlValue::Boolean(_) => int(false),
         SqlValue::Null => column(
@@ -489,6 +529,38 @@ fn clock_digits(args: &[&Expr]) -> u8 {
 }
 
 /// A literal integer argument (`LEFT(name, 3)`).
+/// The text of a date or time in the format `e`, of the type `own`: as much
+/// as MySQL reckons each part of a literal format may take.
+fn format_length(e: &Expr, own: &ViewColumn) -> ViewColumn {
+    let Expr::Value(SqlValue::SingleQuotedString(format)) = e else {
+        return varchar(char_length(own) * 10, true);
+    };
+    let mut length = 0;
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        length += match (c, chars.as_str().chars().next()) {
+            ('%', Some(part)) => {
+                chars.next();
+                match part {
+                    'M' | 'W' => 64,
+                    'a' | 'b' => 32,
+                    'r' => 11,
+                    'T' => 8,
+                    'k' | 'H' => 7,
+                    'f' => 6,
+                    'D' | 'Y' | 'x' | 'X' => 4,
+                    'j' => 3,
+                    'u' | 'U' | 'v' | 'V' | 'y' | 'm' | 'd' | 'h' | 'i' | 'I' | 'l' | 'p' | 'S'
+                    | 's' | 'c' | 'e' => 2,
+                    _ => 1,
+                }
+            }
+            _ => 1,
+        };
+    }
+    varchar(length, true)
+}
+
 fn literal_int(e: &Expr) -> Option<u64> {
     match e {
         Expr::Value(SqlValue::Number(n, _)) => n.parse().ok(),
@@ -593,11 +665,26 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
                     num => Some(of_num(num, operand.nullable)),
                 }
             }
+            UnaryOperator::PGBitwiseNot => match ty(inner)? {
+                bytes if is_bytes(inner, &bytes) => Some(bytes),
+                number => Some(bigint_unsigned(number.nullable)),
+            },
             _ => None,
         },
         Expr::BinaryOp { left, op, right } => {
             use BinaryOperator as B;
             match op {
+                op if crate::bits::is_bitwise(op) => {
+                    let (l, r) = (ty(left)?, ty(right)?);
+                    let shift = matches!(op, B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight);
+                    if is_bytes(left, &l) && (shift || is_bytes(right, &r)) {
+                        return Some(ViewColumn {
+                            nullable: l.nullable || r.nullable,
+                            ..l
+                        });
+                    }
+                    Some(bigint_unsigned(l.nullable || r.nullable))
+                }
                 B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo | B::MyIntegerDivide => {
                     let (l, r) = (ty(left)?, ty(right)?);
                     let nullable = l.nullable
@@ -644,6 +731,19 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
             data_type: Some(data_type),
             ..
         } => cast(inner, data_type, column_of),
+        Expr::Convert {
+            expr: inner,
+            charset: Some(charset),
+            ..
+        } => {
+            let c = ty(inner)?;
+            let binary = storage_kind(&c) == elyra_core::ColumnType::Bytes;
+            Some(match crate::charset::default_collation(charset).ok()? {
+                "binary" if !binary => varbinary(char_length(&c) * 4),
+                "binary" => varbinary(char_length(&c)),
+                _ => varchar(char_length(&c), true),
+            })
+        }
         Expr::Case {
             results,
             else_result,
@@ -672,6 +772,9 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
             }
             if let Some(n) = substring_for.as_deref().and_then(literal_int) {
                 length = length.min(n);
+            }
+            if storage_kind(&s) == elyra_core::ColumnType::Bytes {
+                return Some(varbinary(length));
             }
             Some(ViewColumn {
                 collation: s.collation,
@@ -745,9 +848,32 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
     let arg = |i: usize| args.get(i).and_then(|e| ty(e));
     let star = matches!(&f.args, FunctionArguments::List(list)
         if list.args.iter().any(|a| matches!(a, FunctionArg::Unnamed(FunctionArgExpr::Wildcard))));
-    let string_of = |c: ViewColumn, length: u64| ViewColumn {
-        collation: c.collation,
-        ..varchar(length, true)
+    // A string made of `c`, binary where `c` is.
+    let string_of = |c: ViewColumn, length: u64| match storage_kind(&c) {
+        elyra_core::ColumnType::Bytes => varbinary(length),
+        _ => ViewColumn {
+            collation: c.collation,
+            ..varchar(length, true)
+        },
+    };
+    let bytes_of = |c: &ViewColumn| match storage_kind(c) {
+        elyra_core::ColumnType::Bytes => char_length(c),
+        _ => char_length(c) * 4,
+    };
+    // The one of `parts` that decides what a string made of them is.
+    let deciding = |parts: &[ViewColumn]| {
+        let binary = |c: &&ViewColumn| storage_kind(c) == elyra_core::ColumnType::Bytes;
+        let string = parts.iter().find(binary);
+        string
+            .or_else(|| parts.iter().find(|c| is_string(c)))
+            .cloned()
+            .unwrap_or_else(|| int(true))
+    };
+    // Fractional digits a time has from the number `c` of its seconds.
+    let digits_of = |c: &ViewColumn| match numeric(c) {
+        Some(Num::Int { .. }) => 0,
+        Some(Num::Decimal { scale, .. }) => scale.min(6) as u8,
+        _ => 6,
     };
     // A window function's INT is a BIGINT.
     let widened = |c: ViewColumn| match numeric(&c) {
@@ -775,14 +901,14 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         // Aggregates.
         "count" => bigint(false),
         "sum" | "avg" if star => return None,
-        "sum" => match numeric(&arg(0)?)? {
+        "sum" => match summed(&arg(0)?)? {
             Num::Float => aggregate_double(),
             num => {
                 let (p, s) = as_decimal(num);
                 decimal(p + 22, s, true)
             }
         },
-        "avg" => match numeric(&arg(0)?)? {
+        "avg" => match summed(&arg(0)?)? {
             Num::Float => aggregate_double(),
             num => {
                 let (p, s) = as_decimal(num);
@@ -801,20 +927,114 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         }
         // Strings.
         "upper" | "lower" | "ucase" | "lcase" | "ltrim" | "rtrim" | "trim" | "reverse"
-        | "replace" | "quote" | "soundex" => {
+        | "replace" | "soundex" | "substring_index" => {
             let s = arg(0)?;
             let length = char_length(&s);
             string_of(s, length)
         }
         "concat" => {
             let parts = args.iter().map(|e| ty(e)).collect::<Option<Vec<_>>>()?;
-            let length = parts.iter().map(char_length).sum();
-            let first = parts
-                .into_iter()
-                .find(is_string)
-                .unwrap_or_else(|| int(true));
+            let first = deciding(&parts);
+            let length = match storage_kind(&first) {
+                elyra_core::ColumnType::Bytes => parts.iter().map(bytes_of).sum(),
+                _ => parts.iter().map(char_length).sum(),
+            };
             string_of(first, length)
         }
+        "quote" => varchar(char_length(&arg(0)?) * 2 + 2, true),
+        "insert" => {
+            let (s, new) = (arg(0)?, arg(3)?);
+            let length = char_length(&s) + char_length(&new);
+            string_of(s, length)
+        }
+        "elt" => {
+            let parts = args[1..]
+                .iter()
+                .map(|e| ty(e))
+                .collect::<Option<Vec<_>>>()?;
+            let length = parts.iter().map(char_length).max()?;
+            string_of(deciding(&parts), length)
+        }
+        "make_set" => {
+            let parts = args[1..]
+                .iter()
+                .map(|e| ty(e))
+                .collect::<Option<Vec<_>>>()?;
+            let commas = parts.len() as u64 - 1;
+            let length = parts.iter().map(char_length).sum::<u64>() + commas;
+            string_of(deciding(&parts), length)
+        }
+        "export_set" => {
+            const TEXT: u64 = 512;
+            let parts = args[1..args.len().min(4)]
+                .iter()
+                .map(|e| ty(e))
+                .collect::<Option<Vec<_>>>()?;
+            let longest = parts[..2].iter().map(char_length).max()?;
+            let between = parts.get(2).map_or(1, char_length);
+            let length = longest * 64 + between * 63;
+            let binary = storage_kind(&deciding(&parts)) == elyra_core::ColumnType::Bytes;
+            match (length > TEXT, binary) {
+                (true, true) => named("blob", true),
+                (true, false) => named("text", true),
+                (false, _) => string_of(deciding(&parts), length),
+            }
+        }
+        "repeat" => {
+            let s = arg(0)?;
+            match args.get(1).and_then(|e| literal_int(e)) {
+                Some(n) => {
+                    let length = char_length(&s).saturating_mul(n);
+                    string_of(s, length)
+                }
+                None => match storage_kind(&s) {
+                    elyra_core::ColumnType::Bytes => named("longblob", true),
+                    _ => named("longtext", true),
+                },
+            }
+        }
+        "space" => varchar(args.first().and_then(|e| literal_int(e))?, true),
+        "regexp_substr" => varchar(char_length(&arg(0)?), true),
+        "regexp_replace" => named("longtext", true),
+        "hex" => {
+            let c = arg(0)?;
+            match numeric(&c) {
+                Some(_) if !is_string(&c) => varchar(16, true),
+                _ => varchar(bytes_of(&c) * 2, true),
+            }
+        }
+        "bin" | "oct" | "conv" => varchar(65, true),
+        "sha2" => varchar(
+            match args.get(1).and_then(|e| literal_int(e)) {
+                Some(0 | 256) => 64,
+                Some(224) => 56,
+                Some(384) => 96,
+                _ => 128,
+            },
+            true,
+        ),
+        "date_format" | "time_format" => format_length(args.get(1)?, &arg(1)?),
+        "from_unixtime" if args.len() == 2 => format_length(args[1], &arg(1)?),
+        "get_format" => varchar(17, true),
+        "format_bytes" | "format_pico_time" => varchar(11, true),
+        "inet_ntoa" => varchar(31, true),
+        "inet6_ntoa" => varchar(39, true),
+        "bin_to_uuid" => varchar(36, true),
+        "to_base64" => {
+            let encoded = bytes_of(&arg(0)?).div_ceil(3) * 4;
+            varchar(encoded + encoded.saturating_sub(1) / 76, true)
+        }
+        // Bytes.
+        "from_base64" => varbinary(bytes_of(&arg(0)?) / 4 * 3),
+        "unhex" => varbinary(bytes_of(&arg(0)?).div_ceil(2)),
+        "char" => varbinary(args.len() as u64 * 4),
+        "inet6_aton" | "uuid_to_bin" => varbinary(16),
+        "compress" => {
+            let n = bytes_of(&arg(0)?);
+            varbinary(n + (n >> 12) + (n >> 14) + (n >> 25) + 18)
+        }
+        "uncompress" => named("longblob", true),
+        "random_bytes" => named("blob", true),
         "concat_ws" => {
             let parts = args.iter().map(|e| ty(e)).collect::<Option<Vec<_>>>()?;
             let (separator, rest) = parts.split_first()?;
@@ -825,7 +1045,13 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
                 .find(|c| is_string(c))
                 .cloned()
                 .unwrap_or_else(|| int(true));
-            string_of(first, length)
+            match storage_kind(&deciding(&parts)) {
+                elyra_core::ColumnType::Bytes => varbinary(
+                    rest.iter().map(bytes_of).sum::<u64>()
+                        + bytes_of(separator) * (rest.len().saturating_sub(1) as u64),
+                ),
+                _ => string_of(first, length),
+            }
         }
         "substring" | "substr" | "mid" => {
             let s = arg(0)?;
@@ -855,22 +1081,45 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
         "sha1" | "sha" => varchar(40, true),
         "uuid" => varchar(36, true),
         "length" | "char_length" | "character_length" | "octet_length" | "bit_length" | "ascii"
-        | "ord" | "crc32" => bigint(arg(0)?.nullable),
-        "locate" | "instr" | "position" | "field" | "find_in_set" | "unix_timestamp"
-        | "timestampdiff" | "to_days" | "to_seconds" => bigint(true),
-        "strcmp" => int(true),
+        | "ord" => bigint(arg(0)?.nullable),
+        "crc32" => bigint_unsigned(arg(0)?.nullable),
+        "locate" | "instr" | "position" | "field" | "find_in_set" | "timestampdiff" | "to_days"
+        | "to_seconds" => bigint(true),
+        "strcmp" | "is_ipv4" | "is_ipv6" | "is_ipv4_compat" | "is_ipv4_mapped" | "is_uuid"
+        | "regexp_like" | "benchmark" => int(true),
+        "interval" => int(false),
+        "isnull" => int(false),
+        "sleep"
+        | "regexp_instr"
+        | "period_add"
+        | "uncompressed_length"
+        | "bit_count"
+        | "time_to_sec" => bigint(true),
+        "inet_aton" => bigint_unsigned(true),
+        "uuid_short" => bigint_unsigned(false),
         // Dates.
         "now" | "current_timestamp" | "sysdate" | "localtime" | "localtimestamp"
         | "utc_timestamp" => temporal("datetime", clock_digits(&args), false),
         "curdate" | "current_date" | "utc_date" => named("date", false),
         "curtime" | "current_time" | "utc_time" => temporal("time", clock_digits(&args), false),
         "date" | "last_day" | "from_days" | "makedate" => named("date", true),
-        "time" | "sec_to_time" | "maketime" | "timediff" => named("time", true),
-        "timestamp" | "from_unixtime" => named("datetime", true),
+        "sec_to_time" => temporal("time", digits_of(&arg(0)?), true),
+        "maketime" => temporal("time", digits_of(&arg(2)?), true),
+        "unix_timestamp" => match args.first() {
+            None => bigint(false),
+            Some(_) => match digits_of(&arg(0)?) {
+                0 => bigint(true),
+                n => decimal(11 + u64::from(n), u64::from(n), true),
+            },
+        },
+        "from_unixtime" => temporal("datetime", digits_of(&arg(0)?), true),
+        "time" | "timediff" => named("time", true),
+        "timestamp" => named("datetime", true),
         "year" => column(decl("year", "year".into(), None, None, None), true),
         "month" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute"
         | "second" | "week" | "weekday" | "weekofyear" | "quarter" | "yearweek" | "datediff"
-        | "microsecond" | "period_diff" => int(true),
+        | "microsecond" => int(true),
+        "period_diff" => bigint(true),
         "dayname" | "monthname" => varchar(9, true),
         "collation" | "charset" => varchar(64, true),
         "coercibility" => int(false),

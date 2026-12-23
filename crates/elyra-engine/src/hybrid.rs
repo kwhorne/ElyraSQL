@@ -213,10 +213,20 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
                 ..Typed::new(ty)
             }))
         }
-        Expr::Substring { .. } | Expr::Trim { .. } => known(T::Text),
-        Expr::Extract { .. } => known(T::Int),
+        Expr::Substring { expr, .. } | Expr::Trim { expr, .. } => {
+            let binary = static_type(expr, column, depth).is_some_and(|t| t.ty == T::Bytes);
+            known(if binary { T::Bytes } else { T::Text })
+        }
+        Expr::Convert {
+            charset: Some(charset),
+            ..
+        } => known(match charset.0.last() {
+            Some(name) if name.value.eq_ignore_ascii_case("binary") => T::Bytes,
+            _ => T::Text,
+        }),
+        Expr::Extract { .. } | Expr::Position { .. } => known(T::Int),
         Expr::Ceil { expr, .. } | Expr::Floor { expr, .. } => {
-            known(match numeric(static_type(expr, column, depth)?) {
+            known(match number(expr, column, depth)? {
                 T::Decimal(p, s) if p.saturating_sub(s) > 18 => T::Decimal(p - s, 0),
                 T::Decimal(..) | T::Bool => T::Int,
                 ty => ty,
@@ -225,12 +235,30 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         Expr::UnaryOp {
             op: UnaryOperator::Minus | UnaryOperator::Plus,
             expr,
-        } => known(match numeric(static_type(expr, column, depth)?) {
+        } => known(match number(expr, column, depth)? {
             T::UInt | T::Bool => T::Int,
             ty => ty,
         }),
+        Expr::BinaryOp { left, op, right } if makes_bytes(left, op, right, column, depth) => {
+            known(T::Bytes)
+        }
+        Expr::UnaryOp {
+            op: UnaryOperator::PGBitwiseNot,
+            expr,
+        } => known(match operand(expr, column, depth)? {
+            Operand::Of(typed) if typed.ty == T::Bytes => T::Bytes,
+            _ => T::UInt,
+        }),
         Expr::BinaryOp { left, op, right } => {
-            let number = |e: &Expr| static_type(e, column, depth).map(numeric);
+            let number = |e: &Expr| number(e, column, depth);
+            // `NULL DIV 1` is an integer.
+            if *op == BinaryOperator::MyIntegerDivide {
+                let unsigned = |e: &Expr| number(e) == Some(T::UInt);
+                return known(match unsigned(left) || unsigned(right) {
+                    true => T::UInt,
+                    false => T::Int,
+                });
+            }
             known(arithmetic(op, number(left)?, number(right)?)?)
         }
         Expr::Function(f) if crate::storedfn::return_column(f).is_some() => {
@@ -242,11 +270,39 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         }
         Expr::Function(f) if f.name.0.len() == 1 => {
             let name = f.name.0[0].value.to_ascii_lowercase();
+            if let Some(read) = binary_with(&name) {
+                let args = function_arg_exprs(f).ok()?;
+                let read = args.get(read.start..read.end.min(args.len()));
+                if read.unwrap_or(&[]).iter().any(|e| {
+                    static_type(e, column, depth).is_some_and(|typed| typed.ty == T::Bytes)
+                }) {
+                    return known(T::Bytes);
+                }
+            }
             if let Some(ty) = function_type(&name) {
                 return known(ty);
             }
             let args = function_arg_exprs(f).ok()?;
-            let first = static_type(args.first()?, column, depth);
+            if let ("mod", [a, b]) = (name.as_str(), args.as_slice()) {
+                let number = |e: &Expr| number(e, column, depth);
+                return known(arithmetic(&BinaryOperator::Modulo, number(a)?, number(b)?)?);
+            }
+            if name == "unix_timestamp" {
+                let Some(arg) = args.first() else {
+                    return known(T::Int);
+                };
+                return known(match predicate::unix_digits(arg, &as_column)? {
+                    0 => T::Int,
+                    n => T::Decimal(11 + n, n),
+                });
+            }
+            let first = match operand(args.first()?, column, depth) {
+                Some(Operand::Of(typed)) => Some(typed),
+                Some(Operand::Null) if !matches!(name.as_str(), "min" | "max" | "any_value") => {
+                    Some(Typed::new(T::Float))
+                }
+                _ => None,
+            };
             match name.as_str() {
                 "min" | "max" | "any_value" => first.map(Operand::Of),
                 "abs" => known(numeric(first?)),
@@ -269,6 +325,14 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         }
         _ => None,
     }
+}
+
+/// The type `expr` has as a number; a bare NULL is a DOUBLE.
+fn number(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<ColumnType> {
+    Some(match operand(expr, column, depth)? {
+        Operand::Of(typed) => numeric(typed),
+        Operand::Null => ColumnType::Float,
+    })
 }
 
 /// The type of a number as written: an integer, a DECIMAL with a point, a
@@ -330,16 +394,30 @@ fn numeric(typed: Typed) -> ColumnType {
     }
 }
 
+/// Whether a bit operator works on the bytes of its operands.
+fn makes_bytes(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    column: &dyn Fn(&Expr) -> Option<Typed>,
+    depth: usize,
+) -> bool {
+    use BinaryOperator as B;
+    let bytes =
+        |e: &Expr| static_type(e, column, depth).is_some_and(|typed| typed.ty == ColumnType::Bytes);
+    match op {
+        B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor => bytes(left) && bytes(right),
+        B::PGBitwiseShiftLeft | B::PGBitwiseShiftRight => bytes(left),
+        _ => false,
+    }
+}
+
 fn arithmetic(op: &BinaryOperator, a: ColumnType, b: ColumnType) -> Option<ColumnType> {
     use BinaryOperator as B;
     use ColumnType as T;
     let unsigned = a == T::UInt || b == T::UInt;
     let integer = if unsigned { T::UInt } else { T::Int };
-    if matches!(
-        op,
-        B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor | B::PGBitwiseShiftLeft
-    ) || matches!(op, B::PGBitwiseShiftRight)
-    {
+    if crate::bits::is_bitwise(op) {
         return Some(T::UInt);
     }
     if !predicate::is_arithmetic(op) {
@@ -382,15 +460,69 @@ fn function_type(name: &str) -> Option<ColumnType> {
         | "format" | "hex" | "bin" | "oct" | "conv" | "md5" | "sha" | "sha1" | "sha2" | "quote"
         | "dayname" | "monthname" | "json_unquote" | "json_type" | "json_quote" | "uuid"
         | "user" | "current_user" | "session_user" | "system_user" | "database" | "schema"
-        | "version" | "group_concat" | "substring_index" | "soundex" | "inet_ntoa" => {
-            ColumnType::Text
-        }
-        "length" | "char_length" | "character_length" | "octet_length" | "bit_length" | "ascii"
-        | "ord" | "locate" | "instr" | "position" | "field" | "find_in_set" | "strcmp"
-        | "month" | "day" | "dayofmonth" | "dayofweek" | "dayofyear" | "hour" | "minute"
-        | "second" | "microsecond" | "week" | "weekday" | "weekofyear" | "quarter" | "yearweek"
-        | "datediff" | "timestampdiff" | "to_days" | "to_seconds" | "sign" | "count" | "isnull"
-        | "json_length" | "json_depth" | "json_valid" | "json_contains" => ColumnType::Int,
+        | "version" | "group_concat" | "substring_index" | "soundex" | "inet_ntoa"
+        | "inet6_ntoa" | "insert" | "make_set" | "export_set" | "bin_to_uuid" | "to_base64"
+        | "format_bytes" | "format_pico_time" | "get_format" | "regexp_substr"
+        | "regexp_replace" | "collation" | "charset" => ColumnType::Text,
+        "unhex" | "char" | "inet6_aton" | "uuid_to_bin" | "random_bytes" | "from_base64"
+        | "compress" | "uncompress" => ColumnType::Bytes,
+        "inet_aton" | "uuid_short" | "crc32" => ColumnType::UInt,
+        "length"
+        | "char_length"
+        | "character_length"
+        | "octet_length"
+        | "bit_length"
+        | "ascii"
+        | "ord"
+        | "locate"
+        | "instr"
+        | "position"
+        | "field"
+        | "find_in_set"
+        | "strcmp"
+        | "month"
+        | "day"
+        | "dayofmonth"
+        | "dayofweek"
+        | "dayofyear"
+        | "hour"
+        | "minute"
+        | "second"
+        | "microsecond"
+        | "week"
+        | "weekday"
+        | "weekofyear"
+        | "quarter"
+        | "yearweek"
+        | "datediff"
+        | "timestampdiff"
+        | "to_days"
+        | "to_seconds"
+        | "sign"
+        | "count"
+        | "isnull"
+        | "json_length"
+        | "json_depth"
+        | "json_valid"
+        | "json_contains"
+        | "json_overlaps"
+        | "json_contains_path"
+        | "coercibility"
+        | "bit_count"
+        | "time_to_sec"
+        | "period_add"
+        | "period_diff"
+        | "is_ipv4"
+        | "is_ipv6"
+        | "is_ipv4_compat"
+        | "is_ipv4_mapped"
+        | "is_uuid"
+        | "regexp_like"
+        | "regexp_instr"
+        | "interval"
+        | "sleep"
+        | "benchmark"
+        | "uncompressed_length" => ColumnType::Int,
         "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "pow" | "power" | "sin" | "cos"
         | "tan" | "asin" | "acos" | "atan" | "atan2" | "cot" | "pi" | "rand" | "radians"
         | "degrees" => ColumnType::Float,
@@ -405,7 +537,24 @@ fn function_type(name: &str) -> Option<ColumnType> {
         | "json_merge_preserve"
         | "json_arrayagg"
         | "json_objectagg"
+        | "json_array_append"
+        | "json_array_insert"
+        | "json_search"
         | "json_keys" => ColumnType::Json,
+        _ => return None,
+    })
+}
+
+/// The arguments of the string function `name` of which a binary one makes the
+/// result binary; `None` for a function whose result is never.
+fn binary_with(name: &str) -> Option<std::ops::Range<usize>> {
+    Some(match name {
+        "concat" | "concat_ws" => 0..usize::MAX,
+        "elt" | "make_set" => 1..usize::MAX,
+        "export_set" => 1..4,
+        "lower" | "lcase" | "upper" | "ucase" | "substring" | "substr" | "mid" | "left"
+        | "right" | "trim" | "ltrim" | "rtrim" | "replace" | "reverse" | "repeat" | "lpad"
+        | "rpad" | "insert" | "substring_index" | "soundex" => 0..1,
         _ => return None,
     })
 }
@@ -556,6 +705,17 @@ pub(crate) fn reads_text(name: &str) -> bool {
             | "sha2"
             | "crc32"
             | "quote"
+            | "insert"
+            | "elt"
+            | "make_set"
+            | "export_set"
+            | "soundex"
+            | "to_base64"
+            | "compress"
+            | "regexp_like"
+            | "regexp_instr"
+            | "regexp_substr"
+            | "regexp_replace"
     )
 }
 
@@ -652,20 +812,17 @@ pub(crate) fn extreme(
     ))
 }
 
-/// The index of the greatest (or least) of `n` values, the first of equals.
+/// The index of the greatest of `n` values, the last of equals, or of the
+/// least, the first of them.
 fn pick(
     greatest: bool,
     n: usize,
     compare: impl Fn(usize, usize) -> Option<std::cmp::Ordering>,
 ) -> usize {
     use std::cmp::Ordering;
-    let wanted = if greatest {
-        Ordering::Greater
-    } else {
-        Ordering::Less
-    };
     (1..n).fold(0, |best, i| match compare(i, best) {
-        Some(order) if order == wanted => i,
+        Some(Ordering::Less) if !greatest => i,
+        Some(Ordering::Equal | Ordering::Greater) if greatest => i,
         _ => best,
     })
 }
@@ -737,8 +894,13 @@ pub(crate) fn column_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Optio
 /// The type `expr` has before it runs; `None` for a bare `NULL` and where it
 /// is not known.
 pub(crate) fn expression_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Option<ColumnType> {
+    expression_typed(expr, column).map(|typed| typed.ty)
+}
+
+/// [`expression_type`], with the fractional digits of a time.
+pub(crate) fn expression_typed(expr: &Expr, column: predicate::ColumnOf<'_>) -> Option<Typed> {
     let column = |e: &Expr| column(e).map(|c| Typed::of_column(&c.ty, &c.result_metadata));
-    static_type(expr, &column, MAX_DEPTH).map(|typed| typed.ty)
+    static_type(expr, &column, MAX_DEPTH)
 }
 
 /// Give `metadata` what `typed` says of a column.

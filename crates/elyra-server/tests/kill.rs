@@ -697,3 +697,64 @@ async fn kill_ends_an_idle_tls_connection() {
     wait_until_gone(&mut admin, victim.id()).await;
     assert_eq!(run(&mut victim, "SELECT 1").await, Err(None));
 }
+
+/// A sleep that is killed answers 1 where no row is read, and the statement
+/// goes on; one in the rows of a table ends the statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn kill_query_wakes_a_sleep() {
+    let (srv, mut admin) = server().await;
+    let mut victim = srv.conn().await;
+    for (sql, then, answer) in [
+        ("SELECT SLEEP(50)", "SELECT 7", 7),
+        ("DO SLEEP(50)", "SELECT 7", 7),
+        ("SET @slept = SLEEP(50)", "SELECT @slept", 1),
+    ] {
+        let outcome;
+        (victim, outcome) = kill_running(&mut admin, victim, sql, "KILL QUERY").await;
+        assert_eq!(outcome, Ok(()), "{sql}");
+        assert_eq!(number(&mut victim, then).await, answer, "{sql}");
+    }
+    for sql in [
+        "SELECT SLEEP(50) FROM t",
+        "SELECT id FROM t WHERE SLEEP(50) = 0",
+        "UPDATE t SET a = SLEEP(50)",
+        "INSERT INTO copy SELECT id, SLEEP(50) FROM t",
+        "DELETE FROM t WHERE SLEEP(50) = 0",
+        "SELECT BENCHMARK(1000000000000, MD5('a')) FROM t",
+    ] {
+        let outcome;
+        (victim, outcome) = kill_running(&mut admin, victim, sql, "KILL QUERY").await;
+        assert_eq!(outcome, Err(Some(INTERRUPTED.into())), "{sql}");
+    }
+    assert_eq!(number(&mut admin, "SELECT SUM(a) FROM t").await, 1);
+    assert_eq!(number(&mut admin, "SELECT COUNT(*) FROM copy").await, 0);
+    let (_, outcome) = kill_running(&mut admin, victim, "SELECT SLEEP(50)", "KILL").await;
+    assert!(outcome.is_err());
+
+    // What a killed sleep answers.
+    let mut victim = srv.conn().await;
+    let id = victim.id();
+    let task = tokio::spawn(async move { number(&mut victim, "SELECT SLEEP(50)").await });
+    wait_until_running(&mut admin, id, "SELECT SLEEP(50)").await;
+    all(&mut admin, &[&format!("KILL QUERY {id}")]).await;
+    assert_eq!(within(task).await.unwrap(), 1);
+}
+
+/// More sleeps than there are workers leave the others theirs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sleeps_hold_no_worker() {
+    let (srv, mut admin) = server().await;
+    for sql in ["SELECT SLEEP(2)", "SELECT SLEEP(2) FROM t"] {
+        let mut sleepers = Vec::new();
+        for _ in 0..40 {
+            let mut conn = srv.conn().await;
+            sleepers.push(tokio::spawn(async move { number(&mut conn, sql).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(number(&mut admin, "SELECT SUM(a) FROM t").await, 1);
+        assert!(sleepers.iter().all(|s| !s.is_finished()), "{sql}");
+        for sleeper in sleepers {
+            assert_eq!(within(sleeper).await.unwrap(), 0);
+        }
+    }
+}

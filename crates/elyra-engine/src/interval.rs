@@ -348,7 +348,10 @@ fn single_unit_at(token: &Token) -> bool {
 /// sqlparser's precision or `TO` field, which MySQL does not have.
 fn parse_interval(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.expect_keyword(Keyword::INTERVAL)?;
-    let value = parser.parse_expr()?;
+    let value = match crate::callform::parse_interval(parser)? {
+        Ok(call) => return Ok(call),
+        Err(value) => value,
+    };
     let leading_field = if let Some(unit) = compound_at(&parser.peek_token().token) {
         parser.next_token();
         DateTimeField::Custom(Ident::new(unit.name()))

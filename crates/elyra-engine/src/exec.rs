@@ -9,6 +9,7 @@ use crate::diag::{self, Level};
 use crate::numtype::NumberType;
 use crate::session::Session;
 use crate::trigger;
+use crate::uservar::UserVars;
 use crate::vartype::VarType;
 use crate::viewtype::ViewColumn;
 use elyra_core::{
@@ -9924,7 +9925,14 @@ fn map_ref_action(a: &Option<sqlparser::ast::ReferentialAction>) -> RefAction {
 /// `USER()`, `CURRENT_USER()` and `CONNECTION_ID()` answer for the connection
 /// (or, inside a procedure, its definer).
 pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
+    eval_scalar_collated(sess, sql).map(|(value, _)| value)
+}
+
+/// [`eval_scalar_as`], and the collation of a string that has another than the
+/// default.
+pub(crate) fn eval_scalar_collated(sess: &Session, sql: &str) -> Result<(Value, Option<String>)> {
     let mut e = parse_scalar_expr(sql)?;
+    let collation = crate::collationfn::other_name(&e);
     crate::hexlit::resolve_scalar(&mut e)?;
     crate::sessfn::rewrite_identity(
         &mut e,
@@ -9933,7 +9941,8 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
         &sess.current_role(),
     );
     crate::sessfn::rewrite_scalar(&mut e, sess);
-    predicate::eval_row(&e, &Schema::new(vec![]), &[])
+    let value = crate::sleep::answering(|| predicate::eval_row(&e, &Schema::new(vec![]), &[]))?;
+    Ok((value, collation))
 }
 
 /// Replace bare identifiers that name a procedure variable with the variable's
@@ -10134,27 +10143,20 @@ pub(crate) fn contains_uvar_reference(sql: &str) -> bool {
     false
 }
 
-pub(crate) fn substitute_uvars(
-    sql: &str,
-    vars: &std::collections::HashMap<String, Value>,
-) -> String {
+pub(crate) fn substitute_uvars(sql: &str, vars: &UserVars) -> String {
     substitute_uvars_with(sql, vars, value_sql_literal)
 }
 
 /// [`substitute_uvars`] for a statement's text before its parse: the values
 /// are marked as pasted ([`pasted_sql_literal`]).
-pub(crate) fn substitute_uvars_pasted(
-    sql: &str,
-    vars: &std::collections::HashMap<String, Value>,
-) -> String {
+pub(crate) fn substitute_uvars_pasted(sql: &str, vars: &UserVars) -> String {
     substitute_uvars_with(sql, vars, pasted_sql_literal)
 }
 
-fn substitute_uvars_with(
-    sql: &str,
-    vars: &std::collections::HashMap<String, Value>,
-    literal: fn(&Value) -> String,
-) -> String {
+fn substitute_uvars_with(sql: &str, vars: &UserVars, literal: fn(&Value) -> String) -> String {
+    let names_collations = ["collation", "charset", "coercibility"]
+        .iter()
+        .any(|name| crate::contains_ci(sql, name));
     let cs: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -10177,9 +10179,9 @@ fn substitute_uvars_with(
                 j += 1;
             }
             if j > start {
-                let name = cs[start..j].iter().collect::<String>().to_ascii_lowercase();
-                let v = vars.get(&name).cloned().unwrap_or(Value::Null);
-                out.push_str(&literal(&v));
+                let name = cs[start..j].iter().collect::<String>();
+                let asked = UserVars::asked(&out, names_collations);
+                out.push_str(&vars.literal(&name, literal, asked));
                 i = j;
                 continue;
             }
@@ -10877,61 +10879,7 @@ fn collect_grouping_calls<'a>(expr: &'a Expr, out: &mut Vec<Vec<&'a Expr>>) {
 
 /// Direct sub-expressions of `e`, for a borrowing walk.
 fn push_children<'a>(e: &'a Expr, stack: &mut Vec<&'a Expr>) {
-    match e {
-        Expr::BinaryOp { left, right, .. } => {
-            stack.push(left);
-            stack.push(right);
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Nested(expr)
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => stack.push(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            stack.push(expr);
-            stack.push(low);
-            stack.push(high);
-        }
-        Expr::InList { expr, list, .. } => {
-            stack.push(expr);
-            stack.extend(list.iter());
-        }
-        Expr::Like { expr, pattern, .. } => {
-            stack.push(expr);
-            stack.push(pattern);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                stack.push(o);
-            }
-            stack.extend(conditions.iter());
-            stack.extend(results.iter());
-            if let Some(el) = else_result {
-                stack.push(el);
-            }
-        }
-        Expr::Function(func) => {
-            if let sqlparser::ast::FunctionArguments::List(list) = &func.args {
-                for arg in &list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(a),
-                    ) = arg
-                    {
-                        stack.push(a);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
+    stack.extend(crate::operands::of(e).into_iter().flatten());
 }
 
 /// Whether a SELECT (projection, HAVING) or its ORDER BY mentions `GROUPING()`.
@@ -11995,6 +11943,7 @@ async fn select_inner(
         for (ci, item) in select.projection.iter().enumerate() {
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+                SelectItem::Wildcard(_) => return Err(crate::eval::no_tables()),
                 other => {
                     return Err(Error::Unsupported(format!(
                         "projection item not supported without FROM: {other}"
@@ -16261,8 +16210,11 @@ fn not_a_member_key(col: &ColumnDef, v: &Value) -> bool {
 /// A constant the planner reads ahead of the rows, to look keys up: read
 /// quietly, as MySQL raises nothing there (`WHERE a = '1x' + 0` over rows
 /// whose `a` is NULL warns of nothing); the filter raises the conditions as
-/// it reads the rows.
+/// it reads the rows. An error for one that is another value for each row.
 fn plan_constant(e: &Expr) -> Result<Value> {
+    if !matches!(e, Expr::Value(_)) && predicate::is_volatile(e) {
+        return Err(Error::Unsupported("a key that changes by the row".into()));
+    }
     diag::quiet(|| eval_expr(e))
 }
 
@@ -18897,6 +18849,10 @@ fn literal_value(e: &Expr) -> Option<Value> {
     // A `COLLATE` literal is not looked up through an index built for the
     // column's own collation; the filter compares it under the one it names.
     if predicate::explicit_collation(e).is_some() {
+        return None;
+    }
+    // Nor is one that is another value for each row.
+    if !matches!(e, Expr::Value(_)) && predicate::is_volatile(e) {
         return None;
     }
     static EMPTY: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
@@ -23684,61 +23640,20 @@ fn collect_agg_exprs(e: &Expr, out: &mut Vec<Expr>) {
                     | "json_objectagg"
             ) {
                 out.push(e.clone());
-            } else if let sqlparser::ast::FunctionArguments::List(list) = &f.args {
+            } else {
                 // `HAVING ABS(SUM(x)) > 2`: the aggregate sits inside an
                 // ordinary function call and still has to be computed.
-                for arg in &list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(a),
-                    ) = arg
-                    {
-                        collect_agg_exprs(a, out);
-                    }
+                for operand in crate::operands::of(e).into_iter().flatten() {
+                    collect_agg_exprs(operand, out);
                 }
             }
         }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_agg_exprs(left, out);
-            collect_agg_exprs(right, out);
-        }
-        Expr::Nested(x)
-        | Expr::Collate { expr: x, .. }
-        | Expr::UnaryOp { expr: x, .. }
-        | Expr::IsNull(x)
-        | Expr::IsNotNull(x)
-        | Expr::Cast { expr: x, .. }
-        | Expr::InSubquery { expr: x, .. } => collect_agg_exprs(x, out),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_agg_exprs(expr, out);
-            collect_agg_exprs(low, out);
-            collect_agg_exprs(high, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_agg_exprs(expr, out);
-            for item in list {
-                collect_agg_exprs(item, out);
+        Expr::InSubquery { expr, .. } => collect_agg_exprs(expr, out),
+        _ => {
+            for operand in crate::operands::of(e).into_iter().flatten() {
+                collect_agg_exprs(operand, out);
             }
         }
-        Expr::Like { expr, pattern, .. } => {
-            collect_agg_exprs(expr, out);
-            collect_agg_exprs(pattern, out);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            for x in operand.iter().chain(else_result.iter()) {
-                collect_agg_exprs(x, out);
-            }
-            for x in conditions.iter().chain(results) {
-                collect_agg_exprs(x, out);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -25189,6 +25104,7 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
                 context.clause
             )));
         }
+        aggregate::check_arguments(function)?;
         return aggregate::validate_function_arity(&name, arity);
     }
     // GROUPING() is rollup syntax, not a scalar function: `execute_rollup`
@@ -29769,47 +29685,7 @@ fn resolve_subqueries<'a>(
                 let rows = run_subquery(db, vindex, &subquery).await?;
                 Expr::Value(sqlparser::ast::Value::Boolean(rows.is_empty() == negated))
             }
-            Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-                left: Box::new(resolve_subqueries(db, vindex, *left).await?),
-                op,
-                right: Box::new(resolve_subqueries(db, vindex, *right).await?),
-            },
-            Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-                op,
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-            },
-            Expr::Nested(e) => Expr::Nested(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-            Expr::Collate { expr, collation } => Expr::Collate {
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-                collation,
-            },
-            Expr::Between {
-                expr,
-                negated,
-                low,
-                high,
-            } => Expr::Between {
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-                negated,
-                low: Box::new(resolve_subqueries(db, vindex, *low).await?),
-                high: Box::new(resolve_subqueries(db, vindex, *high).await?),
-            },
-            /*
-             * The arms below are the ones `map_expr` grew for the same reason and
-             * this walker did not.
-             *
-             * A subquery left standing here is not a missing optimisation: the row
-             * evaluator has no notion of a query, so it reaches the catch-all and
-             * the statement is refused. `SELECT (SELECT 1) + 1` answered 2 because
-             * `BinaryOp` is above; `SELECT ABS((SELECT -1))` and
-             * `SELECT CASE WHEN 1 IN (SELECT 1) THEN 1 ELSE 0 END` -- both plain
-             * MySQL -- were refused because a function's arguments and a CASE arm
-             * fell through to `other => other`.
-             *
-             * `expr_has_subquery` is asked of `map_expr`, so the router was already
-             * sending these here before this walker could answer them.
-             */
-            Expr::Function(mut func) => {
+            Expr::Function(func) => {
                 if let Some((op, left)) = crate::rowcmp::subquery_comparison(&func) {
                     return resolve_row_comparison(db, vindex, &func, &op, left).await;
                 }
@@ -29819,203 +29695,47 @@ fn resolve_subqueries<'a>(
                 if let Some((op, all)) = crate::rowcmp::quantified(&func) {
                     return resolve_quantified(db, vindex, func, &op, all).await;
                 }
-                if let sqlparser::ast::FunctionArguments::List(list) = &mut func.args {
-                    for arg in &mut list.args {
-                        if let sqlparser::ast::FunctionArg::Unnamed(
-                            sqlparser::ast::FunctionArgExpr::Expr(e),
-                        ) = arg
-                        {
-                            *e = resolve_subqueries(db, vindex, e.clone()).await?;
-                        }
-                    }
-                }
-                Expr::Function(func)
+                resolve_operands(db, vindex, Expr::Function(func)).await?
             }
-            Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-            } => {
-                let mut resolved_conditions = Vec::with_capacity(conditions.len());
-                for condition in conditions {
-                    resolved_conditions.push(resolve_subqueries(db, vindex, condition).await?);
-                }
-                let mut resolved_results = Vec::with_capacity(results.len());
-                for result in results {
-                    resolved_results.push(resolve_subqueries(db, vindex, result).await?);
-                }
-                let operand = match operand {
-                    Some(e) => Some(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-                    None => None,
-                };
-                let else_result = match else_result {
-                    Some(e) => Some(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-                    None => None,
-                };
-                Expr::Case {
-                    operand,
-                    conditions: resolved_conditions,
-                    results: resolved_results,
-                    else_result,
-                }
-            }
-            Expr::Cast {
-                kind,
-                expr,
-                data_type,
-                format,
-            } => Expr::Cast {
-                kind,
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-                data_type,
-                format,
-            },
-            Expr::InList {
-                expr,
-                list,
-                negated,
-            } => {
-                let inner = resolve_subqueries(db, vindex, *expr).await?;
-                let mut resolved = Vec::with_capacity(list.len());
-                for item in list {
-                    resolved.push(resolve_subqueries(db, vindex, item).await?);
-                }
-                Expr::InList {
-                    expr: Box::new(inner),
-                    list: resolved,
-                    negated,
-                }
-            }
-            Expr::IsNull(e) => Expr::IsNull(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-            Expr::IsNotNull(e) => {
-                Expr::IsNotNull(Box::new(resolve_subqueries(db, vindex, *e).await?))
-            }
-            // The row of `(a, (SELECT 1)) IN (...)`.
-            Expr::Tuple(items) => {
-                let mut resolved = Vec::with_capacity(items.len());
-                for item in items {
-                    resolved.push(resolve_subqueries(db, vindex, item).await?);
-                }
-                Expr::Tuple(resolved)
-            }
-            other => other,
+            other => resolve_operands(db, vindex, other).await?,
         })
     })
+}
+
+/// [`resolve_subqueries`] for each operand of `expr`.
+async fn resolve_operands(db: &Session, vindex: &VectorRegistry, mut expr: Expr) -> Result<Expr> {
+    for operand in crate::operands::of_mut(&mut expr).into_iter().flatten() {
+        let taken = std::mem::replace(operand, Expr::Value(sqlparser::ast::Value::Null));
+        *operand = resolve_subqueries(db, vindex, taken).await?;
+    }
+    Ok(expr)
 }
 
 /// Rewrite every expression in `expr`, including those nested inside
 /// subqueries, by applying `f` (which may replace a node). Used to bind outer
 /// column references for correlated subqueries.
 fn map_expr(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    let mut expr = expr.clone();
+    map_expr_mut(&mut expr, f);
+    expr
+}
+
+fn map_expr_mut(expr: &mut Expr, f: &dyn Fn(&Expr) -> Option<Expr>) {
     if let Some(r) = f(expr) {
-        return r;
+        *expr = r;
+        return;
     }
     match expr {
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(map_expr(left, f)),
-            op: op.clone(),
-            right: Box::new(map_expr(right, f)),
-        },
-        Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(map_expr(expr, f)),
-        },
-        Expr::Nested(e) => Expr::Nested(Box::new(map_expr(e, f))),
-        Expr::IsNull(e) => Expr::IsNull(Box::new(map_expr(e, f))),
-        Expr::IsNotNull(e) => Expr::IsNotNull(Box::new(map_expr(e, f))),
-        Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => Expr::Between {
-            expr: Box::new(map_expr(expr, f)),
-            negated: *negated,
-            low: Box::new(map_expr(low, f)),
-            high: Box::new(map_expr(high, f)),
-        },
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => Expr::InList {
-            expr: Box::new(map_expr(expr, f)),
-            list: list.iter().map(|e| map_expr(e, f)).collect(),
-            negated: *negated,
-        },
-        Expr::Subquery(q) => Expr::Subquery(Box::new(rewrite_query(q, f))),
-        Expr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => Expr::InSubquery {
-            expr: Box::new(map_expr(expr, f)),
-            subquery: Box::new(rewrite_query(subquery, f)),
-            negated: *negated,
-        },
-        Expr::Exists { subquery, negated } => Expr::Exists {
-            subquery: Box::new(rewrite_query(subquery, f)),
-            negated: *negated,
-        },
-        Expr::Function(func) => {
-            let mut func = func.clone();
-            if let sqlparser::ast::FunctionArguments::List(list) = &mut func.args {
-                for arg in &mut list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(e),
-                    ) = arg
-                    {
-                        *e = map_expr(e, f);
-                    }
-                }
-            }
-            Expr::Function(func)
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => **q = rewrite_query(q, f),
+        Expr::InSubquery { expr, subquery, .. } => {
+            map_expr_mut(expr, f);
+            **subquery = rewrite_query(subquery, f);
         }
-        // `CASE WHEN GROUPING(x) THEN 'Total' ELSE x END` is the other common
-        // pivot spelling next to `IF(...)`; without this arm a rewrite silently
-        // skipped everything inside a CASE.
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => Expr::Case {
-            operand: operand.as_ref().map(|e| Box::new(map_expr(e, f))),
-            conditions: conditions.iter().map(|e| map_expr(e, f)).collect(),
-            results: results.iter().map(|e| map_expr(e, f)).collect(),
-            else_result: else_result.as_ref().map(|e| Box::new(map_expr(e, f))),
-        },
-        Expr::Cast {
-            kind,
-            expr,
-            data_type,
-            format,
-        } => Expr::Cast {
-            kind: kind.clone(),
-            expr: Box::new(map_expr(expr, f)),
-            data_type: data_type.clone(),
-            format: format.clone(),
-        },
-        Expr::Like {
-            negated,
-            expr,
-            pattern,
-            escape_char,
-            any,
-        } => Expr::Like {
-            negated: *negated,
-            expr: Box::new(map_expr(expr, f)),
-            pattern: Box::new(map_expr(pattern, f)),
-            escape_char: escape_char.clone(),
-            any: *any,
-        },
-        Expr::Collate { expr, collation } => Expr::Collate {
-            expr: Box::new(map_expr(expr, f)),
-            collation: collation.clone(),
-        },
-        Expr::Tuple(items) => Expr::Tuple(items.iter().map(|e| map_expr(e, f)).collect()),
-        other => other.clone(),
+        other => {
+            for operand in crate::operands::of_mut(other).into_iter().flatten() {
+                map_expr_mut(operand, f);
+            }
+        }
     }
 }
 
@@ -34343,7 +34063,7 @@ mod numeric_evaluation_coercion_tests {
                 Value::Float(0.0),
                 Value::Float(0.0),
                 Value::Float(0.0),
-                Value::Int(0),
+                Value::Decimal(0, 6),
                 Value::Null,
             ]]
         );
@@ -34406,7 +34126,7 @@ mod substitution_tests {
         let sql = r#"SELECT 'otilia@example.com', 'O\'Keefe', "quoted@example", `column@example`, @answer"#;
 
         assert_eq!(
-            substitute_uvars(sql, &vars),
+            substitute_uvars(sql, &vars.into()),
             r#"SELECT 'otilia@example.com', 'O\'Keefe', "quoted@example", `column@example`, 42"#
         );
     }

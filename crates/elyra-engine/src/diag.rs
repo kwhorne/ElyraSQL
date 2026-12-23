@@ -172,6 +172,9 @@ pub struct Diagnostics {
     read: AtomicBool,
     /// The constants the statement has read once already (see [`once`]).
     once: Mutex<std::collections::HashSet<u64>>,
+    /// Where each `RAND(n)` of the statement is in its sequence (see
+    /// [`sequence`]).
+    sequences: Mutex<std::collections::HashMap<u64, u64>>,
     /// The start of the running statement's date in the session time zone,
     /// in microseconds, or `i64::MIN` before one is set: the date MySQL
     /// puts a TIME on (see [`today`]).
@@ -183,6 +186,10 @@ pub struct Diagnostics {
     offset: AtomicI64,
     /// The stored functions the statement may call (see `crate::storedfn`).
     functions: Mutex<crate::storedfn::Held>,
+    /// What stops the statement (see [`crate::sleep`]).
+    cancel: Mutex<Arc<elyra_core::cancel::QueryCancel>>,
+    /// A strict `sql_mode` is set.
+    strict: AtomicBool,
 }
 
 impl Default for Diagnostics {
@@ -203,10 +210,13 @@ impl Default for Diagnostics {
             no_zero_in_date: AtomicBool::new(true),
             read: AtomicBool::new(false),
             once: Mutex::default(),
+            sequences: Mutex::default(),
             today: AtomicI64::new(i64::MIN),
             started: AtomicI64::new(i64::MIN),
             offset: AtomicI64::new(0),
             functions: Mutex::default(),
+            cancel: Mutex::default(),
+            strict: AtomicBool::new(true),
         }
     }
 }
@@ -220,6 +230,14 @@ impl Diagnostics {
     /// from.
     pub(crate) fn functions_mut(&self) -> std::sync::MutexGuard<'_, crate::storedfn::Held> {
         self.functions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn cancel(&self) -> Arc<elyra_core::cancel::QueryCancel> {
+        Arc::clone(&self.cancel.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub(crate) fn set_cancel(&self, cancel: Arc<elyra_core::cancel::QueryCancel>) {
+        *self.cancel.lock().unwrap_or_else(|e| e.into_inner()) = cancel;
     }
 
     /// A statement from the client starts: the area is cleared unless the
@@ -244,6 +262,10 @@ impl Diagnostics {
         let mut kept = self.kept();
         kept.clear();
         self.once.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.sequences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.warnings.store(0, Ordering::Relaxed);
         self.errors.store(0, Ordering::Relaxed);
         self.full.store(
@@ -446,6 +468,7 @@ impl Diagnostics {
             .store(modes.no_zero_date, Ordering::Relaxed);
         self.no_zero_in_date
             .store(modes.no_zero_in_date, Ordering::Relaxed);
+        self.strict.store(modes.strict, Ordering::Relaxed);
     }
 
     pub fn modes(&self) -> ModeFlags {
@@ -453,6 +476,7 @@ impl Diagnostics {
             error_for_division_by_zero: self.division_by_zero.load(Ordering::Relaxed),
             no_zero_date: self.no_zero_date.load(Ordering::Relaxed),
             no_zero_in_date: self.no_zero_in_date.load(Ordering::Relaxed),
+            strict: self.strict.load(Ordering::Relaxed),
         }
     }
 }
@@ -463,15 +487,18 @@ pub struct ModeFlags {
     pub error_for_division_by_zero: bool,
     pub no_zero_date: bool,
     pub no_zero_in_date: bool,
+    /// `STRICT_TRANS_TABLES` or `STRICT_ALL_TABLES`.
+    pub strict: bool,
 }
 
 impl Default for ModeFlags {
-    /// MySQL's default `sql_mode` has all three.
+    /// MySQL's default `sql_mode` has them all.
     fn default() -> Self {
         ModeFlags {
             error_for_division_by_zero: true,
             no_zero_date: true,
             no_zero_in_date: true,
+            strict: true,
         }
     }
 }
@@ -584,6 +611,24 @@ pub fn once(key: u64) -> bool {
             .insert(key)
     })
     .unwrap_or(true)
+}
+
+/// The next state of the sequence `key` of the statement running, which
+/// starts at `seed`; `None` without an area.
+pub fn sequence(key: u64, seed: u64, next: impl Fn(u64) -> u64) -> Option<u64> {
+    with_current(|diagnostics| {
+        let mut sequences = diagnostics
+            .sequences
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // A tree copied for each row would leave one behind for each.
+        if sequences.len() > 4096 {
+            sequences.clear();
+        }
+        let state = sequences.entry(key).or_insert(seed);
+        *state = next(*state);
+        *state
+    })
 }
 
 /// The constants a statement has read once (see [`once`]) are its own: a
