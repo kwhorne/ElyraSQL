@@ -159,3 +159,19 @@ async fn a_subquery_as_an_operand_takes_select() {
         );
     }
 }
+
+/// `^` binds above `*` and below the signs.
+#[tokio::test]
+async fn xor_of_bits_binds_as_in_mysql() {
+    check(&[
+        (
+            "SELECT 6 & 5 ^ 3, 2 ^ 3 * 4, 2 * 3 ^ 1, 5 | 1 ^ 1, 7 DIV 2 ^ 1, 7 MOD 3 ^ 1",
+            &["6\t4\t4\t5\t2\t1"],
+        ),
+        (
+            "SELECT -2 ^ 3, !0 ^ 1, ~5 ^ 2, -2 * 3, - -2, -5 % 3, 10 - 2 - 3, -9223372036854775808",
+            &["18446744073709551613\t0\t18446744073709551608\t-6\t2\t-2\t5\t-9223372036854775808"],
+        ),
+    ])
+    .await;
+}

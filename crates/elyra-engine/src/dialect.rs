@@ -64,7 +64,7 @@ impl Dialect for MySqlDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-        prefix(self, parser).or_else(|| BASE.parse_prefix(parser))
+        prefix(parser).or_else(|| BASE.parse_prefix(parser))
     }
 
     fn parse_infix(
@@ -97,9 +97,13 @@ impl Dialect for MySqlDialect {
     }
 }
 
+/// What binds as `^` does in MySQL: above `*` and below the signs, where
+/// sqlparser has it under `&` (`6 & 5 ^ 3` is 6).
+const XOR_BITS: u8 = 45;
+
 /// The expressions ElyraSQL parses that sqlparser does not: `JSON_VALUE(...
 /// RETURNING ...)` and MySQL's `!x`.
-fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+fn prefix(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
     if jsonvalue::at_json_value(parser) {
         return Some(jsonvalue::parse_json_value(parser));
     }
@@ -113,6 +117,15 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
     }
     if let Some(parsed) = crate::temporal::parse_odbc(parser) {
         return Some(parsed);
+    }
+    // `-a ^ b` is `(-a) ^ b`.
+    if parser.peek_token().token == Token::Minus {
+        parser.next_token();
+        let operand = parser.parse_subexpr(XOR_BITS);
+        return Some(operand.map(|operand| Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr: Box::new(operand),
+        }));
     }
     // `~x`, and `~~x` and `!~x`, whose signs are one token.
     use sqlparser::ast::UnaryOperator::{BangNot, PGBitwiseNot};
@@ -130,7 +143,7 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
         };
         return Some(
             parser
-                .parse_subexpr(dialect.prec_value(Precedence::MulDivModOp))
+                .parse_subexpr(XOR_BITS)
                 .map(|operand| of(PGBitwiseNot, operand))
                 .map(|not| match outer {
                     Some(op) => of(op, not),
@@ -149,25 +162,21 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
         Token::ExclamationMark | Token::DoubleExclamationMark
     ) {
         parser.next_token();
-        return Some(
-            parser
-                .parse_subexpr(dialect.prec_value(Precedence::MulDivModOp))
-                .map(|operand| {
-                    // `! !x` prints as `!!x`, which reads back as one `!`;
-                    // `!(!x)` reads back as written, as a view's text must.
-                    let operand = match operand {
-                        inner @ Expr::UnaryOp {
-                            op: sqlparser::ast::UnaryOperator::BangNot,
-                            ..
-                        } => Expr::Nested(Box::new(inner)),
-                        other => other,
-                    };
-                    Expr::UnaryOp {
-                        op: sqlparser::ast::UnaryOperator::BangNot,
-                        expr: Box::new(operand),
-                    }
-                }),
-        );
+        return Some(parser.parse_subexpr(XOR_BITS).map(|operand| {
+            // `! !x` prints as `!!x`, which reads back as one `!`;
+            // `!(!x)` reads back as written, as a view's text must.
+            let operand = match operand {
+                inner @ Expr::UnaryOp {
+                    op: sqlparser::ast::UnaryOperator::BangNot,
+                    ..
+                } => Expr::Nested(Box::new(inner)),
+                other => other,
+            };
+            Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::BangNot,
+                expr: Box::new(operand),
+            }
+        }));
     }
     None
 }
@@ -197,12 +206,13 @@ fn infix(parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<Result<Expr
     )
 }
 
-/// MySQL's precedence for `->`, `->>`, `MEMBER OF` and `SOUNDS LIKE`.
+/// MySQL's precedence for `->`, `->>`, `^`, `MEMBER OF` and `SOUNDS LIKE`.
 fn precedence(dialect: &dyn Dialect, parser: &Parser) -> Option<Result<u8, ParserError>> {
     match parser.peek_token().token {
         // Above multiplication (and unary minus): `column->path` is a
         // primary, so nothing on either side can take its operands.
         Token::Arrow | Token::LongArrow => Some(Ok(dialect.prec_value(Precedence::DoubleColon))),
+        Token::Caret => Some(Ok(XOR_BITS)),
         // A predicate on a bit expression, as `IN` is in MySQL: above `=`
         // (`a = b MEMBER OF (d)` is `a = (b MEMBER OF (d))`), below `|`
         // and arithmetic (`a + 1 MEMBER OF (d)` tests `a + 1`).
@@ -329,7 +339,7 @@ impl Dialect for GenericDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-        prefix(self, parser).or_else(|| GENERIC.parse_prefix(parser))
+        prefix(parser).or_else(|| GENERIC.parse_prefix(parser))
     }
 
     fn parse_infix(

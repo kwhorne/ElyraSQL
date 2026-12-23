@@ -4424,7 +4424,7 @@ impl Engine {
             let text = exec::substitute_uvars(&assignment.value, &uvars);
             let text = exec::substitute_system_vars(&text, |name| sess.system_var(name));
             let Some((scope, name)) = &assignment.variable else {
-                let value = self.scalar(&text, privilege, user, sess).await?;
+                let value = self.scalar_collated(&text, privilege, user, sess).await?;
                 settings.push((assignment, Err(value)));
                 continue;
             };
@@ -4451,9 +4451,9 @@ impl Engine {
         }
         for (assignment, setting) in settings {
             match (setting, &assignment.variable) {
-                (Err(value), _) => {
+                (Err((value, collation)), _) => {
                     let name = assignment.target.trim_start_matches('@').trim();
-                    sess.set_user_var(name, value);
+                    sess.set_user_var_as(name, value, collation);
                 }
                 (Ok(setting), Some((Scope::Session, _))) => {
                     take_session_setting(sess, &setting).await?;
