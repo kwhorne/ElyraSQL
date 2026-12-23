@@ -153,7 +153,13 @@ Notes and current limitations:
   membership grants, so recreating a user with the same name does not inherit
   stale privileges.
 - Enforcement is deny-safe: a write/DDL statement whose target table can't be
-  determined (e.g. a multi-table `UPDATE`) requires the **global** privilege.
+  determined requires the **global** privilege. A multi-table `UPDATE` or
+  `DELETE` takes `UPDATE` or `DELETE` on the tables it writes and `SELECT` on
+  those it reads, `WITH` included (since the next release; it took the global
+  privilege). An alias does not decide: `DELETE FROM b USING a b JOIN ...`
+  takes `DELETE` on `a`. In 1.13.41 it took `DELETE` on `b` and `SELECT` on
+  `a`, so an account with those could delete from `a`.
+- `SET GLOBAL` and `RESET PERSIST` take `ADMIN` (1227).
   `SHOW GRANTS` lists the global grant, each table grant and the roles
   granted. An account sees its own grants; another account's take global
   `SELECT` (or `ADMIN`), and so do the `mysql` grant tables: `mysql.user`,

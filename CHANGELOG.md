@@ -8,10 +8,6 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Upgrading
 
-- `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
-  in MySQL. It ran without them.
-- `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
-  select list for it to be a position in.
 - **A stored procedure or function created since the next release takes
   `EXECUTE`, and runs as its definer**, as in MySQL. What is in the database
   before the upgrade keeps running as it did: every account may call it, with
@@ -49,6 +45,55 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `Com_insert` `REPLACE` and `INSERT ... SELECT`: they have MySQL's counters of
   their own. `SHOW STATUS` gives the connection's `Com_` counters, and `SHOW
   GLOBAL STATUS` the server's. The Prometheus metrics are unchanged.
+- **`UPDATE t SET a = a + 1, b = a` gives `b` the new `a`**, as in MySQL: the
+  assignments of a single-table `UPDATE` run from left to right. `b` got the
+  old value.
+- **`t PARTITION (p0)` reads and writes that partition only.** The clause was
+  read and dropped, so a `SELECT` returned, and a `DELETE` deleted, the rows of
+  every partition.
+- **`ALTER TABLE t DROP PARTITION p` and `TRUNCATE PARTITION p` could delete
+  every row of the table.** That happened when a partition's bound was not a
+  plain whole number: `RANGE COLUMNS (d) (... LESS THAN ('2010-01-01'))`,
+  `RANGE (TO_DAYS(d)) (... LESS THAN (TO_DAYS('2010-01-01')))`, `LESS THAN
+  (5+5)`. Every version since 0.8.8 is affected. **If you have run them on such
+  a table, check what is left.** They work now for tables created from here on.
+  A table created before did not keep its bounds, and its partitions are
+  refused (1235): create it again, or delete the rows with a `WHERE`.
+- NULL in a `LIST` partition is kept, and `DROP PARTITION` of the first `RANGE`
+  partition deletes the rows with NULL, as in MySQL.
+- `CREATE TABLE IF NOT EXISTS t ... PARTITION BY` leaves the partitioning of a
+  table that is there; it replaced it.
+- `sql_mode = 'ANSI'` sets its modes (`||` joins strings, `"a"` is a name); it
+  was stored and did nothing.
+- **An `ORDER BY` or `LIMIT` after a query in parentheses is applied**:
+  `(SELECT ... LIMIT 5) ORDER BY a LIMIT 1` returned five rows.
+- `FOUND_ROWS()` is the number of rows of the last `SELECT`, and without its
+  `LIMIT` after `SQL_CALC_FOUND_ROWS`.
+- `SET` checks the names, scopes and values of everything in its list before
+  it sets anything. An unknown variable is 1193 (was 1235), and `sql_mode`
+  with an unknown mode is 1231: it was taken. `NO_AUTO_CREATE_USER`, which
+  older frameworks set and MySQL 8 refuses, is still taken, with warning 3090.
+- An unqualified column in an `UPDATE` over a join belongs to the table that
+  has it, and is 1052 when several do. `UPDATE` and `DELETE` over a join with
+  `ORDER BY` or `LIMIT` are 1221.
+- `UPDATE` and `DELETE` over a join take privileges on the tables they name;
+  they took global ones. Accounts with table grants can now run them.
+- **`CREATE TABLE t (a INT) SELECT b FROM u` is refused** (1235) when the
+  query's columns are not named as the declared ones, in their order. `b` was
+  stored in `a`; MySQL makes a table with both. Write `SELECT b AS a`.
+- A derived table without an alias is 1248 (was 1105), and an unknown savepoint
+  1305. Savepoint names have no case.
+- `SELECT ... INTO @v` reports one affected row, as in MySQL.
+- The database files are as they were. After a downgrade, a view or a stored
+  program that uses one of the forms added here fails when it is used.
+
+### Security
+
+- **`DELETE FROM b USING a b JOIN ...` was checked against the alias.** It
+  deletes from `a`, which is called `b` there, but asked for `DELETE` on the
+  table `b`: an account with `DELETE` on one table could delete rows of any
+  table it had `SELECT` on. The table's own name decides now. 1.13.41 is
+  affected; older versions were not tested.
 
 ### Added
 
@@ -65,6 +110,26 @@ All notable changes to ElyraSQL are documented here. The format is based on
   for each connection, and takes any `LIKE` pattern and `WHERE`.
 - Warning 4005 when an account that is a definer is created, dropped or
   renamed.
+- `USE`, `FORCE` and `IGNORE INDEX`, `STRAIGHT_JOIN`, `HIGH_PRIORITY` and the
+  `SQL_*` modifiers of a `SELECT`. The hints change no plan; an unknown index
+  is 1176.
+- `SQL_CALC_FOUND_ROWS`, with `UNION` and prepared statements.
+- `TABLE t` and `VALUES ROW(...)`, as statements, in derived tables, `UNION`,
+  subqueries, `INSERT`, `REPLACE` and `CREATE TABLE ... AS`; `REPLACE ... SET`;
+  `DEFAULT` and columns in a `VALUES` list.
+- `UPDATE` and `DELETE` over a join when the table has no primary key.
+- `PARTITION BY` over an expression and with `COLUMNS`, `DROP` and `TRUNCATE
+  PARTITION` of several partitions, `TRUNCATE PARTITION ALL`, and MySQL's
+  errors for a partitioning that makes no sense.
+- `WITH ... UPDATE`, `WITH ... DELETE` and `INSERT INTO t (WITH ...)`.
+- `SET GLOBAL`, `SET @@GLOBAL.x`, `x = DEFAULT`, `SET GLOBAL TRANSACTION` and
+  `SHOW GLOBAL VARIABLES`, for the sessions that connect afterwards and until
+  the server stops. `SET PERSIST` stays refused: nothing would keep the value.
+  So does every variable whose promise ElyraSQL would not keep.
+- `JSON_TABLE` in `FROM`, with `NESTED PATH`, and with a document from a table
+  before it.
+- With `ELYRASQL_STMT_DESCRIBE`, a prepare describes the columns of derived
+  tables, CTEs and the forms above.
 
 ### Fixed
 
@@ -81,17 +146,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   was ignored.
 - `CREATE`, `ALTER` and `DROP` of a routine with a comment, a newline or
   several spaces between its first words; they were 1064 or 1235.
-- **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
-  checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
-  the first 100 rows found, most often those with the lowest primary keys.
-  Every earlier version does this. An `UPDATE` sorted its rows.
-- **`DELETE a FROM a JOIN b ... LIMIT n` deleted every row the join found.**
-- `DELETE ... WHERE <correlated subquery> LIMIT 0` deleted one row.
-- `ORDER BY` a subquery in `UPDATE` and `DELETE`; it was 1235 in an `UPDATE`.
-- Rows are deleted in the order given, which triggers see, and which lets
-  `DELETE FROM tree ORDER BY id DESC` delete a table that references itself.
-- `UPDATE ... LIMIT` stops reading at the limit, and `ORDER BY ... LIMIT` no
-  longer holds every matching row in memory.
+- `SAVEPOINT` outside a transaction was 1105. It does nothing, as in MySQL.
+- `SET @x = LAST_INSERT_ID()`, `ROW_COUNT()`, `FOUND_ROWS()` and `DATABASE()`
+  read the session's values.
 
 ## [1.13.41] - 2026-12-22
 

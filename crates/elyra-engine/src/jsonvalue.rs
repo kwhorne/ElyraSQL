@@ -548,7 +548,7 @@ fn default_value(v: &Value, ret: Ret) -> Result<Value> {
 
 /// The JSON value `j` (not JSON null) as `ret`, or `None` when it is not one:
 /// what MySQL calls an error, which ON ERROR handles.
-fn convert(j: &Json, ret: Ret) -> Option<Value> {
+pub(crate) fn convert(j: &Json, ret: Ret) -> Option<Value> {
     match ret {
         Ret::Text(n) => {
             let s = j.to_unquoted();
@@ -608,7 +608,7 @@ fn convert(j: &Json, ret: Ret) -> Option<Value> {
 
 /// An integer from a JSON value: a number rounded half to even (MySQL's
 /// `rint`: 2.5 is 2, 12.6 is 13), a string of digits, a boolean.
-fn whole(j: &Json) -> Option<i128> {
+pub(crate) fn whole(j: &Json) -> Option<i128> {
     match j {
         Json::Bool(b) => Some(i128::from(*b)),
         Json::Num(n) => n.parse::<i128>().ok().or_else(|| {

@@ -301,6 +301,7 @@ pub fn rewrite(
     stmt: &mut Statement,
     last_insert_id: i64,
     row_count: i64,
+    found_rows: u64,
     database: &str,
     now_micros: i64,
     tz_offset_minutes: i32,
@@ -308,6 +309,7 @@ pub fn rewrite(
     let ctx = Ctx {
         last_insert_id,
         row_count,
+        found_rows,
         database,
         now_micros,
         tz_offset_minutes,
@@ -327,6 +329,26 @@ pub fn rewrite(
     ) {
         let _ = stmt.visit(&mut Rewrite(|e: &mut Expr| ctx.node(e)));
     }
+}
+
+/// [`rewrite`] for an expression that is evaluated by itself, as `sess`: a
+/// `SET` value's. `SET @id = LAST_INSERT_ID()` was 0 and `SET @db =
+/// DATABASE()` the default's name, as the evaluator knows no session.
+pub(crate) fn rewrite_scalar(e: &mut Expr, sess: &crate::Session) {
+    let now_micros = match crate::diag::statement_clock() {
+        Some((started, _)) if sess.in_trigger() => started,
+        _ => crate::predicate::wall_micros(),
+    };
+    let database = sess.database();
+    let ctx = Ctx {
+        last_insert_id: sess.last_insert_id(),
+        row_count: sess.row_count(),
+        found_rows: sess.found_rows(),
+        database: &database,
+        now_micros,
+        tz_offset_minutes: sess.time_zone_offset_minutes(),
+    };
+    let _ = e.visit(&mut Rewrite(|e: &mut Expr| ctx.node(e)));
 }
 
 /// A rewrite of each expression, its arguments first; but `COLLATION(x)` and
@@ -350,6 +372,7 @@ impl<F: FnMut(&mut Expr)> sqlparser::ast::VisitorMut for Rewrite<F> {
 struct Ctx<'a> {
     last_insert_id: i64,
     row_count: i64,
+    found_rows: u64,
     database: &'a str,
     /// Wall-clock micros captured once for this statement, so every NOW()-family
     /// call in it agrees -- MySQL freezes them to statement start.
@@ -446,7 +469,7 @@ impl Ctx<'_> {
                 Expr::Value(SqlValue::Number(self.last_insert_id.to_string(), false))
             }
             "row_count" => Expr::Value(SqlValue::Number(self.row_count.to_string(), false)),
-            "found_rows" => Expr::Value(SqlValue::Number(self.row_count.max(0).to_string(), false)),
+            "found_rows" => Expr::Value(SqlValue::Number(self.found_rows.to_string(), false)),
             "database" | "schema" => {
                 Expr::Value(SqlValue::SingleQuotedString(self.database.to_string()))
             }
@@ -626,7 +649,7 @@ mod frozen_now_tests {
 
     fn rewritten_tz(sql: &str, now: i64, tz_offset_minutes: i32) -> String {
         let mut stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
-        rewrite(&mut stmt, 0, 0, "elyra", now, tz_offset_minutes);
+        rewrite(&mut stmt, 0, 0, 0, "elyra", now, tz_offset_minutes);
         stmt.to_string()
     }
 

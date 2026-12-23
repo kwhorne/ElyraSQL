@@ -509,6 +509,8 @@ fn prepare_error(error: Error) -> Option<Error> {
         | 1049 | 1051 | 1052 | 1054 | 1109 | 1305
         // A row's or a UNION's number of values, a function's arguments.
         | 1136 | 1222 | 1318 | 1582
+        // The partitions it names.
+        | 1735 | 1747
     )
     .then_some(error)
 }
@@ -652,9 +654,11 @@ impl Engine {
         }
         let mut into = false;
         let mut order_by = Vec::new();
+        let mut extras = crate::stmtform::Extras::default();
         let mut stmt = match plan {
             Some(plan) => match plan.frontend.statements.as_slice() {
                 [stmt] => {
+                    extras.clone_from(&plan.frontend.extras);
                     if let Some(modifiers) = &plan.frontend.update_modifiers {
                         order_by.clone_from(&modifiers.order_by);
                     }
@@ -679,7 +683,12 @@ impl Engine {
                         if let Some(modifiers) = frontend.update_modifiers {
                             order_by = modifiers.order_by;
                         }
+                        extras = frontend.extras;
                         frontend.statements.remove(0)
+                    }
+                    // What `stmtform` refuses, whatever the values.
+                    Err(error @ Error::Raised(1136 | 1221 | 1234 | 3942 | 3943, _)) => {
+                        return Err(error)
                     }
                     // A row compared with one of another width (1241) is
                     // refused when it is prepared too, whatever its values.
@@ -713,6 +722,7 @@ impl Engine {
         }
         let readable = Box::pin(self.check_prepared(
             &stmt,
+            &extras,
             &order_by,
             plan.and_then(|plan| plan.columns_checked.as_deref()),
             privilege,
@@ -773,9 +783,11 @@ impl Engine {
     ///
     /// `columns` is the plan's record of its column check, which the first
     /// execution then does not repeat.
+    #[allow(clippy::too_many_arguments)]
     async fn check_prepared(
         &self,
         stmt: &sqlparser::ast::Statement,
+        extras: &crate::stmtform::Extras,
         order_by: &[sqlparser::ast::OrderByExpr],
         columns: Option<&crate::ColumnsChecked>,
         privilege: Privilege,
@@ -804,6 +816,12 @@ impl Engine {
             }
             if let Err(error) = resolved {
                 return prepare_error(error).map_or(Ok(true), Err);
+            }
+            crate::exec::check_index_hints(sess, &extras.hints).await?;
+            if extras.partitions {
+                if let Err(error) = crate::partsel::apply(sess, &mut stmt).await {
+                    return prepare_error(error).map_or(Ok(true), Err);
+                }
             }
             let tag = crate::catalog::cache_tag();
             match crate::exec::check_statement_names(sess, &stmt, order_by).await {
@@ -1004,14 +1022,14 @@ impl Engine {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::StmtPermit;
     use crate::{Engine, Privilege, QueryResult, Session};
     use elyra_core::Value;
 
     /// The budget is the process's: these tests take turns, so that one can
     /// count the slots the others hold.
-    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    pub(crate) static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     async fn engine() -> (Engine, Session) {
         let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
@@ -1225,17 +1243,29 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn statements_hold_a_slot_in_the_budget() {
         let _turn = TURN.lock().await;
-        let before = StmtPermit::live();
-        {
-            let (e, s) = engine().await;
-            run(&e, &s, "PREPARE a FROM 'SELECT 1'").await.unwrap();
-            run(&e, &s, "PREPARE b FROM 'SELECT 2'").await.unwrap();
-            run(&e, &s, "PREPARE b FROM 'SELECT 3'").await.unwrap();
-            assert_eq!(StmtPermit::live(), before + 2);
-            run(&e, &s, "DEALLOCATE PREPARE a").await.unwrap();
-            assert_eq!(StmtPermit::live(), before + 1);
+        // Tests in other files prepare statements too, without a turn: one
+        // undisturbed run is asked for.
+        let mut seen = Vec::new();
+        for _ in 0..50 {
+            let before = StmtPermit::live() as i64;
+            let held = || StmtPermit::live() as i64 - before;
+            let mut counts = Vec::new();
+            {
+                let (e, s) = engine().await;
+                run(&e, &s, "PREPARE a FROM 'SELECT 1'").await.unwrap();
+                run(&e, &s, "PREPARE b FROM 'SELECT 2'").await.unwrap();
+                run(&e, &s, "PREPARE b FROM 'SELECT 3'").await.unwrap();
+                counts.push(held());
+                run(&e, &s, "DEALLOCATE PREPARE a").await.unwrap();
+                counts.push(held());
+            }
+            counts.push(held());
+            if counts == [2, 1, 0] {
+                return;
+            }
+            seen.push(counts);
         }
-        assert_eq!(StmtPermit::live(), before);
+        panic!("{seen:?}");
     }
 
     /// A negative user variable after a minus: `3-@b` was `3--2`, a comment.
