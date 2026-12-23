@@ -146,12 +146,13 @@ fn syntax_error(sql: &str) -> Error {
 /// `SET ROLE {DEFAULT | NONE | ALL [EXCEPT role, ...] | role, ...}` for `user`
 /// on `sess`.
 ///
-/// In a procedure or trigger it is the definer's, as in MySQL: their body
-/// runs as `root@%`, whose roles -- none -- it sets for the body alone. It
-/// used to set the caller's: a procedure that ran `SET ROLE ALL` undid the
-/// caller's `SET ROLE NONE` for the rest of the session.
+/// In a procedure or trigger that runs as its definer it is the definer's, as
+/// in MySQL, and for the body alone. (A session that runs as an account
+/// without roles, the administrator `root@%`, sets none.) It used to set the
+/// caller's: a procedure that ran `SET ROLE ALL` undid the caller's `SET ROLE
+/// NONE` for the rest of the session.
 pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
-    if sess.definer().is_some() {
+    if !sess.has_roles() {
         return set_role_as_definer(sql);
     }
     let toks = statement_tokens(sql);

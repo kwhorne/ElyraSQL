@@ -165,7 +165,8 @@ pub(crate) async fn execute(
     sess.commit_write(puts.into_iter().collect(), deletes)
         .await?;
 
-    warn_definers(sess, &pairs).await?;
+    let named = pairs.into_iter().flat_map(|pair| [pair.old, pair.new]);
+    crate::runas::warn_definers(sess, named.collect()).await?;
     Ok(QueryResult::Affected(0))
 }
 
@@ -235,6 +236,7 @@ async fn renamed_keys(sess: &Session, source: &str, id: &str) -> Result<Vec<(Vec
     let column_grants = |id: &str| format!("sys::colgrant::{id}::").into_bytes();
     for prefix in [
         table_grant_prefix as fn(&str) -> Vec<u8>,
+        elyra_core::users::routine_grant_prefix,
         column_grants,
         role_member_prefix,
         default_role_prefix,
@@ -248,30 +250,4 @@ async fn renamed_keys(sess: &Session, source: &str, id: &str) -> Result<Vec<(Vec
         }
     }
     Ok(puts)
-}
-
-/// MySQL's warning 4005 for each account of `pairs`, old or new, that is a
-/// view's definer: the view does not follow the account.
-async fn warn_definers(sess: &Session, pairs: &[Pair]) -> Result<()> {
-    let prefix = crate::definer::view_security_key("");
-    let mut definers = std::collections::HashSet::new();
-    for key in scan_keys(sess, prefix).await? {
-        if let Some(value) = sess.get(key).await? {
-            let definer = crate::definer::decode(&value).definer;
-            let (name, host) = definer.rsplit_once('@').unwrap_or((&definer, "%"));
-            definers.insert((name.to_string(), host.to_lowercase()));
-        }
-    }
-    let mut warned = std::collections::HashSet::new();
-    for pair in pairs {
-        for account in [&pair.old, &pair.new] {
-            if definers.contains(account) && warned.insert(account) {
-                let (name, host) = account;
-                crate::diag::warning(4005, || {
-                    format!("User '{name}'@'{host}' is referenced as a definer account in a view.")
-                });
-            }
-        }
-    }
-    Ok(())
 }

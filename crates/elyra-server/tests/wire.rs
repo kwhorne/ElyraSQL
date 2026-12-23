@@ -21525,7 +21525,7 @@ async fn an_administrator_through_a_role_is_one_everywhere() {
         .query_drop("CREATE PROCEDURE role_q() BEGIN SELECT 1; END")
         .await
         .unwrap_err();
-    assert!(denied.to_string().contains("access denied"), "{denied}");
+    assert!(denied.to_string().contains("ERROR 1044"), "{denied}");
     let users: Vec<mysql_async::Row> = bob.query("SHOW PROCESSLIST").await.unwrap();
     assert_eq!(users.len(), 1);
 }

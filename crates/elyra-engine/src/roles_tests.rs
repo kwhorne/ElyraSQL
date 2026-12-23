@@ -551,6 +551,7 @@ async fn current_role_in_a_procedure_or_trigger_is_the_definers() {
         "CREATE TABLE tt (a INT, r VARCHAR(200))",
         "CREATE TRIGGER tr BEFORE INSERT ON tt FOR EACH ROW SET NEW.r = CURRENT_ROLE()",
         "GRANT INSERT ON tt TO u",
+        "GRANT EXECUTE ON *.* TO u",
     ] {
         admin(&e, &root, sql).await;
     }
@@ -586,6 +587,7 @@ async fn set_role_in_a_trigger_or_procedure_leaves_the_callers_roles() {
         "GRANT INSERT ON ta TO u",
         "GRANT INSERT ON tb TO u",
         "CREATE PROCEDURE p_all() BEGIN PREPARE st FROM 'SET ROLE ALL'; EXECUTE st; END",
+        "GRANT EXECUTE ON PROCEDURE p_all TO u",
     ] {
         admin(&e, &root, sql).await;
     }

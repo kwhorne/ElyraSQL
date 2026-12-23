@@ -188,8 +188,12 @@ Things to know:
 - **A procedure created before 1.12.9 is dumped without its parameter types**,
   which were not recorded until then. ElyraSQL reads it back; MySQL does not.
   Drop and create it again to record them.
-- **Triggers and procedures are dumped with `DEFINER=`root`@`%``** and the
-  server's default `sql_mode`, which is what they run with.
+- **Triggers and routines are dumped with their definer** and `sql_mode`. The
+  definer has to be an account where the dump is restored: without it, a call,
+  and every write to a table with such a trigger, is 1449. The dump has no
+  accounts and no grants: give `EXECUTE` again to those who call the routines.
+  Routines from before the next release are dumped with `SQL SECURITY INVOKER`
+  and ``DEFINER=`root`@`%` ``, which is how they run.
 - **Into MySQL:** a `DATETIME` column declared without fractional seconds keeps
   them in ElyraSQL, and MySQL rounds them away on restore.
 

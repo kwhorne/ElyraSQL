@@ -19,6 +19,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
+use elyra_core::users::RoutineKind;
 use elyra_core::{Error, Privilege, Result, Schema, Value};
 use sqlparser::ast::{Expr, Function, FunctionArguments, Statement};
 
@@ -27,6 +28,7 @@ use crate::exec::{self, Declared};
 use crate::proc::{self, ProcStmt};
 use crate::procrun::{Frame, Returns, Runner};
 use crate::routine_check::{self, sp_error};
+use crate::runas::{self, Caller};
 use crate::trigger::{Around, WithStack};
 use crate::vartype::{Source, VarType};
 use crate::{diag, predicate, spanned_tokens, Engine, Session, SpanTok};
@@ -50,6 +52,8 @@ pub(crate) struct StoredFunction {
 
 #[derive(Debug)]
 struct Parsed {
+    /// Its `CREATE` says `SQL SECURITY INVOKER`.
+    invoker: bool,
     params: Vec<(String, Declared)>,
     /// The parameters' types as the body's variables have them.
     var_types: HashMap<String, VarType>,
@@ -76,10 +80,11 @@ impl Drop for RunningGuard<'_> {
     }
 }
 
-/// What the diagnostics area holds of this: the functions there are and the
-/// statements running that call one, outermost first.
+/// What the diagnostics area holds of this: the functions there are, the
+/// statements running that call one, outermost first, and the current
+/// database, whose they are.
 #[derive(Default)]
-pub(crate) struct Held(Arc<Functions>, Vec<Arc<Running>>);
+pub(crate) struct Held(Arc<Functions>, Vec<Arc<Running>>, String);
 
 impl std::fmt::Debug for Held {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -91,6 +96,62 @@ impl Held {
     pub(crate) fn set(&mut self, functions: Arc<Functions>) {
         self.0 = functions;
     }
+}
+
+/// The current database: a function named without one is in it.
+pub(crate) fn database() -> String {
+    diag::current()
+        .map(|area| area.functions_mut().2.clone())
+        .filter(|database| !database.is_empty())
+        .unwrap_or_else(|| DATABASE.into())
+}
+
+/// The database a session is in until it chooses one. ElyraSQL has the one,
+/// whatever it is called: a view keeps the name its functions were called by
+/// when it was created.
+const DATABASE: &str = "elyra";
+
+/// Whether `database` is the one the functions are in.
+fn is_own(database: &str) -> bool {
+    database.eq_ignore_ascii_case(DATABASE) || database.eq_ignore_ascii_case(&self::database())
+}
+
+/// What ends the name of a function called in a view, before the account the
+/// view runs as (see [`tag_calls`]): no name has it.
+const CALLED_BY: char = '\0';
+
+/// A called function's name as it was written, and the account the view that
+/// calls it runs as.
+fn untagged(name: &str) -> (&str, Option<&str>) {
+    match name.split_once(CALLED_BY) {
+        Some((name, account)) => (name, Some(account)),
+        None => (name, None),
+    }
+}
+
+/// A name as an error shows it.
+pub(crate) fn shown_name(name: &str) -> &str {
+    untagged(name).0
+}
+
+/// Note at each call of an INVOKER function in `query`, a view's, that the
+/// view runs as `definer`: that is who calls the function, not whoever reads
+/// the view.
+pub(crate) fn tag_calls(query: &mut sqlparser::ast::Query, definer: &str) {
+    let Some(functions) = functions() else {
+        return;
+    };
+    let _ = sqlparser::ast::visit_expressions_mut(query, |e| {
+        if let Expr::Function(f) = e {
+            let called = find(&functions, &f.name).filter(|function| function.is_invokers());
+            if let (Some(_), Some(name)) = (called, f.name.0.last_mut()) {
+                if untagged(&name.value).1.is_none() {
+                    name.value = format!("{}{CALLED_BY}{definer}", name.value);
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
 }
 
 fn functions() -> Option<Arc<Functions>> {
@@ -116,6 +177,9 @@ pub(crate) async fn refresh(engine: &Engine, sess: &Session, area: &diag::Diagno
     if !Arc::ptr_eq(&held.0, &functions) {
         held.set(functions);
     }
+    if !sess.database_is(&held.2) {
+        held.2 = sess.database();
+    }
 }
 
 /// By database: the generation of the schema its functions were read at, and
@@ -132,8 +196,10 @@ fn cache() -> &'static Cache {
 pub(crate) fn is_current(sess: &Session) -> bool {
     let cache = cache().read().unwrap_or_else(|e| e.into_inner());
     cache.get(&sess.db_id()).is_some_and(|(at, functions)| {
+        let held = sess.diagnostics().functions_mut();
         *at == elyra_storage::schema_generation()
-            && Arc::ptr_eq(functions, &sess.diagnostics().functions_mut().0)
+            && Arc::ptr_eq(functions, &held.0)
+            && sess.database_is(&held.2)
     })
 }
 
@@ -263,6 +329,7 @@ impl Parsed {
             }],
         };
         Ok(Parsed {
+            invoker: function.about.invoker == Some(true),
             params,
             var_types,
             returns: declared(engine, sess, function.returns)?,
@@ -281,6 +348,13 @@ impl StoredFunction {
         })
     }
 
+    /// Whether it runs with the rights of whoever calls it, by its own word:
+    /// not one from before definers were recorded.
+    fn is_invokers(&self) -> bool {
+        let created = self.parsed.as_ref().is_ok_and(|parsed| parsed.invoker);
+        self.source.definer.is_some() && crate::runas::invoker(&self.source, created)
+    }
+
     fn check_arity(&self, given: usize) -> Result<()> {
         let expected = self.parsed()?.params.len();
         if given == expected {
@@ -289,7 +363,8 @@ impl StoredFunction {
         Err(sp_error(
             1318,
             format!(
-                "Incorrect number of arguments for FUNCTION elyra.{}; expected {expected}, got {given}",
+                "Incorrect number of arguments for FUNCTION {}.{}; expected {expected}, got {given}",
+                database(),
                 self.source.name
             ),
         ))
@@ -299,15 +374,14 @@ impl StoredFunction {
 /// The stored function a call of `name` calls: a built-in one hides it from
 /// a call without its database.
 fn find(functions: &Functions, name: &sqlparser::ast::ObjectName) -> Option<Arc<StoredFunction>> {
-    let own = |database: &str| database.eq_ignore_ascii_case(crate::unknownfn::DATABASE);
     let name = match name.0.as_slice() {
-        [name] => match name.value.split_once('.') {
-            Some((database, name)) if own(database) => name,
+        [name] => match untagged(&name.value).0.split_once('.') {
+            Some((database, name)) if is_own(database) => name,
             Some(_) => return None,
-            None if exec::is_function_name(&name.value) => return None,
-            None => &name.value,
+            None if exec::is_function_name(untagged(&name.value).0) => return None,
+            None => untagged(&name.value).0,
         },
-        [database, name] if own(&database.value) => &name.value,
+        [database, name] if is_own(&database.value) => untagged(&name.value).0,
         _ => return None,
     };
     functions.by_name.get(&name.to_ascii_lowercase()).cloned()
@@ -362,10 +436,7 @@ pub(crate) fn name_calls(statements: &mut impl sqlparser::ast::VisitMut) {
     let _ = sqlparser::ast::visit_expressions_mut(statements, |e| {
         if let Expr::Function(f) = e {
             if let [database, name] = f.name.0.as_slice() {
-                if database
-                    .value
-                    .eq_ignore_ascii_case(crate::unknownfn::DATABASE)
-                {
+                if is_own(&database.value) {
                     let mut both = name.clone();
                     both.value = format!("{}.{}", database.value, name.value);
                     both.quote_style = None;
@@ -399,6 +470,27 @@ pub(crate) fn text_calls(text: &str) -> bool {
         (qualified || !exec::is_function_name(&called))
             && functions.by_name.contains_key(&called.to_ascii_lowercase())
     })
+}
+
+/// The functions `stmt` itself calls that their callers need EXECUTE on: not
+/// one from before definers were recorded.
+pub(crate) fn recorded_calls(stmt: &Statement) -> Vec<String> {
+    let mut called = Vec::new();
+    let Some(functions) = functions() else {
+        return called;
+    };
+    let _ = sqlparser::ast::visit_expressions(stmt, |e| {
+        if let Expr::Function(f) = e {
+            if let Some(function) = find(&functions, &f.name) {
+                let name = &function.source.name;
+                if function.source.definer.is_some() && !called.contains(name) {
+                    called.push(name.clone());
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    called
 }
 
 /// Whether `expr` calls a stored function.
@@ -525,13 +617,14 @@ fn eval_call(
             _ => (value, Source::of_literal(&arg.to_string())),
         });
     }
+    let view = f.name.0.last().and_then(|name| untagged(&name.value).1);
     let name = running
         .items
         .get(&f.to_string())
         .unwrap_or(&function.source.name);
     let call = diag::scope(
         running.sess.diagnostics().clone(),
-        function.call(values, name, &running),
+        function.call(values, name, &running, view),
     );
     exec::cpu_bound(|| wait_for(WithStack(Box::pin(call))))
 }
@@ -577,6 +670,7 @@ impl StoredFunction {
         values: Vec<(Value, Source)>,
         name: &str,
         running: &Running,
+        view: Option<&str>,
     ) -> Result<Value> {
         let sess = &running.sess;
         let parsed = self.parsed()?;
@@ -589,7 +683,19 @@ impl StoredFunction {
             env.insert(param.clone(), declared.hold(sess, value, &source, param)?);
         }
         let _call = sess.enter_function(&self.source.name)?;
-        let _definer = sess.as_definer();
+        let caller = Caller {
+            privilege: running.privilege,
+            user: &running.user,
+        };
+        let program = runas::routine(
+            sess,
+            RoutineKind::Function,
+            Some(&self.source),
+            parsed.invoker,
+            caller,
+            view,
+        )
+        .await?;
         let around = Around::new(sess);
         let _sql_mode = sess.switch_sql_mode(self.source.sql_mode());
         // As a trigger's: a warning of its statements is an error when both
@@ -611,8 +717,8 @@ impl StoredFunction {
         let runner = Runner {
             engine: sess.engine(),
             sess,
-            privilege: running.privilege,
-            user: &running.user,
+            privilege: program.privilege,
+            user: &program.user,
         };
         let ran = runner.run(&parsed.body, &mut frame).await;
         let result = ran.and_then(|_| {
@@ -677,33 +783,13 @@ const CALL_WORDS: &[&str] = &[
     "variance",
 ];
 
-/// Run the `CREATE FUNCTION` statement `sql`.
-pub(crate) async fn create(engine: &Engine, sess: &Session, sql: &str) -> Result<()> {
-    let (source, if_not_exists) = read_create(engine, sess, sql)?;
-    let name = &source.name;
-    if sess.get(catalog::func_key(name)).await?.is_some() {
-        let message = format!("FUNCTION {name} already exists");
-        if if_not_exists {
-            diag::note(1304, || message);
-            return Ok(());
-        }
-        return Err(sp_error(1304, message));
-    }
-    let key = catalog::func_key(name);
-    let bytes = bincode::serialize(&source).map_err(|e| Error::Storage(e.to_string()))?;
-    sess.commit_write(vec![(key, bytes)], vec![]).await?;
-    // Only a call that names the database reaches it.
-    if exec::is_function_name(name) {
-        diag::note(1585, || {
-            format!("This function '{name}' has the same name as a native function")
-        });
-    }
-    Ok(())
-}
-
 /// The function `sql` creates, checked as MySQL checks it, and whether it
 /// says `IF NOT EXISTS`.
-fn read_create(engine: &Engine, sess: &Session, sql: &str) -> Result<(ProcSource, bool)> {
+pub(crate) fn read_create(
+    engine: &Engine,
+    sess: &Session,
+    sql: &str,
+) -> Result<(ProcSource, bool)> {
     crate::sqllex::check_limit_operands(sql, true).map_err(crate::limit_operand_error)?;
     let failed = |fail: proc::Fail| fail.into_error(sql);
     let mut t = proc::Tokens::new(sql);
@@ -747,12 +833,12 @@ fn read_create(engine: &Engine, sess: &Session, sql: &str) -> Result<(ProcSource
         function.body.label.as_deref(),
         &function.body.statements,
     )?;
+    crate::routineddl::sql_only(&function.about)?;
+    let definition = sql[start..function.body.end].trim().to_string();
+    let created = predicate::wall_micros() / 1_000_000 * 1_000_000;
     let source = ProcSource {
-        name: name.clone(),
-        definition: sql[start..function.body.end].trim().to_string(),
-        created: predicate::wall_micros() / 1_000_000 * 1_000_000,
-        // Its body runs under the mode it is created under, as in MySQL.
         sql_mode: Some(crate::session::canonical_sql_mode(&sess.sql_mode())),
+        ..ProcSource::unrecorded(name.clone(), definition, created)
     };
     // A type ElyraSQL does not have is refused now, not when it is called.
     Parsed::of(engine, sess, &source)?;
@@ -766,6 +852,14 @@ pub(crate) fn all() -> Vec<Arc<StoredFunction>> {
         .unwrap_or_default();
     functions.sort_by_key(|f: &Arc<StoredFunction>| f.source.name.to_ascii_lowercase());
     functions
+}
+
+/// The stored function `name`.
+pub(crate) fn named(name: &str) -> Option<Arc<StoredFunction>> {
+    functions()?
+        .by_name
+        .get(&name.to_ascii_lowercase())
+        .cloned()
 }
 
 impl StoredFunction {
@@ -787,22 +881,21 @@ pub(crate) fn refuse_in_definition(stmt: &Statement) -> Result<()> {
     };
     let call = |expr: &Expr| {
         let mut found = None;
-        let _ = sqlparser::ast::visit_expressions(expr, |e| {
-            if let Expr::Function(f) = e {
-                if find(&functions, &f.name).is_some() {
-                    found = f
-                        .name
-                        .0
-                        .last()
-                        .map(|name| match name.value.split_once('.') {
-                            Some((_, name)) => name.to_string(),
-                            None => name.value.clone(),
+        let _ =
+            sqlparser::ast::visit_expressions(expr, |e| {
+                if let Expr::Function(f) = e {
+                    if find(&functions, &f.name).is_some() {
+                        found = f.name.0.last().map(|name| {
+                            match shown_name(&name.value).split_once('.') {
+                                Some((_, name)) => name.to_string(),
+                                None => name.value.clone(),
+                            }
                         });
-                    return std::ops::ControlFlow::Break(());
+                        return std::ops::ControlFlow::Break(());
+                    }
                 }
-            }
-            std::ops::ControlFlow::Continue(())
-        });
+                std::ops::ControlFlow::Continue(())
+            });
         found
     };
     let check = |expr: &Expr, constraint: String| {

@@ -336,6 +336,36 @@ pub struct ProcSource {
     /// under. `None` for one stored before ElyraSQL recorded it; see
     /// [`ProcSource::sql_mode`].
     pub sql_mode: Option<String>,
+    /// The account it runs as with `SQL SECURITY DEFINER`, `user@host`.
+    /// `None` for one stored before ElyraSQL recorded it, which runs with
+    /// the rights of whoever calls it (see `runas`).
+    pub definer: Option<String>,
+    /// What `ALTER PROCEDURE` or `ALTER FUNCTION` changed of what
+    /// `definition` says.
+    pub altered: Altered,
+    /// When that was, as `created` is; `None` if it never was.
+    pub modified: Option<i64>,
+}
+
+/// The characteristics `ALTER PROCEDURE` and `ALTER FUNCTION` gave a routine:
+/// `None` leaves what its `CREATE` said.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Altered {
+    /// The COMMENT, a string literal as written.
+    pub comment: Option<String>,
+    /// `NO SQL`, `READS SQL DATA`, ...
+    pub data_access: Option<String>,
+    /// `SQL SECURITY INVOKER`, or `DEFINER`.
+    pub invoker: Option<bool>,
+}
+
+/// [`ProcSource`] as ElyraSQL 1.13.35 to 1.13.41 stored it.
+#[derive(Deserialize)]
+struct ProcSourceV2 {
+    name: String,
+    definition: String,
+    created: i64,
+    sql_mode: Option<String>,
 }
 
 /// [`ProcSource`] as ElyraSQL 1.13.34 and older stored it. bincode encodes a
@@ -364,13 +394,31 @@ impl ProcSource {
         if let Ok(source) = bincode::deserialize::<ProcSource>(bytes) {
             return Some(source);
         }
+        if let Ok(old) = bincode::deserialize::<ProcSourceV2>(bytes) {
+            return Some(ProcSource {
+                sql_mode: old.sql_mode,
+                ..ProcSource::unrecorded(old.name, old.definition, old.created)
+            });
+        }
         let old: ProcSourceV1 = bincode::deserialize(bytes).ok()?;
-        Some(ProcSource {
-            name: old.name,
-            definition: old.definition,
-            created: old.created,
+        Some(ProcSource::unrecorded(
+            old.name,
+            old.definition,
+            old.created,
+        ))
+    }
+
+    /// A routine of which no more was recorded.
+    pub(crate) fn unrecorded(name: String, definition: String, created: i64) -> ProcSource {
+        ProcSource {
+            name,
+            definition,
+            created,
             sql_mode: None,
-        })
+            definer: None,
+            altered: Altered::default(),
+            modified: None,
+        }
     }
 }
 
@@ -413,9 +461,29 @@ pub struct TriggerDef {
     pub event: TrigEvent,
     pub body: String,
     /// The sql_mode of the session that created it, which its body runs
-    /// under; `None` for one stored before ElyraSQL recorded it. Last, so a
-    /// record without it is the older layout, [`TriggerDefV1`].
+    /// under; `None` for one stored before ElyraSQL recorded it. A record
+    /// that ends before it is the older layout, [`TriggerDefV1`].
     pub sql_mode: Option<String>,
+    /// The account it runs as, `user@host`; `None` for one stored before
+    /// ElyraSQL recorded it, which runs as the server's administrator, as it
+    /// always has.
+    pub definer: Option<String>,
+    /// When it was created, as microseconds since the epoch.
+    pub created: Option<i64>,
+    /// Its place among the table's triggers of its timing and event, from 1;
+    /// 0 for one stored before ElyraSQL recorded it (see [`in_order`]).
+    pub order: u32,
+}
+
+/// [`TriggerDef`] as ElyraSQL 1.13.35 to 1.13.41 stored it.
+#[derive(Deserialize)]
+struct TriggerDefV2 {
+    name: String,
+    table: String,
+    before: bool,
+    event: TrigEvent,
+    body: String,
+    sql_mode: Option<String>,
 }
 
 /// [`TriggerDef`] as ElyraSQL 1.13.34 and older stored it; see
@@ -443,16 +511,107 @@ impl TriggerDef {
         if let Ok(trigger) = bincode::deserialize::<TriggerDef>(bytes) {
             return Some(trigger);
         }
-        let old: TriggerDefV1 = bincode::deserialize(bytes).ok()?;
+        let old: TriggerDefV2 = bincode::deserialize(bytes).ok().or_else(|| {
+            let old: TriggerDefV1 = bincode::deserialize(bytes).ok()?;
+            Some(TriggerDefV2 {
+                name: old.name,
+                table: old.table,
+                before: old.before,
+                event: old.event,
+                body: old.body,
+                sql_mode: None,
+            })
+        })?;
         Some(TriggerDef {
             name: old.name,
             table: old.table,
             before: old.before,
             event: old.event,
             body: old.body,
-            sql_mode: None,
+            sql_mode: old.sql_mode,
+            definer: None,
+            created: None,
+            order: 0,
         })
     }
+
+    /// Whether it and `other` run for the same timing and event.
+    fn runs_with(&self, other: &TriggerDef) -> bool {
+        self.before == other.before && self.event == other.event
+    }
+}
+
+/// A table's `triggers`, read by name, in the order they run in: BEFORE and
+/// AFTER, INSERT, UPDATE and DELETE each by [`TriggerDef::order`], those
+/// without one first, by name, as they ran before there was one.
+pub(crate) fn in_order(mut triggers: Vec<TriggerDef>) -> Vec<TriggerDef> {
+    // Stable: equal orders stay in the order of their names.
+    triggers.sort_by_key(|t| (t.event as u8, !t.before, t.order));
+    triggers
+}
+
+/// `t`'s place among `triggers`, those of its table and timing and event
+/// numbered from 1: `ACTION_ORDER`.
+pub(crate) fn action_order(triggers: &[TriggerDef], t: &TriggerDef) -> usize {
+    1 + triggers
+        .iter()
+        .filter(|other| other.table.eq_ignore_ascii_case(&t.table) && other.runs_with(t))
+        .take_while(|other| !other.name.eq_ignore_ascii_case(&t.name))
+        .count()
+}
+
+/// Put `t` among `triggers`, its table's in order: last, or beside the one
+/// `beside` names -- after it, or before it. Returns the ones whose place
+/// changes, `t` among them; `None` when there is no such trigger of its
+/// timing and event. A trigger of `t`'s own name is replaced, in its place
+/// unless `beside` gives another.
+pub(crate) fn place(
+    triggers: &[TriggerDef],
+    t: &TriggerDef,
+    beside: Option<(bool, &str)>,
+) -> Option<Vec<TriggerDef>> {
+    let named = |other: &TriggerDef, name: &str| other.name.eq_ignore_ascii_case(name);
+    let mut group: Vec<TriggerDef> = triggers
+        .iter()
+        .filter(|other| other.runs_with(t))
+        .cloned()
+        .collect();
+    let replaced = group.iter().position(|other| named(other, &t.name));
+    if let Some(at) = replaced {
+        group.remove(at);
+    }
+    let at = match beside {
+        Some((after, name)) => {
+            let at = group.iter().position(|other| named(other, name))?;
+            at + usize::from(after)
+        }
+        None => replaced.unwrap_or(group.len()),
+    };
+    group.insert(at, t.clone());
+    Some(renumbered(group, Some(&t.name)))
+}
+
+/// The triggers whose place changes when `t` goes.
+pub(crate) fn close_gap(triggers: &[TriggerDef], t: &TriggerDef) -> Vec<TriggerDef> {
+    let group = triggers
+        .iter()
+        .filter(|other| other.runs_with(t) && !other.name.eq_ignore_ascii_case(&t.name))
+        .cloned()
+        .collect();
+    renumbered(group, None)
+}
+
+/// `group` numbered from 1: the ones whose number was another, and `always`.
+fn renumbered(group: Vec<TriggerDef>, always: Option<&str>) -> Vec<TriggerDef> {
+    group
+        .into_iter()
+        .zip(1..)
+        .filter_map(|(mut t, order)| {
+            let changes = t.order != order || always == Some(t.name.as_str());
+            t.order = order;
+            changes.then_some(t)
+        })
+        .collect()
 }
 
 fn trigger_prefix(table: &str) -> Vec<u8> {
@@ -484,10 +643,12 @@ pub async fn load_triggers(db: &Session, table: &str) -> Result<Vec<TriggerDef>>
     }
     let prefix = trigger_prefix(table);
     let batch = db.scan_batch(prefix, None, 4096).await?;
-    let triggers: Vec<TriggerDef> = batch
-        .iter()
-        .filter_map(|(_, v)| TriggerDef::decode(v))
-        .collect();
+    let triggers = in_order(
+        batch
+            .iter()
+            .filter_map(|(_, v)| TriggerDef::decode(v))
+            .collect(),
+    );
     if db.schema_cache_ok() {
         trigger_cache()
             .write()

@@ -1000,7 +1000,10 @@ impl Runner<'_> {
             return Ok(None);
         };
         // What is wrong with the call is the call's to say.
-        let Ok((_, def)) = crate::load_called_procedure(sql.trim_start(), self.sess).await else {
+        let called = self
+            .engine()?
+            .called_procedure(sql.trim_start(), self.user, self.sess);
+        let Ok((_, def, _)) = Box::pin(called).await else {
             return Ok(None);
         };
         let mut args = crate::sqllex::split_top_level(&sql[open + 1..close], ',');

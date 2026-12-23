@@ -225,8 +225,18 @@ Since 1.13.39, measured against MySQL 8.4.3:
   after it.
 - Generated columns are computed from what a BEFORE trigger set.
 - `NOW()` in a trigger is the time of the statement that fired it.
-- They run as `root@%`, whoever's statement fires them, as before.
-- Not yet: `FOLLOWS` and `PRECEDES` (1235); a value out of its column's range
+- **Order**, since the next release: `{FOLLOWS | PRECEDES} other` puts a
+  trigger beside another of its table, timing and event (3011 when there is no
+  such trigger); without it, it is the last. `ACTION_ORDER` has the place, a
+  restart, a dump and `RENAME TABLE` keep it, and one that is dropped leaves no
+  gap. Triggers from before run in the order they did, by name.
+- **Rights**, since the next release: a trigger runs as its definer, the
+  account that creates it or the one `DEFINER` names, whoever's statement fires
+  it; one that is no account is 1449 when the trigger fires. Creating one takes
+  `ADMIN`. MySQL also asks the definer for `TRIGGER` on the table and for
+  `UPDATE` of what it sets in `NEW`; ElyraSQL does not. Triggers from before
+  run as administrator.
+- Not yet: a value out of its column's range
   that a trigger sets in an `INSERT IGNORE` is clipped with a warning, where
   MySQL fails with 1264; more than 32 triggers that fire one another.
 
@@ -260,14 +270,10 @@ refused (1235).
   without the database: `elyra.abs(x)` calls the stored one.
 - **Refused in definitions**, as in MySQL: generated columns (3763), CHECK
   (3814), DEFAULT (3770) and index expressions (3758).
-- **Rights.** Creating and dropping one needs `ADMIN`. Anyone may call one,
-  and it runs with the rights of the account that calls it, whatever `SQL
-  SECURITY` says, as procedures do: there is no `EXECUTE` privilege, and a
-  view that calls a function reads the function's tables as the account that
-  queries the view.
+- **Rights** are those of [stored routines](#rights-of-stored-routines).
 - **Differences.** ElyraSQL has no binary log, so a function that says none of
   `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is created, as in MySQL with
-  `log_bin_trust_function_creators` on (1418 without). `ALTER FUNCTION`,
+  `log_bin_trust_function_creators` on (1418 without).
   `CREATE AGGREGATE FUNCTION` and loadable functions (`SONAME`) are refused.
   `UNSIGNED` and `ZEROFILL` on a `DECIMAL`, `FLOAT` or `DOUBLE` parameter,
   variable or result work since 1.13.40 (1064 before); the result of
@@ -276,6 +282,43 @@ refused (1235).
   1305, not 1356.
 - A statement that calls one evaluates its rows on one thread, and holds the
   result in memory. A call took about 3 microseconds in our measurements.
+
+## Rights of stored routines
+
+Since the next release, measured against MySQL 8.4.3, for procedures and
+functions:
+
+- **`EXECUTE`** to call one, **`ALTER ROUTINE`** to alter or drop it (both
+  1370 without, whether or not it is there) and **`CREATE ROUTINE`** to create
+  one (1044), granted on `*.*`, `db.*` or, but for the last, `ON {PROCEDURE |
+  FUNCTION} name`. An account with `ADMIN` needs none of them. They are checked
+  when a statement runs and when it is prepared, wherever the call stands.
+- **Who creates a routine** gets `EXECUTE` and `ALTER ROUTINE` on it. Without
+  `ADMIN` an account may name no other `DEFINER` than itself, nor alter or drop
+  what an administrator defined (1227).
+- **`SQL SECURITY DEFINER`**, the default, runs the body as the definer, who
+  needs `EXECUTE` as well, and **`INVOKER`** as whoever calls it: the caller, or
+  the definer of the routine, trigger or view the call stands in.
+  `CURRENT_USER()` is that account, `USER()` the connection's.
+- **A view's functions** are called by whom the view runs as; without
+  `EXECUTE` the view is 1356.
+- **`ALTER {PROCEDURE | FUNCTION}`** changes the comment, `SQL SECURITY` and the
+  data access. As in MySQL, `COMMENT ''` leaves the comment there is, and the
+  body is changed by dropping the routine and creating it.
+- **Accounts configured at startup** need no `EXECUTE`, and nobody could grant
+  it to them. Through a definer's rights they do no more than their tier
+  allows: a `read` account writes nothing through any routine. The same goes
+  for the MCP server and embedded connections with a tier, and nothing is
+  written through a routine on a replica or a follower.
+- **Routines from before the next release** run as they did, until they are
+  created again or `ALTER ... SQL SECURITY` says how: anyone may call one, with
+  the caller's own rights, and `CURRENT_USER()` is `root@%`. They are shown as
+  `INVOKER`, to everyone.
+- **Differences.** A revoked `EXECUTE` does not bind an account that still has
+  `ADMIN`. A grant on `db.*` is one on `*.*`, as for tables. A call in a CTE
+  that no one reads is checked too. There is no `mysql.procs_priv`. Routine
+  statements can be prepared (1295 in MySQL). `SET ROLE` in a routine that runs
+  as its definer ends with it.
 
 ## KILL
 
@@ -316,9 +359,7 @@ with the ids of `CONNECTION_ID()` and `SHOW PROCESSLIST`:
 - **Differences.** `KILL CONNECTION` of a connection that runs a statement
   closes it when the statement stops, not before. "Its own connections" are
   those of the same `'name'@'host'` account; MySQL compares the name alone. A
-  procedure kills with the rights of its caller, not its definer. There is no
-  `Com_kill` (it counts in `Com_other`). A statement whose client disconnects
-  runs on to its end, unless it is killed.
+  statement whose client disconnects runs on to its end, unless it is killed.
 
 ## Warnings
 
@@ -704,7 +745,7 @@ gaps:
   client, as in MySQL), in 1044/1045 the account's. Still ElyraSQL's
   own 1105: `UPDATE ... WHERE` without SELECT (1142 for the table where MySQL
   gives 1143 for the column; so is an `ON DUPLICATE KEY UPDATE` that reads
-  the row), stored routines, triggers, `LOCK TABLES`,
+  the row), triggers, `LOCK TABLES`,
   `LOAD DATA`, `BACKUP`, `FLUSH`, and every refusal on a read-only node.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an

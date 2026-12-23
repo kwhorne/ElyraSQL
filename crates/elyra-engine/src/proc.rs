@@ -1806,8 +1806,13 @@ pub(crate) struct Characteristics {
     /// `CONTAINS SQL` when none is given.
     pub(crate) data_access: Option<&'static str>,
     pub(crate) deterministic: bool,
-    /// `SQL SECURITY INVOKER`
-    pub(crate) invoker: bool,
+    /// The byte `[NOT] DETERMINISTIC` is at, when it is said.
+    pub(crate) determinism: Option<usize>,
+    /// `SQL SECURITY INVOKER`, or `DEFINER`; `None` when neither is said,
+    /// which is `DEFINER`.
+    pub(crate) invoker: Option<bool>,
+    /// `LANGUAGE name`
+    pub(crate) language: Option<String>,
 }
 
 impl Characteristics {
@@ -1828,11 +1833,14 @@ impl Characteristics {
                 found.comment = Some(t.text(1).to_string());
                 t.advance(2);
             } else if t.is_word("language") {
-                t.advance(2);
+                t.advance(1);
+                found.language = Some(t.name().ok_or(Fail::At(t.at()))?);
             } else if t.is_word("deterministic") {
+                found.determinism = Some(found.determinism.unwrap_or(t.at()));
                 found.deterministic = true;
                 t.advance(1);
             } else if words(t, &["not", "deterministic"]) {
+                found.determinism = Some(found.determinism.unwrap_or(t.at()));
                 found.deterministic = false;
                 t.advance(2);
             } else if let Some((access, name)) = ACCESS.iter().find(|(access, _)| words(t, access))
@@ -1840,11 +1848,12 @@ impl Characteristics {
                 found.data_access = Some(name);
                 t.advance(access.len());
             } else if words(t, &["sql", "security"]) {
-                found.invoker = t.word_is(2, "invoker");
-                if !found.invoker && !t.word_is(2, "definer") {
+                let invoker = t.word_is(2, "invoker");
+                if !invoker && !t.word_is(2, "definer") {
                     t.advance(2);
                     return Err(Fail::At(t.at()));
                 }
+                found.invoker = Some(invoker);
                 t.advance(3);
             } else {
                 return Ok(found);
@@ -2021,6 +2030,8 @@ impl<'a> RoutineEnds<'a> {
 pub(crate) struct TriggerHeader {
     pub(crate) before: bool,
     pub(crate) event: crate::catalog::TrigEvent,
+    /// `FOLLOWS name` (true) or `PRECEDES name`.
+    pub(crate) beside: Option<(bool, String)>,
     /// The byte its body starts at.
     pub(crate) body: usize,
 }
@@ -2070,9 +2081,29 @@ pub(crate) fn trigger_header(t: &mut Tokens<'_>) -> Parsed<TriggerHeader> {
     expect(t, &["on"])?;
     name(t)?;
     expect(t, &["for", "each", "row"])?;
+    let follows = t.is_word("follows");
+    let beside = if follows || t.is_word("precedes") {
+        t.advance(1);
+        // The body's first word is no name.
+        if ["set", "insert", "update", "delete", "replace", "call", "if"]
+            .iter()
+            .any(|word| t.is_word(word))
+        {
+            return Err(Fail::At(t.at()));
+        }
+        let other = t.name().ok_or(Fail::At(t.at()))?;
+        // One place: not after one and before another.
+        if t.is_word("follows") || t.is_word("precedes") {
+            return Err(Fail::At(t.at()));
+        }
+        Some((follows, other))
+    } else {
+        None
+    };
     Ok(TriggerHeader {
         before,
         event,
+        beside,
         body: t.at(),
     })
 }

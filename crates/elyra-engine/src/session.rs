@@ -263,9 +263,48 @@ pub struct DefinerGuard<'a>(&'a Session);
 
 impl Drop for DefinerGuard<'_> {
     fn drop(&mut self) {
+        let mut programs = self.0.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs.pop();
         self.0
             .definer_depth
-            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            .store(programs.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// What the body of a stored program runs as, while it runs, when that is
+/// not the session's account (see `crate::runas`).
+#[derive(Debug)]
+pub(crate) struct Program {
+    /// What `CURRENT_USER()` answers, `user@host`.
+    pub(crate) account: std::sync::Arc<str>,
+    /// The stored account its statements run as, by id: its roles are its
+    /// own here, not those the session has active. `None` for one that has
+    /// none -- the server's administrator, or whoever called it.
+    pub(crate) id: Option<std::sync::Arc<str>>,
+    /// The most its statements may do, whatever the account holds.
+    pub(crate) cap: elyra_core::Privilege,
+    /// Its statements run with its caller's rights, whatever `CURRENT_USER()`
+    /// answers: a routine from before definers were recorded.
+    pub(crate) callers: bool,
+    /// It is the server's own upkeep (a materialized view's refresh), which
+    /// lends its rights to no function (see `crate::storedfn`).
+    pub(crate) upkeep: bool,
+    /// What `SET ROLE` in it made active of `id`'s roles.
+    roles: RoleSelection,
+    role_memo: Option<RoleMemo>,
+}
+
+impl Program {
+    pub(crate) fn new(account: &str) -> Self {
+        Program {
+            account: account.into(),
+            id: None,
+            cap: elyra_core::Privilege::Admin,
+            callers: false,
+            upkeep: false,
+            roles: RoleSelection::All,
+            role_memo: None,
+        }
     }
 }
 
@@ -305,6 +344,7 @@ impl Drop for UsedTables<'_> {
 }
 
 /// What `CURRENT_ROLE()` answers, and for whom and when it was read.
+#[derive(Debug)]
 struct RoleMemo {
     generation: u64,
     user: String,
@@ -548,9 +588,12 @@ pub struct State {
     /// What `CURRENT_ROLE()` answers on this session, resolved before a
     /// statement runs (see [`Session::current_role`]).
     role_memo: Mutex<Option<RoleMemo>>,
-    /// How many procedure or trigger bodies are running: inside one,
-    /// `CURRENT_USER()` is the definer's account, as in MySQL.
+    /// The stored programs running as another account than the session's,
+    /// outermost first, and how many there are: every statement asks.
+    programs: Mutex<Vec<Program>>,
     definer_depth: std::sync::atomic::AtomicUsize,
+    /// Whom definers name, and what they may run (see `crate::runas`).
+    pub(crate) run_as_memo: Mutex<crate::runas::Memo>,
     /// The definer clauses taken out of the statement being run, for the
     /// `CREATE VIEW` in it (see `crate::definer`).
     view_clauses: Mutex<Option<crate::definer::Clauses>>,
@@ -728,7 +771,9 @@ impl Session {
             login_privilege: Mutex::new(elyra_core::Privilege::Read),
             role_selection: Mutex::new(None),
             role_memo: Mutex::new(None),
+            programs: Mutex::default(),
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
+            run_as_memo: Mutex::default(),
             view_clauses: Mutex::new(None),
             local_relations: Mutex::new(std::collections::HashMap::new()),
             temp_tables: Mutex::new(std::collections::HashMap::new()),
@@ -1620,8 +1665,16 @@ impl Session {
         *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
-    /// Record `SET ROLE` for `user`.
+    /// Record `SET ROLE` for `user`: in a stored program that runs as that
+    /// account, for the program alone.
     pub fn set_role_selection(&self, user: &str, selection: RoleSelection) {
+        if self.in_program(|program| program.id.as_deref() == Some(user)) == Some(true) {
+            self.in_program(|program| {
+                program.roles = selection;
+                program.role_memo = None;
+            });
+            return;
+        }
         *self
             .role_selection
             .lock()
@@ -1633,6 +1686,11 @@ impl Session {
     /// `generation` (which a grant, a revoke or a role change anywhere moves
     /// on), and so still holds.
     pub(crate) fn role_memo_holds(&self, user: &str, generation: u64) -> bool {
+        let holds = |memo: &RoleMemo| memo.generation == generation && memo.user == user;
+        if let Some(held) = self.in_program(|program| program.role_memo.as_ref().is_some_and(holds))
+        {
+            return held;
+        }
         self.role_memo
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -1642,21 +1700,29 @@ impl Session {
 
     /// Keep what `CURRENT_ROLE()` answers for `user`, read at `generation`.
     pub(crate) fn set_role_memo(&self, user: &str, generation: u64, roles: String) {
-        *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some(RoleMemo {
+        let memo = RoleMemo {
             generation,
             user: user.to_string(),
             roles: roles.into(),
-        });
+        };
+        let mut programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        match programs.last_mut() {
+            Some(program) => program.role_memo = Some(memo),
+            None => {
+                *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = Some(memo);
+            }
+        }
     }
 
     /// What `CURRENT_ROLE()` answers here: the roles active on the session,
     /// as resolved before the statement (`Engine::resolve_current_role`), or
-    /// -- in a procedure or trigger, which run as their definer, `root@%` --
-    /// the definer's, which are none. MySQL answers the definer's default
-    /// roles there too.
+    /// -- in a stored program that runs as its definer -- the definer's.
     pub fn current_role(&self) -> std::sync::Arc<str> {
-        if self.definer().is_some() {
-            return "NONE".into();
+        if let Some(roles) = self.in_program(|program| {
+            let memo = program.role_memo.as_ref();
+            memo.map_or_else(|| "NONE".into(), |memo| memo.roles.clone())
+        }) {
+            return roles;
         }
         self.role_memo
             .lock()
@@ -1668,6 +1734,21 @@ impl Session {
     /// Which of `user`'s granted roles count on this session: what `SET ROLE`
     /// chose for that account, or all of them.
     pub fn role_selection(&self, user: &str) -> RoleSelection {
+        // Whichever program running is that account's, the innermost first.
+        if self
+            .definer_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            let programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(program) = programs
+                .iter()
+                .rev()
+                .find(|p| p.id.as_deref() == Some(user))
+            {
+                return program.roles.clone();
+            }
+        }
         match &*self
             .role_selection
             .lock()
@@ -1717,14 +1798,83 @@ impl Session {
             .clone()
     }
 
-    /// The account `CURRENT_USER()` answers with inside a procedure or trigger
-    /// body, or `None` outside one.
-    pub fn definer(&self) -> Option<&'static str> {
-        (self
+    /// The account `CURRENT_USER()` answers with inside a stored program that
+    /// runs as its definer, or `None` outside one.
+    pub fn definer(&self) -> Option<std::sync::Arc<str>> {
+        self.in_program(|program| program.account.clone())
+    }
+
+    /// What `of` says of the innermost stored program that runs as its
+    /// definer; `None` outside one.
+    fn in_program<T>(&self, of: impl FnOnce(&mut Program) -> T) -> Option<T> {
+        if self
             .definer_depth
             .load(std::sync::atomic::Ordering::Relaxed)
-            > 0)
-        .then_some(crate::sessfn::DEFINER)
+            == 0
+        {
+            return None;
+        }
+        let mut programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs.last_mut().map(of)
+    }
+
+    /// The account statements run as here has roles of its own: always,
+    /// but in a program that runs as the server's administrator.
+    pub(crate) fn has_roles(&self) -> bool {
+        self.in_program(|program| program.id.is_some())
+            .unwrap_or(true)
+    }
+
+    /// The most a statement may do here, whatever its account holds.
+    pub(crate) fn privilege_cap(&self) -> elyra_core::Privilege {
+        self.in_program(|program| program.cap)
+            .unwrap_or(elyra_core::Privilege::Admin)
+    }
+
+    /// Whether what runs is the server's own upkeep ([`Program::upkeep`]).
+    pub(crate) fn in_upkeep(&self) -> bool {
+        self.in_program(|program| program.upkeep).unwrap_or(false)
+    }
+
+    /// The account the statement running runs as, by id: `None` for the
+    /// server's own administrator, and an embedded session without one.
+    pub(crate) fn acting_account(&self) -> Option<String> {
+        if self
+            .definer_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0
+        {
+            let programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+            // One that runs with its caller's rights is that caller.
+            for program in programs.iter().rev() {
+                if let Some(id) = &program.id {
+                    return Some(id.to_string());
+                }
+                if !program.callers {
+                    return None;
+                }
+            }
+        }
+        let memo = self.role_memo.lock().unwrap_or_else(|e| e.into_inner());
+        memo.as_ref().map(|memo| memo.user.clone())
+    }
+
+    /// A statement of no account is about to run: what was resolved for the
+    /// one before it is not its.
+    pub(crate) fn forget_role_memo(&self) {
+        if self
+            .definer_depth
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            *self.role_memo.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    /// `CURRENT_USER()`, the account that creates what is created now.
+    pub(crate) fn current_account(&self) -> String {
+        self.definer()
+            .map_or_else(|| self.identity().account(), |account| account.to_string())
     }
 
     /// Hold the definer clauses of the statement about to run; `None` clears
@@ -1741,10 +1891,12 @@ impl Session {
             .take()
     }
 
-    /// Run inside a procedure or trigger body until the guard is dropped.
-    pub fn as_definer(&self) -> DefinerGuard<'_> {
+    /// Run as `program` until the guard is dropped.
+    pub(crate) fn enter_program(&self, program: Program) -> DefinerGuard<'_> {
+        let mut programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs.push(program);
         self.definer_depth
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            .store(programs.len(), std::sync::atomic::Ordering::Relaxed);
         DefinerGuard(self)
     }
 

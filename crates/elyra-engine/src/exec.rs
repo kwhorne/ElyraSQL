@@ -2095,9 +2095,9 @@ mod system_variable_tests {
     }
 }
 
-/// `SHOW [GLOBAL|SESSION] STATUS [LIKE ...]` — minimal counters.
+/// `SHOW [GLOBAL|SESSION] STATUS [LIKE ... | WHERE ...]` — minimal counters:
+/// the server, which has more, answers it itself.
 pub fn show_status(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> Result<QueryResult> {
-    let pat = show_filter_pattern(filter);
     let rows: Vec<Vec<Value>> = [
         ("Uptime", "0"),
         ("Threads_connected", "1"),
@@ -2105,13 +2105,35 @@ pub fn show_status(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> Resu
         ("Queries", "0"),
     ]
     .into_iter()
-    .filter(|(name, _)| pat.as_deref().is_none_or(|p| show_like(name, p)))
     .map(|(name, val)| vec![Value::Text(name.to_string()), Value::Text(val.to_string())])
     .collect();
-    Ok(QueryResult::Rows(RowStream::literal(
-        text_schema(&["Variable_name", "Value"]),
-        rows,
-    )))
+    let schema = text_schema(&["Variable_name", "Value"]);
+    let rows = filter_show_rows(&schema, rows, filter, 0, false)?;
+    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
+}
+
+/// The `(Variable_name, Value)` rows of a `SHOW STATUS` that `filter`, what is
+/// written after it, keeps; `None` when it is not one this reads.
+pub fn filter_status_rows(filter: &str, rows: Vec<(String, String)>) -> Option<Vec<Vec<String>>> {
+    let sql = format!("SHOW STATUS {filter}");
+    let sql = crate::sqllex::keep_like_escapes(&sql).unwrap_or(sql);
+    let parsed =
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &sql).ok()?;
+    let [sqlparser::ast::Statement::ShowStatus { filter, .. }] = parsed.as_slice() else {
+        return None;
+    };
+    let rows = rows
+        .into_iter()
+        .map(|(name, value)| vec![Value::Text(name), Value::Text(value)])
+        .collect();
+    let schema = text_schema(&["Variable_name", "Value"]);
+    let kept = filter_show_rows(&schema, rows, filter.as_ref(), 0, false).ok()?;
+    let text = |value: Value| value.to_wire_string().unwrap_or_default();
+    Some(
+        (kept.into_iter())
+            .map(|row| row.into_iter().map(text).collect())
+            .collect(),
+    )
 }
 
 /// `SHOW COLLATION [LIKE ...]` — the collations ElyraSQL supports.
@@ -2239,7 +2261,8 @@ fn object_charset_columns() -> [Value; 3] {
     ]
 }
 
-/// Every trigger, by table and then name: the order they fire in.
+/// Every trigger, by table, each table's in the order MySQL lists them in
+/// and they run in ([`catalog::in_order`]).
 pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef>> {
     let prefix = b"sys::trigger::".to_vec();
     let mut triggers = Vec::new();
@@ -2259,7 +2282,23 @@ pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef
             break;
         }
     }
+    let mut triggers = catalog::in_order(triggers);
+    triggers.sort_by_key(|t| t.table.to_ascii_lowercase());
     Ok(triggers)
+}
+
+/// Whom a trigger runs as, `user@host`.
+fn trigger_definer(t: &catalog::TriggerDef) -> &str {
+    t.definer.as_deref().unwrap_or(crate::sessfn::DEFINER)
+}
+
+/// When a trigger was created; NULL, as MySQL has it for one from before it
+/// recorded that, for one from before ElyraSQL did.
+fn trigger_created(t: &catalog::TriggerDef) -> Value {
+    // A TIMESTAMP(2), as MySQL shows it.
+    t.created.map_or(Value::Null, |at| {
+        Value::Text(elyra_core::datetime::format_datetime_digits(at, 2))
+    })
 }
 
 fn trigger_event(t: &catalog::TriggerDef) -> &'static str {
@@ -2280,8 +2319,7 @@ fn trigger_timing(t: &catalog::TriggerDef) -> &'static str {
 
 /// `SHOW TRIGGERS [FROM db] [LIKE 'table' | WHERE ...]`. `LIKE` matches the
 /// table a trigger is on, not its name, as in MySQL: mysqldump asks it for
-/// each table's triggers. `Created` is NULL, as MySQL reports it for a
-/// trigger from before it recorded one; ElyraSQL does not record it.
+/// each table's triggers.
 pub async fn show_triggers(
     db: &Session,
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
@@ -2309,9 +2347,9 @@ pub async fn show_triggers(
                 Value::Text(t.table.clone()),
                 Value::Text(t.body.clone()),
                 Value::Text(trigger_timing(&t).into()),
-                Value::Null,
+                trigger_created(&t),
                 Value::Text(t.sql_mode().into()),
-                Value::Text(crate::sessfn::DEFINER.into()),
+                Value::Text(trigger_definer(&t).into()),
             ];
             row.extend(object_charset_columns());
             row
@@ -2328,7 +2366,7 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         .ok_or(Error::TriggerMissing)?;
     let statement = format!(
         "CREATE DEFINER={} TRIGGER {} {} {} ON {} FOR EACH ROW {}",
-        quoted_account(crate::sessfn::DEFINER),
+        quoted_account(trigger_definer(&t)),
         quoted_name(&t.name),
         trigger_timing(&t),
         trigger_event(&t),
@@ -2345,13 +2383,14 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         "Created",
     ]);
     let sql_mode = t.sql_mode().to_string();
+    let created = trigger_created(&t);
     let mut row = vec![
         Value::Text(t.name),
         Value::Text(sql_mode),
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
-    row.push(Value::Null);
+    row.push(created);
     Ok(QueryResult::Rows(RowStream::literal(schema, vec![row])))
 }
 
@@ -2363,20 +2402,84 @@ pub(crate) struct ProcedureListing {
     /// Microseconds since the epoch; `None` for a procedure created before
     /// ElyraSQL recorded it.
     pub created: Option<i64>,
+    /// When it was last altered, or created.
+    pub modified: Option<i64>,
     /// The sql_mode its body runs under.
     pub sql_mode: String,
+    /// The account it is of; `None` for one from before ElyraSQL recorded
+    /// it, which is shown as `root@%`'s and runs with its caller's rights.
+    pub definer: Option<String>,
+    altered: catalog::Altered,
 }
 
 impl ProcedureListing {
-    /// The stored function `function`, whose definition has what it returns
+    /// The routine `source`: a function's definition has what it returns
     /// between its parameters and its characteristics.
-    fn of_function(function: &crate::storedfn::StoredFunction) -> ProcedureListing {
-        let source = &function.source;
+    fn of(source: &catalog::ProcSource) -> ProcedureListing {
         ProcedureListing {
             name: source.name.clone(),
             definition: source.definition.clone(),
             created: Some(source.created),
+            modified: Some(source.modified.unwrap_or(source.created)),
             sql_mode: source.sql_mode().to_string(),
+            definer: source.definer.clone(),
+            altered: source.altered.clone(),
+        }
+    }
+
+    fn definer(&self) -> &str {
+        self.definer.as_deref().unwrap_or(crate::sessfn::DEFINER)
+    }
+}
+
+/// What an account may see of routines, as in MySQL: of one it has no
+/// privilege on, nothing; of one it holds a privilege on, all but its body;
+/// the body too of its own, and with SELECT on everything. One from before
+/// definers were recorded, which anyone may call, everyone sees as before.
+enum RoutineViewer {
+    All,
+    Account { id: String, name: String },
+}
+
+impl RoutineViewer {
+    /// The account that runs `db`'s statements now. An account configured at
+    /// startup sees everything, as it reads everything.
+    async fn of(db: &Session) -> Result<RoutineViewer> {
+        // A program that runs as the server's administrator has no account.
+        let Some(id) = db.acting_account() else {
+            return Ok(RoutineViewer::All);
+        };
+        let stored = crate::users::is_stored_account(db, &id).await? || db.account_gone(&id);
+        let bits = elyra_core::users::priv_bits::SELECT;
+        if !stored
+            || crate::users::effective_global_privset(db, &id).await? & bits != 0
+            || crate::users::effective_global(db, &id).await? >= elyra_core::Privilege::Admin
+        {
+            return Ok(RoutineViewer::All);
+        }
+        let host = crate::users::stored_host(db, &id).await?;
+        let name = format!("{}@{host}", elyra_core::users::id_name(&id));
+        Ok(RoutineViewer::Account { id, name })
+    }
+
+    /// Whether it sees `routine`, and its body too.
+    async fn sees(
+        &self,
+        db: &Session,
+        kind: elyra_core::users::RoutineKind,
+        routine: &ProcedureListing,
+    ) -> Result<Option<bool>> {
+        let RoutineViewer::Account { id, name } = self else {
+            return Ok(Some(true));
+        };
+        match &routine.definer {
+            None => Ok(Some(true)),
+            Some(definer) if definer == name => Ok(Some(true)),
+            Some(_) => {
+                let held = crate::routinegrant::held(db, id, kind, &routine.name).await?;
+                let some = held & elyra_core::users::priv_bits::ROUTINE != 0;
+                Ok(some.then_some(false))
+            }
         }
     }
 }
@@ -2421,14 +2524,6 @@ fn type_columns(declared: Option<&Declared>) -> Vec<Value> {
     ]
 }
 
-/// Every stored function, by name.
-fn all_functions() -> Vec<ProcedureListing> {
-    crate::storedfn::all()
-        .iter()
-        .map(|function| ProcedureListing::of_function(function))
-        .collect()
-}
-
 /// What `information_schema.routines` and `SHOW PROCEDURE STATUS` say of a
 /// procedure, read from its definition.
 struct RoutineAttributes {
@@ -2444,25 +2539,53 @@ impl RoutineAttributes {
     fn of(procedure: &ProcedureListing) -> RoutineAttributes {
         let sql = &procedure.definition;
         let function = crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql));
-        let (about, body) = match (function, crate::proc::definition_parts(sql)) {
+        let (mut about, body) = match (function, crate::proc::definition_parts(sql)) {
             (Ok(f), _) => (f.about, Some(sql[f.body_start..f.body.end].to_string())),
             (_, Some((_, about, body))) => (about, Some(body.to_string())),
             _ => (crate::proc::Characteristics::default(), None),
         };
-        // The comment is a string literal, read as any other.
-        let comment = about
-            .comment
-            .and_then(|literal| parse_scalar_expr(&literal).ok())
-            .and_then(|expr| predicate::eval_row(&expr, &Schema::new(vec![]), &[]).ok())
-            .and_then(|value| value.to_wire_string())
-            .unwrap_or_default();
+        procedure.alter(&mut about);
         RoutineAttributes {
             body,
             data_access: about.data_access.unwrap_or("CONTAINS SQL"),
-            security: if about.invoker { "INVOKER" } else { "DEFINER" },
+            security: match about.invoker {
+                Some(true) => "INVOKER",
+                _ => "DEFINER",
+            },
             deterministic: about.deterministic,
-            comment,
+            comment: about
+                .comment
+                .as_deref()
+                .map_or_else(String::new, literal_text),
         }
+    }
+}
+
+/// The text of a characteristic's string literal, read as any other.
+pub(crate) fn literal_text(literal: &str) -> String {
+    parse_scalar_expr(literal)
+        .ok()
+        .and_then(|expr| predicate::eval_row(&expr, &Schema::new(vec![]), &[]).ok())
+        .and_then(|value| value.to_wire_string())
+        .unwrap_or_default()
+}
+
+impl ProcedureListing {
+    /// Make of `about`, what its `CREATE` said, what holds now.
+    fn alter(&self, about: &mut crate::proc::Characteristics) {
+        if let Some(comment) = &self.altered.comment {
+            about.comment = Some(comment.clone());
+        }
+        if let Some(access) = &self.altered.data_access {
+            about.data_access = ["NO SQL", "READS SQL DATA", "MODIFIES SQL DATA"]
+                .into_iter()
+                .find(|known| known == access);
+        }
+        about.invoker = match (&self.definer, self.altered.invoker) {
+            (None, _) => Some(true),
+            (Some(_), Some(invoker)) => Some(invoker),
+            (Some(_), None) => about.invoker,
+        };
     }
 }
 
@@ -2484,33 +2607,14 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
         for (k, v) in &batch {
             let key = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
             if let Some(source) = catalog::load_proc_source(db, &key).await? {
+                procedures.push(ProcedureListing::of(&source));
+            } else if let Some(source) = rebuilt_source(key, v) {
                 procedures.push(ProcedureListing {
-                    sql_mode: source.sql_mode().to_string(),
-                    name: source.name,
-                    definition: source.definition,
-                    created: Some(source.created),
+                    created: None,
+                    modified: None,
+                    ..ProcedureListing::of(&source)
                 });
-                continue;
             }
-            let Ok(def) = bincode::deserialize::<crate::proc::ProcDef>(v) else {
-                continue;
-            };
-            let params = def
-                .params
-                .iter()
-                .map(|(name, mode)| match mode {
-                    crate::proc::ParamMode::In => name.clone(),
-                    crate::proc::ParamMode::Out => format!("OUT {name}"),
-                    crate::proc::ParamMode::Inout => format!("INOUT {name}"),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            procedures.push(ProcedureListing {
-                name: key,
-                definition: format!("({params})\nBEGIN\n{}\nEND", def.body),
-                created: None,
-                sql_mode: crate::session::LEGACY_ROUTINE_SQL_MODE.to_string(),
-            });
         }
         after = batch.last().map(|(k, _)| k.clone());
         if batch.len() < 512 {
@@ -2518,6 +2622,56 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
         }
     }
     Ok(procedures)
+}
+
+/// The source of the procedure `name` from its stored [`crate::proc::ProcDef`]
+/// `def` (see [`all_procedures`]).
+fn rebuilt_source(name: String, def: &[u8]) -> Option<catalog::ProcSource> {
+    let def: crate::proc::ProcDef = bincode::deserialize(def).ok()?;
+    let params = def
+        .params
+        .iter()
+        .map(|(name, mode)| match mode {
+            crate::proc::ParamMode::In => name.clone(),
+            crate::proc::ParamMode::Out => format!("OUT {name}"),
+            crate::proc::ParamMode::Inout => format!("INOUT {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let definition = format!("({params})\nBEGIN\n{}\nEND", def.body);
+    Some(catalog::ProcSource::unrecorded(name, definition, 0))
+}
+
+/// The source to record of the procedure `name`, which has none.
+pub(crate) async fn procedure_source(
+    db: &Session,
+    name: &str,
+) -> Result<Option<catalog::ProcSource>> {
+    let def = db.get(catalog::proc_key(name)).await?;
+    Ok(def.and_then(|def| rebuilt_source(name.to_string(), &def)))
+}
+
+/// Every stored procedure, or every function, by name, that whoever asks may
+/// see, and whether its body too.
+async fn visible_routines(
+    db: &Session,
+    kind: elyra_core::users::RoutineKind,
+) -> Result<Vec<(ProcedureListing, bool)>> {
+    let viewer = RoutineViewer::of(db).await?;
+    let listed = match kind {
+        elyra_core::users::RoutineKind::Procedure => all_procedures(db).await?,
+        elyra_core::users::RoutineKind::Function => crate::storedfn::all()
+            .iter()
+            .map(|function| ProcedureListing::of(&function.source))
+            .collect(),
+    };
+    let mut visible = Vec::with_capacity(listed.len());
+    for routine in listed {
+        if let Some(body) = viewer.sees(db, kind, &routine).await? {
+            visible.push((routine, body));
+        }
+    }
+    Ok(visible)
 }
 
 /// `SHOW {FUNCTION|PROCEDURE} STATUS [LIKE ... | WHERE ...]`: one row per
@@ -2542,22 +2696,24 @@ pub async fn show_routine_status(
         "Database Collation",
     ]);
     let mut rows = Vec::new();
-    let listed = if procedures {
-        all_procedures(db).await?
+    let kind = if procedures {
+        elyra_core::users::RoutineKind::Procedure
     } else {
-        all_functions()
+        elyra_core::users::RoutineKind::Function
     };
     {
-        for p in listed {
+        for (p, _) in visible_routines(db, kind).await? {
             let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+            let modified = p.modified.map(Value::DateTime).unwrap_or(Value::Null);
             let about = RoutineAttributes::of(&p);
+            let definer = p.definer().to_string();
             let mut row = vec![
                 Value::Text(db.database()),
                 Value::Text(p.name),
-                Value::Text(if procedures { "PROCEDURE" } else { "FUNCTION" }.into()),
+                Value::Text(kind.name().into()),
                 Value::Text("SQL".into()),
-                Value::Text(crate::sessfn::DEFINER.into()),
-                created.clone(),
+                Value::Text(definer),
+                modified,
                 created,
                 Value::Text(about.security.into()),
                 Value::Text(about.comment),
@@ -2570,47 +2726,51 @@ pub async fn show_routine_status(
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
-/// `SHOW CREATE PROCEDURE name`.
-pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResult> {
-    let procedure = all_procedures(db)
+/// `SHOW CREATE PROCEDURE name` and `SHOW CREATE FUNCTION name`: NULL for the
+/// statement to one who may only execute it, as in MySQL.
+pub(crate) async fn show_create_routine(
+    db: &Session,
+    kind: elyra_core::users::RoutineKind,
+    name: &str,
+) -> Result<QueryResult> {
+    let (routine, body_too) = visible_routines(db, kind)
         .await?
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| Error::RoutineMissing("PROCEDURE", name.to_string()))?;
-    let definition = match crate::proc::definition_parts(&procedure.definition) {
-        Some((params, about, body)) => shown_definition(
-            params,
-            &about,
-            &RoutineAttributes::of(&procedure).comment,
-            body,
-        ),
-        None => procedure.definition.clone(),
+        .find(|(routine, _)| routine.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| Error::RoutineMissing(kind.name(), name.to_string()))?;
+    if !body_too {
+        return Ok(shown_routine(kind, routine, None));
+    }
+    let comment = RoutineAttributes::of(&routine).comment;
+    let sql = &routine.definition;
+    let definition = match kind {
+        elyra_core::users::RoutineKind::Procedure => {
+            crate::proc::definition_parts(sql).map(|(params, mut about, body)| {
+                routine.alter(&mut about);
+                shown_definition(params, &about, &comment, body)
+            })
+        }
+        elyra_core::users::RoutineKind::Function => {
+            let function = crate::storedfn::named(name);
+            match (
+                crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql)),
+                function.as_ref().and_then(|function| function.types()),
+            ) {
+                (Ok(mut parsed), Some((returns, _))) => {
+                    routine.alter(&mut parsed.about);
+                    Some(shown_definition(
+                        &format!("{} RETURNS {}", &sql[parsed.list], returns.text()),
+                        &parsed.about,
+                        &comment,
+                        &sql[parsed.body_start..parsed.body.end],
+                    ))
+                }
+                _ => None,
+            }
+        }
     };
-    Ok(shown_routine("Procedure", procedure, &definition))
-}
-
-/// `SHOW CREATE FUNCTION name`.
-pub(crate) fn show_create_function(name: &str) -> Result<QueryResult> {
-    let functions = crate::storedfn::all();
-    let function = functions
-        .iter()
-        .find(|f| f.source.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| Error::RoutineMissing("FUNCTION", name.to_string()))?;
-    let listing = ProcedureListing::of_function(function);
-    let sql = &listing.definition;
-    let definition = match (
-        crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql)),
-        function.types(),
-    ) {
-        (Ok(parsed), Some((returns, _))) => shown_definition(
-            &format!("{} RETURNS {}", &sql[parsed.list], returns.text()),
-            &parsed.about,
-            &RoutineAttributes::of(&listing).comment,
-            &sql[parsed.body_start..parsed.body.end],
-        ),
-        _ => listing.definition.clone(),
-    };
-    Ok(shown_routine("Function", listing, &definition))
+    let definition = definition.unwrap_or_else(|| sql.clone());
+    Ok(shown_routine(kind, routine, Some(&definition)))
 }
 
 /// A routine's definition as MySQL writes it: `declared`, its parameters as
@@ -2629,7 +2789,7 @@ fn shown_definition(
     if about.deterministic {
         text.push_str("\n    DETERMINISTIC");
     }
-    if about.invoker {
+    if about.invoker == Some(true) {
         text.push_str("\n    SQL SECURITY INVOKER");
     }
     if !comment.is_empty() {
@@ -2645,13 +2805,23 @@ fn shown_definition(
 }
 
 /// What `SHOW CREATE PROCEDURE` or `FUNCTION`, as `kind` says, answers.
-fn shown_routine(kind: &str, procedure: ProcedureListing, definition: &str) -> QueryResult {
-    let statement = format!(
-        "CREATE DEFINER={} {} {}{definition}",
-        quoted_account(crate::sessfn::DEFINER),
-        kind.to_ascii_uppercase(),
-        quoted_name(&procedure.name),
-    );
+fn shown_routine(
+    kind: elyra_core::users::RoutineKind,
+    procedure: ProcedureListing,
+    definition: Option<&str>,
+) -> QueryResult {
+    let statement = definition.map(|definition| {
+        format!(
+            "CREATE DEFINER={} {} {}{definition}",
+            quoted_account(procedure.definer()),
+            kind.name(),
+            quoted_name(&procedure.name),
+        )
+    });
+    let kind = match kind {
+        elyra_core::users::RoutineKind::Procedure => "Procedure",
+        elyra_core::users::RoutineKind::Function => "Function",
+    };
     let schema = text_schema(&[
         kind,
         "sql_mode",
@@ -2663,7 +2833,7 @@ fn shown_routine(kind: &str, procedure: ProcedureListing, definition: &str) -> Q
     let mut row = vec![
         Value::Text(procedure.name),
         Value::Text(procedure.sql_mode),
-        Value::Text(statement),
+        statement.map_or(Value::Null, Value::Text),
     ];
     row.extend(object_charset_columns());
     QueryResult::Rows(RowStream::literal(schema, vec![row]))
@@ -4111,26 +4281,30 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "XA",
             "SAVEPOINTS",
         ]),
-        "triggers" => text_columns(&[
-            "TRIGGER_CATALOG",
-            "TRIGGER_SCHEMA",
-            "TRIGGER_NAME",
-            "EVENT_MANIPULATION",
-            "EVENT_OBJECT_CATALOG",
-            "EVENT_OBJECT_SCHEMA",
-            "EVENT_OBJECT_TABLE",
-            "ACTION_ORDER",
-            "ACTION_CONDITION",
-            "ACTION_STATEMENT",
-            "ACTION_ORIENTATION",
-            "ACTION_TIMING",
-            "CREATED",
-            "SQL_MODE",
-            "DEFINER",
-            "CHARACTER_SET_CLIENT",
-            "COLLATION_CONNECTION",
-            "DATABASE_COLLATION",
-        ]),
+        "triggers" => {
+            let mut schema = text_columns(&[
+                "TRIGGER_CATALOG",
+                "TRIGGER_SCHEMA",
+                "TRIGGER_NAME",
+                "EVENT_MANIPULATION",
+                "EVENT_OBJECT_CATALOG",
+                "EVENT_OBJECT_SCHEMA",
+                "EVENT_OBJECT_TABLE",
+                "ACTION_ORDER",
+                "ACTION_CONDITION",
+                "ACTION_STATEMENT",
+                "ACTION_ORIENTATION",
+                "ACTION_TIMING",
+                "CREATED",
+                "SQL_MODE",
+                "DEFINER",
+                "CHARACTER_SET_CLIENT",
+                "COLLATION_CONNECTION",
+                "DATABASE_COLLATION",
+            ]);
+            schema.columns[7] = int("ACTION_ORDER");
+            schema
+        }
         "routines" => text_columns(&[
             "SPECIFIC_NAME",
             "ROUTINE_CATALOG",
@@ -4815,26 +4989,26 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "triggers" => {
-            let rows = all_triggers(db)
-                .await?
-                .into_iter()
+            let triggers = all_triggers(db).await?;
+            let rows = triggers
+                .iter()
                 .map(|t| {
                     vec![
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(t.name.clone()),
-                        Value::Text(trigger_event(&t).into()),
+                        Value::Text(trigger_event(t).into()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(t.table.clone()),
-                        Value::Text("1".into()),
+                        Value::Int(catalog::action_order(&triggers, t) as i64),
                         Value::Null,
                         Value::Text(t.body.clone()),
                         Value::Text("ROW".into()),
-                        Value::Text(trigger_timing(&t).into()),
-                        Value::Null,
+                        Value::Text(trigger_timing(t).into()),
+                        trigger_created(t),
                         Value::Text(t.sql_mode().into()),
-                        Value::Text(crate::sessfn::DEFINER.into()),
+                        Value::Text(trigger_definer(t).into()),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -4844,33 +5018,37 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "routines" => {
-            let functions = crate::storedfn::all();
-            let listed = functions
-                .iter()
-                .map(|f| (ProcedureListing::of_function(f), Some(f.types())))
-                .chain(all_procedures(db).await?.into_iter().map(|p| (p, None)));
+            use elyra_core::users::RoutineKind;
+            let functions = visible_routines(db, RoutineKind::Function).await?;
+            let procedures = visible_routines(db, RoutineKind::Procedure).await?;
+            let listed = (functions.into_iter().map(|p| (RoutineKind::Function, p)))
+                .chain(procedures.into_iter().map(|p| (RoutineKind::Procedure, p)));
             let rows = listed
-                .map(|(p, function)| {
+                .map(|(kind, (p, body_too))| {
+                    let function = match kind {
+                        RoutineKind::Function => crate::storedfn::named(&p.name),
+                        RoutineKind::Procedure => None,
+                    };
                     let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+                    let modified = p.modified.map(Value::DateTime).unwrap_or(Value::Null);
                     let about = RoutineAttributes::of(&p);
+                    let definer = p.definer().to_string();
                     let mut row = vec![
                         Value::Text(p.name.clone()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(p.name),
-                        Value::Text(
-                            match function {
-                                Some(_) => "FUNCTION",
-                                None => "PROCEDURE",
-                            }
-                            .into(),
-                        ),
+                        Value::Text(kind.name().into()),
                     ];
-                    let returns = function.flatten().map(|(returns, _)| returns);
+                    let types = function.as_ref().and_then(|function| function.types());
+                    let returns = types.map(|(returns, _)| returns);
                     row.extend(type_columns(returns));
                     row.extend([
                         Value::Text("SQL".into()),
-                        about.body.map_or(Value::Null, Value::Text),
+                        about
+                            .body
+                            .filter(|_| body_too)
+                            .map_or(Value::Null, Value::Text),
                         Value::Null,
                         Value::Text("SQL".into()),
                         Value::Text("SQL".into()),
@@ -4878,11 +5056,11 @@ async fn information_schema(
                         Value::Text(about.data_access.into()),
                         Value::Null,
                         Value::Text(about.security.into()),
-                        created.clone(),
                         created,
+                        modified,
                         Value::Text(p.sql_mode),
                         Value::Text(about.comment),
-                        Value::Text(crate::sessfn::DEFINER.into()),
+                        Value::Text(definer),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -4912,7 +5090,11 @@ async fn information_schema(
                 row.push(text(kind));
                 rows.push(row);
             };
-            for f in crate::storedfn::all() {
+            use elyra_core::users::RoutineKind;
+            for (listed, _) in visible_routines(db, RoutineKind::Function).await? {
+                let Some(f) = crate::storedfn::named(&listed.name) else {
+                    continue;
+                };
                 let Some((returns, params)) = f.types() else {
                     continue;
                 };
@@ -4922,7 +5104,7 @@ async fn information_schema(
                     add(&f.source.name, "FUNCTION", i + 1, parameter, Some(declared));
                 }
             }
-            for p in all_procedures(db).await? {
+            for (p, _) in visible_routines(db, RoutineKind::Procedure).await? {
                 let params = crate::proc::Parameter::stored(&p.definition);
                 for (i, parameter) in params.into_iter().enumerate() {
                     let mode = match parameter.mode {
@@ -7966,7 +8148,7 @@ fn written_default(db: &Session, def: &TableDef, at: usize) -> Result<Expr> {
             crate::sessfn::rewrite_identity(
                 &mut default,
                 &db.identity(),
-                db.definer(),
+                db.definer().as_deref(),
                 &db.current_role(),
             );
             return Ok(default);
@@ -8335,7 +8517,7 @@ async fn insert_rows(
                 crate::sessfn::rewrite_identity(
                     &mut e,
                     &db.identity(),
-                    db.definer(),
+                    db.definer().as_deref(),
                     &db.current_role(),
                 );
                 default_exprs[i] = Some(e);
@@ -9747,7 +9929,7 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
     crate::sessfn::rewrite_identity(
         &mut e,
         &sess.identity(),
-        sess.definer(),
+        sess.definer().as_deref(),
         &sess.current_role(),
     );
     crate::sessfn::rewrite_scalar(&mut e, sess);
@@ -26498,7 +26680,7 @@ pub async fn create_view(
     // Who the view runs as: the `DEFINER` clause, or whoever creates it.
     let clauses = db.take_view_clauses().unwrap_or_default();
     let security = crate::definer::ViewSecurity {
-        definer: clauses.definer.unwrap_or_else(|| db.identity().account()),
+        definer: clauses.definer.unwrap_or_else(|| db.current_account()),
         invoker: clauses.invoker,
     };
     db.commit_write(
@@ -26638,39 +26820,149 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
     if information_schema_view(tf).is_some() || names_local_relation(tf) {
         return Ok(());
     }
-    if let TableFactor::Table { name, alias, .. } = tf {
+    if let TableFactor::Table { name, .. } = tf {
         let table = stored_table_ident(db, name)?;
         if let Some(sql) = catalog::load_view(db, &table).await? {
-            let mut vq = parse_view_query(db, &sql)?;
-            // `CURRENT_USER()` in a view is its definer's account, or, `SQL
-            // SECURITY INVOKER`, the invoker's; `USER()` is the connection's.
-            let security = view_security(db, &table).await?;
-            let definer = if security.invoker {
-                db.definer().map(str::to_string)
-            } else if crate::contains_ci(&sql, "current_user") {
-                Some(crate::users::matched_definer(db, security.definer).await?)
-            } else {
-                Some(security.definer)
-            };
-            crate::sessfn::keeping_column_names(&mut vq, |vq| {
-                crate::sessfn::rewrite_identity(
-                    vq,
-                    &db.identity(),
-                    definer.as_deref(),
-                    &db.current_role(),
-                )
-            });
-            let al = alias.clone().unwrap_or_else(|| sqlparser::ast::TableAlias {
-                name: sqlparser::ast::Ident::new(table),
-                columns: Vec::new(),
-            });
-            *tf = TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(vq),
-                alias: Some(al),
-            };
+            let query = expanded_view(db, &table, &sql, None, 0).await?;
+            derive_view(tf, table, query);
         }
     }
+    Ok(())
+}
+
+/// Replace `tf`, which names the view `table`, by its query.
+fn derive_view(tf: &mut TableFactor, table: String, query: SqlQuery) {
+    let TableFactor::Table { alias, .. } = tf else {
+        return;
+    };
+    let alias = alias.take().unwrap_or_else(|| sqlparser::ast::TableAlias {
+        name: sqlparser::ast::Ident::new(table),
+        columns: Vec::new(),
+    });
+    *tf = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(alias),
+    };
+}
+
+/// The query of the view `table`, whose stored text is `sql`, as whom it runs
+/// as reads it. `outer` is whom the view around it runs as, `depth` views
+/// down: an INVOKER view in it is read by that account.
+async fn expanded_view(
+    db: &Session,
+    table: &str,
+    sql: &str,
+    outer: Option<&str>,
+    depth: usize,
+) -> Result<SqlQuery> {
+    let mut vq = parse_view_query(db, sql)?;
+    // `CURRENT_USER()` in a view is its definer's account, or, `SQL
+    // SECURITY INVOKER`, the invoker's; `USER()` is the connection's.
+    let recorded = recorded_view_security(db, table).await?;
+    let runs_as = match &recorded {
+        Some(security) if security.invoker => outer.map(str::to_string),
+        Some(security) => Some(security.definer.clone()),
+        // One from before definers were recorded: its functions are called
+        // by whoever reads it, as they were.
+        None => None,
+    };
+    let definer = match (&recorded, &runs_as) {
+        (None, _) => Some(crate::definer::ViewSecurity::legacy().definer),
+        (_, Some(definer)) if crate::contains_ci(sql, "current_user") => {
+            Some(crate::users::matched_definer(db, definer.clone()).await?)
+        }
+        (_, Some(definer)) => Some(definer.clone()),
+        (_, None) => db.definer().map(|account| account.to_string()),
+    };
+    crate::sessfn::keeping_column_names(&mut vq, |vq| {
+        crate::sessfn::rewrite_identity(vq, &db.identity(), definer.as_deref(), &db.current_role());
+        if let Some(definer) = &runs_as {
+            crate::storedfn::tag_calls(vq, definer);
+        }
+    });
+    if let Some(definer) = &runs_as {
+        expand_invoker_views(db, &mut vq, definer, depth).await?;
+    }
+    Ok(vq)
+}
+
+/// Expand the INVOKER views `query` reads, that of a view that runs as
+/// `definer`, now: when the query runs, whom they are read by is no longer
+/// known.
+async fn expand_invoker_views(
+    db: &Session,
+    query: &mut SqlQuery,
+    definer: &str,
+    depth: usize,
+) -> Result<()> {
+    use sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
+    use std::ops::ControlFlow;
+    const MAX_DEPTH: usize = 32;
+    #[derive(Default)]
+    struct Names {
+        tables: Vec<sqlparser::ast::ObjectName>,
+        /// `WITH name`: no view, whatever views there are.
+        local: Vec<String>,
+    }
+    impl Visitor for Names {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+            for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+                self.local.push(cte.alias.name.value.to_lowercase());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, name: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
+            self.tables.push(name.clone());
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names::default();
+    let _ = Visit::visit(&*query, &mut names);
+    let mut views = std::collections::HashMap::new();
+    for name in names.tables {
+        let local = name.0.len() == 1 && names.local.contains(&name.0[0].value.to_lowercase());
+        let Ok(table) = stored_table_ident(db, &name) else {
+            continue;
+        };
+        if local || views.contains_key(&name.to_string()) {
+            continue;
+        }
+        let Some(sql) = catalog::load_view(db, &table).await? else {
+            continue;
+        };
+        if !recorded_view_security(db, &table)
+            .await?
+            .is_some_and(|security| security.invoker)
+        {
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            return Err(Error::Query(format!(
+                "view {table} nests more than {MAX_DEPTH} views deep"
+            )));
+        }
+        let expanded = Box::pin(expanded_view(db, &table, &sql, Some(definer), depth + 1)).await?;
+        views.insert(name.to_string(), (table, expanded));
+    }
+    if views.is_empty() {
+        return Ok(());
+    }
+    struct Expand(std::collections::HashMap<String, (String, SqlQuery)>);
+    impl VisitorMut for Expand {
+        type Break = ();
+        // Once its own parts are done: what is put in is done already.
+        fn post_visit_table_factor(&mut self, tf: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, .. } = &*tf {
+                if let Some((table, query)) = self.0.get(&name.to_string()).cloned() {
+                    derive_view(tf, table, query);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = VisitMut::visit(query, &mut Expand(views));
     Ok(())
 }
 
