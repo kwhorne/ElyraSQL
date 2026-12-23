@@ -192,6 +192,11 @@ pub fn kind(sql: &str) -> usize {
     NAMES.binary_search(&name).unwrap_or_else(|_| other())
 }
 
+/// Whether `sql` is a query, by its first words. A `WITH` may still write.
+pub fn is_query(sql: &str) -> bool {
+    name(sql) == "select"
+}
+
 fn other() -> usize {
     NAMES.binary_search(&"other").unwrap_or(0)
 }

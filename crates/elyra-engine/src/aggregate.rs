@@ -1064,6 +1064,18 @@ fn interval_number(func: AggFunc, distinct: bool, e: &Expr, schema: &Schema) -> 
     })
 }
 
+/// The BIT `e` as the value it is in a document: `CAST(e AS JSON)`. `None`
+/// for anything else.
+fn bit_document(e: &Expr, schema: &Schema) -> Option<Expr> {
+    crate::hybrid::bit_width(e, schema)?;
+    Some(Expr::Cast {
+        kind: sqlparser::ast::CastKind::Cast,
+        expr: Box::new(e.clone()),
+        data_type: sqlparser::ast::DataType::JSON,
+        format: None,
+    })
+}
+
 /// The argument `e` of `func` as the number the function reads it as, when it
 /// is a string: `e + 0e0`, or `e | 0` for the bits, which gives MySQL's 1292
 /// for one that is not all a number.
@@ -1077,6 +1089,7 @@ fn text_number(func: AggFunc, e: &Expr, schema: &Schema) -> Result<Option<Expr>>
         | AggFunc::VarPop
         | AggFunc::VarSamp => (BinaryOperator::Plus, "0e0"),
         AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor => (BinaryOperator::BitwiseOr, "0"),
+        AggFunc::JsonArrayAgg => return Ok(bit_document(e, schema)),
         _ => return Ok(None),
     };
     let bits = zero == "0";
@@ -1349,6 +1362,8 @@ fn register_agg(
                         "aggregate function {name} cannot contain an aggregate or window function"
                     )));
                 }
+                let document = bit_document(e, schema);
+                let e = document.as_ref().unwrap_or(e);
                 Some(match ident_index(e, schema) {
                     Some(ci) => ci,
                     None => {
@@ -1839,6 +1854,7 @@ fn aggregate_column(
     }
     if matches!(spec.func, AggFunc::Min | AggFunc::Max) {
         let arg = spec.arg_col?;
+        column.result_metadata.bit = schema.columns.get(arg).and_then(|c| c.result_metadata.bit);
         column.result_metadata.fractional_digits = match schema.columns.get(arg) {
             Some(c) => c.result_metadata.fractional_digits,
             None => crate::predicate::fractional_digits_with(

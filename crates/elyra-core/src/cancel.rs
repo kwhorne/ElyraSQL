@@ -16,6 +16,11 @@
 //! one atomic step with looking, so it stops the statement that was running when
 //! it was sent and never the one after it. `KILL CONNECTION` marks it for good.
 //!
+//! A client that goes away while its query runs has no use for the answer:
+//! the server marks the token of one that only reads
+//! ([`QueryCancel::abandon`]). A write runs to its end, as in MySQL. When the
+//! server stops, every statement does ([`stop_all`]).
+//!
 //! The token only asks. A write already handed to the storage or to the Raft
 //! log is waited for like any other and answered with its own outcome, so a
 //! committed statement is never reported as interrupted.
@@ -24,7 +29,7 @@
 //! [`CancelCheck`], which only consults the clock once every
 //! [`CHECK_INTERVAL`] rows.
 
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
@@ -55,6 +60,24 @@ const CONNECTION_KILLED: u8 = 4;
 /// It was killed by another connection, and is sent nothing more. One that
 /// kills itself is still sent the error of its `KILL`.
 const CUT_OFF: u8 = 8;
+/// The running statement only reads, as far as it has come.
+const READS: u8 = 16;
+/// The connection's client went away, which is why it was killed.
+const ABANDONED: u8 = 32;
+
+/// The server is stopping.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+
+/// The server stops: every statement a client is running ends at its next
+/// check. The process waits for the thread each of them holds.
+pub fn stop_all() {
+    STOPPING.store(true, Ordering::Release);
+}
+
+/// Whether the server is stopping.
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::Acquire)
+}
 
 /// The two directions a connection can be waiting on its client in.
 #[derive(Debug, Clone, Copy)]
@@ -129,7 +152,7 @@ impl QueryCancel {
     /// stop it goes with it.
     pub fn end(&self) {
         self.state
-            .fetch_and(!(RUNNING | QUERY_KILLED), Ordering::AcqRel);
+            .fetch_and(!(RUNNING | QUERY_KILLED | READS), Ordering::AcqRel);
     }
 
     /// `KILL QUERY`: ask the statement running now to stop at its next check.
@@ -147,6 +170,54 @@ impl QueryCancel {
                 Err(now) => state = now,
             }
         }
+    }
+
+    /// The running statement is a query: nothing is lost when it stops because
+    /// its client is gone.
+    pub fn reads(&self) {
+        self.state.fetch_or(READS, Ordering::AcqRel);
+    }
+
+    /// The running statement writes, or may, from here on: it runs to its end
+    /// whether or not its client is there.
+    pub fn writes(&self) {
+        self.state.fetch_and(!READS, Ordering::AcqRel);
+    }
+
+    /// Whether the running statement is a query, to stop without its client.
+    pub fn only_reads(&self) -> bool {
+        let running = RUNNING | READS;
+        self.state.load(Ordering::Acquire) & running == running
+    }
+
+    /// The client is gone: stop its query, if it is running one, and end the
+    /// connection. In one step with looking, so a statement that has begun to
+    /// write is left alone. Whether it did.
+    pub fn abandon(&self) -> bool {
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = self.state.load(Ordering::Acquire);
+        loop {
+            if state & (RUNNING | READS) != RUNNING | READS || state & CONNECTION_KILLED != 0 {
+                return false;
+            }
+            let gone = state | CONNECTION_KILLED | CUT_OFF | ABANDONED;
+            match self
+                .state
+                .compare_exchange_weak(state, gone, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(now) => state = now,
+            }
+        }
+        let wakers = std::mem::take(&mut *waiting);
+        drop(waiting);
+        wakers.into_iter().flatten().for_each(Waker::wake);
+        true
+    }
+
+    /// Whether the connection ended because its client was gone.
+    pub fn abandoned(&self) -> bool {
+        self.state.load(Ordering::Acquire) & ABANDONED != 0
     }
 
     /// `KILL CONNECTION`: ask the running statement to stop, and wake what waits
@@ -194,7 +265,9 @@ impl QueryCancel {
     }
 
     fn killed(&self) -> bool {
-        self.state.load(Ordering::Relaxed) & (QUERY_KILLED | CONNECTION_KILLED) != 0
+        let state = self.state.load(Ordering::Relaxed);
+        state & (QUERY_KILLED | CONNECTION_KILLED) != 0
+            || state & RUNNING != 0 && STOPPING.load(Ordering::Relaxed)
     }
 
     /// Whether execution should stop. Reads the clock when a deadline is set, so
@@ -358,6 +431,30 @@ mod tests {
         assert!(!t.begin());
         t.end();
         assert!(t.should_stop());
+    }
+
+    /// A client that is gone stops a query, and nothing that writes.
+    #[test]
+    fn only_a_query_is_abandoned() {
+        let t = QueryCancel::new();
+        assert!(!t.abandon());
+        assert!(t.begin());
+        assert!(!t.abandon() && !t.should_stop());
+        t.reads();
+        t.writes();
+        assert!(!t.only_reads() && !t.abandon() && !t.should_stop());
+        t.end();
+        // What one statement is says nothing of the next.
+        assert!(t.begin());
+        t.reads();
+        t.end();
+        assert!(t.begin());
+        assert!(!t.only_reads());
+        t.reads();
+        assert!(t.abandon());
+        assert!(t.abandoned() && t.cut_off() && t.connection_killed());
+        assert_eq!(t.check().unwrap_err().mysql_code(), 1317);
+        assert!(!t.abandon());
     }
 
     #[test]

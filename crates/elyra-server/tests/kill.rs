@@ -758,3 +758,47 @@ async fn sleeps_hold_no_worker() {
         }
     }
 }
+
+/// Run `sql` on a connection of its own and leave while it runs.
+async fn leave(server: &TestServer, watcher: &mut Conn, sql: &str) -> u32 {
+    let mut conn = server.conn().await;
+    let id = conn.id();
+    let statement = sql.to_string();
+    let task = tokio::spawn(async move { run(&mut conn, &statement).await });
+    wait_until_running(watcher, id, sql).await;
+    task.abort();
+    let _ = task.await;
+    id
+}
+
+/// A query stops when its client is gone; what writes runs to its end, as in
+/// MySQL, and so do the statements after it in the same text.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_query_stops_when_its_client_is_gone() {
+    let server = TestServer::start().await;
+    let mut conn = server.conn().await;
+    all(
+        &mut conn,
+        &[
+            "CREATE TABLE w (n INT)",
+            "CREATE FUNCTION fw(a INT) RETURNS INT MODIFIES SQL DATA BEGIN INSERT INTO w VALUES (a); RETURN SLEEP(2); END",
+        ],
+    )
+    .await;
+
+    let started = Instant::now();
+    let id = leave(&server, &mut conn, "SELECT SLEEP(50)").await;
+    wait_until_gone(&mut conn, id).await;
+    assert!(started.elapsed() < Duration::from_secs(40), "it ran on");
+
+    let writes = ["INSERT INTO w SELECT SLEEP(2)", "SELECT fw(7)"];
+    for (i, sql) in writes.into_iter().enumerate() {
+        let id = leave(&server, &mut conn, sql).await;
+        wait_until_gone(&mut conn, id).await;
+        let rows = number(&mut conn, "SELECT COUNT(*) FROM w").await;
+        assert_eq!(rows, i as i64 + 1, "{sql}");
+    }
+
+    // One that waits for its answer gets it.
+    assert_eq!(number(&mut conn, "SELECT SLEEP(2.5)").await, 0);
+}

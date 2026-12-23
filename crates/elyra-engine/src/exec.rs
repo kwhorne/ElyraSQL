@@ -186,8 +186,7 @@ pub(crate) fn duplicate_entry(def: &TableDef, row: &[Value], key: &[u8]) -> Erro
                 .map(
                     |(value, column)| match (value, column.result_metadata.bit) {
                         (Value::UInt(bits), Some(width)) => {
-                            let from = 8 - usize::from(width.div_ceil(8).clamp(1, 8));
-                            Value::Bytes(bits.to_be_bytes()[from..].to_vec())
+                            Value::Bytes(crate::hybrid::bit_bytes(*bits, width))
                         }
                         _ => value.clone(),
                     },
@@ -5580,6 +5579,7 @@ async fn create_table_as(
 /// TRUNCATE TABLE: remove all rows and index entries, reset counters.
 pub async fn truncate(db: &Session, name: &str) -> Result<QueryResult> {
     let def = catalog::load(db, name).await?;
+    refuse_referenced(db, &[name.to_string()], true).await?;
     let storage_name = def.storage_name();
     let mut deletes = vec![rowid_key(name), autoinc_key(name)];
     for prefix in [
@@ -10748,8 +10748,16 @@ async fn fk_violations(
         let parent_is_self = predicate::identifier_eq(&fk.ref_table, &def.name);
         let parent = if parent_is_self {
             def.clone()
-        } else {
+        } else if catalog::exists(db, &fk.ref_table).await? {
             catalog::load(db, &fk.ref_table).await?
+        } else {
+            // Dropped under `foreign_key_checks = 0`: no row has a parent.
+            for (row_index, (_, row)) in batch.iter().enumerate() {
+                if out[row_index].is_none() && !fk.columns.iter().any(|&i| row[i].is_null()) {
+                    out[row_index] = Some(fk_index);
+                }
+            }
+            continue;
         };
         let parent_key_cols = if parent_is_self {
             referenced_column_indexes(&parent, &fk.ref_columns)
@@ -32608,6 +32616,59 @@ pub(crate) async fn drop_orphan_temp_tables(db: &Session) -> Result<usize> {
     }
 }
 
+/// Refuse to drop or truncate `tables` while another table's foreign key
+/// refers to one of them, as MySQL does (3730, 1701): what is left would be
+/// rows whose parent is gone, in a table that takes no new ones.
+/// `foreign_key_checks = 0` lifts it. A table that refers to itself, or that
+/// goes in the same statement, is no hindrance to a DROP.
+pub(crate) async fn refuse_referenced(
+    db: &Session,
+    tables: &[String],
+    truncate: bool,
+) -> Result<()> {
+    if !db.foreign_key_checks() {
+        return Ok(());
+    }
+    for table in tables {
+        for child in referencing_children(db, table).await? {
+            let goes = match truncate {
+                true => predicate::identifier_eq(&child.name, table),
+                false => tables
+                    .iter()
+                    .any(|t| predicate::identifier_eq(t, &child.name)),
+            };
+            let Some(fk) = child
+                .foreign_keys
+                .iter()
+                .find(|fk| !goes && fk.ref_table.eq_ignore_ascii_case(table))
+            else {
+                continue;
+            };
+            return Err(match truncate {
+                true => Error::Raised(
+                    1701,
+                    format!(
+                        "Cannot truncate a table referenced in a foreign key constraint \
+                         ({}.{}, CONSTRAINT {})",
+                        quoted_name(&db.database()),
+                        quoted_name(&child.name),
+                        quoted_name(&fk.name)
+                    ),
+                ),
+                false => Error::Raised(
+                    3730,
+                    format!(
+                        "Cannot drop table '{table}' referenced by a foreign key constraint \
+                         '{}' on table '{}'.",
+                        fk.name, child.name
+                    ),
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
 pub async fn drop_table(db: &Session, name: &str, if_exists: bool) -> Result<QueryResult> {
     if !catalog::exists(db, name).await? {
         if if_exists {
@@ -32987,6 +33048,10 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
         (ColumnType::Date, Value::DateTime(m)) => Value::Date(m.div_euclid(86_400_000_000) as i32),
         (ColumnType::DateTime, Value::Date(d)) => Value::DateTime(d as i64 * 86_400_000_000),
         (ColumnType::Text, other) => Value::Text(other.to_wire_string().unwrap_or_default()),
+        // A number or a date in a VARBINARY or BLOB is its text.
+        (ColumnType::Bytes, v) if !matches!(v, Value::Vector(_)) => {
+            Value::Bytes(v.to_wire_string().unwrap_or_default().into_bytes())
+        }
         (want, got) => {
             return Err(Error::Type(format!(
                 "value {got:?} is not compatible with column '{col}' of type {}",

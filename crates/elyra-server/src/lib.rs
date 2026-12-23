@@ -21,7 +21,7 @@ use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 /// The TLS configuration `ServerConfig::tls` takes and `load_tls` builds.
 pub use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub mod auth;
 pub mod cluster;
@@ -437,6 +437,10 @@ impl ElyraShim {
         let mut writer = results;
         for (i, statement) in statements.iter().enumerate() {
             let _running = self.start(statement)?;
+            if i + 1 < statements.len() {
+                // The ones after it run with the client gone, as in MySQL.
+                self.session.cancel_token().writes();
+            }
             // `SHOW PROCESSLIST` and `SHOW STATUS` are answered here, as they
             // are alone. Among several statements they went to the engine,
             // which knows only its own session: one process, id 1.
@@ -2366,6 +2370,7 @@ pub async fn serve_on(
             }
         });
     }
+    tokio::spawn(procs.clone().watch_clients());
     let read_only = config.read_only;
     static CONN_SEQ: AtomicU32 = AtomicU32::new(0);
     loop {
@@ -2406,7 +2411,9 @@ pub async fn serve_on(
         tokio::spawn(async move {
             metrics.connect();
             let cancel = Arc::new(QueryCancel::new());
-            procs.register(conn_id, peer.ip().to_string(), cancel.clone());
+            let stream = Arc::new(stream);
+            let socket = Arc::downgrade(&stream);
+            procs.register(conn_id, peer.ip().to_string(), cancel.clone(), socket);
             let res = handle_connection(
                 stream,
                 engine,
@@ -2426,10 +2433,15 @@ pub async fn serve_on(
             // Explicit so the permit's lifetime (and why it is held this long) is
             // obvious: the slot is only returned once the connection is finished.
             drop(permit);
-            if cancel.connection_killed() {
+            if cancel.abandoned() {
+                info!(%peer, conn_id, "the client is gone: its query was stopped");
+            } else if cancel.connection_killed() {
                 info!(%peer, conn_id, "connection killed");
-            } else if let Err(e) = res {
-                error!(%peer, error = %e, "connection ended with error");
+            } else if let Err(e) = res.map_err(|e| (e, elyra_core::cancel::stopping())) {
+                match e {
+                    (e, true) => debug!(%peer, error = %e, "connection ended by the shutdown"),
+                    (e, false) => error!(%peer, error = %e, "connection ended with error"),
+                }
             }
         });
     }
@@ -2479,7 +2491,7 @@ async fn serve_metrics(addr: String, metrics: Arc<Metrics>) -> std::io::Result<(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
-    stream: tokio::net::TcpStream,
+    stream: Arc<tokio::net::TcpStream>,
     engine: Engine,
     auth: Arc<Auth>,
     tls: Option<Arc<TlsServerConfig>>,
@@ -2493,7 +2505,8 @@ async fn handle_connection(
 ) -> std::io::Result<()> {
     use elyra_wire::{plain_run_with_options, secure_run_with_options, IntermediaryOptions};
 
-    let (r, w) = stream.into_split();
+    let (r, w) = killable::halves(&stream);
+    drop(stream);
     let mut r = killable::Killable::new(r, cancel.clone());
     let mut w = killable::Killable::new(w, cancel.clone());
     let mut shim = ElyraShim::new(

@@ -88,6 +88,25 @@ async fn bit_columns_hold_their_bits() {
     replay(include_str!("bit.txt")).await;
 }
 
+/// `CONCAT(b)`, `b LIKE 'A'`, `JSON_ARRAY(b)`: a string function reads a
+/// BIT's bytes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bit_column_is_bytes_where_text_is_read() {
+    replay(include_str!("bit_text.txt")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_others_refer_to_is_not_dropped() {
+    replay(include_str!("referenced.txt")).await;
+}
+
+/// `REVOKE ALL PRIVILEGES, GRANT OPTION FROM u`, and `CAST(x AS UNSIGNED
+/// INTEGER)`.
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_all_and_integer_after_a_sign() {
+    replay(include_str!("revoke_all.txt")).await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn definitions_are_shown_as_mysql_prints_them() {
     replay(include_str!("show_create.txt")).await;

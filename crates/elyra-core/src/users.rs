@@ -477,6 +477,11 @@ pub mod priv_bits {
     pub const TABLE_ALL: u32 = SELECT | WRITE | GRANT_OPTION;
     /// Every privilege (what `ALL PRIVILEGES` grants).
     pub const ALL: u32 = TABLE_ALL | ROUTINE;
+    /// The privileges to change what a table is.
+    pub const DEFINITION: u32 = CREATE | DROP | ALTER | INDEX | REFERENCES;
+    /// Where a set has each of [`DEFINITION`] once more when it was granted by
+    /// a version that acts on it ([`super::definition_privset`]).
+    pub const DEFINITION_SHIFT: u32 = 16;
     /// No privilege: the set was written by a version that knows the routine
     /// privileges. Without it, [`TABLE_ALL`] is that version's `ALL`.
     pub const KNOWS_ROUTINES: u32 = 1 << 31;
@@ -543,8 +548,34 @@ pub fn encode_privset(bits: u32) -> Vec<u8> {
     bits.to_le_bytes().to_vec()
 }
 
+/// A stored flag set after `named` was granted, or revoked.
+pub fn change_privset(stored: u32, named: u32, grant: bool) -> u32 {
+    let named = named | (named & priv_bits::DEFINITION) << priv_bits::DEFINITION_SHIFT;
+    if grant {
+        stored | named
+    } else {
+        stored & !named
+    }
+}
+
+/// The set `bytes` holds, with those privileges of [`priv_bits::DEFINITION`]
+/// alone that were granted as such. Before 1.13.44 they gave nothing, and
+/// `GRANT CREATE VIEW`, `CREATE TEMPORARY TABLES` and `DROP ROLE` were stored
+/// as CREATE and DROP: an upgrade must not give those accounts the right to
+/// create and drop tables.
+pub fn definition_privset(bytes: &[u8]) -> u32 {
+    let stored = raw_privset(bytes);
+    let granted = stored >> priv_bits::DEFINITION_SHIFT & priv_bits::DEFINITION;
+    decode_privset(bytes) & !priv_bits::DEFINITION | granted
+}
+
 /// Decode a privilege flag set; malformed input decodes as empty.
 pub fn decode_privset(bytes: &[u8]) -> u32 {
+    raw_privset(bytes) & !(priv_bits::DEFINITION << priv_bits::DEFINITION_SHIFT)
+}
+
+/// The set as it is stored, for [`change_privset`].
+pub fn raw_privset(bytes: &[u8]) -> u32 {
     match bytes.try_into() {
         Ok(b) => u32::from_le_bytes(b),
         Err(_) => 0,

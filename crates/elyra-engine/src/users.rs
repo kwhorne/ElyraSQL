@@ -1009,6 +1009,27 @@ pub async fn effective_table_privset(sess: &Session, user: &str, table: &str) ->
     Ok(bits)
 }
 
+/// The privileges `user` holds on `table` to change what it is, and the
+/// others with them: see [`elyra_core::users::definition_privset`]. A grant an
+/// old version stored as a tier (`write`) gave none of these.
+pub(crate) async fn definition_privset(sess: &Session, user: &str, table: &str) -> Result<u32> {
+    let mut principals = roles_of(sess, user).await?;
+    principals.push(user.to_string());
+    let mut bits = 0;
+    for name in principals {
+        if gone(sess, &name) {
+            continue;
+        }
+        let global = crate::schemacache::get(sess, elyra_core::users::ugrant_key(&name)).await?;
+        bits |= global.map_or(0, |b| elyra_core::users::definition_privset(&b));
+        let own = crate::schemacache::get(sess, table_grant_key(&name, table)).await?;
+        bits |= own
+            .filter(|b| b.len() == 4)
+            .map_or(0, |b| elyra_core::users::definition_privset(&b));
+    }
+    Ok(bits)
+}
+
 /// Held by each statement that reads accounts or grants and writes what it
 /// made of them. One at a time: a GRANT that read an account before a RENAME
 /// USER or DROP USER of it and wrote after would put it back, and a RENAME
@@ -1059,11 +1080,20 @@ pub async fn execute(
         }
     }
 
+    let revoke_all = crate::revokeall::accounts_at(&toks);
+    if privilege < Privilege::Admin && revoke_all.is_some() {
+        return Err(Error::SpecificAccessDenied("CREATE USER"));
+    }
     if privilege < Privilege::Admin {
         return Err(Box::pin(account_statement_denied(sql, &toks, sess, caller)).await?);
     }
 
     let _change = changes().lock().await;
+
+    if let Some(accounts) = revoke_all {
+        Box::pin(crate::revokeall::execute(&toks, sess, accounts)).await?;
+        return Ok(QueryResult::Affected(0));
+    }
 
     // RENAME USER old TO new [, old TO new ...]
     if toks.first().is_some_and(|t| t.is_word("rename")) {
@@ -1441,6 +1471,19 @@ async fn set_password(toks: &[Tok], sess: &Session) -> Result<QueryResult> {
     Ok(QueryResult::Affected(0))
 }
 
+/// The second word of a privilege that has two, and is not the one its first
+/// word names alone.
+fn second_word(toks: &[Tok], i: usize) -> Option<&'static str> {
+    let seconds: &[&'static str] = match &toks[i] {
+        t if t.is_word("create") => &["ROUTINE", "VIEW", "USER", "ROLE", "TEMPORARY", "TABLESPACE"],
+        t if t.is_word("alter") => &["ROUTINE"],
+        t if t.is_word("drop") => &["ROLE"],
+        _ => return None,
+    };
+    let next = toks.get(i + 1)?;
+    seconds.iter().copied().find(|word| next.is_word(word))
+}
+
 async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> Result<QueryResult> {
     // Collect action words up to ON, capturing any `ACTION(col, col)` column list
     // (per-column grants).
@@ -1450,12 +1493,11 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
     while i < toks.len() && !toks[i].is_word("on") {
         match &toks[i] {
             // Two words, one privilege: `CREATE ROUTINE` is no CREATE.
-            Tok::Word(s)
-                if (toks[i].is_word("create") || toks[i].is_word("alter"))
-                    && toks.get(i + 1).is_some_and(|t| t.is_word("routine")) =>
-            {
-                actions.push(format!("{s} ROUTINE"));
-                i += 1;
+            // Nor is `CREATE VIEW` or `DROP ROLE`, which give nothing here.
+            Tok::Word(s) if second_word(toks, i).is_some() => {
+                let second = second_word(toks, i).unwrap_or_default();
+                actions.push(format!("{s} {second}"));
+                i += if second == "TEMPORARY" { 2 } else { 1 };
             }
             Tok::Word(s) => actions.push(s.clone()),
             Tok::Sym('(') => {
@@ -1567,7 +1609,7 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
             let _ = level; // coarse tier no longer stored per table
             let key = table_grant_key(&name, table);
             let current = match sess.get(key.clone()).await? {
-                Some(b) if b.len() == 4 => elyra_core::users::decode_privset(&b),
+                Some(b) if b.len() == 4 => elyra_core::users::raw_privset(&b),
                 Some(b) => elyra_core::users::privset_from_tier(
                     decode_privilege(&b).unwrap_or(Privilege::Read),
                 ),
@@ -1575,11 +1617,7 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
             };
             let delta = elyra_core::users::privset_from_actions(&actions)
                 & elyra_core::users::priv_bits::TABLE_ALL;
-            let flags = if grant {
-                current | delta
-            } else {
-                current & !delta
-            };
+            let flags = elyra_core::users::change_privset(current, delta, grant);
             if !grant && flags == 0 {
                 sess.commit_write(vec![], vec![key]).await?;
             } else {
@@ -1606,16 +1644,14 @@ async fn grant_revoke(sql: &str, toks: &[Tok], sess: &Session, grant: bool) -> R
         // resulting set for enforcement and backward compatibility.
         let ugkey = elyra_core::users::ugrant_key(&name);
         let current = match sess.get(ugkey.clone()).await? {
-            Some(b) => elyra_core::users::decode_global_privset(&b),
+            Some(b) => {
+                elyra_core::users::decode_global_privset(&b) | elyra_core::users::raw_privset(&b)
+            }
             // Account created before per-privilege tracking: migrate its tier.
             None => elyra_core::users::privset_from_tier(rec.privilege),
         };
         let delta = elyra_core::users::privset_from_actions(&actions);
-        let flags = if grant {
-            current | delta
-        } else {
-            current & !delta
-        };
+        let flags = elyra_core::users::change_privset(current, delta, grant);
         rec.privilege = elyra_core::users::tier_from_privset(flags);
         sess.commit_write(
             vec![

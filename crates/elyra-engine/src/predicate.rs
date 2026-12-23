@@ -527,8 +527,12 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             pattern,
             ..
         } => {
-            let text = eval_as_text(expr, schema, row)?;
-            let pattern_value = eval_row(pattern, schema, row)?;
+            let operand = |e: &Expr| -> Result<Value> {
+                let v = crate::hybrid::bit_pattern(eval_row(e, schema, row)?, e, schema);
+                Ok(crate::hybrid::temporal_text(v, e, schema))
+            };
+            let text = operand(expr)?;
+            let pattern_value = operand(pattern)?;
             // Matched under the operands' collation: letters of either case
             // alike by default, but not for a `_bin` operand.
             let collation = cmp_collation(expr, pattern, schema);
@@ -561,7 +565,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             use sqlparser::ast::TrimWhereField;
             let s = eval_as_text(expr, schema, row)?;
             let what = match trim_what {
-                Some(e) => Some(eval_row(e, schema, row)?),
+                Some(e) => Some(eval_as_text(e, schema, row)?),
                 None => None,
             };
             let front = !matches!(trim_where, Some(TrimWhereField::Trailing));
@@ -571,8 +575,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         Expr::Ceil { expr, .. } => whole(&[eval_row(expr, schema, row)?], true),
         Expr::Floor { expr, .. } => whole(&[eval_row(expr, schema, row)?], false),
         Expr::Position { expr, r#in } => {
-            let sub = eval_row(expr, schema, row)?;
-            let s = eval_row(r#in, schema, row)?;
+            let sub = eval_as_text(expr, schema, row)?;
+            let s = eval_as_text(r#in, schema, row)?;
             let collation = || crate::collationfn::among([&**r#in], schema);
             crate::strfn::position(&s, &sub, None, &collation)
         }
@@ -671,7 +675,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         } => {
             let ilike = matches!(expr_root, Expr::ILike { .. });
             let text = eval_as_text(expr, schema, row)?;
-            let pat = eval_row(pattern, schema, row)?;
+            let pat = eval_as_text(pattern, schema, row)?;
             if text.is_null() || pat.is_null() {
                 return Ok(Value::Null);
             }
@@ -986,6 +990,22 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                 .iter()
                 .map(|e| eval_row(e, schema, row))
                 .collect::<Result<_>>()?;
+            // A BIT is a binary string there, as a value or a key.
+            if matches!(
+                name.as_str(),
+                "json_array"
+                    | "json_object"
+                    | "json_set"
+                    | "json_insert"
+                    | "json_replace"
+                    | "json_array_append"
+                    | "json_array_insert"
+            ) {
+                for (v, e) in vals.iter_mut().zip(&args) {
+                    let own = std::mem::replace(v, Value::Null);
+                    *v = crate::hybrid::bit_text(own, e, schema);
+                }
+            }
             if vals.iter().any(|v| matches!(v, Value::Bytes(_))) {
                 // Which of them become a value of the document.
                 let becomes = |i: usize| match name.as_str() {
@@ -1056,8 +1076,8 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             // As strings, whatever they are: `STRCMP(10, 9)` is -1.
             let text = |v: Value, e: &Expr| match v {
                 Value::Text(_) | Value::Bytes(_) => v,
-                v => match crate::hybrid::temporal_text(v, e, schema) {
-                    Value::Text(text) => Value::Text(text),
+                v => match crate::hybrid::text_value(v, e, schema) {
+                    v @ (Value::Text(_) | Value::Bytes(_)) => v,
                     v => Value::Text(v.to_wire_string().unwrap_or_default()),
                 },
             };
@@ -1168,6 +1188,26 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             *v = crate::hybrid::temporal_text(std::mem::replace(v, Value::Null), e, schema);
         }
     }
+    // `HEX(b)` is the number's.
+    if argv.iter().any(|v| matches!(v, Value::UInt(_)))
+        && name != "hex"
+        && (crate::hybrid::reads_text(&name)
+            || matches!(
+                name.as_str(),
+                "ascii" | "ord" | "find_in_set" | "unhex" | "from_base64"
+            ))
+    {
+        let numbers = crate::hexlit::number_arguments(&name).unwrap_or(0..0);
+        let read = match name.starts_with("regexp_") {
+            true => crate::hybrid::bit_pattern,
+            false => crate::hybrid::bit_text,
+        };
+        for (i, (v, e)) in argv.iter_mut().zip(&args_exprs).enumerate() {
+            if !numbers.contains(&i) {
+                *v = read(std::mem::replace(v, Value::Null), e, schema);
+            }
+        }
+    }
     if argv.iter().any(|v| matches!(v, Value::Float(_))) && takes_integers(&name) {
         for (v, e) in argv.iter_mut().zip(&args_exprs) {
             *v = as_integer(std::mem::replace(v, Value::Null), e);
@@ -1203,10 +1243,11 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
 
 /// The binary string `bytes`, of `e`, as a value in a document.
 pub(crate) fn opaque(bytes: &[u8], e: &Expr, schema: &Schema) -> String {
-    use elyra_core::json::{Json, BLOB, LONG_BLOB, MEDIUM_BLOB, VARCHAR};
+    use elyra_core::json::{Json, BIT, BLOB, LONG_BLOB, MEDIUM_BLOB, VARCHAR};
     let column = is_column_ref(e).then(|| column_of(e, schema)).flatten();
     // A BLOB type is known by its length; a TINYBLOB has a VARBINARY's.
     let kind = match column.map(|c| c.result_metadata.character_max_length) {
+        _ if crate::hybrid::bit_width(e, schema).is_some() => BIT,
         None => VARCHAR,
         Some(None | Some(65_535)) => BLOB,
         Some(Some(16_777_215)) => MEDIUM_BLOB,
@@ -5584,7 +5625,7 @@ fn eval_quiet_arithmetic(
 #[inline(never)]
 fn eval_as_text(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
     let v = eval_row(e, schema, row)?;
-    Ok(crate::hybrid::temporal_text(v, e, schema))
+    Ok(crate::hybrid::text_value(v, e, schema))
 }
 
 /// The functions that read a number they are given as an integer.
@@ -5663,10 +5704,17 @@ fn eval_operand_as(
         }
     }
     let v = eval_row(e, schema, row)?;
-    Ok(if crate::hybrid::is_text_type(ty) {
-        crate::hybrid::temporal_text(v, e, schema)
-    } else {
-        v
+    Ok(match ty {
+        D::Binary(_) | D::Varbinary(_) => crate::hybrid::bit_text(v, e, schema),
+        D::JSON => match crate::hybrid::bit_text(v, e, schema) {
+            // Of the BIT; a cast of any other binary string is refused.
+            Value::Bytes(bytes) if crate::hybrid::bit_width(e, schema).is_some() => Value::Json(
+                elyra_core::json::Json::opaque(&bytes, elyra_core::json::BIT).to_json_string(),
+            ),
+            v => v,
+        },
+        ty if crate::hybrid::is_text_type(ty) => crate::hybrid::text_value(v, e, schema),
+        _ => v,
     })
 }
 
