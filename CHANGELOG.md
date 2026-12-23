@@ -6,6 +6,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.44] - 2026-12-23
+
+Rights to define a table can be given on that table alone, a table that a
+foreign key refers to is protected from `DROP TABLE`, and string functions read
+a `BIT` column as bytes, all as in MySQL. A query stops when its client leaves
+or the server shuts down. Read the list below before you upgrade.
+
 ### Upgrading
 
 - **Grants of `CREATE`, `DROP`, `ALTER`, `INDEX` and `REFERENCES` have an effect

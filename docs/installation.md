@@ -17,6 +17,20 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.44"
+
+    A 1.13.43 database opens in 1.13.44 without conversion, and no
+    configuration changes are needed. **Repeat grants of `CREATE`, `DROP`,
+    `ALTER`, `INDEX` and `REFERENCES`** that should let an account change
+    tables: those given by an earlier version keep only the effect they had.
+    `GRANT ALL` is as before.
+
+    `DROP TABLE` and `TRUNCATE` refuse a table that another table's foreign
+    key refers to. Migrations that drop the parent first need
+    `SET foreign_key_checks = 0`, or both tables in one `DROP TABLE`. String
+    functions read the bytes of a `BIT` column: use `b + 0` for the number. A
+    query is stopped when its client disconnects.
+
 !!! note "Upgrading to 1.13.43"
 
     A 1.13.42 database opens in 1.13.43 without conversion, and no
@@ -1345,8 +1359,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.43   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.43
+docker pull ghcr.io/kwhorne/elyrasql:1.13.44   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.44
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
