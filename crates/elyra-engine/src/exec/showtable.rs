@@ -1144,57 +1144,9 @@ async fn create_table_sql(db: &Session, def: &TableDef) -> Result<String> {
         ddl += &format!(" COMMENT={}", quoted_text(&comment));
     }
     if let Some(spec) = catalog::load_partspec(db, name).await? {
-        ddl += &partition_clause_sql(&spec);
+        ddl += &crate::partdef::clause_sql(&spec);
     }
     Ok(ddl)
-}
-
-/// A table's `PARTITION BY` clause in MySQL's `SHOW CREATE TABLE` form.
-fn partition_clause_sql(spec: &catalog::PartitionSpec) -> String {
-    let head = format!(
-        "\n/*!50100 PARTITION BY {} ({})",
-        spec.method,
-        quoted_name(&spec.column)
-    );
-    if spec.method == "HASH" && spec.parts.is_empty() {
-        return format!("{head}\nPARTITIONS {} */", spec.hash_count);
-    }
-    // MySQL quotes a partition's name only where it has to.
-    let plain = |name: &str| {
-        name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-            && (name.len() == 1
-                || sqlparser::keywords::ALL_KEYWORDS
-                    .binary_search(&name.to_ascii_uppercase().as_str())
-                    .is_err())
-    };
-    let parts = spec
-        .parts
-        .iter()
-        .map(|p| {
-            let values = if spec.method == "LIST" {
-                let list = p
-                    .list_values
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("VALUES IN ({list})")
-            } else {
-                match p.less_than {
-                    Some(bound) => format!("VALUES LESS THAN ({bound})"),
-                    None => "VALUES LESS THAN MAXVALUE".to_string(),
-                }
-            };
-            let name = match plain(&p.name) {
-                true => p.name.clone(),
-                false => quoted_name(&p.name),
-            };
-            format!("PARTITION {name} {values} ENGINE = InnoDB")
-        })
-        .collect::<Vec<_>>()
-        .join(",\n ");
-    format!("{head}\n({parts}) */")
 }
 
 /// `SHOW INDEX`: one row per key part, in MySQL's columns.

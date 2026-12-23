@@ -33,8 +33,9 @@ drivers connect without modification.
   TABLE ... SELECT` / `LIKE` and `CREATE VIEW`. Other DDL, `SHOW` and the
   like are prepared whatever they name, and fail when they run. Not checked
   until they run, where MySQL checks at PREPARE: `SET @v = (SELECT ...)`,
-  `CALL`, `VALUES ROW(...)`, an unknown `@@variable`; and `LOCK TABLES`,
-  `USE` and `LOAD DATA` can be prepared, where MySQL answers 1295. An
+  `CALL`, an unknown `@@variable`, the document of a `JSON_TABLE`; and `LOCK
+  TABLES`, `USE`, `LOAD DATA` and the `SAVEPOINT` statements can be prepared,
+  where MySQL answers 1295. An
   account without privileges that names a table that does not exist gets
   1146, where MySQL answers 1142.
   A column that holds a parameter is named by its text, `?` in it: `SELECT
@@ -54,7 +55,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.41`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.42`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -100,7 +101,8 @@ Since 1.13.38, measured against MySQL 8.4.3:
 - **A `CALL` that fails** has sent the result sets of the statements before,
   over both protocols; the error follows them.
 - **A `SET` of a system variable in a body** sets the session's, which keeps
-  it after the `CALL`, `sql_mode` excepted (it comes back).
+  it after the `CALL`, `sql_mode` excepted (it comes back). `SET GLOBAL` works
+  there too.
 
 ## Types of local variables and parameters
 
@@ -261,8 +263,18 @@ Since 1.13.39, measured against MySQL 8.4.3:
   after it.
 - Generated columns are computed from what a BEFORE trigger set.
 - `NOW()` in a trigger is the time of the statement that fired it.
-- They run as `root@%`, whoever's statement fires them, as before.
-- Not yet: `FOLLOWS` and `PRECEDES` (1235); a value out of its column's range
+- **Order**, since 1.13.42: `{FOLLOWS | PRECEDES} other` puts a
+  trigger beside another of its table, timing and event (3011 when there is no
+  such trigger); without it, it is the last. `ACTION_ORDER` has the place, a
+  restart, a dump and `RENAME TABLE` keep it, and one that is dropped leaves no
+  gap. Triggers from before run in the order they did, by name.
+- **Rights**, since 1.13.42: a trigger runs as its definer, the
+  account that creates it or the one `DEFINER` names, whoever's statement fires
+  it; one that is no account is 1449 when the trigger fires. Creating one takes
+  `ADMIN`. MySQL also asks the definer for `TRIGGER` on the table and for
+  `UPDATE` of what it sets in `NEW`; ElyraSQL does not. Triggers from before
+  run as administrator.
+- Not yet: a value out of its column's range
   that a trigger sets in an `INSERT IGNORE` is clipped with a warning, where
   MySQL fails with 1264; more than 32 triggers that fire one another.
 
@@ -296,14 +308,10 @@ refused (1235).
   without the database: `elyra.abs(x)` calls the stored one.
 - **Refused in definitions**, as in MySQL: generated columns (3763), CHECK
   (3814), DEFAULT (3770) and index expressions (3758).
-- **Rights.** Creating and dropping one needs `ADMIN`. Anyone may call one,
-  and it runs with the rights of the account that calls it, whatever `SQL
-  SECURITY` says, as procedures do: there is no `EXECUTE` privilege, and a
-  view that calls a function reads the function's tables as the account that
-  queries the view.
+- **Rights** are those of [stored routines](#rights-of-stored-routines).
 - **Differences.** ElyraSQL has no binary log, so a function that says none of
   `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is created, as in MySQL with
-  `log_bin_trust_function_creators` on (1418 without). `ALTER FUNCTION`,
+  `log_bin_trust_function_creators` on (1418 without).
   `CREATE AGGREGATE FUNCTION` and loadable functions (`SONAME`) are refused.
   `UNSIGNED` and `ZEROFILL` on a `DECIMAL`, `FLOAT` or `DOUBLE` parameter,
   variable or result work since 1.13.40 (1064 before); the result of
@@ -312,6 +320,43 @@ refused (1235).
   1305, not 1356.
 - A statement that calls one evaluates its rows on one thread, and holds the
   result in memory. A call took about 3 microseconds in our measurements.
+
+## Rights of stored routines
+
+Since 1.13.42, measured against MySQL 8.4.3, for procedures and
+functions:
+
+- **`EXECUTE`** to call one, **`ALTER ROUTINE`** to alter or drop it (both
+  1370 without, whether or not it is there) and **`CREATE ROUTINE`** to create
+  one (1044), granted on `*.*`, `db.*` or, but for the last, `ON {PROCEDURE |
+  FUNCTION} name`. An account with `ADMIN` needs none of them. They are checked
+  when a statement runs and when it is prepared, wherever the call stands.
+- **Who creates a routine** gets `EXECUTE` and `ALTER ROUTINE` on it. Without
+  `ADMIN` an account may name no other `DEFINER` than itself, nor alter or drop
+  what an administrator defined (1227).
+- **`SQL SECURITY DEFINER`**, the default, runs the body as the definer, who
+  needs `EXECUTE` as well, and **`INVOKER`** as whoever calls it: the caller, or
+  the definer of the routine, trigger or view the call stands in.
+  `CURRENT_USER()` is that account, `USER()` the connection's.
+- **A view's functions** are called by whom the view runs as; without
+  `EXECUTE` the view is 1356.
+- **`ALTER {PROCEDURE | FUNCTION}`** changes the comment, `SQL SECURITY` and the
+  data access. As in MySQL, `COMMENT ''` leaves the comment there is, and the
+  body is changed by dropping the routine and creating it.
+- **Accounts configured at startup** need no `EXECUTE`, and nobody could grant
+  it to them. Through a definer's rights they do no more than their tier
+  allows: a `read` account writes nothing through any routine. The same goes
+  for the MCP server and embedded connections with a tier, and nothing is
+  written through a routine on a replica or a follower.
+- **Routines from before 1.13.42** run as they did, until they are
+  created again or `ALTER ... SQL SECURITY` says how: anyone may call one, with
+  the caller's own rights, and `CURRENT_USER()` is `root@%`. They are shown as
+  `INVOKER`, to everyone.
+- **Differences.** A revoked `EXECUTE` does not bind an account that still has
+  `ADMIN`. A grant on `db.*` is one on `*.*`, as for tables. A call in a CTE
+  that no one reads is checked too. There is no `mysql.procs_priv`. Routine
+  statements can be prepared (1295 in MySQL). `SET ROLE` in a routine that runs
+  as its definer ends with it.
 
 ## KILL
 
@@ -352,9 +397,7 @@ with the ids of `CONNECTION_ID()` and `SHOW PROCESSLIST`:
 - **Differences.** `KILL CONNECTION` of a connection that runs a statement
   closes it when the statement stops, not before. "Its own connections" are
   those of the same `'name'@'host'` account; MySQL compares the name alone. A
-  procedure kills with the rights of its caller, not its definer. There is no
-  `Com_kill` (it counts in `Com_other`). A statement whose client disconnects
-  runs on to its end, unless it is killed.
+  statement whose client disconnects runs on to its end, unless it is killed.
 
 ## Warnings
 
@@ -581,6 +624,56 @@ will see `VAR_STRING` where MySQL says `STRING` or `BLOB`.
 Tables created before 1.9.1 have no stored declaration and advertise the
 unbounded width for character and binary columns.
 
+## Statement forms
+
+Since 1.13.42, each in text and prepared statements and in stored
+programs, and with the privileges its plain form takes:
+
+- **Index hints**: `USE|FORCE|IGNORE {INDEX|KEY} [FOR JOIN|ORDER BY|GROUP BY]
+  (...)`, several to a table, in `SELECT`, `UPDATE` and `DELETE`. They change
+  no plan: ElyraSQL chooses its indexes itself. An index that does not exist
+  is 1176. Optimizer hints, `/*+ ... */`, are comments.
+- `SELECT STRAIGHT_JOIN` and `a STRAIGHT_JOIN b [ON ...]` are an inner join,
+  whose order the server still chooses. `HIGH_PRIORITY`, `SQL_NO_CACHE`,
+  `SQL_SMALL_RESULT`, `SQL_BIG_RESULT` and `SQL_BUFFER_RESULT` are taken and
+  change nothing.
+- **`SQL_CALC_FOUND_ROWS` and `FOUND_ROWS()`**, with a `UNION` too. The query
+  then reads every row, whatever its `LIMIT`.
+- **`TABLE t`** and **`VALUES ROW(...), ...`** as statements, in derived
+  tables, `UNION`, subqueries, `INSERT` and `CREATE TABLE ... AS`.
+  `VALUES ROW(3), ROW(1) ORDER BY column_0` is sorted; MySQL 8.4.3 takes the
+  `ORDER BY` and returns the rows as written.
+- **`t PARTITION (p0, ...)`** reads and writes only those partitions; an
+  unknown one is 1735, and a row written outside them 1748.
+- **`REPLACE ... SET`**, `REPLACE ... VALUES ROW(...)`, `DEFAULT` and the
+  columns set before it in a `VALUES` list.
+- **`UPDATE` and `DELETE` over a join** when the table has no primary key. A
+  row that the join finds several times is changed once. `ORDER BY` and
+  `LIMIT` there are 1221. A table that is not one to write to -- a view, a
+  derived table, a CTE -- is 1288; MySQL writes through simple views.
+  `SET a.x = b.y` reads the row as the join found it, also when `b.y` is set
+  in the same statement; MySQL's answer then depends on its plan. A `DELETE`
+  of a parent and its cascading children counts both, where MySQL's count
+  depends on the order.
+- **`WITH ... UPDATE`, `WITH ... DELETE`** and `INSERT INTO t (WITH ...)`. A
+  CTE that reads the table written is 1093, as a subquery that does. Refused
+  here and not in MySQL: a CTE with the name of the table written, as `WITH t
+  AS (...) UPDATE db.t`.
+- **`SAVEPOINT` outside a transaction** does nothing, and `ROLLBACK TO` and
+  `RELEASE` are 1305. With `autocommit = 0` it begins the transaction.
+- **`JSON_TABLE`** in `FROM`, with `NESTED PATH`, `FOR ORDINALITY`, `EXISTS
+  PATH`, `ON EMPTY` and `ON ERROR`. The document can be a column of a table
+  before it (`FROM t, JSON_TABLE(t.j, ...) j`, `t LEFT JOIN JSON_TABLE(t.j,
+  ...) j ON ...`) or of the outer query. The rows are held in memory and
+  count against `ELYRASQL_JOIN_MAX_ROWS`. Not yet: columns of type `ENUM`,
+  `SET`, `BIT` or a spatial type (1235), `CHARACTER SET` and `COLLATE` on a
+  column (1064), and a document from a table outside the parentheses of a
+  join (`a LEFT JOIN (JSON_TABLE(a.j, ...) j JOIN b ...)`, 1054). `EXISTS` and
+  `IN` over a `JSON_TABLE` of the outer row find the rows there are; MySQL
+  8.4.3 finds none unless its semijoin is turned off.
+
+`XA` and `HANDLER` are not supported.
+
 ## Differences and gaps
 
 ElyraSQL implements a focused, growing subset of MySQL SQL. Notable current
@@ -690,8 +783,7 @@ gaps:
   client, as in MySQL), in 1044/1045 the account's. Still ElyraSQL's
   own 1105: `UPDATE ... WHERE` without SELECT (1142 for the table where MySQL
   gives 1143 for the column; so is an `ON DUPLICATE KEY UPDATE` that reads
-  the row), a multi-table `UPDATE`/`DELETE` by an account with only table
-  grants (refused: it takes the global privilege), stored routines, triggers, `LOCK TABLES`,
+  the row), triggers, `LOCK TABLES`,
   `LOAD DATA`, `BACKUP`, `FLUSH`, and every refusal on a read-only node.
 - `ALTER TABLE` supports add/drop/rename/`MODIFY`/`CHANGE` column, rename table,
   `ADD INDEX`/`KEY`/`UNIQUE` (with backfill), **`ADD PRIMARY KEY`** (with an
@@ -740,9 +832,10 @@ gaps:
   ERROR])` work as in MySQL, with its conversions and error codes; a
   RETURNING `FLOAT` is kept as `DOUBLE`. A path leg `[0]` on a value that is
   not an array is the value itself, as in MySQL. `JSON_CONTAINS_PATH` and
-  `JSON_EXTRACT` with several paths work as in MySQL. Not yet: `JSON_TABLE`,
-  `JSON_STORAGE_SIZE`, and the `*` and `**` path wildcards (a path with one
-  is refused with 3143). JSON compares as in MySQL: two JSON values by
+  `JSON_EXTRACT` with several paths work as in MySQL. `JSON_TABLE` is described
+  under [statement forms](#statement-forms). Not yet: `JSON_STORAGE_SIZE`, and
+  the `*` and `**` path wildcards outside `JSON_TABLE` (a path with one is
+  refused with 3143). JSON compares as in MySQL: two JSON values by
   value and type (`1` equals `1.0`, strings case-sensitively, null < number <
   string < object < array < boolean), which `ORDER BY`, `MIN`/`MAX`,
   `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in
@@ -779,13 +872,40 @@ gaps:
   for its column raises 1264 as in MySQL. Tables created by earlier versions
   have no width recorded and are not retroactively constrained — see
   [data types](sql/data-types.md#integer-widths-and-unsigned).
-- **Session variables.** `SET` accepts `sql_mode`, `autocommit`,
-  `foreign_key_checks`, `group_concat_max_len`, `transaction_isolation`,
-  `max_error_count`, `sql_notes` and `time_zone`, in the `SET x`, `SET SESSION x` and `SET @@session.x` spellings,
-  with a comma-separated list and with a scalar subquery as the value
-  (`SET sql_mode=(SELECT CONCAT(@@sql_mode, ',...'))`, which is how sqlx opens a
-  connection). Other variables are refused with error 1235 rather than silently
-  ignored. `time_zone` accepts UTC (`+00:00`, `SYSTEM`, `UTC`) and any numeric
+- **System variables.** `SET x`, `SET SESSION|LOCAL x`, `SET @@session.x`, `SET
+  GLOBAL x` and `SET @@GLOBAL.x`, alone or in a list, with `DEFAULT`, an
+  expression or a scalar subquery as the value (`SET sql_mode=(SELECT
+  CONCAT(@@sql_mode, ',...'))`, which is how sqlx opens a connection). Since 1.13.42
+  a list is checked before anything in it is set, and the errors
+  are MySQL's: 1193 (unknown), 1238 (read-only), 1228 and 1229 (wrong scope),
+  1231 and 1232 (wrong value), 1227 (`SET GLOBAL` without ADMIN). What a
+  variable does decides what `SET` does:
+    - `sql_mode`, `autocommit`, `foreign_key_checks`, `group_concat_max_len`,
+      `max_sp_recursion_depth`, `cte_max_recursion_depth`,
+      `transaction_isolation`, `transaction_read_only`, `max_error_count`,
+      `sql_notes` and `time_zone` are set and take effect.
+    - Buffer sizes, optimizer settings, network timeouts, `unique_checks` and
+      `information_schema_stats_expiry` are kept and shown, and change nothing.
+    - The character set variables are taken; the connection stays `utf8mb4`,
+      and that is what they show.
+    - A variable that promises something ElyraSQL does not do is taken only
+      with the value that holds already, and is 1235 otherwise:
+      `sql_safe_updates`, `sql_select_limit`, `max_execution_time`,
+      `sql_auto_is_null`, `sql_log_bin` and others. `wait_timeout` and
+      `interactive_timeout` take 28800 or more, as no connection is closed for
+      being idle.
+    - Every other variable MySQL has is 1235, among them `max_connections`,
+      `read_only`, `sync_binlog` and all of `innodb_*`: use the
+      [configuration](configuration.md).
+
+  A **global** value is what sessions that connect afterwards start from, and
+  what `DEFAULT` means in a session. It lasts until the server stops, on that
+  node only. `SET PERSIST` and `SET PERSIST_ONLY` are refused (1235), since
+  nothing would keep the value; `RESET PERSIST` has nothing to do. On a
+  read-only node `SET GLOBAL` is 1227. `SELECT @@x` of an unknown variable is
+  NULL, where MySQL gives 1193.
+
+  `time_zone` accepts UTC (`+00:00`, `SYSTEM`, `UTC`) and any numeric
   offset in `[+-]HH:MM` form within `±14:00` (#125): the local now-family
   (`NOW`, `CURRENT_TIMESTAMP`, `LOCALTIME`/`LOCALTIMESTAMP`, `CURDATE`, `CURTIME`)
   reads in the session zone, the `UTC_*` forms stay in UTC, and
@@ -1140,8 +1260,8 @@ gaps:
   which is not the answer for strings compared with a number (`9 > ANY
   (SELECT '10' UNION SELECT '8')` is 0 there, 1 here) or for a BIGINT
   UNSIGNED above the BIGINT range. A `LIMIT` in the subquery of `IN`, `ANY`
-  or `ALL` is taken, where MySQL gives 1235. Not yet: `TABLE t` and `VALUES
-  ROW(...)` as that subquery (1064).
+  or `ALL` is taken, where MySQL gives 1235. The subquery may be `TABLE t` or
+  `VALUES ROW(...)`.
 - **The collation of an expression** (since 1.13.40; of a
   value a subquery returns or reads from the outer row since 1.13.39) is
   decided as in MySQL, by coercibility: an explicit `COLLATE` outranks a

@@ -1438,7 +1438,7 @@ async fn declared_types_survive_catalog_metadata_and_strict_character_limits() {
         .unwrap();
     assert_eq!(copied, Some(("varchar(5)".into(), Some(5))));
 
-    c.query_drop("CREATE TABLE declared_type_ctas (v VARCHAR(3)) AS SELECT 'ok'")
+    c.query_drop("CREATE TABLE declared_type_ctas (v VARCHAR(3)) AS SELECT 'ok' AS v")
         .await
         .unwrap();
     let ctas: Option<(String, Option<i64>)> = c
@@ -1455,7 +1455,9 @@ async fn declared_types_survive_catalog_metadata_and_strict_character_limits() {
         .await
         .unwrap();
     match c
-        .query_drop("CREATE TABLE declared_type_ctas_too_long (v VARCHAR(3)) AS SELECT 'toolong'")
+        .query_drop(
+            "CREATE TABLE declared_type_ctas_too_long (v VARCHAR(3)) AS SELECT 'toolong' AS v",
+        )
         .await
         .unwrap_err()
     {
@@ -9367,7 +9369,6 @@ async fn static_validation_rejects_runtime_incompatible_shapes() {
         ),
         ("invalid_year_arity", "SELECT YEAR() FROM source"),
         ("invalid_values", "VALUES (1)"),
-        ("invalid_table_query", "TABLE source"),
         (
             "invalid_union_values",
             "SELECT id FROM source UNION ALL VALUES (3)",
@@ -21535,7 +21536,7 @@ async fn an_administrator_through_a_role_is_one_everywhere() {
         .query_drop("CREATE PROCEDURE role_q() BEGIN SELECT 1; END")
         .await
         .unwrap_err();
-    assert!(denied.to_string().contains("access denied"), "{denied}");
+    assert!(denied.to_string().contains("ERROR 1044"), "{denied}");
     let users: Vec<mysql_async::Row> = bob.query("SHOW PROCESSLIST").await.unwrap();
     assert_eq!(users.len(), 1);
 }

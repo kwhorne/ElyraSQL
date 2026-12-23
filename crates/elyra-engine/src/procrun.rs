@@ -676,6 +676,7 @@ impl Runner<'_> {
         match self.engine {
             Some(engine) if is_query(&expr) => {
                 let row_count = self.sess.row_count();
+                let found_rows = self.sess.found_rows();
                 let query = frame.with_variables(&format!("SELECT {expr}"))?;
                 let row = Box::pin(engine.select_into_row(
                     &query,
@@ -686,6 +687,7 @@ impl Runner<'_> {
                 ))
                 .await;
                 self.sess.set_row_count(row_count);
+                self.sess.set_found_rows(found_rows);
                 Ok(row?.1.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
             }
             _ => exec::eval_scalar_as(
@@ -998,7 +1000,10 @@ impl Runner<'_> {
             return Ok(None);
         };
         // What is wrong with the call is the call's to say.
-        let Ok((_, def)) = crate::load_called_procedure(sql.trim_start(), self.sess).await else {
+        let called = self
+            .engine()?
+            .called_procedure(sql.trim_start(), self.user, self.sess);
+        let Ok((_, def, _)) = Box::pin(called).await else {
             return Ok(None);
         };
         let mut args = crate::sqllex::split_top_level(&sql[open + 1..close], ',');
@@ -1106,11 +1111,13 @@ impl Runner<'_> {
                 }
                 let sql = frame.with_variables(&query)?;
                 let row_count = self.sess.row_count();
+                let found_rows = self.sess.found_rows();
                 let rows = self
                     .engine()?
                     .materialize_rows(&sql, self.privilege, self.user, self.sess)
                     .await?;
                 self.sess.set_row_count(row_count);
+                self.sess.set_found_rows(found_rows);
                 frame.ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
             }
             ProcStmt::CloseCursor(name) => {
@@ -1167,7 +1174,7 @@ pub(crate) fn no_new_row() -> Error {
 
 /// Whether the expression `expr` has to be run as a query: it has a
 /// subquery, or a function of the last statement's result.
-fn is_query(expr: &str) -> bool {
+pub(crate) fn is_query(expr: &str) -> bool {
     const FUNCTIONS: [&str; 3] = ["row_count", "last_insert_id", "found_rows"];
     let lower = expr.to_ascii_lowercase();
     if crate::storedfn::text_calls(expr) {

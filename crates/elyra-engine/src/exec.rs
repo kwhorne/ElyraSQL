@@ -377,7 +377,7 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
 }
 
 /// Inclusive range a value must fall in for a column of `bits` width.
-fn int_bounds(bits: u8, unsigned: bool) -> (i128, i128) {
+pub(crate) fn int_bounds(bits: u8, unsigned: bool) -> (i128, i128) {
     if unsigned {
         (0, (1i128 << bits) - 1)
     } else {
@@ -447,7 +447,7 @@ fn check_number_defaults(
 
 /// The column `name` of type `data_type`, with what its declaration says of
 /// its values.
-fn declared_column(name: &str, data_type: &DataType) -> Result<ColumnDef> {
+pub(crate) fn declared_column(name: &str, data_type: &DataType) -> Result<ColumnDef> {
     let mut column = ColumnDef::new(name, map_type(data_type)?, true);
     declaration_from_data_type(data_type)?.describe(&mut column, true);
     Ok(column)
@@ -2130,29 +2130,26 @@ fn show_filter_pattern(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> 
 pub fn show_variables(
     db: &Session,
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
+    global: bool,
 ) -> Result<QueryResult> {
     let pat = show_filter_pattern(filter);
-    let rows: Vec<Vec<Value>> = system_variables()
+    let mut variables = system_variables();
+    let listed: std::collections::HashSet<&str> = variables.iter().map(|(name, _)| *name).collect();
+    variables.extend(
+        crate::setvar::names()
+            .filter(|name| !listed.contains(name))
+            .map(|name| (name, String::new())),
+    );
+    variables.sort_by_key(|(name, _)| *name);
+    let rows: Vec<Vec<Value>> = variables
         .into_iter()
         .filter(|(name, _)| pat.as_deref().is_none_or(|p| show_like(name, p)))
         .map(|(name, val)| {
-            let value = match name {
-                "autocommit" => if db.autocommit() { "ON" } else { "OFF" }.into(),
-                "foreign_key_checks" => if db.foreign_key_checks() { "ON" } else { "OFF" }.into(),
-                "group_concat_max_len" => db.group_concat_max_len().to_string(),
-                "cte_max_recursion_depth" => db.cte_max_recursion_depth().to_string(),
-                "max_sp_recursion_depth" => db.max_sp_recursion_depth().to_string(),
-                "sql_mode" => db.sql_mode(),
-                "max_error_count" => db.diagnostics().max_error_count().to_string(),
-                "sql_notes" => if db.diagnostics().sql_notes() {
-                    "ON"
-                } else {
-                    "OFF"
-                }
-                .into(),
-                "transaction_isolation" | "tx_isolation" => db.transaction_isolation(),
-                _ => val,
+            let current = match global {
+                true => db.system_var(&format!("global.{name}")),
+                false => db.system_var(name),
             };
+            let value = crate::setvar::shown(name, &current).unwrap_or(val);
             vec![Value::Text(name.to_string()), Value::Text(value)]
         })
         .collect();
@@ -2182,9 +2179,9 @@ mod system_variable_tests {
     }
 }
 
-/// `SHOW [GLOBAL|SESSION] STATUS [LIKE ...]` — minimal counters.
+/// `SHOW [GLOBAL|SESSION] STATUS [LIKE ... | WHERE ...]` — minimal counters:
+/// the server, which has more, answers it itself.
 pub fn show_status(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> Result<QueryResult> {
-    let pat = show_filter_pattern(filter);
     let rows: Vec<Vec<Value>> = [
         ("Uptime", "0"),
         ("Threads_connected", "1"),
@@ -2192,13 +2189,35 @@ pub fn show_status(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> Resu
         ("Queries", "0"),
     ]
     .into_iter()
-    .filter(|(name, _)| pat.as_deref().is_none_or(|p| show_like(name, p)))
     .map(|(name, val)| vec![Value::Text(name.to_string()), Value::Text(val.to_string())])
     .collect();
-    Ok(QueryResult::Rows(RowStream::literal(
-        text_schema(&["Variable_name", "Value"]),
-        rows,
-    )))
+    let schema = text_schema(&["Variable_name", "Value"]);
+    let rows = filter_show_rows(&schema, rows, filter, 0, false)?;
+    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
+}
+
+/// The `(Variable_name, Value)` rows of a `SHOW STATUS` that `filter`, what is
+/// written after it, keeps; `None` when it is not one this reads.
+pub fn filter_status_rows(filter: &str, rows: Vec<(String, String)>) -> Option<Vec<Vec<String>>> {
+    let sql = format!("SHOW STATUS {filter}");
+    let sql = crate::sqllex::keep_like_escapes(&sql).unwrap_or(sql);
+    let parsed =
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &sql).ok()?;
+    let [sqlparser::ast::Statement::ShowStatus { filter, .. }] = parsed.as_slice() else {
+        return None;
+    };
+    let rows = rows
+        .into_iter()
+        .map(|(name, value)| vec![Value::Text(name), Value::Text(value)])
+        .collect();
+    let schema = text_schema(&["Variable_name", "Value"]);
+    let kept = filter_show_rows(&schema, rows, filter.as_ref(), 0, false).ok()?;
+    let text = |value: Value| value.to_wire_string().unwrap_or_default();
+    Some(
+        (kept.into_iter())
+            .map(|row| row.into_iter().map(text).collect())
+            .collect(),
+    )
 }
 
 /// `SHOW COLLATION [LIKE ...]` — the collations ElyraSQL supports.
@@ -2326,7 +2345,8 @@ fn object_charset_columns() -> [Value; 3] {
     ]
 }
 
-/// Every trigger, by table and then name: the order they fire in.
+/// Every trigger, by table, each table's in the order MySQL lists them in
+/// and they run in ([`catalog::in_order`]).
 pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef>> {
     let prefix = b"sys::trigger::".to_vec();
     let mut triggers = Vec::new();
@@ -2346,7 +2366,23 @@ pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef
             break;
         }
     }
+    let mut triggers = catalog::in_order(triggers);
+    triggers.sort_by_key(|t| t.table.to_ascii_lowercase());
     Ok(triggers)
+}
+
+/// Whom a trigger runs as, `user@host`.
+fn trigger_definer(t: &catalog::TriggerDef) -> &str {
+    t.definer.as_deref().unwrap_or(crate::sessfn::DEFINER)
+}
+
+/// When a trigger was created; NULL, as MySQL has it for one from before it
+/// recorded that, for one from before ElyraSQL did.
+fn trigger_created(t: &catalog::TriggerDef) -> Value {
+    // A TIMESTAMP(2), as MySQL shows it.
+    t.created.map_or(Value::Null, |at| {
+        Value::Text(elyra_core::datetime::format_datetime_digits(at, 2))
+    })
 }
 
 fn trigger_event(t: &catalog::TriggerDef) -> &'static str {
@@ -2367,8 +2403,7 @@ fn trigger_timing(t: &catalog::TriggerDef) -> &'static str {
 
 /// `SHOW TRIGGERS [FROM db] [LIKE 'table' | WHERE ...]`. `LIKE` matches the
 /// table a trigger is on, not its name, as in MySQL: mysqldump asks it for
-/// each table's triggers. `Created` is NULL, as MySQL reports it for a
-/// trigger from before it recorded one; ElyraSQL does not record it.
+/// each table's triggers.
 pub async fn show_triggers(
     db: &Session,
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
@@ -2396,9 +2431,9 @@ pub async fn show_triggers(
                 Value::Text(t.table.clone()),
                 Value::Text(t.body.clone()),
                 Value::Text(trigger_timing(&t).into()),
-                Value::Null,
+                trigger_created(&t),
                 Value::Text(t.sql_mode().into()),
-                Value::Text(crate::sessfn::DEFINER.into()),
+                Value::Text(trigger_definer(&t).into()),
             ];
             row.extend(object_charset_columns());
             row
@@ -2415,7 +2450,7 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         .ok_or(Error::TriggerMissing)?;
     let statement = format!(
         "CREATE DEFINER={} TRIGGER {} {} {} ON {} FOR EACH ROW {}",
-        quoted_account(crate::sessfn::DEFINER),
+        quoted_account(trigger_definer(&t)),
         quoted_name(&t.name),
         trigger_timing(&t),
         trigger_event(&t),
@@ -2432,13 +2467,14 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         "Created",
     ]);
     let sql_mode = t.sql_mode().to_string();
+    let created = trigger_created(&t);
     let mut row = vec![
         Value::Text(t.name),
         Value::Text(sql_mode),
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
-    row.push(Value::Null);
+    row.push(created);
     Ok(QueryResult::Rows(RowStream::literal(schema, vec![row])))
 }
 
@@ -2450,20 +2486,84 @@ pub(crate) struct ProcedureListing {
     /// Microseconds since the epoch; `None` for a procedure created before
     /// ElyraSQL recorded it.
     pub created: Option<i64>,
+    /// When it was last altered, or created.
+    pub modified: Option<i64>,
     /// The sql_mode its body runs under.
     pub sql_mode: String,
+    /// The account it is of; `None` for one from before ElyraSQL recorded
+    /// it, which is shown as `root@%`'s and runs with its caller's rights.
+    pub definer: Option<String>,
+    altered: catalog::Altered,
 }
 
 impl ProcedureListing {
-    /// The stored function `function`, whose definition has what it returns
+    /// The routine `source`: a function's definition has what it returns
     /// between its parameters and its characteristics.
-    fn of_function(function: &crate::storedfn::StoredFunction) -> ProcedureListing {
-        let source = &function.source;
+    fn of(source: &catalog::ProcSource) -> ProcedureListing {
         ProcedureListing {
             name: source.name.clone(),
             definition: source.definition.clone(),
             created: Some(source.created),
+            modified: Some(source.modified.unwrap_or(source.created)),
             sql_mode: source.sql_mode().to_string(),
+            definer: source.definer.clone(),
+            altered: source.altered.clone(),
+        }
+    }
+
+    fn definer(&self) -> &str {
+        self.definer.as_deref().unwrap_or(crate::sessfn::DEFINER)
+    }
+}
+
+/// What an account may see of routines, as in MySQL: of one it has no
+/// privilege on, nothing; of one it holds a privilege on, all but its body;
+/// the body too of its own, and with SELECT on everything. One from before
+/// definers were recorded, which anyone may call, everyone sees as before.
+enum RoutineViewer {
+    All,
+    Account { id: String, name: String },
+}
+
+impl RoutineViewer {
+    /// The account that runs `db`'s statements now. An account configured at
+    /// startup sees everything, as it reads everything.
+    async fn of(db: &Session) -> Result<RoutineViewer> {
+        // A program that runs as the server's administrator has no account.
+        let Some(id) = db.acting_account() else {
+            return Ok(RoutineViewer::All);
+        };
+        let stored = crate::users::is_stored_account(db, &id).await? || db.account_gone(&id);
+        let bits = elyra_core::users::priv_bits::SELECT;
+        if !stored
+            || crate::users::effective_global_privset(db, &id).await? & bits != 0
+            || crate::users::effective_global(db, &id).await? >= elyra_core::Privilege::Admin
+        {
+            return Ok(RoutineViewer::All);
+        }
+        let host = crate::users::stored_host(db, &id).await?;
+        let name = format!("{}@{host}", elyra_core::users::id_name(&id));
+        Ok(RoutineViewer::Account { id, name })
+    }
+
+    /// Whether it sees `routine`, and its body too.
+    async fn sees(
+        &self,
+        db: &Session,
+        kind: elyra_core::users::RoutineKind,
+        routine: &ProcedureListing,
+    ) -> Result<Option<bool>> {
+        let RoutineViewer::Account { id, name } = self else {
+            return Ok(Some(true));
+        };
+        match &routine.definer {
+            None => Ok(Some(true)),
+            Some(definer) if definer == name => Ok(Some(true)),
+            Some(_) => {
+                let held = crate::routinegrant::held(db, id, kind, &routine.name).await?;
+                let some = held & elyra_core::users::priv_bits::ROUTINE != 0;
+                Ok(some.then_some(false))
+            }
         }
     }
 }
@@ -2508,14 +2608,6 @@ fn type_columns(declared: Option<&Declared>) -> Vec<Value> {
     ]
 }
 
-/// Every stored function, by name.
-fn all_functions() -> Vec<ProcedureListing> {
-    crate::storedfn::all()
-        .iter()
-        .map(|function| ProcedureListing::of_function(function))
-        .collect()
-}
-
 /// What `information_schema.routines` and `SHOW PROCEDURE STATUS` say of a
 /// procedure, read from its definition.
 struct RoutineAttributes {
@@ -2531,25 +2623,53 @@ impl RoutineAttributes {
     fn of(procedure: &ProcedureListing) -> RoutineAttributes {
         let sql = &procedure.definition;
         let function = crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql));
-        let (about, body) = match (function, crate::proc::definition_parts(sql)) {
+        let (mut about, body) = match (function, crate::proc::definition_parts(sql)) {
             (Ok(f), _) => (f.about, Some(sql[f.body_start..f.body.end].to_string())),
             (_, Some((_, about, body))) => (about, Some(body.to_string())),
             _ => (crate::proc::Characteristics::default(), None),
         };
-        // The comment is a string literal, read as any other.
-        let comment = about
-            .comment
-            .and_then(|literal| parse_scalar_expr(&literal).ok())
-            .and_then(|expr| predicate::eval_row(&expr, &Schema::new(vec![]), &[]).ok())
-            .and_then(|value| value.to_wire_string())
-            .unwrap_or_default();
+        procedure.alter(&mut about);
         RoutineAttributes {
             body,
             data_access: about.data_access.unwrap_or("CONTAINS SQL"),
-            security: if about.invoker { "INVOKER" } else { "DEFINER" },
+            security: match about.invoker {
+                Some(true) => "INVOKER",
+                _ => "DEFINER",
+            },
             deterministic: about.deterministic,
-            comment,
+            comment: about
+                .comment
+                .as_deref()
+                .map_or_else(String::new, literal_text),
         }
+    }
+}
+
+/// The text of a characteristic's string literal, read as any other.
+pub(crate) fn literal_text(literal: &str) -> String {
+    parse_scalar_expr(literal)
+        .ok()
+        .and_then(|expr| predicate::eval_row(&expr, &Schema::new(vec![]), &[]).ok())
+        .and_then(|value| value.to_wire_string())
+        .unwrap_or_default()
+}
+
+impl ProcedureListing {
+    /// Make of `about`, what its `CREATE` said, what holds now.
+    fn alter(&self, about: &mut crate::proc::Characteristics) {
+        if let Some(comment) = &self.altered.comment {
+            about.comment = Some(comment.clone());
+        }
+        if let Some(access) = &self.altered.data_access {
+            about.data_access = ["NO SQL", "READS SQL DATA", "MODIFIES SQL DATA"]
+                .into_iter()
+                .find(|known| known == access);
+        }
+        about.invoker = match (&self.definer, self.altered.invoker) {
+            (None, _) => Some(true),
+            (Some(_), Some(invoker)) => Some(invoker),
+            (Some(_), None) => about.invoker,
+        };
     }
 }
 
@@ -2571,33 +2691,14 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
         for (k, v) in &batch {
             let key = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
             if let Some(source) = catalog::load_proc_source(db, &key).await? {
+                procedures.push(ProcedureListing::of(&source));
+            } else if let Some(source) = rebuilt_source(key, v) {
                 procedures.push(ProcedureListing {
-                    sql_mode: source.sql_mode().to_string(),
-                    name: source.name,
-                    definition: source.definition,
-                    created: Some(source.created),
+                    created: None,
+                    modified: None,
+                    ..ProcedureListing::of(&source)
                 });
-                continue;
             }
-            let Ok(def) = bincode::deserialize::<crate::proc::ProcDef>(v) else {
-                continue;
-            };
-            let params = def
-                .params
-                .iter()
-                .map(|(name, mode)| match mode {
-                    crate::proc::ParamMode::In => name.clone(),
-                    crate::proc::ParamMode::Out => format!("OUT {name}"),
-                    crate::proc::ParamMode::Inout => format!("INOUT {name}"),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            procedures.push(ProcedureListing {
-                name: key,
-                definition: format!("({params})\nBEGIN\n{}\nEND", def.body),
-                created: None,
-                sql_mode: crate::session::LEGACY_ROUTINE_SQL_MODE.to_string(),
-            });
         }
         after = batch.last().map(|(k, _)| k.clone());
         if batch.len() < 512 {
@@ -2605,6 +2706,56 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
         }
     }
     Ok(procedures)
+}
+
+/// The source of the procedure `name` from its stored [`crate::proc::ProcDef`]
+/// `def` (see [`all_procedures`]).
+fn rebuilt_source(name: String, def: &[u8]) -> Option<catalog::ProcSource> {
+    let def: crate::proc::ProcDef = bincode::deserialize(def).ok()?;
+    let params = def
+        .params
+        .iter()
+        .map(|(name, mode)| match mode {
+            crate::proc::ParamMode::In => name.clone(),
+            crate::proc::ParamMode::Out => format!("OUT {name}"),
+            crate::proc::ParamMode::Inout => format!("INOUT {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let definition = format!("({params})\nBEGIN\n{}\nEND", def.body);
+    Some(catalog::ProcSource::unrecorded(name, definition, 0))
+}
+
+/// The source to record of the procedure `name`, which has none.
+pub(crate) async fn procedure_source(
+    db: &Session,
+    name: &str,
+) -> Result<Option<catalog::ProcSource>> {
+    let def = db.get(catalog::proc_key(name)).await?;
+    Ok(def.and_then(|def| rebuilt_source(name.to_string(), &def)))
+}
+
+/// Every stored procedure, or every function, by name, that whoever asks may
+/// see, and whether its body too.
+async fn visible_routines(
+    db: &Session,
+    kind: elyra_core::users::RoutineKind,
+) -> Result<Vec<(ProcedureListing, bool)>> {
+    let viewer = RoutineViewer::of(db).await?;
+    let listed = match kind {
+        elyra_core::users::RoutineKind::Procedure => all_procedures(db).await?,
+        elyra_core::users::RoutineKind::Function => crate::storedfn::all()
+            .iter()
+            .map(|function| ProcedureListing::of(&function.source))
+            .collect(),
+    };
+    let mut visible = Vec::with_capacity(listed.len());
+    for routine in listed {
+        if let Some(body) = viewer.sees(db, kind, &routine).await? {
+            visible.push((routine, body));
+        }
+    }
+    Ok(visible)
 }
 
 /// `SHOW {FUNCTION|PROCEDURE} STATUS [LIKE ... | WHERE ...]`: one row per
@@ -2629,22 +2780,24 @@ pub async fn show_routine_status(
         "Database Collation",
     ]);
     let mut rows = Vec::new();
-    let listed = if procedures {
-        all_procedures(db).await?
+    let kind = if procedures {
+        elyra_core::users::RoutineKind::Procedure
     } else {
-        all_functions()
+        elyra_core::users::RoutineKind::Function
     };
     {
-        for p in listed {
+        for (p, _) in visible_routines(db, kind).await? {
             let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+            let modified = p.modified.map(Value::DateTime).unwrap_or(Value::Null);
             let about = RoutineAttributes::of(&p);
+            let definer = p.definer().to_string();
             let mut row = vec![
                 Value::Text(db.database()),
                 Value::Text(p.name),
-                Value::Text(if procedures { "PROCEDURE" } else { "FUNCTION" }.into()),
+                Value::Text(kind.name().into()),
                 Value::Text("SQL".into()),
-                Value::Text(crate::sessfn::DEFINER.into()),
-                created.clone(),
+                Value::Text(definer),
+                modified,
                 created,
                 Value::Text(about.security.into()),
                 Value::Text(about.comment),
@@ -2657,47 +2810,51 @@ pub async fn show_routine_status(
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
-/// `SHOW CREATE PROCEDURE name`.
-pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResult> {
-    let procedure = all_procedures(db)
+/// `SHOW CREATE PROCEDURE name` and `SHOW CREATE FUNCTION name`: NULL for the
+/// statement to one who may only execute it, as in MySQL.
+pub(crate) async fn show_create_routine(
+    db: &Session,
+    kind: elyra_core::users::RoutineKind,
+    name: &str,
+) -> Result<QueryResult> {
+    let (routine, body_too) = visible_routines(db, kind)
         .await?
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| Error::RoutineMissing("PROCEDURE", name.to_string()))?;
-    let definition = match crate::proc::definition_parts(&procedure.definition) {
-        Some((params, about, body)) => shown_definition(
-            params,
-            &about,
-            &RoutineAttributes::of(&procedure).comment,
-            body,
-        ),
-        None => procedure.definition.clone(),
+        .find(|(routine, _)| routine.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| Error::RoutineMissing(kind.name(), name.to_string()))?;
+    if !body_too {
+        return Ok(shown_routine(kind, routine, None));
+    }
+    let comment = RoutineAttributes::of(&routine).comment;
+    let sql = &routine.definition;
+    let definition = match kind {
+        elyra_core::users::RoutineKind::Procedure => {
+            crate::proc::definition_parts(sql).map(|(params, mut about, body)| {
+                routine.alter(&mut about);
+                shown_definition(params, &about, &comment, body)
+            })
+        }
+        elyra_core::users::RoutineKind::Function => {
+            let function = crate::storedfn::named(name);
+            match (
+                crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql)),
+                function.as_ref().and_then(|function| function.types()),
+            ) {
+                (Ok(mut parsed), Some((returns, _))) => {
+                    routine.alter(&mut parsed.about);
+                    Some(shown_definition(
+                        &format!("{} RETURNS {}", &sql[parsed.list], returns.text()),
+                        &parsed.about,
+                        &comment,
+                        &sql[parsed.body_start..parsed.body.end],
+                    ))
+                }
+                _ => None,
+            }
+        }
     };
-    Ok(shown_routine("Procedure", procedure, &definition))
-}
-
-/// `SHOW CREATE FUNCTION name`.
-pub(crate) fn show_create_function(name: &str) -> Result<QueryResult> {
-    let functions = crate::storedfn::all();
-    let function = functions
-        .iter()
-        .find(|f| f.source.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| Error::RoutineMissing("FUNCTION", name.to_string()))?;
-    let listing = ProcedureListing::of_function(function);
-    let sql = &listing.definition;
-    let definition = match (
-        crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql)),
-        function.types(),
-    ) {
-        (Ok(parsed), Some((returns, _))) => shown_definition(
-            &format!("{} RETURNS {}", &sql[parsed.list], returns.text()),
-            &parsed.about,
-            &RoutineAttributes::of(&listing).comment,
-            &sql[parsed.body_start..parsed.body.end],
-        ),
-        _ => listing.definition.clone(),
-    };
-    Ok(shown_routine("Function", listing, &definition))
+    let definition = definition.unwrap_or_else(|| sql.clone());
+    Ok(shown_routine(kind, routine, Some(&definition)))
 }
 
 /// A routine's definition as MySQL writes it: `declared`, its parameters as
@@ -2716,7 +2873,7 @@ fn shown_definition(
     if about.deterministic {
         text.push_str("\n    DETERMINISTIC");
     }
-    if about.invoker {
+    if about.invoker == Some(true) {
         text.push_str("\n    SQL SECURITY INVOKER");
     }
     if !comment.is_empty() {
@@ -2732,13 +2889,23 @@ fn shown_definition(
 }
 
 /// What `SHOW CREATE PROCEDURE` or `FUNCTION`, as `kind` says, answers.
-fn shown_routine(kind: &str, procedure: ProcedureListing, definition: &str) -> QueryResult {
-    let statement = format!(
-        "CREATE DEFINER={} {} {}{definition}",
-        quoted_account(crate::sessfn::DEFINER),
-        kind.to_ascii_uppercase(),
-        quoted_name(&procedure.name),
-    );
+fn shown_routine(
+    kind: elyra_core::users::RoutineKind,
+    procedure: ProcedureListing,
+    definition: Option<&str>,
+) -> QueryResult {
+    let statement = definition.map(|definition| {
+        format!(
+            "CREATE DEFINER={} {} {}{definition}",
+            quoted_account(procedure.definer()),
+            kind.name(),
+            quoted_name(&procedure.name),
+        )
+    });
+    let kind = match kind {
+        elyra_core::users::RoutineKind::Procedure => "Procedure",
+        elyra_core::users::RoutineKind::Function => "Function",
+    };
     let schema = text_schema(&[
         kind,
         "sql_mode",
@@ -2750,7 +2917,7 @@ fn shown_routine(kind: &str, procedure: ProcedureListing, definition: &str) -> Q
     let mut row = vec![
         Value::Text(procedure.name),
         Value::Text(procedure.sql_mode),
-        Value::Text(statement),
+        statement.map_or(Value::Null, Value::Text),
     ];
     row.extend(object_charset_columns());
     QueryResult::Rows(RowStream::literal(schema, vec![row]))
@@ -3292,6 +3459,50 @@ async fn table_view_columns(db: &Session, table: &str) -> Result<Vec<ViewColumn>
         .collect())
 }
 
+/// 1176 for an index hint that names an index its table does not have. What is
+/// not a stored table -- a CTE, or a table that is not there, which the
+/// statement itself reports -- has nothing to look in.
+pub(crate) async fn check_index_hints(
+    db: &Session,
+    hints: &[crate::stmtform::IndexHint],
+) -> Result<()> {
+    for hint in hints {
+        let Ok(table) = stored_table_ident(db, &hint.relation) else {
+            continue;
+        };
+        // A view has no index to name.
+        let indexes = match catalog::load(db, &table).await {
+            Ok(def) => {
+                let primary = (!def.pk_cols.is_empty()).then(|| "PRIMARY".to_string());
+                let names = def.indexes.iter().map(|index| index.name.clone());
+                primary.into_iter().chain(names).collect()
+            }
+            Err(_) if catalog::load_view(db, &table).await?.is_some() => Vec::new(),
+            Err(_) => continue,
+        };
+        let missing = hint
+            .indexes
+            .iter()
+            .find(|index| !indexes.iter().any(|have| have.eq_ignore_ascii_case(index)));
+        if let Some(index) = missing {
+            let shown = match (&hint.alias, hint.relation.0.last()) {
+                (Some(alias), _) => alias.value.as_str(),
+                (None, Some(name)) => name.value.as_str(),
+                (None, None) => table.as_str(),
+            };
+            return Err(Error::Raised(
+                1176,
+                format!("Key '{index}' doesn't exist in table '{shown}'"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn no_derived_alias() -> Error {
+    Error::Raised(1248, "Every derived table must have its own alias".into())
+}
+
 /// The working relation `tf` names, if it names one of this session's (a
 /// recursive CTE's rows; see `Session::local_relation`).
 fn local_relation(db: &Session, tf: &TableFactor) -> Option<crate::session::LocalRelation> {
@@ -3436,8 +3647,23 @@ fn character_octet_length(declaration: &catalog::ColumnDeclaration) -> Option<u6
 /// obtains their schema and rows from [`information_schema`].
 fn stored_table_factor(tf: &TableFactor) -> bool {
     matches!(tf, TableFactor::Table { .. })
+        && !carries_row_key(tf)
         && information_schema_view(tf).is_none()
         && !names_local_relation(tf)
+}
+
+/// Whether the rows of `tf` are to carry their storage keys: it is the target
+/// of a multi-table UPDATE or DELETE and has no primary key to find them by
+/// (see [`mark_keyless_targets`]). Only [`load_relation`] gives them. The mark
+/// is a flag of the parser's that MySQL has no syntax for.
+fn carries_row_key(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Table {
+            with_ordinality: true,
+            ..
+        }
+    )
 }
 
 fn ref_action_name(action: RefAction) -> &'static str {
@@ -3890,26 +4116,30 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "XA",
             "SAVEPOINTS",
         ]),
-        "triggers" => text_columns(&[
-            "TRIGGER_CATALOG",
-            "TRIGGER_SCHEMA",
-            "TRIGGER_NAME",
-            "EVENT_MANIPULATION",
-            "EVENT_OBJECT_CATALOG",
-            "EVENT_OBJECT_SCHEMA",
-            "EVENT_OBJECT_TABLE",
-            "ACTION_ORDER",
-            "ACTION_CONDITION",
-            "ACTION_STATEMENT",
-            "ACTION_ORIENTATION",
-            "ACTION_TIMING",
-            "CREATED",
-            "SQL_MODE",
-            "DEFINER",
-            "CHARACTER_SET_CLIENT",
-            "COLLATION_CONNECTION",
-            "DATABASE_COLLATION",
-        ]),
+        "triggers" => {
+            let mut schema = text_columns(&[
+                "TRIGGER_CATALOG",
+                "TRIGGER_SCHEMA",
+                "TRIGGER_NAME",
+                "EVENT_MANIPULATION",
+                "EVENT_OBJECT_CATALOG",
+                "EVENT_OBJECT_SCHEMA",
+                "EVENT_OBJECT_TABLE",
+                "ACTION_ORDER",
+                "ACTION_CONDITION",
+                "ACTION_STATEMENT",
+                "ACTION_ORIENTATION",
+                "ACTION_TIMING",
+                "CREATED",
+                "SQL_MODE",
+                "DEFINER",
+                "CHARACTER_SET_CLIENT",
+                "COLLATION_CONNECTION",
+                "DATABASE_COLLATION",
+            ]);
+            schema.columns[7] = int("ACTION_ORDER");
+            schema
+        }
         "routines" => text_columns(&[
             "SPECIFIC_NAME",
             "ROUTINE_CATALOG",
@@ -4396,24 +4626,7 @@ async fn information_schema(
                 let Some(spec) = catalog::load_partspec(db, &tname).await? else {
                     continue;
                 };
-                let mut partitions: Vec<(String, Value)> = Vec::new();
-                if spec.parts.is_empty() && spec.method == "HASH" {
-                    partitions.extend((0..spec.hash_count).map(|i| (format!("p{i}"), Value::Null)));
-                }
-                for p in &spec.parts {
-                    let desc = if let Some(v) = p.less_than {
-                        v.to_string()
-                    } else if !p.list_values.is_empty() {
-                        p.list_values
-                            .iter()
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    } else {
-                        "MAXVALUE".to_string()
-                    };
-                    partitions.push((p.name.clone(), Value::Text(desc)));
-                }
+                let (method, expression, partitions) = crate::partdef::described(&spec);
                 for (position, (name, description)) in partitions.into_iter().enumerate() {
                     let mut row = vec![
                         Value::Text("def".into()),
@@ -4423,9 +4636,9 @@ async fn information_schema(
                         Value::Null,
                         Value::Int(position as i64 + 1),
                         Value::Null,
-                        Value::Text(spec.method.clone()),
+                        Value::Text(method.clone()),
                         Value::Null,
-                        Value::Text(quoted_name(&spec.column)),
+                        Value::Text(expression.clone()),
                         Value::Null,
                         description,
                     ];
@@ -4592,26 +4805,26 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "triggers" => {
-            let rows = all_triggers(db)
-                .await?
-                .into_iter()
+            let triggers = all_triggers(db).await?;
+            let rows = triggers
+                .iter()
                 .map(|t| {
                     vec![
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(t.name.clone()),
-                        Value::Text(trigger_event(&t).into()),
+                        Value::Text(trigger_event(t).into()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(t.table.clone()),
-                        Value::Text("1".into()),
+                        Value::Int(catalog::action_order(&triggers, t) as i64),
                         Value::Null,
                         Value::Text(t.body.clone()),
                         Value::Text("ROW".into()),
-                        Value::Text(trigger_timing(&t).into()),
-                        Value::Null,
+                        Value::Text(trigger_timing(t).into()),
+                        trigger_created(t),
                         Value::Text(t.sql_mode().into()),
-                        Value::Text(crate::sessfn::DEFINER.into()),
+                        Value::Text(trigger_definer(t).into()),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -4621,33 +4834,37 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "routines" => {
-            let functions = crate::storedfn::all();
-            let listed = functions
-                .iter()
-                .map(|f| (ProcedureListing::of_function(f), Some(f.types())))
-                .chain(all_procedures(db).await?.into_iter().map(|p| (p, None)));
+            use elyra_core::users::RoutineKind;
+            let functions = visible_routines(db, RoutineKind::Function).await?;
+            let procedures = visible_routines(db, RoutineKind::Procedure).await?;
+            let listed = (functions.into_iter().map(|p| (RoutineKind::Function, p)))
+                .chain(procedures.into_iter().map(|p| (RoutineKind::Procedure, p)));
             let rows = listed
-                .map(|(p, function)| {
+                .map(|(kind, (p, body_too))| {
+                    let function = match kind {
+                        RoutineKind::Function => crate::storedfn::named(&p.name),
+                        RoutineKind::Procedure => None,
+                    };
                     let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+                    let modified = p.modified.map(Value::DateTime).unwrap_or(Value::Null);
                     let about = RoutineAttributes::of(&p);
+                    let definer = p.definer().to_string();
                     let mut row = vec![
                         Value::Text(p.name.clone()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(p.name),
-                        Value::Text(
-                            match function {
-                                Some(_) => "FUNCTION",
-                                None => "PROCEDURE",
-                            }
-                            .into(),
-                        ),
+                        Value::Text(kind.name().into()),
                     ];
-                    let returns = function.flatten().map(|(returns, _)| returns);
+                    let types = function.as_ref().and_then(|function| function.types());
+                    let returns = types.map(|(returns, _)| returns);
                     row.extend(type_columns(returns));
                     row.extend([
                         Value::Text("SQL".into()),
-                        about.body.map_or(Value::Null, Value::Text),
+                        about
+                            .body
+                            .filter(|_| body_too)
+                            .map_or(Value::Null, Value::Text),
                         Value::Null,
                         Value::Text("SQL".into()),
                         Value::Text("SQL".into()),
@@ -4655,11 +4872,11 @@ async fn information_schema(
                         Value::Text(about.data_access.into()),
                         Value::Null,
                         Value::Text(about.security.into()),
-                        created.clone(),
                         created,
+                        modified,
                         Value::Text(p.sql_mode),
                         Value::Text(about.comment),
-                        Value::Text(crate::sessfn::DEFINER.into()),
+                        Value::Text(definer),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -4689,7 +4906,11 @@ async fn information_schema(
                 row.push(text(kind));
                 rows.push(row);
             };
-            for f in crate::storedfn::all() {
+            use elyra_core::users::RoutineKind;
+            for (listed, _) in visible_routines(db, RoutineKind::Function).await? {
+                let Some(f) = crate::storedfn::named(&listed.name) else {
+                    continue;
+                };
                 let Some((returns, params)) = f.types() else {
                     continue;
                 };
@@ -4699,7 +4920,7 @@ async fn information_schema(
                     add(&f.source.name, "FUNCTION", i + 1, parameter, Some(declared));
                 }
             }
-            for p in all_procedures(db).await? {
+            for (p, _) in visible_routines(db, RoutineKind::Procedure).await? {
                 let params = crate::proc::Parameter::stored(&p.definition);
                 for (i, parameter) in params.into_iter().enumerate() {
                     let mode = match parameter.mode {
@@ -5198,10 +5419,18 @@ async fn create_table_as(
         }
         v
     };
-    if columns.len() != qschema.columns.len() {
-        // MySQL has the declared columns beside the query's.
+    // MySQL has the declared columns beside the query's, but for those of one
+    // name. A query's column was stored in the declared one at its place.
+    let same = columns.len() == qschema.columns.len()
+        && columns
+            .iter()
+            .zip(&qschema.columns)
+            .all(|(declared, selected)| {
+                predicate::identifier_eq(&declared.name, column_name(selected))
+            });
+    if !same {
         return Err(Error::Unsupported(
-            "CREATE TABLE (columns) SELECT with another number of columns than the query".into(),
+            "CREATE TABLE (columns) SELECT whose columns are not the query's, in its order".into(),
         ));
     }
 
@@ -7881,6 +8110,125 @@ pub(crate) async fn check_insert_columns(db: &Session, ins: &Insert) -> Result<(
     check_generated_targets(&target, &def)
 }
 
+/// What the word `DEFAULT` in a list of values stands for in the column at
+/// `at`: its default; NULL where the row is to be given its value, as in an
+/// `AUTO_INCREMENT` column or a generated one; and 1364 where there is none.
+fn written_default(db: &Session, def: &TableDef, at: usize) -> Result<Expr> {
+    let column = &def.schema.columns[at];
+    let null = Expr::Value(sqlparser::ast::Value::Null);
+    if def.has_col_meta() {
+        let meta = def.meta(at);
+        if let Some(default) = &meta.default {
+            let mut default = parse_scalar_expr(default)?;
+            crate::sessfn::rewrite_identity(
+                &mut default,
+                &db.identity(),
+                db.definer().as_deref(),
+                &db.current_role(),
+            );
+            return Ok(default);
+        }
+        if meta.auto_increment || meta.generated.is_some() {
+            return Ok(null);
+        }
+    }
+    if column.nullable {
+        return Ok(null);
+    }
+    Err(Error::NoDefault(column.name.clone()))
+}
+
+/// The row a value of an INSERT's list reads when it names a column, as
+/// MySQL has it: the `values` before it in their columns, and in the others
+/// their defaults, or what stands for none.
+fn row_so_far(
+    db: &Session,
+    def: &TableDef,
+    target: &[usize],
+    values: &[Value],
+    ignore: bool,
+) -> Result<Vec<Value>> {
+    let mut row = Vec::with_capacity(def.schema.columns.len());
+    for (at, column) in def.schema.columns.iter().enumerate() {
+        let assigned = target.iter().zip(values).find(|(slot, _)| **slot == at);
+        row.push(match assigned {
+            Some((_, value)) => coerce_assigned(db, value.clone(), column, ignore, 1)?,
+            None => match written_default(db, def, at) {
+                Ok(default) => coerce(eval_expr(&default)?, &column.ty, &column.name)?,
+                Err(_) => implicit_column_value(&column.ty).unwrap_or(Value::Null),
+            },
+        });
+    }
+    Ok(row)
+}
+
+/// The condition the rows written to `PARTITION (...)` are held to.
+async fn written_partitions(
+    db: &Session,
+    name: &str,
+    ins: &Insert,
+    named: &[Expr],
+) -> Result<Expr> {
+    let (columns, condition) = crate::partsel::written(db, name, named).await?;
+    if let Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(sets)) = &ins.on {
+        let moves = |a: &Assignment| {
+            matches!(&a.target, AssignmentTarget::ColumnName(name)
+                if name.0.last().is_some_and(|c| columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(&c.value))))
+        };
+        if sets.iter().any(moves) {
+            return Err(Error::Unsupported(
+                "INSERT INTO t PARTITION (...) that updates the partitioning column".into(),
+            ));
+        }
+    }
+    Ok(condition)
+}
+
+/// The rows of an INSERT's list of values, evaluated.
+async fn listed_rows(
+    db: &Session,
+    vindex: &VectorRegistry,
+    ins: &Insert,
+    def: &TableDef,
+    target: &[usize],
+    expr_rows: &[Vec<Expr>],
+) -> Result<Vec<Vec<Value>>> {
+    let mut out = Vec::with_capacity(expr_rows.len());
+    let mut defaults: Vec<Option<Expr>> = vec![None; target.len()];
+    for exprs in expr_rows {
+        let mut row = Vec::with_capacity(exprs.len());
+        for (at, expr) in exprs.iter().enumerate() {
+            if is_default_keyword(expr) && at < target.len() {
+                if defaults[at].is_none() {
+                    defaults[at] = Some(written_default(db, def, target[at])?);
+                }
+                row.push(defaults[at].as_ref().map_or(Ok(Value::Null), eval_expr)?);
+                continue;
+            }
+            let resolved;
+            let expr = if expr_has_subquery(expr) {
+                resolved = resolve_subqueries(db, vindex, expr.clone()).await?;
+                &resolved
+            } else {
+                expr
+            };
+            let value = match eval_expr(expr) {
+                // It names a column: of the row as far as it is made.
+                Err(error) if error.mysql_code() == 1054 => {
+                    let made = row_so_far(db, def, target, &row, ins.ignore)?;
+                    predicate::eval_row(expr, &def.schema, &made)
+                }
+                value => value,
+            };
+            row.push(value?);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
 pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Result<QueryResult> {
     // In strict mode, without IGNORE, MySQL makes some warnings errors.
     let _strict = diag::strict_write(db.strict_sql_mode() && !ins.ignore);
@@ -7899,22 +8247,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // here) or from `INSERT ... SELECT` (executed through the query engine).
     let mut from_select = false;
     let rows: Vec<Vec<Value>> = match source_rows(source)? {
-        Some(expr_rows) => {
-            let mut out = Vec::with_capacity(expr_rows.len());
-            for exprs in expr_rows {
-                let mut row = Vec::with_capacity(exprs.len());
-                for expr in exprs {
-                    if expr_has_subquery(expr) {
-                        let resolved = resolve_subqueries(db, vindex, expr.clone()).await?;
-                        row.push(eval_expr(&resolved)?);
-                    } else {
-                        row.push(eval_expr(expr)?);
-                    }
-                }
-                out.push(row);
-            }
-            out
-        }
+        Some(rows) => Box::pin(listed_rows(db, vindex, &ins, &def, &target, rows)).await?,
         None => {
             from_select = true;
             // Counted whether or not the query has rows.
@@ -7940,7 +8273,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     if ins.replace_into {
         events.push(catalog::TrigEvent::Delete);
     }
+    let partitions = match &ins.partitioned {
+        Some(named) => Some(Box::pin(written_partitions(db, &name, &ins, named)).await?),
+        None => None,
+    };
     let insert = InsertInto {
+        partitions: partitions.as_ref(),
         ins: &ins,
         name: &name,
         def: &def,
@@ -7986,6 +8324,8 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
 /// An INSERT or REPLACE, its rows evaluated.
 struct InsertInto<'a> {
     ins: &'a Insert,
+    /// What `PARTITION (...)` holds the rows to.
+    partitions: Option<&'a Expr>,
     name: &'a str,
     def: &'a TableDef,
     target: &'a [usize],
@@ -8036,6 +8376,7 @@ async fn insert_rows(
 ) -> Result<Inserted> {
     let InsertInto {
         ins,
+        partitions,
         name,
         def,
         target,
@@ -8157,7 +8498,7 @@ async fn insert_rows(
                 crate::sessfn::rewrite_identity(
                     &mut e,
                     &db.identity(),
-                    db.definer(),
+                    db.definer().as_deref(),
                     &db.current_role(),
                 );
                 default_exprs[i] = Some(e);
@@ -8371,6 +8712,20 @@ async fn insert_rows(
                 continue;
             }
             other => other?,
+        }
+
+        if let Some(condition) = partitions {
+            if !predicate::truthy(&predicate::eval_row(condition, &def.schema, &row)?) {
+                let error = Error::Raised(
+                    1748,
+                    "Found a row not matching the given partition set".into(),
+                );
+                if ignore {
+                    ignored(&error);
+                    continue;
+                }
+                return Err(error);
+            }
         }
 
         let key = if has_pk {
@@ -9573,9 +9928,10 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
     crate::sessfn::rewrite_identity(
         &mut e,
         &sess.identity(),
-        sess.definer(),
+        sess.definer().as_deref(),
         &sess.current_role(),
     );
+    crate::sessfn::rewrite_scalar(&mut e, sess);
     predicate::eval_row(&e, &Schema::new(vec![]), &[])
 }
 
@@ -11018,7 +11374,7 @@ async fn aggregation_strategy(
         || select
             .from
             .first()
-            .is_some_and(|f| matches!(f.relation, sqlparser::ast::TableFactor::Derived { .. }));
+            .is_some_and(|f| computed_factor(&f.relation));
     if is_join {
         return Ok(Some("Aggregate: materialised over join".into()));
     }
@@ -11207,6 +11563,39 @@ fn factor_names(factor: &TableFactor) -> Vec<String> {
     }
 }
 
+/// `query`, whose body is `inner` in parentheses. The ORDER BY and LIMIT
+/// written after them apply to what `inner`'s own leave; they were dropped.
+async fn select_in_parentheses(
+    db: &Session,
+    vindex: &VectorRegistry,
+    query: &SqlQuery,
+    inner: &SqlQuery,
+) -> Result<QueryResult> {
+    let bare = query.order_by.is_none() && query.limit.is_none() && query.offset.is_none();
+    let locks = !query.locks.is_empty() && inner.locks.is_empty();
+    if bare && !locks {
+        return Box::pin(select(db, vindex, inner)).await;
+    }
+    let mut merged = Box::new(inner.clone());
+    if locks {
+        merged.locks = query.locks.clone();
+    }
+    if bare {
+        return Box::pin(select(db, vindex, &merged)).await;
+    }
+    if merged.limit.is_none() && merged.offset.is_none() {
+        if query.order_by.is_some() {
+            merged.order_by = query.order_by.clone();
+        }
+        merged.limit = query.limit.clone();
+        merged.offset = query.offset.clone();
+        return Box::pin(select(db, vindex, &merged)).await;
+    }
+    let (schema, mut rows) = Box::pin(run_subquery_capped(db, vindex, &merged, usize::MAX)).await?;
+    finish_rows(query, &schema, &mut rows)?;
+    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
+}
+
 async fn select_inner(
     db: &Session,
     vindex: &VectorRegistry,
@@ -11261,9 +11650,9 @@ async fn select_inner(
     if matches!(query.body.as_ref(), SetExpr::SetOperation { .. }) {
         return Box::pin(execute_set_query(db, vindex, query)).await;
     }
-    // A parenthesised subquery as the whole body.
+    // A parenthesised query as the whole body.
     if let SetExpr::Query(inner) = query.body.as_ref() {
-        return Box::pin(select(db, vindex, inner)).await;
+        return Box::pin(select_in_parentheses(db, vindex, query, inner)).await;
     }
 
     // SELECT DISTINCT: applied after projection and before OFFSET/LIMIT. Run the
@@ -11457,7 +11846,7 @@ async fn select_inner(
         || select
             .from
             .iter()
-            .any(|t| !t.joins.is_empty() || matches!(t.relation, TableFactor::Derived { .. }));
+            .any(|t| !t.joins.is_empty() || computed_factor(&t.relation));
     if is_join {
         // A subquery that references one of the join's tables is correlated;
         // evaluate it per joined row.
@@ -13972,9 +14361,9 @@ fn join_qualifier_bindings(db: &Session, from: &[TableWithJoins]) -> Vec<(Vec<St
             return;
         };
         let explicit_alias = match relation {
-            TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } => {
-                alias.is_some()
-            }
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::JsonTable { alias, .. } => alias.is_some(),
             _ => false,
         };
         bindings.push((object_name_parts(&qualifier), explicit_alias));
@@ -14054,10 +14443,12 @@ fn relation_qualifier(factor: &TableFactor, selected_database: &str) -> Option<R
         }
         // MySQL accepts a two-part prefix for a derived/CTE column reference.
         // Qualified wildcards are validated separately and remain alias-only.
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| RelationQualifier {
-            canonical: vec![Ident::new(selected_database), alias.name.clone()],
-            policy: RelationQualifierPolicy::QueryScoped,
-        }),
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => {
+            alias.as_ref().map(|alias| RelationQualifier {
+                canonical: vec![Ident::new(selected_database), alias.name.clone()],
+                policy: RelationQualifierPolicy::QueryScoped,
+            })
+        }
         _ => None,
     }
 }
@@ -14283,7 +14674,7 @@ fn factor_qualifier_object(db: &Session, relation: &TableFactor) -> Option<Objec
                 .or_else(|| name.0.last().cloned())?;
             Some(canonical_relation_qualifier(db, Some(name), &relation_name))
         }
-        TableFactor::Derived { alias, .. } => alias
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => alias
             .as_ref()
             .map(|alias| canonical_relation_qualifier(db, None, &alias.name)),
         _ => None,
@@ -14296,6 +14687,9 @@ pub(crate) fn wildcard_matches_relation(
     relation: &TableFactor,
 ) -> bool {
     if let TableFactor::Derived {
+        alias: Some(alias), ..
+    }
+    | TableFactor::JsonTable {
         alias: Some(alias), ..
     } = relation
     {
@@ -14653,6 +15047,13 @@ fn bind_qualified_wildcards(db: &Session, query: &SqlQuery) -> Result<Option<Sql
         *object = qualifier;
     }
     Ok(Some(bound))
+}
+
+/// The columns of a set operation, `VALUES ROW(...), ...` among them, without
+/// running it.
+pub(crate) async fn describe_set_query(db: &Session, query: &SqlQuery) -> Result<Schema> {
+    let normalized = qualifiers_normalized(query, &db.database())?;
+    Box::pin(static_query_schema(db, &normalized, None)).await
 }
 
 pub(crate) async fn describe_relation_schema(
@@ -15122,9 +15523,7 @@ async fn load_relation(
         ..
     } = tf
     {
-        let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| {
-            Error::Query("a derived table (FROM (SELECT ...)) needs an alias".into())
-        })?;
+        let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
         let (mut schema, rows) = run_subquery_schema(db, vindex, subquery).await?;
         if !merged_by_mysql(subquery) {
             stored_interval_texts(&mut schema);
@@ -15135,9 +15534,24 @@ async fn load_relation(
     }
 
     if matches!(tf, TableFactor::Derived { .. }) {
-        return Err(Error::Query(
-            "a derived table (FROM (SELECT ...)) needs an alias".into(),
-        ));
+        return Err(no_derived_alias());
+    }
+
+    // One whose document reads the tables before it is `lateral_join`'s.
+    if let TableFactor::JsonTable { .. } = tf {
+        let (doc, table) = json_table(tf)?;
+        let doc = json_table_doc(doc, &Schema::default(), &[])?;
+        let mut budget = JoinBudget::new();
+        let mut check = db.cancel_check();
+        let mut rows = Vec::new();
+        table.rows(&doc, &mut |row| {
+            check.tick()?;
+            budget.sample(&row);
+            rows.push(row);
+            budget.account(rows.len())
+        })?;
+        let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
+        return Ok((qualify_columns(&table.schema, &qualifier), rows));
     }
 
     // A join in parentheses that `nestjoin::flatten` could not take apart --
@@ -15167,6 +15581,18 @@ async fn load_relation(
         .iter()
         .find(|c| refs_in_schema(c, &rel_schema) && is_accelerable(&def, c).unwrap_or(false));
 
+    if carries_row_key(tf) {
+        let mut cols = cols;
+        let key = row_key_column(&cols);
+        cols.push(key);
+        let rows = collect_matches(db, &def, accel, None).await?;
+        let rows = rows.into_iter().map(|(key, mut row)| {
+            row.push(Value::Bytes(key));
+            row
+        });
+        return Ok((cols, rows.collect()));
+    }
+
     let rows = match accel {
         Some(c) => collect_matches(db, &def, Some(c), None)
             .await?
@@ -15180,6 +15606,132 @@ async fn load_relation(
 
 fn qualify_columns(schema: &Schema, qualifier: &ObjectName) -> Vec<ColumnDef> {
     qualify_relation_schema(schema.clone(), qualifier).columns
+}
+
+/// Whether the rows of `tf` are computed: no stored table's.
+fn computed_factor(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Derived { .. } | TableFactor::JsonTable { .. }
+    )
+}
+
+/// The document of the `JSON_TABLE` `tf`, and what it makes of one.
+fn json_table(tf: &TableFactor) -> Result<(&Expr, crate::jsontable::Table)> {
+    let TableFactor::JsonTable {
+        json_expr,
+        json_path,
+        columns,
+        alias,
+    } = tf
+    else {
+        return Err(Error::Unsupported("not a JSON_TABLE".into()));
+    };
+    let alias = alias
+        .as_ref()
+        .ok_or_else(|| Error::Raised(3667, "Every table function must have an alias".into()))?;
+    if !alias.columns.is_empty() {
+        return Err(Error::Parse(
+            "the alias of a JSON_TABLE takes no list of columns".into(),
+        ));
+    }
+    if expr_has_subquery(json_expr) {
+        return Err(Error::Raised(
+            1210,
+            "Incorrect arguments to JSON_TABLE".into(),
+        ));
+    }
+    let table = crate::jsontable::Table::new(json_path, columns, &alias.name.value)?;
+    Ok((json_expr, table))
+}
+
+/// The document for one row of the tables before the `JSON_TABLE`.
+fn json_table_doc(doc: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
+    predicate::eval_row(doc, schema, row)
+}
+
+/// Whether `tf` is a `JSON_TABLE` whose document reads other tables' columns.
+fn is_lateral(tf: &TableFactor) -> bool {
+    let TableFactor::JsonTable { json_expr, .. } = tf else {
+        return false;
+    };
+    let reads = std::cell::Cell::new(false);
+    let _ = map_expr(json_expr, &|e| {
+        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            reads.set(true);
+        }
+        None
+    });
+    reads.get()
+}
+
+/// `rows` joined with the `JSON_TABLE` `tf`, whose document is read from each
+/// of them.
+fn lateral_join(
+    db: &Session,
+    schema: &Schema,
+    rows: Vec<Vec<Value>>,
+    tf: &TableFactor,
+    operator: &JoinOperator,
+) -> Result<(Schema, Vec<Vec<Value>>)> {
+    let (kind, on) = join_kind(operator)?;
+    let (doc, table) = json_table(tf)?;
+    let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
+    let partner = Schema::new(qualify_columns(&table.schema, &qualifier));
+    let joined = combined_join_schema(schema, &partner);
+    if let Some(on) = &on {
+        validate_join_on_refs(on, &joined)?;
+    }
+    if rows.is_empty() {
+        // What does not resolve is refused all the same.
+        validate_join_on_refs(doc, schema)?;
+    }
+    let using = resolve_using_keys(operator, schema, &partner)?;
+    let on = match &using {
+        Some(keys) => using_key_pairs(keys, schema, &partner)
+            .into_iter()
+            .map(|(left, right)| Expr::BinaryOp {
+                left: Box::new(left),
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right: Box::new(right),
+            })
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: sqlparser::ast::BinaryOperator::And,
+                right: Box::new(right),
+            }),
+        None => on,
+    };
+    let mut budget = JoinBudget::new();
+    let mut check = db.cancel_check();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for left in rows {
+        let doc = json_table_doc(doc, schema, &left)?;
+        let before = out.len();
+        table.rows(&doc, &mut |right| {
+            check.tick()?;
+            let mut row = Vec::with_capacity(left.len() + right.len());
+            row.extend_from_slice(&left);
+            row.extend(right);
+            if let Some(on) = &on {
+                if !predicate::matches(on, &joined, &row)? {
+                    return Ok(());
+                }
+            }
+            budget.sample(&row);
+            out.push(row);
+            budget.account(out.len())
+        })?;
+        if kind == JoinKind::Left && out.len() == before {
+            let mut row = left;
+            row.resize(joined.columns.len(), Value::Null);
+            out.push(row);
+        }
+    }
+    Ok(match using {
+        Some(keys) => coalesce_using_join(schema, &partner, joined, out, kind, &keys),
+        None => (joined, out),
+    })
 }
 
 /// Driving-side row count at or below which we prefer an index nested-loop
@@ -16040,29 +16592,36 @@ async fn build_from(
     };
 
     for (ti, twj) in ordered {
-        let base_conjuncts = if pushdown_safe[ti][0] { conjuncts } else { &[] };
-        let (bc, mut br) = load_relation(db, vindex, &twj.relation, base_conjuncts).await?;
-        br = apply_pushdown(br, &bc, base_conjuncts)?;
-        let base_schema = Schema::new(bc);
-        if first {
-            cur_schema = base_schema;
-            cur_rows = br;
-            first = false;
+        if !first && is_lateral(&twj.relation) {
+            let rows = std::mem::take(&mut cur_rows);
+            let join = &JoinOperator::CrossJoin;
+            (cur_schema, cur_rows) =
+                cpu_bound(|| lateral_join(db, &cur_schema, rows, &twj.relation, join))?;
         } else {
-            let cancel = db.cancel_token();
-            let (c, r) = cpu_bound(|| {
-                combine(
-                    &cur_schema,
-                    &cur_rows,
-                    &base_schema,
-                    &br,
-                    JoinKind::Inner,
-                    None,
-                    &cancel,
-                )
-            })?;
-            cur_schema = c;
-            cur_rows = r;
+            let base_conjuncts = if pushdown_safe[ti][0] { conjuncts } else { &[] };
+            let (bc, mut br) = load_relation(db, vindex, &twj.relation, base_conjuncts).await?;
+            br = apply_pushdown(br, &bc, base_conjuncts)?;
+            let base_schema = Schema::new(bc);
+            if first {
+                cur_schema = base_schema;
+                cur_rows = br;
+                first = false;
+            } else {
+                let cancel = db.cancel_token();
+                let (c, r) = cpu_bound(|| {
+                    combine(
+                        &cur_schema,
+                        &cur_rows,
+                        &base_schema,
+                        &br,
+                        JoinKind::Inner,
+                        None,
+                        &cancel,
+                    )
+                })?;
+                cur_schema = c;
+                cur_rows = r;
+            }
         }
         for (ji, join) in twj.joins.iter().enumerate() {
             // Index nested-loop join: when the driving side is small and the
@@ -16072,6 +16631,20 @@ async fn build_from(
             let (kind, on) = join_kind(&join.join_operator)?;
             let left_outer = kind == JoinKind::Left;
 
+            // A JSON_TABLE that reads the row joined so far. The right side of a
+            // RIGHT or FULL join does not see it.
+            if is_lateral(&join.relation) && matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                if on.as_ref().is_some_and(expr_has_subquery) {
+                    return Err(Error::Unsupported(
+                        "a subquery in the ON of a JSON_TABLE that reads another table".into(),
+                    ));
+                }
+                let rows = std::mem::take(&mut cur_rows);
+                (cur_schema, cur_rows) = cpu_bound(|| {
+                    lateral_join(db, &cur_schema, rows, &join.relation, &join.join_operator)
+                })?;
+                continue;
+            }
             // An ON whose subquery reads the joined row (an uncorrelated one was
             // resolved to literals before planning) is evaluated per joined row.
             if let Some(on) = on.as_ref().filter(|on| expr_has_subquery(on)) {
@@ -16290,146 +16863,6 @@ fn simple_pred(e: &Expr) -> Option<(String, catalog::SelOp, String)> {
         return Some((c, flipped, v));
     }
     None
-}
-
-/// Parse a `PARTITION BY ...` clause (the text after `PARTITION BY`).
-pub fn parse_partition_clause(clause: &str) -> Result<catalog::PartitionSpec> {
-    let c = clause.trim();
-    let lower = c.to_ascii_lowercase();
-    let method = c
-        .split(|ch: char| ch.is_whitespace() || ch == '(')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if !matches!(method.as_str(), "RANGE" | "LIST" | "HASH") {
-        return Err(Error::Unsupported(format!(
-            "unsupported partition method: {method}"
-        )));
-    }
-    // Column inside the first (...).
-    let open = c
-        .find('(')
-        .ok_or_else(|| Error::Parse("PARTITION BY requires a column".into()))?;
-    let close = c[open..]
-        .find(')')
-        .ok_or_else(|| Error::Parse("PARTITION BY requires a column".into()))?
-        + open;
-    let column = c[open + 1..close]
-        .trim()
-        .trim_matches(['`', '"'])
-        .to_string();
-
-    let mut parts = Vec::new();
-    let mut hash_count = 0u32;
-    if method == "HASH" {
-        if let Some(p) = lower.find("partitions") {
-            hash_count = c[p + "partitions".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        }
-    } else {
-        // Parse the `(PARTITION name VALUES ...)` list after the column group,
-        // in any case, and with whatever follows each bound: SHOW CREATE TABLE
-        // in MySQL, and so every dump, writes `... LESS THAN (10) ENGINE =
-        // InnoDB`. That suffix used to hide the bound, which made the
-        // partition MAXVALUE.
-        let rest = &c[close + 1..];
-        let starts: Vec<usize> = rest
-            .to_ascii_lowercase()
-            .match_indices("partition")
-            .map(|(i, _)| i)
-            .filter(|&i| crate::sqllex::keyword_at(rest, i, "partition"))
-            .collect();
-        for (n, &start) in starts.iter().enumerate() {
-            let end = starts.get(n + 1).copied().unwrap_or(rest.len());
-            let seg = rest[start + "partition".len()..end].trim();
-            let name = seg
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches('`')
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let seg_low = seg.to_ascii_lowercase();
-            // The contents of the parenthesised group `after` opens with.
-            let group = |after: &str| -> Option<String> {
-                let after = after.trim_start();
-                let end = crate::sqllex::matching_paren_end(after, 0)?;
-                Some(after[1..end - 1].trim().to_string())
-            };
-            let mut less_than = None;
-            let mut list_values = Vec::new();
-            if let Some(lt) = seg_low.find("less than") {
-                if let Some(inner) = group(&seg[lt + "less than".len()..]) {
-                    if !inner.eq_ignore_ascii_case("maxvalue") {
-                        less_than = inner.parse::<i64>().ok();
-                    }
-                }
-            } else if let Some(iv) = seg_low.find(" in ") {
-                if let Some(inner) = group(&seg[iv + " in ".len()..]) {
-                    list_values = inner
-                        .split(',')
-                        .filter_map(|v| v.trim().parse::<i64>().ok())
-                        .collect();
-                }
-            }
-            parts.push(catalog::PartitionDef {
-                name,
-                less_than,
-                list_values,
-            });
-        }
-    }
-    Ok(catalog::PartitionSpec {
-        method,
-        column,
-        parts,
-        hash_count,
-    })
-}
-
-/// The `WHERE` predicate selecting a partition's rows (for DROP/TRUNCATE
-/// PARTITION). Returns `None` for HASH (not contiguous).
-pub fn partition_where(spec: &catalog::PartitionSpec, name: &str) -> Option<String> {
-    let col = &spec.column;
-    let idx = spec
-        .parts
-        .iter()
-        .position(|p| p.name.eq_ignore_ascii_case(name))?;
-    let p = &spec.parts[idx];
-    match spec.method.as_str() {
-        "RANGE" => {
-            let lower = if idx > 0 {
-                spec.parts[idx - 1].less_than
-            } else {
-                None
-            };
-            let mut conds = Vec::new();
-            if let Some(lo) = lower {
-                conds.push(format!("`{col}` >= {lo}"));
-            }
-            if let Some(hi) = p.less_than {
-                conds.push(format!("`{col}` < {hi}"));
-            }
-            Some(if conds.is_empty() {
-                "1=1".to_string()
-            } else {
-                conds.join(" AND ")
-            })
-        }
-        "LIST" => {
-            if p.list_values.is_empty() {
-                return None;
-            }
-            let vals: Vec<String> = p.list_values.iter().map(|v| v.to_string()).collect();
-            Some(format!("`{col}` IN ({})", vals.join(", ")))
-        }
-        _ => None,
-    }
 }
 
 /// Encode `(matdep_key, value)` capturing each base table's current write count,
@@ -16763,6 +17196,9 @@ async fn stored_base_table_name(db: &Session, factor: &TableFactor) -> Result<Op
     let TableFactor::Table { name, .. } = factor else {
         return Ok(None);
     };
+    if carries_row_key(factor) {
+        return Ok(None);
+    }
     let table = match stored_table_ident(db, name) {
         Ok(table) => table,
         Err(Error::Catalog(..) | Error::UnknownDatabase(_)) => return Ok(None),
@@ -20145,9 +20581,15 @@ pub async fn update(
         }
     }
     if !table.joins.is_empty() {
-        if !order_by.is_empty() || limit.is_some() {
-            return Err(Error::Unsupported(
-                "ORDER BY / LIMIT is supported only for single-table UPDATE".into(),
+        let clause = match (order_by.is_empty(), limit) {
+            (false, _) => Some("ORDER BY"),
+            (true, Some(_)) => Some("LIMIT"),
+            (true, None) => None,
+        };
+        if let Some(clause) = clause {
+            return Err(Error::Raised(
+                1221,
+                format!("Incorrect usage of UPDATE and {clause}"),
             ));
         }
         return multi_update(db, vindex, table, assignments, selection, ignore).await;
@@ -20236,21 +20678,23 @@ pub async fn update(
         check.tick()?;
         let mut new_row = old_row.clone();
         for (idx, value) in &values {
-            // Assignment RHS may reference existing column values.
+            // Left to right, as in MySQL: a value reads the columns the
+            // assignments before it have set. It read the row as it was, so
+            // `SET a = a + 1, b = a` gave `b` the old `a`.
             let expr = match value {
                 RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
                 RowExpr::PerRow(expr) => {
-                    let bound = bind_outer(db, expr, &qualifier, &def.schema, &old_row);
+                    let bound = bind_outer(db, expr, &qualifier, &def.schema, &new_row);
                     std::borrow::Cow::Owned(
-                        resolve_subqueries_with_outer(db, vindex, bound, &def.schema, &old_row)
+                        resolve_subqueries_with_outer(db, vindex, bound, &def.schema, &new_row)
                             .await?,
                     )
                 }
             };
-            let v = predicate::eval_row(&expr, &def.schema, &old_row)?;
+            let v = predicate::eval_row(&expr, &def.schema, &new_row)?;
             let col = &def.schema.columns[*idx];
             new_row[*idx] =
-                coerce_assigned_over(db, v, &old_row[*idx], col, ignore, row_index + 1)?;
+                coerce_assigned_over(db, v, &new_row[*idx], col, ignore, row_index + 1)?;
         }
         changes.push(RowUpdate {
             old_key,
@@ -21753,6 +22197,191 @@ struct TargetInfo {
     name: String,
     def: TableDef,
     col_idx: Vec<usize>,
+    /// Where the joined row has the row's storage key, for a table without a
+    /// primary key to make it from.
+    key_idx: Option<usize>,
+    /// Its place in the FROM: the targets are written in that order.
+    place: usize,
+}
+
+impl TargetInfo {
+    /// The storage key of the target's row in `joined`; `None` when an outer
+    /// join found no row of it.
+    fn row_key(&self, joined: &[Value]) -> Result<Option<Vec<u8>>> {
+        if let Some(at) = self.key_idx {
+            return Ok(match &joined[at] {
+                Value::Bytes(key) => Some(key.clone()),
+                _ => None,
+            });
+        }
+        if !self.def.has_pk() {
+            return Err(Error::Query(format!(
+                "the rows of {} came without their keys",
+                self.name
+            )));
+        }
+        let key: Vec<Value> = self
+            .def
+            .pk_cols
+            .iter()
+            .map(|&i| joined[self.col_idx[i]].clone())
+            .collect();
+        if key.iter().any(Value::is_null) {
+            return Ok(None);
+        }
+        Ok(Some(data_key(
+            &self.def.storage_name(),
+            &keyenc::encode_key_coll(&key, &self.def.pk_collations())?,
+        )))
+    }
+}
+
+const ROW_KEY: &str = "__elyra_row_key";
+
+/// The column that holds the storage keys of the rows whose columns are
+/// `cols`. Its name has the table's, or a NATURAL JOIN would join two tables
+/// on their keys.
+fn row_key_column(cols: &[ColumnDef]) -> ColumnDef {
+    let qualifier = cols.first().map_or(Vec::new(), |c| c.qualifier.clone());
+    let table = qualifier.join(".");
+    ColumnDef {
+        name: format!("{table}.{ROW_KEY} {table}"),
+        ty: ColumnType::Bytes,
+        nullable: true,
+        collation: elyra_core::Collation::Bin,
+        qualifier,
+        result_metadata: Default::default(),
+    }
+}
+
+/// The FROM of a multi-table UPDATE or DELETE as it is run: its views
+/// expanded, and the tables without a primary key that it may write marked to
+/// give the storage keys of their rows (see [`carries_row_key`]). `writes`
+/// tells of a table and the name it goes by whether it may be one: the others
+/// are still found by their indexes.
+async fn mutation_from(
+    db: &Session,
+    vindex: &VectorRegistry,
+    from: &[TableWithJoins],
+    writes: &(dyn Fn(&TableDef, &str) -> bool + Sync),
+) -> Result<Vec<TableWithJoins>> {
+    fn factors<'a>(from: &'a mut [TableWithJoins], out: &mut Vec<&'a mut TableFactor>) {
+        for table in from {
+            let joined = table.joins.iter_mut().map(|join| &mut join.relation);
+            for relation in std::iter::once(&mut table.relation).chain(joined) {
+                match relation {
+                    TableFactor::NestedJoin {
+                        table_with_joins,
+                        alias: None,
+                    } => factors(std::slice::from_mut(&mut **table_with_joins), out),
+                    other => out.push(other),
+                }
+            }
+        }
+    }
+    let mut from = match resolve_join_on_subqueries(db, vindex, from).await? {
+        Some(resolved) => resolved,
+        None => from.to_vec(),
+    };
+    let mut relations = Vec::new();
+    factors(&mut from, &mut relations);
+    for relation in relations {
+        Box::pin(expand_view_factor(db, relation)).await?;
+        if !stored_table_factor(relation) {
+            continue;
+        }
+        if let TableFactor::Table {
+            name,
+            alias,
+            with_ordinality,
+            ..
+        } = relation
+        {
+            let def = catalog::load(db, &stored_table_ident(db, name)?).await?;
+            let called = match alias {
+                Some(alias) => Some(&alias.name),
+                None => name.0.last(),
+            };
+            *with_ordinality =
+                !def.has_pk() && called.is_some_and(|name| writes(&def, &name.value));
+        }
+    }
+    Ok(from)
+}
+
+/// 1288 where `named`, what an UPDATE or DELETE is to write, is a derived
+/// table or a view.
+fn refuse_derived_target(
+    targets: &std::collections::HashMap<Vec<String>, TargetInfo>,
+    schema: &Schema,
+    named: &[String],
+    operation: &str,
+) -> Result<()> {
+    let derived = schema.columns.iter().find(|c| {
+        !c.qualifier.is_empty()
+            && !targets.contains_key(&c.qualifier)
+            && qualifier_component_suffix(&c.qualifier, named)
+    });
+    match derived {
+        Some(_) => Err(not_updatable(named, operation)),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn not_updatable(named: &[String], operation: &str) -> Error {
+    let table = named.last().map_or("", String::as_str);
+    Error::Raised(
+        1288,
+        format!("The target table {table} of the {operation} is not updatable"),
+    )
+}
+
+/// The table and the column that `name`, assigned in a multi-table UPDATE,
+/// is of.
+fn assigned_column(
+    targets: &std::collections::HashMap<Vec<String>, TargetInfo>,
+    schema: &Schema,
+    name: &ObjectName,
+) -> Result<(Vec<String>, usize)> {
+    let unknown = || Error::UnknownColumn(object_name_text(name));
+    let (column, table) = name.0.split_last().ok_or_else(unknown)?;
+    let position = |info: &TargetInfo| {
+        info.def
+            .schema
+            .columns
+            .iter()
+            .position(|c| predicate::identifier_eq(&c.name, &column.value))
+    };
+    if !table.is_empty() {
+        let named: Vec<String> = table.iter().map(|part| part.value.clone()).collect();
+        refuse_derived_target(targets, schema, &named, "UPDATE")?;
+        let table = resolve_target_qualifier(targets, &named, "UPDATE").map_err(|e| match e {
+            Error::UnknownTable(_) => unknown(),
+            e => e,
+        })?;
+        let at = position(&targets[&table]).ok_or_else(unknown)?;
+        return Ok((table, at));
+    }
+    // Of whichever table has it, and one only.
+    let mut found: Vec<(Vec<String>, usize)> = targets
+        .iter()
+        .filter_map(|(table, info)| Some((table.clone(), position(info)?)))
+        .collect();
+    let derived = schema.columns.iter().find(|c| {
+        !targets.contains_key(&c.qualifier)
+            && predicate::identifier_eq(column_name(c), &column.value)
+    });
+    if found.len() + usize::from(derived.is_some()) > 1 {
+        return Err(Error::Raised(
+            1052,
+            format!("Column '{}' in field list is ambiguous", column.value),
+        ));
+    }
+    match (found.pop(), derived) {
+        (Some(found), _) => Ok(found),
+        (None, Some(column)) => Err(not_updatable(&column.qualifier, "UPDATE")),
+        (None, None) => Err(unknown()),
+    }
 }
 
 fn resolve_target_qualifier(
@@ -21795,7 +22424,7 @@ async fn collect_targets(
     for_each_relation(from, &mut |relation| factors.push(relation));
     let mut map: std::collections::HashMap<Vec<String>, TargetInfo> =
         std::collections::HashMap::new();
-    for tf in factors {
+    for (place, tf) in factors.into_iter().enumerate() {
         if let TableFactor::Table { name, .. } = tf {
             let tname = stored_table_ident(db, name)?;
             let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| {
@@ -21815,6 +22444,10 @@ async fn collect_targets(
                 ));
             }
             let def = catalog::load(db, &tname).await?;
+            let key_idx = schema.columns.iter().position(|column| {
+                qualifier_components_equal(&column.qualifier, &qualifier)
+                    && column_name(column).starts_with(ROW_KEY)
+            });
             let mut col_idx = Vec::with_capacity(def.schema.columns.len());
             for c in &def.schema.columns {
                 let i = schema
@@ -21839,6 +22472,8 @@ async fn collect_targets(
                     name: tname,
                     def,
                     col_idx,
+                    key_idx,
+                    place,
                 },
             );
         }
@@ -21859,158 +22494,156 @@ async fn multi_update(
     selection: Option<&Expr>,
     ignore: bool,
 ) -> Result<QueryResult> {
-    let resolved_from = resolve_join_on_subqueries(db, vindex, std::slice::from_ref(table)).await?;
-    let from = resolved_from
-        .as_deref()
-        .unwrap_or(std::slice::from_ref(table));
-    let (schema, rows) = build_from(db, vindex, from, &[]).await?;
+    let writes = |def: &TableDef, called: &str| {
+        assignments.iter().any(|a| match &a.target {
+            AssignmentTarget::ColumnName(ObjectName(name)) => match name.as_slice() {
+                [.., table, _] => table.value.eq_ignore_ascii_case(called),
+                [column] => {
+                    let mut columns = def.schema.columns.iter();
+                    columns.any(|c| predicate::identifier_eq(&c.name, &column.value))
+                }
+                [] => false,
+            },
+            AssignmentTarget::Tuple(_) => false,
+        })
+    };
+    let from = mutation_from(db, vindex, std::slice::from_ref(table), &writes).await?;
+    let (schema, rows) = build_from(db, vindex, &from, &[]).await?;
     let filter = match selection {
         Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
         None => None,
     };
-    let targets = collect_targets(db, from, &schema).await?;
-    let primary = factor_qualifier_object(db, &table.relation).map(|qualifier| {
-        qualifier
-            .0
-            .iter()
-            .map(|part| part.value.clone())
-            .collect::<Vec<_>>()
-    });
+    let targets = collect_targets(db, &from, &schema).await?;
 
-    struct SetOp {
+    /// The assignments to one table of the FROM, and its rows.
+    struct Target<'a> {
         qual: Vec<String>,
-        col: usize,
-        value: RowExpr,
+        info: &'a TargetInfo,
+        sets: Vec<(usize, RowExpr)>,
+        seen: std::collections::HashSet<Vec<u8>>,
+        changes: Vec<RowUpdate>,
     }
-    let quals = join_qualifiers(db, from);
-    let mut sets: Vec<SetOp> = Vec::new();
+    let quals = join_qualifiers(db, &from);
+    let mut written: Vec<Target> = Vec::new();
     for a in assignments {
-        let n = match &a.target {
-            AssignmentTarget::ColumnName(n) => n,
+        let name = match &a.target {
+            AssignmentTarget::ColumnName(name) => name,
             AssignmentTarget::Tuple(_) => {
                 return Err(Error::Unsupported(
                     "tuple assignment is not supported".into(),
                 ))
             }
         };
-        let (requested, colname) = if n.0.len() >= 2 {
-            (
-                n.0[..n.0.len() - 1]
-                    .iter()
-                    .map(|part| part.value.clone())
-                    .collect::<Vec<_>>(),
-                n.0.last().unwrap().value.clone(),
-            )
-        } else {
-            (
-                primary.clone().ok_or_else(|| {
-                    Error::Query("cannot resolve target table for assignment".into())
-                })?,
-                n.0.last().unwrap().value.clone(),
-            )
-        };
-        let qual = resolve_target_qualifier(&targets, &requested, "UPDATE")?;
-        let info = &targets[&qual];
-        if !info.def.has_pk() {
-            return Err(Error::Unsupported(
-                "multi-table UPDATE requires a primary key on the target table".into(),
-            ));
+        let (qual, column) = assigned_column(&targets, &schema, name)?;
+        let value = prepare_row_expr(db, vindex, &a.value, &quals).await?;
+        match written.iter_mut().find(|target| target.qual == qual) {
+            Some(target) => target.sets.push((column, value)),
+            None => written.push(Target {
+                info: &targets[&qual],
+                qual,
+                sets: vec![(column, value)],
+                seen: Default::default(),
+                changes: Vec::new(),
+            }),
         }
-        let col = info
-            .def
-            .schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, &colname))
-            .ok_or_else(|| Error::UnknownColumn(colname.clone()))?;
-        sets.push(SetOp {
-            qual,
-            col,
-            value: prepare_row_expr(db, vindex, &a.value, &quals).await?,
-        });
     }
+    written.sort_by_key(|target| target.info.place);
 
-    // Per target table, in the order the join first reaches it: its rows, in
-    // the order the join reaches them, with their assignments applied. A base
-    // row hit by several joined rows is updated once (first match).
-    struct TargetRows {
-        qual: Vec<String>,
-        seen: std::collections::HashSet<Vec<u8>>,
-        changes: Vec<RowUpdate>,
-    }
-    let mut per_target: Vec<TargetRows> = Vec::new();
+    // Each target's rows, in the order the join reaches them, with their
+    // assignments applied. A row joined with several others is updated once,
+    // from the first; a row an outer join has none of is none to update. The
+    // values are read from the joined row as it was found.
+    let mut check = db.cancel_check();
     for joined in rows {
+        check.tick()?;
         if let Some(f) = &filter {
             if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
-        for (qual, info) in &targets {
-            if !sets.iter().any(|s| &s.qual == qual) {
+        for target in &mut written {
+            let info = target.info;
+            let Some(key) = info.row_key(&joined)? else {
                 continue;
-            }
-            let base = extract_base_row(&joined, &info.col_idx);
-            let pk_vals: Vec<Value> = info.def.pk_cols.iter().map(|&i| base[i].clone()).collect();
-            let pk_key = data_key(
-                &info.def.storage_name(),
-                &keyenc::encode_key_coll(&pk_vals, &info.def.pk_collations())?,
-            );
-            let slot = match per_target.iter().position(|t| &t.qual == qual) {
-                Some(slot) => slot,
-                None => {
-                    per_target.push(TargetRows {
-                        qual: qual.clone(),
-                        seen: Default::default(),
-                        changes: Vec::new(),
-                    });
-                    per_target.len() - 1
-                }
             };
-            let target = &mut per_target[slot];
-            if !target.seen.insert(pk_key.clone()) {
+            if !target.seen.insert(key.clone()) {
                 continue;
             }
             let row_number = target.changes.len() + 1;
+            let base = extract_base_row(&joined, &info.col_idx);
             let mut new_base = base.clone();
-            for s in &sets {
-                if &s.qual == qual {
-                    let expr = match &s.value {
-                        RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
-                        RowExpr::PerRow(expr) => {
-                            let bound = bind_row(db, expr, &schema, &joined)?;
-                            std::borrow::Cow::Owned(
-                                resolve_subqueries_with_outer(db, vindex, bound, &schema, &joined)
-                                    .await?,
-                            )
-                        }
-                    };
-                    let v = predicate::eval_row(&expr, &schema, &joined)?;
-                    let col = &info.def.schema.columns[s.col];
-                    new_base[s.col] =
-                        coerce_assigned_over(db, v, &base[s.col], col, ignore, row_number)?;
-                }
+            for (column, value) in &target.sets {
+                let expr = match value {
+                    RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
+                    RowExpr::PerRow(expr) => {
+                        let bound = bind_row(db, expr, &schema, &joined)?;
+                        std::borrow::Cow::Owned(
+                            resolve_subqueries_with_outer(db, vindex, bound, &schema, &joined)
+                                .await?,
+                        )
+                    }
+                };
+                let v = predicate::eval_row(&expr, &schema, &joined)?;
+                let col = &info.def.schema.columns[*column];
+                new_base[*column] =
+                    coerce_assigned_over(db, v, &base[*column], col, ignore, row_number)?;
             }
             target.changes.push(RowUpdate {
-                old_key: pk_key,
+                old_key: key,
                 old_row: base,
                 new_row: new_base,
             });
         }
     }
 
+    // One table under two names: a row changed under both takes the
+    // assignments of the first and then those of the second. Written apart,
+    // the second put the first's columns back.
+    let (mut matched_again, mut changed_again) = (0, 0);
+    let mut at = 1;
+    while at < written.len() {
+        let first = (0..at).find(|&n| written[n].info.name == written[at].info.name);
+        let Some(first) = first else {
+            at += 1;
+            continue;
+        };
+        let later = written.remove(at);
+        let earlier = &mut written[first];
+        let places: std::collections::HashMap<Vec<u8>, usize> = earlier
+            .changes
+            .iter()
+            .enumerate()
+            .map(|(place, change)| (change.old_key.clone(), place))
+            .collect();
+        for change in later.changes {
+            let Some(&place) = places.get(&change.old_key) else {
+                earlier.changes.push(change);
+                continue;
+            };
+            matched_again += 1;
+            changed_again += u64::from(change.new_row != change.old_row);
+            for (column, _) in &later.sets {
+                earlier.changes[place].new_row[*column] = change.new_row[*column].clone();
+            }
+        }
+        // Columns either name sets are set, for ON UPDATE CURRENT_TIMESTAMP.
+        earlier.sets.extend(later.sets);
+    }
+
     // Each table's rows go through the same validation as a single-table
     // UPDATE -- keys, foreign keys and their ON UPDATE actions, CHECK
     // constraints, triggers -- and the whole statement commits at once.
     let mut writes = UpdateWrites::default();
-    for target in per_target {
-        let info = &targets[&target.qual];
+    for target in written {
+        let info = target.info;
         let on_update = onupdate::OnUpdate::of(&info.def, |at| {
-            sets.iter()
-                .any(|set| set.qual == target.qual && set.col == at)
+            target.sets.iter().any(|(column, _)| *column == at)
         })?;
         Box::pin(writes.update_rows(db, &info.def, target.changes, &on_update, ignore)).await?;
     }
     writes.write(db).await?;
+    writes.matched += matched_again;
+    writes.affected += changed_again;
     Ok(update_result(db, writes.matched, writes.affected))
 }
 
@@ -22022,15 +22655,6 @@ async fn multi_delete(
     relations: &[TableWithJoins],
 ) -> Result<QueryResult> {
     let source_relations = del.using.as_deref().unwrap_or(relations);
-    let resolved_sources = resolve_join_on_subqueries(db, vindex, source_relations).await?;
-    let source_relations = resolved_sources.as_deref().unwrap_or(source_relations);
-    let (schema, rows) = build_from(db, vindex, source_relations, &[]).await?;
-    let filter = match &del.selection {
-        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
-        None => None,
-    };
-    let targets = collect_targets(db, source_relations, &schema).await?;
-
     let requested_quals: Vec<Vec<String>> = if del.tables.is_empty() {
         let target_relations = if del.using.is_some() {
             relations
@@ -22051,27 +22675,30 @@ async fn multi_delete(
             .map(|table| table.0.iter().map(|part| part.value.clone()).collect())
             .collect()
     };
+    let writes = |_: &TableDef, called: &str| {
+        let mut names = requested_quals.iter().filter_map(|name| name.last());
+        names.any(|name| name.eq_ignore_ascii_case(called))
+    };
+    let source_relations = &mutation_from(db, vindex, source_relations, &writes).await?;
+    let (schema, rows) = build_from(db, vindex, source_relations, &[]).await?;
+    let filter = match &del.selection {
+        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
+        None => None,
+    };
+    let targets = collect_targets(db, source_relations, &schema).await?;
+
     let mut del_quals = requested_quals
         .iter()
         .map(|qualifier| {
+            refuse_derived_target(&targets, &schema, qualifier, "DELETE")?;
             resolve_target_qualifier(&targets, qualifier, "DELETE").map_err(|error| match error {
                 Error::UnknownTable(_) => no_delete_target(qualifier),
                 error => error,
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    del_quals.sort();
+    del_quals.sort_by_key(|q| targets[q].place);
     del_quals.dedup();
-    for q in &del_quals {
-        let info = targets
-            .get(q)
-            .ok_or_else(|| Error::UnknownTable(q.join(".")))?;
-        if !info.def.has_pk() {
-            return Err(Error::Unsupported(
-                "multi-table DELETE requires a primary key on the target table".into(),
-            ));
-        }
-    }
 
     // Each target's rows, in the order the join first reaches them.
     #[derive(Default)]
@@ -22089,15 +22716,13 @@ async fn multi_delete(
         }
         for q in &del_quals {
             let info = &targets[q];
-            let base = extract_base_row(&joined, &info.col_idx);
-            let pk_vals: Vec<Value> = info.def.pk_cols.iter().map(|&i| base[i].clone()).collect();
-            let pk_key = data_key(
-                &info.def.storage_name(),
-                &keyenc::encode_key_coll(&pk_vals, &info.def.pk_collations())?,
-            );
+            let Some(key) = info.row_key(&joined)? else {
+                continue;
+            };
             let target = per_table.entry(q.clone()).or_default();
-            if target.seen.insert(pk_key.clone()) {
-                target.rows.push((pk_key, base));
+            if target.seen.insert(key.clone()) {
+                let base = extract_base_row(&joined, &info.col_idx);
+                target.rows.push((key, base));
             }
         }
     }
@@ -22829,7 +23454,9 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
             .as_ref()
             .map(|alias| alias.name.value.clone())
             .or_else(|| name.0.last().map(|name| name.value.clone())),
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => {
+            alias.as_ref().map(|alias| alias.name.value.clone())
+        }
         _ => None,
     }
 }
@@ -23706,7 +24333,7 @@ impl CteExpansionCost {
     }
 }
 
-fn validate_unique_cte_names(with: &With) -> Result<()> {
+pub(crate) fn validate_unique_cte_names(with: &With) -> Result<()> {
     for (index, cte) in with.cte_tables.iter().enumerate() {
         if with.cte_tables[..index].iter().any(|prior| {
             prior
@@ -23715,10 +24342,7 @@ fn validate_unique_cte_names(with: &With) -> Result<()> {
                 .value
                 .eq_ignore_ascii_case(&cte.alias.name.value)
         }) {
-            return Err(Error::Query(format!(
-                "duplicate CTE name: {}",
-                cte.alias.name.value
-            )));
+            return Err(Error::NotUniqueTable(cte.alias.name.value.clone()));
         }
     }
     Ok(())
@@ -24893,9 +25517,7 @@ async fn static_factor_schema(
             subquery, alias, ..
         } => {
             let schema = Box::pin(static_query_schema_scoped(db, subquery, outer, ctes)).await?;
-            let alias = alias.as_ref().ok_or_else(|| {
-                Error::Query("a derived table (FROM (SELECT ...)) needs an alias".into())
-            })?;
+            let alias = alias.as_ref().ok_or_else(no_derived_alias)?;
             let alias_columns = alias
                 .columns
                 .iter()
@@ -24907,6 +25529,10 @@ async fn static_factor_schema(
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => static_table_with_joins_schema(db, table_with_joins, outer, ctes).await,
+        TableFactor::JsonTable { .. } => {
+            let (_, table) = json_table(factor)?;
+            qualify_static_schema(db, table.schema, factor)
+        }
         _ => Err(Error::Unsupported(
             "only plain and derived table references can be validated".into(),
         )),
@@ -26223,7 +26849,7 @@ pub async fn create_view(
     // Who the view runs as: the `DEFINER` clause, or whoever creates it.
     let clauses = db.take_view_clauses().unwrap_or_default();
     let security = crate::definer::ViewSecurity {
-        definer: clauses.definer.unwrap_or_else(|| db.identity().account()),
+        definer: clauses.definer.unwrap_or_else(|| db.current_account()),
         invoker: clauses.invoker,
     };
     db.commit_write(
@@ -26363,39 +26989,149 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
     if information_schema_view(tf).is_some() || names_local_relation(tf) {
         return Ok(());
     }
-    if let TableFactor::Table { name, alias, .. } = tf {
+    if let TableFactor::Table { name, .. } = tf {
         let table = stored_table_ident(db, name)?;
         if let Some(sql) = catalog::load_view(db, &table).await? {
-            let mut vq = parse_view_query(db, &sql)?;
-            // `CURRENT_USER()` in a view is its definer's account, or, `SQL
-            // SECURITY INVOKER`, the invoker's; `USER()` is the connection's.
-            let security = view_security(db, &table).await?;
-            let definer = if security.invoker {
-                db.definer().map(str::to_string)
-            } else if crate::contains_ci(&sql, "current_user") {
-                Some(crate::users::matched_definer(db, security.definer).await?)
-            } else {
-                Some(security.definer)
-            };
-            crate::sessfn::keeping_column_names(&mut vq, |vq| {
-                crate::sessfn::rewrite_identity(
-                    vq,
-                    &db.identity(),
-                    definer.as_deref(),
-                    &db.current_role(),
-                )
-            });
-            let al = alias.clone().unwrap_or_else(|| sqlparser::ast::TableAlias {
-                name: sqlparser::ast::Ident::new(table),
-                columns: Vec::new(),
-            });
-            *tf = TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(vq),
-                alias: Some(al),
-            };
+            let query = expanded_view(db, &table, &sql, None, 0).await?;
+            derive_view(tf, table, query);
         }
     }
+    Ok(())
+}
+
+/// Replace `tf`, which names the view `table`, by its query.
+fn derive_view(tf: &mut TableFactor, table: String, query: SqlQuery) {
+    let TableFactor::Table { alias, .. } = tf else {
+        return;
+    };
+    let alias = alias.take().unwrap_or_else(|| sqlparser::ast::TableAlias {
+        name: sqlparser::ast::Ident::new(table),
+        columns: Vec::new(),
+    });
+    *tf = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(alias),
+    };
+}
+
+/// The query of the view `table`, whose stored text is `sql`, as whom it runs
+/// as reads it. `outer` is whom the view around it runs as, `depth` views
+/// down: an INVOKER view in it is read by that account.
+async fn expanded_view(
+    db: &Session,
+    table: &str,
+    sql: &str,
+    outer: Option<&str>,
+    depth: usize,
+) -> Result<SqlQuery> {
+    let mut vq = parse_view_query(db, sql)?;
+    // `CURRENT_USER()` in a view is its definer's account, or, `SQL
+    // SECURITY INVOKER`, the invoker's; `USER()` is the connection's.
+    let recorded = recorded_view_security(db, table).await?;
+    let runs_as = match &recorded {
+        Some(security) if security.invoker => outer.map(str::to_string),
+        Some(security) => Some(security.definer.clone()),
+        // One from before definers were recorded: its functions are called
+        // by whoever reads it, as they were.
+        None => None,
+    };
+    let definer = match (&recorded, &runs_as) {
+        (None, _) => Some(crate::definer::ViewSecurity::legacy().definer),
+        (_, Some(definer)) if crate::contains_ci(sql, "current_user") => {
+            Some(crate::users::matched_definer(db, definer.clone()).await?)
+        }
+        (_, Some(definer)) => Some(definer.clone()),
+        (_, None) => db.definer().map(|account| account.to_string()),
+    };
+    crate::sessfn::keeping_column_names(&mut vq, |vq| {
+        crate::sessfn::rewrite_identity(vq, &db.identity(), definer.as_deref(), &db.current_role());
+        if let Some(definer) = &runs_as {
+            crate::storedfn::tag_calls(vq, definer);
+        }
+    });
+    if let Some(definer) = &runs_as {
+        expand_invoker_views(db, &mut vq, definer, depth).await?;
+    }
+    Ok(vq)
+}
+
+/// Expand the INVOKER views `query` reads, that of a view that runs as
+/// `definer`, now: when the query runs, whom they are read by is no longer
+/// known.
+async fn expand_invoker_views(
+    db: &Session,
+    query: &mut SqlQuery,
+    definer: &str,
+    depth: usize,
+) -> Result<()> {
+    use sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
+    use std::ops::ControlFlow;
+    const MAX_DEPTH: usize = 32;
+    #[derive(Default)]
+    struct Names {
+        tables: Vec<sqlparser::ast::ObjectName>,
+        /// `WITH name`: no view, whatever views there are.
+        local: Vec<String>,
+    }
+    impl Visitor for Names {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+            for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+                self.local.push(cte.alias.name.value.to_lowercase());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, name: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
+            self.tables.push(name.clone());
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names::default();
+    let _ = Visit::visit(&*query, &mut names);
+    let mut views = std::collections::HashMap::new();
+    for name in names.tables {
+        let local = name.0.len() == 1 && names.local.contains(&name.0[0].value.to_lowercase());
+        let Ok(table) = stored_table_ident(db, &name) else {
+            continue;
+        };
+        if local || views.contains_key(&name.to_string()) {
+            continue;
+        }
+        let Some(sql) = catalog::load_view(db, &table).await? else {
+            continue;
+        };
+        if !recorded_view_security(db, &table)
+            .await?
+            .is_some_and(|security| security.invoker)
+        {
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            return Err(Error::Query(format!(
+                "view {table} nests more than {MAX_DEPTH} views deep"
+            )));
+        }
+        let expanded = Box::pin(expanded_view(db, &table, &sql, Some(definer), depth + 1)).await?;
+        views.insert(name.to_string(), (table, expanded));
+    }
+    if views.is_empty() {
+        return Ok(());
+    }
+    struct Expand(std::collections::HashMap<String, (String, SqlQuery)>);
+    impl VisitorMut for Expand {
+        type Break = ();
+        // Once its own parts are done: what is put in is done already.
+        fn post_visit_table_factor(&mut self, tf: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, .. } = &*tf {
+                if let Some((table, query)) = self.0.get(&name.to_string()).cloned() {
+                    derive_view(tf, table, query);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = VisitMut::visit(query, &mut Expand(views));
     Ok(())
 }
 
@@ -28686,6 +29422,29 @@ fn flatten_union_chain<'a>(
     branches
 }
 
+/// `query`'s ORDER BY, OFFSET and LIMIT over `rows`, the result of its body.
+fn finish_rows(query: &SqlQuery, schema: &Schema, rows: &mut Vec<Vec<Value>>) -> Result<()> {
+    let order: Vec<(Expr, bool)> = match &query.order_by {
+        Some(ob) => ob
+            .exprs
+            .iter()
+            .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
+            .collect(),
+        None => Vec::new(),
+    };
+    order_output_rows(rows, schema, &order)?;
+    let offset = match &query.offset {
+        Some(o) => eval_usize(&o.value)?,
+        None => 0,
+    };
+    let limit = match &query.limit {
+        Some(e) => Some(eval_usize(e)?),
+        None => None,
+    };
+    apply_offset_limit(rows, offset, limit);
+    Ok(())
+}
+
 async fn execute_set_query(
     db: &Session,
     vindex: &VectorRegistry,
@@ -28821,24 +29580,7 @@ async fn execute_set_query(
     }
 
     // Outer ORDER BY / LIMIT / OFFSET over the combined result.
-    let order_exprs: Vec<(Expr, bool)> = match &query.order_by {
-        Some(ob) => ob
-            .exprs
-            .iter()
-            .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
-            .collect(),
-        None => Vec::new(),
-    };
-    order_output_rows(&mut out, &schema, &order_exprs)?;
-    let offset = match &query.offset {
-        Some(o) => eval_usize(&o.value)?,
-        None => 0,
-    };
-    let limit = match &query.limit {
-        Some(e) => Some(eval_usize(e)?),
-        None => None,
-    };
-    apply_offset_limit(&mut out, offset, limit);
+    finish_rows(query, &schema, &mut out)?;
     // Any branch can put a NULL in a column NOT NULL in every branch's
     // description; such a column is nullable, as MySQL describes it.
     let mut schema = schema;
@@ -29536,6 +30278,7 @@ fn rewrite_table_factor(table: &mut TableFactor, f: &dyn Fn(&Expr) -> Option<Exp
         TableFactor::Derived { subquery, .. } => {
             **subquery = rewrite_query(subquery, f);
         }
+        TableFactor::JsonTable { json_expr, .. } => *json_expr = map_expr(json_expr, f),
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
@@ -32228,7 +32971,7 @@ fn source_rows(source: &SqlQuery) -> Result<Option<&[Vec<sqlparser::ast::Expr>]>
 /// (`'10:30:00.5'` in a `DATETIME` is 10:30:01). Comparisons and key lookups
 /// use [`coerce`], which does not round: MySQL compares a constant at its own
 /// precision.
-fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
+pub(crate) fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
     coerce_to_column(v, col, true)
 }
 
@@ -32883,7 +33626,7 @@ mod cte_rewrite_tests {
             let Err(error) = engine.execute(sql, Privilege::Admin, &session).await else {
                 panic!("case-insensitive duplicate CTE unexpectedly succeeded")
             };
-            assert!(error.to_string().contains("duplicate CTE name"), "{error}");
+            assert_eq!(error.mysql_code(), 1066, "{error}");
         }
 
         assert_eq!(

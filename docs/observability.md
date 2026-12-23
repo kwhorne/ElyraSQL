@@ -19,11 +19,15 @@ SHOW STATUS LIKE 'Com_%';
 | `Threads_connected` | Current open connections |
 | `Connections` | Total connections since start |
 | `Questions` / `Queries` | Total statements executed |
-| `Com_select` / `Com_insert` / `Com_update` / `Com_delete` / `Com_other` | Per-type statement counts |
+| `Com_select`, `Com_insert`, `Com_call_procedure`, `Com_kill`, ... | Statements of each kind, by MySQL's names; `Com_other` is ElyraSQL's own, for those without a name here |
 | `Errors` | Statements that returned an error |
 | `Slow_queries` | Statements at or above the slow threshold |
 
-A trailing `LIKE 'prefix%'` filters by variable-name prefix.
+`LIKE` and `WHERE` filter the rows. Since 1.13.42 the `Com_` counters
+are the connection's own, and the server's with `SHOW GLOBAL STATUS`; the others
+are always the server's. They count what clients send, a statement that fails
+included, unless it is a syntax error. Unlike MySQL's they do not count what a
+stored program or `EXECUTE` runs, and there are no `Com_stmt_` counters.
 
 ## Process list
 

@@ -123,8 +123,15 @@ Notes and current limitations:
   (global ∪ per-table ∪ role-inherited), so a user granted only `INSERT` cannot
   `UPDATE`/`DELETE`, and revoking one write privilege blocks *only* that action.
   Administrative statements and DDL (`CREATE`/`DROP`/`ALTER`/`CREATE INDEX`,
-  triggers, procedures, `BACKUP`, `LOAD DATA`, ...) are gated at the `admin`
+  triggers, `BACKUP`, `LOAD DATA`, ...) are gated at the `admin`
   tier (`GRANT ALL`/`GRANT OPTION`/`SUPER`).
+- **Stored procedures and functions** take `EXECUTE`, `CREATE ROUTINE` and
+  `ALTER ROUTINE`, on `*.*` or, the first and the last, on one of them: `GRANT
+  EXECUTE ON PROCEDURE p TO 'app'`. A routine runs with its definer's rights
+  unless it says `SQL SECURITY INVOKER`: whoever may call it does what its
+  definer may. Routines created before 1.13.42 are open to every
+  account and run with the caller's rights; see [MySQL
+  compatibility](mysql-compatibility.md#rights-of-stored-routines).
 - **Scope:** `GRANT ... ON *.*` (or `db.*`) sets the account's **global**
   privileges; `GRANT ... ON <table>` (or `db.table`) is a **per-table** grant of
   exactly the named privileges on that table only (stored as a privilege set, so
@@ -146,7 +153,13 @@ Notes and current limitations:
   membership grants, so recreating a user with the same name does not inherit
   stale privileges.
 - Enforcement is deny-safe: a write/DDL statement whose target table can't be
-  determined (e.g. a multi-table `UPDATE`) requires the **global** privilege.
+  determined requires the **global** privilege. A multi-table `UPDATE` or
+  `DELETE` takes `UPDATE` or `DELETE` on the tables it writes and `SELECT` on
+  those it reads, `WITH` included (since 1.13.42; it took the global
+  privilege). An alias does not decide: `DELETE FROM b USING a b JOIN ...`
+  takes `DELETE` on `a`. In 1.13.41 it took `DELETE` on `b` and `SELECT` on
+  `a`, so an account with those could delete from `a`.
+- `SET GLOBAL` and `RESET PERSIST` take `ADMIN` (1227).
   `SHOW GRANTS` lists the global grant, each table grant and the roles
   granted. An account sees its own grants; another account's take global
   `SELECT` (or `ADMIN`), and so do the `mysql` grant tables: `mysql.user`,

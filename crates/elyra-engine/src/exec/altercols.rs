@@ -380,7 +380,8 @@ async fn check_dependents(
             }
         }
         if let Some(spec) = catalog::load_partspec(db, &def.name).await? {
-            if predicate::identifier_eq(&spec.column, column) {
+            let over = crate::partdef::partition_columns(&spec)?;
+            if over.iter().any(|c| predicate::identifier_eq(c, column)) {
                 return Err(Error::Raised(
                     3855,
                     format!("Column '{column}' has a partitioning function dependency and cannot be dropped or renamed."),
