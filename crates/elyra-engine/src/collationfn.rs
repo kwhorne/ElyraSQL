@@ -102,6 +102,11 @@ pub(crate) fn of(e: &Expr, schema: &Schema) -> Collation {
         .map_or(Collation::Ci, |k| k.compares())
 }
 
+/// Whether `e` is a binary string.
+pub(crate) fn is_binary_text(e: &Expr, schema: &Schema) -> bool {
+    matches!(lenient(schema).kind(e), Ok(Kind::Text(BINARY, _)))
+}
+
 /// Give `column`, the result column of `e`, the collation of `e`.
 pub(crate) fn describe(column: &mut ColumnDef, e: &Expr, schema: &Schema) {
     describe_as(column, lenient(schema).kind(e));
@@ -136,6 +141,27 @@ fn of_column(column: &ColumnDef) -> Kind<'static> {
     }
 }
 
+/// The collation of `e`, an expression over no row, when it is a string of
+/// another than the default.
+pub(crate) fn other_name(e: &Expr) -> Option<String> {
+    let rule = Rule {
+        schema: None,
+        strict: false,
+    };
+    match rule.kind(e) {
+        Ok(Kind::Text(name, _)) if name != DEFAULT => Some(name.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
+/// [`other_name`] of a result column.
+pub(crate) fn other_name_of_column(column: &ColumnDef) -> Option<String> {
+    match of_column(column) {
+        Kind::Text(name, _) if name != DEFAULT => Some(name.into()),
+        _ => None,
+    }
+}
+
 /// The collation `l` and `r` compare under.
 pub(crate) fn cmp_collation(l: &Expr, r: &Expr, schema: &Schema) -> Collation {
     among([l, r], schema)
@@ -159,7 +185,7 @@ pub(crate) fn of_search(name: &str, args: &[&Expr], schema: &Schema) -> Collatio
     let decides = match name {
         "field" | "instr" => 0..1,
         "locate" | "position" => 1..2,
-        "regexp_substr" => 0..2,
+        "regexp_substr" | "regexp_replace" | "regexp_like" | "regexp_instr" => 0..2,
         _ => 0..args.len(),
     };
     among(args.get(decides).unwrap_or(&[]).iter().copied(), schema)
@@ -483,11 +509,7 @@ impl Rule<'_> {
             Expr::Convert {
                 charset: Some(charset),
                 ..
-            } => match charset.0.as_slice() {
-                [name] if name.value.eq_ignore_ascii_case("utf8mb4") => text(DEFAULT, 2),
-                [name] if name.value.eq_ignore_ascii_case("binary") => text(BINARY, 2),
-                _ => return self.unknown(e),
-            },
+            } => text(crate::charset::default_collation(charset)?, 2),
             Expr::Case {
                 results,
                 else_result,
@@ -545,15 +567,20 @@ impl Rule<'_> {
         let first = || nth(0);
         Ok(match name {
             // Strings made of their arguments.
-            "concat" | "concat_ws" | "regexp_replace" => joined(args())?,
-            "regexp_substr" => joined(args().take(2))?,
+            "concat" | "concat_ws" => joined(args())?,
+            "regexp_substr" | "regexp_replace" => joined(args().take(2))?,
             "make_set" | "elt" => joined(args().skip(1))?,
             "export_set" => joined(args().skip(1).take(3))?,
             // Strings made of the first: what is put into it, or looked for in
             // it, does not give its collation.
             "lower" | "lcase" | "upper" | "ucase" | "substring" | "substr" | "mid" | "left"
-            | "right" | "trim" | "ltrim" | "rtrim" | "reverse" | "repeat" | "soundex" | "quote"
+            | "right" | "trim" | "ltrim" | "rtrim" | "reverse" | "repeat" | "soundex"
             | "replace" | "insert" | "lpad" | "rpad" | "substring_index" => first()?.into_text(),
+            // A literal, which is text of bytes too.
+            "quote" => match first()?.into_text() {
+                Kind::Text(BINARY, c) => text(DEFAULT, c),
+                kind => kind,
+            },
             // One of their arguments.
             "coalesce" | "ifnull" | "nvl" | "greatest" | "least" => merged(args())?,
             "if" => merged(args().skip(1))?,
@@ -564,11 +591,11 @@ impl Rule<'_> {
             "any_value" | "min" | "max" | "first_value" | "last_value" | "nth_value" => first()?,
             // The value of another row, or the default.
             "lag" | "lead" => merged(args().enumerate().filter(|(n, _)| *n != 1).map(|(_, k)| k))?,
-            "group_concat" => joined(args())?,
+            "group_concat" => joined(args())?.into_text(),
             // Strings made from anything, in the connection's collation.
             "hex" | "md5" | "sha" | "sha1" | "sha2" | "bin" | "oct" | "conv" | "format"
             | "space" | "dayname" | "monthname" | "to_base64" | "inet_ntoa" | "inet6_ntoa"
-            | "bin_to_uuid" | "st_astext" | "st_aswkt" => text(DEFAULT, 4),
+            | "bin_to_uuid" | "get_format" | "st_astext" | "st_aswkt" => text(DEFAULT, 4),
             "date_format" | "time_format" => match args().nth(1).transpose()? {
                 Some(Kind::Text(_, c)) => text(DEFAULT, c),
                 _ => text(DEFAULT, 4),
@@ -584,7 +611,13 @@ impl Rule<'_> {
             // Bytes.
             "unhex" | "from_base64" | "aes_encrypt" | "aes_decrypt" | "compress" | "uncompress"
             | "random_bytes" | "inet6_aton" | "uuid_to_bin" | "char" | "point" => text(BINARY, 4),
-            "field" | "instr" | "locate" | "position" => match joined(args())? {
+            "field" | "instr" => match joined(args())? {
+                Kind::Text(_, c) => text(BINARY, c),
+                other => other,
+            },
+            // The optional numbers after the strings have no say.
+            "locate" | "position" | "regexp_like" | "regexp_instr" => match joined(args().take(2))?
+            {
                 Kind::Text(_, c) => text(BINARY, c),
                 other => other,
             },
@@ -611,25 +644,118 @@ impl Rule<'_> {
             // The server's own strings.
             "user" | "session_user" | "system_user" | "current_user" | "current_role"
             | "database" | "schema" | "version" => text(SYSTEM, 3),
-            "uuid" | "collation" | "charset" => text(SYSTEM, 4),
+            "uuid" | "collation" | "charset" | "format_bytes" | "format_pico_time" => {
+                text(SYSTEM, 4)
+            }
             // Numbers and temporal values.
-            "coercibility" | "connection_id" | "last_insert_id" | "found_rows" | "row_count"
-            | "length" | "octet_length" | "char_length" | "character_length" | "bit_length"
-            | "ascii" | "ord" | "crc32" | "bit_count" | "abs" | "ceil" | "ceiling" | "floor"
-            | "round" | "truncate" | "sign" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10"
-            | "pow" | "power" | "mod" | "pi" | "rand" | "sin" | "cos" | "tan" | "cot" | "asin"
-            | "acos" | "atan" | "atan2" | "radians" | "degrees" | "isnull" | "strcmp"
-            | "interval" | "find_in_set" | "json_length" | "json_valid" | "json_depth"
-            | "json_contains" | "json_contains_path" | "json_overlaps" | "now"
-            | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate"
-            | "utc_timestamp" | "curdate" | "current_date" | "utc_date" | "curtime"
-            | "current_time" | "utc_time" | "date" | "time" | "timestamp" | "year" | "month"
-            | "day" | "dayofmonth" | "hour" | "minute" | "second" | "microsecond" | "quarter"
-            | "week" | "weekofyear" | "yearweek" | "weekday" | "dayofweek" | "dayofyear"
-            | "last_day" | "makedate" | "maketime" | "from_days" | "to_days" | "to_seconds"
-            | "time_to_sec" | "sec_to_time" | "datediff" | "timediff" | "timestampdiff"
-            | "convert_tz" | "str_to_date" | "unix_timestamp" | "period_add" | "period_diff"
-            | "inet_aton" | "is_uuid" => Kind::Number,
+            "coercibility"
+            | "connection_id"
+            | "last_insert_id"
+            | "found_rows"
+            | "row_count"
+            | "length"
+            | "octet_length"
+            | "char_length"
+            | "character_length"
+            | "bit_length"
+            | "ascii"
+            | "ord"
+            | "crc32"
+            | "bit_count"
+            | "abs"
+            | "ceil"
+            | "ceiling"
+            | "floor"
+            | "round"
+            | "truncate"
+            | "sign"
+            | "sqrt"
+            | "exp"
+            | "ln"
+            | "log"
+            | "log2"
+            | "log10"
+            | "pow"
+            | "power"
+            | "mod"
+            | "pi"
+            | "rand"
+            | "sin"
+            | "cos"
+            | "tan"
+            | "cot"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "atan2"
+            | "radians"
+            | "degrees"
+            | "isnull"
+            | "strcmp"
+            | "interval"
+            | "find_in_set"
+            | "json_length"
+            | "json_valid"
+            | "json_depth"
+            | "json_contains"
+            | "json_contains_path"
+            | "json_overlaps"
+            | "now"
+            | "current_timestamp"
+            | "localtime"
+            | "localtimestamp"
+            | "sysdate"
+            | "utc_timestamp"
+            | "curdate"
+            | "current_date"
+            | "utc_date"
+            | "curtime"
+            | "current_time"
+            | "utc_time"
+            | "date"
+            | "time"
+            | "timestamp"
+            | "year"
+            | "month"
+            | "day"
+            | "dayofmonth"
+            | "hour"
+            | "minute"
+            | "second"
+            | "microsecond"
+            | "quarter"
+            | "week"
+            | "weekofyear"
+            | "yearweek"
+            | "weekday"
+            | "dayofweek"
+            | "dayofyear"
+            | "last_day"
+            | "makedate"
+            | "maketime"
+            | "from_days"
+            | "to_days"
+            | "to_seconds"
+            | "time_to_sec"
+            | "sec_to_time"
+            | "datediff"
+            | "timediff"
+            | "timestampdiff"
+            | "convert_tz"
+            | "str_to_date"
+            | "unix_timestamp"
+            | "period_add"
+            | "period_diff"
+            | "inet_aton"
+            | "is_uuid"
+            | "is_ipv4"
+            | "is_ipv6"
+            | "is_ipv4_compat"
+            | "is_ipv4_mapped"
+            | "uuid_short"
+            | "uncompressed_length"
+            | "sleep"
+            | "benchmark" => Kind::Number,
             _ => return self.unknown(e),
         })
     }

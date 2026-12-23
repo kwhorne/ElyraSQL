@@ -1376,6 +1376,7 @@ impl Numbers {
         let mut counts = Vec::with_capacity(values.len() + 1);
         counts.push(0i64);
         for value in &values {
+            crate::convert::check_double(value)?;
             counts.push(counts[counts.len() - 1] + i64::from(value.as_mysql_f64().is_some()));
         }
         let scale = values.iter().try_fold(0u8, |widest, value| match value {

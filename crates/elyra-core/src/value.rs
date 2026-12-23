@@ -368,6 +368,20 @@ impl Value {
         Some(Value::Decimal(units, scale))
     }
 
+    /// [`Value::temporal_number`] as an integer: rounded to a whole second
+    /// first, so that `10:11:59.5` is 101200 and not 101160.
+    pub fn temporal_integer(&self) -> Option<Value> {
+        const SECOND: i64 = 1_000_000;
+        let whole = |t: i64| (t.abs() + SECOND / 2) / SECOND * SECOND * t.signum();
+        match self {
+            Value::Time(t) => Value::Time(whole(*t)).temporal_number(),
+            Value::DateTime(t) => {
+                Value::DateTime((t + SECOND / 2).div_euclid(SECOND) * SECOND).temporal_number()
+            }
+            other => other.temporal_number(),
+        }
+    }
+
     /// SQL comparison with implicit cross-type coercion. `None` when either
     /// operand is NULL (three-valued logic) or the types are incomparable.
     pub fn compare(&self, other: &Value) -> Option<Ordering> {

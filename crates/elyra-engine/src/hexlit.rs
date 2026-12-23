@@ -71,7 +71,7 @@ pub(crate) fn is_bit_literal(word: &str) -> bool {
 
 /// The bytes of the bits `bits`, the first one filled up with zeros, as hex
 /// digits; `None` when they are not bits.
-fn bits_to_hex(bits: &str) -> Option<String> {
+pub(crate) fn bits_to_hex(bits: &str) -> Option<String> {
     if !bits.bytes().all(|b| matches!(b, b'0' | b'1')) {
         return None;
     }
@@ -149,6 +149,18 @@ fn as_strings<V: VisitMut>(node: &mut V) -> Result<()> {
                 }
                 let literal = std::mem::replace(value, SqlValue::Null);
                 *e = Expr::Value(literal);
+            }
+            Expr::IntroducedString {
+                value: SqlValue::HexStringLiteral(hex),
+                ..
+            } => {
+                return ControlFlow::Break(Error::Raised(
+                    1300,
+                    format!(
+                        "Invalid utf8mb4 character string: '{}'",
+                        hex.to_ascii_uppercase()
+                    ),
+                ));
             }
             Expr::Value(literal @ SqlValue::SingleQuotedByteStringLiteral(_)) => {
                 return ControlFlow::Break(not_a_literal(literal));
@@ -269,6 +281,18 @@ impl Numbers {
         }
     }
 
+    /// Whether `expr`, no marked literal, is a binary string before it runs.
+    fn is_bytes(&self, expr: &Expr) -> bool {
+        marked(expr).is_none() && self.type_in(expr, None) == Some(ColumnType::Bytes)
+    }
+
+    fn type_in(&self, expr: &Expr, inner: Option<&Scope>) -> Option<ColumnType> {
+        let scopes = || inner.into_iter().chain(self.scopes.iter().rev());
+        let column =
+            |e: &Expr| scopes().find_map(|scope| predicate::column_of(e, &scope.columns).cloned());
+        hybrid::expression_type(expr, &column)
+    }
+
     /// Whether `expr` is a number before it runs.
     fn is_number(&self, expr: &Expr) -> bool {
         self.is_number_in(expr, None)
@@ -276,9 +300,7 @@ impl Numbers {
 
     fn is_number_in(&self, expr: &Expr, inner: Option<&Scope>) -> bool {
         let scopes = || inner.into_iter().chain(self.scopes.iter().rev());
-        let column =
-            |e: &Expr| scopes().find_map(|scope| predicate::column_of(e, &scope.columns).cloned());
-        if hybrid::expression_type(expr, &column).is_some_and(|ty| is_numeric(&ty)) {
+        if self.type_in(expr, inner).is_some_and(|ty| is_numeric(&ty)) {
             return true;
         }
         matches!(expr, Expr::Identifier(name) if scopes().any(|scope| scope
@@ -339,6 +361,9 @@ impl Numbers {
                 B::Plus | B::Minus
                     if matches!(**left, Expr::Interval(_))
                         || matches!(**right, Expr::Interval(_)) => {}
+                // Beside a binary string it is one.
+                B::BitwiseAnd | B::BitwiseOr | B::BitwiseXor
+                    if self.is_bytes(left) || self.is_bytes(right) => {}
                 B::Plus
                 | B::Minus
                 | B::Multiply
@@ -435,31 +460,47 @@ impl Numbers {
             .collect();
         // Which of them: from one position on, up to another.
         let numbers = match name.as_str() {
-            "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor" => {
-                if let Some(first) = args.first_mut() {
-                    self.double(first);
-                }
-                1..2
-            }
-            "mod" | "pow" | "power" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "sin"
-            | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "degrees"
-            | "radians" | "sign" | "sum" | "avg" | "bin" | "oct" | "char" | "interval"
-            | "maketime" | "makedate" | "space" | "bit_count" | "sleep" | "from_unixtime"
-            | "from_days" | "sec_to_time" | "inet_ntoa" => 0..usize::MAX,
-            "conv" | "if" | "elt" | "format" => 0..1,
-            "left" | "right" | "repeat" | "substring" | "substr" | "mid" => 1..usize::MAX,
-            "lpad" | "rpad" => 1..2,
             "nullif" => {
-                if let [first, second] = args.as_mut_slice() {
-                    if marked(second).is_some() && self.is_number(first) {
-                        self.number(second);
-                    }
+                let [first, second] = args.as_mut_slice() else {
+                    return;
+                };
+                if marked(second).is_some() && self.is_number(first) {
+                    self.number(second);
+                } else if marked(first).is_some() && self.is_number(second) {
+                    // Compared as a number, but the bytes when it is not the
+                    // same one.
+                    let bytes = first.clone();
+                    self.number(first);
+                    let equal = Expr::BinaryOp {
+                        left: Box::new(Expr::Nested(Box::new(std::mem::replace(
+                            *first,
+                            Expr::Value(SqlValue::Null),
+                        )))),
+                        op: BinaryOperator::Eq,
+                        right: Box::new(Expr::Nested(Box::new(std::mem::replace(
+                            *second,
+                            Expr::Value(SqlValue::Null),
+                        )))),
+                    };
+                    let null = Expr::Value(SqlValue::Null);
+                    *function = crate::callform::function("IF", vec![equal, null, bytes]);
                 }
                 return;
             }
             "field" if args.iter().any(|arg| self.is_number(arg)) => 0..usize::MAX,
-            _ => return,
+            name => match number_arguments(name) {
+                Some(numbers) => numbers,
+                None => return,
+            },
         };
+        if matches!(
+            name.as_str(),
+            "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor"
+        ) {
+            if let Some(first) = args.first_mut() {
+                self.double(first);
+            }
+        }
         for arg in args.into_iter().skip(numbers.start).take(numbers.len()) {
             self.number(arg);
         }
@@ -600,4 +641,27 @@ fn is_numeric(ty: &ColumnType) -> bool {
             | ColumnType::Float
             | ColumnType::Decimal(..)
     )
+}
+
+/// The arguments the function `name` reads as numbers: from one position on, up
+/// to another. `ABS()` and those that round read their first as a DOUBLE.
+pub(crate) fn number_arguments(name: &str) -> Option<std::ops::Range<usize>> {
+    Some(match name {
+        "abs" | "round" | "truncate" | "ceil" | "ceiling" | "floor" => 1..2,
+        "mod" | "pow" | "power" | "sqrt" | "exp" | "ln" | "log" | "log2" | "log10" | "sin"
+        | "cos" | "tan" | "cot" | "asin" | "acos" | "atan" | "atan2" | "degrees" | "radians"
+        | "sign" | "sum" | "avg" | "bin" | "oct" | "char" | "interval" | "maketime"
+        | "makedate" | "space" | "bit_count" | "sleep" | "from_days" | "sec_to_time"
+        | "inet_ntoa" | "conv" | "period_add" | "period_diff" | "random_bytes" | "format_bytes"
+        | "format_pico_time" => 0..usize::MAX,
+        "if" | "elt" | "format" | "make_set" | "export_set" | "benchmark" | "from_unixtime" => 0..1,
+        "left" | "right" | "repeat" | "substring" | "substr" | "mid" | "sha2" | "uuid_to_bin"
+        | "bin_to_uuid" => 1..usize::MAX,
+        "lpad" | "rpad" => 1..2,
+        "insert" => 1..3,
+        "locate" | "substring_index" => 2..3,
+        "regexp_instr" | "regexp_substr" => 2..usize::MAX,
+        "regexp_replace" => 3..usize::MAX,
+        _ => return None,
+    })
 }

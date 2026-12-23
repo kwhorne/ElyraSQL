@@ -17,12 +17,18 @@ mod account_session_tests;
 #[cfg(test)]
 mod account_statement_tests;
 mod aggregate;
+#[cfg(test)]
+mod aggregate_function_tests;
 mod aggspill;
 mod aiembed;
 #[cfg(test)]
 mod before_trigger_sql_tests;
+mod bits;
+mod builtin;
+mod callform;
 mod catalog;
 mod cexpr;
+mod charset;
 mod colcache;
 mod collationfn;
 pub mod collmig;
@@ -48,6 +54,10 @@ mod ft;
 mod fullgroup;
 #[cfg(test)]
 mod function_compat_tests;
+#[cfg(test)]
+mod function_net_date_tests;
+#[cfg(test)]
+mod function_string_tests;
 #[cfg(test)]
 mod global_variable_tests;
 #[cfg(test)]
@@ -86,6 +96,9 @@ mod nestjoin;
 mod numtype;
 #[cfg(test)]
 mod only_full_group_by_tests;
+#[cfg(test)]
+mod operand_tests;
+mod operands;
 mod opprec;
 pub mod params;
 mod partdef;
@@ -107,6 +120,9 @@ mod proc;
 mod procrun;
 #[cfg(test)]
 mod recorded;
+mod regexfn;
+#[cfg(test)]
+mod regexp_function_tests;
 mod renameuser;
 #[cfg(test)]
 mod role_host_tests;
@@ -124,6 +140,7 @@ mod routineddl;
 mod routinegrant;
 mod rowcmp;
 mod rowdec;
+mod rowkey;
 mod runas;
 #[cfg(test)]
 mod savepoint_tests;
@@ -158,6 +175,7 @@ pub use sessfn::Identity;
 mod session;
 mod setvar;
 mod signal;
+mod sleep;
 mod sort;
 pub mod sqllex;
 pub mod sqlprepare;
@@ -166,6 +184,7 @@ mod stmtform;
 mod stored_function_tests;
 mod storedfn;
 mod stream;
+mod strfn;
 mod sysvars;
 mod tableopts;
 mod trigger;
@@ -173,6 +192,7 @@ mod trigger;
 mod trigger_order_tests;
 mod unknownfn;
 mod users;
+mod uservar;
 mod vartype;
 mod viewtype;
 mod vindex;
@@ -1469,16 +1489,31 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Value> {
+        let collated = self.scalar_collated(expr, privilege, user, sess).await?;
+        Ok(collated.0)
+    }
+
+    /// [`Self::scalar`], and the collation of a string that has another than
+    /// the default.
+    async fn scalar_collated(
+        &self,
+        expr: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<(Value, Option<String>)> {
         let expr = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
-        if !procrun::is_query(&expr) {
-            return exec::eval_scalar_as(sess, &expr);
+        if !procrun::is_query(&expr) && !contains_ci(&expr, "binary ") {
+            return exec::eval_scalar_collated(sess, &expr);
         }
         let query = format!("SELECT {expr}");
         let (row_count, found_rows) = (sess.row_count(), sess.found_rows());
-        let row = Box::pin(self.select_into_row(&query, 1, privilege, user, sess)).await?;
+        let (schema, row, _) =
+            Box::pin(self.select_into_row(&query, 1, privilege, user, sess)).await?;
         sess.set_row_count(row_count);
         sess.set_found_rows(found_rows);
-        Ok(row.1.and_then(|mut row| row.pop()).unwrap_or(Value::Null))
+        let value = row.and_then(|mut row| row.pop()).unwrap_or(Value::Null);
+        Ok((value, collationfn::other_name_of_column(&schema.columns[0])))
     }
 
     /// Run any trigger bodies queued by the last DML (with definer/admin rights),
@@ -2033,8 +2068,9 @@ impl Engine {
                 if let Some(eq) = rest.find('=') {
                     let name = rest[..eq].trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
-                    let v = self.scalar(expr, privilege, user, sess).await?;
-                    sess.set_user_var(&name, v);
+                    let (v, collation) =
+                        Box::pin(self.scalar_collated(expr, privilege, user, sess)).await?;
+                    sess.set_user_var_as(&name, v, collation);
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
             }
@@ -2880,14 +2916,16 @@ impl Engine {
                 {
                     return Err(Error::UndeclaredVariable(name.clone()));
                 }
-                let (_, row, more) = self
+                let (schema, row, more) = self
                     .select_into_row(&query, targets.len(), privilege, user, sess)
                     .await?;
                 let found = u64::from(row.is_some());
                 if let Some(row) = row {
-                    for (target, value) in targets.iter().zip(row) {
+                    let row = schema.columns.iter().zip(row);
+                    for (target, (column, value)) in targets.iter().zip(row) {
                         if let IntoTarget::User(name) = target {
-                            sess.set_user_var(name, value);
+                            let collation = collationfn::other_name_of_column(column);
+                            sess.set_user_var_as(name, value, collation);
                         }
                     }
                 }
@@ -3356,11 +3394,6 @@ impl Engine {
         if let Some(rewritten) = rewrite_comma_update(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
-        // Rewrite unary bitwise-NOT `~x` into `(x ^ 18446744073709551615)` (the
-        // parser has no `~` prefix); the result is BIGINT UNSIGNED.
-        if let Some(rewritten) = rewrite_tilde(&subst_sql) {
-            subst_sql = Cow::Owned(rewritten);
-        }
         if let Some(rewritten) = strip_update_histogram(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
@@ -3711,7 +3744,12 @@ impl Engine {
             // And so does one that calls a stored function, which is not to
             // write a table the statement uses either.
             let calls = Box::pin(storedfn::called(sess, &stmt)).await?;
-            if calls {
+            if calls
+                || matches!(
+                    *stmt,
+                    Statement::CreateTable(_) | Statement::AlterTable { .. }
+                )
+            {
                 storedfn::refuse_in_definition(&stmt)?;
             }
             let _running = calls.then(|| storedfn::run(sess, &stmt, privilege, user));
@@ -4081,7 +4119,7 @@ impl Engine {
                     }
                     exec::select(sess, &self.vindex, &q).await
                 } else {
-                    eval::eval_literal_select(&q)
+                    eval::eval_literal_select(&q).await
                 }
             }
             Statement::CreateTable(ct) => {
@@ -4530,7 +4568,7 @@ impl Engine {
             let text = exec::substitute_uvars(&assignment.value, &uvars);
             let text = exec::substitute_system_vars(&text, |name| sess.system_var(name));
             let Some((scope, name)) = &assignment.variable else {
-                let value = self.scalar(&text, privilege, user, sess).await?;
+                let value = self.scalar_collated(&text, privilege, user, sess).await?;
                 settings.push((assignment, Err(value)));
                 continue;
             };
@@ -4557,9 +4595,9 @@ impl Engine {
         }
         for (assignment, setting) in settings {
             match (setting, &assignment.variable) {
-                (Err(value), _) => {
+                (Err((value, collation)), _) => {
                     let name = assignment.target.trim_start_matches('@').trim();
-                    sess.set_user_var(name, value);
+                    sess.set_user_var_as(name, value, collation);
                 }
                 (Ok(setting), Some((Scope::Session, _))) => {
                     take_session_setting(sess, &setting).await?;
@@ -5392,7 +5430,9 @@ pub(crate) fn rewrite_introducers<V: sqlparser::ast::VisitMut>(stmt: &mut V) -> 
                 ("_binary", SqlValue::HexStringLiteral(_)) => Some(value.clone()),
                 ("_utf8mb4" | "_utf8mb3" | "_utf8", SqlValue::HexStringLiteral(hex)) => {
                     let text = hexlit::bytes(hex).and_then(|b| String::from_utf8(b).ok());
-                    Some(text.map_or_else(|| value.clone(), SqlValue::SingleQuotedString))
+                    // Bytes that are no text stay, for `hexlit` to refuse.
+                    marked |= text.is_none();
+                    text.map(SqlValue::SingleQuotedString)
                 }
                 ("_utf8mb4" | "_utf8mb3" | "_utf8", _) => Some(value.clone()),
                 _ => None,
@@ -9312,134 +9352,6 @@ fn parse_dml_limit(sql: &str) -> Option<DmlLimit> {
     None
 }
 
-/// Rewrite MySQL's unary bitwise-NOT `~<operand>` into `(<operand> ^
-/// 18446744073709551615)` (XOR with all-ones = 64-bit NOT), which the parser
-/// accepts and the evaluator computes as `BIGINT UNSIGNED` (see `Value::UInt`).
-/// The MySQL/generic dialects have no prefix parser for `~`, so this bridges it.
-/// Quote-aware; processes right-to-left so nested `~~x` works. Returns None if
-/// there is no `~`, or if any `~`'s operand isn't a shape we can bound
-/// safely (then the original is left to fail parsing rather than be mis-scoped).
-fn rewrite_tilde(sql: &str) -> Option<String> {
-    if !sql.contains('~') {
-        return None;
-    }
-    let mut s = sql.to_string();
-    // Rewrite the right-most `~` each pass until none remain (nested `~~x` works
-    // because the inner one becomes `(...)` before the outer is processed).
-    while let Some(p) = last_tilde(&s) {
-        // Operand starts at the first non-space after `~`.
-        let b = s.as_bytes();
-        let mut j = p + 1;
-        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-            j += 1;
-        }
-        let Some(end) = tilde_operand_end(&s, j) else {
-            return None; // un-boundable operand -> abandon the rewrite
-        };
-        let operand = &s[j..end];
-        let replaced = format!("({operand} ^ 18446744073709551615)");
-        s = format!("{}{}{}", &s[..p], replaced, &s[end..]);
-    }
-    Some(s)
-}
-
-/// Byte offset of the right-most `~` that is outside any string literal, in
-/// parentheses or not.
-fn last_tilde(s: &str) -> Option<usize> {
-    crate::sqllex::code_bytes(s)
-        .filter(|c| c.byte == b'~')
-        .last()
-        .map(|c| c.index)
-}
-
-/// End (exclusive) of the string literal without a backslash or a doubled
-/// quote that starts with the quote at byte `start`.
-fn string_literal_end(s: &str, start: usize) -> Option<usize> {
-    let body = s.get(start + 1..)?;
-    let end = body.find(['\'', '\\'])?;
-    let after = &body[end..];
-    (after.starts_with('\'') && !after.starts_with("''")).then_some(start + end + 2)
-}
-
-/// End (exclusive) of the unary operand starting at byte `start`, for the safe
-/// shapes: parenthesised expr, number, backtick/plain identifier chain
-/// (optionally a function call). Returns None for anything else.
-fn tilde_operand_end(s: &str, start: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    if start >= b.len() {
-        return None;
-    }
-    match b[start] {
-        b'(' => matching_paren_end(s, start),
-        // `x'0F'`, `b'101'`, `'5'`.
-        b'x' | b'X' | b'b' | b'B' if b.get(start + 1) == Some(&b'\'') => {
-            string_literal_end(s, start + 1)
-        }
-        b'\'' => string_literal_end(s, start),
-        // `0x0F`, `0b101`.
-        b'0' if matches!(b.get(start + 1), Some(b'x' | b'b')) => {
-            let digits = b[start + 2..].iter();
-            Some(start + 2 + digits.take_while(|c| c.is_ascii_hexdigit()).count())
-        }
-        b'0'..=b'9' => {
-            let mut i = start;
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-            }
-            Some(i)
-        }
-        b'`' => {
-            // backtick identifier, then optional `.col` / call
-            let mut i = start + 1;
-            while i < b.len() && b[i] != b'`' {
-                i += 1;
-            }
-            if i >= b.len() {
-                return None;
-            }
-            i += 1; // closing backtick
-            ident_tail_end(s, i)
-        }
-        c if c.is_ascii_alphabetic() || c == b'_' || c == b'@' => {
-            let mut i = start;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'@') {
-                i += 1;
-            }
-            ident_tail_end(s, i)
-        }
-        _ => None,
-    }
-}
-
-/// Extend an identifier operand across `.member` and a trailing `(...)` call.
-fn ident_tail_end(s: &str, mut i: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    loop {
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            if i < b.len() && b[i] == b'`' {
-                i += 1;
-                while i < b.len() && b[i] != b'`' {
-                    i += 1;
-                }
-                if i >= b.len() {
-                    return None;
-                }
-                i += 1;
-            } else {
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'@')
-                {
-                    i += 1;
-                }
-            }
-        } else if i < b.len() && b[i] == b'(' {
-            return matching_paren_end(s, i);
-        } else {
-            return Some(i);
-        }
-    }
-}
-
 /// End (exclusive) of a balanced parenthesised group starting at `start` (`(`),
 /// quote-aware. None if unbalanced.
 fn matching_paren_end(s: &str, start: usize) -> Option<usize> {
@@ -9495,9 +9407,6 @@ pub fn fuzz_preprocess_parse(sql: &str) {
         s = x;
     }
     if let Some(x) = rewrite_comma_update(&s) {
-        s = x;
-    }
-    if let Some(x) = rewrite_tilde(&s) {
         s = x;
     }
     if let Some(x) = strip_update_histogram(&s) {

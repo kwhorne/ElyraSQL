@@ -98,6 +98,11 @@ pub struct AggSpec {
     pub func: AggFunc,
     pub arg_col: Option<usize>,
     pub distinct: bool,
+    /// `GROUP_CONCAT(DISTINCT a, b)`: the column that tells its rows apart,
+    /// where that is not `arg_col`. A NULL there is a row not counted.
+    pub distinct_col: Option<usize>,
+    /// The strings `GROUP_CONCAT` joins are binary, and so is what it gives.
+    pub binary: bool,
     /// Collation of the argument: what `DISTINCT` counts as one value and how
     /// `MIN`/`MAX` order text. A `_bin` column, or `COLLATE utf8mb4_bin`, is
     /// exact; the default folds case and accents.
@@ -134,7 +139,7 @@ struct Acc {
     bits_init: bool,
     extreme: Option<Value>,
     distinct: HashSet<Vec<u8>>,
-    concat: Vec<String>,
+    concat: Vec<Vec<u8>>,
     /// Sort keys for `concat`, one entry per collected value (empty when the
     /// aggregate has no ORDER BY).
     concat_keys: Vec<Vec<Value>>,
@@ -327,15 +332,30 @@ impl GroupAggregator {
 
     /// Finalise into `(group sample row, aggregate results)` pairs, in first-
     /// seen group order.
-    pub fn into_groups(self) -> Vec<(Vec<Value>, Vec<Value>)> {
+    ///
+    /// `cut` is told the value each `GROUP_CONCAT` was cut at, if it was,
+    /// counted over all the groups as MySQL's warning 1260 counts.
+    pub fn into_groups(self, mut cut: impl FnMut(usize)) -> Vec<(Vec<Value>, Vec<Value>)> {
         let GroupAggregator { aggs, groups, .. } = self;
+        let mut before = vec![0; aggs.len()];
         groups
             .into_iter()
             .map(|(_k, (sample, accs))| {
                 let results = accs
                     .iter()
                     .zip(&aggs)
-                    .map(|(acc, spec)| finish(acc, spec))
+                    .zip(&mut before)
+                    .map(|((acc, spec), before)| {
+                        if spec.func != AggFunc::GroupConcat {
+                            return finish(acc, spec);
+                        }
+                        let (value, cut_at) = concatenated(acc, spec);
+                        if let Some(at) = cut_at {
+                            cut(*before + at);
+                        }
+                        *before += cut_at.unwrap_or(acc.concat.len());
+                        value
+                    })
                     .collect();
                 (sample, results) // move the sample row -- no clone
             })
@@ -468,11 +488,11 @@ fn update(acc: &mut Acc, spec: &AggSpec, val: Option<Value>, row: &[Value]) {
         AggFunc::GroupConcat => {
             if let Some(v) = val {
                 if !v.is_null() {
-                    let s = v.to_wire_string().unwrap_or_default();
-                    let keep = if distinct {
-                        acc.distinct.insert(v.collation_key_coll(spec.collation))
-                    } else {
-                        true
+                    let keep = match (distinct, spec.distinct_col.and_then(|c| row.get(c))) {
+                        (false, _) => true,
+                        (true, None) => acc.distinct.insert(v.collation_key_coll(spec.collation)),
+                        (true, Some(Value::Bytes(key))) => acc.distinct.insert(key.clone()),
+                        (true, Some(_)) => false,
                     };
                     if keep {
                         if !spec.order.is_empty() {
@@ -483,7 +503,11 @@ fn update(acc: &mut Acc, spec: &AggSpec, val: Option<Value>, row: &[Value]) {
                                     .collect(),
                             );
                         }
-                        acc.concat.push(s);
+                        acc.concat.push(match v {
+                            Value::Bytes(bytes) => bytes,
+                            Value::Text(text) => text.into_bytes(),
+                            v => v.to_wire_string().unwrap_or_default().into_bytes(),
+                        });
                     }
                 }
             }
@@ -646,6 +670,66 @@ fn merge_acc(a: &mut Acc, b: Acc, spec: &AggSpec) {
     }
 }
 
+/// What `GROUP_CONCAT` makes of its values, and which of them, from 1, was cut
+/// at `group_concat_max_len`.
+fn concatenated(acc: &Acc, spec: &AggSpec) -> (Value, Option<usize>) {
+    if acc.concat.is_empty() {
+        return (Value::Null, None);
+    }
+    let mut order: Vec<usize> = (0..acc.concat.len()).collect();
+    // Sorted here rather than while collecting, so the result is the same
+    // whether the rows arrived in one pass or as merged partial aggregates.
+    if !spec.order.is_empty() && acc.concat_keys.len() == acc.concat.len() {
+        let by_keys = |x: usize, y: usize| {
+            for (i, &(_, asc)) in spec.order.iter().enumerate() {
+                let (Some(a), Some(b)) = (acc.concat_keys[x].get(i), acc.concat_keys[y].get(i))
+                else {
+                    continue;
+                };
+                let coll = spec.order_collations.get(i).copied().unwrap_or_default();
+                let ord = a.total_cmp_coll(b, coll);
+                let ord = if asc { ord } else { ord.reverse() };
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            // Of equal ones MySQL puts the last read first.
+            y.cmp(&x)
+        };
+        order.sort_unstable_by(|&x, &y| by_keys(x, y));
+    }
+    let separator = spec.separator.as_deref().unwrap_or(",").as_bytes();
+    let limit = spec.group_concat_max_len.unwrap_or(usize::MAX);
+    let mut out = Vec::new();
+    let mut cut = None;
+    for (n, &i) in order.iter().enumerate() {
+        if n > 0 {
+            out.extend_from_slice(separator);
+        }
+        out.extend_from_slice(&acc.concat[i]);
+        if out.len() > limit {
+            out.truncate(limit);
+            cut = Some(n + 1);
+            break;
+        }
+    }
+    if spec.binary {
+        return (Value::Bytes(out), cut);
+    }
+    let text = match String::from_utf8(out) {
+        Ok(text) => text,
+        // Cut inside a character, which goes with it.
+        Err(error) if cut.is_some() => {
+            let whole = error.utf8_error().valid_up_to();
+            let mut bytes = error.into_bytes();
+            bytes.truncate(whole);
+            String::from_utf8(bytes).unwrap_or_default()
+        }
+        Err(error) => String::from_utf8_lossy(error.as_bytes()).into_owned(),
+    };
+    (Value::Text(text), cut)
+}
+
 fn finish(acc: &Acc, spec: &AggSpec) -> Value {
     match spec.func {
         AggFunc::JsonArrayAgg => {
@@ -662,41 +746,7 @@ fn finish(acc: &Acc, spec: &AggSpec) -> Value {
                 Value::Json(elyra_core::json::Json::Obj(acc.json_members.clone()).to_json_string())
             }
         }
-        AggFunc::GroupConcat => {
-            if acc.concat.is_empty() {
-                Value::Null
-            } else {
-                let sep = spec.separator.as_deref().unwrap_or(",");
-                // Apply the aggregate's own ORDER BY here rather than while
-                // collecting, so the result is the same whether the rows arrived in
-                // one pass or as merged partial aggregates.
-                let text = if spec.order.is_empty() || acc.concat_keys.len() != acc.concat.len() {
-                    acc.concat.join(sep)
-                } else {
-                    let mut idx: Vec<usize> = (0..acc.concat.len()).collect();
-                    idx.sort_by(|&x, &y| {
-                        for (i, &(_, asc)) in spec.order.iter().enumerate() {
-                            let a = acc.concat_keys[x].get(i);
-                            let b = acc.concat_keys[y].get(i);
-                            let coll = spec.order_collations.get(i).copied().unwrap_or_default();
-                            let ord = match (a, b) {
-                                (Some(a), Some(b)) => a.total_cmp_coll(b, coll),
-                                _ => Ordering::Equal,
-                            };
-                            let ord = if asc { ord } else { ord.reverse() };
-                            if ord != Ordering::Equal {
-                                return ord;
-                            }
-                        }
-                        Ordering::Equal
-                    });
-                    let ordered: Vec<&str> =
-                        idx.into_iter().map(|i| acc.concat[i].as_str()).collect();
-                    ordered.join(sep)
-                };
-                Value::Text(truncate_utf8(text, spec.group_concat_max_len))
-            }
-        }
+        AggFunc::GroupConcat => concatenated(acc, spec).0,
         AggFunc::Facet => {
             // value -> count as a JSON object, ordered by count desc then value
             // asc (deterministic); optionally capped to the top-N values.
@@ -809,21 +859,6 @@ fn finish(acc: &Acc, spec: &AggSpec) -> Value {
             u64::MAX
         }),
     }
-}
-
-fn truncate_utf8(mut text: String, max_len: Option<usize>) -> String {
-    let Some(max_len) = max_len else {
-        return text;
-    };
-    if text.len() <= max_len {
-        return text;
-    }
-    let mut end = max_len;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.truncate(end);
-    text
 }
 
 fn num(v: &Value) -> Option<f64> {

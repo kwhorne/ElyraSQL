@@ -27,6 +27,8 @@ pub struct RowStream {
     diagnostics: Option<std::sync::Arc<crate::diag::Diagnostics>>,
     /// What stops the statement while its rows are read.
     cancel: Option<std::sync::Arc<elyra_core::cancel::QueryCancel>>,
+    /// Its row is there, whatever was killed while it was computed.
+    settled: bool,
     /// `FOUND_ROWS()` of the session that reads the rows, and the rows the
     /// query left out or has returned.
     found: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, usize)>,
@@ -165,6 +167,7 @@ impl RowStream {
             schema,
             diagnostics: None,
             cancel: None,
+            settled: false,
             found: None,
             src: Source::Literal(rows.into_iter()),
         }
@@ -191,6 +194,7 @@ impl RowStream {
             schema: spec.out_schema,
             diagnostics: None,
             cancel: Some(cancel),
+            settled: false,
             found: None,
             src: Source::Scan(Box::new(Scan {
                 snapshot: db.snapshot()?,
@@ -232,6 +236,7 @@ impl RowStream {
             schema,
             diagnostics: None,
             cancel: None,
+            settled: false,
             found: None,
             src: Source::Spill(Spill {
                 reader: BufReader::new(file),
@@ -243,7 +248,16 @@ impl RowStream {
 
     /// Stop reading rows when `cancel` stops the statement they are of.
     pub fn set_cancel(&mut self, cancel: std::sync::Arc<elyra_core::cancel::QueryCancel>) {
-        self.cancel = Some(cancel);
+        if !self.settled {
+            self.cancel = Some(cancel);
+        }
+    }
+
+    /// Send the rows even if the statement was killed: a `SELECT SLEEP(9)`
+    /// answers with what the sleep it was killed in did.
+    pub(crate) fn settled(mut self) -> Self {
+        self.settled = true;
+        self
     }
 
     /// Whether [`count_in`](Self::count_in) was asked for already.

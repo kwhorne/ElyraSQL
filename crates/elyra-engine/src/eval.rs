@@ -11,7 +11,7 @@ use crate::stream::RowStream;
 use crate::QueryResult;
 
 /// Evaluate a `SELECT` without a `FROM` clause (literals/arithmetic).
-pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
+pub async fn eval_literal_select(q: &Query) -> Result<QueryResult> {
     let select = match q.body.as_ref() {
         SetExpr::Select(s) => s,
         _ => {
@@ -29,22 +29,26 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         let (name, expr) = match item {
             SelectItem::UnnamedExpr(e) => (e.to_string(), e),
             SelectItem::ExprWithAlias { expr, alias } => (alias.value.clone(), expr),
+            SelectItem::Wildcard(_) => return Err(no_tables()),
             other => {
                 return Err(Error::Unsupported(format!(
                     "projection item not supported: {other}"
                 )))
             }
         };
-        let value = eval_expr(expr)?;
+        let value = match crate::sleep::select_item(expr).await {
+            Some(slept) => slept?,
+            None => crate::sleep::answering(|| eval_expr(expr))?,
+        };
         let ty = match &value {
             // `'2024-01-31' + INTERVAL 1 DAY` is text, its date sent as such.
             _ if crate::predicate::is_interval_text(expr, &|_| None) => ColumnType::Text,
             // `TIMESTAMP('abc')` is a NULL DATETIME.
             // `NULL = 1` is a NULL BIGINT.
             Value::Null if crate::aggregate::is_predicate(expr) => ColumnType::Int,
-            Value::Null => {
-                crate::predicate::time_arith_type(expr, &|_| None).unwrap_or(ColumnType::Text)
-            }
+            Value::Null => crate::predicate::time_arith_type(expr, &|_| None)
+                .or_else(|| crate::hybrid::expression_type(expr, &|_| None))
+                .unwrap_or(ColumnType::Text),
             value => infer_type(value),
         };
         let _ = i;
@@ -74,10 +78,8 @@ pub fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         row.append(&mut values[0]);
     }
 
-    Ok(QueryResult::Rows(RowStream::literal(
-        Schema::new(columns),
-        vec![row],
-    )))
+    let rows = RowStream::literal(Schema::new(columns), vec![row]);
+    Ok(QueryResult::Rows(rows.settled()))
 }
 
 pub fn eval_expr(expr: &Expr) -> Result<Value> {
@@ -119,12 +121,17 @@ pub fn eval_expr(expr: &Expr) -> Result<Value> {
     }
 }
 
+/// `SELECT *` without a table.
+pub(crate) fn no_tables() -> Error {
+    Error::Raised(1096, "No tables used".into())
+}
+
 pub(crate) fn literal(v: &SqlValue) -> Result<Value> {
     match v {
         SqlValue::Number(n, _) => number_literal(n),
-        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => {
-            Ok(Value::Text(s.clone()))
-        }
+        SqlValue::SingleQuotedString(s)
+        | SqlValue::DoubleQuotedString(s)
+        | SqlValue::NationalStringLiteral(s) => Ok(Value::Text(s.clone())),
         SqlValue::HexStringLiteral(hex) => decode_hex_literal(hex).map(Value::Bytes),
         SqlValue::Boolean(b) => Ok(Value::Bool(*b)),
         SqlValue::Null => Ok(Value::Null),

@@ -8,6 +8,42 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Upgrading
 
+- **Binary strings are compared exactly in more places.** `UNHEX`, `CHAR`,
+  `FROM_BASE64`, `COMPRESS` and `CONVERT(s USING binary)` return binary
+  strings, as in MySQL: `UNHEX('41') = 'a'` is false now, and a client gets
+  bytes. `CHAR(65 USING utf8mb4)` or `CONVERT(x USING utf8mb4)` gives text.
+  `UPPER` and `LOWER` leave a binary string as it is.
+- **A user variable keeps the collation of its string.** After `SET @u = 'A'
+  COLLATE utf8mb4_bin`, or `SELECT bin_column INTO @u`, `@u = 'a'` is false.
+- **More statements warn, and a strict write with such a warning is refused.**
+  `SUM` and `AVG` of text that is no number, `CAST(x AS CHAR(n))` that cuts, a
+  bit operator's string and several date functions raise 1292, and
+  `GROUP_CONCAT` past `group_concat_max_len` 1260: an `INSERT ... SELECT` that
+  stored the result fails, as in MySQL.
+- `RAND(n)` gives MySQL's sequence for `n`. The argument was ignored.
+- **`^` binds more tightly than `*`, `&` and `|`**, as in MySQL: `6 & 5 ^ 3` is 6.
+  It was 7. Parenthesised expressions are unaffected.
+- `RAND()`, `UUID()`, `NOW()`, `SLEEP()`, `USER()` and the like are refused in
+  a new generated column (3763) or CHECK (3814). Existing tables keep theirs,
+  but a dump of one is refused until the expression is changed.
+- `utc_date`, `utc_time` and `utc_timestamp` are the functions, also without
+  parentheses. Quote a column with such a name, also in a view.
+- `GROUP_CONCAT(... ORDER BY 1)` sorts by its first argument. `1` was a
+  constant, and the values came in the order found.
+- Regular expressions: an empty pattern is 3685, a binary string with a text
+  one 3995; `$` and the POSIX classes match as MySQL's do. One longer than
+  1 MiB, or whose program is, at 10 MiB, too large, is 3700: many long ones
+  could take gigabytes of memory.
+- `JSON_QUOTE` and `JSON_UNQUOTE` of a number are 3064, a NULL key of
+  `JSON_OBJECT` 3158, and a binary string as a document 3144. In a document it
+  is `base64:typeN:...`. `WHERE json_column` is true for every document but
+  the number 0, and `JSON_VALID(1)` is 0.
+- `COUNT(DISTINCT *)`, `SUM(a, b)`, and `DISTINCT` in `STDDEV`, `VARIANCE`, the
+  `BIT_` and the `JSON_` aggregates are 1064. They ran, `DISTINCT` ignored.
+- `UNIX_TIMESTAMP` of a time with a fraction is a DECIMAL, and a time read as
+  an integer is rounded to a second first.
+- A STORED generated column that uses a function whose result changed keeps its
+  values until its row is written.
 - **`ALTER TABLE ... FIRST` and `AFTER c` move the column now.** Migrations
   that have them give new tables another column order than the same migrations
   gave before; tables that exist stay as they are. An `INSERT` without a
@@ -50,6 +86,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Added
 
+- **MySQL's built-in functions**, but for a short list in [MySQL
+  compatibility](docs/mysql-compatibility.md): `QUOTE`, `MAKE_SET`,
+  `EXPORT_SET`, `INTERVAL(n, ...)`, `BIT_LENGTH`, `LOCATE` with a start,
+  `INET_ATON`, `INET6_ATON`, `INET6_NTOA`, `IS_IPV4` and its siblings,
+  `UUID_TO_BIN`, `BIN_TO_UUID`, `IS_UUID`, `MAKETIME`, `PERIOD_ADD`,
+  `PERIOD_DIFF`, `GET_FORMAT`, `COMPRESS`, `RANDOM_BYTES`, `FORMAT_BYTES`,
+  `CONVERT(s USING charset)`, `REGEXP_INSTR`, and the optional arguments of
+  the `REGEXP_` functions.
+- **`SLEEP` and `BENCHMARK`**, which hold up no other connection and end at
+  `KILL` and at `ELYRASQL_QUERY_TIMEOUT_MS`.
+- `COUNT(DISTINCT a, b)`; `SOUNDS LIKE`; `FROM DUAL` everywhere MySQL takes it;
+  `_binary b'101'`.
+- A subquery, correlated or not, as an operand of `LIKE`, `REGEXP`, `IN`,
+  `BETWEEN`, `CASE` and the rest, and in `SET @v = (SELECT ...)`.
+- `&`, `|`, `^`, `~`, `<<` and `>>` on binary strings.
 - `ALTER TABLE t ADD (a INT, b VARCHAR(5))`.
 - `RENAME TABLE a TO b, c TO d`: several tables, swaps (`a TO tmp, b TO a,
   tmp TO b`) and views, as a whole or not at all, with the rights MySQL asks
@@ -64,6 +115,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- `RPAD` and `LPAD` with an empty or NULL pad, or a negative length.
+- `JSON_QUOTE(c) = '"A"'` was false for every row.
+- `WHERE id = FLOOR(1 + RAND() * 6)` read `RAND()` once for the query when `id`
+  has an index, and so never found no row or two, as MySQL can.
+- `HEX(1.7e0)`, `NULLIF(x'05', 5)`, `STRCMP` of numbers, `GREATEST` and `LEAST`
+  of equal strings, and `ROUND`, `CEIL`, `FLOOR` and `TRUNCATE` of numbers a
+  DOUBLE does not hold exactly.
+- A string is read as a number once for an `IN` list, with one warning.
+- `SELECT *` without a table is 1096.
 - **`ALTER TABLE ... ADD`, `MODIFY` and `CHANGE` ignored `FIRST` and `AFTER
   c`**, so `INSERT INTO t VALUES (...)` and `SELECT *` had another column
   order than MySQL. An unknown column after `AFTER` is 1054.

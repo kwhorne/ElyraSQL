@@ -165,9 +165,19 @@ pub(crate) fn check_double_text(text: &str) -> Result<()> {
     truncated("DOUBLE", text)
 }
 
+/// 1292 for a string `DIV` reads a DECIMAL from; an empty one is none either.
+pub(crate) fn check_decimal(value: &elyra_core::Value) -> Result<()> {
+    match string_text(value) {
+        Some(text) if text.trim().is_empty() || !is_double_text(&text) => {
+            truncated("DECIMAL", &text)
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The text of a string a number is read from, a binary one's too. MySQL's
 /// messages write a byte that is no character as `\xFF`.
-fn string_text(value: &elyra_core::Value) -> Option<std::borrow::Cow<'_, str>> {
+pub(crate) fn string_text(value: &elyra_core::Value) -> Option<std::borrow::Cow<'_, str>> {
     match value {
         elyra_core::Value::Text(text) => Some(text.as_str().into()),
         elyra_core::Value::Bytes(bytes) => Some(match std::str::from_utf8(bytes) {

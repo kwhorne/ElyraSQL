@@ -575,7 +575,7 @@ pub struct State {
     /// See [`Session::take_results_before_error`].
     partial_results: Mutex<Vec<PartialResult>>,
     /// Session user variables (`@name`).
-    user_vars: Mutex<std::collections::HashMap<String, elyra_core::Value>>,
+    user_vars: Mutex<crate::uservar::UserVars>,
     /// Statements made by SQL-level `PREPARE`, by lowercased name.
     sql_prepared:
         Mutex<std::collections::HashMap<String, std::sync::Arc<crate::sqlprepare::SqlPrepared>>>,
@@ -756,6 +756,9 @@ fn txn_overflow(budget: usize) -> Error {
 
 impl Session {
     pub fn new(db: Db, locks: Arc<LockManager>) -> Self {
+        let cancel = Arc::new(elyra_core::cancel::QueryCancel::new());
+        let diagnostics: Arc<crate::diag::Diagnostics> = Arc::default();
+        diagnostics.set_cancel(cancel.clone());
         let state = State {
             db,
             txn: Mutex::new(None),
@@ -788,7 +791,7 @@ impl Session {
             startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             partial_results: Mutex::default(),
-            user_vars: Mutex::new(std::collections::HashMap::new()),
+            user_vars: Mutex::default(),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
             locks,
             held_locks: Mutex::new(Vec::new()),
@@ -798,7 +801,7 @@ impl Session {
             row_count: std::sync::atomic::AtomicI64::new(-1),
             found_rows: Arc::default(),
             client_found_rows: std::sync::atomic::AtomicBool::new(false),
-            cancel: Arc::new(elyra_core::cancel::QueryCancel::new()),
+            cancel,
             identity: Mutex::new(crate::sessfn::Identity::default()),
             logged_in: std::sync::atomic::AtomicBool::new(false),
             account_gone: std::sync::atomic::AtomicBool::new(false),
@@ -814,7 +817,7 @@ impl Session {
             temp_tables_generation: std::sync::atomic::AtomicU64::new(0),
             temp_created_in_txn: Mutex::new(Vec::new()),
             temp_dropped_in_txn: Mutex::new(Vec::new()),
-            diagnostics: Arc::default(),
+            diagnostics,
             engine: std::sync::OnceLock::new(),
             used_tables: Mutex::new(Vec::new()),
             functions: Mutex::new(Vec::new()),
@@ -1054,6 +1057,7 @@ impl Session {
     /// outlives it: `COM_RESET_CONNECTION` makes a new session, and a `KILL`
     /// finds the connection all the same. For a session just made.
     pub fn with_cancel_token(mut self, cancel: Arc<elyra_core::cancel::QueryCancel>) -> Self {
+        self.diagnostics.set_cancel(cancel.clone());
         self.state_mut().cancel = cancel;
         self
     }
@@ -1177,6 +1181,7 @@ impl Session {
             error_for_division_by_zero: has_mode("ERROR_FOR_DIVISION_BY_ZERO"),
             no_zero_date: has_mode("NO_ZERO_DATE"),
             no_zero_in_date: has_mode("NO_ZERO_IN_DATE"),
+            strict: has_mode("STRICT_TRANS_TABLES") || has_mode("STRICT_ALL_TABLES"),
         };
         self.diagnostics.set_modes(modes);
         self.only_full_group_by.store(
@@ -1970,31 +1975,29 @@ impl Session {
     }
 
     pub fn set_user_var(&self, name: &str, value: elyra_core::Value) {
-        self.user_vars
-            .lock()
-            .unwrap()
-            .insert(name.to_ascii_lowercase(), value);
+        self.set_user_var_as(name, value, None);
+    }
+
+    /// Set a session user variable to a string of `collation`.
+    pub(crate) fn set_user_var_as(
+        &self,
+        name: &str,
+        value: elyra_core::Value,
+        collation: Option<String>,
+    ) {
+        self.user_vars.lock().unwrap().set(name, value, collation);
     }
 
     /// Forget a session user variable.
     pub fn remove_user_var(&self, name: &str) {
-        self.user_vars
-            .lock()
-            .unwrap()
-            .remove(&name.to_ascii_lowercase());
+        self.user_vars.lock().unwrap().remove(name);
     }
 
     /// Get a session user variable (NULL if unset).
     pub fn user_var(&self, name: &str) -> elyra_core::Value {
-        self.user_vars
-            .lock()
-            .unwrap()
-            .get(&name.to_ascii_lowercase())
-            .cloned()
-            .unwrap_or(elyra_core::Value::Null)
+        self.user_vars.lock().unwrap().value(name)
     }
 
-    /// Snapshot of all user variables (for substitution).
     pub(crate) fn sql_prepared(
         &self,
         name: &str,
@@ -2015,7 +2018,8 @@ impl Session {
         self.sql_prepared.lock().unwrap().remove(name).is_some()
     }
 
-    pub fn user_vars_snapshot(&self) -> std::collections::HashMap<String, elyra_core::Value> {
+    /// Snapshot of all user variables (for substitution).
+    pub(crate) fn user_vars_snapshot(&self) -> crate::uservar::UserVars {
         self.user_vars.lock().unwrap().clone()
     }
 

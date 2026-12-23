@@ -93,10 +93,7 @@ pub(crate) fn unary_value(op: &UnaryOperator, v: Value) -> Result<Value> {
         .map(|n| Value::Float(-n))
         .unwrap_or(Value::Null)),
         (UnaryOperator::Plus, v) => Ok(v),
-        (UnaryOperator::PGBitwiseNot, v) => Ok(match v.as_mysql_f64() {
-            Some(x) => Value::Int(!(x as i64)),
-            None => Value::Null,
-        }),
+        (UnaryOperator::PGBitwiseNot, v) => Ok(crate::bits::not(&v)),
         _ => Err(Error::Unsupported("unsupported unary operator".into())),
     }
 }
@@ -246,6 +243,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let mut saw_null = false;
             let of_list = std::cell::OnceCell::new();
             let coll = || *of_list.get_or_init(|| in_list_collation(expr, list, schema));
+            // A string is read as a number once for the whole list.
+            let mut read = false;
             for item in list {
                 let rv = against_integer_column(expr, &v, item, eval_row(item, schema, row)?);
                 if rv.is_null() {
@@ -271,7 +270,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     &v
                 };
                 temporal_against_constant(expr, v, item, &rv)?;
-                if !compared_with_constant(expr, v, item, &rv)? {
+                let again = matches!(v, Value::Text(_) | Value::Bytes(_))
+                    && is_number(&rv)
+                    && std::mem::replace(&mut read, true);
+                if !again && !compared_with_constant(expr, v, item, &rv)? {
                     crate::convert::check_comparison(v, &rv)?;
                 }
                 if compare_sql_under(v, &rv, coll) == Some(std::cmp::Ordering::Equal) {
@@ -306,7 +308,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_row(expr, schema, row)?;
             // `-e` of an ENUM is its index negated, as `e + 0` is its index.
             let v = match op {
-                UnaryOperator::Minus if is_member_column(expr, schema) => {
+                UnaryOperator::Minus | UnaryOperator::PGBitwiseNot
+                    if is_member_column(expr, schema) =>
+                {
                     member_number(expr, v, &Value::Int(0), schema)
                 }
                 _ => v,
@@ -335,7 +339,16 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 }
                 _ => v,
             };
+            // With a number among the three, two strings are numbers as well.
+            let number = is_number(&v) || is_number(&lo) || is_number(&hi);
+            let as_number = |value: &Value| match value {
+                Value::Text(_) | Value::Bytes(_) if number => value.as_mysql_f64(),
+                _ => None,
+            };
             let against = |bound: &Value| {
+                if let (Some(v), Some(bound)) = (as_number(&v), as_number(bound)) {
+                    return v.partial_cmp(&bound);
+                }
                 compare_under(&v, bound, || {
                     crate::collationfn::among([&**expr, &**low, &**high], schema)
                 })
@@ -345,10 +358,16 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             // Not `cmp`: MySQL's BETWEEN does not convert a bound to JSON, so
             // `doc BETWEEN 'a' AND 'c'` compares the document's text.
             // A string operand is read once, as MySQL reads it.
-            if !compared_with_constant(expr, &v, low, &lo)? {
+            if number && !matches!(v, Value::Date(_) | Value::DateTime(_) | Value::Time(_)) {
+                // Nothing is read for a NULL.
+                for value in [&v, &lo, &hi].into_iter().take_while(|_| !v.is_null()) {
+                    crate::convert::check_double(value)?;
+                }
+            } else if !compared_with_constant(expr, &v, low, &lo)? {
                 crate::convert::check_comparison(&v, &lo)?;
             }
-            if (!matches!(v, Value::Text(_)) || matches!(lo, Value::Text(_)))
+            if !number
+                && (!matches!(v, Value::Text(_)) || matches!(lo, Value::Text(_)))
                 && !compared_with_constant(expr, &v, high, &hi)?
             {
                 crate::convert::check_comparison(&v, &hi)?;
@@ -414,6 +433,15 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             | BinaryOperator::Gt
             | BinaryOperator::GtEq
             | BinaryOperator::Spaceship => eval_comparison(left, op, right, schema, row),
+            _ if crate::bits::is_bitwise(op)
+                && (is_member_column(left, schema) || is_member_column(right, schema)) =>
+            {
+                let index = |e: &Expr| -> Result<Value> {
+                    let v = eval_row(e, schema, row)?;
+                    Ok(member_number(e, v, &Value::Int(0), schema))
+                };
+                crate::bits::binary(index(left)?, op, index(right)?)
+            }
             _ if is_arithmetic(op)
                 && (is_quiet_string_function(left)
                     || is_quiet_string_function(right)
@@ -500,19 +528,12 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             ..
         } => {
             let text = eval_as_text(expr, schema, row)?;
-            let pat = eval_row(pattern, schema, row)?;
-            if text.is_null() || pat.is_null() {
-                return Ok(Value::Null);
-            }
-            let (t, p) = (
-                text.to_wire_string().unwrap_or_default(),
-                pat.to_wire_string().unwrap_or_default(),
-            );
-            // MySQL applies the operand's collation: case-insensitive by default,
-            // case-sensitive for a `_bin` operand.
-            let ci = cmp_collation(expr, pattern, schema) != Collation::Bin;
-            let re = compiled_regex(&p, ci)?;
-            Ok(Value::Bool(re.is_match(&t) != *negated))
+            let pattern_value = eval_row(pattern, schema, row)?;
+            // Matched under the operands' collation: letters of either case
+            // alike by default, but not for a `_bin` operand.
+            let collation = cmp_collation(expr, pattern, schema);
+            let found = crate::regexfn::like(&text, &pattern_value, collation)?;
+            Ok(found.map_or(Value::Null, |found| Value::Bool(found != *negated)))
         }
         Expr::Substring {
             expr,
@@ -522,14 +543,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         } => {
             let s = eval_as_text(expr, schema, row)?;
             let from = match substring_from {
-                Some(e) => eval_row(e, schema, row)?,
+                Some(e) => eval_integer(e, schema, row)?,
                 None => Value::Int(1),
             };
             let mut a = vec![s, from];
             if let Some(e) = substring_for {
-                a.push(eval_row(e, schema, row)?);
+                a.push(eval_integer(e, schema, row)?);
             }
-            Ok(substring(&a))
+            Ok(crate::strfn::substring(&a))
         }
         Expr::Trim {
             expr,
@@ -538,36 +559,22 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             ..
         } => {
             use sqlparser::ast::TrimWhereField;
-            let s = match eval_as_text(expr, schema, row)? {
-                Value::Null => return Ok(Value::Null),
-                v => v.to_wire_string().unwrap_or_default(),
-            };
+            let s = eval_as_text(expr, schema, row)?;
             let what = match trim_what {
-                Some(e) => eval_row(e, schema, row)?.to_wire_string(),
+                Some(e) => Some(eval_row(e, schema, row)?),
                 None => None,
             };
-            let res = match (trim_where, what.as_deref()) {
-                (Some(TrimWhereField::Leading), Some(w)) => s.trim_start_matches(w).to_string(),
-                (Some(TrimWhereField::Trailing), Some(w)) => s.trim_end_matches(w).to_string(),
-                (_, Some(w)) => s.trim_start_matches(w).trim_end_matches(w).to_string(),
-                (Some(TrimWhereField::Leading), None) => s.trim_start().to_string(),
-                (Some(TrimWhereField::Trailing), None) => s.trim_end().to_string(),
-                (_, None) => s.trim().to_string(),
-            };
-            Ok(Value::Text(res))
+            let front = !matches!(trim_where, Some(TrimWhereField::Trailing));
+            let back = !matches!(trim_where, Some(TrimWhereField::Leading));
+            crate::strfn::trim(&s, what.as_ref(), front, back)
         }
-        Expr::Ceil { expr, .. } => Ok(math1i(&[eval_row(expr, schema, row)?], f64::ceil)),
-        Expr::Floor { expr, .. } => Ok(math1i(&[eval_row(expr, schema, row)?], f64::floor)),
+        Expr::Ceil { expr, .. } => whole(&[eval_row(expr, schema, row)?], true),
+        Expr::Floor { expr, .. } => whole(&[eval_row(expr, schema, row)?], false),
         Expr::Position { expr, r#in } => {
-            let sub = eval_row(expr, schema, row)?.to_wire_string();
-            let s = eval_row(r#in, schema, row)?.to_wire_string();
-            Ok(match (sub, s) {
-                (Some(sub), Some(s)) => {
-                    let coll = || crate::collationfn::among([&**r#in], schema);
-                    Value::Int(position_of(&s, &sub, coll))
-                }
-                _ => Value::Null,
-            })
+            let sub = eval_row(expr, schema, row)?;
+            let s = eval_row(r#in, schema, row)?;
+            let collation = || crate::collationfn::among([&**r#in], schema);
+            crate::strfn::position(&s, &sub, None, &collation)
         }
         Expr::Case {
             operand,
@@ -579,17 +586,26 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 Some(o) => Some((&**o, eval_row(o, schema, row)?)),
                 None => None,
             };
+            let mut read = false;
             for (cond, res) in conditions.iter().zip(results.iter()) {
                 let hit = match &op {
                     Some((o, ov)) => {
                         let when = eval_row(cond, schema, row)?;
-                        crate::convert::check_comparison(ov, &when)?;
+                        let again = matches!(ov, Value::Text(_) | Value::Bytes(_))
+                            && is_number(&when)
+                            && std::mem::replace(&mut read, true);
+                        let index =
+                            is_number(&when).then(|| member_number(o, ov.clone(), &when, schema));
+                        let ov = index.as_ref().unwrap_or(ov);
+                        if !again {
+                            crate::convert::check_comparison(ov, &when)?;
+                        }
                         compare_under(&when, ov, || {
                             let operands = std::iter::once(*o).chain(conditions);
                             crate::collationfn::among(operands, schema)
                         }) == Some(std::cmp::Ordering::Equal)
                     }
-                    None => truthy(&eval_row(cond, schema, row)?),
+                    None => chosen(&eval_row(cond, schema, row)?),
                 };
                 if hit {
                     let v = eval_row(res, schema, row)?;
@@ -613,11 +629,11 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_operand_as(inner, data_type, schema, row)?;
             cast_value(v, data_type, &|| expr.to_string())
         }
-        // CONVERT(expr, type) and CONVERT(expr USING charset). A charset
-        // conversion is a no-op here (everything is UTF-8); a target type casts.
+        // CONVERT(expr, type) and CONVERT(expr USING charset), or both.
         Expr::Convert {
             expr: inner,
             data_type,
+            charset,
             ..
         } => {
             if let Some(ty) = data_type {
@@ -625,7 +641,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             }
             let v = match data_type {
                 Some(ty) => eval_operand_as(inner, ty, schema, row)?,
-                None => eval_as_text(inner, schema, row)?,
+                None => match crate::charset::encoded(inner, schema, row) {
+                    Some(bytes) => bytes?,
+                    None => eval_as_text(inner, schema, row)?,
+                },
+            };
+            let v = match charset {
+                Some(charset) => crate::charset::convert(v, charset)?,
+                None => v,
             };
             match data_type {
                 Some(ty) => cast_value(v, ty, &|| expr.to_string()),
@@ -705,7 +728,7 @@ pub(crate) fn in_list_collation(operand: &Expr, list: &[Expr], schema: &Schema) 
 /// Where `sub` first is in `s`, in characters from 1, or 0. Under the default
 /// collation as MySQL looks: for as many bytes as `sub` has, so `Å` is found
 /// as `å`, but `é` not as `e`.
-fn position_of(s: &str, sub: &str, collation: impl FnOnce() -> Collation) -> i64 {
+pub(crate) fn position_of(s: &str, sub: &str, collation: impl FnOnce() -> Collation) -> i64 {
     if sub.is_empty() {
         return 1;
     }
@@ -822,16 +845,14 @@ fn json_path(
     let path = match eval_row(path_expr, schema, row)? {
         Value::Text(s) | Value::Json(s) => s,
         Value::Null => return Ok(Value::Null),
-        other => {
-            return Err(Error::Type(format!(
-                "JSON path must be a string, got {other:?}"
-            )))
-        }
+        Value::Bytes(_) => return Err(binary_json()),
+        other => other.to_wire_string().unwrap_or_default(),
     };
     let parsed = match &doc {
         Value::Json(s) => elyra_core::json::parse(s),
         Value::Text(s) => elyra_core::json::parse_text(s),
         Value::Null => return Ok(Value::Null),
+        Value::Bytes(_) => return Err(binary_json()),
         _ => {
             return Err(Error::Json(
                 elyra_core::JsonError::Type,
@@ -931,7 +952,9 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                     .map(|j| j.to_unquoted())
                     .unwrap_or(s),
             ),
-            v => v,
+            Value::Null => Value::Null,
+            Value::Bytes(_) => return Err(binary_json()),
+            _ => return Err(no_string(&name)),
         });
     }
 
@@ -959,10 +982,25 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         | "json_contains_path"
         | "json_search" => {
             let args = function_arg_exprs(f)?;
-            let vals: Vec<Value> = args
+            let mut vals: Vec<Value> = args
                 .iter()
                 .map(|e| eval_row(e, schema, row))
                 .collect::<Result<_>>()?;
+            if vals.iter().any(|v| matches!(v, Value::Bytes(_))) {
+                // Which of them become a value of the document.
+                let becomes = |i: usize| match name.as_str() {
+                    "json_array" => true,
+                    "json_object" => i % 2 == 1,
+                    "json_set" | "json_insert" | "json_replace" | "json_array_append"
+                    | "json_array_insert" => i > 0 && i.is_multiple_of(2),
+                    _ => false,
+                };
+                for (i, (v, e)) in vals.iter_mut().zip(&args).enumerate() {
+                    if let (Value::Bytes(bytes), true) = (&*v, becomes(i)) {
+                        *v = Value::Text(opaque(bytes, e, schema));
+                    }
+                }
+            }
             return eval_json_fn(&name, &vals);
         }
         _ => {}
@@ -971,6 +1009,12 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     // Conditional functions (short-circuiting / NULL-aware).
     let args_exprs = function_arg_exprs(f)?;
     match name.as_str() {
+        crate::rowkey::NAME => return crate::rowkey::eval(&args_exprs, schema, row),
+        "sleep" => return crate::sleep::eval(&eval_row(args_exprs[0], schema, row)?),
+        "benchmark" => {
+            let count = eval_row(args_exprs[0], schema, row)?;
+            return crate::sleep::benchmark(&count, || eval_row(args_exprs[1], schema, row));
+        }
         "coalesce" => {
             for a in &args_exprs {
                 let v = eval_row(a, schema, row)?;
@@ -994,7 +1038,10 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
                 return Ok(v);
             }
             let collation = || crate::collationfn::among(args_exprs.iter().copied(), schema);
-            return Ok(eval_scalar(&name, &values, &collation)?.unwrap_or(Value::Null));
+            return Ok(
+                eval_scalar(&name, &values, &collation, &|i| written(args_exprs[i]))?
+                    .unwrap_or(Value::Null),
+            );
         }
         "isnull" if args_exprs.len() == 1 => {
             let v = eval_row(args_exprs[0], schema, row)?;
@@ -1006,6 +1053,15 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             if a.is_null() || b.is_null() {
                 return Ok(Value::Null);
             }
+            // As strings, whatever they are: `STRCMP(10, 9)` is -1.
+            let text = |v: Value, e: &Expr| match v {
+                Value::Text(_) | Value::Bytes(_) => v,
+                v => match crate::hybrid::temporal_text(v, e, schema) {
+                    Value::Text(text) => Value::Text(text),
+                    v => Value::Text(v.to_wire_string().unwrap_or_default()),
+                },
+            };
+            let (a, b) = (text(a, args_exprs[0]), text(b, args_exprs[1]));
             let o = compare_under(&a, &b, || {
                 cmp_collation(args_exprs[0], args_exprs[1], schema)
             });
@@ -1027,6 +1083,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         "nullif" if args_exprs.len() == 2 => {
             let a = eval_row(args_exprs[0], schema, row)?;
             let b = eval_row(args_exprs[1], schema, row)?;
+            crate::convert::check_comparison(&a, &b)?;
             let order = compare_under(&a, &b, || {
                 cmp_collation(args_exprs[0], args_exprs[1], schema)
             });
@@ -1036,7 +1093,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             });
         }
         "if" if args_exprs.len() == 3 => {
-            let c = truthy(&eval_row(args_exprs[0], schema, row)?);
+            let c = chosen(&eval_row(args_exprs[0], schema, row)?);
             let branch = if c { args_exprs[1] } else { args_exprs[2] };
             let v = eval_row(branch, schema, row)?;
             return Ok(crate::hybrid::unify_branch(
@@ -1055,6 +1112,16 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         // `TIMESTAMPADD(unit, n, d)` is `d + INTERVAL n unit`, and
         // `ADDDATE(d, n)` is `d + INTERVAL n DAY`: the value is read as an
         // interval's, so `1.5` is two days and a NULL is NULL.
+        "rand" if args_exprs.len() == 1 => {
+            let seed = eval_row(args_exprs[0], schema, row)?;
+            return Ok(Value::Float(seeded_random(args_exprs[0], &seed)));
+        }
+        "unix_timestamp" if args_exprs.len() == 1 => {
+            let v = eval_row(args_exprs[0], schema, row)?;
+            let column = |e: &Expr| column_of(e, schema).cloned();
+            let digits = unix_digits(args_exprs[0], &column);
+            return unix_timestamp(&v, digits.unwrap_or(0));
+        }
         "timestampadd" if args_exprs.len() == 3 => {
             let unit = timestamp_unit(args_exprs[0])?;
             let n = interval_amount(args_exprs[1], schema, row)?;
@@ -1084,14 +1151,30 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         .iter()
         .map(|e| eval_row(e, schema, row))
         .collect::<Result<_>>()?;
+    if matches!(args_exprs.first(), Some(Expr::Convert { .. }))
+        && crate::charset::reads_bytes(&name)
+    {
+        if let Some(bytes) = crate::charset::encoded(args_exprs[0], schema, row) {
+            argv[0] = bytes?;
+        }
+    }
     let fraction = |v: &Value| matches!(v, Value::DateTime(_) | Value::Time(_));
     if argv.iter().any(fraction) && crate::hybrid::reads_text(&name) {
-        for (v, e) in argv.iter_mut().zip(&args_exprs) {
+        let numbers = crate::hexlit::number_arguments(&name).unwrap_or(0..0);
+        for (i, (v, e)) in argv.iter_mut().zip(&args_exprs).enumerate() {
+            if numbers.contains(&i) {
+                continue;
+            }
             *v = crate::hybrid::temporal_text(std::mem::replace(v, Value::Null), e, schema);
         }
     }
+    if argv.iter().any(|v| matches!(v, Value::Float(_))) && takes_integers(&name) {
+        for (v, e) in argv.iter_mut().zip(&args_exprs) {
+            *v = as_integer(std::mem::replace(v, Value::Null), e);
+        }
+    }
     let collation = || crate::collationfn::of_search(&name, &args_exprs, schema);
-    if let Some(v) = eval_scalar(&name, &argv, &collation)? {
+    if let Some(v) = eval_scalar(&name, &argv, &collation, &|i| written(args_exprs[i]))? {
         return Ok(v);
     }
 
@@ -1118,6 +1201,40 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     }
 }
 
+/// The binary string `bytes`, of `e`, as a value in a document.
+pub(crate) fn opaque(bytes: &[u8], e: &Expr, schema: &Schema) -> String {
+    use elyra_core::json::{Json, BLOB, LONG_BLOB, MEDIUM_BLOB, VARCHAR};
+    let column = is_column_ref(e).then(|| column_of(e, schema)).flatten();
+    // A BLOB type is known by its length; a TINYBLOB has a VARBINARY's.
+    let kind = match column.map(|c| c.result_metadata.character_max_length) {
+        None => VARCHAR,
+        Some(None | Some(65_535)) => BLOB,
+        Some(Some(16_777_215)) => MEDIUM_BLOB,
+        Some(Some(u32::MAX)) => LONG_BLOB,
+        Some(Some(_)) => VARCHAR,
+    };
+    match Json::opaque(bytes, kind) {
+        Json::Str(text) => text,
+        other => other.to_json_string(),
+    }
+}
+
+/// MySQL's 3144.
+pub(crate) fn binary_json() -> Error {
+    Error::Json(
+        elyra_core::JsonError::Charset,
+        "Cannot create a JSON value from a string with CHARACTER SET 'binary'.".into(),
+    )
+}
+
+/// `JSON_QUOTE` and `JSON_UNQUOTE` take a string.
+fn no_string(name: &str) -> Error {
+    Error::Raised(
+        3064,
+        format!("Incorrect type for argument 1 in function {name}."),
+    )
+}
+
 /// Evaluate the JSON construction / manipulation / inspection functions.
 fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
     use elyra_core::json::{self, Json, SetMode};
@@ -1132,6 +1249,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             Value::Null => return Ok(None),
             Value::Json(s) => json::parse(s),
             Value::Text(s) => json::parse_text(s),
+            Value::Bytes(_) => return Err(binary_json()),
             _ => {
                 return Err(Error::Json(
                     JsonError::Type,
@@ -1150,11 +1268,33 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
     let as_str = |v: &Value| -> Result<String> {
         match v {
             Value::Text(s) | Value::Json(s) => Ok(s.clone()),
+            Value::Bytes(_) => Err(binary_json()),
             other => other
                 .to_wire_string()
                 .ok_or_else(|| Error::Type(format!("expected a string, got {other:?}"))),
         }
     };
+    let as_path = |v: &Value| -> Result<String> {
+        let path = as_str(v)?;
+        match json::is_path(&path) {
+            true => Ok(path),
+            false => Err(json_path_error(json::PathError::Invalid, &path)),
+        }
+    };
+    // A NULL path gives NULL.
+    let null_path = match name {
+        "json_contains" | "json_overlaps" if vals[0].is_null() => true,
+        "json_length" | "json_keys" | "json_remove" => vals[1..].iter().any(Value::is_null),
+        "json_contains" => vals.get(2).is_some_and(Value::is_null),
+        "json_set" | "json_insert" | "json_replace" => {
+            vals[1..].iter().step_by(2).any(Value::is_null)
+        }
+        _ => false,
+    };
+    if null_path {
+        get_doc(&vals[0])?;
+        return Ok(Value::Null);
+    }
 
     match name {
         "json_array" => Ok(Value::Json(
@@ -1166,17 +1306,28 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             }
             let mut pairs = Vec::with_capacity(vals.len() / 2);
             for kv in vals.chunks(2) {
+                if kv[0].is_null() {
+                    return Err(Error::Json(
+                        JsonError::NullKey,
+                        "JSON documents may not contain NULL member names.".into(),
+                    ));
+                }
                 pairs.push((as_str(&kv[0])?, Json::from_value(&kv[1])));
             }
             Ok(Value::Json(Json::Obj(pairs).to_json_string()))
         }
         "json_quote" => match &vals[0] {
             Value::Null => Ok(Value::Null),
-            v => Ok(Value::Json(Json::Str(as_str(v)?).to_json_string())),
+            v @ (Value::Text(_) | Value::Bytes(_)) => {
+                Ok(Value::Text(Json::Str(as_str(v)?).to_json_string()))
+            }
+            _ => Err(no_string(name)),
         },
         "json_valid" => match &vals[0] {
             Value::Null => Ok(Value::Null),
-            v => Ok(Value::Bool(json::parse(&as_str(v)?).is_some())),
+            Value::Text(s) | Value::Json(s) => Ok(Value::Bool(json::parse(s).is_some())),
+            // Only a string or a document can be one.
+            _ => Ok(Value::Bool(false)),
         },
         "json_type" => match get_doc(&vals[0])? {
             None => Ok(Value::Null),
@@ -1186,7 +1337,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             None => Ok(Value::Null),
             Some(j) => {
                 let target = match vals.get(1) {
-                    Some(p) => j.extract(&as_str(p)?),
+                    Some(p) => j.extract(&as_path(p)?),
                     None => Some(j),
                 };
                 Ok(target.map_or(Value::Null, |t| Value::Int(t.length() as i64)))
@@ -1196,7 +1347,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             None => Ok(Value::Null),
             Some(j) => {
                 let target = match vals.get(1) {
-                    Some(p) => j.extract(&as_str(p)?),
+                    Some(p) => j.extract(&as_path(p)?),
                     None => Some(j),
                 };
                 Ok(match target.and_then(|t| t.keys()) {
@@ -1212,7 +1363,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             match (target, candidate) {
                 (Some(mut t), Some(c)) => {
                     if let Some(p) = vals.get(2) {
-                        match t.extract(&as_str(p)?) {
+                        match t.extract(&as_path(p)?) {
                             Some(sub) => t = sub,
                             None => return Ok(Value::Null),
                         }
@@ -1427,7 +1578,11 @@ fn niladic_fn(name: &str) -> Option<Value> {
             | "curdate"
             | "curtime"
     )
-    .then(|| eval_scalar(&n, &[], &|| Collation::Ci).ok().flatten())
+    .then(|| {
+        eval_scalar(&n, &[], &|| Collation::Ci, &|_| String::new())
+            .ok()
+            .flatten()
+    })
     .flatten()
 }
 
@@ -1594,59 +1749,6 @@ fn wire(v: &Value) -> Option<String> {
         v.to_wire_string()
     }
 }
-/// Compile `pattern`, reusing a previously compiled regular expression when the
-/// same pattern is seen again.
-///
-/// `REGEXP` / `RLIKE` / `REGEXP_REPLACE` / `REGEXP_SUBSTR` evaluate their pattern
-/// argument **per row**, and compiling a regular expression costs orders of
-/// magnitude more than matching with it. Profiling a `WHERE s REGEXP '...'` scan
-/// showed essentially the whole query being spent inside `Regex::new`, recompiling
-/// the same constant pattern for every row.
-///
-/// The cache is bounded so a query that generates many distinct patterns (a
-/// pattern built from a column) cannot grow it without limit; on overflow it is
-/// cleared rather than evicted one by one, which keeps the hot path a single
-/// read-lock lookup with no bookkeeping.
-/// `case_insensitive` follows the operand's collation, as MySQL does: its default
-/// collation is case-insensitive (so `'Hello' REGEXP 'h'` is true), while a
-/// `_bin` operand matches case-sensitively. An inline `(?-i)` in the pattern still
-/// overrides the flag, again matching MySQL.
-fn compiled_regex(pattern: &str, case_insensitive: bool) -> Result<std::sync::Arc<regex::Regex>> {
-    use std::collections::HashMap;
-    use std::sync::{Arc, OnceLock, RwLock};
-
-    /// Distinct patterns kept per case-sensitivity before the cache is cleared.
-    const MAX_PATTERNS: usize = 256;
-
-    // One map per case-sensitivity, so a lookup can borrow the pattern instead of
-    // allocating a composite key on every row.
-    type Cache = [HashMap<String, Arc<regex::Regex>>; 2];
-    static CACHE: OnceLock<RwLock<Cache>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| RwLock::new([HashMap::new(), HashMap::new()]));
-    let slot = usize::from(case_insensitive);
-
-    // Fast path: a shared read lock, so parallel scan workers do not serialise.
-    if let Some(re) = cache.read().unwrap_or_else(|e| e.into_inner())[slot]
-        .get(pattern)
-        .cloned()
-    {
-        return Ok(re);
-    }
-
-    let re = Arc::new(
-        regex::RegexBuilder::new(pattern)
-            .case_insensitive(case_insensitive)
-            .build()
-            .map_err(|e| Error::Query(format!("invalid regular expression: {e}")))?,
-    );
-    let mut w = cache.write().unwrap_or_else(|e| e.into_inner());
-    if w[slot].len() >= MAX_PATTERNS {
-        w[slot].clear();
-    }
-    w[slot].insert(pattern.to_string(), re.clone());
-    Ok(re)
-}
-
 /// Byte budget for a single string-expanding function result (`REPEAT`, `SPACE`,
 /// `LPAD`, `RPAD`). MySQL bounds these by `max_allowed_packet` and returns NULL
 /// when the result would exceed it; ElyraSQL does the same so one expression
@@ -1654,7 +1756,7 @@ fn compiled_regex(pattern: &str, case_insensitive: bool) -> Result<std::sync::Ar
 /// Configurable via `ELYRASQL_MAX_ALLOWED_PACKET` (default 64 MiB, exactly MySQL's
 /// `max_allowed_packet` default). The same variable bounds streamed statement
 /// parameters (`COM_STMT_SEND_LONG_DATA`), matching MySQL's single knob.
-fn max_string_bytes() -> usize {
+pub(crate) fn max_string_bytes() -> usize {
     use std::sync::OnceLock;
     static CACHE: OnceLock<usize> = OnceLock::new();
     *CACHE.get_or_init(|| {
@@ -1666,25 +1768,6 @@ fn max_string_bytes() -> usize {
     })
 }
 
-/// A non-negative count from a numeric argument, or `None` when it is negative,
-/// NaN, or so large that the result could not fit the string budget. Callers turn
-/// `None` into NULL, matching MySQL's over-`max_allowed_packet` behaviour.
-fn expand_count(n: f64, unit_bytes: usize) -> Option<usize> {
-    if !n.is_finite() || n < 0.0 {
-        return Some(0);
-    }
-    let limit = max_string_bytes();
-    // f64 -> usize saturates, so compare before converting.
-    if n > limit as f64 {
-        return None;
-    }
-    let count = n as usize;
-    if count.checked_mul(unit_bytes.max(1))? > limit {
-        return None;
-    }
-    Some(count)
-}
-
 fn sstr(a: &[Value], i: usize) -> Option<String> {
     a.get(i).and_then(wire)
 }
@@ -1693,17 +1776,11 @@ fn nnum(a: &[Value], i: usize) -> Option<f64> {
 }
 /// [`nnum`] for a function MySQL computes on as a DOUBLE: text that is not
 /// all a number raises 1292 (`SQRT('4x')`).
-fn dnum(a: &[Value], i: usize) -> Option<f64> {
+pub(crate) fn dnum(a: &[Value], i: usize) -> Option<f64> {
     if let Some(value) = a.get(i) {
         crate::convert::note_truth_text(value);
     }
     nnum(a, i)
-}
-fn str1(a: &[Value], f: impl Fn(String) -> String) -> Value {
-    match sstr(a, 0) {
-        Some(s) => Value::Text(f(s)),
-        None => Value::Null,
-    }
 }
 fn math1(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
     match dnum(a, 0) {
@@ -1720,14 +1797,30 @@ fn math1(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
         None => Value::Null,
     }
 }
-fn math1i(a: &[Value], f: impl Fn(f64) -> f64) -> Value {
-    match dnum(a, 0) {
-        // An approximate argument -- a DOUBLE, a string, a date or time --
-        // gives a DOUBLE in MySQL: `FLOOR(1.5e0)` is 1.0e0, not 1.
-        Some(x) if is_approximate(a.first()) => Value::Float(f(x)),
-        Some(x) => Value::Int(f(x) as i64),
-        None => Value::Null,
-    }
+
+/// `CEIL(a)` (`up`) or `FLOOR(a)`: exact for an exact number, and a DOUBLE for
+/// a DOUBLE, a string, a date or a time (`FLOOR(1.5e0)` is 1.0e0, not 1).
+fn whole(a: &[Value], up: bool) -> Result<Value> {
+    Ok(match a.first() {
+        Some(v @ (Value::Int(_) | Value::UInt(_))) => v.clone(),
+        Some(Value::Decimal(units, scale)) => {
+            let one = 10i128.pow(u32::from(*scale));
+            let down = units.div_euclid(one);
+            let n = down + i128::from(up && units.rem_euclid(one) != 0);
+            match i64::try_from(n) {
+                Ok(n) => Value::Int(n),
+                Err(_) => Value::Decimal(n, 0),
+            }
+        }
+        v => {
+            let approximate = is_approximate(v);
+            match dnum(a, 0).map(|x| if up { x.ceil() } else { x.floor() }) {
+                Some(x) if approximate => Value::Float(x),
+                Some(x) => Value::Int(x as i64),
+                None => Value::Null,
+            }
+        }
+    })
 }
 
 /// Whether MySQL computes on `v` as a DOUBLE: anything but an exact number
@@ -1776,6 +1869,25 @@ fn sql_number_text(v: &Value) -> String {
     }
 }
 
+/// `UNIX_TIMESTAMP(v)` with `digits` decimals: 0 for what is no datetime and
+/// for one before 1970 or after 3001-01-18, where MySQL's end.
+fn unix_timestamp(v: &Value, digits: u8) -> Result<Value> {
+    const LAST: i64 = 32_536_771_199;
+    match v {
+        Value::Null => return Ok(Value::Null),
+        // The number 0 is no date, and says nothing of it.
+        Value::Int(0) => return Ok(Value::Int(0)),
+        _ => {}
+    }
+    let micros = to_micros(v)?
+        .filter(|m| (0..(LAST + 1) * 1_000_000).contains(m))
+        .unwrap_or(0);
+    Ok(match digits.min(6) {
+        0 => Value::Int(micros / 1_000_000),
+        n => Value::Decimal(i128::from(micros / 10i64.pow(u32::from(6 - n))), n),
+    })
+}
+
 fn math2(a: &[Value], f: impl Fn(f64, f64) -> f64) -> Value {
     match (dnum(a, 0), dnum(a, 1)) {
         (Some(x), Some(y)) => Value::Float(f(x, y)),
@@ -1784,11 +1896,13 @@ fn math2(a: &[Value], f: impl Fn(f64, f64) -> f64) -> Value {
 }
 
 /// Dispatch scalar functions with eager, already-evaluated arguments. Returns
-/// `Ok(None)` when the name is not a known scalar function.
+/// `Ok(None)` when the name is not a known scalar function. `written` is how an
+/// argument is written, for a warning that quotes it.
 fn eval_scalar(
     name: &str,
     a: &[Value],
     collation: &dyn Fn() -> Collation,
+    written: crate::builtin::Written<'_>,
 ) -> Result<Option<Value>> {
     use std::cmp::Ordering;
     let out = match name {
@@ -1841,15 +1955,7 @@ fn eval_scalar(
             if a.is_empty() {
                 Value::Int(now_micros() / 1_000_000)
             } else {
-                if a[0].is_null() {
-                    Value::Null
-                } else {
-                    // UNIX_TIMESTAMP interprets its argument as a temporal
-                    // value. A textual datetime must be parsed before numeric
-                    // evaluation; treating its leading year as a number would
-                    // turn `2024-01-02` into `2024` instead of epoch seconds.
-                    Value::Int(to_micros(&a[0])?.map_or(0, |micros| micros / 1_000_000))
-                }
+                unix_timestamp(&a[0], 0)?
             }
         }
         "uuid" => Value::Text(gen_uuid()),
@@ -1890,7 +1996,22 @@ fn eval_scalar(
             Some(time) => add_time(&a[0], time, 1, true)?,
             None => add_time(&a[0], &Value::Time(0), 1, true)?,
         },
-        "timediff" => time_diff(&a[0], &a[1]),
+        "timediff" => {
+            let with_date = |v: &Value| matches!(v, Value::Date(_) | Value::DateTime(_));
+            let dates = a.iter().any(with_date);
+            for v in a.iter().filter(|v| !with_date(v)) {
+                let read = match dates {
+                    _ if a.iter().any(Value::is_null) => break,
+                    true if matches!(v, Value::Time(_)) => break,
+                    true => arg_datetime(v, false)?.is_some(),
+                    false => arg_time(v)?.is_some(),
+                };
+                if !read {
+                    return Ok(Some(Value::Null));
+                }
+            }
+            time_diff(&a[0], &a[1])
+        }
         "addtime" => add_time(&a[0], &a[1], 1, false)?,
         "subtime" => add_time(&a[0], &a[1], -1, false)?,
         "datediff" => match (to_micros(&a[0])?, to_micros(&a[1])?) {
@@ -1910,7 +2031,7 @@ fn eval_scalar(
             None => Value::Null,
         },
         "date_format" => match (to_micros(&a[0])?, sstr(a, 1)) {
-            (Some(m), Some(fmt)) => Value::Text(format_dt(m, &fmt)),
+            (Some(m), Some(format)) => crate::builtin::date_format(m, &format),
             _ => Value::Null,
         },
         "week" => match to_micros(&a[0])? {
@@ -1932,81 +2053,42 @@ fn eval_scalar(
             (Some(s), Some(fmt)) => str_to_date(&s, &fmt)?,
             _ => Value::Null,
         },
-        "substring_index" => match (sstr(a, 0), sstr(a, 1), nnum(a, 2)) {
-            (Some(s), Some(delim), Some(count)) => {
-                Value::Text(substring_index(&s, &delim, count as i64))
-            }
-            _ => Value::Null,
-        },
         "field" => {
             if a.is_empty() || a[0].is_null() {
                 Value::Int(0)
             } else {
-                let pos = a[1..].iter().position(|v| {
-                    compare_under(&a[0], v, collation) == Some(std::cmp::Ordering::Equal)
-                });
+                // With a number among them they are all numbers.
+                let string = |v: &Value| matches!(v, Value::Text(_) | Value::Bytes(_));
+                let doubles = a.iter().any(string) && !a.iter().all(|v| string(v) || v.is_null());
+                let mut pos = None;
+                for (i, v) in a.iter().enumerate() {
+                    if doubles {
+                        crate::convert::check_double(v)?;
+                    }
+                    let equal = match doubles {
+                        _ if i == 0 => false,
+                        true => a[0].as_mysql_f64() == v.as_mysql_f64(),
+                        false => {
+                            compare_under(&a[0], v, collation) == Some(std::cmp::Ordering::Equal)
+                        }
+                    };
+                    if equal {
+                        pos = Some(i - 1);
+                        break;
+                    }
+                }
                 Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
             }
         }
-        "elt" => match nnum(a, 0) {
-            Some(n) => {
-                let idx = n as usize;
-                if idx >= 1 && idx < a.len() {
-                    a[idx].clone()
-                } else {
-                    Value::Null
-                }
-            }
-            None => Value::Null,
-        },
         // ---- string ----
-        "concat" => {
-            let mut s = String::new();
-            for v in a {
-                match wire(v) {
-                    Some(x) => s.push_str(&x),
-                    None => return Ok(Some(Value::Null)),
-                }
-            }
-            Value::Text(s)
+        "concat" | "concat_ws" | "upper" | "ucase" | "lower" | "lcase" | "length"
+        | "octet_length" | "bit_length" | "char_length" | "character_length" | "ascii" | "ord"
+        | "reverse" | "left" | "right" | "substr" | "substring" | "mid" | "substring_index"
+        | "trim" | "ltrim" | "rtrim" | "space" | "repeat" | "replace" | "insert" | "lpad"
+        | "rpad" | "elt" | "make_set" | "export_set" | "quote" => {
+            return crate::strfn::eval(name, a)
         }
-        "concat_ws" => {
-            let sep = match sstr(a, 0) {
-                Some(s) => s,
-                None => return Ok(Some(Value::Null)),
-            };
-            let parts: Vec<String> = a[1.min(a.len())..].iter().filter_map(wire).collect();
-            Value::Text(parts.join(&sep))
-        }
-        "upper" | "ucase" => str1(a, |s| s.to_uppercase()),
-        "lower" | "lcase" => str1(a, |s| s.to_lowercase()),
-        // MySQL: LENGTH/OCTET_LENGTH are byte lengths; CHAR_LENGTH is characters.
-        "length" | "octet_length" => match &a[0] {
-            // A binary string's bytes, not its text form's.
-            Value::Bytes(b) => Value::Int(b.len() as i64),
-            _ => match sstr(a, 0) {
-                Some(s) => Value::Int(s.len() as i64),
-                None => Value::Null,
-            },
-        },
-        "char_length" | "character_length" => match sstr(a, 0) {
-            Some(s) => Value::Int(s.chars().count() as i64),
-            None => Value::Null,
-        },
-        "reverse" => str1(a, |s| s.chars().rev().collect()),
-        "trim" => str1(a, |s| s.trim().to_string()),
-        "ltrim" => str1(a, |s| s.trim_start().to_string()),
-        "rtrim" => str1(a, |s| s.trim_end().to_string()),
-        // Bounded by ELYRASQL_MAX_ALLOWED_PACKET: an oversized result is NULL, as
-        // in MySQL, rather than an unbounded allocation.
-        "space" => match nnum(a, 0).and_then(|n| expand_count(n, 1)) {
-            Some(n) => Value::Text(" ".repeat(n)),
-            None => Value::Null,
-        },
-        "bit_count" => match nnum(a, 0) {
-            Some(x) => Value::Int((x as i64 as u64).count_ones() as i64),
-            None => Value::Null,
-        },
+        "bit_count" => crate::bits::count(&a[0]),
         // TO_DAYS: MySQL's day number (TO_DAYS('1970-01-01') = 719528), which
         // counts year 0 as a common year: TO_DAYS('0000-01-01') is 1.
         "to_days" => match to_micros(&a[0])? {
@@ -2030,74 +2112,17 @@ fn eval_scalar(
         },
         "from_days" => from_days(&a[0])?,
         "makedate" => make_date(&a[0], &a[1]),
-        // INSERT(str, pos, len, newstr): replace `len` chars at 1-based `pos`.
-        "insert" => string_insert(a),
         // CONV(n, from_base, to_base): base conversion, returned as text.
         "conv" => conv_fn(a),
-        "repeat" => match (sstr(a, 0), nnum(a, 1)) {
-            (Some(s), Some(n)) => match expand_count(n, s.len()) {
-                Some(n) => Value::Text(s.repeat(n)),
-                None => Value::Null,
-            },
-            _ => Value::Null,
-        },
-        "replace" => match (sstr(a, 0), sstr(a, 1), sstr(a, 2)) {
-            (Some(s), Some(from), Some(to)) => Value::Text(if from.is_empty() {
-                s
-            } else {
-                s.replace(&from, &to)
-            }),
-            _ => Value::Null,
-        },
-        "left" => match (sstr(a, 0), nnum(a, 1)) {
-            (Some(s), Some(n)) => Value::Text(s.chars().take(n.max(0.0) as usize).collect()),
-            _ => Value::Null,
-        },
-        "right" => match (sstr(a, 0), nnum(a, 1)) {
-            (Some(s), Some(n)) => {
-                let cs: Vec<char> = s.chars().collect();
-                let start = cs.len().saturating_sub(n.max(0.0) as usize);
-                Value::Text(cs[start..].iter().collect())
-            }
-            _ => Value::Null,
-        },
-        "substr" | "substring" | "mid" => substring(a),
-        "instr" => match (sstr(a, 0), sstr(a, 1)) {
-            (Some(s), Some(sub)) => Value::Int(position_of(&s, &sub, collation)),
-            _ => Value::Null,
-        },
-        "locate" | "position" => match (sstr(a, 0), sstr(a, 1)) {
-            (Some(sub), Some(s)) => Value::Int(position_of(&s, &sub, collation)),
-            _ => Value::Null,
-        },
-        "lpad" => pad(a, true),
-        "rpad" => pad(a, false),
-        "ascii" => match sstr(a, 0) {
-            Some(s) => Value::Int(s.bytes().next().unwrap_or(0) as i64),
-            None => Value::Null,
-        },
-        // ORD: for a multi-byte first character, MySQL sums the bytes big-endian;
-        // for single-byte it equals ASCII.
-        "ord" => match sstr(a, 0) {
-            Some(s) => match s.chars().next() {
-                Some(c) => {
-                    let mut buf = [0u8; 4];
-                    let bytes = c.encode_utf8(&mut buf).as_bytes();
-                    let mut n: i64 = 0;
-                    for &b in bytes {
-                        n = n * 256 + b as i64;
-                    }
-                    Value::Int(n)
-                }
-                None => Value::Int(0),
-            },
-            None => Value::Null,
-        },
+        "instr" => return crate::strfn::position(&a[0], &a[1], None, collation).map(Some),
+        "locate" | "position" => {
+            return crate::strfn::position(&a[1], &a[0], a.get(2), collation).map(Some)
+        }
         // `CONV(x, 10, 2)` and `CONV(x, 10, 8)`, as in MySQL.
         "bin" => conv_fn(&[a[0].clone(), Value::Int(10), Value::Int(2)]),
         "oct" => conv_fn(&[a[0].clone(), Value::Int(10), Value::Int(8)]),
-        "crc32" => match sstr(a, 0) {
-            Some(s) => Value::Int(crc32(s.as_bytes()) as i64),
+        "crc32" => match crate::strfn::string(&a[0]) {
+            Some(s) => Value::UInt(u64::from(crc32(&s.bytes))),
             None => Value::Null,
         },
         // ---- math ----
@@ -2115,8 +2140,8 @@ fn eval_scalar(
                 .unwrap_or(Value::Null),
             None => Value::Null,
         },
-        "ceil" | "ceiling" => math1i(a, f64::ceil),
-        "floor" => math1i(a, f64::floor),
+        "ceil" | "ceiling" => whole(a, true)?,
+        "floor" => whole(a, false)?,
         "sign" => match dnum(a, 0) {
             Some(x) => Value::Int(if x > 0.0 {
                 1
@@ -2129,9 +2154,6 @@ fn eval_scalar(
         },
         "sqrt" => math1(a, f64::sqrt),
         "exp" => double_in_range(math1(a, f64::exp), "exp", a)?,
-        "ln" | "log" if a.len() == 1 => math1(a, f64::ln),
-        "log10" => math1(a, f64::log10),
-        "log2" => math1(a, f64::log2),
         "pi" => Value::Float(std::f64::consts::PI),
         "power" | "pow" => double_in_range(math2(a, f64::powf), "pow", a)?,
         // MOD(a, b) is the `%` operator spelled as a call, so it has to answer
@@ -2143,15 +2165,13 @@ fn eval_scalar(
             _ => Value::Null,
         },
         "round" | "truncate" => {
-            let digits = match name {
-                // ROUND's second argument is optional and defaults to 0;
-                // TRUNCATE requires it.
-                "round" => nnum(a, 1).unwrap_or(0.0),
-                _ => match nnum(a, 1) {
-                    Some(d) => d,
-                    None => return Ok(Some(Value::Null)),
-                },
-            } as i32;
+            // ROUND's second argument is optional and defaults to 0.
+            let digits = match a.get(1).map(crate::strfn::integer) {
+                None => 0,
+                Some(None) => return Ok(Some(Value::Null)),
+                // No number has as many.
+                Some(Some(n)) => n.clamp(-1000, 1000) as i32,
+            };
             let half_away = name == "round";
             match a.first() {
                 // Exact for DECIMAL and integers, which is what MySQL does.
@@ -2183,17 +2203,17 @@ fn eval_scalar(
                         }
                     }
                 }
+                Some(Value::UInt(u)) => round_decimal_digits(i128::from(*u), 0, digits, half_away)
+                    .and_then(|(n, _)| u64::try_from(n).ok())
+                    .map(Value::UInt)
+                    .ok_or_else(|| {
+                        Error::ValueOutOfRange(format!(
+                            "BIGINT UNSIGNED value is out of range in 'round({u},{digits})'"
+                        ))
+                    })?,
                 _ => match dnum(a, 0) {
                     Some(x) => {
-                        let m = 10f64.powi(digits);
-                        // MySQL rounds a DOUBLE half to even, as C's rint()
-                        // does: `ROUND(2.5e0)` and `ROUND('2.5')` are 2. Half
-                        // away from zero is for exact values only (above).
-                        let r = if half_away {
-                            (x * m).round_ties_even() / m
-                        } else {
-                            (x * m).trunc() / m
-                        };
+                        let r = round_double(x, digits, !half_away);
                         if is_approximate(a.first()) {
                             Value::Float(r)
                         } else if digits <= 0 {
@@ -2222,7 +2242,8 @@ fn eval_scalar(
                 for v in &a[1..] {
                     let (text, than) = (as_text(v), as_text(&best));
                     if let Some(ord) = compare_under(&text, &than, collation) {
-                        if (want_max && ord == Ordering::Greater)
+                        // The last of equals is the greatest, the first the least.
+                        if (want_max && ord != Ordering::Less)
                             || (!want_max && ord == Ordering::Less)
                         {
                             best = v.clone();
@@ -2263,71 +2284,34 @@ fn eval_scalar(
                 None => Value::Null,
             }
         }
-        "radians" => match nnum(a, 0) {
+        "radians" => match dnum(a, 0) {
             Some(x) => Value::Float(x.to_radians()),
             None => Value::Null,
         },
-        "degrees" => match nnum(a, 0) {
+        "degrees" => match dnum(a, 0) {
             Some(x) => Value::Float(x.to_degrees()),
             None => Value::Null,
         },
+        // Each number is its bytes, the first one not 0: `CHAR(16706)` is
+        // `AB`. NULLs are passed over.
         "char" => {
-            // Each number is its bytes, the first one not 0: `CHAR(16706)`
-            // is `AB`.
             let mut out = Vec::new();
-            for n in a.iter().filter_map(Value::as_mysql_f64) {
-                let bytes = (n as i64 as u32).to_be_bytes();
+            for n in a.iter().filter_map(crate::strfn::integer) {
+                let bytes = (n as u32).to_be_bytes();
                 let first = bytes.iter().position(|b| *b != 0).unwrap_or(3);
                 out.extend_from_slice(&bytes[first..]);
             }
-            match String::from_utf8(out) {
-                Ok(s) => Value::Text(s),
-                Err(e) => Value::Bytes(e.into_bytes()),
-            }
+            Value::Bytes(out)
         }
-        "time_to_sec" => match &a[0] {
-            Value::Time(m) => Value::Int(m / 1_000_000),
-            Value::Null => Value::Null,
-            v => match sstr(std::slice::from_ref(v), 0).and_then(|s| parse_hms(&s)) {
-                Some(sec) => Value::Int(sec),
-                None => Value::Null,
-            },
-        },
-        "sec_to_time" => match nnum(a, 0) {
-            Some(n) => Value::Time((n as i64).rem_euclid(86_400) * 1_000_000),
-            None => Value::Null,
-        },
-        "soundex" => match sstr(a, 0) {
-            Some(s) => Value::Text(soundex(&s)),
-            None => Value::Null,
-        },
-        "regexp_replace" => match (sstr(a, 0), sstr(a, 1), sstr(a, 2)) {
-            (Some(s), Some(pat), Some(rep)) => match compiled_regex(&pat, !collation().is_bin()) {
-                Ok(re) => Value::Text(re.replace_all(&s, rep.as_str()).into_owned()),
-                Err(_) => Value::Null,
-            },
-            _ => Value::Null,
-        },
-        "regexp_substr" => match (sstr(a, 0), sstr(a, 1)) {
-            (Some(s), Some(pat)) => match compiled_regex(&pat, !collation().is_bin()) {
-                Ok(re) => re
-                    .find(&s)
-                    .map(|m| Value::Text(m.as_str().to_string()))
-                    .unwrap_or(Value::Null),
-                Err(_) => Value::Null,
-            },
-            _ => Value::Null,
-        },
-        "from_unixtime" => match nnum(a, 0) {
-            Some(secs) => {
-                let m = (secs as i64).saturating_mul(1_000_000);
-                match sstr(a, 1) {
-                    Some(fmt) => Value::Text(format_dt(m, &fmt)),
-                    None => Value::DateTime(m),
-                }
+        "soundex" => match &a[0] {
+            Value::Bytes(b) => {
+                Value::Bytes(crate::strfn::soundex(&String::from_utf8_lossy(b)).into_bytes())
             }
-            None => Value::Null,
+            v => wire(v).map_or(Value::Null, |s| Value::Text(crate::strfn::soundex(&s))),
         },
+        "regexp_like" | "regexp_instr" | "regexp_substr" | "regexp_replace" => {
+            return crate::regexfn::eval(name, a, collation)
+        }
         "dayname" => match to_micros(&a[0])? {
             Some(m) => {
                 let wd = ((m.div_euclid(86_400_000_000).rem_euclid(7) + 3) % 7) as usize;
@@ -2372,31 +2356,35 @@ fn eval_scalar(
             }
             None => Value::Null,
         },
-        "md5" => match sstr(a, 0) {
+        "md5" => match crate::strfn::string(&a[0]) {
             Some(s) => {
                 use md5::{Digest, Md5};
-                Value::Text(hex_lower(&Md5::digest(s.as_bytes())))
+                Value::Text(hex_lower(&Md5::digest(&s.bytes)))
             }
             None => Value::Null,
         },
-        "sha" | "sha1" => match sstr(a, 0) {
+        "sha" | "sha1" => match crate::strfn::string(&a[0]) {
             Some(s) => {
                 use sha1::{Digest, Sha1};
-                Value::Text(hex_lower(&Sha1::digest(s.as_bytes())))
+                Value::Text(hex_lower(&Sha1::digest(&s.bytes)))
             }
             None => Value::Null,
         },
-        "sha2" => match (sstr(a, 0), nnum(a, 1)) {
+        "sha2" => match (crate::strfn::string(&a[0]), crate::strfn::integer(&a[1])) {
             (Some(s), Some(bits)) => {
                 use sha2::{Digest, Sha224, Sha256, Sha384, Sha512};
-                let h = match bits as u32 {
-                    0 | 256 => hex_lower(&Sha256::digest(s.as_bytes())),
-                    224 => hex_lower(&Sha224::digest(s.as_bytes())),
-                    384 => hex_lower(&Sha384::digest(s.as_bytes())),
-                    512 => hex_lower(&Sha512::digest(s.as_bytes())),
-                    _ => return Ok(Some(Value::Null)),
-                };
-                Value::Text(h)
+                Value::Text(match bits {
+                    0 | 256 => hex_lower(&Sha256::digest(&s.bytes)),
+                    224 => hex_lower(&Sha224::digest(&s.bytes)),
+                    384 => hex_lower(&Sha384::digest(&s.bytes)),
+                    512 => hex_lower(&Sha512::digest(&s.bytes)),
+                    _ => {
+                        crate::diag::warning(1583, || {
+                            "Incorrect parameters in the call to native function 'sha2'".into()
+                        });
+                        return Ok(Some(Value::Null));
+                    }
+                })
             }
             _ => Value::Null,
         },
@@ -2412,13 +2400,6 @@ fn eval_scalar(
                 Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
             }
             _ => Value::Null,
-        },
-        "format" => match nnum(a, 0) {
-            Some(n) => Value::Text(format_number(
-                n,
-                nnum(a, 1).unwrap_or(0.0).max(0.0) as usize,
-            )),
-            None => Value::Null,
         },
         "hex" => match &a[0] {
             Value::Null => Value::Null,
@@ -2438,23 +2419,7 @@ fn eval_scalar(
                     .collect(),
             ),
         },
-        "unhex" => match sstr(a, 0) {
-            Some(s) => {
-                let decoded: Option<Vec<u8>> = (0..s.len())
-                    .step_by(2)
-                    .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-                    .collect();
-                match decoded {
-                    Some(b) => match String::from_utf8(b.clone()) {
-                        Ok(t) => Value::Text(t),
-                        Err(_) => Value::Bytes(b),
-                    },
-                    None => Value::Null,
-                }
-            }
-            None => Value::Null,
-        },
-        _ => return Ok(None),
+        _ => return crate::builtin::eval(name, a, written),
     };
     Ok(Some(out))
 }
@@ -2513,15 +2478,14 @@ pub(crate) fn scalar_function_supported(name: &str) -> bool {
             | "vec_distance_cosine"
             | "vec_inner_product"
             | "vec_distance_ip"
-            // LN/LOG have an arity-sensitive match in `eval_scalar`; four dummy
-            // arguments below would otherwise make these supported names miss.
-            | "ln"
-            | "log"
+            | "sleep"
+            | "benchmark"
     ) {
         return true;
     }
     let dummy = [Value::Null, Value::Null, Value::Null, Value::Null];
-    matches!(eval_scalar(&name, &dummy, &|| Collation::Ci), Ok(Some(_)))
+    let value = eval_scalar(&name, &dummy, &|| Collation::Ci, &|_| String::new());
+    matches!(value, Ok(Some(_)))
 }
 
 /// Validate arities that the scalar dispatcher treats as part of a function's
@@ -2587,6 +2551,33 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         | "from_days"
         | "ascii"
         | "ord"
+        | "bit_length"
+        | "quote"
+        | "acos"
+        | "asin"
+        | "cos"
+        | "sin"
+        | "tan"
+        | "cot"
+        | "weekofyear"
+        | "inet_aton"
+        | "inet_ntoa"
+        | "inet6_aton"
+        | "inet6_ntoa"
+        | "is_ipv4"
+        | "is_ipv6"
+        | "is_ipv4_compat"
+        | "is_ipv4_mapped"
+        | "is_uuid"
+        | "random_bytes"
+        | "to_base64"
+        | "from_base64"
+        | "compress"
+        | "uncompress"
+        | "uncompressed_length"
+        | "format_bytes"
+        | "format_pico_time"
+        | "sleep"
         | "bin"
         | "oct"
         | "crc32"
@@ -2598,7 +2589,6 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         | "sqrt"
         | "exp"
         | "ln"
-        | "log"
         | "log10"
         | "log2"
         | "st_x"
@@ -2622,13 +2612,23 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         | "hex"
         | "unhex" => arity == 1,
         "datediff" | "date_format" | "str_to_date" | "repeat" | "left" | "right" | "instr"
-        | "locate" | "position" | "power" | "pow" | "mod" | "truncate" | "point"
-        | "st_distance" | "regexp_substr" | "sha2" | "find_in_set" | "format" => arity == 2,
+        | "position" | "power" | "pow" | "mod" | "truncate" | "point" | "st_distance" | "sha2"
+        | "find_in_set" | "period_add" | "period_diff" | "time_format" | "get_format"
+        | "benchmark" => arity == 2,
+        "uuid_short" => arity == 0,
+        "maketime" => arity == 3,
+        "log" | "atan" | "atan2" | "uuid_to_bin" | "bin_to_uuid" => (1..=2).contains(&arity),
+        "locate" | "format" | "regexp_like" => (2..=3).contains(&arity),
+        "regexp_substr" => (2..=5).contains(&arity),
+        "regexp_instr" => (2..=6).contains(&arity),
+        "regexp_replace" => (3..=6).contains(&arity),
+        "export_set" => (3..=5).contains(&arity),
+        "interval" => arity >= 2,
         "week" | "yearweek" | "round" | "from_unixtime" => (1..=2).contains(&arity),
         "substr" | "substring" | "mid" => (2..=3).contains(&arity),
-        "substring_index" | "conv" | "replace" | "lpad" | "rpad" | "regexp_replace" => arity == 3,
+        "substring_index" | "conv" | "replace" | "lpad" | "rpad" => arity == 3,
         "insert" => arity == 4,
-        "field" | "elt" | "concat_ws" | "greatest" | "least" => arity >= 2,
+        "field" | "elt" | "make_set" | "concat_ws" | "greatest" | "least" => arity >= 2,
         "concat" | "char" | "coalesce" => arity >= 1,
         "json_extract" => arity >= 2,
         // With its clauses, the five arguments `jsonvalue` adds.
@@ -2681,58 +2681,6 @@ fn parse_point(s: &str) -> Option<(f64, f64)> {
     Some((x, y))
 }
 
-fn substring(a: &[Value]) -> Value {
-    let s = match sstr(a, 0) {
-        Some(s) => s,
-        None => return Value::Null,
-    };
-    let chars: Vec<char> = s.chars().collect();
-    let len = chars.len() as i64;
-    let pos = match nnum(a, 1) {
-        Some(p) => p as i64,
-        None => return Value::Null,
-    };
-    // MySQL: a 1-based position of 0 yields the empty string.
-    if pos == 0 {
-        return Value::Text(String::new());
-    }
-    let start = if pos < 0 { (len + pos).max(0) } else { pos - 1 };
-    let start = start.clamp(0, len) as usize;
-    let take = match nnum(a, 2) {
-        Some(l) => (l as i64).max(0) as usize,
-        None => chars.len().saturating_sub(start),
-    };
-    Value::Text(chars[start..].iter().take(take).collect())
-}
-
-/// SUBSTRING_INDEX(str, delim, count): substring before the count-th delimiter
-/// (from the left if positive, from the right if negative).
-fn string_insert(a: &[Value]) -> Value {
-    let (Some(s), Some(pos), Some(len), Some(ins)) =
-        (sstr(a, 0), nnum(a, 1), nnum(a, 2), sstr(a, 3))
-    else {
-        return Value::Null;
-    };
-    let chars: Vec<char> = s.chars().collect();
-    let n = chars.len() as i64;
-    let pos = pos as i64;
-    // MySQL: an out-of-range position returns the original string unchanged.
-    if pos < 1 || pos > n {
-        return Value::Text(s);
-    }
-    let start = (pos - 1) as usize;
-    let len = len as i64;
-    let del = if len < 0 {
-        chars.len() - start
-    } else {
-        (len as usize).min(chars.len() - start)
-    };
-    let mut out: String = chars[..start].iter().collect();
-    out.push_str(&ins);
-    out.extend(chars[start + del..].iter());
-    Value::Text(out)
-}
-
 /// The 64 bits `HEX` writes of a number: an integer's, or a DECIMAL's and a
 /// DOUBLE's rounded to one, at most what a signed one holds.
 fn hex_number(v: &Value) -> u64 {
@@ -2748,11 +2696,10 @@ fn hex_number(v: &Value) -> u64 {
 }
 
 fn conv_fn(a: &[Value]) -> Value {
-    let (Some(s), Some(from), Some(to)) = (sstr(a, 0), nnum(a, 1), nnum(a, 2)) else {
+    let base = |i: usize| crate::strfn::integer(&a[i]).map(|n| n.clamp(-64, 64) as i64);
+    let (Some(s), Some(from), Some(to)) = (sstr(a, 0), base(1), base(2)) else {
         return Value::Null;
     };
-    let from = from as i64;
-    let to = to as i64;
     if !(2..=36).contains(&from.unsigned_abs()) || !(2..=36).contains(&to.unsigned_abs()) {
         return Value::Null;
     }
@@ -2767,6 +2714,13 @@ fn conv_fn(a: &[Value]) -> Value {
     };
     // MySQL stops at the first invalid digit, and at the largest number.
     let base = from.unsigned_abs();
+    if !digits
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_digit(base as u32))
+    {
+        crate::diag::warning(1292, || format!("Truncated incorrect DECIMAL value: '{s}'"));
+    }
     let val = digits
         .chars()
         .map_while(|c| c.to_digit(base as u32))
@@ -2836,51 +2790,6 @@ fn to_base_signed(n: i64, base: u64) -> String {
     } else {
         to_base_unsigned(n as u64, base)
     }
-}
-
-fn substring_index(s: &str, delim: &str, count: i64) -> String {
-    if delim.is_empty() || count == 0 {
-        return String::new();
-    }
-    let parts: Vec<&str> = s.split(delim).collect();
-    // `unsigned_abs`, not `-count`: a count of -9223372036854775808 has no
-    // negation in `i64`, and the overflow panicked.
-    let n = usize::try_from(count.unsigned_abs())
-        .unwrap_or(usize::MAX)
-        .min(parts.len());
-    if count > 0 {
-        parts[..n].join(delim)
-    } else {
-        parts[parts.len() - n..].join(delim)
-    }
-}
-
-fn pad(a: &[Value], left: bool) -> Value {
-    let s = match sstr(a, 0) {
-        Some(s) => s,
-        None => return Value::Null,
-    };
-    // A pad length past the string budget yields NULL (MySQL behaviour) instead
-    // of allocating an arbitrarily large result.
-    let len = match nnum(a, 1).and_then(|n| expand_count(n, 1)) {
-        Some(n) => n,
-        None => return Value::Null,
-    };
-    let padstr = sstr(a, 2).unwrap_or_else(|| " ".to_string());
-    let chars: Vec<char> = s.chars().collect();
-    if chars.len() >= len {
-        return Value::Text(chars.into_iter().take(len).collect());
-    }
-    if padstr.is_empty() {
-        return Value::Text(s);
-    }
-    let need = len - chars.len();
-    let padding: String = padstr.chars().cycle().take(need).collect();
-    Value::Text(if left {
-        format!("{padding}{s}")
-    } else {
-        format!("{s}{padding}")
-    })
 }
 
 /// MySQL string-to-integer coercion: an optional sign then leading ASCII digits;
@@ -2969,7 +2878,11 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
                 ]
                 .iter()
                 .any(|t| tn.starts_with(t));
-            match v.temporal_number() {
+            let number = match tn.contains("SIGNED") || tn.contains("INT") {
+                true => v.temporal_integer(),
+                false => v.temporal_number(),
+            };
+            match number {
                 Some(n) if numeric => n,
                 _ => v,
             }
@@ -3045,6 +2958,18 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
             // `CAST(x AS BINARY(n))` is n bytes, as in MySQL: cut to n, or
             // padded with 0x00 to it. A plain `CAST(x AS BINARY)` keeps x.
             if let D::Binary(Some(n)) = ty {
+                if bytes.len() as u64 > *n {
+                    crate::diag::warn_or_fail(1292, || {
+                        let shown: String = bytes
+                            .iter()
+                            .map(|b| match b {
+                                b' '..=b'~' => char::from(*b).to_string(),
+                                b => format!("\\x{b:02X}"),
+                            })
+                            .collect();
+                        format!("Truncated incorrect BINARY({n}) value: '{shown}'")
+                    })?;
+                }
                 bytes.resize(usize::try_from(*n).unwrap_or(usize::MAX), 0);
             }
             return Ok(Value::Bytes(bytes));
@@ -3068,7 +2993,20 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
         || tn.starts_with("NCHAR")
         || tn.starts_with("NVARCHAR")
     {
-        Value::Text(v.to_wire_string().unwrap_or_default())
+        use sqlparser::ast::CharacterLength;
+        let length = match ty {
+            D::Char(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            D::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            _ => None,
+        };
+        let text = match v {
+            Value::Bytes(bytes) => crate::charset::text(bytes),
+            other => Value::Text(other.to_wire_string().unwrap_or_default()),
+        };
+        match text {
+            Value::Text(text) => Value::Text(crate::charset::cut(text, length)?),
+            null => null,
+        }
     } else if tn.contains("UNSIGNED") {
         // MySQL: CAST(x AS UNSIGNED) wraps into 64-bit unsigned (e.g. -1 ->
         // 18446744073709551615); floats round; non-numeric text -> 0.
@@ -3535,8 +3473,8 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
         // interval over one is that type in a grouped query too, which types
         // its columns before it runs. `LAST_DAY(MAX(d)) + INTERVAL 1 DAY`
         // was text.
-        Expr::Function(f) if f.name.0.len() == 1 && fixed_temporal(f).is_some() => {
-            fixed_temporal(f)
+        Expr::Function(f) if f.name.0.len() == 1 && fixed_temporal(f, column).is_some() => {
+            fixed_temporal(f, column)
         }
         // `COALESCE(MAX(d), MIN(d))`: the type its arguments share, a
         // DATETIME for dates and times mixed. Unknown if one is not typed.
@@ -3602,7 +3540,7 @@ pub(crate) fn column_index(expr: &Expr, schema: &Schema) -> Option<usize> {
 
 /// The type of a function whose result is a date or time whatever its
 /// arguments: `DATE()`, `LAST_DAY()`, `CURDATE()`, `NOW()`, `CURTIME()`.
-fn fixed_temporal(f: &sqlparser::ast::Function) -> Option<(Temporal, u8)> {
+fn fixed_temporal(f: &sqlparser::ast::Function, column: ColumnOf<'_>) -> Option<(Temporal, u8)> {
     // `NOW(3)`'s digits; none for `NOW()`.
     let digits = || match function_arg_exprs(f).ok()?.as_slice() {
         [] => Some(0),
@@ -3615,7 +3553,86 @@ fn fixed_temporal(f: &sqlparser::ast::Function) -> Option<(Temporal, u8)> {
         "now" | "current_timestamp" | "localtime" | "localtimestamp" | "sysdate"
         | "utc_timestamp" => (Temporal::DateTime, digits()?),
         "curtime" | "current_time" | "utc_time" => (Temporal::Time, digits()?),
+        // The digits of the seconds they are made of.
+        "sec_to_time" => (Temporal::Time, argument_digits(f, 0, column)?),
+        "maketime" => (Temporal::Time, argument_digits(f, 2, column)?),
+        "time" => match function_arg_exprs(f).ok()?.as_slice() {
+            [arg] => (Temporal::Time, argument_precision(arg, column, true)?),
+            _ => return None,
+        },
+        "convert_tz" => match function_arg_exprs(f).ok()?.as_slice() {
+            [arg, _, _] => (Temporal::DateTime, argument_precision(arg, column, false)?),
+            _ => return None,
+        },
+        "str_to_date" => match function_arg_exprs(f).ok()?.as_slice() {
+            [_, format] => format_type(format)?,
+            _ => return None,
+        },
+        "from_unixtime" if function_arg_exprs(f).ok()?.len() == 1 => {
+            (Temporal::DateTime, argument_digits(f, 0, column)?)
+        }
         _ => return None,
+    })
+}
+
+/// What `STR_TO_DATE` gives by its format, as MySQL sorts the specifiers: a
+/// DATE unless there is a part of a time. `%d` is not one of a date there.
+fn format_type(format: &Expr) -> Option<(Temporal, u8)> {
+    let format = match format {
+        Expr::Nested(e) => return format_type(e),
+        Expr::Value(SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s)) => s,
+        Expr::Value(SqlValue::Null) => return Some((Temporal::DateTime, 6)),
+        _ => return None,
+    };
+    let (mut date, mut time, mut digits) = (false, false, 0);
+    let mut chars = format.chars();
+    while let Some(c) = chars.next() {
+        match if c == '%' { chars.next() } else { None } {
+            Some('f') => (time, digits) = (true, 6),
+            Some(c) if "HISThiklrs".contains(c) => time = true,
+            Some(c) if "MVUXYWabcjmvuxyw".contains(c) => date = true,
+            _ => {}
+        }
+    }
+    let ty = match (date, time) {
+        (true, true) => Temporal::DateTime,
+        (false, true) => Temporal::Time,
+        _ => Temporal::Date,
+    };
+    Some((ty, digits))
+}
+
+/// The digits of `UNIX_TIMESTAMP(e)`, those of `e` read as a datetime. The
+/// session's zone is around `e` as `CONVERT_TZ` (`sessfn`).
+pub(crate) fn unix_digits(e: &Expr, column: ColumnOf<'_>) -> Option<u8> {
+    match e {
+        Expr::Nested(e) => unix_digits(e, column),
+        Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("convert_tz") => {
+            unix_digits(function_arg_exprs(f).ok()?.first()?, column)
+        }
+        Expr::Value(_) => argument_precision(e, column, false),
+        _ => match static_temporal(e, column) {
+            Some((_, digits)) => Some(digits),
+            None => digits_of(e, column),
+        },
+    }
+}
+
+/// The decimals of the argument `at` of `f`, which its result has.
+fn argument_digits(f: &sqlparser::ast::Function, at: usize, column: ColumnOf<'_>) -> Option<u8> {
+    let args = function_arg_exprs(f).ok()?;
+    digits_of(args.get(at)?, column)
+}
+
+fn digits_of(e: &Expr, column: ColumnOf<'_>) -> Option<u8> {
+    value_decimals(e, column).or_else(|| match crate::hybrid::expression_type(e, column)? {
+        elyra_core::ColumnType::Decimal(_, scale) => Some(scale.min(6)),
+        elyra_core::ColumnType::Float
+        | elyra_core::ColumnType::Text
+        | elyra_core::ColumnType::Bytes
+        | elyra_core::ColumnType::Json => Some(6),
+        elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt => Some(0),
+        _ => None,
     })
 }
 
@@ -3848,6 +3865,35 @@ fn fill_random(buf: &mut [u8]) {
     }
 }
 
+/// `RAND(seed)`: MySQL's generator, so that the numbers are the same ones. A
+/// constant seeds the sequence once a statement, a column each row.
+fn seeded_random(e: &Expr, seed: &Value) -> f64 {
+    const MAX: u64 = 0x3FFF_FFFF;
+    let n = crate::strfn::integer(seed).unwrap_or(0) as u32;
+    let start = |by: u32, add: u32| u64::from(n.wrapping_mul(by).wrapping_add(add)) % MAX;
+    let start = (start(0x10001, 55_555_555) << 32) | start(0x1000_0001, 0);
+    let next = |state: u64| {
+        let first = ((state >> 32) * 3 + (state & MAX)) % MAX;
+        (first << 32) | ((first + (state & MAX) + 33) % MAX)
+    };
+    let mut constant = true;
+    let _ = sqlparser::ast::visit_expressions(e, |e| {
+        constant &= !is_column_ref(e) && !matches!(e, Expr::Subquery(_));
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let state = match constant {
+        true => {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            (std::ptr::from_ref(e) as usize, n).hash(&mut hasher);
+            crate::diag::sequence(hasher.finish(), start, next)
+        }
+        false => None,
+    };
+    let state = state.unwrap_or_else(|| next(start));
+    (state >> 32) as f64 / MAX as f64
+}
+
 fn rand_f64() -> f64 {
     let mut b = [0u8; 8];
     fill_random(&mut b);
@@ -3939,8 +3985,19 @@ fn time_diff(a: &Value, b: &Value) -> Value {
 fn add_time(a: &Value, b: &Value, sign: i64, datetime: bool) -> Result<Value> {
     // TIMESTAMP reads `a` as a datetime, with MySQL's warning for text
     // that is none (`TIMESTAMP('x')`).
-    if datetime && matches!(a, Value::Text(_)) {
-        arg_datetime(a, false)?;
+    let temporal = matches!(a, Value::Date(_) | Value::DateTime(_));
+    if !b.is_null() && !temporal {
+        let read = match datetime {
+            true if matches!(a, Value::Time(_)) => true,
+            true => arg_datetime(a, false)?.is_some(),
+            false => arg_time(a)?.is_some(),
+        };
+        if !read {
+            return Ok(Value::Null);
+        }
+    }
+    if !a.is_null() {
+        arg_time(b)?;
     }
     Ok(match add_time_value(a, b, sign, datetime) {
         AddTime::Value(value) => value,
@@ -4099,7 +4156,7 @@ fn add_time_value(a: &Value, b: &Value, sign: i64, datetime: bool) -> AddTime {
 /// A temporal function's argument as microseconds since 1970, as MySQL's
 /// `get_date` reads it, with its warnings (see [`arg_datetime`]): a TIME is
 /// today at that time (`DATE(TIME '30:00:00')` is tomorrow).
-fn to_micros(v: &Value) -> Result<Option<i64>> {
+pub(crate) fn to_micros(v: &Value) -> Result<Option<i64>> {
     match v {
         Value::Time(t) => Ok(Some(today_micros() + t)),
         Value::Null => Ok(None),
@@ -4118,6 +4175,7 @@ fn arg_datetime(v: &Value, fuzzy: bool) -> Result<Option<elyra_core::datetime::D
     use elyra_core::datetime::{self as dt, NotADate};
     let text = match v {
         Value::Text(text) => text.clone(),
+        Value::Bytes(_) => crate::convert::string_text(v).map_or_else(String::new, Into::into),
         Value::Int(_) | Value::UInt(_) | Value::Decimal(..) | Value::Float(_) => {
             if let Some(read) = v.read_datetime() {
                 return Ok(Some(read));
@@ -4182,9 +4240,9 @@ fn is_allowed_zero_date(v: &Value) -> bool {
 /// A temporal function's argument read as a TIME, with MySQL's warning:
 /// `Truncated incorrect time value: 'x'` for text that is no time (NULL)
 /// or has text after it, or is beyond ±838:59:59 (kept, clipped).
-fn arg_time(v: &Value) -> Result<Option<elyra_core::datetime::TimeRead>> {
+pub(crate) fn arg_time(v: &Value) -> Result<Option<elyra_core::datetime::TimeRead>> {
     let read = v.read_time();
-    if let Value::Text(text) = v {
+    if let Some(text) = crate::convert::string_text(v) {
         if read.is_none_or(|r| r.truncated) {
             crate::diag::warn_or_fail(1292, || {
                 format!("Truncated incorrect time value: '{text}'")
@@ -4343,52 +4401,6 @@ pub(crate) fn extract_year_month(v: &Value) -> Result<Value> {
     Ok(Value::Int(y * 100 + i64::from(mo)))
 }
 
-/// Parse an `[H]H:MM:SS` time string to seconds (for TIME_TO_SEC).
-fn parse_hms(s: &str) -> Option<i64> {
-    let neg = s.starts_with('-');
-    let mut it = s.trim_start_matches('-').split(':');
-    let h: i64 = it.next()?.trim().parse().ok()?;
-    let m: i64 = it.next()?.trim().parse().ok()?;
-    let sec: i64 = it.next().unwrap_or("0").trim().parse().ok()?;
-    let total = h * 3600 + m * 60 + sec;
-    Some(if neg { -total } else { total })
-}
-
-/// MySQL-compatible SOUNDEX code (letter + up to three digits).
-fn soundex(input: &str) -> String {
-    let code = |c: char| match c.to_ascii_uppercase() {
-        'B' | 'F' | 'P' | 'V' => b'1',
-        'C' | 'G' | 'J' | 'K' | 'Q' | 'S' | 'X' | 'Z' => b'2',
-        'D' | 'T' => b'3',
-        'L' => b'4',
-        'M' | 'N' => b'5',
-        'R' => b'6',
-        _ => 0,
-    };
-    let letters: Vec<char> = input.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    if letters.is_empty() {
-        return String::new();
-    }
-    let mut out = String::new();
-    out.push(letters[0].to_ascii_uppercase());
-    let mut last = code(letters[0]);
-    for &c in &letters[1..] {
-        let d = code(c);
-        if d != 0 && d != last {
-            out.push(d as char);
-        }
-        // H and W are transparent (don't reset the previous code); others do.
-        if !matches!(c.to_ascii_uppercase(), 'H' | 'W') {
-            last = d;
-        }
-    }
-    // MySQL pads to at least 4 characters.
-    while out.len() < 4 {
-        out.push('0');
-    }
-    out
-}
-
 /// Lowercase hex encoding of a digest (for MD5/SHA* SQL functions).
 fn hex_lower(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
@@ -4398,37 +4410,6 @@ fn hex_lower(bytes: &[u8]) -> String {
     s
 }
 
-/// MySQL `FORMAT(n, d)`: fixed `d` decimals with thousands separators.
-fn format_number(n: f64, d: usize) -> String {
-    let neg = n < 0.0;
-    // MySQL rounds half away from zero (Rust's default is half-to-even).
-    let factor = 10f64.powi(d as i32);
-    let rounded = (n.abs() * factor + 0.5).floor() / factor;
-    let s = format!("{rounded:.d$}");
-    let (int_part, frac) = match s.split_once('.') {
-        Some((i, f)) => (i.to_string(), Some(f.to_string())),
-        None => (s, None),
-    };
-    let len = int_part.chars().count();
-    let mut grouped = String::new();
-    for (i, ch) in int_part.chars().enumerate() {
-        if i > 0 && (len - i) % 3 == 0 {
-            grouped.push(',');
-        }
-        grouped.push(ch);
-    }
-    let mut out = String::new();
-    if neg {
-        out.push('-');
-    }
-    out.push_str(&grouped);
-    if let Some(f) = frac {
-        out.push('.');
-        out.push_str(&f);
-    }
-    out
-}
-
 /// A function's numeric argument rounded to an integer as MySQL rounds it
 /// (half away from zero), or `None` for NULL.
 fn rounded_integer(v: &Value) -> Option<i64> {
@@ -4436,7 +4417,8 @@ fn rounded_integer(v: &Value) -> Option<i64> {
         Value::Null => None,
         Value::Int(i) => Some(*i),
         Value::UInt(u) => Some(i64::try_from(*u).unwrap_or(i64::MAX)),
-        other => other.as_mysql_f64().map(|f| f.round() as i64),
+        other => crate::strfn::integer(other)
+            .map(|n| n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64),
     }
 }
 
@@ -4625,7 +4607,7 @@ fn calc_weekday(days: i64, sunday_first: bool) -> i64 {
 /// MySQL's `week_mode`: the [`calc_week`] bits of `WEEK(d, mode)`'s mode.
 /// A mode whose weeks start on Sunday (an even one) has the first-weekday
 /// bit flipped, so `WEEK('2024-01-01')` (mode 0) is 0, not 1.
-fn week_mode(mode: i64) -> i64 {
+pub(crate) fn week_mode(mode: i64) -> i64 {
     let mode = mode & 7;
     if mode & 1 == 0 {
         mode ^ 4
@@ -4635,7 +4617,7 @@ fn week_mode(mode: i64) -> i64 {
 }
 
 /// MySQL `calc_week`: returns `(year, week)` for the given mode bits.
-fn calc_week(days: i64, mode: i64) -> (i64, i64) {
+pub(crate) fn calc_week(days: i64, mode: i64) -> (i64, i64) {
     let (y, m, d) = elyra_core::datetime::civil_from_days(days);
     let monday_first = (mode & 1) != 0;
     let mut week_year = (mode & 2) != 0;
@@ -5213,86 +5195,6 @@ fn apply_interval(base: Value, step: crate::interval::Step) -> Result<Value> {
     })
 }
 
-/// MySQL `DATE_FORMAT` for the common specifiers.
-fn format_dt(m: i64, fmt: &str) -> String {
-    let days = m.div_euclid(86_400_000_000);
-    let (y, mo, d) = elyra_core::datetime::civil_from_days(days);
-    let secs = m.rem_euclid(86_400_000_000) / 1_000_000;
-    let (h, mi, s) = (
-        (secs / 3600) as u32,
-        ((secs % 3600) / 60) as u32,
-        (secs % 60) as u32,
-    );
-    let dow = ((days.rem_euclid(7) + 4) % 7) as usize;
-    let doy = days - elyra_core::datetime::days_from_civil(y, 1, 1) + 1;
-    const MON: [&str; 12] = [
-        "January",
-        "February",
-        "March",
-        "April",
-        "May",
-        "June",
-        "July",
-        "August",
-        "September",
-        "October",
-        "November",
-        "December",
-    ];
-    const DAYN: [&str; 7] = [
-        "Sunday",
-        "Monday",
-        "Tuesday",
-        "Wednesday",
-        "Thursday",
-        "Friday",
-        "Saturday",
-    ];
-    let h12 = {
-        let x = h % 12;
-        if x == 0 {
-            12
-        } else {
-            x
-        }
-    };
-    let mut out = String::new();
-    let mut it = fmt.chars();
-    while let Some(c) = it.next() {
-        if c != '%' {
-            out.push(c);
-            continue;
-        }
-        match it.next() {
-            Some('Y') => out.push_str(&format!("{y:04}")),
-            Some('y') => out.push_str(&format!("{:02}", y.rem_euclid(100))),
-            Some('m') => out.push_str(&format!("{mo:02}")),
-            Some('c') => out.push_str(&mo.to_string()),
-            Some('d') => out.push_str(&format!("{d:02}")),
-            Some('e') => out.push_str(&d.to_string()),
-            Some('H') => out.push_str(&format!("{h:02}")),
-            Some('k') => out.push_str(&h.to_string()),
-            Some('h') | Some('I') => out.push_str(&format!("{h12:02}")),
-            Some('l') => out.push_str(&h12.to_string()),
-            Some('i') => out.push_str(&format!("{mi:02}")),
-            Some('s') | Some('S') => out.push_str(&format!("{s:02}")),
-            Some('p') => out.push_str(if h < 12 { "AM" } else { "PM" }),
-            Some('M') => out.push_str(MON[(mo - 1) as usize]),
-            Some('b') => out.push_str(&MON[(mo - 1) as usize][..3]),
-            Some('W') => out.push_str(DAYN[dow]),
-            Some('a') => out.push_str(&DAYN[dow][..3]),
-            Some('j') => out.push_str(&format!("{doy:03}")),
-            Some('%') => out.push('%'),
-            Some(other) => {
-                out.push('%');
-                out.push(other);
-            }
-            None => out.push('%'),
-        }
-    }
-    out
-}
-
 fn gen_uuid() -> String {
     let mut b = [0u8; 16];
     fill_random(&mut b);
@@ -5685,6 +5587,66 @@ fn eval_as_text(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
     Ok(crate::hybrid::temporal_text(v, e, schema))
 }
 
+/// The functions that read a number they are given as an integer.
+fn takes_integers(name: &str) -> bool {
+    matches!(
+        name,
+        "hex"
+            | "bin"
+            | "oct"
+            | "char"
+            | "left"
+            | "right"
+            | "mid"
+            | "substr"
+            | "substring"
+            | "repeat"
+            | "space"
+            | "elt"
+            | "insert"
+            | "lpad"
+            | "rpad"
+    )
+}
+
+/// `v`, the value of `e`, for a reader of integers. A DOUBLE is rounded there,
+/// but MySQL cuts off the fraction of one a cast has made:
+/// `HEX(CAST(1.7 AS DOUBLE))` is 1.
+fn as_integer(v: Value, e: &Expr) -> Value {
+    fn is_cast(e: &Expr) -> bool {
+        match e {
+            Expr::Nested(e) => is_cast(e),
+            Expr::Cast { .. } | Expr::Convert { .. } => true,
+            _ => false,
+        }
+    }
+    match v {
+        Value::Float(f) if is_cast(e) => Value::Float(f.trunc()),
+        v => v,
+    }
+}
+
+fn eval_integer(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
+    Ok(as_integer(eval_row(e, schema, row)?, e))
+}
+
+/// `e` as MySQL writes it in a warning: names in lower case, a negative
+/// number as an operator before one.
+fn written(e: &Expr) -> String {
+    match e {
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => format!("-({})", written(expr)),
+        Expr::Function(f) => {
+            let args = function_arg_exprs(f).unwrap_or_default();
+            let args: Vec<String> = args.into_iter().map(written).collect();
+            format!("{}({})", f.name.to_string().to_lowercase(), args.join(","))
+        }
+        e => e.to_string(),
+    }
+}
+
 /// The operand of a cast to `ty`: a DATETIME(3) cast to text has its three
 /// digits.
 #[inline(never)]
@@ -5694,6 +5656,12 @@ fn eval_operand_as(
     schema: &Schema,
     row: &[Value],
 ) -> Result<Value> {
+    use sqlparser::ast::DataType as D;
+    if matches!(ty, D::Binary(_) | D::Varbinary(_)) {
+        if let Some(bytes) = crate::charset::encoded(e, schema, row) {
+            return bytes;
+        }
+    }
     let v = eval_row(e, schema, row)?;
     Ok(if crate::hybrid::is_text_type(ty) {
         crate::hybrid::temporal_text(v, e, schema)
@@ -6002,6 +5970,28 @@ pub(crate) fn is_column_ref(e: &Expr) -> bool {
     }
 }
 
+/// Whether `e` calls a function that MySQL calls again for every row.
+pub(crate) fn is_volatile(e: &Expr) -> bool {
+    const VOLATILE: [&str; 6] = [
+        "rand",
+        "uuid",
+        "uuid_short",
+        "random_bytes",
+        "sleep",
+        "benchmark",
+    ];
+    sqlparser::ast::visit_expressions(e, |e| match e {
+        Expr::Function(f)
+            if matches!(f.name.0.as_slice(), [name]
+                if VOLATILE.iter().any(|v| name.value.eq_ignore_ascii_case(v))) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
 /// A literal, possibly signed or parenthesised.
 pub(crate) fn is_constant(e: &Expr) -> bool {
     match e {
@@ -6200,7 +6190,7 @@ pub(crate) fn binary(
         )),
         Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide => arith(l, op, r),
         BitwiseAnd | BitwiseOr | BitwiseXor | PGBitwiseShiftLeft | PGBitwiseShiftRight => {
-            bitwise(l, op, r)
+            crate::bits::binary(l, op, r)
         }
         // `||` under PIPES_AS_CONCAT: string concatenation, NULL if either side
         // is NULL, exactly like CONCAT(). The statement pre-pass rewrites `||`
@@ -6213,50 +6203,20 @@ pub(crate) fn binary(
     }
 }
 
-fn bitwise(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
-    use BinaryOperator::*;
-    // MySQL bitwise operators work on 64-bit **unsigned** integers and return
-    // BIGINT UNSIGNED. Coerce each operand to u64 (preserving the bit pattern of
-    // a signed value) and return a UInt so large results display correctly.
-    let to_u64 = |v: &Value| -> Option<u64> {
-        match v {
-            Value::UInt(u) => Some(*u),
-            Value::Int(i) => Some(*i as u64),
-            Value::Bool(b) => Some(*b as u64),
-            _ => v.as_mysql_f64().map(|f| f as i64 as u64),
-        }
-    };
-    let (a, b) = match (to_u64(&l), to_u64(&r)) {
-        (Some(a), Some(b)) => (a, b),
-        _ => return Ok(Value::Null),
-    };
-    Ok(Value::UInt(match op {
-        BitwiseAnd => a & b,
-        BitwiseOr => a | b,
-        BitwiseXor => a ^ b,
-        // A shift by the width or more empties the value (MySQL), where Rust's
-        // shift would take the count modulo 64: `1 << 64` is 0, not 1.
-        PGBitwiseShiftLeft => a
-            .checked_shl(u32::try_from(b).unwrap_or(u32::MAX))
-            .unwrap_or(0),
-        PGBitwiseShiftRight => a
-            .checked_shr(u32::try_from(b).unwrap_or(u32::MAX))
-            .unwrap_or(0),
-        _ => return Err(Error::Unsupported(format!("operator not supported: {op}"))),
-    }))
-}
-
 fn arith(l: Value, op: &BinaryOperator, r: Value) -> Result<Value> {
     use BinaryOperator::*;
-    // Arithmetic with a NULL operand is NULL (MySQL), never an error.
-    if l.is_null() || r.is_null() {
-        return Ok(Value::Null);
-    }
     // A string read as a number up to where it stops being one raises 1292,
     // as in MySQL: `'2024x' + 0` is 2024 with a warning.
     // In a strict INSERT, UPDATE or DELETE it is that error, as in MySQL.
     for operand in [&l, &r] {
-        crate::convert::check_double(operand)?;
+        match op {
+            MyIntegerDivide => crate::convert::check_decimal(operand)?,
+            _ => crate::convert::check_double(operand)?,
+        }
+    }
+    // Arithmetic with a NULL operand is NULL (MySQL), never an error.
+    if l.is_null() || r.is_null() {
+        return Ok(Value::Null);
     }
     // A boolean *is* an integer in MySQL, so it must reach the exact integer
     // path below rather than falling through to the float one: `TRUE + 1` and
@@ -6549,6 +6509,11 @@ pub(crate) fn read_literal(v: &Value, collation: Collation, literal: String) -> 
         (Value::Text(_), Collation::Bin) => "utf8mb4_bin",
         _ => return literal,
     };
+    read_as(&literal, collation)
+}
+
+/// [`read_literal`] for the collation of that name.
+pub(crate) fn read_as(literal: &str, collation: &str) -> String {
     format!("({literal} COLLATE `{READ}2{collation}`)")
 }
 
@@ -6767,6 +6732,20 @@ fn decimal_arith(l: &Value, op: &BinaryOperator, r: &Value) -> Result<Option<Val
 /// requested digits and the value's own scale -- `ROUND(1.5, 5)` is 1.5, not
 /// 1.50000 -- and a negative `digits` rounds to the left of the point while the
 /// result stays at scale 0: `ROUND(123.456, -1)` is 120.
+/// A DOUBLE rounded to `digits` places, or cut there, by MySQL's arithmetic:
+/// half to even, as C's `rint()` does (`ROUND(2.5e0)` and `ROUND('2.5')` are
+/// 2). Half away from zero is for exact values only.
+fn round_double(x: f64, digits: i32, cut: bool) -> f64 {
+    let power = 10f64.powi(digits.abs());
+    let places = |x: f64| if cut { x.trunc() } else { x.round_ties_even() };
+    match digits < 0 {
+        true if power.is_infinite() => 0.0,
+        true => places(x / power) * power,
+        false if power.is_infinite() || (x * power).is_infinite() => x,
+        false => places(x * power) / power,
+    }
+}
+
 fn round_decimal_digits(
     units: i128,
     scale: u8,
@@ -6777,6 +6756,10 @@ fn round_decimal_digits(
         return Some((units, scale)); // nothing to drop
     }
     let drop = i64::from(i32::from(scale) - digits);
+    // More places than any DECIMAL has.
+    if drop > 38 {
+        return Some((0, u8::try_from(digits).unwrap_or(0)));
+    }
     let factor = 10i128.checked_pow(u32::try_from(drop).ok()?)?;
     let quotient = units / factor;
     let remainder = units % factor;
@@ -6952,10 +6935,20 @@ pub(crate) fn truthy(v: &Value) -> bool {
         Value::Float(f) => *f != 0.0,
         Value::Decimal(u, _) => *u != 0,
         Value::Null => false,
+        // Any document but the number 0.
+        Value::Json(text) => text.parse::<f64>().ne(&Ok(0.0)),
         other => {
             crate::convert::note_truth_text(other);
             other.as_mysql_f64().map(|f| f != 0.0).unwrap_or(false)
         }
+    }
+}
+
+/// [`truthy`] as `IF` and `CASE WHEN` read it: a document as the number it is.
+fn chosen(v: &Value) -> bool {
+    match v {
+        Value::Json(_) => v.as_mysql_f64().is_some_and(|f| f != 0.0),
+        v => truthy(v),
     }
 }
 
@@ -7108,9 +7101,11 @@ mod utc_and_convert_tz_tests {
     use elyra_core::Value;
 
     fn call(name: &str, args: &[Value]) -> Value {
-        eval_scalar(name, args, &|| elyra_core::Collation::Ci)
-            .unwrap()
-            .unwrap()
+        eval_scalar(name, args, &|| elyra_core::Collation::Ci, &|_| {
+            String::new()
+        })
+        .unwrap()
+        .unwrap()
     }
     fn dt(s: &str) -> Value {
         Value::DateTime(elyra_core::datetime::parse_datetime(s).unwrap())

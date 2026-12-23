@@ -101,16 +101,19 @@ judge fit before deploying.
   `~`. They compute on 64-bit **unsigned** integers and return `BIGINT UNSIGNED`
   (`Value::UInt`), matching MySQL exactly — e.g. `~5` is `18446744073709551610`
   and `1 << 63` is `9223372036854775808`. Unsigned integer arithmetic (`+`,
-  `-`, `*`, `%`) on such values is also exact. (`~` is bridged by rewriting
-  `~x` to `(x ^ 18446744073709551615)` since no SQL dialect parses the prefix.)
+  `-`, `*`, `%`) on such values is also exact. Between two binary
+  strings `&`, `|` and `^` work on their bytes, as `~`, `<<` and `>>` of one do
+  (since the next release).
 - Supported beyond the basics: multi-table `UPDATE`/`DELETE` via `JOIN`,
-  `INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `COUNT(DISTINCT ...)`,
+  `INSERT ... SELECT`, `CREATE TABLE ... AS SELECT`, `COUNT(DISTINCT a, ...)`,
   `UNION ALL`/`INTERSECT`/`EXCEPT`, `WITH RECURSIVE`, row/tuple `IN` and
   comparisons, window functions (all of MySQL's, incl. `PERCENT_RANK`,
   `CUME_DIST` and `NTILE`),
   the `<=>` null-safe operator, `IS [NOT] TRUE/FALSE/UNKNOWN`,
   `LAST_INSERT_ID()`/`ROW_COUNT()`, `@@`system variables, `CONVERT()`,
   `MD5`/`SHA*`/`SOUNDEX`/`REGEXP_REPLACE`, and statistical/bitwise aggregates.
+  The functions MySQL 8.4 has and ElyraSQL lacks are listed in [MySQL
+  compatibility](mysql-compatibility.md).
 - Joins in parentheses are supported on either side of a join (`FROM (a
   JOIN b ON ...) LEFT JOIN c ON ...`, as mysqldump writes a view's
   definition, and `a LEFT JOIN (b JOIN c ON ...) ON ...`). One that changes
