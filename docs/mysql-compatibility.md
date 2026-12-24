@@ -55,7 +55,7 @@ drivers connect without modification.
   which the `mysql` client prints under "Query OK". The OK and EOF packets
   carry the statement's warning count (since 1.13.34; see
   [Warnings](#warnings)).
-- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.45`,
+- **Handshake** — reports a MySQL-looking version, e.g. `8.0.12-ElyraSQL-1.13.46`,
   and answers the session/introspection queries clients send on connect
   (`SELECT @@version_comment`, `SELECT VERSION()`, `SET ...`,
   `SHOW VARIABLES/STATUS/COLLATION/DATABASES/TABLE STATUS`, and the
@@ -179,7 +179,7 @@ Since 1.13.40, measured against MySQL 8.4.3.
   with a warning only: `mysqldump` files turn strict mode off. Find them with
   `SELECT * FROM t WHERE ABS(a) >= 1000` for a `DECIMAL(5,2)`, and give the
   column a type that holds them.
-- **A date or time in a numeric column is its number**, since the next release:
+- **A date or time in a numeric column is its number**, since 1.13.46:
   `20200102`, `20200102030405`, `-10203`, with the fraction rounded or kept as
   the column's type has it, and 1264 out of its range. It was 1366. This holds
   for literals, `CAST`, functions and columns, in `INSERT`, `UPDATE`, `REPLACE`,
@@ -190,7 +190,7 @@ Since 1.13.40, measured against MySQL 8.4.3.
   `COALESCE` or a subquery -- is read as text.
 - **Text that is not a number** is 1265 `Data truncated for column 'i' at row
   1` when it starts with one (`'2020-01-02'`) and 1366 `Incorrect integer
-  value: 'abc' for column 'i' at row 1` when not, since the next release.
+  value: 'abc' for column 'i' at row 1` when not, since 1.13.46.
 - **`UNSIGNED` and `ZEROFILL`** on `DECIMAL`, `NUMERIC`, `FIXED`, `FLOAT`,
   `DOUBLE` and `REAL`, `FLOAT(m,d)` and `DOUBLE(m,d)`, and `ZEROFILL` on the
   integer types were 1064. A negative value is out of range. `a - 2` on an
@@ -213,7 +213,7 @@ Since 1.13.40, measured against MySQL 8.4.3.
 
 ## NULL in a NOT NULL column
 
-Since the next release, measured against MySQL 8.4.3:
+Since 1.13.46, measured against MySQL 8.4.3:
 
 - **In strict mode it is 1048**, and a column left out that has no default is
   1364, as before.
@@ -251,7 +251,7 @@ Since 1.13.43, measured against MySQL 8.4.3:
   `JSON_ARRAY(b)` is `["base64:type16:QQ=="]`. `HEX(b)`,
   arithmetic and comparisons still read the number, as in MySQL: `b = 65`
   finds the row, and `b = 'A'` compares with 0.
-- **A `BIT` stays one**, since the next release, through a scalar subquery, as a
+- **A `BIT` stays one**, since 1.13.46, through a scalar subquery, as a
   column of the outer query, in `GROUP_CONCAT` and in `JSON_ARRAYAGG` and
   `JSON_OBJECTAGG` over a window. `IF`, `CASE` and `NULLIF` over `BIT`s give
   bytes; `COALESCE`, `IFNULL`, `GREATEST`, `LEAST` and `ANY_VALUE` give the
@@ -846,7 +846,7 @@ gaps:
   ROLE` in `CREATE`/`ALTER USER`, random passwords (`IDENTIFIED BY RANDOM
   PASSWORD`, `TO RANDOM`), `REPLACE` / `RETAIN CURRENT PASSWORD`, other
   plugins, a `caching_sha2_password` hash.
-- **Account statements are read to their end** (since the next release).
+- **Account statements are read to their end** (since 1.13.46).
   `DROP USER a x`, `SHOW GRANTS FOR a, b`, `GRANT SELECT ON *.* TO a,` and the
   like are 1064, where the rest was ignored and the statement carried out; so
   are names that are none (`1`, `x-y`, a reserved word without quotes). `'a'@`
@@ -860,7 +860,7 @@ gaps:
   column exists (MySQL: 1146, 1054), and `REVOKE` of a grant that is not there
   succeeds (MySQL: 1141, 1147).
 - **`information_schema.USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
-  `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`** (since the next release) have
+  `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`** (since 1.13.46) have
   MySQL's columns and rows, one for each privilege, `USAGE` for an account with
   none, and show an account without a global `SELECT` its own rows only (see
   [security](security.md)). Differences: the privileges are the ones ElyraSQL
@@ -1087,7 +1087,7 @@ gaps:
   and `NULLIF(date, x)` as VAR_STRING, each with the right value; and a table
   or view made from such a column may declare a wider type than MySQL
   (`text` for `varchar(20)`, `decimal(21,2)` for `decimal(12,2)`).
-- **`AES_ENCRYPT` and `AES_DECRYPT`** (since the next release) give MySQL's
+- **`AES_ENCRYPT` and `AES_DECRYPT`** (since 1.13.46) give MySQL's
   bytes, in the mode `block_encryption_mode` has: 128, 192 or 256 bits with
   `ecb` (the default), `cbc`, `cfb8`, `cfb128` or `ofb`. The init vector, the key
   derivations `hkdf` and `pbkdf2_hmac` and their checks are there as well (1582,
@@ -1126,7 +1126,7 @@ gaps:
   Differences: `COMPRESS` may give other bytes than MySQL's zlib, which each
   server reads; and a scalar subquery with `RAND()` or `UUID()` in it that
   reads a table and no outer row runs once, not for each row.
-- **`RAND(n)`** (since the next release) draws as MySQL does: a value for each
+- **`RAND(n)`** (since 1.13.46) draws as MySQL does: a value for each
   row in the order the rows are read, by each `RAND(n)` of the text on its own,
   and `ORDER BY` sorts by the values shown. Differences: MySQL computes a
   column of a derived table anew at each place it is used (`SELECT * FROM
@@ -1134,7 +1134,7 @@ gaps:
   and `UUID()` there is one value), ElyraSQL once for each row; and
   `GROUP_CONCAT(x ORDER BY RAND(5))` has another order.
 - **User variables assigned in an expression**, `@n := @n + 1` (since
-  the next release), in `SELECT`, its `WHERE`, `HAVING` and derived tables, in
+  1.13.46), in `SELECT`, its `WHERE`, `HAVING` and derived tables, in
   the values of `INSERT` and `UPDATE`, in prepared statements and stored
   programs. Rows are read in the order of the primary key, on one thread, and
   the columns are computed from left to right. With an `ORDER BY`, the numbers
@@ -1152,7 +1152,7 @@ gaps:
   parameter assigned to a variable that holds a number. Compute it in a derived
   table there. A variable's name in quotes (``@`a b` ``) is not supported.
   MySQL's warning that such assignments are deprecated (1287) is not given.
-- **The types of `CAST` and `CONVERT`** (since the next release) are MySQL's:
+- **The types of `CAST` and `CONVERT`** (since 1.13.46) are MySQL's:
   `CAST(x AS INT)`, `CONVERT(x, TEXT)` and `x::int` are 1064 at the type.
   Definitions stored by an older version (views, generated columns, `DEFAULT`s,
   `CHECK`s, triggers, routines) go on as they were, and `SHOW CREATE` and
@@ -1160,7 +1160,7 @@ gaps:
   again. Differences: `PREPARE` in a stored program is not checked;
   `CHAR(n) ASCII`, `UNICODE` and `BINARY` are not known; and `TRY_CAST(x AS
   type)`, which MySQL does not have, is taken.
-- **No variable in a definition** (since the next release): a view
+- **No variable in a definition** (since 1.13.46): a view
   (1351), and a `DEFAULT`, a generated column (3772) and a `CHECK` (3816). The
   variable's value was stored in it.
 - **`SLEEP(n)` and `BENCHMARK(n, expr)`** (since 1.13.43) end at
@@ -1797,7 +1797,7 @@ gaps:
   statement, or `SET foreign_key_checks = 0`. With the parent gone, an insert
   into the child is 1452. The check is made when the statement starts: a child
   table created in another session at that moment is not seen.
-- **A foreign key is checked where it is defined**, since the next release, as
+- **A foreign key is checked where it is defined**, since 1.13.46, as
   in MySQL: the table (1824, unless `foreign_key_checks` is off) and the
   columns (3734, 1072) it names exist, as many on each side (1239), the
   referenced ones are a primary or unique key (6125) and each pair has one type
@@ -1809,7 +1809,7 @@ gaps:
   Differences: a column of another character set (`latin1`) is compared as
   utf8mb4, and a rename that also changes the type is 1832 or 1833 (MySQL:
   1846).
-- **`ALTER TABLE t ORDER BY a, b DESC`**, since the next release: the rows are
+- **`ALTER TABLE t ORDER BY a, b DESC`**, since 1.13.46: the rows are
   stored in that order, and a query without `ORDER BY` gives them in it. A
   table with a primary key, or a unique key without NULL, is left as it is,
   with warning 1105. It is the statement's last clause.

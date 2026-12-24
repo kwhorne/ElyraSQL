@@ -93,7 +93,7 @@ judge fit before deploying.
   key is genuinely NULL, with MySQL's bit layout (leftmost argument most
   significant), and may appear in the projection, `HAVING` and `ORDER BY`.
   The rows are sorted by the groups, NULL first, and each subtotal follows its
-  own group (since the next release; before, the subtotals came after all the
+  own group (since 1.13.46; before, the subtotals came after all the
   groups). `ORDER BY`/`LIMIT` apply to that. A constant that is grouped by its
   position or its alias is NULL on the grand total.
 - All the bitwise operators are supported: `&`, `|`, `^`, `<<`, `>>`, and unary
@@ -123,8 +123,8 @@ judge fit before deploying.
 
 - Enforced: `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, and `FOREIGN KEY`.
 - Foreign keys reference a primary key or unique index, of the same type as
-  the columns that refer to it (checked where the key is defined since the next
-  release; `restrict_fk_on_non_standard_key` is always 1); both `ON DELETE` and
+  the columns that refer to it (checked where the key is defined since
+  1.13.46; `restrict_fk_on_non_standard_key` is always 1); both `ON DELETE` and
   `ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL` are enforced. As in
   MySQL, a foreign key uses an index that starts with its columns, and gets an
   index of its own only when none does.
@@ -251,7 +251,7 @@ judge fit before deploying.
     - An ordered `LIMIT` **inside a transaction** falls back to the sorter below
       (correct, not yet index-accelerated).
     - **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n`** walk an index the same
-      way since the next release, in a transaction too, where they read the
+      way since 1.13.46, in a transaction too, where they read the
       whole table. A composite index also serves an order by its later columns
       when the `WHERE` holds the first ones to constants (`WHERE user_id = 5
       ORDER BY created LIMIT 10` by `(user_id, created)`), and a range of the
@@ -364,7 +364,7 @@ judge fit before deploying.
 - `KEY` partitioning is refused; `ADD`, `REORGANIZE`, `COALESCE` and `EXCHANGE
   PARTITION` are not read (1064), nor is `ALTER TABLE ... PARTITION BY`.
   Subpartitions are accepted and not kept. A row for which a `HASH` expression is
-  NULL is in the partition MySQL has it in since the next release; it was in
+  NULL is in the partition MySQL has it in since 1.13.46; it was in
   `p0`.
 
 ## Transactions & locking
@@ -451,8 +451,8 @@ judge fit before deploying.
   It still doesn't handle synonyms, and truly irregular forms (e.g. `wolves`)
   aren't unified. Changing the language invalidates an existing index
   (rebuild with `CREATE FULLTEXT INDEX`). Vector (ANN) search is also available.
-- `ENUM` and `SET` columns are sorted in the order of their members since the
-  next release (by their text before). An index on one holds the text, so
+- `ENUM` and `SET` columns are sorted in the order of their members since
+  1.13.46 (by their text before). An index on one holds the text, so
   `ORDER BY` sorts the rows; `MIN` and `MAX` compare the text, where MySQL
   gives the first and last member when it reads them from an index.
 - `ENUM` and `SET` values are validated against their declared members. A
@@ -542,7 +542,7 @@ judge fit before deploying.
   `SHOW TABLES` and `information_schema` still list every table, with its
   columns, views' definitions and triggers' bodies, where MySQL lists only
   those the account has a privilege on. The values in `COLUMN_STATISTICS` are
-  shown for columns the account may read only (since the next release).
+  shown for columns the account may read only (since 1.13.46).
 - An optional **audit log** (`--audit-log <path>`) appends one tab-separated
   line per executed statement (`timestamp  conn_id  user  OK|ERR  sql`).
 - **Cluster/replication authentication.** Set `ELYRASQL_CLUSTER_SECRET` (the same
@@ -688,7 +688,7 @@ judge fit before deploying.
   commits without allowing an individual statement to grow indefinitely. Client-
   side `LOAD DATA LOCAL INFILE` (streaming the file over the wire) is not
   supported. A `SET` clause and `@variables` in the column list are 1235 (since
-  the next release; the `SET` was ignored). Since the next release the file is
+  1.13.46; the `SET` was ignored). Since 1.13.46 the file is
   read as MySQL reads it, escapes and quotes included. It is read as UTF-8:
   another `CHARACTER SET` is 1235, and so are fields of fixed width (`FIELDS
   TERMINATED BY ''`).

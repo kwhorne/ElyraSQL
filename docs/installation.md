@@ -17,6 +17,31 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.46"
+
+    A 1.13.45 database opens in 1.13.46 without conversion, and no
+    configuration changes are needed. Tables, views and routines that exist go
+    on working, but **new statements are checked as MySQL checks them**, so
+    scripts, migrations and dumps made by an older version may have to be
+    edited:
+
+    - `CAST(x AS INT)`, `TEXT`, `VARCHAR(n)` and other column types are 1064:
+      write `SIGNED` or `CHAR`.
+    - A foreign key needs a primary or unique key of the same type at the other
+      end, also with `foreign_key_checks = 0`.
+    - `GRANT` forms that did nothing are 1235, and so is `LOAD DATA ... SET`.
+      Look in `SHOW GRANTS` for `SELECT (...)` you did not give: `GRANT INSERT
+      (a)` gave that.
+    - A number written to an `ENUM` or `SET` is the member's place, and
+      `ORDER BY` one follows the order of its members. `WITH ROLLUP` puts each
+      subtotal after its group.
+
+    **Drop materialized views over `information_schema.ROUTINES`,
+    `PARAMETERS` or `COLUMN_STATISTICS`**: what they stored may be read by
+    accounts that should not see it. The
+    [changelog](https://github.com/kwhorne/ElyraSQL/blob/main/CHANGELOG.md)
+    has the whole list.
+
 !!! note "Upgrading to 1.13.45"
 
     A 1.13.44 database opens in 1.13.45 without conversion, and no
@@ -1366,8 +1391,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.45   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.45
+docker pull ghcr.io/kwhorne/elyrasql:1.13.46   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.46
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

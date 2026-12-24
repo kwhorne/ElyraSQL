@@ -161,24 +161,24 @@ Notes and current limitations:
   and roles, in one write. Its open sessions hold nothing from their next
   statement, as after `DROP USER`: log in under the new name.
 - `SHOW GRANTS` lists column grants, and `REVOKE SELECT ON t` takes them away
-  with the table's own `SELECT` (both since the next release). Only `SELECT`
+  with the table's own `SELECT` (both since 1.13.46). Only `SELECT`
   can be granted on columns: `GRANT INSERT (a)`, which gave `SELECT` on `a`, is
   refused (1235).
 - `WITH GRANT OPTION` is taken with `ALL PRIVILEGES` only, which has it: `GRANT
   OPTION` marks an administrator here. With less it is refused (1235) since
-  the next release; it was ignored.
+  1.13.46; it was ignored.
 - `SHOW CREATE USER` shows a password's hash only to an account with both
   ADMIN and a global SELECT; an account sees its own as `<secret>`. For an
-  account configured at startup (since the next release; it was 1396) it is
+  account configured at startup (since 1.13.46; it was 1396) it is
   `<secret>` to everyone, and left out if there is no password.
 - `mysql.user` lists the accounts there are: the stored ones and those
-  configured at startup, which are at host `%`. Before the next release it
+  configured at startup, which are at host `%`. Before 1.13.46 it
   always listed `root`, configured or not, and no other startup account. The
   `*_priv` columns are what the account itself holds. A server started without
   accounts takes a login by any name until the first account is created; until
   then it lists `root`, its own administrator, and the name you logged in by.
 - **Who sees whose privileges.** `information_schema.USER_PRIVILEGES`,
-  `TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES` (since the next release) list what
+  `TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES` (since 1.13.46) list what
   `SHOW GRANTS` lists. As in MySQL, an account sees every account's rows if it
   may read the `mysql` schema -- here: with a global `SELECT`, its own or an
   active role's, or configured at startup -- and otherwise its own rows only,

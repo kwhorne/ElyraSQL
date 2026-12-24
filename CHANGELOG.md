@@ -6,6 +6,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.46] - 2026-12-24
+
+Closes two leaks through `information_schema`, reads `LOAD DATA` files and
+handles `ENUM` and `SET` as MySQL does, and adds `:=` in expressions,
+`AES_ENCRYPT` and the privilege tables. Several statements MySQL refuses are
+refused now: read "Upgrading" first, also if you load dumps of older versions.
+
 ### Upgrading
 
 - **A number written to an `ENUM` or `SET` column is the member's place**, or a

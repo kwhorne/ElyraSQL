@@ -1088,50 +1088,6 @@ impl ColumnDeclaration {
     }
 }
 
-#[cfg(test)]
-mod fractional_digit_tests {
-    use super::ColumnDeclaration;
-
-    fn declared(data_type: &str, column_type: &str) -> ColumnDeclaration {
-        ColumnDeclaration {
-            data_type: data_type.into(),
-            column_type: column_type.into(),
-            character_maximum_length: None,
-            numeric_precision: None,
-            numeric_scale: None,
-            unlimited_text: false,
-        }
-    }
-
-    #[test]
-    fn declared_digits_and_older_plain_time() {
-        assert_eq!(
-            declared("datetime", "datetime(3)").fractional_digits(false),
-            Some(3)
-        );
-        assert_eq!(
-            declared("datetime", "datetime").fractional_digits(false),
-            Some(0)
-        );
-        assert_eq!(
-            declared("timestamp", "timestamp(6)").fractional_digits(false),
-            Some(6)
-        );
-        assert_eq!(
-            declared("time", "time(2)").fractional_digits(false),
-            Some(2)
-        );
-        // A table from before 1.13.15 declared `TIME(2)` as plain `time` too.
-        assert_eq!(declared("time", "time").fractional_digits(false), None);
-        assert_eq!(declared("time", "time").fractional_digits(true), Some(0));
-        assert_eq!(declared("date", "date").fractional_digits(true), None);
-        assert_eq!(
-            declared("varchar", "varchar(3)").fractional_digits(true),
-            None
-        );
-    }
-}
-
 /// Marks a table whose declarations were written since 1.13.15, where a plain
 /// `time` is a `TIME(0)`. Before, a `TIME(n)` was declared plain `time` too,
 /// so without the mark a plain `time` has unknown fractional digits.
@@ -1594,4 +1550,48 @@ pub async fn list_views(db: &Session) -> Result<Vec<String>> {
 /// Check whether a table exists.
 pub async fn exists(db: &Session, table: &str) -> Result<bool> {
     Ok(db.get(catalog_key(table)).await?.is_some())
+}
+
+#[cfg(test)]
+mod fractional_digit_tests {
+    use super::ColumnDeclaration;
+
+    fn declared(data_type: &str, column_type: &str) -> ColumnDeclaration {
+        ColumnDeclaration {
+            data_type: data_type.into(),
+            column_type: column_type.into(),
+            character_maximum_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            unlimited_text: false,
+        }
+    }
+
+    #[test]
+    fn declared_digits_and_older_plain_time() {
+        assert_eq!(
+            declared("datetime", "datetime(3)").fractional_digits(false),
+            Some(3)
+        );
+        assert_eq!(
+            declared("datetime", "datetime").fractional_digits(false),
+            Some(0)
+        );
+        assert_eq!(
+            declared("timestamp", "timestamp(6)").fractional_digits(false),
+            Some(6)
+        );
+        assert_eq!(
+            declared("time", "time(2)").fractional_digits(false),
+            Some(2)
+        );
+        // A table from before 1.13.15 declared `TIME(2)` as plain `time` too.
+        assert_eq!(declared("time", "time").fractional_digits(false), None);
+        assert_eq!(declared("time", "time").fractional_digits(true), Some(0));
+        assert_eq!(declared("date", "date").fractional_digits(true), None);
+        assert_eq!(
+            declared("varchar", "varchar(3)").fractional_digits(true),
+            None
+        );
+    }
 }
