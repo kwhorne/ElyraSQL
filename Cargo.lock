@@ -572,7 +572,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-cli"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "anyhow",
  "clap",
@@ -590,7 +590,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-core"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "bincode",
  "proptest",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-embed"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "elyra-core",
  "elyra-engine",
@@ -612,14 +612,14 @@ dependencies = [
 
 [[package]]
 name = "elyra-embed-capi"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "elyra-embed",
 ]
 
 [[package]]
 name = "elyra-engine"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "aes",
  "bincode",
@@ -653,7 +653,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-olap"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "elyra-core",
  "elyra-storage",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-server"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "async-trait",
  "bincode",
@@ -688,7 +688,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-storage"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "async-trait",
  "bincode",
@@ -705,7 +705,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-vector"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "elyra-core",
  "wide",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "elyra-wire"
-version = "1.13.45"
+version = "1.13.46"
 dependencies = [
  "async-trait",
  "byteorder",

@@ -166,8 +166,8 @@ follows three-valued logic in `AND`/`OR`/`IN`/`BETWEEN` (e.g. `NULL AND 1` and
 - `CAST(x AS <type>)` / `CONVERT(x, <type>)` — to `CHAR`, `SIGNED`, `UNSIGNED`,
   `DECIMAL(p,s)` (exact, rescaled), `DOUBLE`, `FLOAT`, `BINARY`, `DATE`,
   `DATETIME`, `TIME`, `YEAR` and `JSON`. A column's types (`INT`, `TEXT`,
-  `VARCHAR`, `TIMESTAMP`, ...) are 1064 there, as in MySQL (since the next
-  release).
+  `VARCHAR`, `TIMESTAMP`, ...) are 1064 there, as in MySQL (since
+  1.13.46).
 
 Decimal arithmetic (`+`, `-`, `*`) and `SUM(DECIMAL)` are computed exactly.
 
