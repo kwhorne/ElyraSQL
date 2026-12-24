@@ -26,6 +26,7 @@ use std::ops::ControlFlow;
 
 mod altercols;
 mod declared;
+mod fkdef;
 pub(crate) mod groups;
 pub(crate) mod maintain;
 mod onupdate;
@@ -1218,6 +1219,11 @@ async fn create_table_named(
             }
         }
         def.name = name.clone();
+        // The copy has the source's keys but, as in MySQL, no foreign keys.
+        // They were copied under the source's names for them.
+        def.foreign_keys.clear();
+        let declared = catalog::load_declarations(db, &sname).await?;
+        fkdef::check_as_parent(db, &fkdef::Defined::new(def.clone(), declared)).await?;
         let (mut puts, _) = def.stored()?;
         // Declarations and integer constraints are table-scoped sidecars, not
         // part of `TableDef`; `CREATE ... LIKE` must copy them alongside the
@@ -1263,6 +1269,8 @@ async fn create_table_named(
     let mut extras = catalog::TableExtras::default();
     // By position in `indexes`, whose unnamed ones are named last.
     let mut index_extras: Vec<(usize, catalog::IndexExtra)> = Vec::new();
+    // The indexes made for a foreign key that had none.
+    let mut implied: Vec<usize> = Vec::new();
     // The declared CHECKs, columns' first as MySQL numbers them.
     let mut constraints: Vec<(Option<&str>, String)> = Vec::new();
     let mut foreign_keys: Vec<ForeignKey> = Vec::new();
@@ -1475,6 +1483,7 @@ async fn create_table_named(
                 on_update,
                 ..
             } => {
+                fkdef::check_lengths(fname.as_ref(), cols, referred_columns)?;
                 let ref_table = stored_table_ident(db, foreign_table)?;
                 refuse_temp_foreign_key(&name, &ref_table)?;
                 let mut fk_cols = Vec::new();
@@ -1482,12 +1491,7 @@ async fn create_table_named(
                     let i = columns
                         .iter()
                         .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown foreign key column: {}", ident.value),
-                            )
-                        })?;
+                        .ok_or_else(|| fkdef::unknown_key_column(&ident.value))?;
                     fk_cols.push(i);
                 }
                 // Index the referencing columns so parent-side checks (RESTRICT
@@ -1498,6 +1502,7 @@ async fn create_table_named(
                     let fkcolls: Vec<elyra_core::Collation> =
                         fk_cols.iter().map(|&i| columns[i].collation).collect();
                     // Named after the key, or as an index without a name.
+                    implied.push(indexes.len());
                     indexes.push(IndexDef {
                         name: fname.as_ref().map(|n| n.value.clone()).unwrap_or_default(),
                         cols: fk_cols.clone(),
@@ -1536,6 +1541,36 @@ async fn create_table_named(
             .map(|o| o.option.clone())
             .collect();
         refuse_nullable_key(&options)?;
+    }
+
+    // A key declared after the foreign key may serve it as well.
+    let mut kept = Vec::with_capacity(indexes.len());
+    for (at, index) in indexes.iter().enumerate() {
+        let served = implied.contains(&at)
+            && indexes
+                .iter()
+                .enumerate()
+                .any(|(other, by)| !implied.contains(&other) && fk_index_serves(by, &index.cols));
+        if !served {
+            kept.push(at);
+        }
+    }
+    let mut indexes: Vec<IndexDef> = kept.iter().map(|&at| indexes[at].clone()).collect();
+    for (at, _) in &mut index_extras {
+        *at = kept.iter().position(|kept| kept == at).unwrap_or_default();
+    }
+    for at in kept
+        .iter()
+        .enumerate()
+        .filter(|(_, at)| implied.contains(at))
+    {
+        index_extras.push((
+            at.0,
+            catalog::IndexExtra {
+                implied: true,
+                ..Default::default()
+            },
+        ));
     }
 
     // Name the keys declared without one as MySQL does, in declaration
@@ -1595,6 +1630,11 @@ async fn create_table_named(
     let declarations = catalog::ColumnDeclarations {
         columns: declarations,
     };
+    fkdef::check_created(
+        db,
+        &fkdef::Defined::new(def.clone(), Some(declarations.clone())),
+    )
+    .await?;
     // Written unconditionally: a table re-created under a name that previously
     // had widths must not inherit them.
     let (mut puts, _) = def.stored()?;
@@ -2031,6 +2071,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("net_write_timeout", "60".into()),
         ("performance_schema", "OFF".into()),
         ("protocol_version", "10".into()),
+        ("restrict_fk_on_non_standard_key", "ON".into()),
         ("sql_mode", crate::session::DEFAULT_SQL_MODE.into()),
         ("sql_notes", "ON".into()),
         ("system_time_zone", "UTC".into()),
@@ -5465,6 +5506,10 @@ async fn create_table_as(
             })
             .collect()
     });
+    let declared = declarations
+        .clone()
+        .map(|columns| catalog::ColumnDeclarations { columns });
+    fkdef::check_as_parent(db, &fkdef::Defined::new(def.clone(), declared)).await?;
     let (mut puts, deletes) = def.stored()?;
     if let Some(declarations) = declarations.as_ref() {
         let bits = catalog::ColumnWidths {
@@ -5856,6 +5901,7 @@ async fn alter_table_inner(
 
     let mut def = catalog::load(db, &tname).await?;
     let before = def.clone();
+    let defined = fkdef::Defined::load(db, &tname).await?;
     let plan = altercols::plan(&def, ops)?;
     let mut ops: Vec<&AlterTableOperation> = ops.iter().collect();
     ops.sort_by_key(|op| altercols::phase(op));
@@ -5935,6 +5981,7 @@ async fn alter_table_inner(
                     ..
                 } = tc
                 {
+                    fkdef::check_lengths(fname.as_ref(), cols, referred_columns)?;
                     let ref_table = stored_table_ident(db, foreign_table)?;
                     refuse_temp_foreign_key(&tname, &ref_table)?;
                     let mut fk_cols = Vec::new();
@@ -5944,12 +5991,7 @@ async fn alter_table_inner(
                             .columns
                             .iter()
                             .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                            .ok_or_else(|| {
-                                Error::Catalog(
-                                    CatalogError::UnknownColumn,
-                                    format!("unknown foreign key column: {}", ident.value),
-                                )
-                            })?;
+                            .ok_or_else(|| fkdef::unknown_key_column(&ident.value))?;
                         fk_cols.push(i);
                     }
                     if !def.indexes.iter().any(|ix| fk_index_serves(ix, &fk_cols))
@@ -5986,6 +6028,13 @@ async fn alter_table_inner(
                         };
                         create_index(db, ci).await?;
                         def = catalog::load(db, &tname).await?;
+                        if let Some(index) = def.indexes.last().map(|index| index.name.clone()) {
+                            let implied = catalog::IndexExtra {
+                                implied: true,
+                                ..Default::default()
+                            };
+                            def.extras.set_index(&index, implied);
+                        }
                     }
                     let key_name = fname.as_ref().map(|n| n.value.clone()).unwrap_or_else(|| {
                         next_generated_name(
@@ -6085,9 +6134,12 @@ async fn alter_table_inner(
                 def = catalog::load(db, &tname).await?;
             }
             other => {
+                if matches!(other, AlterTableOperation::DropPrimaryKey) {
+                    fkdef::check_primary_key_drop(db, &def).await?;
+                }
                 return Err(Error::Unsupported(format!(
                     "ALTER operation not supported: {other}"
-                )))
+                )));
             }
         }
     }
@@ -6097,6 +6149,8 @@ async fn alter_table_inner(
     refuse_json_keys(Some(&before), &def)?;
     save_definition(db, &def).await?;
     altercols::settle(db, &mut def, &plan.order, regenerate).await?;
+    let changed = fkdef::Defined::load(db, &tname).await?;
+    fkdef::check_altered(db, &defined, &changed, |column| plan.earlier_name(column)).await?;
     for op in table_renames {
         let AlterTableOperation::RenameTable { table_name } = op else {
             continue;
@@ -6664,6 +6718,10 @@ pub async fn convert_table_collation(
         for index in &mut def.indexes {
             index.col_collations = index.cols.iter().map(|&c| schema_collations[c]).collect();
         }
+        let before = fkdef::Defined::load(db, table).await?;
+        let declared = catalog::load_declarations(db, table).await?;
+        let after = fkdef::Defined::new(def.clone(), declared);
+        fkdef::check_altered(db, &before, &after, str::to_string).await?;
         rebuild_indexes_for_columns(db, &def, &changed).await?;
     }
     set_table_collation(db, table, collation).await
@@ -7370,11 +7428,6 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
                 format!("unknown column: {name}"),
             )
         })?;
-    if def.pk_cols.contains(&idx) {
-        return Err(Error::Unsupported(
-            "cannot drop a primary key column".into(),
-        ));
-    }
     if let Some(foreign_key) = def
         .foreign_keys
         .iter()
@@ -7407,6 +7460,11 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
         }
     }
 
+    if def.pk_cols.contains(&idx) {
+        return Err(Error::Unsupported(
+            "cannot drop a primary key column".into(),
+        ));
+    }
     let had_column = def
         .indexes
         .iter()
@@ -7848,6 +7906,35 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
     });
     refuse_json_keys(Some(&before), &def)?;
 
+    // What a foreign key was given when no index served it goes when one does.
+    let served = def.indexes.last().map(|index| index.cols.clone());
+    let superseded: Vec<String> = def
+        .indexes
+        .iter()
+        .filter(|index| {
+            def.extras
+                .index(&index.name)
+                .is_some_and(|extra| extra.implied)
+        })
+        .filter(|index| {
+            !is_vector
+                && served
+                    .as_ref()
+                    .is_some_and(|cols| cols.starts_with(&index.cols))
+        })
+        .map(|index| index.name.clone())
+        .collect();
+    let mut gone = Vec::new();
+    if !superseded.is_empty() {
+        let names: Vec<&str> = superseded.iter().map(String::as_str).collect();
+        gone = collect_index_entry_keys(db, &table, &names).await?;
+        def.indexes
+            .retain(|index| !superseded.contains(&index.name));
+        for name in &superseded {
+            def.extras.set_index(name, Default::default());
+        }
+    }
+
     // Persist the new catalog and backfill index entries for existing rows. A
     // UNIQUE index over rows that already repeat a value is refused, as in
     // MySQL (1062); it used to be built over the duplicates, which then stayed
@@ -7858,7 +7945,8 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
         ..def.clone()
     });
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    let (mut puts, deletes) = def.stored()?;
+    let (mut puts, mut deletes) = def.stored()?;
+    deletes.extend(gone);
     let prefix = def.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
@@ -7939,18 +8027,39 @@ pub async fn rename_index(
     Ok(QueryResult::Affected(0))
 }
 
-/// Remove a secondary index definition and all of its persisted entries.
+/// Remove a secondary index definition and all of its persisted entries. One
+/// that a foreign key needs is 1553.
 pub async fn drop_index(db: &Session, table: &str, name: &str) -> Result<QueryResult> {
+    remove_index(db, table, name, true).await
+}
+
+/// [`drop_index`], where `alone` is false in an `ALTER TABLE` of more parts:
+/// it may add another index the foreign key can use.
+async fn remove_index(db: &Session, table: &str, name: &str, alone: bool) -> Result<QueryResult> {
     let mut def = catalog::load(db, table).await?;
     let position = def
         .indexes
         .iter()
         .position(|index| index.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| {
-            Error::Catalog(CatalogError::UnknownIndex, format!("unknown index: {name}"))
+            Error::Raised(
+                1091,
+                format!("Can't DROP '{name}'; check that column/key exists"),
+            )
         })?;
+    let before = def.clone();
     let removed = def.indexes.remove(position);
     def.extras.set_index(&removed.name, Default::default());
+    if alone {
+        let declared = catalog::load_declarations(db, table).await?;
+        fkdef::check_altered(
+            db,
+            &fkdef::Defined::new(before, declared.clone()),
+            &fkdef::Defined::new(def.clone(), declared),
+            str::to_string,
+        )
+        .await?;
+    }
 
     let mut deletes = collect_index_entry_keys(db, table, &[removed.name.as_str()]).await?;
     let (puts, stale) = def.stored()?;
@@ -7999,9 +8108,9 @@ pub async fn drop_foreign_key(db: &Session, table: &str, name: &str) -> Result<Q
         .iter()
         .position(|foreign_key| foreign_key.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| {
-            Error::Catalog(
-                CatalogError::Missing,
-                format!("unknown foreign key: {name}"),
+            Error::Raised(
+                1091,
+                format!("Can't DROP '{name}'; check that column/key exists"),
             )
         })?;
     def.foreign_keys.remove(position);
@@ -8758,6 +8867,7 @@ async fn insert_rows(
                 // Left out with MySQL's warning 1452; it went silently.
                 Some(fk) => {
                     ignored(&Error::ForeignKey(foreign_key_text(
+                        db,
                         def,
                         &def.foreign_keys[fk],
                     )));
@@ -10685,9 +10795,9 @@ async fn check_widths_batch(
     Ok(())
 }
 
-/// A foreign key as MySQL names it in errors 1451 and 1452: `` `child`,
+/// A foreign key as MySQL names it in errors 1451 and 1452: `` `db`.`child`,
 /// CONSTRAINT `fk` FOREIGN KEY (`col`) REFERENCES `parent` (`id`) ``.
-fn foreign_key_text(child: &TableDef, fk: &ForeignKey) -> String {
+fn foreign_key_text(db: &Session, child: &TableDef, fk: &ForeignKey) -> String {
     let columns = fk
         .columns
         .iter()
@@ -10702,7 +10812,8 @@ fn foreign_key_text(child: &TableDef, fk: &ForeignKey) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{}, CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {} ({ref_columns})",
+        "{}.{}, CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {} ({ref_columns})",
+        quoted_name(&db.database()),
         quoted_name(&child.name),
         quoted_name(&fk.name),
         quoted_name(&fk.ref_table)
@@ -10723,6 +10834,7 @@ async fn check_fk_batch(
         .next()
     {
         Some(fk) => Err(Error::ForeignKey(foreign_key_text(
+            db,
             def,
             &def.foreign_keys[fk],
         ))),
@@ -14444,6 +14556,15 @@ impl QualifierNormalizer<'_> {
                 .collect::<Vec<_>>();
             match matches.as_slice() {
                 [relation] => return Some(relation.canonical.clone()),
+                // The SELECTs of a `UNION` share a scope, and each can read
+                // the same table: that is one name, not an ambiguous one.
+                [first, rest @ ..]
+                    if rest
+                        .iter()
+                        .all(|relation| relation.canonical == first.canonical) =>
+                {
+                    return Some(first.canonical.clone());
+                }
                 [_, _, ..] if prefix.len() == 1 => {
                     let selected = matches
                         .iter()
@@ -21822,7 +21943,7 @@ fn trigger_schema(trigs: &[catalog::TriggerDef], def: &TableDef) -> std::sync::A
 /// `ON DELETE CASCADE` never fired, so deleting the root of a hierarchy left the
 /// children behind pointing at a row that no longer existed.
 async fn referencing_children(db: &Session, parent: &str) -> Result<Vec<TableDef>> {
-    // Every UPDATE and DELETE asks this. Answering it loads every table's
+    // Every UPDATE and DELETE asks this. Answering it reads every table's
     // definition, so the answer is cached per parent, tagged like the
     // definitions themselves (see `catalog::cache_tag`).
     type Children = std::collections::HashMap<(u64, String), (catalog::CacheTag, Vec<TableDef>)>;
@@ -21838,15 +21959,8 @@ async fn referencing_children(db: &Session, parent: &str) -> Result<Vec<TableDef
         }
     }
     let mut out = Vec::new();
-    for t in catalog::list_tables(db).await? {
-        let def = catalog::load(db, &t).await?;
-        if def
-            .foreign_keys
-            .iter()
-            .any(|fk| fk.ref_table.eq_ignore_ascii_case(parent))
-        {
-            out.push(def);
-        }
+    for t in catalog::tables_referencing(db, parent).await? {
+        out.push(catalog::load(db, &t).await?);
     }
     if db.schema_cache_ok() {
         let mut cache = cache.write().unwrap();
@@ -22013,7 +22127,7 @@ async fn cascade_one_level(
                         if child_rows.iter().all(|(key, _)| gone(key)) {
                             continue;
                         }
-                        return Err(Error::ReferencedRow(foreign_key_text(child, fk)));
+                        return Err(Error::ReferencedRow(foreign_key_text(db, child, fk)));
                     }
                 }
             }
@@ -22095,7 +22209,7 @@ async fn cascade_parent_update(
                         touched = true;
                     }
                     _ => {
-                        return Err(Error::ReferencedRow(foreign_key_text(child, fk)));
+                        return Err(Error::ReferencedRow(foreign_key_text(db, child, fk)));
                     }
                 }
             }
@@ -25504,6 +25618,11 @@ async fn static_select_schema(
     outer: Option<&Schema>,
     ctes: &std::collections::HashMap<String, Schema>,
 ) -> Result<(Schema, Schema)> {
+    // Before any name is read: a relation named twice would make one of its
+    // columns ambiguous, and MySQL refuses the name itself.
+    if select.from.len() > 1 || select.from.iter().any(|table| !table.joins.is_empty()) {
+        validate_unique_relation_qualifiers(db, &select.from)?;
+    }
     let mut source = Schema::new(Vec::new());
     for table in &select.from {
         let schema = Box::pin(static_table_with_joins_schema(db, table, outer, ctes)).await?;

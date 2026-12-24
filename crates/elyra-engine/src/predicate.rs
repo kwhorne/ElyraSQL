@@ -1690,7 +1690,10 @@ pub fn system_var(raw: &str) -> Value {
         "hostname" => text("elyrasql"),
         "port" => Value::Int(3307),
         "sql_auto_is_null" => Value::Int(0),
-        "foreign_key_checks" | "unique_checks" | "sql_notes" => Value::Int(1),
+        "foreign_key_checks"
+        | "restrict_fk_on_non_standard_key"
+        | "unique_checks"
+        | "sql_notes" => Value::Int(1),
         "init_connect" => text(""),
         // Every granted role is active at login; `SET ROLE` changes that per
         // session. Not settable.

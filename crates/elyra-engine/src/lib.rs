@@ -158,6 +158,8 @@ mod statement_describe_tests;
 mod statement_rights_tests;
 #[cfg(test)]
 mod stored_program_tests;
+#[cfg(test)]
+mod table_definition_tests;
 mod temporal;
 mod uniontype;
 #[cfg(test)]

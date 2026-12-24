@@ -112,6 +112,9 @@ pub struct IndexExtra {
     pub comment: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub invisible: bool,
+    /// Made for a foreign key that no index served; it goes when one does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implied: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
@@ -1518,6 +1521,43 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             .insert(ckey, (epoch, std::sync::Arc::new(def.clone())));
     }
     Ok(def)
+}
+
+/// The tables with a foreign key to `parent`, in order. Only a definition that
+/// holds the name is decoded: a database has many tables, and every change of
+/// one asks this.
+pub async fn tables_referencing(db: &Session, parent: &str) -> Result<Vec<String>> {
+    const BATCH: usize = 4096;
+    let prefix = b"catalog::";
+    let mut names = Vec::new();
+    let mut after = None;
+    loop {
+        let batch = db.scan_batch(prefix.to_vec(), after.take(), BATCH).await?;
+        let last = batch.len() < BATCH;
+        after = batch.last().map(|(key, _)| key.clone());
+        for (key, value) in batch {
+            let holds_name = value
+                .windows(parent.len().max(1))
+                .any(|bytes| bytes.eq_ignore_ascii_case(parent.as_bytes()));
+            if !holds_name {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
+            if name.starts_with("__cte_") || crate::session::is_temp_table_name(&name) {
+                continue;
+            }
+            let references = TableDef::decode(&value)?
+                .foreign_keys
+                .iter()
+                .any(|key| key.ref_table.eq_ignore_ascii_case(parent));
+            if references {
+                names.push(name);
+            }
+        }
+        if last {
+            return Ok(names);
+        }
+    }
 }
 
 /// List all user table names, sorted: not the internal relations, nor any

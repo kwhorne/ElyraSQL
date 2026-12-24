@@ -119,6 +119,7 @@ const VARS: &[Var] = &{
         var("range_optimizer_max_mem_size", Int(0, MAX, 1), Shown, "8388608"),
         var("read_buffer_size", Int(8192, 2_147_479_552, 4096), Shown, "131072"),
         var("read_rnd_buffer_size", Int(1, 2_147_483_647, 1), Shown, "262144"),
+        var("restrict_fk_on_non_standard_key", Bool, Fixed, "1"),
         var("sort_buffer_size", Int(32_768, MAX, 1), Shown, "262144"),
         var("sql_auto_is_null", Bool, Fixed, "0"),
         var("sql_big_selects", Bool, Fixed, "1"),
