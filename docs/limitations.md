@@ -123,7 +123,9 @@ judge fit before deploying.
 ## Constraints & integrity
 
 - Enforced: `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, and `FOREIGN KEY`.
-- Foreign keys reference a primary key or unique index; both `ON DELETE` and
+- Foreign keys reference a primary key or unique index, of the same type as
+  the columns that refer to it (checked where the key is defined since the next
+  release; `restrict_fk_on_non_standard_key` is always 1); both `ON DELETE` and
   `ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL` are enforced. As in
   MySQL, a foreign key uses an index that starts with its columns, and gets an
   index of its own only when none does.
@@ -183,9 +185,8 @@ judge fit before deploying.
 - An ALTER TABLE that MySQL runs by copying the table (a column's type
   changed, such as `INT` to `BIGINT`) reports its rows there as affected and
   in `Records:`; ElyraSQL reports 0 for every ALTER TABLE.
-- Constraint names in error messages: a `CHECK` is named `<table>_chk_<n>`
-  even when it was declared with `CONSTRAINT name`, and a foreign key declared
-  without a name is `fk_<table>_<n>` rather than MySQL's `<table>_ibfk_<n>`.
+- A foreign key declared without a name in an early version keeps the name it
+  got then, `fk_<table>_<n>`; it is `<table>_ibfk_<n>` now, as in MySQL.
 
 ## Query planning
 
@@ -352,9 +353,10 @@ judge fit before deploying.
   1.13.42 created with a bound that is no plain number, a date for
   example: that version did not keep the bound. Create the table again.
 - `KEY` partitioning is refused; `ADD`, `REORGANIZE`, `COALESCE` and `EXCHANGE
-  PARTITION` are not read (1064). Subpartitions are accepted and not kept.
-  With `HASH` over an expression, a row for which it is NULL is in `p0`; MySQL
-  may place it in another.
+  PARTITION` are not read (1064), nor is `ALTER TABLE ... PARTITION BY`.
+  Subpartitions are accepted and not kept. A row for which a `HASH` expression is
+  NULL is in the partition MySQL has it in since the next release; it was in
+  `p0`.
 
 ## Transactions & locking
 

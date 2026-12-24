@@ -6,6 +6,41 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- **A foreign key that MySQL refuses is refused**, in `CREATE TABLE` and `ALTER
+  TABLE`, also with `foreign_key_checks = 0`: one that references a column that
+  does not exist (3734), columns without a unique key (6125) or a column of
+  another type, such as `BIGINT` to `INT` (3780). One to a table that does not
+  exist is 1824 unless the checks are off. They were accepted. A dump with such
+  a key has to be corrected first. Tables that have one keep it, and can be
+  read, written and altered as before.
+- `DROP INDEX` of the index a foreign key needs is 1553, and `MODIFY` of a
+  column in one 1832, 1833 or 3780, as in MySQL. They broke the key.
+- `CREATE TABLE ... LIKE` copies no foreign keys, as in MySQL.
+- A row with NULL for a table's `HASH` expression is in the partition MySQL has
+  it in (`p2` of 3, `p3` of 5), not always `p0`. No row is moved or changed:
+  it matters to `PARTITION (p0)` and `TRUNCATE PARTITION`.
+- Dropping an index or foreign key that does not exist is 1091 in every form.
+
+### Added
+
+- **`ALTER TABLE ... ORDER BY a, b DESC`** stores the rows in that order. With
+  a primary key it does nothing but warn (1105), as in MySQL. It was 1064.
+
+### Fixed
+
+- **`UNION`, `INTERSECT` and `EXCEPT` of one table with qualified columns**, as
+  in `SELECT id FROM t WHERE t.k = 1 UNION SELECT id FROM t WHERE t.k = 2`, was
+  1054 "Unknown column 't.k'". So were two `t PARTITION (...)`.
+- One name for two tables of a `FROM` is 1066 where a column was named by it; it
+  was 1054.
+- `ALTER TABLE ... CONVERT TO CHARACTER SET ... COLLATE` did not look at the
+  table's foreign keys. It is 3780, unless `foreign_key_checks` is off.
+- 1451 and 1452 name the child table with its database, as in MySQL.
+- An index made for a foreign key goes when a later index can serve it, as in
+  MySQL.
+
 ## [1.13.45] - 2026-12-24
 
 `SHOW GRANTS` answers for accounts configured at startup, and lists the

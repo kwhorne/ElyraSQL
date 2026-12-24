@@ -1688,9 +1688,23 @@ gaps:
   `TRUNCATE`, as in MySQL. Drop the referring tables first or in the same
   statement, or `SET foreign_key_checks = 0`. With the parent gone, an insert
   into the child is 1452. The check is made when the statement starts: a child
-  table created in another session at that moment is not seen. `ALTER TABLE p
-  DROP PRIMARY KEY` or `DROP COLUMN` of a key others refer to is 1235 (MySQL:
-  1553, 1829), and `MODIFY` may change its type (MySQL: 3780).
+  table created in another session at that moment is not seen.
+- **A foreign key is checked where it is defined**, since the next release, as
+  in MySQL: the table (1824, unless `foreign_key_checks` is off) and the
+  columns (3734, 1072) it names exist, as many on each side (1239), the
+  referenced ones are a primary or unique key (6125) and each pair has one type
+  and collation (3780). Then `ALTER TABLE` and `DROP INDEX` take nothing the
+  key needs: 1553 for its index or the key it refers to, 1828 and 1829 for its
+  columns, 1832 and 1833 for a change of type or a shorter length, 3780 for
+  another type. A key made by an earlier version that breaks these stays, and
+  its table can be altered; MySQL would refuse any `ALTER TABLE` there.
+  Differences: a column of another character set (`latin1`) is compared as
+  utf8mb4, and a rename that also changes the type is 1832 or 1833 (MySQL:
+  1846).
+- **`ALTER TABLE t ORDER BY a, b DESC`**, since the next release: the rows are
+  stored in that order, and a query without `ORDER BY` gives them in it. A
+  table with a primary key, or a unique key without NULL, is left as it is,
+  with warning 1105. It is the statement's last clause.
 - `SHOW` and `information_schema` cover what GUI tools and drivers need to
   connect and browse (`tables`, `columns`, `engines`, `schemata`, `views`,
   `routines`, `triggers`, `events`, `statistics`, `partitions`), and what
