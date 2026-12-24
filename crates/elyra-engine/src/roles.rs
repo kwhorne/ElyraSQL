@@ -16,7 +16,7 @@ use elyra_core::users::{account_id, default_role_key, default_role_prefix, id_na
 use elyra_core::{Error, Privilege, Result};
 
 use crate::session::{RoleSelection, Session};
-use crate::sqllex::{tokenize, Tok};
+use crate::sqllex::Tok;
 use crate::users;
 
 /// The two role statements, told apart by their opening words.
@@ -96,8 +96,9 @@ fn role_spec(toks: &[Tok], mut i: usize) -> Option<(RoleSpec, usize)> {
         {
             return None
         }
-        Tok::Word(s) | Tok::Str(s) => s.clone(),
-        Tok::Sym(_) => return None,
+        Tok::Str(s) => s.clone(),
+        Tok::Word(s) if crate::accountstmt::names_account(s) => s.clone(),
+        _ => return None,
     };
     i += 1;
     let mut host = "%".to_string();
@@ -127,15 +128,6 @@ fn role_list(toks: &[Tok], mut i: usize) -> Option<(Vec<RoleSpec>, usize)> {
     }
 }
 
-/// The tokens of a statement, without a trailing `;`.
-fn statement_tokens(sql: &str) -> Vec<Tok> {
-    let mut toks = tokenize(sql);
-    while matches!(toks.last(), Some(Tok::Sym(';'))) {
-        toks.pop();
-    }
-    toks
-}
-
 fn syntax_error(sql: &str) -> Error {
     Error::Parse(format!(
         "You have an error in your SQL syntax near '{}'",
@@ -155,7 +147,7 @@ pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
     if !sess.has_roles() {
         return set_role_as_definer(sql);
     }
-    let toks = statement_tokens(sql);
+    let toks = crate::accountstmt::tokens(sql)?;
     // After SET ROLE.
     let i = 2;
     let keyword = |kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
@@ -223,7 +215,7 @@ pub async fn set_role(sql: &str, sess: &Session, user: &str) -> Result<()> {
 /// has no roles: `NONE`, `DEFAULT`, `ALL` and `ALL EXCEPT` change nothing,
 /// and a role named is 3530. Nothing outlives the body.
 fn set_role_as_definer(sql: &str) -> Result<()> {
-    let toks = statement_tokens(sql);
+    let toks = crate::accountstmt::tokens(sql)?;
     let i = 2;
     let keyword = |kw: &str| toks.get(i).is_some_and(|t| t.is_word(kw));
     if keyword("none") || keyword("default") {
@@ -310,7 +302,7 @@ pub async fn set_default_role(
         All,
         Roles(Vec<RoleSpec>),
     }
-    let toks = statement_tokens(sql);
+    let toks = crate::accountstmt::tokens(sql)?;
     // After SET DEFAULT ROLE.
     let mut i = 3;
     let which = if toks.get(i).is_some_and(|t| t.is_word("none")) {

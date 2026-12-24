@@ -790,7 +790,8 @@ gaps:
   for another it takes a global SELECT (1044 on `mysql` otherwise, whether
   the account exists or not). The hash is shown only to an account that has
   ADMIN too, `<secret>` to others; MySQL shows it to any account with that
-  SELECT. The `DEFAULT ROLE` clause it writes is not taken by ElyraSQL's
+  SELECT. The password of an account configured at startup is `<secret>` to
+  all. The `DEFAULT ROLE` clause it writes is not taken by ElyraSQL's
   `CREATE USER`: use `SET DEFAULT ROLE`.
 - **Account clauses.** `ACCOUNT LOCK` / `UNLOCK` (3118 at login, as in
   MySQL), `IDENTIFIED BY 'pw'`, `IDENTIFIED WITH mysql_native_password |
@@ -804,6 +805,27 @@ gaps:
   ROLE` in `CREATE`/`ALTER USER`, random passwords (`IDENTIFIED BY RANDOM
   PASSWORD`, `TO RANDOM`), `REPLACE` / `RETAIN CURRENT PASSWORD`, other
   plugins, a `caching_sha2_password` hash.
+- **Account statements are read to their end** (since the next release).
+  `DROP USER a x`, `SHOW GRANTS FOR a, b`, `GRANT SELECT ON *.* TO a,` and the
+  like are 1064, where the rest was ignored and the statement carried out; so
+  are names that are none (`1`, `x-y`, a reserved word without quotes). `'a'@`
+  is the account at the empty host, not at `%`. Escapes in a password are
+  read (`'a\\b'` is `a\b`). Refused with 1235, where they were ignored: `INSERT`,
+  `UPDATE` and `REFERENCES` on columns, `WITH GRANT OPTION` for less than `ALL
+  PRIVILEGES`, `WITH ADMIN OPTION`, `GRANT ... AS`, `SHOW GRANTS ... USING`. A
+  privilege MySQL does not have is 1149; one it has and ElyraSQL has not
+  (`TRIGGER`, `CREATE VIEW`, `PROCESS`, ...) is accepted and gives nothing, and
+  no privilege view lists it. `GRANT` does not check that the table or
+  column exists (MySQL: 1146, 1054), and `REVOKE` of a grant that is not there
+  succeeds (MySQL: 1141, 1147).
+- **`information_schema.USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
+  `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`** (since the next release) have
+  MySQL's columns and rows, one for each privilege, `USAGE` for an account with
+  none, and show an account without a global `SELECT` its own rows only (see
+  [security](security.md)). Differences: the privileges are the ones ElyraSQL
+  has, its own `TRUNCATE` among them; `SCHEMA_PRIVILEGES` is empty, as a grant
+  on `db.*` is a global one and listed in `USER_PRIVILEGES`; accounts are listed
+  by host and name, where MySQL has an order of its own.
 - Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
   statements), 1044 and 1045 (`GRANT` on `db.*` and `*.*`), with MySQL's
   text. The host in 1142/1143 is `USER()`'s (`localhost` for a loopback

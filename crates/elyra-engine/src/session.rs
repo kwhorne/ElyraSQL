@@ -1933,6 +1933,18 @@ impl Session {
         memo.as_ref().map(|memo| memo.user.clone())
     }
 
+    /// Whether what runs is a stored program of the server's own
+    /// administrator, or of an account configured at startup, which
+    /// [`Session::acting_account`] has no id for.
+    pub(crate) fn acts_as_server(&self) -> bool {
+        let programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs
+            .iter()
+            .rev()
+            .find(|program| program.id.is_some() || !program.callers)
+            .is_some_and(|program| program.id.is_none())
+    }
+
     /// A statement of no account is about to run: what was resolved for the
     /// one before it is not its.
     pub(crate) fn forget_role_memo(&self) {

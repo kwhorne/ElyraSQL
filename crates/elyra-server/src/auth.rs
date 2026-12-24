@@ -347,6 +347,19 @@ impl Auth {
         self.bootstrap.get(name).map(|(_, privilege)| *privilege)
     }
 
+    /// The accounts configured at startup, by name, and whether each has a
+    /// password.
+    pub fn startup_accounts(&self) -> Vec<(String, bool)> {
+        let empty = double_sha1(b"");
+        let mut accounts: Vec<_> = self
+            .bootstrap
+            .iter()
+            .map(|(name, (digest, _))| (name.clone(), *digest != empty))
+            .collect();
+        accounts.sort();
+        accounts
+    }
+
     /// Whether any account is configured at startup (`--user`, `--auth`).
     pub fn has_startup_accounts(&self) -> bool {
         !self.bootstrap.is_empty()

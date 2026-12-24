@@ -16,6 +16,9 @@ mod account_rename_tests;
 mod account_session_tests;
 #[cfg(test)]
 mod account_statement_tests;
+#[cfg(test)]
+mod account_syntax_tests;
+mod accountstmt;
 mod aggregate;
 #[cfg(test)]
 mod aggregate_function_tests;
@@ -60,6 +63,7 @@ mod function_net_date_tests;
 mod function_string_tests;
 #[cfg(test)]
 mod global_variable_tests;
+mod grantees;
 #[cfg(test)]
 mod group_alias_tests;
 #[cfg(test)]
@@ -116,6 +120,8 @@ mod prepared_full_group_by_tests;
 mod printedexpr;
 #[cfg(test)]
 mod privilege_error_tests;
+#[cfg(test)]
+mod privilege_view_tests;
 mod proc;
 mod procrun;
 #[cfg(test)]
@@ -344,9 +350,58 @@ pub struct StartupAccounts {
     /// The tier an account configured at startup has: what a routine whose
     /// definer it is may do.
     pub tier: StartupTier,
+    /// Every account configured at startup.
+    pub list: std::sync::Arc<dyn Fn() -> Vec<StartupAccount> + Send + Sync>,
+}
+
+/// An account configured at startup, as the engine tells of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupAccount {
+    pub name: String,
+    /// Whether it has a password. The engine is never given it.
+    pub password: bool,
 }
 
 impl StartupAccounts {
+    /// The accounts of these that `sess` is told of, each at any host, as
+    /// `'u'@'%'` is: those configured. A server without accounts takes a login
+    /// by any name, without a password: of all those names, `root`, its own
+    /// administrator ([`StartupAccounts::root_is_admin`]), and the one the
+    /// session logged in by.
+    pub(crate) fn accounts(&self, sess: &Session) -> Vec<StartupAccount> {
+        if !(self.open)() {
+            return (self.list)();
+        }
+        let mut names = vec![users::ROOT_DEFINER.to_string()];
+        let own = sess.identity().user;
+        if sess.logged_in() && !names.contains(&own) {
+            names.push(own);
+        }
+        let open = |name| StartupAccount {
+            name,
+            password: false,
+        };
+        names.into_iter().map(open).collect()
+    }
+
+    /// A [`StartupAccounts::list`] of `names`, each with a password.
+    #[cfg(test)]
+    pub(crate) fn listing(
+        names: &'static [&'static str],
+    ) -> std::sync::Arc<dyn Fn() -> Vec<StartupAccount> + Send + Sync> {
+        let account = |name: &&str| StartupAccount {
+            name: name.to_string(),
+            password: true,
+        };
+        std::sync::Arc::new(move || names.iter().map(account).collect())
+    }
+
+    /// The one of [`StartupAccounts::accounts`] whose id is `id`.
+    pub(crate) fn account(&self, sess: &Session, id: &str) -> Option<StartupAccount> {
+        let mut accounts = self.accounts(sess).into_iter();
+        accounts.find(|account| account.name == id)
+    }
+
     /// The tier of `name`, which is one of these accounts: `configured`'s
     /// own, and the administrator's for any other.
     pub(crate) fn tier_of(&self, name: &str) -> Privilege {
@@ -365,6 +420,12 @@ impl Default for StartupAccounts {
             open: std::sync::Arc::new(|| false),
             root_is_admin: true,
             tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
+            list: std::sync::Arc::new(|| {
+                vec![StartupAccount {
+                    name: users::ROOT_DEFINER.into(),
+                    password: false,
+                }]
+            }),
         }
     }
 }
@@ -8395,6 +8456,11 @@ pub(crate) fn mysql_grant_scope(
     let on = (0..end)
         .rfind(|&position| mysql_keyword(&tokens, position, "on"))
         .ok_or_else(|| Error::Parse("GRANT/REVOKE requires ON <object>".into()))?;
+    // `ON TABLE t`; a table of that name is `ON table.` or alone.
+    let on = match tokens.get(on + 1..end) {
+        Some([_, Token::Word(_), ..]) if mysql_keyword(&tokens, on + 1, "table") => on + 1,
+        _ => on,
+    };
     match tokens.get(on + 1..end).unwrap_or_default() {
         [Token::Mul] | [Token::Mul, Token::Period, Token::Mul] => Ok(None),
         [Token::Word(database), Token::Period, Token::Mul] => {

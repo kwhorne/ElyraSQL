@@ -691,6 +691,34 @@ fn names_unless_all(bits: u32, all: u32) -> String {
     }
 }
 
+/// The privileges in a flag set one by one, in MySQL's order, as the
+/// `information_schema` privilege views list them: `GRANT OPTION` is no
+/// privilege there, but `IS_GRANTABLE`. Every one [`privset_to_names`] stands
+/// for.
+pub fn privset_privileges(bits: u32) -> Vec<&'static str> {
+    use priv_bits::*;
+    [
+        (SELECT, "SELECT"),
+        (INSERT, "INSERT"),
+        (UPDATE, "UPDATE"),
+        (DELETE, "DELETE"),
+        (CREATE, "CREATE"),
+        (DROP, "DROP"),
+        (REFERENCES, "REFERENCES"),
+        (INDEX, "INDEX"),
+        (ALTER, "ALTER"),
+        (EXECUTE, "EXECUTE"),
+        (CREATE_ROUTINE, "CREATE ROUTINE"),
+        (ALTER_ROUTINE, "ALTER ROUTINE"),
+        // ElyraSQL's own.
+        (TRUNCATE, "TRUNCATE"),
+    ]
+    .into_iter()
+    .filter(|(bit, _)| bits & bit != 0)
+    .map(|(_, name)| name)
+    .collect()
+}
+
 /// Storage key for a user's grant on a specific table.
 pub fn table_grant_key(user: &str, table: &str) -> Vec<u8> {
     let mut k = table_grant_prefix(user);

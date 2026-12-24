@@ -3564,7 +3564,20 @@ const INFORMATION_SCHEMA_VIEWS: &[&str] = &[
     "events",
     "schemata",
     "collation_character_set_applicability",
+    "user_privileges",
+    "schema_privileges",
+    "table_privileges",
+    "column_privileges",
 ];
+
+/// The views of who holds what (`crate::grantees`). MySQL declares their
+/// columns `VARCHAR(n) NOT NULL DEFAULT ''`.
+fn privilege_view(view: &str) -> bool {
+    matches!(
+        view,
+        "user_privileges" | "schema_privileges" | "table_privileges" | "column_privileges"
+    )
+}
 
 const COLUMN_PRIVILEGES: &str = "select,insert,update,references";
 
@@ -4239,6 +4252,32 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
         "collation_character_set_applicability" => {
             text_columns(&["COLLATION_NAME", "CHARACTER_SET_NAME"])
         }
+        view if privilege_view(view) => {
+            let object: &[(&str, u32)] = match view {
+                "user_privileges" => &[],
+                "schema_privileges" => &[("TABLE_SCHEMA", 64)],
+                "table_privileges" => &[("TABLE_SCHEMA", 64), ("TABLE_NAME", 64)],
+                _ => &[
+                    ("TABLE_SCHEMA", 64),
+                    ("TABLE_NAME", 64),
+                    ("COLUMN_NAME", 64),
+                ],
+            };
+            let columns = [("GRANTEE", 292), ("TABLE_CATALOG", 512)]
+                .iter()
+                .chain(object)
+                .chain(&[("PRIVILEGE_TYPE", 64), ("IS_GRANTABLE", 3)]);
+            Schema::new(
+                columns
+                    .map(|&(name, length)| {
+                        let mut column = text(name);
+                        column.nullable = false;
+                        column.result_metadata.character_max_length = Some(length);
+                        column
+                    })
+                    .collect(),
+            )
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "information_schema.{other} is not available"
@@ -4319,12 +4358,12 @@ async fn information_schema(
                         Value::Text("information_schema".into()),
                         Value::Text(view.to_ascii_uppercase()),
                         Value::Text("SYSTEM VIEW".into()),
-                        Value::Text("MEMORY".into()),
+                        Value::Null,
                         Value::Int(0),
                         Value::Int(0),
                         Value::Int(0),
                         Value::Text(String::new()),
-                        Value::Text("utf8mb4_0900_ai_ci".into()),
+                        Value::Null,
                         Value::Null,
                         Value::Text(String::new()),
                     ]
@@ -4394,27 +4433,46 @@ async fn information_schema(
                 }
             }
             if include_catalog_rows {
+                let octets = schema
+                    .columns
+                    .iter()
+                    .position(|column| column.name == "CHARACTER_OCTET_LENGTH");
                 for view in INFORMATION_SCHEMA_VIEWS {
                     let virtual_schema = information_schema_schema(view)?;
                     for (ordinal, column) in virtual_schema.columns.iter().enumerate() {
                         let is_text = matches!(column.ty, ColumnType::Text | ColumnType::Json);
-                        rows.push(
-                            InformationSchemaColumn {
-                                schema: "information_schema".into(),
-                                table: view.to_ascii_uppercase(),
-                                name: column.name.clone(),
-                                ordinal: ordinal + 1,
-                                default: None,
-                                nullable: column.nullable,
-                                declaration: &declaration_from_storage_type(&column.ty),
-                                character: is_text.then_some(column.collation),
-                                key: "",
-                                extra: String::new(),
-                                comment: String::new(),
-                                generation_expression: String::new(),
-                            }
-                            .into_row(),
-                        );
+                        let declared = match column.result_metadata.character_max_length {
+                            // Of `VARCHAR(n)` MySQL gives a third here: its
+                            // `n` is bytes, and utf8mb3 has three of them.
+                            Some(n) => declaration(
+                                "varchar",
+                                format!("varchar({n})"),
+                                Some(u64::from(n / 3)),
+                                None,
+                                None,
+                            ),
+                            None => declaration_from_storage_type(&column.ty),
+                        };
+                        let mut row = InformationSchemaColumn {
+                            schema: "information_schema".into(),
+                            table: view.to_ascii_uppercase(),
+                            name: column.name.clone(),
+                            ordinal: ordinal + 1,
+                            default: privilege_view(view).then(String::new),
+                            nullable: column.nullable,
+                            declaration: &declared,
+                            character: is_text.then_some(column.collation),
+                            key: "",
+                            extra: String::new(),
+                            comment: String::new(),
+                            generation_expression: String::new(),
+                        }
+                        .into_row();
+                        let length = column.result_metadata.character_max_length;
+                        if let (Some(octets), Some(n)) = (octets, length) {
+                            row[octets] = Value::Int(n.into());
+                        }
+                        rows.push(row);
                     }
                 }
             }
@@ -4653,74 +4711,9 @@ async fn information_schema(
             }
             Ok((schema, rows))
         }
-        "mysql.user" => {
-            let prefix = elyra_core::users::USER_PREFIX.to_vec();
-            // Always include the built-in admin account (configured via
-            // --user/--password, not stored in the catalog) so the user list is
-            // never empty.
-            let y = Value::Text("Y".into());
-            let mut rows = vec![vec![
-                Value::Text("%".into()),
-                Value::Text("root".into()),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                Value::Text("mysql_native_password".into()),
-                Value::Text(String::new()),
-                Value::Text("N".into()),
-                Value::Text("N".into()),
-            ]];
-            let mut after: Option<Vec<u8>> = None;
-            loop {
-                let batch = db.scan_batch(prefix.clone(), after.clone(), 512).await?;
-                if batch.is_empty() {
-                    break;
-                }
-                for (k, v) in &batch {
-                    let id = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
-                    let name = elyra_core::users::id_name(&id).to_string();
-                    let tier = elyra_core::users::decode_user(v)
-                        .map(|u| u.privilege)
-                        .unwrap_or(elyra_core::Privilege::Read);
-                    let y = |on: bool| Value::Text(if on { "Y" } else { "N" }.into());
-                    let write = tier >= elyra_core::Privilege::Write;
-                    let admin = tier >= elyra_core::Privilege::Admin;
-                    // Each account with its host; a role is, as in MySQL, a
-                    // locked account, and so is one with `ACCOUNT LOCK`.
-                    let locked = db
-                        .get(elyra_core::users::role_flag_key(&id))
-                        .await?
-                        .is_some()
-                        || db
-                            .get(elyra_core::users::account_lock_key(&id))
-                            .await?
-                            .is_some();
-                    rows.push(vec![
-                        Value::Text(crate::users::stored_host(db, &id).await?),
-                        Value::Text(name),
-                        y(true),
-                        y(write),
-                        y(write),
-                        y(write),
-                        y(admin),
-                        y(admin),
-                        y(admin),
-                        Value::Text("mysql_native_password".into()),
-                        Value::Text(String::new()),
-                        y(locked),
-                        y(false),
-                    ]);
-                }
-                after = batch.last().map(|(k, _)| k.clone());
-                if batch.len() < 512 {
-                    break;
-                }
-            }
-            Ok((schema, rows))
+        "mysql.user" => Ok((schema, crate::grantees::user_rows(db).await?)),
+        view if privilege_view(view) => {
+            Ok((schema, crate::grantees::privilege_rows(db, view).await?))
         }
         "mysql.db" => {
             // No per-database grant table; report an empty, shaped result.

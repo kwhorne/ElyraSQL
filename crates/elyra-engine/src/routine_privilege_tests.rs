@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 /// `root`, `ro` and `rw` are configured at startup, with a tier each; any
 /// other name is a stored account, with a session of its own.
-struct Server {
-    e: Engine,
+pub(super) struct Server {
+    pub(super) e: Engine,
     sessions: HashMap<String, Session>,
 }
 
@@ -24,16 +24,17 @@ fn startup_tier(name: &str) -> Option<Privilege> {
 }
 
 impl Server {
-    async fn new(setup: &[&str]) -> Server {
+    pub(super) async fn new(setup: &[&str]) -> Server {
         let mut server = Server::on(elyra_storage::Db::in_memory().unwrap());
         server.root(setup).await;
         server
     }
 
-    fn on(db: elyra_storage::Db) -> Server {
+    pub(super) fn on(db: elyra_storage::Db) -> Server {
         let e = Engine::new(db);
         e.set_startup_accounts(StartupAccounts {
             configured: Arc::new(|name: &str| startup_tier(name).is_some()),
+            list: StartupAccounts::listing(&["root", "ro", "rw"]),
             open: Arc::new(|| false),
             root_is_admin: false,
             tier: Arc::new(startup_tier),
@@ -44,7 +45,7 @@ impl Server {
         }
     }
 
-    async fn root(&mut self, statements: &[&str]) {
+    pub(super) async fn root(&mut self, statements: &[&str]) {
         for sql in statements {
             let answer = self.run("root", sql).await;
             assert!(!answer.starts_with("ERR"), "{sql}\n  -> {answer}");
@@ -52,7 +53,7 @@ impl Server {
     }
 
     /// The rows of `sql`, run as `user`, or its error.
-    async fn run(&mut self, user: &str, sql: &str) -> String {
+    pub(super) async fn run(&mut self, user: &str, sql: &str) -> String {
         if !self.sessions.contains_key(user) {
             let s = self.e.session();
             let instance = match startup_tier(user) {
@@ -98,7 +99,7 @@ impl Server {
         out.join("; ")
     }
 
-    async fn check(&mut self, cases: &[(&str, &str, &str)]) {
+    pub(super) async fn check(&mut self, cases: &[(&str, &str, &str)]) {
         for (user, sql, expected) in cases {
             let answer = self.run(user, sql).await;
             assert_eq!(answer, *expected, "{user}> {sql}");
