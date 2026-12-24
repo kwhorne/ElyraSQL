@@ -223,3 +223,35 @@ async fn other_places_are_refused() {
         "150,5"
     );
 }
+
+/// With the other parts of the engine: a BIT is assigned as its number, an
+/// ENUM as its text, and a number is written to an ENUM as a member's place.
+#[tokio::test(flavor = "multi_thread")]
+async fn bits_and_members_are_assigned_and_stored() {
+    check(
+        &[
+            "CREATE TABLE mx (id INT PRIMARY KEY, e ENUM('x','m','b'), b BIT(6))",
+            "INSERT INTO mx VALUES (1,'b',5),(2,'x',6),(3,'m',1)",
+        ],
+        &[
+            ("SET @n := 0", ""),
+            (
+                "SELECT @n := @n + b, @p := b FROM mx ORDER BY id",
+                "5,5 11,6 12,1",
+            ),
+            ("SET @n := 0", ""),
+            (
+                "SELECT @n := @n + 1, id, e FROM mx ORDER BY e",
+                "1,2,x 2,3,m 3,1,b",
+            ),
+            ("SET @n := 0", ""),
+            ("UPDATE mx SET e = (@n := @n + 1) ORDER BY id", ""),
+            ("SELECT id, e FROM mx ORDER BY id", "1,x 2,m 3,b"),
+            (
+                "SELECT e, SUM(b) FROM mx GROUP BY e WITH ROLLUP",
+                "x,5 m,6 b,1 NULL,12",
+            ),
+        ],
+    )
+    .await;
+}

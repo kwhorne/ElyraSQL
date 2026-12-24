@@ -258,6 +258,8 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
                 Operand::Of(typed) if matches!(typed.ty, T::Date | T::DateTime | T::Time) => {
                     Operand::Of(Typed::new(T::Text))
                 }
+                // A BIT as its number.
+                Operand::Of(typed) if typed.bit.is_some() => Operand::Of(Typed::new(typed.ty)),
                 operand => operand,
             });
         }
