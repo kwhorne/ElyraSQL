@@ -173,8 +173,10 @@ Notes and current limitations:
   `a`, so an account with those could delete from `a`.
 - `SET GLOBAL` and `RESET PERSIST` take `ADMIN` (1227).
   `SHOW GRANTS` lists the global grant, each table grant and the roles
-  granted. An account sees its own grants; another account's take global
-  `SELECT` (or `ADMIN`), and so do the `mysql` grant tables: `mysql.user`,
+  granted; for an account configured at startup, what its role gives (since
+  the next release; there was nothing). Without `FOR` it is the account's own
+  grants (since the next release; an account with global `SELECT` or `ADMIN`
+  got every account's). Another account's take global `SELECT` (or `ADMIN`), and so do the `mysql` grant tables: `mysql.user`,
   `mysql.db`, `mysql.role_edges` and `mysql.default_roles` (1142 otherwise,
   as in MySQL; before this release any account could read `mysql.user` and
   `mysql.db` -- names and privileges, never a password hash, which

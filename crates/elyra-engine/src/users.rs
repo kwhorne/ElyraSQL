@@ -1062,7 +1062,10 @@ pub async fn execute(
         if toks.get(1).is_some_and(|t| t.is_word("create")) {
             return Box::pin(show_create_user(&toks, sess, caller, privilege, reads_all)).await;
         }
-        return Box::pin(show_grants(&toks, sess, caller, privilege, reads_all)).await;
+        return Box::pin(show_grants(
+            &toks, sess, caller, privilege, reads_all, startup,
+        ))
+        .await;
     }
 
     // On a routine: an account with GRANT OPTION on it may grant what it has
@@ -1865,33 +1868,56 @@ async fn show_create_user(
     ))
 }
 
+/// The privileges an account configured at startup has by its tier. `write`
+/// defines no tables: what `privset_from_tier` reads from a stored tier, which
+/// was the least one that gave every privilege in the set, says it does.
+fn startup_privset(tier: Privilege) -> u32 {
+    use elyra_core::users::priv_bits::{DELETE, INSERT, SELECT, UPDATE};
+    match tier {
+        Privilege::Write => SELECT | INSERT | UPDATE | DELETE,
+        Privilege::Read | Privilege::Admin => elyra_core::users::privset_from_tier(tier),
+    }
+}
+
 /// `SHOW GRANTS [FOR user | FOR CURRENT_USER[()]]`.
 ///
-/// An account sees its own grants. Another account's -- and, without FOR,
-/// every account's -- take global SELECT or ADMIN, as MySQL asks SELECT on
-/// its `mysql` schema: they used to be shown to anyone, and now list who
-/// holds which role too.
+/// Without FOR, the caller's own grants, as in MySQL. The server itself, which
+/// is no account, gets every stored account's.
+///
+/// An account sees its own grants. Another account's take global SELECT or
+/// ADMIN, as MySQL asks SELECT on its `mysql` schema: they used to be shown
+/// to anyone, and now list who holds which role too.
+///
+/// An account configured at startup is stored nowhere: it has what its tier
+/// gives, at every host. It used to be 1141, and no rows without FOR.
 async fn show_grants(
     toks: &[Tok],
     sess: &Session,
     caller: &str,
     privilege: Privilege,
     reads_all: bool,
+    startup: &crate::StartupAccounts,
 ) -> Result<QueryResult> {
     // The account asked for: its id, or the name and host of one that does
     // not exist.
-    let mut name: Option<std::result::Result<String, (String, String)>> =
+    let name: Option<std::result::Result<String, (String, String)>> =
         if toks.get(2).map(|t| t.is_word("for")).unwrap_or(false) {
             if toks.get(3).is_some_and(|t| t.is_word("current_user")) {
                 Some(Ok(caller.to_string()))
             } else {
                 match parse_account(toks, 3) {
-                    Some((n, h, _)) => Some(resolve_account(sess, &n, &h).await?.ok_or((n, h))),
+                    Some((n, h, _)) => Some(match resolve_account(sess, &n, &h).await? {
+                        Some(id) => Ok(id),
+                        None if h == "%" && (startup.configured)(&n) => Ok(account_id(&n, &h)),
+                        None => Err((n, h)),
+                    }),
                     None => None,
                 }
             }
-        } else {
+        } else if caller.is_empty() {
             None
+        } else {
+            Some(Ok(caller.to_string()))
         };
     let privileged = caller.is_empty()
         || privilege >= Privilege::Admin
@@ -1901,11 +1927,7 @@ async fn show_grants(
     if !privileged {
         match &name {
             Some(Ok(id)) if id == caller => {}
-            Some(_) => {
-                return Err(table_denied(sess, caller, "SELECT", "user"));
-            }
-            // Without FOR, the caller's own, as in MySQL.
-            None => name = Some(Ok(caller.to_string())),
+            _ => return Err(table_denied(sess, caller, "SELECT", "user")),
         }
     }
     let schema = Schema::new(vec![elyra_core::ColumnDef {
@@ -1989,8 +2011,26 @@ async fn show_grants(
             } else {
                 sess.get(user_key(&n)).await?
             };
-            let rec = match bytes.as_deref().and_then(decode_user) {
-                Some(rec) => rec,
+            // The caller is an account stored nowhere if it reads every table
+            // by being one; without a login (an embedded session) its tier is
+            // the one it runs with.
+            let own = reads_all && n == caller;
+            let flags = match bytes.as_deref().and_then(decode_user) {
+                Some(rec) => {
+                    let stored = global_flags(sess, &n, rec.privilege).await?;
+                    // An account stored and configured both is held to its
+                    // stored grants, but for an administrator, who has all
+                    // beside them that is not reading tables.
+                    if (startup.configured)(&n) && startup.tier_of(&n) == Privilege::Admin {
+                        stored
+                            | (elyra_core::users::priv_bits::ALL
+                                & !elyra_core::users::priv_bits::SELECT)
+                    } else {
+                        stored
+                    }
+                }
+                None if own && !sess.logged_in() => startup_privset(privilege),
+                None if own || (startup.configured)(&n) => startup_privset(startup.tier_of(&n)),
                 None => {
                     return Err(Error::NoSuchGrant(
                         id_name(&n).to_string(),
@@ -1999,7 +2039,6 @@ async fn show_grants(
                 }
             };
             let to = quoted_id(sess, &n).await?;
-            let flags = global_flags(sess, &n, rec.privilege).await?;
             emit(&mut rows, &to, flags);
             emit_table_grants(sess, &n, &to, &mut rows).await?;
             emit_roles(sess, &n, &to, &mut rows).await?;
