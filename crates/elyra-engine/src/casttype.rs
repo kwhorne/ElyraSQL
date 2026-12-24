@@ -53,9 +53,14 @@ enum Cast {
 /// Whether `sql` may cast at all, which few statements do.
 fn casts(sql: &str) -> bool {
     let bytes = sql.as_bytes();
+    // With its parenthesis, which a comment may come before.
     let starts = |at: usize, word: &[u8]| {
         let found = bytes.get(at..at + word.len());
         found.is_some_and(|found| found.eq_ignore_ascii_case(word))
+            && bytes[at + word.len()..]
+                .iter()
+                .find(|b| !b.is_ascii_whitespace())
+                .is_some_and(|b| matches!(b, b'(' | b'/' | b'-' | b'#'))
     };
     bytes.iter().enumerate().any(|(at, b)| match b {
         b'c' | b'C' => starts(at, b"cast") || starts(at, b"convert"),
