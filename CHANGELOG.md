@@ -78,6 +78,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **`AES_ENCRYPT` and `AES_DECRYPT`**, with `block_encryption_mode`, init vectors
   and the key derivations `hkdf` and `pbkdf2_hmac`. The `cfb1` modes are refused
   (1235).
+- **`:=` in an expression**: `SELECT @n := @n + 1 AS n, id FROM t ORDER BY v`,
+  running totals, ranks within a group, `UPDATE t SET n = (@n := @n + 1) ORDER BY
+  v`, also in prepared statements and stored programs. Where MySQL's answer
+  depends on its plan, it is 1235; see `docs/mysql-compatibility.md`.
+- `UPDATE t SET a := 1`.
+- `CAST(x AS NATIONAL CHAR(n))`.
 
 ### Changed
 
@@ -166,6 +172,44 @@ accounts there are, account statements are read to their end, and `UPDATE` and
 - **A `BIT` lost its type** in a scalar subquery, as a column of the outer query,
   in a window's `JSON_ARRAYAGG`, and in `IF`, `CASE`, `COALESCE` and `IFNULL`: a
   string function read its digits as text, or the wrong number of bytes.
+- **`GROUP BY ... WITH ROLLUP` sorts its rows by the groups** and puts each
+  subtotal after its own group, and `LIMIT` counts in that order, as in MySQL.
+  The subtotals came after all the groups. Add an `ORDER BY` if a client counts
+  on the old order.
+- **A definition with a user variable is refused**, as in MySQL: a view (1351),
+  a `DEFAULT` or a generated column (3772), a `CHECK` (3816). The value the
+  variable had was stored. Those already created keep it; write the value itself
+  in new ones.
+- **`CAST` and `CONVERT` take MySQL's types only**; others are 1064, as in
+  MySQL. Views, columns, triggers and routines already stored go on working, and
+  are shown with MySQL's types; a dump made by an older version has to be
+  changed. Write:
+
+  | Before | Now |
+  |---|---|
+  | `CAST(x AS INT)`, `BIGINT`, `x::int` | `CAST(x AS SIGNED)` |
+  | `CAST(x AS INT UNSIGNED)` | `CAST(x AS UNSIGNED)` |
+  | `CAST(x AS TEXT)`, `VARCHAR(n)`, `STRING` | `CAST(x AS CHAR)`, `CHAR(n)` |
+  | `CAST(x AS NUMERIC(p,s))` | `CAST(x AS DECIMAL(p,s))` |
+  | `CAST(x AS TIMESTAMP)` | `CAST(x AS DATETIME)` |
+  | `CAST(x AS BLOB)`, `VARBINARY(n)` | `CAST(x AS BINARY)` |
+
+  `VARCHAR(n)` did not cut the text; `CHAR(n)` does.
+- **`SELECT id, RAND(5) r FROM t ORDER BY r` sorted by other values than it
+  showed**, and so did stored functions. `RAND(n)` draws in MySQL's order in
+  `WHERE`, `HAVING`, `GROUP BY`, `UPDATE` and `DELETE` too.
+- `SET @c := (@b := 5) + 1` left `@c` NULL.
+- `CONVERT(x, DECIMAL(5,2))`, `CHAR(n)`, `DATETIME(n)` and other types with a
+  length were 1305.
+- `CAST(x AS CHARACTER(n))` and `NCHAR(n)` did not cut the text to `n`.
+- **`SELECT 1 ORDER BY nope` was accepted.** The names in the `ORDER BY` and
+  `GROUP BY` of a query without `FROM`, in the windows of a query, and in the
+  query of `INSERT ... SELECT` and `CREATE TABLE ... AS`, also over no rows, are
+  checked: 1054, 1109 and 3029 as in MySQL.
+- A constant grouped by its position is NULL on the grand total of `WITH
+  ROLLUP`.
+- A view with `WITH ROLLUP` could be created and not read (1064).
+- `GROUPING()` of what is not a group is 3602, and of a constant 1210.
 
 ## [1.13.45] - 2026-12-24
 

@@ -463,9 +463,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                 eval_logical(left, op, right, schema, row)
             }
             _ => binary(
-                eval_row(left, schema, row)?,
+                eval_operand(left, op, right, schema, row)?,
                 op,
-                || eval_row(right, schema, row),
+                || eval_operand(right, op, left, schema, row),
                 || cmp_collation(left, right, schema),
             ),
         },
@@ -903,6 +903,9 @@ fn json_path(
 
 fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -> Result<Value> {
     use elyra_vector::Metric;
+    if let Some(variable) = crate::uservar::call(f) {
+        return crate::uservar::eval(variable, schema, row);
+    }
     if crate::rowcmp::is_order(f) {
         return eval_row_order(&function_arg_exprs(f)?, schema, row);
     }
@@ -1159,7 +1162,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         // interval's, so `1.5` is two days and a NULL is NULL.
         "rand" if args_exprs.len() == 1 => {
             let seed = eval_row(args_exprs[0], schema, row)?;
-            return Ok(Value::Float(seeded_random(args_exprs[0], &seed)));
+            return Ok(Value::Float(seeded_random(f, args_exprs[0], &seed)));
         }
         "unix_timestamp" if args_exprs.len() == 1 => {
             let v = eval_row(args_exprs[0], schema, row)?;
@@ -3078,8 +3081,11 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
     {
         use sqlparser::ast::CharacterLength;
         let length = match ty {
-            D::Char(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            D::Char(Some(CharacterLength::IntegerLength { length, .. }))
+            | D::Character(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
             D::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            // `NCHAR(2)`.
+            D::Custom(_, length) => length.first().and_then(|n| n.parse().ok()),
             _ => None,
         };
         let text = match v {
@@ -3380,6 +3386,7 @@ fn not_temporal(expr: &Expr, column: ColumnOf<'_>) -> bool {
             expr,
         } => not_temporal(expr, column),
         Expr::Identifier(ident) if ident.value.starts_with('@') => true,
+        Expr::Function(f) if crate::uservar::call(f).is_some() => true,
         // A YEAR is a number to this: `y + INTERVAL 1 DAY` is text in MySQL.
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             column(expr).is_some_and(|c| !matches!(c.ty, T::Date | T::DateTime | T::Time))
@@ -3950,8 +3957,10 @@ fn fill_random(buf: &mut [u8]) {
 }
 
 /// `RAND(seed)`: MySQL's generator, so that the numbers are the same ones. A
-/// constant seeds the sequence once a statement, a column each row.
-fn seeded_random(e: &Expr, seed: &Value) -> f64 {
+/// constant seeds the sequence once a statement, a column each row. The
+/// sequence is that of the call `f` as the statement has it, by its place in
+/// the text: a copy of it (`ORDER BY` of the alias) goes on where it is.
+fn seeded_random(f: &sqlparser::ast::Function, e: &Expr, seed: &Value) -> f64 {
     const MAX: u64 = 0x3FFF_FFFF;
     let n = crate::strfn::integer(seed).unwrap_or(0) as u32;
     let start = |by: u32, add: u32| u64::from(n.wrapping_mul(by).wrapping_add(add)) % MAX;
@@ -3969,13 +3978,41 @@ fn seeded_random(e: &Expr, seed: &Value) -> f64 {
         true => {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (std::ptr::from_ref(e) as usize, n).hash(&mut hasher);
+            let place = f.name.0.last().map_or(0, |name| {
+                let start = name.span.start;
+                match start.line {
+                    // The server made it: this one alone.
+                    0 => std::ptr::from_ref(e) as u64,
+                    line => (line << 24) | start.column,
+                }
+            });
+            (place, n).hash(&mut hasher);
             crate::diag::sequence(hasher.finish(), start, next)
         }
         false => None,
     };
     let state = state.unwrap_or_else(|| next(start));
     (state >> 32) as f64 / MAX as f64
+}
+
+/// Tell the `RAND(n)` calls of `node` from those of the statement it is put
+/// into, and of its other copies: a view's query, that of a CTE.
+pub(crate) fn separate_random(node: &mut impl sqlparser::ast::VisitMut) {
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut copy = None;
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if let Expr::Function(f) = e {
+            if let Some(name) = f.name.0.last_mut() {
+                if name.value.eq_ignore_ascii_case("rand") {
+                    let copy = *copy.get_or_insert_with(|| {
+                        COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    });
+                    name.span.start.line = (name.span.start.line & 0xFFFF) + (copy << 16);
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
 }
 
 fn rand_f64() -> f64 {
@@ -5507,17 +5544,17 @@ fn eval_comparison(
     // wherever it stands.
     let null_stops = !matches!(op, BinaryOperator::Spaceship);
     let (l, r) = if null_stops && comparison_reads_right_first(left, right, schema) {
-        let r = eval_row(right, schema, row)?;
+        let r = eval_operand(right, op, left, schema, row)?;
         if r.is_null() {
             return Ok(Value::Null);
         }
-        (eval_row(left, schema, row)?, r)
+        (eval_operand(left, op, right, schema, row)?, r)
     } else {
-        let l = eval_row(left, schema, row)?;
+        let l = eval_operand(left, op, right, schema, row)?;
         if null_stops && l.is_null() {
             return Ok(Value::Null);
         }
-        (l, eval_row(right, schema, row)?)
+        (l, eval_operand(right, op, left, schema, row)?)
     };
     let (l, r) = comparison_operands(left, l, right, r, schema)?;
     if !compared_with_constant(left, &l, right, &r)? {
@@ -6128,6 +6165,25 @@ pub(crate) fn bool_column_as_number(e: &Expr, v: Value, other: &Value) -> Value 
     }
 }
 
+/// The value of `e`, an operand of `op` beside `other`.
+#[inline(always)]
+fn eval_operand(
+    e: &Expr,
+    op: &BinaryOperator,
+    other: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    match e {
+        Expr::Function(_) | Expr::Nested(_)
+            if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+        {
+            crate::uservar::eval_beside(e, other, schema, row)
+        }
+        _ => eval_row(e, schema, row),
+    }
+}
+
 pub(crate) fn is_column_ref(e: &Expr) -> bool {
     match e {
         Expr::Nested(inner) => is_column_ref(inner),
@@ -6137,8 +6193,14 @@ pub(crate) fn is_column_ref(e: &Expr) -> bool {
     }
 }
 
-/// Whether `e` calls a function that MySQL calls again for every row.
+/// Whether `e` is another value for each row: it calls a function of
+/// [`is_random`], or has a variable that the statement assigns.
 pub(crate) fn is_volatile(e: &Expr) -> bool {
+    is_random(e) || crate::uservar::uses(e)
+}
+
+/// Whether `e` calls a function that MySQL calls again for every row.
+pub(crate) fn is_random(e: &Expr) -> bool {
     const VOLATILE: [&str; 6] = [
         "rand",
         "uuid",

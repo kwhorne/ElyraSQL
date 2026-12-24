@@ -32,6 +32,7 @@ pub(crate) mod groups;
 pub(crate) mod maintain;
 mod onupdate;
 mod rename;
+mod serial;
 pub use rename::rename_tables;
 mod showtable;
 use showtable::{catalog_expression, column_key, index_parts, is_character_declaration};
@@ -2491,7 +2492,7 @@ pub async fn show_triggers(
                 Value::Text(t.name.clone()),
                 Value::Text(trigger_event(&t).into()),
                 Value::Text(t.table.clone()),
-                Value::Text(t.body.clone()),
+                Value::Text(crate::casttype::shown(t.body.clone())),
                 Value::Text(trigger_timing(&t).into()),
                 trigger_created(&t),
                 Value::Text(t.sql_mode().into()),
@@ -2517,7 +2518,7 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         trigger_timing(&t),
         trigger_event(&t),
         quoted_name(&t.table),
-        t.body
+        crate::casttype::shown(t.body.clone())
     );
     let schema = text_schema(&[
         "Trigger",
@@ -2985,6 +2986,7 @@ fn shown_routine(
     definition: Option<&str>,
 ) -> QueryResult {
     let statement = definition.map(|definition| {
+        let definition = crate::casttype::shown(definition.to_string());
         format!(
             "CREATE DEFINER={} {} {}{definition}",
             quoted_account(procedure.definer()),
@@ -3030,7 +3032,7 @@ pub async fn show_create_view(db: &Session, name: &str) -> Result<Option<QueryRe
             "DEFINER"
         },
         quoted_name(name),
-        definition
+        crate::casttype::shown(definition)
     );
     let schema = text_schema(&[
         "View",
@@ -4916,7 +4918,7 @@ async fn information_schema(
                         Value::Text(t.table.clone()),
                         Value::Int(catalog::action_order(&triggers, t) as i64),
                         Value::Null,
-                        Value::Text(t.body.clone()),
+                        Value::Text(crate::casttype::shown(t.body.clone())),
                         Value::Text("ROW".into()),
                         Value::Text(trigger_timing(t).into()),
                         trigger_created(t),
@@ -4961,6 +4963,7 @@ async fn information_schema(
                         about
                             .body
                             .filter(|_| body_too)
+                            .map(crate::casttype::shown)
                             .map_or(Value::Null, Value::Text),
                         Value::Null,
                         Value::Text("SQL".into()),
@@ -5054,7 +5057,7 @@ async fn information_schema(
                 }
                 for (k, v) in &batch {
                     let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
-                    let def = String::from_utf8_lossy(v).to_string();
+                    let def = crate::casttype::shown(String::from_utf8_lossy(v).to_string());
                     let security = view_security(db, &name).await?;
                     rows.push(vec![
                         Value::Text("def".into()),
@@ -5480,6 +5483,7 @@ async fn create_table_as(
     // The new columns are named as MySQL names the query's: a string literal
     // by its value.
     let mut q = q.clone();
+    validate_query_columns(db, &q).await?;
     crate::sessfn::keeping_column_names(&mut q, |_| {});
     // The query's rows are written, so strict mode makes a conversion's
     // warning an error, as in MySQL.
@@ -8534,6 +8538,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         Some(rows) => Box::pin(listed_rows(db, vindex, &ins, &def, &target, rows)).await?,
         None => {
             from_select = true;
+            validate_query_columns(db, source).await?;
             // Counted whether or not the query has rows.
             let (source_schema, mut rows) =
                 run_subquery_capped(db, vindex, source, usize::MAX).await?;
@@ -10560,11 +10565,38 @@ pub(crate) fn substitute_uvars_pasted(sql: &str, vars: &UserVars) -> String {
     substitute_uvars_with(sql, vars, pasted_sql_literal)
 }
 
+/// `sql` with each user variable it reads as the call that reads it.
+pub(crate) fn name_uvars(sql: &str) -> String {
+    let none = UserVars::default();
+    let read = |name: &str, _: &str, _: bool| none.read(name);
+    substitute_uvars_as(sql, &read)
+}
+
 fn substitute_uvars_with(sql: &str, vars: &UserVars, literal: fn(&Value) -> String) -> String {
     let names_collations = ["collation", "charset", "coercibility"]
         .iter()
         .any(|name| crate::contains_ci(sql, name));
+    // Assigned to another, a DOUBLE is told from a DECIMAL.
+    let assigns = sql.contains(":=");
+    let literal = |v: &Value| match v {
+        Value::Float(f) if assigns && f.is_finite() => format!(" {f:e}"),
+        v => literal(v),
+    };
+    let read = |name: &str, before: &str, assigned: bool| match assigned {
+        true => vars.read(name),
+        false => vars.literal(name, literal, UserVars::asked(before, names_collations)),
+    };
+    substitute_uvars_as(sql, &read)
+}
+
+/// `sql` with `read(name, the text before it, whether the statement assigns
+/// it)` for each user variable it reads.
+fn substitute_uvars_as(sql: &str, read: &dyn Fn(&str, &str, bool) -> String) -> String {
     let cs: Vec<char> = sql.chars().collect();
+    let assigned = match sql.contains(":=") {
+        true => crate::uservar::assigned(&cs),
+        false => Default::default(),
+    };
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
     while i < cs.len() {
@@ -10581,14 +10613,18 @@ fn substitute_uvars_with(sql: &str, vars: &UserVars, literal: fn(&Value) -> Stri
                 continue;
             }
             let start = i + 1;
-            let mut j = start;
-            while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                j += 1;
-            }
+            let j = crate::uservar::name_end(&cs, start);
             if j > start {
                 let name = cs[start..j].iter().collect::<String>();
-                let asked = UserVars::asked(&out, names_collations);
-                out.push_str(&vars.literal(&name, literal, asked));
+                if !assigned.is_empty() && crate::uservar::assigns_at(&cs, j) {
+                    // The parser reads `@name := ...`.
+                    out.push('@');
+                    out.push_str(&name);
+                } else {
+                    let assigned = !assigned.is_empty() && assigned.contains(&name.to_lowercase());
+                    let text = read(&name, &out, assigned);
+                    out.push_str(&text);
+                }
                 i = j;
                 continue;
             }
@@ -11344,7 +11380,8 @@ fn grouping_value(
     same: &dyn Fn(&Expr) -> String,
 ) -> Result<i64> {
     if args.is_empty() {
-        return Err(Error::Query(
+        return Err(Error::Raised(
+            1210,
             "Incorrect arguments to GROUPING function".into(),
         ));
     }
@@ -11355,6 +11392,12 @@ fn grouping_value(
     }
     let mut value: i64 = 0;
     for (i, arg) in args.iter().enumerate() {
+        if matches!(arg, Expr::Value(_)) {
+            return Err(Error::Raised(
+                1210,
+                "Incorrect arguments to GROUPING function".into(),
+            ));
+        }
         // The item an alias stood for (`selectref::resolve`) is in
         // parentheses.
         let mut arg = *arg;
@@ -11367,14 +11410,13 @@ fn grouping_value(
             let read = same(arg);
             groups_read.iter().position(|g| *g == read)
         }) else {
-            return Err(if matches!(arg, Expr::Value(_)) {
-                Error::Query("Incorrect arguments to GROUPING function".into())
-            } else {
-                Error::Query(format!(
+            return Err(Error::Raised(
+                3602,
+                format!(
                     "Argument #{} of GROUPING function is not in GROUP BY",
                     i + 1
-                ))
-            });
+                ),
+            ));
         };
         if pos >= k {
             value |= 1 << (args.len() - 1 - i);
@@ -11388,8 +11430,9 @@ fn grouping_value(
 /// grand total (0 columns) -- and concatenating. At level k the dropped group
 /// columns (positions >= k) are projected as NULL, matching MySQL's rollup
 /// super-aggregate rows. Re-aggregating from the base rows at each level keeps
-/// AVG/MIN/MAX correct (they can't be derived from finer groups). ORDER BY and
-/// OFFSET/LIMIT apply to the combined result.
+/// AVG/MIN/MAX correct (they can't be derived from finer groups). The result is
+/// sorted by the groups, each subtotal after its own; ORDER BY and OFFSET/LIMIT
+/// apply to that.
 #[allow(clippy::too_many_arguments)]
 async fn execute_rollup(
     db: &Session,
@@ -11449,6 +11492,15 @@ async fn execute_rollup(
             alias: Ident::new(name.clone()),
         });
         order_exprs[i].0 = Expr::Identifier(Ident::new(name));
+    }
+    // What each row is grouped by, to sort by, before the count below, which
+    // is the last.
+    let group_keys = hidden_items.len();
+    for (at, group) in group_by.iter().enumerate() {
+        hidden_items.push(SelectItem::ExprWithAlias {
+            expr: group.clone(),
+            alias: Ident::new(format!("__rollup_group_{at}")),
+        });
     }
     // The rows of each group. Without an aggregate the grand total, grouped by
     // nothing, was every row of the table: this makes it the one group it is.
@@ -11512,11 +11564,13 @@ async fn execute_rollup(
         })
         .to_string()
     };
-    // What each group is: for the alias of an item, the item.
+    // What each group is: for the alias of an item, the item, and for the
+    // position of a constant one, the constant.
     let groups_read: Vec<String> = group_by
         .iter()
         .zip(&alias_groups)
-        .map(|(group, alias)| {
+        .enumerate()
+        .map(|(at, (group, alias))| {
             let item = alias.as_ref().and_then(|name| {
                 base_select.projection.iter().find_map(|item| match item {
                     SelectItem::ExprWithAlias { expr, alias }
@@ -11527,7 +11581,15 @@ async fn execute_rollup(
                     _ => None,
                 })
             });
-            same(item.unwrap_or(group))
+            if let Some(item) = item {
+                if let SelectItem::ExprWithAlias { expr, .. } = &mut hidden_items[group_keys + at] {
+                    *expr = item.clone();
+                }
+            }
+            match crate::selectref::constant_of_position(group) {
+                Some(number) => same(&number),
+                None => same(item.unwrap_or(group)),
+            }
         })
         .collect();
 
@@ -11553,7 +11615,8 @@ async fn execute_rollup(
     }
 
     let mut out_schema: Option<Schema> = None;
-    let mut all_rows: Vec<Vec<Value>> = Vec::new();
+    // Each row with how many of the groups it has.
+    let mut all_rows: Vec<(usize, Vec<Value>)> = Vec::new();
 
     // Full detail (k = n) down to the grand total (k = 0).
     for k in (0..=n).rev() {
@@ -11664,14 +11727,41 @@ async fn execute_rollup(
                 if batch.is_empty() {
                     break;
                 }
-                all_rows.extend(batch.into_iter().filter(|row| {
-                    k > 0 || !matches!(row.last(), Some(Value::Int(0) | Value::UInt(0)))
+                all_rows.extend(batch.into_iter().filter_map(|row| {
+                    let any = k > 0 || !matches!(row.last(), Some(Value::Int(0) | Value::UInt(0)));
+                    any.then_some((k, row))
                 }));
             }
         }
     }
 
     let mut schema = out_schema.unwrap_or_else(|| Schema::new(Vec::new()));
+    // As MySQL has them: by the groups, each subtotal after its own. `ORDER BY`
+    // keeps that where it does not decide.
+    let first_key = schema.columns.len().saturating_sub(hidden) + group_keys;
+    let sorted_by: Vec<(elyra_core::Collation, predicate::KeyForm)> = schema
+        .columns
+        .iter()
+        .skip(first_key)
+        .take(n)
+        .map(|column| (column.collation, predicate::KeyForm::of_column(column)))
+        .collect();
+    for (_, row) in &mut all_rows {
+        for (at, (_, form)) in sorted_by.iter().enumerate() {
+            let key = &mut row[first_key + at];
+            *key = form.apply(std::mem::replace(key, Value::Null));
+        }
+    }
+    all_rows.sort_by(|(of_a, a), (of_b, b)| {
+        for (at, (collation, _)) in sorted_by.iter().enumerate().take(*of_a.min(of_b)) {
+            let order = a[first_key + at].total_cmp_coll(&b[first_key + at], *collation);
+            if order.is_ne() {
+                return order;
+            }
+        }
+        of_b.cmp(of_a)
+    });
+    let mut all_rows: Vec<Vec<Value>> = all_rows.into_iter().map(|(_, row)| row).collect();
     order_output_rows(&mut all_rows, &schema, &order_exprs)?;
     truncate_hidden_columns(&mut schema, &mut all_rows, hidden);
     apply_offset_limit(&mut all_rows, offset, limit);
@@ -11838,6 +11928,7 @@ pub async fn select(
     // have read rows by one they were not stored by, and is run again from
     // one snapshot. (Rows it streams come from a snapshot already taken.)
     let conditions = diag::current().map(|area| (area.snapshot(), area));
+    let variables = diag::assigned_vars();
     let storage = db.raw_db();
     let definitions = storage.definition_generation();
     let result = run().await;
@@ -11846,6 +11937,9 @@ pub async fn select(
     }
     if let Some((before, area)) = conditions {
         area.restore(before);
+    }
+    if let Some(variables) = variables {
+        diag::with_user_vars(|vars| *vars = variables)?;
     }
     let _once = diag::once_scope();
     db.begin_statement()?;
@@ -11994,6 +12088,12 @@ async fn select_inner(
         return Box::pin(select(db, vindex, &expanded)).await;
     }
 
+    let initial = match diag::assigns() {
+        true => serial::read_initial_values(db, vindex, query).await?,
+        false => None,
+    };
+    let query = initial.as_ref().unwrap_or(query);
+
     if let Some(bound) = Box::pin(bind_group_positions(db, query)).await? {
         return Box::pin(select(db, vindex, &bound)).await;
     }
@@ -12080,7 +12180,10 @@ async fn select_inner(
     // select-list columns. Neither shape reaches the paths below, which only
     // apply HAVING to grouped output.
     if let SetExpr::Select(s) = query.body.as_ref() {
-        if let Some(result) =
+        let serial = s.having.is_some() && serial::applies(query, s);
+        if serial {
+            // Read below, a row at a time.
+        } else if let Some(result) =
             Box::pin(ungrouped_having(db, vindex, query_before_binding, s)).await?
         {
             return Ok(result);
@@ -12185,6 +12288,10 @@ async fn select_inner(
     };
     // An uncorrelated subquery there is one value for every row: the paths
     // below evaluate only one that reads the row.
+    // One row needs no order.
+    if select.from.is_empty() {
+        order_exprs.clear();
+    }
     for (expr, _) in &mut order_exprs {
         if !expr_has_subquery(expr) {
             continue;
@@ -12219,6 +12326,30 @@ async fn select_inner(
             limit,
         ))
         .await;
+    }
+
+    if serial::applies(query, select) {
+        return serial::run(db, vindex, query, select, &order_exprs, offset, limit).await;
+    }
+    // One group, whose rows assign variables in turn.
+    if diag::assigns()
+        && !select.from.is_empty()
+        && (select.projection.iter().any(crate::uservar::uses)
+            || select.selection.iter().any(crate::uservar::uses))
+    {
+        let (schema, rows) = serial::grouped_rows(db, vindex, query, select).await?;
+        return finish_materialized_select(
+            select,
+            None,
+            schema,
+            rows,
+            &group_by,
+            &order_exprs,
+            offset,
+            limit,
+            &db.cancel_token(),
+            db.group_concat_max_len(),
+        );
     }
 
     // Multi-table / JOIN queries, and any query over a derived table
@@ -12357,9 +12488,14 @@ async fn select_inner(
             }
             None => true,
         };
+        // A row not returned assigns nothing.
+        let pass = pass && !(diag::assigns() && (limit == Some(0) || offset > 0));
         // An aggregate without FROM (`SELECT AVG(5)`, a subquery's
-        // `(SELECT SUM(t.b))` with the outer row put in) is over one row.
-        if aggregate::projection_has_aggregate(&select.projection) {
+        // `(SELECT SUM(t.b))` with the outer row put in) is over one row, and
+        // so is a group HAVING asks of.
+        if (!group_by.is_empty() && select.having.is_some())
+            || aggregate::projection_has_aggregate(&select.projection)
+        {
             let mut projection = Vec::with_capacity(select.projection.len());
             for item in &select.projection {
                 projection.push(resolve_item(db, vindex, item).await?);
@@ -12399,7 +12535,10 @@ async fn select_inner(
                 }
             };
             let e = resolve_subqueries(db, vindex, expr.clone()).await?;
-            let v = predicate::eval_row(&e, &empty, &empty_row)?;
+            let v = match pass {
+                false if diag::assigns() => Value::Null,
+                _ => crate::uservar::eval_whole(&e, &empty, &empty_row)?,
+            };
             let name = match item {
                 SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
                 SelectItem::UnnamedExpr(e) => ident_name(e)
@@ -23360,6 +23499,7 @@ async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<S
         return Ok(None);
     };
     let projection = bound_select.projection.clone();
+    let rollup = matches!(&bound_select.group_by, GroupByExpr::Expressions(_, modifiers) if !modifiers.is_empty());
     if let GroupByExpr::Expressions(exprs, _) = &mut bound_select.group_by {
         for expr in exprs.iter_mut().filter(|expr| is_position(expr)) {
             let Some((text, n)) = position(expr) else {
@@ -23387,7 +23527,13 @@ async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<S
             *expr = match crate::selectref::position_literal(&item) {
                 // A constant item, which a number would make a position again.
                 Some((text, _)) => {
-                    Expr::Value(sqlparser::ast::Value::SingleQuotedString(text.to_string()))
+                    let text =
+                        Expr::Value(sqlparser::ast::Value::SingleQuotedString(text.to_string()));
+                    match rollup {
+                        // See `selectref::constant_of_position`.
+                        true => Expr::Nested(Box::new(text)),
+                        false => text,
+                    }
                 }
                 None => item,
             };
@@ -23592,6 +23738,21 @@ fn projection_is_simple(projection: &[sqlparser::ast::SelectItem]) -> bool {
     })
 }
 
+/// A column of the result: one of the source's, or an expression over them.
+enum Proj<'a> {
+    Col(usize),
+    Expr(&'a Expr),
+}
+
+impl Proj<'_> {
+    fn value(&self, schema: &Schema, row: &[Value]) -> Result<Value> {
+        match self {
+            Proj::Col(i) => Ok(row[*i].clone()),
+            Proj::Expr(e) => predicate::eval_row(e, schema, row),
+        }
+    }
+}
+
 /// Project (possibly expression) columns over materialised rows. Supports
 /// `*`, bare columns, and scalar expressions like `VEC_DISTANCE(...)`.
 fn project_exprs(
@@ -23605,19 +23766,29 @@ fn project_exprs(
     default_table: Option<&str>,
     check: &mut elyra_core::cancel::CancelCheck,
 ) -> Result<(Schema, Vec<Vec<Value>>)> {
+    let (names, projs) = projected_columns(projection, schema, default_table)?;
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        check.tick()?;
+        out_rows.push(
+            projs
+                .iter()
+                .map(|p| p.value(schema, row))
+                .collect::<Result<_>>()?,
+        );
+    }
+    let schema = describe_projection(&names, &projs, schema, &mut out_rows, default_table);
+    Ok((schema, out_rows))
+}
+
+/// The names of the result's columns, and what each is.
+fn projected_columns<'a>(
+    projection: &'a [sqlparser::ast::SelectItem],
+    schema: &Schema,
+    default_table: Option<&str>,
+) -> Result<(Vec<String>, Vec<Proj<'a>>)> {
     use sqlparser::ast::SelectItem;
 
-    enum Proj<'a> {
-        Col(usize),
-        Expr(&'a Expr),
-    }
-    let direct_column = |expr: &Expr| match expr {
-        Expr::Identifier(identifier) => {
-            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
-        }
-        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
-        _ => None,
-    };
     let mut names: Vec<String> = Vec::new();
     let mut projs: Vec<Proj> = Vec::new();
 
@@ -23677,25 +23848,29 @@ fn project_exprs(
             }
         }
     }
+    Ok((names, projs))
+}
 
-    let mut out_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        check.tick()?;
-        let mut o = Vec::with_capacity(projs.len());
-        for p in &projs {
-            o.push(match p {
-                Proj::Col(i) => row[*i].clone(),
-                Proj::Expr(e) => predicate::eval_row(e, schema, row)?,
-            });
+/// The result's schema, by the source's columns and the values computed.
+fn describe_projection(
+    names: &[String],
+    projs: &[Proj],
+    schema: &Schema,
+    out_rows: &mut [Vec<Value>],
+    default_table: Option<&str>,
+) -> Schema {
+    let direct_column = |expr: &Expr| match expr {
+        Expr::Identifier(identifier) => {
+            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
         }
-        out_rows.push(o);
-    }
-
+        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
+        _ => None,
+    };
     // Infer output column types: from the source column when the projection is
     // a column reference (join-aware), else from the first non-NULL value.
     let mut cols = Vec::with_capacity(projs.len());
     let mut tables: Vec<String> = Vec::with_capacity(projs.len());
-    for (ci, (name, p)) in names.iter().zip(&projs).enumerate() {
+    for (ci, (name, p)) in names.iter().zip(projs).enumerate() {
         // Carry a direct source column's type, nullability, collation, and
         // result metadata through projection. Computed expressions default to
         // Text/Ci and have no source attributes.
@@ -23776,12 +23951,12 @@ fn project_exprs(
                 // `DISTINCT` and `ORDER BY k` of the column, and a query over
                 // it, compare it as the expression compares.
                 collationfn::describe(column, e, schema);
-                crate::hybrid::settle(column, e, e, &column_of, &mut out_rows, ci);
+                crate::hybrid::settle(column, e, e, &column_of, out_rows, ci);
             }
         }
     }
 
-    Ok((Schema::with_tables(cols, tables), out_rows))
+    Schema::with_tables(cols, tables)
 }
 
 /// The alias (or table name) of the single relation a select reads, if it reads
@@ -24774,9 +24949,11 @@ impl VisitorMut for InlineCteExpander {
         if alias.columns.is_empty() {
             alias.columns.clone_from(&body.columns);
         }
+        let mut query = body.query.as_ref().clone();
+        predicate::separate_random(&mut query);
         *table_factor = TableFactor::Derived {
             lateral: false,
-            subquery: Box::new(body.query.as_ref().clone()),
+            subquery: Box::new(query),
             alias: Some(alias),
         };
         ControlFlow::Continue(())
@@ -25499,7 +25676,7 @@ pub(crate) fn is_function_name(name: &str) -> bool {
 }
 
 fn validate_function(function: &sqlparser::ast::Function, context: FunctionContext) -> Result<()> {
-    if crate::rowcmp::is_internal(function) {
+    if crate::rowcmp::is_internal(function) || crate::uservar::call(function).is_some() {
         return Ok(());
     }
     if let Some(checked) = crate::storedfn::check_call(function) {
@@ -25902,6 +26079,25 @@ async fn static_select_schema(
             windows.extend(spec.order_by.iter().map(|o| (&o.expr, "window order by")));
         }
     }
+    // Those written in place too.
+    let mut stack: Vec<&Expr> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            sqlparser::ast::SelectItem::UnnamedExpr(e)
+            | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+            _ => None,
+        })
+        .collect();
+    while let Some(e) = stack.pop() {
+        if let Expr::Function(f) = e {
+            if let Some(sqlparser::ast::WindowType::WindowSpec(spec)) = &f.over {
+                windows.extend(spec.partition_by.iter().map(|e| (e, "window partition by")));
+                windows.extend(spec.order_by.iter().map(|o| (&o.expr, "window order by")));
+            }
+        }
+        push_children(e, &mut stack);
+    }
     for (expression, clause) in windows {
         Box::pin(validate_expression_columns(
             db,
@@ -25912,10 +26108,7 @@ async fn static_select_schema(
             AGGREGATE_FUNCTIONS,
         ))
         .await
-        .map_err(|error| match error {
-            Error::UnknownColumn(name) => Error::UnknownColumn(format!("'{name}' in '{clause}'")),
-            error => ambiguous_in(clause)(error),
-        })?;
+        .map_err(ambiguous_in(clause))?;
     }
 
     // The select list first, then WHERE, as MySQL reads them: a name two
@@ -26046,6 +26239,35 @@ fn ambiguous_in(clause: &'static str) -> impl Fn(Error) -> Error {
         }
         _ => error,
     }
+}
+
+/// Without a FROM no table has a name: `SELECT 1 ORDER BY x.y` is MySQL's
+/// 1109, not 1054.
+fn unknown_table_of(error: Error, without_from: bool) -> Error {
+    match &error {
+        Error::UnknownColumnIn(name, clause) if without_from => match name.rsplit_once('.') {
+            Some((table, _)) => Error::Raised(1109, format!("Unknown table '{table}' in {clause}")),
+            None => error,
+        },
+        _ => error,
+    }
+}
+
+/// The position of the first `ORDER BY` item with an aggregate where `query`
+/// has none elsewhere and no group: MySQL's 3029.
+fn order_by_new_aggregate(query: &SqlQuery, select: &Select) -> Option<usize> {
+    let order_by = query.order_by.as_ref()?;
+    let aggregates = aggregate::contains_aggregate;
+    let at = order_by.exprs.iter().position(|o| aggregates(&o.expr))?;
+    let grouped = !matches!(&select.group_by, sqlparser::ast::GroupByExpr::Expressions(by, _) if by.is_empty())
+        || aggregate::projection_has_aggregate(&select.projection)
+        // A subquery may have an aggregate of this query.
+        || projection_has_subquery(&select.projection)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|having| aggregates(having) || expr_has_subquery(having));
+    (!grouped).then_some(at + 1)
 }
 
 async fn static_set_schema(
@@ -26180,8 +26402,19 @@ async fn static_query_schema_scoped_inner(
         }
     }
 
+    let mut without_from = false;
     let (schema, order_schema) = match query.body.as_ref() {
-        SetExpr::Select(select) => static_select_schema(db, select, outer, &ctes).await?,
+        SetExpr::Select(select) => {
+            without_from = select.from.is_empty();
+            let schemas = static_select_schema(db, select, outer, &ctes)
+                .await
+                .map_err(|error| unknown_table_of(error, without_from))?;
+            // In a subquery it may be the outer query's.
+            if let (None, Some(at)) = (outer, order_by_new_aggregate(query, select)) {
+                return Err(Error::AggregateOrderNonAggregated(at));
+            }
+            schemas
+        }
         _ => {
             let schema = Box::pin(static_set_schema(db, &query.body, outer, &ctes)).await?;
             (schema.clone(), schema)
@@ -26198,7 +26431,8 @@ async fn static_query_schema_scoped_inner(
                 ORDER_FUNCTIONS,
             ))
             .await
-            .map_err(ambiguous_in("order clause"))?;
+            .map_err(ambiguous_in("order clause"))
+            .map_err(|error| unknown_table_of(error, without_from))?;
         }
     }
     if let Some(limit) = &query.limit {
@@ -26542,7 +26776,10 @@ pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Re
             .strip_prefix("unknown column: ")
             .and_then(|name| Some((name, clause_naming(query, name)?)))
         {
-            Some((name, clause)) => Error::UnknownColumnIn(name.to_string(), clause),
+            Some((name, clause)) => {
+                let without_from = matches!(query.body.as_ref(), SetExpr::Select(select) if select.from.is_empty());
+                unknown_table_of(Error::UnknownColumnIn(name.to_string(), clause), without_from)
+            }
             None => error,
         }
     })?;
@@ -27463,12 +27700,20 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
     let kept = crate::sqllex::keep_like_escapes(sql);
     let sql = kept.as_deref().unwrap_or(sql);
     let dialect = crate::dialect::MySqlDialect {};
-    let mut stmts =
-        crate::opprec::parse_sql(&dialect, sql).map_err(|e| Error::Parse(e.to_string()))?;
+    let mut stmts = match crate::opprec::parse_sql(&dialect, sql) {
+        Ok(stmts) => stmts,
+        // `WITH ROLLUP`, as in `Engine::parse_frontend`.
+        Err(e) if crate::contains_ci(sql, "rollup") => {
+            crate::opprec::parse_sql(&crate::dialect::GenericDialect {}, sql)
+                .map_err(|_| Error::Parse(e.to_string()))?
+        }
+        Err(e) => return Err(Error::Parse(e.to_string())),
+    };
     crate::rowcmp::lower(&mut stmts)?;
     match stmts.into_iter().next() {
         Some(sqlparser::ast::Statement::Query(mut q)) => {
             crate::nestjoin::flatten(&mut q);
+            predicate::separate_random(&mut q);
             Ok(*q)
         }
         _ => Err(Error::Query("view definition is not a query".into())),

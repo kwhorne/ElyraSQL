@@ -407,6 +407,12 @@ impl Rule<'_> {
             Expr::Identifier(ident) => self.column(std::slice::from_ref(ident), e)?,
             Expr::CompoundIdentifier(parts) => self.column(parts, e)?,
             Expr::Nested(inner) => of(inner)?,
+            Expr::Function(f) if crate::uservar::call(f).is_some() => {
+                match crate::uservar::typed_as(f) {
+                    Some(value) => of(value)?,
+                    None => return self.unknown(e),
+                }
+            }
             Expr::Function(f) if crate::storedfn::of_call(f).is_some() => {
                 let Some(column) = crate::storedfn::return_column(f) else {
                     return self.unknown(e);

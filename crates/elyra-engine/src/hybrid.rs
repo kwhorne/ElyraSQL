@@ -251,6 +251,17 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => return column(expr).map(Operand::Of),
         _ => {}
     }
+    if let Expr::Function(f) = expr {
+        if let Some(value) = crate::uservar::typed_as(f) {
+            return Some(match operand(value, column, depth)? {
+                // Assigned as its text.
+                Operand::Of(typed) if matches!(typed.ty, T::Date | T::DateTime | T::Time) => {
+                    Operand::Of(Typed::new(T::Text))
+                }
+                operand => operand,
+            });
+        }
+    }
     if let Some(branches) = branches(expr) {
         return Some(match common(branches, column, depth)? {
             // Their value is a number's, not the column's own.

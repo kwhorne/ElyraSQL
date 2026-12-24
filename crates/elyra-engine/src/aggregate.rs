@@ -20,6 +20,9 @@ enum OutCol {
     Column(usize),
     Agg(usize),
     Computed(Box<Expr>),
+    /// An expression that is grouped by and is another value each time
+    /// (`RAND() > 0.5`): what the group has, at its place in the row read.
+    Key(usize, Box<Expr>),
 }
 
 /// A planned aggregation: group columns, aggregates, output layout and schema.
@@ -158,7 +161,7 @@ impl AggPlan {
         let gc = self.group_cols[0];
         if self.plan.iter().any(|column| match column {
             OutCol::Column(index) => *index != gc,
-            OutCol::Computed(_) => true,
+            OutCol::Computed(_) | OutCol::Key(..) => true,
             OutCol::Agg(_) => false,
         }) {
             return None;
@@ -246,7 +249,7 @@ impl AggPlan {
             .iter()
             .filter_map(|column| match column {
                 OutCol::Column(index) => Some(*index),
-                OutCol::Agg(_) | OutCol::Computed(_) => None,
+                OutCol::Agg(_) | OutCol::Computed(_) | OutCol::Key(..) => None,
             })
             .collect()
     }
@@ -256,7 +259,7 @@ impl AggPlan {
     /// columns, then the results (`__agg_i`).
     pub fn computed_exprs(&self) -> (impl Iterator<Item = &Expr>, &Schema) {
         let exprs = self.plan.iter().filter_map(|column| match column {
-            OutCol::Computed(expr) => Some(&**expr),
+            OutCol::Computed(expr) | OutCol::Key(_, expr) => Some(&**expr),
             OutCol::Column(_) | OutCol::Agg(_) => None,
         });
         (exprs, &self.eval_schema)
@@ -269,7 +272,7 @@ impl AggPlan {
     pub fn reads_sample(&self) -> bool {
         let base = self.input_schema.columns.len();
         self.plan.iter().any(|column| match column {
-            OutCol::Column(_) => true,
+            OutCol::Column(_) | OutCol::Key(..) => true,
             OutCol::Agg(_) => false,
             OutCol::Computed(expr) => {
                 let mut reads = false;
@@ -354,7 +357,8 @@ impl AggPlan {
             .map(|o| match o {
                 OutCol::Column(i) => Ok(sample.get(*i).cloned().unwrap_or(Value::Null)),
                 OutCol::Agg(j) => Ok(results.get(*j).cloned().unwrap_or(Value::Null)),
-                OutCol::Computed(expr) => {
+                OutCol::Key(i, _) if *i < sample.len() => Ok(sample[*i].clone()),
+                OutCol::Computed(expr) | OutCol::Key(_, expr) => {
                     // Row = base input columns of the sample, then the aggregate
                     // results (named `__agg_i` in `eval_schema`).
                     let mut row: Vec<Value> = if sample.len() >= base_len {
@@ -933,7 +937,16 @@ pub fn build_plan(
                     column.result_metadata.bit_item = None;
                 }
                 describe_last(&mut out_cols, expr, schema);
-                plan.push(OutCol::Computed(Box::new(expr.clone())));
+                let key = group_cols.iter().find(|&&at| {
+                    at.checked_sub(schema.columns.len())
+                        .and_then(|at| arg_exprs.get(at))
+                        .is_some_and(|key| key == expr)
+                });
+                let random = crate::predicate::is_random(expr) || crate::storedfn::calls(expr);
+                plan.push(match key {
+                    Some(at) if random => OutCol::Key(*at, Box::new(expr.clone())),
+                    _ => OutCol::Computed(Box::new(expr.clone())),
+                });
             }
             continue;
         }
@@ -1003,7 +1016,7 @@ pub fn build_plan(
                 .map(str::to_owned)
                 .or_else(|| column.qualifier.last().cloned())
                 .unwrap_or_default(),
-            OutCol::Agg(_) | OutCol::Computed(_) => String::new(),
+            OutCol::Agg(_) | OutCol::Computed(_) | OutCol::Key(..) => String::new(),
         })
         .collect();
     for column in &mut out_cols {

@@ -8,7 +8,7 @@
 use elyra_core::{Result, Value};
 use sqlparser::ast::{Query, SetExpr, Statement};
 
-use crate::{exec, Engine, QueryResult, RowStream, Session};
+use crate::{diag, exec, Engine, QueryResult, RowStream, Session};
 
 /// The rows a LIMIT and OFFSET keep.
 #[derive(Debug, Clone, Copy)]
@@ -143,6 +143,7 @@ impl Engine {
         sess: &Session,
         kept: Option<Slice>,
         counted: Counted,
+        before: Option<crate::uservar::UserVars>,
         mut result: QueryResult,
     ) -> Result<QueryResult> {
         if let (Some(kept), QueryResult::Rows(rows)) = (kept, &mut result) {
@@ -154,8 +155,19 @@ impl Engine {
                 sess.count_found_rows(rows, skipped);
                 // Past the last row: there are fewer than it left out.
                 if rows.known_len() == Some(0) {
-                    let all = exec::select(sess, &self.vindex, &all).await?;
-                    if let QueryResult::Rows(mut all) = all {
+                    // Counted as it ran: from the variables as they were, and
+                    // they are not assigned again.
+                    let after = diag::assigned_vars();
+                    if let Some(before) = before {
+                        diag::with_user_vars(|vars| *vars = before)?;
+                    }
+                    let once = diag::once_scope();
+                    let all = exec::select(sess, &self.vindex, &all).await;
+                    drop(once);
+                    if let Some(after) = after {
+                        diag::with_user_vars(|vars| *vars = after)?;
+                    }
+                    if let QueryResult::Rows(mut all) = all? {
                         let none = Slice {
                             offset: 0,
                             limit: Some(0),

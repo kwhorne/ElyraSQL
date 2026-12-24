@@ -1124,9 +1124,45 @@ gaps:
   refused in a generated column (3763), a CHECK (3814) and, where MySQL does,
   a `DEFAULT` (3770).
   Differences: `COMPRESS` may give other bytes than MySQL's zlib, which each
-  server reads; a scalar subquery with `RAND()` or `UUID()` in it that reads
-  no outer row runs once, not for each row; and `SELECT RAND() r ... ORDER BY
-  r` sorts by another draw than it shows.
+  server reads; and a scalar subquery with `RAND()` or `UUID()` in it that
+  reads a table and no outer row runs once, not for each row.
+- **`RAND(n)`** (since the next release) draws as MySQL does: a value for each
+  row in the order the rows are read, by each `RAND(n)` of the text on its own,
+  and `ORDER BY` sorts by the values shown. Differences: MySQL computes a
+  column of a derived table anew at each place it is used (`SELECT * FROM
+  (SELECT RAND(5) r FROM t) x WHERE r > 0.3` shows another `r` than it tested,
+  and `UUID()` there is one value), ElyraSQL once for each row; and
+  `GROUP_CONCAT(x ORDER BY RAND(5))` has another order.
+- **User variables assigned in an expression**, `@n := @n + 1` (since
+  the next release), in `SELECT`, its `WHERE`, `HAVING` and derived tables, in
+  the values of `INSERT` and `UPDATE`, in prepared statements and stored
+  programs. Rows are read in the order of the primary key, on one thread, and
+  the columns are computed from left to right. With an `ORDER BY`, the numbers
+  follow the sorted rows, and `(SELECT @n := 0) i` in a `FROM` is read first.
+  As in MySQL, a variable read in the statement has the type it had when the
+  statement started: one that was an integer reads 2.5 as 3, and is 1235
+  where a function would read the text it was assigned. Without an `ORDER BY`
+  MySQL may number the rows in the order of another index.
+  1235 where MySQL's answer is by the plan it chooses, or ElyraSQL computes in
+  another order: with `DISTINCT` or `GROUP BY`, beside a window function, in a
+  subquery or an `IN` list, in an `ON`, in a `WHERE` with a subquery or of a
+  join, in a join with `ORDER BY`, in an `ORDER BY` that is not one of the
+  columns, in `ON DUPLICATE KEY UPDATE`, in the `WHERE` of an `UPDATE`, in a
+  `DELETE`, in a common table expression read more than once, and for a string
+  parameter assigned to a variable that holds a number. Compute it in a derived
+  table there. A variable's name in quotes (``@`a b` ``) is not supported.
+  MySQL's warning that such assignments are deprecated (1287) is not given.
+- **The types of `CAST` and `CONVERT`** (since the next release) are MySQL's:
+  `CAST(x AS INT)`, `CONVERT(x, TEXT)` and `x::int` are 1064 at the type.
+  Definitions stored by an older version (views, generated columns, `DEFAULT`s,
+  `CHECK`s, triggers, routines) go on as they were, and `SHOW CREATE` and
+  `information_schema` show them with MySQL's types, so that a dump can be read
+  again. Differences: `PREPARE` in a stored program is not checked;
+  `CHAR(n) ASCII`, `UNICODE` and `BINARY` are not known; and `TRY_CAST(x AS
+  type)`, which MySQL does not have, is taken.
+- **No variable in a definition** (since the next release): a view
+  (1351), and a `DEFAULT`, a generated column (3772) and a `CHECK` (3816). The
+  variable's value was stored in it.
 - **`SLEEP(n)` and `BENCHMARK(n, expr)`** (since 1.13.43) end at
   `KILL` and at `ELYRASQL_QUERY_TIMEOUT_MS`, also in rows already being sent.
   A killed `SELECT SLEEP(n)`, `DO SLEEP(n)` or `SET @a = SLEEP(n)` gives 1 and

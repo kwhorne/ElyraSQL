@@ -905,7 +905,7 @@ fn scan_limits(
 }
 
 /// `at` past white space and comments.
-fn skip_blank(sql: &str, mut at: usize) -> usize {
+pub(crate) fn skip_blank(sql: &str, mut at: usize) -> usize {
     let bytes = sql.as_bytes();
     loop {
         match bytes.get(at) {

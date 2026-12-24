@@ -519,7 +519,8 @@ fn json_value(args: &[&Expr]) -> Option<String> {
 
 /// `sql`, an expression a definition stores, in MySQL's form.
 pub(super) fn stored_expression(sql: &str) -> String {
-    parse_scalar_expr(sql).map_or_else(|_| sql.to_string(), |expr| expression(&expr))
+    let shown = parse_scalar_expr(sql).map_or_else(|_| sql.to_string(), |expr| expression(&expr));
+    crate::casttype::shown(shown)
 }
 
 /// An expression as `information_schema` gives it: escaped as in a string.
@@ -570,7 +571,7 @@ impl ColumnDefault {
             }
             _ => {}
         }
-        ColumnDefault::Expression(expression(&expr))
+        ColumnDefault::Expression(crate::casttype::shown(expression(&expr)))
     }
 
     /// Whether `Extra` says `DEFAULT_GENERATED`.

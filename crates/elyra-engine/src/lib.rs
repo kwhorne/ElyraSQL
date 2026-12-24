@@ -29,12 +29,17 @@ mod aggspill;
 mod aiembed;
 mod assign;
 #[cfg(test)]
+mod assignment_tests;
+#[cfg(test)]
 mod before_trigger_sql_tests;
 #[cfg(test)]
 mod bit_value_tests;
 mod bits;
 mod builtin;
 mod callform;
+#[cfg(test)]
+mod cast_type_tests;
+pub mod casttype;
 mod catalog;
 #[cfg(test)]
 mod catalog_leak_tests;
@@ -61,6 +66,8 @@ mod exec;
 #[cfg(test)]
 mod found_rows_tests;
 mod foundrows;
+#[cfg(test)]
+mod fromless_name_tests;
 mod ft;
 mod fullgroup;
 #[cfg(test)]
@@ -103,6 +110,7 @@ mod loadfile_tests;
 pub mod lockmgr;
 #[cfg(test)]
 mod matview_privilege_tests;
+mod measured;
 #[cfg(test)]
 mod member_order_tests;
 #[cfg(test)]
@@ -145,6 +153,8 @@ mod privilege_view_tests;
 mod proc;
 mod procrun;
 #[cfg(test)]
+mod random_order_tests;
+#[cfg(test)]
 mod recorded;
 mod regexfn;
 #[cfg(test)]
@@ -156,6 +166,8 @@ mod role_host_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(test)]
+mod rollup_order_tests;
 mod routine_check;
 #[cfg(test)]
 mod routine_lock_load_error_tests;
@@ -2193,7 +2205,8 @@ impl Engine {
                 .filter(|rest| !rest.starts_with('@'))
             {
                 if let Some(eq) = rest.find('=') {
-                    let name = rest[..eq].trim().to_string();
+                    // `SET @a := 1` is the same assignment.
+                    let name = rest[..eq].trim().trim_end_matches(':').trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
                     let (v, collation) =
                         Box::pin(self.scalar_collated(expr, privilege, user, sess)).await?;
@@ -3047,7 +3060,7 @@ impl Engine {
         let mut frontend = self.parse_frontend(sql, sess)?;
         // A prepared statement run from its text, its values put in.
         if let Some(names) = sess.take_parameter_names() {
-            sqlprepare::name_parameter_items(&mut frontend.statements, &names);
+            sqlprepare::name_parameter_items(&mut frontend.statements, &names)?;
         }
         self.run_statements(frontend, privilege, user, sess, None)
             .await
@@ -3055,9 +3068,11 @@ impl Engine {
 
     /// What a text as a client wrote it is checked for before it runs
     /// through [`Engine::execute_as`], which also runs the texts the engine
-    /// puts values into: each statement's `LIMIT` operands, as MySQL's
-    /// grammar reads them (`LIMIT @v`, `LIMIT -1` are 1064).
+    /// puts values into: each statement's `LIMIT` operands and the types it
+    /// casts to, as MySQL's grammar reads them (`LIMIT @v`, `LIMIT -1` and
+    /// `CAST(a AS INT)` are 1064).
     pub fn check_client_text(&self, sql: &str) -> Result<()> {
+        casttype::check(sql).map_err(Error::Parse)?;
         sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)
     }
 
@@ -3084,7 +3099,7 @@ impl Engine {
         // A `LIMIT` operand as MySQL's grammar takes it, in the text as the
         // client wrote it (`LIMIT -1`, `LIMIT '2'` are 1064 here; the plan
         // cache's shape would have `?` for them).
-        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
+        self.check_client_text(sql)?;
         // `SHOW WARNINGS` reads the area a planned statement would clear.
         if !diag::is_diagnostic_statement(sql) {
             if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
@@ -3293,7 +3308,7 @@ impl Engine {
                     };
                     if parameters {
                         if let Some(names) = sess.take_parameter_names() {
-                            sqlprepare::name_parameter_items(statements, &names);
+                            sqlprepare::name_parameter_items(statements, &names)?;
                         }
                         selectref::bind_position_parameters(statements, &value_of);
                         // A parameter an interval moves is typed by its value,
@@ -3394,6 +3409,8 @@ impl Engine {
             let head = self.parse_frontend(&format!("{} SELECT 1", &sql[..at]), sess)?;
             return ctewrite::join(head, self.parse_frontend(&sql[at..], sess)?);
         }
+        let plain = uservar::plain_assignments(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
             Cow::Owned(exec::substitute_uvars_pasted(
@@ -3553,6 +3570,31 @@ impl Engine {
         // are values, never positions: `GROUP BY @v`.
         if pasted {
             selectref::unmark_pasted(&mut statements);
+        }
+        if exec::contains_uvar_reference(sql)
+            && statements
+                .iter()
+                .any(|s| matches!(s, Statement::CreateView { .. }))
+        {
+            return Err(Error::Raised(
+                1351,
+                "View's SELECT contains a variable or parameter".into(),
+            ));
+        }
+        if exec::contains_uvar_reference(sql) && statements.iter().any(uservar::defines_table) {
+            // Read as variables, not as their values.
+            let named = exec::name_uvars(sql);
+            match named != sql {
+                true => {
+                    let named = self.parse_frontend(&named, sess)?;
+                    uservar::check_definitions(&named.statements)?;
+                }
+                false => uservar::check_definitions(&statements)?,
+            }
+        }
+        if sql.contains(":=") && uservar::uses(&statements) {
+            uservar::check(&statements)?;
+            diag::set_assigns();
         }
 
         Ok(Frontend {
@@ -3800,7 +3842,13 @@ impl Engine {
                 if let Err(error) = Box::pin(fullgroup::check(sess, &stmt)).await {
                     // MySQL resolves every name before it looks at the
                     // groups: an unknown one is the error.
-                    if let Statement::Query(query) = &*stmt {
+                    let query = match &*stmt {
+                        Statement::Query(query) => Some(query),
+                        Statement::Insert(insert) => insert.source.as_ref(),
+                        Statement::CreateTable(create) => create.query.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(query) = query {
                         let names = Box::pin(exec::validate_query_columns(sess, query)).await;
                         if let Err(unknown) = names {
                             if matches!(unknown.mysql_code(), 1054 | 1305) {
@@ -3891,6 +3939,7 @@ impl Engine {
             let counted = foundrows::Counted::of(&stmt);
             let mut attempt: u32 = 0;
             let mut retry_gates = Vec::new();
+            let variables = diag::assigned_vars();
             let mut pending = Some(stmt);
             let r = loop {
                 let stmt = if statement_transaction {
@@ -3916,6 +3965,9 @@ impl Engine {
                         if statement_transaction && attempt < STATEMENT_CONFLICT_RETRIES =>
                     {
                         attempt += 1;
+                        if let Some(variables) = &variables {
+                            diag::with_user_vars(|vars| vars.clone_from(variables))?;
+                        }
                         if retry_gates.is_empty() {
                             let stmt = pending.as_ref().expect("the statement is kept for a retry");
                             let cancel = sess.cancel_token();
@@ -3946,7 +3998,7 @@ impl Engine {
             // Track ROW_COUNT(): rows changed by DML, or -1 after a result set
             // (matches MySQL).
             sess.set_row_count(r.affected_rows().map_or(-1, |n| n as i64));
-            let r = Box::pin(self.count_found_rows(sess, kept, counted, r)).await?;
+            let r = Box::pin(self.count_found_rows(sess, kept, counted, variables, r)).await?;
             out.push(r);
         }
         Ok(out)
@@ -7640,6 +7692,9 @@ fn rewrite_session_functions(
         }
         // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
         nestjoin::flatten(stmt);
+        if runs_now(stmt) {
+            sessfn::unwrap_random(stmt);
+        }
         // `||` is OR or CONCAT by the session's mode, known here.
         if !sess.pipes_as_concat() {
             rewrite_pipes(stmt, false);
@@ -9835,11 +9890,15 @@ fn query_has_from(q: &sqlparser::ast::Query) -> bool {
         sqlparser::ast::SetExpr::Select(s) => {
             // A FROM-less SELECT still needs the full engine when its projection
             // or WHERE contains a subquery (scalar / EXISTS / IN), or when it
-            // has row-filtering (WHERE, HAVING) or paging clauses, which the lightweight literal
-            // evaluator does not apply, or an aggregate.
+            // has row-filtering (WHERE, HAVING), grouping, ordering or paging
+            // clauses, which the lightweight literal evaluator does not
+            // apply, or an aggregate.
             !s.from.is_empty()
                 || s.selection.is_some()
                 || s.having.is_some()
+                // The names they read are checked, and sort or group nothing.
+                || q.order_by.is_some()
+                || !matches!(&s.group_by, sqlparser::ast::GroupByExpr::Expressions(by, _) if by.is_empty())
                 || q.limit.is_some()
                 || q.offset.is_some()
                 || select_has_subquery(s)
