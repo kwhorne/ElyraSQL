@@ -667,7 +667,9 @@ judge fit before deploying.
   grouped into bounded 50,000-row insert units to amortize parsing and durable
   commits without allowing an individual statement to grow indefinitely. Client-
   side `LOAD DATA LOCAL INFILE` (streaming the file over the wire) is not
-  supported.
+  supported. A `SET` clause and `@variables` in the column list are 1235 (since
+  the next release; the `SET` was ignored). `CHARACTER SET`, `LINES STARTING BY`
+  and `ESCAPED BY` are ignored.
 - Authentication offers `mysql_native_password` (default) and
   `caching_sha2_password` (MySQL 8's default; opt-in via `ELYRASQL_AUTH_PLUGIN`).
   Connection salts come from the OS CSPRNG. `caching_sha2_password` runs full
