@@ -2665,6 +2665,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "uuid_short" => arity == 0,
         "maketime" => arity == 3,
         "log" | "atan" | "atan2" | "uuid_to_bin" | "bin_to_uuid" => (1..=2).contains(&arity),
+        "aes_encrypt" | "aes_decrypt" => (2..=6).contains(&arity),
         "locate" | "format" | "regexp_like" => (2..=3).contains(&arity),
         "regexp_substr" => (2..=5).contains(&arity),
         "regexp_instr" => (2..=6).contains(&arity),

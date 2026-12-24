@@ -24,6 +24,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
   the new type, with warnings. It was refused.
 - **`LOAD DATA ... SET` is refused** (1235). The `SET` was ignored.
 
+### Added
+
+- **`AES_ENCRYPT` and `AES_DECRYPT`**, with `block_encryption_mode`, init vectors
+  and the key derivations `hkdf` and `pbkdf2_hmac`. The `cfb1` modes are refused
+  (1235).
+
 ### Fixed
 
 - **A date or time could not be stored in a numeric column**: 1366, with

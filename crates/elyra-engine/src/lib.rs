@@ -16,6 +16,9 @@ mod account_rename_tests;
 mod account_session_tests;
 #[cfg(test)]
 mod account_statement_tests;
+mod aes;
+#[cfg(test)]
+mod aes_tests;
 mod aggregate;
 #[cfg(test)]
 mod aggregate_function_tests;

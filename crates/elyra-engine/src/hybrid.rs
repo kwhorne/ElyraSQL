@@ -550,7 +550,7 @@ fn function_type(name: &str) -> Option<ColumnType> {
         | "format_bytes" | "format_pico_time" | "get_format" | "regexp_substr"
         | "regexp_replace" | "collation" | "charset" => ColumnType::Text,
         "unhex" | "char" | "inet6_aton" | "uuid_to_bin" | "random_bytes" | "from_base64"
-        | "compress" | "uncompress" => ColumnType::Bytes,
+        | "compress" | "uncompress" | "aes_encrypt" | "aes_decrypt" => ColumnType::Bytes,
         "inet_aton" | "uuid_short" | "crc32" => ColumnType::UInt,
         "length"
         | "char_length"
@@ -797,6 +797,8 @@ pub(crate) fn reads_text(name: &str) -> bool {
             | "soundex"
             | "to_base64"
             | "compress"
+            | "aes_encrypt"
+            | "aes_decrypt"
             | "regexp_like"
             | "regexp_instr"
             | "regexp_substr"

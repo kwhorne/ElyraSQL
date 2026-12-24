@@ -18,7 +18,7 @@
 //! with [`blocking`].
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use elyra_core::{ConditionItems, Error, Result, SignalCondition};
@@ -158,6 +158,8 @@ pub struct Diagnostics {
     previous_errors: AtomicU64,
     max_error_count: AtomicUsize,
     sql_notes: AtomicBool,
+    /// `block_encryption_mode`, a place in [`crate::aes::MODES`].
+    encryption_mode: AtomicU8,
     /// The statement running is an INSERT or UPDATE in strict mode without
     /// `IGNORE`, where MySQL makes some warnings errors (see [`warn_or_fail`]).
     strict_write: AtomicBool,
@@ -203,6 +205,7 @@ impl Default for Diagnostics {
             previous_errors: AtomicU64::new(0),
             max_error_count: AtomicUsize::new(DEFAULT_MAX_ERROR_COUNT),
             sql_notes: AtomicBool::new(true),
+            encryption_mode: AtomicU8::new(0),
             strict_write: AtomicBool::new(false),
             // MySQL's default `sql_mode` has all three.
             division_by_zero: AtomicBool::new(true),
@@ -440,6 +443,14 @@ impl Diagnostics {
         self.sql_notes.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn encryption_mode(&self) -> u8 {
+        self.encryption_mode.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_encryption_mode(&self, mode: u8) {
+        self.encryption_mode.store(mode, Ordering::Relaxed);
+    }
+
     pub fn set_sql_notes(&self, on: bool) {
         self.sql_notes.store(on, Ordering::Relaxed);
     }
@@ -506,6 +517,11 @@ impl Default for ModeFlags {
 /// The current statement's `sql_mode` flags; MySQL's default outside one.
 pub fn modes() -> ModeFlags {
     with_current(Diagnostics::modes).unwrap_or_default()
+}
+
+/// The session's `block_encryption_mode`, a place in [`crate::aes::MODES`].
+pub(crate) fn encryption_mode() -> u8 {
+    with_current(Diagnostics::encryption_mode).unwrap_or_default()
 }
 
 tokio::task_local! {

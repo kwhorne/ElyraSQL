@@ -285,6 +285,8 @@ pub(crate) fn reads_bytes(function: &str) -> bool {
             | "crc32"
             | "to_base64"
             | "compress"
+            | "aes_encrypt"
+            | "aes_decrypt"
     )
 }
 

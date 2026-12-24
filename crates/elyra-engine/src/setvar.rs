@@ -22,6 +22,7 @@ enum Kind {
     Int(u64, u64, u64),
     SqlMode,
     Isolation,
+    Encryption,
     TimeZone,
     Charset,
     Collation,
@@ -77,6 +78,7 @@ const VARS: &[Var] = &{
         var("auto_increment_offset", Int(1, 65_535, 1), Fixed, "1"),
         var("autocommit", Bool, Sets, "1"),
         var("big_tables", Bool, Shown, "0"),
+        var("block_encryption_mode", Encryption, Sets, "aes-128-ecb"),
         var("bulk_insert_buffer_size", Int(0, MAX, 1), Shown, "8388608"),
         var("character_set_client", Charset, Taken, "utf8mb4"),
         var("character_set_connection", Charset, Taken, "utf8mb4"),
@@ -394,6 +396,31 @@ pub(crate) fn check_value(scope: Scope, name: &str, value: Value, now: Value) ->
                 None => LEVELS.iter().find(|l| l.eq_ignore_ascii_case(&text)),
             };
             Value::Text((*level.ok_or_else(wrong)?).into())
+        }
+        Kind::Encryption => {
+            let mode = match &value {
+                Value::Int(_) | Value::UInt(_) | Value::Bool(_) => {
+                    whole(&value).and_then(|n| usize::try_from(n).ok())
+                }
+                Value::Text(text) => crate::aes::MODES
+                    .iter()
+                    .position(|mode| mode.eq_ignore_ascii_case(text)),
+                _ => {
+                    return Err(Error::Raised(
+                        1232,
+                        format!("Incorrect argument type to variable '{name}'"),
+                    ))
+                }
+            };
+            let mode = mode.filter(|&n| n < crate::aes::MODES.len());
+            let mode = mode.ok_or_else(wrong)?;
+            if !crate::aes::is_supported(mode) {
+                return Err(Error::Unsupported(format!(
+                    "{name} = {}",
+                    crate::aes::MODES[mode]
+                )));
+            }
+            Value::Text(crate::aes::MODES[mode].into())
         }
         Kind::Charset => {
             let charset = written();

@@ -951,7 +951,7 @@ gaps:
     - `sql_mode`, `autocommit`, `foreign_key_checks`, `group_concat_max_len`,
       `max_sp_recursion_depth`, `cte_max_recursion_depth`,
       `transaction_isolation`, `transaction_read_only`, `max_error_count`,
-      `sql_notes` and `time_zone` are set and take effect.
+      `sql_notes`, `block_encryption_mode` and `time_zone` are set and take effect.
     - Buffer sizes, optimizer settings, network timeouts, `unique_checks` and
       `information_schema_stats_expiry` are kept and shown, and change nothing.
     - The character set variables are taken; the connection stays `utf8mb4`,
@@ -1065,6 +1065,15 @@ gaps:
   and `NULLIF(date, x)` as VAR_STRING, each with the right value; and a table
   or view made from such a column may declare a wider type than MySQL
   (`text` for `varchar(20)`, `decimal(21,2)` for `decimal(12,2)`).
+- **`AES_ENCRYPT` and `AES_DECRYPT`** (since the next release) give MySQL's
+  bytes, in the mode `block_encryption_mode` has: 128, 192 or 256 bits with
+  `ecb` (the default), `cbc`, `cfb8`, `cfb128` or `ofb`. The init vector, the key
+  derivations `hkdf` and `pbkdf2_hmac` and their checks are there as well (1582,
+  1618, 1882, 3235, 3236, 3238). Setting a `cfb1` mode is 1235, and a
+  `/*+ SET_VAR(block_encryption_mode = ...) */` hint, like every hint, is not
+  read. As in MySQL, `ecb` without a key derivation is weak, and a key written
+  in a statement is seen where the statement is: in `SHOW PROCESSLIST`, in logs
+  and on replicas.
 - **Large and small DOUBLEs** (since 1.13.38) are written as MySQL writes
   them, with an exponent from `1e15` up and below `1e-15` (`1e20`, not
   `100000000000000000000`), in results, `CONCAT` and `CAST(x AS CHAR)`.
@@ -1080,7 +1089,7 @@ gaps:
   `_utf8mb4 x'41'`; before a bit literal since 1.13.43).
 - **MySQL 8.4's built-in functions** (since 1.13.43) are there, with
   its results, NULLs, warnings and errors, but for these, which are 1235: the
-  `GET_LOCK` family, `AES_ENCRYPT`/`AES_DECRYPT`, `LOAD_FILE`,
+  `GET_LOCK` family, `LOAD_FILE`,
   `EXTRACTVALUE`/`UPDATEXML`, `JSON_SCHEMA_VALID` and its report,
   `JSON_STORAGE_SIZE`/`JSON_STORAGE_FREE` (the size of MySQL's binary form),
   `WEIGHT_STRING`, `STATEMENT_DIGEST` and its text,
