@@ -12,8 +12,25 @@ All notable changes to ElyraSQL are documented here. The format is based on
   subtotal after its own group, and `LIMIT` counts in that order, as in MySQL.
   The subtotals came after all the groups. Add an `ORDER BY` if a client counts
   on the old order.
+- **A definition with a user variable is refused**, as in MySQL: a view (1351),
+  a `DEFAULT` or a generated column (3772), a `CHECK` (3816). The value the
+  variable had was stored. Those already created keep it; write the value itself
+  in new ones.
+
+### Added
+
+- **`:=` in an expression**: `SELECT @n := @n + 1 AS n, id FROM t ORDER BY v`,
+  running totals, ranks within a group, `UPDATE t SET n = (@n := @n + 1) ORDER BY
+  v`, also in prepared statements and stored programs. Where MySQL's answer
+  depends on its plan, it is 1235; see `docs/mysql-compatibility.md`.
+- `UPDATE t SET a := 1`.
 
 ### Fixed
+
+- **`SELECT id, RAND(5) r FROM t ORDER BY r` sorted by other values than it
+  showed**, and so did stored functions. `RAND(n)` draws in MySQL's order in
+  `WHERE`, `HAVING`, `GROUP BY`, `UPDATE` and `DELETE` too.
+- `SET @c := (@b := 5) + 1` left `@c` NULL.
 
 - **`SELECT 1 ORDER BY nope` was accepted.** The names in the `ORDER BY` and
   `GROUP BY` of a query without `FROM`, in the windows of a query, and in the

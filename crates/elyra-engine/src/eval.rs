@@ -38,7 +38,10 @@ pub async fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         };
         let value = match crate::sleep::select_item(expr).await {
             Some(slept) => slept?,
-            None => crate::sleep::answering(|| eval_expr(expr))?,
+            None => {
+                let row = || crate::uservar::eval_whole(expr, &no_columns, &[]);
+                crate::sleep::answering(row)?
+            }
         };
         let ty = match &value {
             // `'2024-01-31' + INTERVAL 1 DAY` is text, its date sent as such.

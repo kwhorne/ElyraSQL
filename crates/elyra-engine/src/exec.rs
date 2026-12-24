@@ -30,6 +30,7 @@ pub(crate) mod groups;
 pub(crate) mod maintain;
 mod onupdate;
 mod rename;
+mod serial;
 pub use rename::rename_tables;
 mod showtable;
 use showtable::{catalog_expression, column_key, index_parts, is_character_declaration};
@@ -10154,11 +10155,38 @@ pub(crate) fn substitute_uvars_pasted(sql: &str, vars: &UserVars) -> String {
     substitute_uvars_with(sql, vars, pasted_sql_literal)
 }
 
+/// `sql` with each user variable it reads as the call that reads it.
+pub(crate) fn name_uvars(sql: &str) -> String {
+    let none = UserVars::default();
+    let read = |name: &str, _: &str, _: bool| none.read(name);
+    substitute_uvars_as(sql, &read)
+}
+
 fn substitute_uvars_with(sql: &str, vars: &UserVars, literal: fn(&Value) -> String) -> String {
     let names_collations = ["collation", "charset", "coercibility"]
         .iter()
         .any(|name| crate::contains_ci(sql, name));
+    // Assigned to another, a DOUBLE is told from a DECIMAL.
+    let assigns = sql.contains(":=");
+    let literal = |v: &Value| match v {
+        Value::Float(f) if assigns && f.is_finite() => format!(" {f:e}"),
+        v => literal(v),
+    };
+    let read = |name: &str, before: &str, assigned: bool| match assigned {
+        true => vars.read(name),
+        false => vars.literal(name, literal, UserVars::asked(before, names_collations)),
+    };
+    substitute_uvars_as(sql, &read)
+}
+
+/// `sql` with `read(name, the text before it, whether the statement assigns
+/// it)` for each user variable it reads.
+fn substitute_uvars_as(sql: &str, read: &dyn Fn(&str, &str, bool) -> String) -> String {
     let cs: Vec<char> = sql.chars().collect();
+    let assigned = match sql.contains(":=") {
+        true => crate::uservar::assigned(&cs),
+        false => Default::default(),
+    };
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
     while i < cs.len() {
@@ -10175,14 +10203,18 @@ fn substitute_uvars_with(sql: &str, vars: &UserVars, literal: fn(&Value) -> Stri
                 continue;
             }
             let start = i + 1;
-            let mut j = start;
-            while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                j += 1;
-            }
+            let j = crate::uservar::name_end(&cs, start);
             if j > start {
                 let name = cs[start..j].iter().collect::<String>();
-                let asked = UserVars::asked(&out, names_collations);
-                out.push_str(&vars.literal(&name, literal, asked));
+                if !assigned.is_empty() && crate::uservar::assigns_at(&cs, j) {
+                    // The parser reads `@name := ...`.
+                    out.push('@');
+                    out.push_str(&name);
+                } else {
+                    let assigned = !assigned.is_empty() && assigned.contains(&name.to_lowercase());
+                    let text = read(&name, &out, assigned);
+                    out.push_str(&text);
+                }
                 i = j;
                 continue;
             }
@@ -11463,6 +11495,7 @@ pub async fn select(
     // have read rows by one they were not stored by, and is run again from
     // one snapshot. (Rows it streams come from a snapshot already taken.)
     let conditions = diag::current().map(|area| (area.snapshot(), area));
+    let variables = diag::assigned_vars();
     let storage = db.raw_db();
     let definitions = storage.definition_generation();
     let result = run().await;
@@ -11471,6 +11504,9 @@ pub async fn select(
     }
     if let Some((before, area)) = conditions {
         area.restore(before);
+    }
+    if let Some(variables) = variables {
+        diag::with_user_vars(|vars| *vars = variables)?;
     }
     let _once = diag::once_scope();
     db.begin_statement()?;
@@ -11619,6 +11655,12 @@ async fn select_inner(
         return Box::pin(select(db, vindex, &expanded)).await;
     }
 
+    let initial = match diag::assigns() {
+        true => serial::read_initial_values(db, vindex, query).await?,
+        false => None,
+    };
+    let query = initial.as_ref().unwrap_or(query);
+
     if let Some(bound) = Box::pin(bind_group_positions(db, query)).await? {
         return Box::pin(select(db, vindex, &bound)).await;
     }
@@ -11705,7 +11747,10 @@ async fn select_inner(
     // select-list columns. Neither shape reaches the paths below, which only
     // apply HAVING to grouped output.
     if let SetExpr::Select(s) = query.body.as_ref() {
-        if let Some(result) =
+        let serial = s.having.is_some() && serial::applies(query, s);
+        if serial {
+            // Read below, a row at a time.
+        } else if let Some(result) =
             Box::pin(ungrouped_having(db, vindex, query_before_binding, s)).await?
         {
             return Ok(result);
@@ -11850,6 +11895,30 @@ async fn select_inner(
         .await;
     }
 
+    if serial::applies(query, select) {
+        return serial::run(db, vindex, query, select, &order_exprs, offset, limit).await;
+    }
+    // One group, whose rows assign variables in turn.
+    if diag::assigns()
+        && !select.from.is_empty()
+        && (select.projection.iter().any(crate::uservar::uses)
+            || select.selection.iter().any(crate::uservar::uses))
+    {
+        let (schema, rows) = serial::grouped_rows(db, vindex, query, select).await?;
+        return finish_materialized_select(
+            select,
+            None,
+            schema,
+            rows,
+            &group_by,
+            &order_exprs,
+            offset,
+            limit,
+            &db.cancel_token(),
+            db.group_concat_max_len(),
+        );
+    }
+
     // Multi-table / JOIN queries, and any query over a derived table
     // (FROM (SELECT ...)), take the materialised path.
     let is_join = select.from.len() > 1
@@ -11986,6 +12055,8 @@ async fn select_inner(
             }
             None => true,
         };
+        // A row not returned assigns nothing.
+        let pass = pass && !(diag::assigns() && (limit == Some(0) || offset > 0));
         // An aggregate without FROM (`SELECT AVG(5)`, a subquery's
         // `(SELECT SUM(t.b))` with the outer row put in) is over one row, and
         // so is a group HAVING asks of.
@@ -12031,7 +12102,10 @@ async fn select_inner(
                 }
             };
             let e = resolve_subqueries(db, vindex, expr.clone()).await?;
-            let v = predicate::eval_row(&e, &empty, &empty_row)?;
+            let v = match pass {
+                false if diag::assigns() => Value::Null,
+                _ => crate::uservar::eval_whole(&e, &empty, &empty_row)?,
+            };
             let name = match item {
                 SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
                 SelectItem::UnnamedExpr(e) => ident_name(e)
@@ -23278,6 +23352,21 @@ fn projection_is_simple(projection: &[sqlparser::ast::SelectItem]) -> bool {
     })
 }
 
+/// A column of the result: one of the source's, or an expression over them.
+enum Proj<'a> {
+    Col(usize),
+    Expr(&'a Expr),
+}
+
+impl Proj<'_> {
+    fn value(&self, schema: &Schema, row: &[Value]) -> Result<Value> {
+        match self {
+            Proj::Col(i) => Ok(row[*i].clone()),
+            Proj::Expr(e) => predicate::eval_row(e, schema, row),
+        }
+    }
+}
+
 /// Project (possibly expression) columns over materialised rows. Supports
 /// `*`, bare columns, and scalar expressions like `VEC_DISTANCE(...)`.
 fn project_exprs(
@@ -23291,19 +23380,29 @@ fn project_exprs(
     default_table: Option<&str>,
     check: &mut elyra_core::cancel::CancelCheck,
 ) -> Result<(Schema, Vec<Vec<Value>>)> {
+    let (names, projs) = projected_columns(projection, schema, default_table)?;
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        check.tick()?;
+        out_rows.push(
+            projs
+                .iter()
+                .map(|p| p.value(schema, row))
+                .collect::<Result<_>>()?,
+        );
+    }
+    let schema = describe_projection(&names, &projs, schema, &mut out_rows, default_table);
+    Ok((schema, out_rows))
+}
+
+/// The names of the result's columns, and what each is.
+fn projected_columns<'a>(
+    projection: &'a [sqlparser::ast::SelectItem],
+    schema: &Schema,
+    default_table: Option<&str>,
+) -> Result<(Vec<String>, Vec<Proj<'a>>)> {
     use sqlparser::ast::SelectItem;
 
-    enum Proj<'a> {
-        Col(usize),
-        Expr(&'a Expr),
-    }
-    let direct_column = |expr: &Expr| match expr {
-        Expr::Identifier(identifier) => {
-            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
-        }
-        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
-        _ => None,
-    };
     let mut names: Vec<String> = Vec::new();
     let mut projs: Vec<Proj> = Vec::new();
 
@@ -23363,25 +23462,29 @@ fn project_exprs(
             }
         }
     }
+    Ok((names, projs))
+}
 
-    let mut out_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        check.tick()?;
-        let mut o = Vec::with_capacity(projs.len());
-        for p in &projs {
-            o.push(match p {
-                Proj::Col(i) => row[*i].clone(),
-                Proj::Expr(e) => predicate::eval_row(e, schema, row)?,
-            });
+/// The result's schema, by the source's columns and the values computed.
+fn describe_projection(
+    names: &[String],
+    projs: &[Proj],
+    schema: &Schema,
+    out_rows: &mut [Vec<Value>],
+    default_table: Option<&str>,
+) -> Schema {
+    let direct_column = |expr: &Expr| match expr {
+        Expr::Identifier(identifier) => {
+            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
         }
-        out_rows.push(o);
-    }
-
+        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
+        _ => None,
+    };
     // Infer output column types: from the source column when the projection is
     // a column reference (join-aware), else from the first non-NULL value.
     let mut cols = Vec::with_capacity(projs.len());
     let mut tables: Vec<String> = Vec::with_capacity(projs.len());
-    for (ci, (name, p)) in names.iter().zip(&projs).enumerate() {
+    for (ci, (name, p)) in names.iter().zip(projs).enumerate() {
         // Carry a direct source column's type, nullability, collation, and
         // result metadata through projection. Computed expressions default to
         // Text/Ci and have no source attributes.
@@ -23462,12 +23565,12 @@ fn project_exprs(
                 // `DISTINCT` and `ORDER BY k` of the column, and a query over
                 // it, compare it as the expression compares.
                 collationfn::describe(column, e, schema);
-                crate::hybrid::settle(column, e, &column_of, &mut out_rows, ci);
+                crate::hybrid::settle(column, e, &column_of, out_rows, ci);
             }
         }
     }
 
-    Ok((Schema::with_tables(cols, tables), out_rows))
+    Schema::with_tables(cols, tables)
 }
 
 /// The alias (or table name) of the single relation a select reads, if it reads
@@ -24460,9 +24563,11 @@ impl VisitorMut for InlineCteExpander {
         if alias.columns.is_empty() {
             alias.columns.clone_from(&body.columns);
         }
+        let mut query = body.query.as_ref().clone();
+        predicate::separate_random(&mut query);
         *table_factor = TableFactor::Derived {
             lateral: false,
-            subquery: Box::new(body.query.as_ref().clone()),
+            subquery: Box::new(query),
             alias: Some(alias),
         };
         ControlFlow::Continue(())
@@ -25185,7 +25290,7 @@ pub(crate) fn is_function_name(name: &str) -> bool {
 }
 
 fn validate_function(function: &sqlparser::ast::Function, context: FunctionContext) -> Result<()> {
-    if crate::rowcmp::is_internal(function) {
+    if crate::rowcmp::is_internal(function) || crate::uservar::call(function).is_some() {
         return Ok(());
     }
     if let Some(checked) = crate::storedfn::check_call(function) {
@@ -27217,6 +27322,7 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
     match stmts.into_iter().next() {
         Some(sqlparser::ast::Statement::Query(mut q)) => {
             crate::nestjoin::flatten(&mut q);
+            predicate::separate_random(&mut q);
             Ok(*q)
         }
         _ => Err(Error::Query("view definition is not a query".into())),

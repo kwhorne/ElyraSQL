@@ -574,8 +574,6 @@ pub struct State {
     functions: Mutex<Vec<(String, usize)>>,
     /// See [`Session::take_results_before_error`].
     partial_results: Mutex<Vec<PartialResult>>,
-    /// Session user variables (`@name`).
-    user_vars: Mutex<crate::uservar::UserVars>,
     /// Statements made by SQL-level `PREPARE`, by lowercased name.
     sql_prepared:
         Mutex<std::collections::HashMap<String, std::sync::Arc<crate::sqlprepare::SqlPrepared>>>,
@@ -791,7 +789,6 @@ impl Session {
             startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             partial_results: Mutex::default(),
-            user_vars: Mutex::default(),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
             locks,
             held_locks: Mutex::new(Vec::new()),
@@ -1985,17 +1982,17 @@ impl Session {
         value: elyra_core::Value,
         collation: Option<String>,
     ) {
-        self.user_vars.lock().unwrap().set(name, value, collation);
+        self.diagnostics.user_vars().set(name, value, collation);
     }
 
     /// Forget a session user variable.
     pub fn remove_user_var(&self, name: &str) {
-        self.user_vars.lock().unwrap().remove(name);
+        self.diagnostics.user_vars().remove(name);
     }
 
     /// Get a session user variable (NULL if unset).
     pub fn user_var(&self, name: &str) -> elyra_core::Value {
-        self.user_vars.lock().unwrap().value(name)
+        self.diagnostics.user_vars().value(name)
     }
 
     pub(crate) fn sql_prepared(
@@ -2020,7 +2017,7 @@ impl Session {
 
     /// Snapshot of all user variables (for substitution).
     pub(crate) fn user_vars_snapshot(&self) -> crate::uservar::UserVars {
-        self.user_vars.lock().unwrap().clone()
+        self.diagnostics.user_vars().clone()
     }
 
     /// Queue an AFTER trigger, for one row, to run after the current DML

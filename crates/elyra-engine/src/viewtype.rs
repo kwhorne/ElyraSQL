@@ -652,6 +652,28 @@ fn typed(expr: &Expr, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Option
         }
     }
     let ty = |e: &Expr| typed(e, column_of);
+    if let Expr::Function(f) = expr {
+        if let Some(value) = crate::uservar::typed_as(f) {
+            let value = ty(value)?;
+            let read = matches!(
+                crate::uservar::call(f),
+                Some(crate::uservar::Call::Read { .. })
+            );
+            return Some(match numeric(&value) {
+                Some(Num::Int { .. }) if read => match value.declaration.column_type {
+                    ty if ty.contains("unsigned") => bigint_unsigned(true),
+                    _ => bigint(true),
+                },
+                Some(Num::Decimal { .. }) if read => decimal(65, 30, true),
+                Some(_) => value,
+                None if read => named("longtext", true),
+                None if temporal_digits(&value).is_some() => {
+                    varchar(char_length(&value), value.nullable)
+                }
+                None => value,
+            });
+        }
+    }
     match expr {
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => column_of(expr),
         Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => ty(inner),

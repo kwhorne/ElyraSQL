@@ -22,6 +22,8 @@ mod aggregate_function_tests;
 mod aggspill;
 mod aiembed;
 #[cfg(test)]
+mod assignment_tests;
+#[cfg(test)]
 mod before_trigger_sql_tests;
 mod bits;
 mod builtin;
@@ -122,6 +124,8 @@ mod printedexpr;
 mod privilege_error_tests;
 mod proc;
 mod procrun;
+#[cfg(test)]
+mod random_order_tests;
 #[cfg(test)]
 mod recorded;
 mod regexfn;
@@ -2114,7 +2118,8 @@ impl Engine {
                 .filter(|rest| !rest.starts_with('@'))
             {
                 if let Some(eq) = rest.find('=') {
-                    let name = rest[..eq].trim().to_string();
+                    // `SET @a := 1` is the same assignment.
+                    let name = rest[..eq].trim().trim_end_matches(':').trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
                     let (v, collation) =
                         Box::pin(self.scalar_collated(expr, privilege, user, sess)).await?;
@@ -2968,7 +2973,7 @@ impl Engine {
         let mut frontend = self.parse_frontend(sql, sess)?;
         // A prepared statement run from its text, its values put in.
         if let Some(names) = sess.take_parameter_names() {
-            sqlprepare::name_parameter_items(&mut frontend.statements, &names);
+            sqlprepare::name_parameter_items(&mut frontend.statements, &names)?;
         }
         self.run_statements(frontend, privilege, user, sess, None)
             .await
@@ -3214,7 +3219,7 @@ impl Engine {
                     };
                     if parameters {
                         if let Some(names) = sess.take_parameter_names() {
-                            sqlprepare::name_parameter_items(statements, &names);
+                            sqlprepare::name_parameter_items(statements, &names)?;
                         }
                         selectref::bind_position_parameters(statements, &value_of);
                         // A parameter an interval moves is typed by its value,
@@ -3315,6 +3320,8 @@ impl Engine {
             let head = self.parse_frontend(&format!("{} SELECT 1", &sql[..at]), sess)?;
             return ctewrite::join(head, self.parse_frontend(&sql[at..], sess)?);
         }
+        let plain = uservar::plain_assignments(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
             Cow::Owned(exec::substitute_uvars_pasted(
@@ -3474,6 +3481,31 @@ impl Engine {
         // are values, never positions: `GROUP BY @v`.
         if pasted {
             selectref::unmark_pasted(&mut statements);
+        }
+        if exec::contains_uvar_reference(sql)
+            && statements
+                .iter()
+                .any(|s| matches!(s, Statement::CreateView { .. }))
+        {
+            return Err(Error::Raised(
+                1351,
+                "View's SELECT contains a variable or parameter".into(),
+            ));
+        }
+        if exec::contains_uvar_reference(sql) && statements.iter().any(uservar::defines_table) {
+            // Read as variables, not as their values.
+            let named = exec::name_uvars(sql);
+            match named != sql {
+                true => {
+                    let named = self.parse_frontend(&named, sess)?;
+                    uservar::check_definitions(&named.statements)?;
+                }
+                false => uservar::check_definitions(&statements)?,
+            }
+        }
+        if sql.contains(":=") && uservar::uses(&statements) {
+            uservar::check(&statements)?;
+            diag::set_assigns();
         }
 
         Ok(Frontend {
@@ -3808,6 +3840,7 @@ impl Engine {
             let counted = foundrows::Counted::of(&stmt);
             let mut attempt: u32 = 0;
             let mut retry_gates = Vec::new();
+            let variables = diag::assigned_vars();
             let mut pending = Some(stmt);
             let r = loop {
                 let stmt = if statement_transaction {
@@ -3833,6 +3866,9 @@ impl Engine {
                         if statement_transaction && attempt < STATEMENT_CONFLICT_RETRIES =>
                     {
                         attempt += 1;
+                        if let Some(variables) = &variables {
+                            diag::with_user_vars(|vars| vars.clone_from(variables))?;
+                        }
                         if retry_gates.is_empty() {
                             let stmt = pending.as_ref().expect("the statement is kept for a retry");
                             let cancel = sess.cancel_token();
@@ -7569,6 +7605,9 @@ fn rewrite_session_functions(
         }
         // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
         nestjoin::flatten(stmt);
+        if runs_now(stmt) {
+            sessfn::unwrap_random(stmt);
+        }
         // `||` is OR or CONCAT by the session's mode, known here.
         if !sess.pipes_as_concat() {
             rewrite_pipes(stmt, false);

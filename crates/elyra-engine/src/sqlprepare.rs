@@ -147,7 +147,9 @@ fn parameter_names(stmt: &mut sqlparser::ast::Statement) -> Option<ParameterName
                     _ => break,
                 }
             }
-            crate::temporal::bind_name(&expr.to_string(), &|_| Some("?".into()))
+            let written = crate::uservar::written(expr);
+            let name = written.as_ref().unwrap_or(expr).to_string();
+            crate::temporal::bind_name(&name, &|_| Some("?".into()))
         }));
     });
     names.iter().any(Option::is_some).then(|| names.into())
@@ -168,18 +170,22 @@ fn names_columns(stmt: &sqlparser::ast::Statement) -> bool {
 pub(crate) fn name_parameter_items(
     statements: &mut [sqlparser::ast::Statement],
     names: &ParameterNames,
-) {
+) -> elyra_core::Result<()> {
     use sqlparser::ast::{Expr, Ident, SelectItem, Value as SqlValue};
-    let [stmt] = statements else { return };
+    let [stmt] = statements else { return Ok(()) };
     if !names_columns(stmt) {
-        return;
+        return Ok(());
     }
     let mut names = names.iter();
+    let mut typed = Ok(());
     for_each_item(stmt, &mut |item| {
         let Some(Some(name)) = names.next() else {
             return;
         };
         if let SelectItem::UnnamedExpr(expr) = item {
+            if name.ends_with(":= ?") && typed.is_ok() {
+                typed = crate::uservar::check_parameter(expr);
+            }
             let expr = std::mem::replace(expr, Expr::Value(SqlValue::Null));
             *item = SelectItem::ExprWithAlias {
                 expr,
@@ -187,6 +193,7 @@ pub(crate) fn name_parameter_items(
             };
         }
     });
+    typed
 }
 
 /// Call `with` on each select item of each query of `stmt`, always in the
@@ -718,7 +725,7 @@ impl Engine {
         // outside it.
         let names = parameter_names(&mut stmt);
         if let Some(names) = &names {
-            name_parameter_items(std::slice::from_mut(&mut stmt), names);
+            let _ = name_parameter_items(std::slice::from_mut(&mut stmt), names);
         }
         let readable = Box::pin(self.check_prepared(
             &stmt,
