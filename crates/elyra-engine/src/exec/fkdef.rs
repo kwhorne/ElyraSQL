@@ -141,7 +141,7 @@ fn rows_stay(old: &ColumnDeclaration, new: &ColumnDeclaration) -> bool {
         }
         "enum" | "set" => match (old.members(), new.members()) {
             (Some(from), Some(to)) => {
-                to.names.starts_with(&from.names)
+                to.names.starts_with(from.names)
                     && Storage::of(old, Default::default()) == Storage::of(new, Default::default())
             }
             _ => old == new,

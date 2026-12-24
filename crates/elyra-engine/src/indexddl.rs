@@ -331,11 +331,8 @@ fn row_order(specs: &[String]) -> Option<String> {
 
 /// The columns of a [`ROW_ORDER`], and which are descending.
 pub(crate) fn read_row_order(list: &str) -> Vec<(&str, bool)> {
-    let parts: Vec<&str> = list.split(',').collect();
-    parts
-        .chunks_exact(2)
-        .map(|part| (part[0], part[1] == "desc"))
-        .collect()
+    let mut parts = list.split(',');
+    std::iter::from_fn(|| Some((parts.next()?, parts.next()? == "desc"))).collect()
 }
 
 fn dropped_key(spec: &str) -> Option<String> {
