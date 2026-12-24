@@ -1068,7 +1068,9 @@ gaps:
   the columns are computed from left to right. With an `ORDER BY`, the numbers
   follow the sorted rows, and `(SELECT @n := 0) i` in a `FROM` is read first.
   As in MySQL, a variable read in the statement has the type it had when the
-  statement started: one that was an integer reads 2.5 as 3.
+  statement started: one that was an integer reads 2.5 as 3, and is 1235
+  where a function would read the text it was assigned. Without an `ORDER BY`
+  MySQL may number the rows in the order of another index.
   1235 where MySQL's answer is by the plan it chooses, or ElyraSQL computes in
   another order: with `DISTINCT` or `GROUP BY`, beside a window function, in a
   subquery or an `IN` list, in an `ON`, in a `WHERE` with a subquery or of a

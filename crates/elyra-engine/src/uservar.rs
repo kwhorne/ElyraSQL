@@ -410,7 +410,15 @@ fn read(name: &str, start: &Expr, reader: Reader) -> Result<Value> {
         ))
     };
     Ok(match start {
-        Value::Float(_) => Value::Float(value.as_mysql_f64().unwrap_or(0.0)),
+        Value::Float(_) => {
+            let double = Value::Float(value.as_mysql_f64().unwrap_or(0.0));
+            // A string function reads the text as it was assigned.
+            let other = matches!(value, Value::Text(_) | Value::Bytes(_) | Value::Decimal(..));
+            if other && matches!(reader, Reader::Unknown) && text(&value) != text(&double) {
+                return Err(refused("a DOUBLE"));
+            }
+            double
+        }
         Value::Decimal(..) => match value {
             Value::Decimal(..) => value,
             Value::Int(i) => Value::Decimal(i128::from(i), 0),
@@ -439,7 +447,11 @@ fn read(name: &str, start: &Expr, reader: Reader) -> Result<Value> {
                 Value::Float(f) => *f as i128,
                 other => leading_integer(&text(other)),
             };
-            if double == integer as f64 {
+            let written = match &value {
+                Value::Text(_) | Value::Bytes(_) => text(&value) == integer.to_string(),
+                _ => true,
+            };
+            if double == integer as f64 && (written || !matches!(reader, Reader::Unknown)) {
                 return Ok(whole(integer));
             }
             match (reader, &value) {

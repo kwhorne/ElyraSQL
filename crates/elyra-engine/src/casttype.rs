@@ -8,7 +8,9 @@
 
 use std::ops::Range;
 
-use crate::sqllex::{code_bytes, skip_blank, syntax_error_text};
+use crate::sqllex::{
+    code_bytes, expand_version_comments, mysql_version_id, skip_blank, syntax_error_text,
+};
 
 const TYPES: [&str; 27] = [
     "binary",
@@ -165,6 +167,9 @@ pub fn check(sql: &str) -> Result<(), String> {
     if !casts(sql) {
         return Ok(());
     }
+    // The code of a version comment runs, and is read.
+    let expanded = expand_version_comments(sql, mysql_version_id());
+    let sql = expanded.as_deref().unwrap_or(sql);
     let stops = find(sql).into_iter().filter_map(|cast| match cast {
         Cast::Call(ty) => stops(sql, &ty),
         Cast::Colons(at) => Some(at),
@@ -366,6 +371,10 @@ mod tests {
             ("SELECT CAST(a AS YEAR(4))", "'(4))' at line 1"),
             ("SELECT CAST(a AS `int`)", "'`int`)' at line 1"),
             ("SELECT '5'::int", "'::int' at line 1"),
+            (
+                "/*!50001 CREATE VIEW v AS SELECT CAST(1 AS INT) */",
+                "'INT)' at line 1",
+            ),
         ] {
             let error = check(sql).unwrap_err();
             assert!(error.ends_with(&format!("near {near}")), "{sql}: {error}");
