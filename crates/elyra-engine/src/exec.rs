@@ -33473,10 +33473,12 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
             Value::Bytes(v.to_wire_string().unwrap_or_default().into_bytes())
         }
         (want, got) => {
+            let written = got.to_wire_string().unwrap_or_default();
+            let written: String = written.chars().take(64).collect();
             return Err(Error::Type(format!(
-                "value {got:?} is not compatible with column '{col}' of type {}",
+                "value '{written}' is not compatible with column '{col}' of type {}",
                 want.display_name()
-            )))
+            )));
         }
     })
 }
