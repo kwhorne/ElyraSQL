@@ -50,6 +50,8 @@ mod exec;
 #[cfg(test)]
 mod found_rows_tests;
 mod foundrows;
+#[cfg(test)]
+mod fromless_name_tests;
 mod ft;
 mod fullgroup;
 #[cfg(test)]
@@ -88,6 +90,8 @@ mod limit_operand_tests;
 pub mod lockmgr;
 #[cfg(test)]
 mod matview_privilege_tests;
+#[cfg(test)]
+mod measured;
 #[cfg(test)]
 mod multi_table_dml_tests;
 #[cfg(test)]
@@ -130,6 +134,8 @@ mod role_host_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(test)]
+mod rollup_order_tests;
 mod routine_check;
 #[cfg(test)]
 mod routine_lock_load_error_tests;
@@ -3705,7 +3711,13 @@ impl Engine {
                 if let Err(error) = Box::pin(fullgroup::check(sess, &stmt)).await {
                     // MySQL resolves every name before it looks at the
                     // groups: an unknown one is the error.
-                    if let Statement::Query(query) = &*stmt {
+                    let query = match &*stmt {
+                        Statement::Query(query) => Some(query),
+                        Statement::Insert(insert) => insert.source.as_ref(),
+                        Statement::CreateTable(create) => create.query.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(query) = query {
                         let names = Box::pin(exec::validate_query_columns(sess, query)).await;
                         if let Err(unknown) = names {
                             if matches!(unknown.mysql_code(), 1054 | 1305) {
@@ -9769,11 +9781,15 @@ fn query_has_from(q: &sqlparser::ast::Query) -> bool {
         sqlparser::ast::SetExpr::Select(s) => {
             // A FROM-less SELECT still needs the full engine when its projection
             // or WHERE contains a subquery (scalar / EXISTS / IN), or when it
-            // has row-filtering (WHERE, HAVING) or paging clauses, which the lightweight literal
-            // evaluator does not apply, or an aggregate.
+            // has row-filtering (WHERE, HAVING), grouping, ordering or paging
+            // clauses, which the lightweight literal evaluator does not
+            // apply, or an aggregate.
             !s.from.is_empty()
                 || s.selection.is_some()
                 || s.having.is_some()
+                // The names they read are checked, and sort or group nothing.
+                || q.order_by.is_some()
+                || !matches!(&s.group_by, sqlparser::ast::GroupByExpr::Expressions(by, _) if by.is_empty())
                 || q.limit.is_some()
                 || q.offset.is_some()
                 || select_has_subquery(s)

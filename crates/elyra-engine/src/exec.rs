@@ -5350,6 +5350,7 @@ async fn create_table_as(
     // The new columns are named as MySQL names the query's: a string literal
     // by its value.
     let mut q = q.clone();
+    validate_query_columns(db, &q).await?;
     crate::sessfn::keeping_column_names(&mut q, |_| {});
     // The query's rows are written, so strict mode makes a conversion's
     // warning an error, as in MySQL.
@@ -8251,6 +8252,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         Some(rows) => Box::pin(listed_rows(db, vindex, &ins, &def, &target, rows)).await?,
         None => {
             from_select = true;
+            validate_query_columns(db, source).await?;
             // Counted whether or not the query has rows.
             let (source_schema, rows) = run_subquery_capped(db, vindex, source, usize::MAX).await?;
             let width = source_schema.columns.len();
@@ -10919,7 +10921,8 @@ fn grouping_value(
     same: &dyn Fn(&Expr) -> String,
 ) -> Result<i64> {
     if args.is_empty() {
-        return Err(Error::Query(
+        return Err(Error::Raised(
+            1210,
             "Incorrect arguments to GROUPING function".into(),
         ));
     }
@@ -10930,6 +10933,12 @@ fn grouping_value(
     }
     let mut value: i64 = 0;
     for (i, arg) in args.iter().enumerate() {
+        if matches!(arg, Expr::Value(_)) {
+            return Err(Error::Raised(
+                1210,
+                "Incorrect arguments to GROUPING function".into(),
+            ));
+        }
         // The item an alias stood for (`selectref::resolve`) is in
         // parentheses.
         let mut arg = *arg;
@@ -10942,14 +10951,13 @@ fn grouping_value(
             let read = same(arg);
             groups_read.iter().position(|g| *g == read)
         }) else {
-            return Err(if matches!(arg, Expr::Value(_)) {
-                Error::Query("Incorrect arguments to GROUPING function".into())
-            } else {
-                Error::Query(format!(
+            return Err(Error::Raised(
+                3602,
+                format!(
                     "Argument #{} of GROUPING function is not in GROUP BY",
                     i + 1
-                ))
-            });
+                ),
+            ));
         };
         if pos >= k {
             value |= 1 << (args.len() - 1 - i);
@@ -10963,8 +10971,9 @@ fn grouping_value(
 /// grand total (0 columns) -- and concatenating. At level k the dropped group
 /// columns (positions >= k) are projected as NULL, matching MySQL's rollup
 /// super-aggregate rows. Re-aggregating from the base rows at each level keeps
-/// AVG/MIN/MAX correct (they can't be derived from finer groups). ORDER BY and
-/// OFFSET/LIMIT apply to the combined result.
+/// AVG/MIN/MAX correct (they can't be derived from finer groups). The result is
+/// sorted by the groups, each subtotal after its own; ORDER BY and OFFSET/LIMIT
+/// apply to that.
 #[allow(clippy::too_many_arguments)]
 async fn execute_rollup(
     db: &Session,
@@ -11024,6 +11033,15 @@ async fn execute_rollup(
             alias: Ident::new(name.clone()),
         });
         order_exprs[i].0 = Expr::Identifier(Ident::new(name));
+    }
+    // What each row is grouped by, to sort by, before the count below, which
+    // is the last.
+    let group_keys = hidden_items.len();
+    for (at, group) in group_by.iter().enumerate() {
+        hidden_items.push(SelectItem::ExprWithAlias {
+            expr: group.clone(),
+            alias: Ident::new(format!("__rollup_group_{at}")),
+        });
     }
     // The rows of each group. Without an aggregate the grand total, grouped by
     // nothing, was every row of the table: this makes it the one group it is.
@@ -11087,11 +11105,13 @@ async fn execute_rollup(
         })
         .to_string()
     };
-    // What each group is: for the alias of an item, the item.
+    // What each group is: for the alias of an item, the item, and for the
+    // position of a constant one, the constant.
     let groups_read: Vec<String> = group_by
         .iter()
         .zip(&alias_groups)
-        .map(|(group, alias)| {
+        .enumerate()
+        .map(|(at, (group, alias))| {
             let item = alias.as_ref().and_then(|name| {
                 base_select.projection.iter().find_map(|item| match item {
                     SelectItem::ExprWithAlias { expr, alias }
@@ -11102,7 +11122,15 @@ async fn execute_rollup(
                     _ => None,
                 })
             });
-            same(item.unwrap_or(group))
+            if let Some(item) = item {
+                if let SelectItem::ExprWithAlias { expr, .. } = &mut hidden_items[group_keys + at] {
+                    *expr = item.clone();
+                }
+            }
+            match crate::selectref::constant_of_position(group) {
+                Some(number) => same(&number),
+                None => same(item.unwrap_or(group)),
+            }
         })
         .collect();
 
@@ -11128,7 +11156,8 @@ async fn execute_rollup(
     }
 
     let mut out_schema: Option<Schema> = None;
-    let mut all_rows: Vec<Vec<Value>> = Vec::new();
+    // Each row with how many of the groups it has.
+    let mut all_rows: Vec<(usize, Vec<Value>)> = Vec::new();
 
     // Full detail (k = n) down to the grand total (k = 0).
     for k in (0..=n).rev() {
@@ -11239,14 +11268,35 @@ async fn execute_rollup(
                 if batch.is_empty() {
                     break;
                 }
-                all_rows.extend(batch.into_iter().filter(|row| {
-                    k > 0 || !matches!(row.last(), Some(Value::Int(0) | Value::UInt(0)))
+                all_rows.extend(batch.into_iter().filter_map(|row| {
+                    let any = k > 0 || !matches!(row.last(), Some(Value::Int(0) | Value::UInt(0)));
+                    any.then_some((k, row))
                 }));
             }
         }
     }
 
     let mut schema = out_schema.unwrap_or_else(|| Schema::new(Vec::new()));
+    // As MySQL has them: by the groups, each subtotal after its own. `ORDER BY`
+    // keeps that where it does not decide.
+    let first_key = schema.columns.len().saturating_sub(hidden) + group_keys;
+    let collations: Vec<elyra_core::Collation> = schema
+        .columns
+        .iter()
+        .skip(first_key)
+        .take(n)
+        .map(|column| column.collation)
+        .collect();
+    all_rows.sort_by(|(of_a, a), (of_b, b)| {
+        for (at, collation) in collations.iter().enumerate().take(*of_a.min(of_b)) {
+            let order = a[first_key + at].total_cmp_coll(&b[first_key + at], *collation);
+            if order.is_ne() {
+                return order;
+            }
+        }
+        of_b.cmp(of_a)
+    });
+    let mut all_rows: Vec<Vec<Value>> = all_rows.into_iter().map(|(_, row)| row).collect();
     order_output_rows(&mut all_rows, &schema, &order_exprs)?;
     truncate_hidden_columns(&mut schema, &mut all_rows, hidden);
     apply_offset_limit(&mut all_rows, offset, limit);
@@ -11760,6 +11810,10 @@ async fn select_inner(
     };
     // An uncorrelated subquery there is one value for every row: the paths
     // below evaluate only one that reads the row.
+    // One row needs no order.
+    if select.from.is_empty() {
+        order_exprs.clear();
+    }
     for (expr, _) in &mut order_exprs {
         if !expr_has_subquery(expr) {
             continue;
@@ -11933,8 +11987,11 @@ async fn select_inner(
             None => true,
         };
         // An aggregate without FROM (`SELECT AVG(5)`, a subquery's
-        // `(SELECT SUM(t.b))` with the outer row put in) is over one row.
-        if aggregate::projection_has_aggregate(&select.projection) {
+        // `(SELECT SUM(t.b))` with the outer row put in) is over one row, and
+        // so is a group HAVING asks of.
+        if (!group_by.is_empty() && select.having.is_some())
+            || aggregate::projection_has_aggregate(&select.projection)
+        {
             let mut projection = Vec::with_capacity(select.projection.len());
             for item in &select.projection {
                 projection.push(resolve_item(db, vindex, item).await?);
@@ -22982,6 +23039,7 @@ async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<S
         return Ok(None);
     };
     let projection = bound_select.projection.clone();
+    let rollup = matches!(&bound_select.group_by, GroupByExpr::Expressions(_, modifiers) if !modifiers.is_empty());
     if let GroupByExpr::Expressions(exprs, _) = &mut bound_select.group_by {
         for expr in exprs.iter_mut().filter(|expr| is_position(expr)) {
             let Some((text, n)) = position(expr) else {
@@ -23009,7 +23067,13 @@ async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<S
             *expr = match crate::selectref::position_literal(&item) {
                 // A constant item, which a number would make a position again.
                 Some((text, _)) => {
-                    Expr::Value(sqlparser::ast::Value::SingleQuotedString(text.to_string()))
+                    let text =
+                        Expr::Value(sqlparser::ast::Value::SingleQuotedString(text.to_string()));
+                    match rollup {
+                        // See `selectref::constant_of_position`.
+                        true => Expr::Nested(Box::new(text)),
+                        false => text,
+                    }
                 }
                 None => item,
             };
@@ -25519,6 +25583,25 @@ async fn static_select_schema(
             windows.extend(spec.order_by.iter().map(|o| (&o.expr, "window order by")));
         }
     }
+    // Those written in place too.
+    let mut stack: Vec<&Expr> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            sqlparser::ast::SelectItem::UnnamedExpr(e)
+            | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+            _ => None,
+        })
+        .collect();
+    while let Some(e) = stack.pop() {
+        if let Expr::Function(f) = e {
+            if let Some(sqlparser::ast::WindowType::WindowSpec(spec)) = &f.over {
+                windows.extend(spec.partition_by.iter().map(|e| (e, "window partition by")));
+                windows.extend(spec.order_by.iter().map(|o| (&o.expr, "window order by")));
+            }
+        }
+        push_children(e, &mut stack);
+    }
     for (expression, clause) in windows {
         Box::pin(validate_expression_columns(
             db,
@@ -25529,10 +25612,7 @@ async fn static_select_schema(
             AGGREGATE_FUNCTIONS,
         ))
         .await
-        .map_err(|error| match error {
-            Error::UnknownColumn(name) => Error::UnknownColumn(format!("'{name}' in '{clause}'")),
-            error => ambiguous_in(clause)(error),
-        })?;
+        .map_err(ambiguous_in(clause))?;
     }
 
     // The select list first, then WHERE, as MySQL reads them: a name two
@@ -25663,6 +25743,35 @@ fn ambiguous_in(clause: &'static str) -> impl Fn(Error) -> Error {
         }
         _ => error,
     }
+}
+
+/// Without a FROM no table has a name: `SELECT 1 ORDER BY x.y` is MySQL's
+/// 1109, not 1054.
+fn unknown_table_of(error: Error, without_from: bool) -> Error {
+    match &error {
+        Error::UnknownColumnIn(name, clause) if without_from => match name.rsplit_once('.') {
+            Some((table, _)) => Error::Raised(1109, format!("Unknown table '{table}' in {clause}")),
+            None => error,
+        },
+        _ => error,
+    }
+}
+
+/// The position of the first `ORDER BY` item with an aggregate where `query`
+/// has none elsewhere and no group: MySQL's 3029.
+fn order_by_new_aggregate(query: &SqlQuery, select: &Select) -> Option<usize> {
+    let order_by = query.order_by.as_ref()?;
+    let aggregates = aggregate::contains_aggregate;
+    let at = order_by.exprs.iter().position(|o| aggregates(&o.expr))?;
+    let grouped = !matches!(&select.group_by, sqlparser::ast::GroupByExpr::Expressions(by, _) if by.is_empty())
+        || aggregate::projection_has_aggregate(&select.projection)
+        // A subquery may have an aggregate of this query.
+        || projection_has_subquery(&select.projection)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|having| aggregates(having) || expr_has_subquery(having));
+    (!grouped).then_some(at + 1)
 }
 
 async fn static_set_schema(
@@ -25797,8 +25906,19 @@ async fn static_query_schema_scoped_inner(
         }
     }
 
+    let mut without_from = false;
     let (schema, order_schema) = match query.body.as_ref() {
-        SetExpr::Select(select) => static_select_schema(db, select, outer, &ctes).await?,
+        SetExpr::Select(select) => {
+            without_from = select.from.is_empty();
+            let schemas = static_select_schema(db, select, outer, &ctes)
+                .await
+                .map_err(|error| unknown_table_of(error, without_from))?;
+            // In a subquery it may be the outer query's.
+            if let (None, Some(at)) = (outer, order_by_new_aggregate(query, select)) {
+                return Err(Error::AggregateOrderNonAggregated(at));
+            }
+            schemas
+        }
         _ => {
             let schema = Box::pin(static_set_schema(db, &query.body, outer, &ctes)).await?;
             (schema.clone(), schema)
@@ -25815,7 +25935,8 @@ async fn static_query_schema_scoped_inner(
                 ORDER_FUNCTIONS,
             ))
             .await
-            .map_err(ambiguous_in("order clause"))?;
+            .map_err(ambiguous_in("order clause"))
+            .map_err(|error| unknown_table_of(error, without_from))?;
         }
     }
     if let Some(limit) = &query.limit {
@@ -26159,7 +26280,10 @@ pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Re
             .strip_prefix("unknown column: ")
             .and_then(|name| Some((name, clause_naming(query, name)?)))
         {
-            Some((name, clause)) => Error::UnknownColumnIn(name.to_string(), clause),
+            Some((name, clause)) => {
+                let without_from = matches!(query.body.as_ref(), SetExpr::Select(select) if select.from.is_empty());
+                unknown_table_of(Error::UnknownColumnIn(name.to_string(), clause), without_from)
+            }
             None => error,
         }
     })?;
@@ -27080,8 +27204,15 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
     let kept = crate::sqllex::keep_like_escapes(sql);
     let sql = kept.as_deref().unwrap_or(sql);
     let dialect = crate::dialect::MySqlDialect {};
-    let mut stmts =
-        crate::opprec::parse_sql(&dialect, sql).map_err(|e| Error::Parse(e.to_string()))?;
+    let mut stmts = match crate::opprec::parse_sql(&dialect, sql) {
+        Ok(stmts) => stmts,
+        // `WITH ROLLUP`, as in `Engine::parse_frontend`.
+        Err(e) if crate::contains_ci(sql, "rollup") => {
+            crate::opprec::parse_sql(&crate::dialect::GenericDialect {}, sql)
+                .map_err(|_| Error::Parse(e.to_string()))?
+        }
+        Err(e) => return Err(Error::Parse(e.to_string())),
+    };
     crate::rowcmp::lower(&mut stmts)?;
     match stmts.into_iter().next() {
         Some(sqlparser::ast::Statement::Query(mut q)) => {

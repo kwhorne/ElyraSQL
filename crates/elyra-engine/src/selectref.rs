@@ -1083,6 +1083,22 @@ pub(crate) fn position_literal(expr: &Expr) -> Option<(&str, u64)> {
     }
 }
 
+/// The constant that `WITH ROLLUP` groups by where a position names one: the
+/// text of it in parentheses, as the positions are bound.
+pub(crate) fn constant_of_position(group: &Expr) -> Option<Expr> {
+    match group {
+        Expr::Nested(inner) => match inner.as_ref() {
+            Expr::Value(SqlValue::SingleQuotedString(text))
+                if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                Some(Expr::Value(SqlValue::Number(text.clone(), false)))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// How many items the select list has, or `None` when it has a `*`.
 fn known_items(projection: &[SelectItem]) -> Option<usize> {
     projection
@@ -1119,6 +1135,7 @@ fn order_positions(exprs: &mut [OrderByExpr], count: Option<usize>) -> Result<()
 /// list, 1056 for an aggregate or a window function. The indices of the
 /// expressions put in, which are the items themselves, not names to look up.
 fn group_positions(select: &mut Select) -> Result<Vec<usize>> {
+    let rollup = rolls_up(select);
     let GroupByExpr::Expressions(expressions, _) = &mut select.group_by else {
         return Ok(Vec::new());
     };
@@ -1158,7 +1175,13 @@ fn group_positions(select: &mut Select) -> Result<Vec<usize>> {
         *expression = match position_literal(expr) {
             // A constant item: grouping by any constant is one group, and a
             // number here would be read as a position again.
-            Some((text, _)) => Expr::Value(SqlValue::SingleQuotedString(text.to_string())),
+            Some((text, _)) => {
+                let text = Expr::Value(SqlValue::SingleQuotedString(text.to_string()));
+                match rollup {
+                    true => Expr::Nested(Box::new(text)),
+                    false => text,
+                }
+            }
             // The item, which its expression written once more is not to
             // MySQL: left a position (`exec::bind_group_positions`).
             None if crate::fullgroup::only_itself(expr) => position(index.unwrap_or_default()),

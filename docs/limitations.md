@@ -92,11 +92,12 @@ judge fit before deploying.
   re-aggregating base rows per level so `AVG`/`MIN`/`MAX` stay correct. `GROUPING(col, ...)` tells a subtotal row from a group whose
   key is genuinely NULL, with MySQL's bit layout (leftmost argument most
   significant), and may appear in the projection, `HAVING` and `ORDER BY`.
-  `ORDER BY`/`LIMIT` apply to the combined result (NULLs sort first). Without
-  `ORDER BY` the subtotals come after all the groups, where MySQL puts each
-  after its own. A constant grouped by its position (`SELECT 1 AS a ... GROUP
-  BY 1 WITH ROLLUP`) keeps its value on the grand total, where MySQL has
-  NULL; by its alias it is NULL.
+  The rows are sorted by the groups, NULL first, and each subtotal follows its
+  own group (since the next release; before, the subtotals came after all the
+  groups). `ORDER BY`/`LIMIT` apply to that. A constant that is grouped by its
+  position or its alias is NULL on the grand total. An `ENUM` column is sorted
+  by its text there, as everywhere else, where MySQL sorts by the member's
+  number.
 - All the bitwise operators are supported: `&`, `|`, `^`, `<<`, `>>`, and unary
   `~`. They compute on 64-bit **unsigned** integers and return `BIGINT UNSIGNED`
   (`Value::UInt`), matching MySQL exactly — e.g. `~5` is `18446744073709551610`

@@ -6,6 +6,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- **`GROUP BY ... WITH ROLLUP` sorts its rows by the groups** and puts each
+  subtotal after its own group, and `LIMIT` counts in that order, as in MySQL.
+  The subtotals came after all the groups. Add an `ORDER BY` if a client counts
+  on the old order.
+
+### Fixed
+
+- **`SELECT 1 ORDER BY nope` was accepted.** The names in the `ORDER BY` and
+  `GROUP BY` of a query without `FROM`, in the windows of a query, and in the
+  query of `INSERT ... SELECT` and `CREATE TABLE ... AS`, also over no rows, are
+  checked: 1054, 1109 and 3029 as in MySQL.
+- A constant grouped by its position is NULL on the grand total of `WITH
+  ROLLUP`.
+- A view with `WITH ROLLUP` could be created and not read (1064).
+- `GROUPING()` of what is not a group is 3602, and of a constant 1210.
+
 ## [1.13.45] - 2026-12-24
 
 `SHOW GRANTS` answers for accounts configured at startup, and lists the
