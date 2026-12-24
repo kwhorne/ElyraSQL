@@ -1048,7 +1048,10 @@ fn interval_number(func: AggFunc, distinct: bool, e: &Expr, schema: &Schema) -> 
         column.ty == ColumnType::Text
             && column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
     });
-    if distinct || !(numeric || bits) || !item {
+    // The distinct numbers of an ENUM or SET, which are otherwise read where
+    // they are added up.
+    let member = distinct && matches!(KeyForm::of(e, schema), KeyForm::Number(_));
+    if !(numeric || bits) || !(member || (item && !distinct)) {
         return None;
     }
     // `x + 0` reads the text as the interval's date (see

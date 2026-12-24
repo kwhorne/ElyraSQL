@@ -4,7 +4,7 @@
 //! function whose result is text to MySQL (`COALESCE(d)`) that text.
 
 use elyra_core::datetime::round_fraction;
-use elyra_core::{ColumnDef, ColumnType, Schema, Value};
+use elyra_core::{Collation, ColumnDef, ColumnType, Error, Members, Schema, Value};
 use sqlparser::ast::{
     Expr, GroupByExpr, Query, Select, SelectItem, SetExpr, TableFactor, TableWithJoins,
 };
@@ -41,6 +41,8 @@ pub(crate) enum Target {
     Year,
     /// A TEXT or BLOB of any size, not a VARCHAR.
     LongText,
+    /// An ENUM or SET.
+    Member(Members, Collation),
     Other,
 }
 
@@ -49,12 +51,123 @@ impl Target {
         let about = &column.result_metadata;
         match column.ty {
             _ if about.bit.is_some() => Target::Bit,
+            _ if about.members.is_some() => match about.members {
+                Some(members) => Target::Member(members, column.collation),
+                None => Target::Other,
+            },
             _ if about.year => Target::Year,
             ColumnType::Int | ColumnType::UInt | ColumnType::Bool => Target::Integer,
             ColumnType::Float | ColumnType::Decimal(..) => Target::Number,
             ColumnType::Text | ColumnType::Bytes if about.long_text => Target::LongText,
             _ => Target::Other,
         }
+    }
+}
+
+/// `value` as one of an ENUM's or SET's `members`, spelt as declared: a number
+/// is the member's place, or a SET's bits, and so are digits that name no
+/// member. One there is no member for becomes text that is none, for the
+/// column's check to refuse or cut.
+fn member(value: Value, members: Members, collation: Collation) -> Value {
+    let number = match &value {
+        Value::Int(n) => i128::from(*n),
+        Value::UInt(n) => i128::from(*n),
+        Value::Bool(on) => i128::from(*on),
+        Value::Float(_) | Value::Decimal(..) => match value.as_f64() {
+            Some(n) => n.trunc() as i128,
+            None => return value,
+        },
+        Value::Text(text) => {
+            if let Some(number) = members.find(text, collation) {
+                return Value::Text(members.text(number).unwrap_or_default());
+            }
+            let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+            match text.parse() {
+                Ok(n) if digits && n > 0 => n,
+                _ => return value,
+            }
+        }
+        _ => return value,
+    };
+    let none = || format!("{NO_MEMBER}{number}");
+    let Ok(number) = u64::try_from(number) else {
+        return Value::Text(none());
+    };
+    Value::Text(members.text(number).unwrap_or_else(|| {
+        let known = 1u64.checked_shl(members.names.len() as u32);
+        let held = known.map_or(number, |known| number & (known - 1));
+        match members.set {
+            true => format!("{},{}", members.text(held).unwrap_or_default(), none()),
+            false => none(),
+        }
+    }))
+}
+
+/// Refuse an ENUM or SET that declares a member twice (1291) or, in a SET, one
+/// with a comma (1367), which its text could not name.
+pub(crate) fn check_members(column: &ColumnDef) -> Result<(), Error> {
+    let Some(members) = column.result_metadata.members else {
+        return Ok(());
+    };
+    for (at, name) in members.names.iter().enumerate() {
+        if members.set && name.contains(',') {
+            return Err(Error::Raised(
+                1367,
+                format!("Illegal set '{name}' value found during parsing"),
+            ));
+        }
+        let earlier = Members {
+            set: false,
+            names: &members.names[..at],
+        };
+        let first = match name.is_empty() {
+            true => earlier.names.iter().position(|earlier| earlier.is_empty()),
+            false => earlier.find(name, column.collation).map(|n| n as usize - 1),
+        };
+        if let Some(first) = first {
+            // MySQL names the first of the two.
+            let first = members.names[first];
+            return Err(Error::Raised(
+                1291,
+                format!(
+                    "Column '{}' has duplicated value '{}' in {}",
+                    column.name,
+                    first,
+                    if members.set { "SET" } else { "ENUM" }
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Marks a number that is no member, so that one named by its digits is not
+/// taken for it.
+const NO_MEMBER: char = '\u{fffd}';
+
+/// What an ENUM or SET of `members` stores outside strict mode for `text`,
+/// which it does not have: nothing, or the members among it.
+pub(crate) fn cut_to_members(text: &str, members: Members, collation: Collation) -> String {
+    if !members.set {
+        return String::new();
+    }
+    let parts = text
+        .split(',')
+        .filter_map(|part| members.find(part, collation));
+    let held = parts.fold(0, |held, bits| held | bits);
+    members.text(held).unwrap_or_default()
+}
+
+/// The DEFAULT `value`, a literal, of an ENUM or SET column as MySQL keeps it.
+/// It names a member even as a number, and is then the member of that number.
+/// `Err` when it names none.
+pub(crate) fn member_default(value: Value, column: &ColumnDef) -> Result<Value, ()> {
+    let Some(members) = column.result_metadata.members else {
+        return Ok(value);
+    };
+    match value.to_wire_string() {
+        Some(text) if members.find(&text, column.collation).is_none() => Err(()),
+        _ => Ok(member(value, members, column.collation)),
     }
 }
 
@@ -68,6 +181,7 @@ pub(crate) fn adapt(value: Value, target: Target, source: impl FnOnce() -> Sourc
             Target::Integer | Target::Bit | Target::Number | Target::Year,
         )
         | (Value::UInt(_), Target::LongText) => convert(value, target, source()),
+        (_, Target::Member(members, collation)) => member(value, members, collation),
         _ => value,
     }
 }
@@ -103,6 +217,9 @@ pub(crate) fn to_column(
 ) -> Value {
     match value {
         Value::Date(_) | Value::DateTime(_) | Value::Time(_) | Value::UInt(_) => {
+            adapt(value, Target::of(column), source)
+        }
+        value if column.result_metadata.members.is_some() => {
             adapt(value, Target::of(column), source)
         }
         value => value,

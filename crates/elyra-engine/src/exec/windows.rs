@@ -869,6 +869,13 @@ impl<'a> Partitioned<'a> {
                 .map(|&row| std::mem::replace(&mut values[row], Value::Null))
                 .collect()
         };
+        let values = match (crate::hexlit::number_arguments(name), args.first()) {
+            (Some(_), Some(e)) if crate::predicate::is_member_column(e, self.schema) => values
+                .into_iter()
+                .map(|v| crate::predicate::number_of(v, e, self.schema))
+                .collect(),
+            _ => values,
+        };
         let mut put = |at: usize, value: Value| out[self.perm[at]] = value;
         match name {
             "count" => {

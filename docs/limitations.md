@@ -682,14 +682,17 @@ judge fit before deploying.
   default; PyMySQL and sqlx bind client-side and are unaffected.
 - **`LOAD DATA INFILE`** reads a **server-side** file and bulk-inserts it
   (requires ADMIN, like MySQL's `FILE` privilege): `LOAD DATA INFILE '<path>'
-  INTO TABLE t [FIELDS TERMINATED BY '...'] [ENCLOSED BY '...'] [LINES
-  TERMINATED BY '...'] [IGNORE n LINES] [(cols)]`, with `\N` for NULL. Rows are
+  [REPLACE | IGNORE] INTO TABLE t [PARTITION (...)] [FIELDS [TERMINATED BY
+  '...'] [[OPTIONALLY] ENCLOSED BY '...'] [ESCAPED BY '...']] [LINES [STARTING
+  BY '...'] [TERMINATED BY '...']] [IGNORE n LINES] [(cols)]`, with `\N` for NULL. Rows are
   grouped into bounded 50,000-row insert units to amortize parsing and durable
   commits without allowing an individual statement to grow indefinitely. Client-
   side `LOAD DATA LOCAL INFILE` (streaming the file over the wire) is not
   supported. A `SET` clause and `@variables` in the column list are 1235 (since
-  the next release; the `SET` was ignored). `CHARACTER SET`, `LINES STARTING BY`
-  and `ESCAPED BY` are ignored.
+  the next release; the `SET` was ignored). Since the next release the file is
+  read as MySQL reads it, escapes and quotes included. It is read as UTF-8:
+  another `CHARACTER SET` is 1235, and so are fields of fixed width (`FIELDS
+  TERMINATED BY ''`).
 - Authentication offers `mysql_native_password` (default) and
   `caching_sha2_password` (MySQL 8's default; opt-in via `ELYRASQL_AUTH_PLUGIN`).
   Connection salts come from the OS CSPRNG. `caching_sha2_password` runs full

@@ -356,6 +356,8 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
                     sqlparser::ast::EnumMember::Name(s) => s,
                     sqlparser::ast::EnumMember::NamedValue(s, _) => s,
                 })
+                // MySQL drops the spaces at a member's end.
+                .map(|name| name.trim_end_matches(' '))
                 .map(|v| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")))
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -364,7 +366,7 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
         DataType::Set(members) if !members.is_empty() => {
             let group = members
                 .iter()
-                .map(|m| regex_escape(m))
+                .map(|m| regex_escape(m.trim_end_matches(' ')))
                 .collect::<Vec<_>>()
                 .join("|");
             let pattern = format!("^({group})(,({group}))*$")
@@ -406,14 +408,23 @@ fn check_int_default(column: &str, data_type: &DataType, options: &[ColumnOption
 
 /// Refuse a literal DEFAULT out of a DECIMAL, FLOAT or DOUBLE column's range
 /// with 1067, as MySQL does in any mode, and in strict mode one that is no
-/// number. One with too many decimals is rounded, with a note.
-fn check_number_default(column: &ColumnDef, expr: &Expr, strict: bool) -> Result<()> {
+/// number. One with too many decimals is rounded, with a note. One of an ENUM
+/// or SET has to name a member, and becomes the member as declared.
+fn check_literal_default(column: &ColumnDef, expr: &mut Expr, strict: bool) -> Result<()> {
     fn literal(expr: &Expr) -> bool {
         match expr {
             Expr::UnaryOp { expr, .. } => literal(expr),
             Expr::Value(_) => true,
             _ => false,
         }
+    }
+    if column.result_metadata.members.is_some() && literal(expr) {
+        let value = assign::member_default(eval_expr(expr)?, column)
+            .map_err(|()| Error::InvalidDefault(column.name.clone()))?;
+        if let Value::Text(text) = value {
+            *expr = Expr::Value(sqlparser::ast::Value::SingleQuotedString(text));
+        }
+        return Ok(());
     }
     if !is_fitted_number(column) || !literal(expr) {
         return Ok(());
@@ -431,17 +442,23 @@ fn check_number_default(column: &ColumnDef, expr: &Expr, strict: bool) -> Result
     assigned_value(strict, value, column, 1).map(|_| ())
 }
 
-/// [`check_number_default`] for the options a column is declared with.
-fn check_number_defaults(
+/// [`check_literal_default`] for the options a column is declared with, and
+/// the members of an ENUM or SET. `collation` is the column's unless an option
+/// names one.
+fn check_literal_defaults(
     column: &str,
     data_type: &DataType,
-    options: &[ColumnOption],
+    options: &mut [ColumnOption],
+    collation: elyra_core::Collation,
     strict: bool,
 ) -> Result<()> {
-    let column = declared_column(column, data_type)?;
+    let mut column = declared_column(column, data_type)?;
+    let named = options.iter().rev().find_map(option_collation);
+    column.collation = named.unwrap_or(collation);
+    assign::check_members(&column)?;
     for option in options {
         if let ColumnOption::Default(expr) = option {
-            check_number_default(&column, expr, strict)?;
+            check_literal_default(&column, expr, strict)?;
         }
     }
     Ok(())
@@ -665,7 +682,7 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
                 .iter()
                 .map(|member| match member {
                     sqlparser::ast::EnumMember::Name(name)
-                    | sqlparser::ast::EnumMember::NamedValue(name, _) => name.as_str(),
+                    | sqlparser::ast::EnumMember::NamedValue(name, _) => name.trim_end_matches(' '),
                 })
                 .collect();
             let longest = members.iter().map(|m| m.chars().count()).max();
@@ -678,7 +695,7 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
             )
         }
         DataType::Set(members) => {
-            let members: Vec<&str> = members.iter().map(String::as_str).collect();
+            let members: Vec<&str> = members.iter().map(|m| m.trim_end_matches(' ')).collect();
             let length = members.iter().map(|m| m.chars().count()).sum::<usize>()
                 + members.len().saturating_sub(1);
             declaration(
@@ -1292,13 +1309,16 @@ async fn create_table_named(
         crate::convert::check_number_column(&col.name.value, &col.data_type)?;
         let ty = map_type(&col.data_type)?;
         let declared_type = declaration_from_data_type(&col.data_type)?;
-        let column_options: Vec<ColumnOption> =
+        let mut column_options: Vec<ColumnOption> =
             col.options.iter().map(|o| o.option.clone()).collect();
         check_int_default(&col.name.value, &col.data_type, &column_options)?;
-        check_number_defaults(
+        check_literal_defaults(
             &col.name.value,
             &col.data_type,
-            &column_options,
+            &mut column_options,
+            col.collation
+                .as_ref()
+                .map_or(table_collation, map_collation),
             db.strict_sql_mode(),
         )?;
         check_temporal_default(
@@ -1327,8 +1347,8 @@ async fn create_table_named(
             &ty,
             table_collation,
         );
-        for opt in &col.options {
-            match &opt.option {
+        for (opt, option) in col.options.iter().zip(&column_options) {
+            match option {
                 ColumnOption::NotNull => nullable = false,
                 ColumnOption::Unique { is_primary, .. } => {
                     if *is_primary {
@@ -5431,10 +5451,26 @@ async fn create_table_as(
     let mut required = Vec::new();
     for column in &ct.columns {
         let name = &column.name.value;
-        let options: Vec<ColumnOption> = column.options.iter().map(|o| o.option.clone()).collect();
+        let mut options: Vec<ColumnOption> =
+            column.options.iter().map(|o| o.option.clone()).collect();
         crate::convert::check_number_column(name, &column.data_type)?;
         check_int_default(name, &column.data_type, &options)?;
-        check_number_defaults(name, &column.data_type, &options, db.strict_sql_mode())?;
+        check_literal_defaults(
+            name,
+            &column.data_type,
+            &mut options,
+            column
+                .collation
+                .as_ref()
+                .map(map_collation)
+                .or_else(|| {
+                    ct.collation
+                        .as_deref()
+                        .map(elyra_core::Collation::from_name)
+                })
+                .unwrap_or_default(),
+            db.strict_sql_mode(),
+        )?;
         check_temporal_default(name, &column.data_type, &options, db.strict_sql_mode())?;
         let (nullable, meta) = options_to_meta(&options);
         required.push(!nullable);
@@ -6630,7 +6666,15 @@ async fn alter_change_column(
             "cannot change the collation of a primary key column".into(),
         ));
     }
-    let (mut nullable, meta) = options_to_meta(options);
+    let mut checked = options.to_vec();
+    check_literal_defaults(
+        column_name,
+        data_type,
+        &mut checked,
+        new_collation,
+        db.strict_sql_mode(),
+    )?;
+    let (mut nullable, meta) = options_to_meta(&checked);
     if def.pk_cols.contains(&i) {
         refuse_nullable_key(options)?;
         nullable = false;
@@ -6638,7 +6682,6 @@ async fn alter_change_column(
     let extra = column_extras(column_name, data_type, options)?;
     let column_name = def.schema.columns[i].name.clone();
     check_int_default(&column_name, data_type, options)?;
-    check_number_defaults(&column_name, data_type, options, db.strict_sql_mode())?;
     check_temporal_default(&column_name, data_type, options, db.strict_sql_mode())?;
     validate_column_change(
         db,
@@ -6808,8 +6851,9 @@ async fn alter_column_op(
                 let unsigned = matches!(def.schema.columns[i].ty, ColumnType::UInt);
                 check_int_default_expr(&def.schema.columns[i].name, bits, unsigned, value)?;
             }
-            check_number_default(&def.schema.columns[i], value, db.strict_sql_mode())?;
-            def.col_meta[i].default = Some(stored_expr(value))
+            let mut value = value.clone();
+            check_literal_default(&def.schema.columns[i], &mut value, db.strict_sql_mode())?;
+            def.col_meta[i].default = Some(stored_expr(&value))
         }
         AlterColumnOperation::DropDefault => def.col_meta[i].default = None,
         AlterColumnOperation::SetNotNull => {
@@ -6903,6 +6947,8 @@ async fn validate_column_change(
     let member = member_check(change.name, change.data_type)
         .map(|check| parse_scalar_expr(&check))
         .transpose()?;
+    let mut changed = ColumnDef::new(change.name, change.ty.clone(), true);
+    change.declaration.describe(&mut changed, true);
     let member_schema = Schema::new(vec![ColumnDef::new(change.name, change.ty.clone(), true)]);
     // MySQL truncates a string kept in the same type (`VARCHAR(10)` to
     // `VARCHAR(3)`) with 1265, and refuses one converted from another type
@@ -6934,6 +6980,10 @@ async fn validate_column_change(
         if is_number(change.ty) {
             continue;
         }
+        let value = match &changed.result_metadata.members {
+            Some(_) => assign::to_column(value, &changed, || Source::COMPUTED),
+            None => value,
+        };
         let coerced = match coerce(value.clone(), change.ty, change.name) {
             Ok(coerced) => coerced,
             Err(Error::Type(_) | Error::IncorrectValue(_)) if temporal.is_some() => {
@@ -6991,6 +7041,8 @@ fn needs_refit(column: &ColumnDef, declared: &catalog::ColumnDeclaration) -> boo
             declared.describe(&mut changed, true);
             crate::vartype::integer_bits(&changed) < crate::vartype::integer_bits(column)
                 || changed.result_metadata.year != column.result_metadata.year
+                || (changed.result_metadata.members.is_some()
+                    && changed.result_metadata.members != column.result_metadata.members)
         }
 }
 
@@ -7065,6 +7117,23 @@ async fn recoerce_column(
                 }
             }
         };
+        if let (Some(members), Value::Text(text)) = (col.result_metadata.members, &coerced) {
+            if members.find(text, col.collation).is_none() {
+                // MySQL has no warning for a 0 that becomes an ENUM.
+                let zero =
+                    !matches!(old_row[i], Value::Text(_)) && old_row[i].as_f64() == Some(0.0);
+                if !zero {
+                    diag::warning(1265, || {
+                        format!(
+                            "Data truncated for column '{}' at row {}",
+                            col.name,
+                            row_index + 1
+                        )
+                    });
+                }
+                coerced = Value::Text(assign::cut_to_members(text, members, col.collation));
+            }
+        }
         if let Some(limit) = limit {
             fit_declared_string_noting(limit, &mut coerced, cut, &col.name, row_index + 1);
         }
@@ -7240,20 +7309,24 @@ async fn alter_add_column(
     crate::convert::check_number_column(&col.name.value, &col.data_type)?;
     let ty = map_type(&col.data_type)?;
     let declared_type = altered_declaration(db, &def.name, &col.data_type).await?;
-    let options = col
+    let mut options = col
         .options
         .iter()
         .map(|option| option.option.clone())
         .collect::<Vec<_>>();
-    let (nullable, meta) = options_to_meta(&options);
-    let extra = column_extras(&col.name.value, &col.data_type, &options)?;
     check_int_default(&col.name.value, &col.data_type, &options)?;
-    check_number_defaults(
+    check_literal_defaults(
         &col.name.value,
         &col.data_type,
-        &options,
+        &mut options,
+        match &col.collation {
+            Some(named) => map_collation(named),
+            None => catalog::load_table_collation(db, &def.name).await?,
+        },
         db.strict_sql_mode(),
     )?;
+    let (nullable, meta) = options_to_meta(&options);
+    let extra = column_extras(&col.name.value, &col.data_type, &options)?;
     check_temporal_default(
         &col.name.value,
         &col.data_type,
@@ -8419,6 +8492,7 @@ async fn adapt_selected(
     let matters = |(target, selected): (&assign::Target, &ColumnDef)| match target {
         assign::Target::LongText => selected.result_metadata.bit.is_some(),
         assign::Target::Other => false,
+        assign::Target::Member(..) => true,
         _ => !matches!(
             selected.ty,
             ColumnType::Int | ColumnType::UInt | ColumnType::Decimal(..) | ColumnType::Float
@@ -10888,7 +10962,14 @@ fn check_row(
         }
         match &c.rule {
             CheckRule::Member(i) if lenient => {
-                row[*i] = Value::Text(String::new());
+                let column = &def.schema.columns[*i];
+                let left = match (&row[*i], column.result_metadata.members) {
+                    (Value::Text(text), Some(members)) => {
+                        assign::cut_to_members(text, members, column.collation)
+                    }
+                    _ => String::new(),
+                };
+                row[*i] = Value::Text(left);
                 diag::warning(1265, || {
                     format!(
                         "Data truncated for column '{}' at row {row_number}",
@@ -17206,302 +17287,6 @@ pub async fn matview_is_stale(db: &Session, name: &str) -> Result<bool> {
         }
     }
     Ok(false)
-}
-
-/// A parsed `LOAD DATA INFILE` statement.
-#[derive(Clone)]
-pub struct LoadSpec {
-    pub path: String,
-    pub table: String,
-    pub cols: Vec<String>,
-    pub field_term: String,
-    pub enclosed: Option<char>,
-    pub line_term: String,
-    pub ignore: usize,
-    /// `LOAD DATA LOCAL`: as in MySQL, errors in the data are warnings, as
-    /// with `IGNORE`.
-    pub local: bool,
-    /// `REPLACE` or `IGNORE` before `INTO TABLE`: what a duplicate key does.
-    pub duplicates: LoadDuplicates,
-}
-
-/// What `LOAD DATA` does with a row whose key is taken.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LoadDuplicates {
-    Error,
-    Ignore,
-    Replace,
-}
-
-impl LoadSpec {
-    /// Whether errors in the data are warnings: `IGNORE`, or `LOCAL`, which
-    /// MySQL treats as `IGNORE`.
-    pub fn lenient(&self) -> bool {
-        self.local || self.duplicates == LoadDuplicates::Ignore
-    }
-}
-
-/// Parse `LOAD DATA [LOCAL] INFILE '<path>' INTO TABLE <t> [FIELDS TERMINATED BY
-/// 'x' [[OPTIONALLY] ENCLOSED BY 'y']] [LINES TERMINATED BY 'z'] [IGNORE n LINES]
-/// [(col, ...)]`.
-pub fn parse_load_data(sql: &str) -> Result<LoadSpec> {
-    let lower = sql.to_ascii_lowercase();
-    // Extract the single-quoted string starting at byte position `from`.
-    let quoted = |from: usize| -> Option<String> {
-        let rest = &sql[from..];
-        let start = rest.find('\'')?;
-        let after = &rest[start + 1..];
-        // Support simple backslash escapes for terminators like '\t'.
-        let mut out = String::new();
-        let mut chars = after.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\'' => return Some(out),
-                '\\' => match chars.next() {
-                    Some('t') => out.push('\t'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('0') => out.push('\0'),
-                    Some(o) => out.push(o),
-                    None => break,
-                },
-                _ => out.push(c),
-            }
-        }
-        Some(out)
-    };
-    let infile = lower
-        .find("infile")
-        .ok_or_else(|| Error::Parse("LOAD DATA requires INFILE '<path>'".into()))?;
-    let path = quoted(infile).ok_or_else(|| Error::Parse("LOAD DATA: missing file path".into()))?;
-    let into = lower
-        .find("into table")
-        .ok_or_else(|| Error::Parse("LOAD DATA requires INTO TABLE <table>".into()))?;
-    let after_into = sql[into + "into table".len()..].trim_start();
-    let table = after_into
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    if table.is_empty() {
-        return Err(Error::Parse("LOAD DATA: empty table name".into()));
-    }
-    // It was ignored, and its columns got their defaults.
-    let tokens = crate::mysql_ddl_tokens(sql).unwrap_or_default();
-    let word = |at: usize, word: &str| crate::mysql_keyword(&tokens, at, word);
-    if (1..tokens.len()).any(|at| word(at, "set") && !word(at - 1, "character")) {
-        return Err(Error::Unsupported("LOAD DATA ... SET".into()));
-    }
-    let field_term = lower
-        .find("fields terminated by")
-        .or_else(|| lower.find("columns terminated by"))
-        .and_then(|p| quoted(p + "fields terminated by".len()))
-        .unwrap_or_else(|| "\t".to_string());
-    let enclosed = lower
-        .find("enclosed by")
-        .and_then(|p| quoted(p + "enclosed by".len()))
-        .and_then(|s| s.chars().next());
-    let line_term = lower
-        .find("lines terminated by")
-        .and_then(|p| quoted(p + "lines terminated by".len()))
-        .unwrap_or_else(|| "\n".to_string());
-    // `IGNORE n LINES`: an `IGNORE` before `INTO TABLE` is the duplicate
-    // handling, and was read as this one, which made a file's header a row.
-    let ignore = lower.match_indices("ignore").find_map(|(p, _)| {
-        sql[p + "ignore".len()..]
-            .split_whitespace()
-            .next()
-            .and_then(|n| n.parse::<usize>().ok())
-    });
-    let before_into: Vec<&str> = lower[..into].split_whitespace().collect();
-    let duplicates = match before_into.last() {
-        Some(&"replace") => LoadDuplicates::Replace,
-        Some(&"ignore") => LoadDuplicates::Ignore,
-        _ => LoadDuplicates::Error,
-    };
-    let local = lower[..infile].split_whitespace().any(|w| w == "local");
-    // Optional explicit column list: the last `(...)` group.
-    let cols = if let (Some(open), Some(close)) = (sql.rfind('('), sql.rfind(')')) {
-        if open < close && open > into {
-            sql[open + 1..close]
-                .split(',')
-                .map(|c| c.trim().trim_matches(['`', '"']).to_string())
-                .filter(|c| !c.is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    if cols.iter().any(|column| column.starts_with('@')) {
-        return Err(Error::Unsupported("LOAD DATA into a variable".into()));
-    }
-    Ok(LoadSpec {
-        path,
-        table,
-        cols,
-        field_term,
-        enclosed,
-        line_term,
-        ignore: ignore.unwrap_or(0),
-        local,
-        duplicates,
-    })
-}
-
-/// The rows of a load file, `batch` lines at a time, as the `VALUES` tuples of
-/// an `INSERT`: each field a string literal -- coerced to its column's type on
-/// insert, exactly as a quoted value in SQL is -- and `\N` a `NULL`.
-///
-/// `LOAD DATA` used to write these tuples out as SQL text and hand it back to
-/// the parser, which spent more time tokenising the file than the insert spent
-/// storing it. The tuples now go to the insert as syntax directly.
-pub fn load_batches<'a>(
-    spec: &'a LoadSpec,
-    content: &'a str,
-    batch: usize,
-) -> impl Iterator<Item = Vec<Vec<Expr>>> + 'a {
-    let batch = batch.max(1);
-    let mut lines = content
-        .split(spec.line_term.as_str())
-        .skip(spec.ignore)
-        .filter(|l| !l.is_empty())
-        .peekable();
-    std::iter::from_fn(move || {
-        lines.peek()?;
-        let rows: Vec<Vec<Expr>> = lines
-            .by_ref()
-            .take(batch)
-            .map(|line| {
-                line.split(spec.field_term.as_str())
-                    .map(|f| {
-                        let f = match spec.enclosed {
-                            Some(q) => f.trim_matches(q),
-                            None => f,
-                        };
-                        Expr::Value(if f == "\\N" {
-                            sqlparser::ast::Value::Null
-                        } else {
-                            sqlparser::ast::Value::SingleQuotedString(f.to_string())
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
-        Some(rows)
-    })
-}
-
-/// The `INSERT` for one batch of [`load_batches`]: the statement a client would
-/// send (`INSERT INTO t (cols) VALUES ...`), built without printing the rows.
-pub fn load_insert(spec: &LoadSpec, rows: Vec<Vec<Expr>>) -> Result<sqlparser::ast::Statement> {
-    let verb = match spec.duplicates {
-        LoadDuplicates::Replace => "REPLACE",
-        // LOCAL is IGNORE, as in MySQL.
-        _ if spec.lenient() => "INSERT IGNORE",
-        _ => "INSERT",
-    };
-    let sql = format!(
-        "{verb} INTO `{}`{} VALUES (NULL)",
-        spec.table,
-        load_column_list(spec)
-    );
-    let mut stmts = crate::opprec::parse_sql(&crate::dialect::MySqlDialect {}, &sql)
-        .map_err(|e| Error::Parse(format!("LOAD DATA: {e}")))?;
-    match (stmts.pop(), stmts.is_empty()) {
-        (Some(sqlparser::ast::Statement::Insert(mut ins)), true) => {
-            match ins.source.as_mut().map(|q| q.body.as_mut()) {
-                Some(SetExpr::Values(values)) => values.rows = rows,
-                _ => return Err(Error::Query("LOAD DATA: unexpected INSERT shape".into())),
-            }
-            Ok(sqlparser::ast::Statement::Insert(ins))
-        }
-        _ => Err(Error::Query("LOAD DATA: unexpected INSERT shape".into())),
-    }
-}
-
-fn load_column_list(spec: &LoadSpec) -> String {
-    if spec.cols.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " ({})",
-            spec.cols
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    }
-}
-
-#[cfg(test)]
-mod load_data_tests {
-    use super::{load_batches, load_insert, LoadSpec};
-    use crate::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
-
-    fn spec() -> LoadSpec {
-        LoadSpec {
-            path: String::new(),
-            table: "items".into(),
-            cols: vec!["id".into(), "label".into()],
-            field_term: "\t".into(),
-            enclosed: None,
-            line_term: "\n".into(),
-            ignore: 0,
-            local: false,
-            duplicates: super::LoadDuplicates::Error,
-        }
-    }
-
-    #[test]
-    fn load_batches_honor_bulk_boundaries_and_zero_batch() {
-        let content = "1\tone\n2\ttwo\n3\tthree\n";
-        let sizes: Vec<usize> = load_batches(&spec(), content, 2).map(|b| b.len()).collect();
-        assert_eq!(sizes, [2, 1]);
-        let sizes: Vec<usize> = load_batches(&spec(), content, 0).map(|b| b.len()).collect();
-        assert_eq!(sizes, [1, 1, 1]);
-        assert_eq!(load_batches(&spec(), "", 10).count(), 0);
-    }
-
-    /// The statement built directly is the one the parser produced from the SQL
-    /// text `LOAD DATA` used to generate (quotes doubled, backslashes escaped,
-    /// `\N` as NULL), field for field -- so the insert sees the same values.
-    #[test]
-    fn built_insert_equals_the_parsed_text_it_replaces() {
-        let mut sp = spec();
-        sp.enclosed = Some('"');
-        sp.ignore = 1;
-        let content = "header\n1\t\"it's\"\n2\t\\N\n3\ta\\b\\\\c\n4\t\n5\t''\n";
-        let mut tuples = Vec::new();
-        for line in content.split('\n').skip(1).filter(|l| !l.is_empty()) {
-            let fields: Vec<String> = line
-                .split('\t')
-                .map(|f| {
-                    let f = f.trim_matches('"');
-                    if f == "\\N" {
-                        "NULL".to_string()
-                    } else {
-                        format!("'{}'", f.replace('\\', "\\\\").replace('\'', "''"))
-                    }
-                })
-                .collect();
-            tuples.push(format!("({})", fields.join(", ")));
-        }
-        let text = format!(
-            "INSERT INTO `items` (`id`, `label`) VALUES {}",
-            tuples.join(", ")
-        );
-        let want = Parser::parse_sql(&MySqlDialect {}, &text)
-            .unwrap()
-            .remove(0);
-        let mut batches = load_batches(&sp, content, 100);
-        let got = load_insert(&sp, batches.next().unwrap()).unwrap();
-        assert!(batches.next().is_none());
-        assert_eq!(got, want);
-    }
 }
 
 /// Execute an all-INNER join chain over base tables in a cost-based order.

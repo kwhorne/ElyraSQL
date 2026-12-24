@@ -8,6 +8,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Upgrading
 
+- **A number written to an `ENUM` or `SET` column is the member's place**, or a
+  `SET`'s bits. It was taken for text: `1` was refused, or stored `''` outside
+  strict mode, and `2` in an `ENUM('p','q','2')` was the third member, not the
+  second.
+- **`LOAD DATA` reads files as MySQL does.** Escapes (`\n`, `\t`, `\\`) are read,
+  a quoted field may hold separators and line ends, an empty line is a row, and
+  a clause that is misplaced or misspelt is 1064. `FIELDS TERMINATED BY ''` and
+  a `CHARACTER SET` that is not UTF-8 are 1235.
+- **An `ENUM` or `SET` that declares a member twice is refused** (1291), as is a
+  `SET` member with a comma (1367) and a `DEFAULT` that is no member (1067).
 - **A foreign key that MySQL refuses is refused**, in `CREATE TABLE` and `ALTER
   TABLE`, also with `foreign_key_checks = 0`: one that references a column that
   does not exist (3734), columns without a unique key (6125) or a column of
@@ -83,6 +93,19 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`LOAD DATA` split a quoted field at the separators in it.** `"a,b"` in a CSV
+  file became two fields, and the row's last was dropped with a warning.
+  `ESCAPED BY`, `LINES STARTING BY` and `CHARACTER SET` were ignored, `""` in a
+  quoted field was not one quote, and words of the statement were also looked
+  for in the file's name. `PARTITION (...)` is supported.
+- **An `ENUM` or `SET` value is stored as its member was declared**: `'P'` is `p`
+  and `'b,a'` is `a,b`. It was stored as written, and its number was 0 when it
+  differed in more than ASCII case. `DEFAULT` too.
+- **An `ENUM` or `SET` column is its number** in `WHERE e`, `IF(e, ...)`, `NOT e`,
+  `AND`, `OR`, `ABS()`, `ROUND()` and the other functions of numbers, `CAST(e AS
+  SIGNED)`, `SUM(DISTINCT e)`, `SUM(e) OVER` and `NULLIF(e, 2)`. Its text was
+  read as a number there, usually 0. `e + 1` is a `DOUBLE`.
+- Outside strict mode a `SET` keeps the members a value does have. It became `''`.
 - **`ENUM` and `SET` columns were sorted by their text**, not in the order their
   members were declared in: in `ORDER BY`, a window's `ORDER BY` and
   `GROUP_CONCAT(... ORDER BY ...)`. So `UPDATE` and `DELETE ... ORDER BY e LIMIT

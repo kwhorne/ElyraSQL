@@ -275,6 +275,55 @@ impl Members {
         Members { set, names }
     }
 
+    /// The number of the member `text` names where a value is written: equal
+    /// to it under `collation`, spaces at its end aside. A SET's text names
+    /// several, in any order. `None` when it names one there is not.
+    pub fn find(&self, text: &str, collation: crate::Collation) -> Option<u64> {
+        let place = |part: &str| {
+            let part = part.trim_end_matches(' ');
+            let exact = self.names.iter().position(|name| *name == part);
+            exact.or_else(|| {
+                let part = crate::Value::Text(part.into());
+                let equal = |name: &str| {
+                    crate::Value::Text(name.into()).compare_coll(&part, collation)
+                        == Some(std::cmp::Ordering::Equal)
+                };
+                self.names.iter().position(|name| equal(name))
+            })
+        };
+        if !self.set {
+            return match (place(text), text.is_empty()) {
+                (Some(at), _) => Some(at as u64 + 1),
+                (None, true) => Some(0),
+                (None, false) => None,
+            };
+        }
+        if text.is_empty() {
+            return Some(0);
+        }
+        let mut bits = 0u64;
+        for part in text.split(',') {
+            bits |= 1u64.checked_shl(u32::try_from(place(part)?).ok()?)?;
+        }
+        Some(bits)
+    }
+
+    /// The text of the value whose number is `number`, `None` when there is no
+    /// such value. An ENUM has none of the number 0.
+    pub fn text(&self, number: u64) -> Option<String> {
+        if !self.set {
+            let at = usize::try_from(number.checked_sub(1)?).ok()?;
+            return self.names.get(at).map(|name| name.to_string());
+        }
+        if number.checked_shr(self.names.len() as u32).unwrap_or(0) != 0 {
+            return None;
+        }
+        let held = self.names.iter().enumerate();
+        let held = held.filter(|(at, _)| number >> at & 1 == 1);
+        let held: Vec<&str> = held.map(|(_, name)| *name).collect();
+        Some(held.join(","))
+    }
+
     /// The number MySQL computes with for the stored `text`: an ENUM's
     /// 1-based position (0 for `''`), a SET's bits. `None` for text that is
     /// no member (it was refused when stored).
@@ -285,10 +334,10 @@ impl Members {
                 .position(|name| name.eq_ignore_ascii_case(part.trim_end_matches(' ')))
         };
         if !self.set {
-            if text.is_empty() {
-                return Some(0);
-            }
-            return position(text).map(|i| i as u64 + 1);
+            return match position(text) {
+                None if text.is_empty() => Some(0),
+                at => at.map(|at| at as u64 + 1),
+            };
         }
         if text.is_empty() {
             return Some(0);

@@ -298,14 +298,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         Expr::IsNull(e) => Ok(Value::Bool(eval_row(e, schema, row)?.is_null())),
         Expr::IsNotNull(e) => Ok(Value::Bool(!eval_row(e, schema, row)?.is_null())),
         // `x IS [NOT] TRUE/FALSE/UNKNOWN` (NULL is UNKNOWN, never TRUE/FALSE).
-        Expr::IsTrue(e) => Ok(Value::Bool(truthy(&eval_row(e, schema, row)?))),
-        Expr::IsNotTrue(e) => Ok(Value::Bool(!truthy(&eval_row(e, schema, row)?))),
+        Expr::IsTrue(e) => Ok(Value::Bool(matches(e, schema, row)?)),
+        Expr::IsNotTrue(e) => Ok(Value::Bool(!matches(e, schema, row)?)),
         Expr::IsFalse(e) => {
-            let v = eval_row(e, schema, row)?;
+            let v = number_of(eval_row(e, schema, row)?, e, schema);
             Ok(Value::Bool(!v.is_null() && !truthy(&v)))
         }
         Expr::IsNotFalse(e) => {
-            let v = eval_row(e, schema, row)?;
+            let v = number_of(eval_row(e, schema, row)?, e, schema);
             Ok(Value::Bool(v.is_null() || truthy(&v)))
         }
         Expr::IsUnknown(e) => Ok(Value::Bool(eval_row(e, schema, row)?.is_null())),
@@ -314,7 +314,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_row(expr, schema, row)?;
             // `-e` of an ENUM is its index negated, as `e + 0` is its index.
             let v = match op {
-                UnaryOperator::Minus | UnaryOperator::PGBitwiseNot
+                UnaryOperator::Minus
+                | UnaryOperator::PGBitwiseNot
+                | UnaryOperator::Not
+                | UnaryOperator::BangNot
                     if is_member_column(expr, schema) =>
                 {
                     member_number(expr, v, &Value::Int(0), schema)
@@ -456,6 +459,9 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             {
                 eval_quiet_arithmetic(left, op, right, schema, row)
             }
+            BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor => {
+                eval_logical(left, op, right, schema, row)
+            }
             _ => binary(
                 eval_row(left, schema, row)?,
                 op,
@@ -578,8 +584,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let back = !matches!(trim_where, Some(TrimWhereField::Leading));
             crate::strfn::trim(&s, what.as_ref(), front, back)
         }
-        Expr::Ceil { expr, .. } => whole(&[eval_row(expr, schema, row)?], true),
-        Expr::Floor { expr, .. } => whole(&[eval_row(expr, schema, row)?], false),
+        Expr::Ceil { expr, .. } => whole(
+            &[number_of(eval_row(expr, schema, row)?, expr, schema)],
+            true,
+        ),
+        Expr::Floor { expr, .. } => whole(
+            &[number_of(eval_row(expr, schema, row)?, expr, schema)],
+            false,
+        ),
         Expr::Position { expr, r#in } => {
             let sub = eval_as_text(expr, schema, row)?;
             let s = eval_as_text(r#in, schema, row)?;
@@ -615,7 +627,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                             crate::collationfn::among(operands, schema)
                         }) == Some(std::cmp::Ordering::Equal)
                     }
-                    None => chosen(&eval_row(cond, schema, row)?),
+                    None => chosen(&number_of(eval_row(cond, schema, row)?, cond, schema)),
                 };
                 if hit {
                     let v = eval_row(res, schema, row)?;
@@ -840,7 +852,11 @@ fn like_eval(text: &str, pattern: &str, esc: Option<char>, ci: bool) -> bool {
 
 /// Does `expr` filter `row` in or out?
 pub fn matches(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<bool> {
-    Ok(truthy(&eval_row(expr, schema, row)?))
+    Ok(truthy(&number_of(
+        eval_row(expr, schema, row)?,
+        expr,
+        schema,
+    )))
 }
 
 /// Evaluate a scalar function. Currently the ElyraSQL vector distance family.
@@ -1109,8 +1125,10 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         "nullif" if args_exprs.len() == 2 => {
             let a = eval_row(args_exprs[0], schema, row)?;
             let b = eval_row(args_exprs[1], schema, row)?;
-            crate::convert::check_comparison(&a, &b)?;
-            let order = compare_under(&a, &b, || {
+            let left = member_number(args_exprs[0], a.clone(), &b, schema);
+            let b = member_number(args_exprs[1], b, &a, schema);
+            crate::convert::check_comparison(&left, &b)?;
+            let order = compare_under(&left, &b, || {
                 cmp_collation(args_exprs[0], args_exprs[1], schema)
             });
             return Ok(match order {
@@ -1119,7 +1137,8 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             });
         }
         "if" if args_exprs.len() == 3 => {
-            let c = chosen(&eval_row(args_exprs[0], schema, row)?);
+            let condition = eval_row(args_exprs[0], schema, row)?;
+            let c = chosen(&number_of(condition, args_exprs[0], schema));
             let branch = if c { args_exprs[1] } else { args_exprs[2] };
             let v = eval_row(branch, schema, row)?;
             return Ok(crate::hybrid::unify_branch(
@@ -1182,6 +1201,19 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
     {
         if let Some(bytes) = crate::charset::encoded(args_exprs[0], schema, row) {
             argv[0] = bytes?;
+        }
+    }
+    if argv.iter().any(|v| matches!(v, Value::Text(_))) {
+        if let Some(numbers) = crate::hexlit::number_arguments(&name) {
+            // `ROUND(n, d)`'s table leaves out the first, which is one too.
+            let first = matches!(name.as_str(), "abs" | "round" | "truncate" | "ceiling");
+            // These read the text of one.
+            let text = matches!(name.as_str(), "bin" | "oct" | "conv");
+            for (i, (v, e)) in argv.iter_mut().zip(&args_exprs).enumerate() {
+                if !(text && i == 0) && numbers.contains(&i) || (first && i == 0) {
+                    *v = number_of(std::mem::replace(v, Value::Null), e, schema);
+                }
+            }
         }
     }
     let fraction = |v: &Value| matches!(v, Value::DateTime(_) | Value::Time(_));
@@ -5612,6 +5644,20 @@ fn eval_quantified(
     })
 }
 
+/// `AND`, `OR` and `XOR`, whose operands are conditions. Out of line, so the
+/// interpreter's own frame stays small.
+#[inline(never)]
+fn eval_logical(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    let operand = |e: &Expr| Ok(number_of(eval_row(e, schema, row)?, e, schema));
+    binary(operand(left)?, op, || operand(right), || Collation::Ci)
+}
+
 /// Arithmetic over a COALESCE, IFNULL, GREATEST or LEAST, whose string MySQL
 /// reads as a number without a warning (see [`quiet_number`]), or over an
 /// ENUM or SET column, which is its index (see [`member_number`]).
@@ -5679,7 +5725,8 @@ fn as_integer(v: Value, e: &Expr) -> Value {
 }
 
 fn eval_integer(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
-    Ok(as_integer(eval_row(e, schema, row)?, e))
+    let v = number_of(eval_row(e, schema, row)?, e, schema);
+    Ok(as_integer(v, e))
 }
 
 /// `e` as MySQL writes it in a warning: names in lower case, a negative
@@ -5725,6 +5772,7 @@ fn eval_operand_as(
             v => v,
         },
         ty if crate::hybrid::is_text_type(ty) => crate::hybrid::text_value(v, e, schema, row),
+        ty if crate::hybrid::is_number_type(ty) => number_of(v, e, schema),
         _ => v,
     })
 }
@@ -5951,6 +5999,15 @@ fn is_number(v: &Value) -> bool {
     )
 }
 
+/// `v`, of `e`, where a number is read: that of an ENUM's or SET's value.
+#[inline]
+pub(crate) fn number_of(v: Value, e: &Expr, schema: &Schema) -> Value {
+    match v {
+        Value::Text(_) => member_number(e, v, &Value::Int(0), schema),
+        v => v,
+    }
+}
+
 /// An ENUM or SET column's value (`v`, of `e`) where it meets a number
 /// (`other`): the number MySQL computes with -- an ENUM's position, a SET's
 /// bits -- not its text read as one. `WHERE e = 1` is the first member. An
@@ -5980,7 +6037,8 @@ fn member_number(e: &Expr, v: Value, other: &Value, schema: &Schema) -> Value {
         .members
         .and_then(|members| members.number(text))
     {
-        Some(n) => Value::UInt(n),
+        // A DOUBLE, as in MySQL: `e + 1` is one.
+        Some(n) => Value::Float(n as f64),
         None => v,
     }
 }

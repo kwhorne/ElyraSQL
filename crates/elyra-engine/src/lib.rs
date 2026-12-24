@@ -97,11 +97,16 @@ mod keyenc;
 pub mod kill;
 #[cfg(test)]
 mod limit_operand_tests;
+mod loadfile;
+#[cfg(test)]
+mod loadfile_tests;
 pub mod lockmgr;
 #[cfg(test)]
 mod matview_privilege_tests;
 #[cfg(test)]
 mod member_order_tests;
+#[cfg(test)]
+mod member_value_tests;
 #[cfg(test)]
 mod multi_table_dml_tests;
 #[cfg(test)]
@@ -3656,12 +3661,16 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
-        let mut spec = exec::parse_load_data(trimmed)?;
-        let table = mysql_load_data_table(trimmed)?;
-        spec.table = exec::stored_table_ident(sess, &table)?;
+        let spec = loadfile::parse_load_data(trimmed)?;
+        let table = exec::stored_table_ident(sess, &spec.table)?;
+        if spec.has_wide_separator() {
+            diag::warning(1638, || {
+                "Non-ASCII separator arguments are not fully supported".into()
+            });
+        }
         // The columns the fields go to: the column list, or the table's.
         let columns: Vec<String> = if spec.cols.is_empty() {
-            let def = catalog::load(sess, &spec.table).await?;
+            let def = catalog::load(sess, &table).await?;
             def.schema.columns.iter().map(|c| c.name.clone()).collect()
         } else {
             spec.cols.clone()
@@ -3680,12 +3689,18 @@ impl Engine {
         // statements all at once.
         let mut total = 0u64;
         let mut records = 0u64;
-        for mut rows in exec::load_batches(&spec, &content, 50_000) {
-            records += rows.len() as u64;
-            for row in &mut rows {
+        let mut reader = loadfile::Reader::new(&spec, &content, width);
+        loop {
+            let mut rows = Vec::new();
+            for row in reader.by_ref().take(50_000) {
                 row_number += 1;
-                fit_load_row(row, width, row_number, strict)?;
+                fit_load_row(&row, width, row_number, strict)?;
+                rows.push(row.fields);
             }
+            if rows.is_empty() {
+                break;
+            }
+            records += rows.len() as u64;
             // A short row loads into the columns it has fields for, the
             // rest taking their defaults: consecutive rows of one width
             // go as one INSERT, in file order.
@@ -3699,13 +3714,11 @@ impl Engine {
             for (fields, run) in runs {
                 let first_row = written;
                 written += run.len();
-                let stmt = if fields == width {
-                    exec::load_insert(&spec, run)?
-                } else {
-                    let mut short = spec.clone();
-                    short.cols = columns[..fields].to_vec();
-                    exec::load_insert(&short, run)?
+                let cols = match fields == width {
+                    true => &spec.cols[..],
+                    false => &columns[..fields],
                 };
+                let stmt = loadfile::load_insert(&spec, &table, cols, run)?;
                 let frontend = Frontend {
                     statements: vec![stmt],
                     ..Default::default()
@@ -6962,7 +6975,7 @@ fn routine_statement(head: &str) -> Option<(&'static str, elyra_core::users::Rou
 /// (`EE_FILENOTFOUND`) from the server; with `LOCAL` it is the client that
 /// reads the file, and the mysql client answers 2 for it. One that cannot be
 /// read, a directory, is 2 (`EE_READ`). Each used to be 1105.
-async fn read_load_file(spec: &exec::LoadSpec) -> Result<String> {
+async fn read_load_file(spec: &loadfile::LoadSpec) -> Result<String> {
     use tokio::io::AsyncReadExt;
     let reason = |e: &std::io::Error| {
         let text = e.to_string();
@@ -6985,41 +6998,29 @@ async fn read_load_file(spec: &exec::LoadSpec) -> Result<String> {
         .map_err(|_| Error::Query(format!("LOAD DATA: '{path}' is not UTF-8 text")))
 }
 
-/// Fit a row of a `LOAD DATA` file to the `width` columns it loads, as MySQL
-/// does: a missing field leaves its column to its default, with warning 1261
-/// for each, and fields past the last are dropped, with warning 1262 for the
-/// row. In a strict load the first such row is the error instead. Such a row
-/// used to fail the whole load with 1105.
-fn fit_load_row(
-    row: &mut Vec<sqlparser::ast::Expr>,
-    width: usize,
-    row_number: usize,
-    strict: bool,
-) -> Result<()> {
-    use std::cmp::Ordering;
-    match row.len().cmp(&width) {
-        Ordering::Equal => {}
-        Ordering::Less => {
-            let message = || format!("Row {row_number} doesn't contain data for all columns");
-            if strict {
-                return Err(Error::Raised(1261, message()));
-            }
-            for _ in row.len()..width {
-                diag::warning(1261, message);
-            }
-        }
-        Ordering::Greater => {
-            let message = || {
-                format!(
-                    "Row {row_number} was truncated; it contained more data than there were input columns"
-                )
-            };
-            if strict {
-                return Err(Error::Raised(1262, message()));
-            }
-            diag::warning(1262, message);
-            row.truncate(width);
-        }
+/// Compare row `row_number` of a `LOAD DATA` file with the `width` columns it
+/// loads, as MySQL does: a missing field leaves its column to its default,
+/// with warning 1261 for each, and fields past the last are dropped, with
+/// warning 1262 for the row. In a strict load the first such row is the error
+/// instead.
+fn fit_load_row(row: &loadfile::Row, width: usize, row_number: usize, strict: bool) -> Result<()> {
+    let missing = || format!("Row {row_number} doesn't contain data for all columns");
+    let cut = || {
+        format!(
+            "Row {row_number} was truncated; it contained more data than there were input columns"
+        )
+    };
+    if row.fields.len() < width && strict {
+        return Err(Error::Raised(1261, missing()));
+    }
+    if row.cut && strict {
+        return Err(Error::Raised(1262, cut()));
+    }
+    for _ in row.fields.len()..width {
+        diag::warning(1261, missing);
+    }
+    if row.cut {
+        diag::warning(1262, cut);
     }
     Ok(())
 }
@@ -8561,28 +8562,6 @@ fn mysql_alter_partition(sql: &str) -> Option<Result<partdef::Change>> {
         return Some(Err(malformed()));
     }
     Some(Ok(partdef::Change { table, names, drop }))
-}
-
-fn mysql_load_data_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {
-    let tokens =
-        mysql_ddl_tokens(sql).ok_or_else(|| Error::Parse("invalid LOAD DATA statement".into()))?;
-    let into = (0..tokens.len())
-        .find(|&position| {
-            mysql_keyword(&tokens, position, "into")
-                && mysql_keyword(&tokens, position + 1, "table")
-        })
-        .ok_or_else(|| Error::Parse("LOAD DATA requires INTO TABLE <table>".into()))?;
-    let start = into + 2;
-    let end = (start..tokens.len())
-        .find(|&position| {
-            matches!(tokens[position], Token::LParen)
-                || ["fields", "columns", "lines", "ignore", "character", "set"]
-                    .iter()
-                    .any(|keyword| mysql_keyword(&tokens, position, keyword))
-        })
-        .unwrap_or(tokens.len());
-    mysql_table_name(&tokens, start, end)
-        .ok_or_else(|| Error::Parse("LOAD DATA has an invalid table name".into()))
 }
 
 fn mysql_lock_tables(

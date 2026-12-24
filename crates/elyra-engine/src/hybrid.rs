@@ -752,6 +752,14 @@ pub(crate) fn is_text_type(ty: &DataType) -> bool {
     cast_type(ty) == Some(ColumnType::Text)
 }
 
+/// Whether a cast to `ty` makes a number.
+pub(crate) fn is_number_type(ty: &DataType) -> bool {
+    matches!(
+        cast_type(ty),
+        Some(ColumnType::Int | ColumnType::UInt | ColumnType::Float | ColumnType::Decimal(..))
+    )
+}
+
 /// The functions that read their arguments as text.
 pub(crate) fn reads_text(name: &str) -> bool {
     matches!(

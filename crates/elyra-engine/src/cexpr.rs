@@ -161,7 +161,7 @@ impl CExpr {
             }
             // `-e` of an ENUM is its index negated: the interpreter decides.
             Expr::UnaryOp {
-                op: UnaryOperator::Minus,
+                op: UnaryOperator::Minus | UnaryOperator::Not | UnaryOperator::BangNot,
                 expr: e,
             } if predicate::is_member_column(e, schema) => ast(expr),
             Expr::UnaryOp { op, expr: e } => {
@@ -260,7 +260,15 @@ impl CExpr {
 
     /// Whether the row passes, as a `WHERE`/`ON` clause: NULL is false.
     pub(crate) fn matches(&self, schema: &Schema, row: &[Value]) -> Result<bool> {
-        Ok(predicate::truthy(&self.eval(schema, row)?))
+        let value = self.eval(schema, row)?;
+        if let (CExpr::Col(at), Value::Text(text)) = (self, &value) {
+            // An ENUM or SET is its number there.
+            let members = schema.columns[*at].result_metadata.members;
+            if let Some(number) = members.and_then(|members| members.number(text)) {
+                return Ok(number != 0);
+            }
+        }
+        Ok(predicate::truthy(&value))
     }
 }
 
