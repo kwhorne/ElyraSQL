@@ -3904,7 +3904,7 @@ impl Engine {
             // Track ROW_COUNT(): rows changed by DML, or -1 after a result set
             // (matches MySQL).
             sess.set_row_count(r.affected_rows().map_or(-1, |n| n as i64));
-            let r = Box::pin(self.count_found_rows(sess, kept, counted, r)).await?;
+            let r = Box::pin(self.count_found_rows(sess, kept, counted, variables, r)).await?;
             out.push(r);
         }
         Ok(out)

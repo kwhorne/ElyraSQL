@@ -6047,6 +6047,7 @@ pub(crate) fn bool_column_as_number(e: &Expr, v: Value, other: &Value) -> Value 
 }
 
 /// The value of `e`, an operand of `op` beside `other`.
+#[inline(always)]
 fn eval_operand(
     e: &Expr,
     op: &BinaryOperator,

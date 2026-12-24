@@ -64,6 +64,29 @@ async fn rows_are_numbered_in_their_order() {
     ]).await;
 }
 
+/// FOUND_ROWS() counts the rows by another run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_past_the_last_row_assigns_once() {
+    check(
+        SETUP,
+        &[
+            ("SET @r = 0", ""),
+            (
+                "SELECT id FROM av WHERE (@r := @r + 1) > 90 LIMIT 2 OFFSET 1",
+                "",
+            ),
+            ("SELECT FOUND_ROWS(), @r + 0", "0,5"),
+            ("SET @r = 0", ""),
+            (
+                "SELECT id, @r := @r + 1 n FROM av HAVING n > 3 LIMIT 5 OFFSET 4",
+                "",
+            ),
+            ("SELECT @r + 0;", "5"),
+        ],
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_row_is_ranked_within_its_group() {
     check(SETUP, &[
@@ -110,7 +133,14 @@ async fn a_variable_keeps_the_type_it_started_with() {
                 "2024-01-02,2024-01-02,10",
             ),
             ("SET @f = 2.5e0, @i = 1", ""),
-            ("SELECT @i := @f, @i;", "2.5,2"),
+            ("SELECT @i := @f, @i", "2.5,2"),
+            ("SET @i = 5", ""),
+            ("SET @i = NULL", ""),
+            ("SELECT @i := 2.5, @i", "2.5,3"),
+            ("SET @i = 1", ""),
+            ("SELECT @i := 'a', @i, @i = 'a', @i + 1", "a,0,1,1"),
+            ("SET @c := (@b := 5) + 1", ""),
+            ("SELECT @b, @c;", "5,6"),
         ],
     )
     .await;

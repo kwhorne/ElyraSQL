@@ -25,6 +25,9 @@ use sqlparser::tokenizer::Token;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct UserVars {
     vars: HashMap<String, (Value, Option<String>)>,
+    /// The type of a number that a variable which is NULL now had before it,
+    /// or was assigned as: MySQL's variables keep it.
+    nulls: HashMap<String, ColumnType>,
 }
 
 impl UserVars {
@@ -35,12 +38,42 @@ impl UserVars {
             Value::Json(_) => Some("utf8mb4_bin".into()),
             _ => None,
         };
-        self.vars
-            .insert(name.to_ascii_lowercase(), (value, collation));
+        let name = name.to_ascii_lowercase();
+        if value.is_null() {
+            let before = match self.vars.get(&name) {
+                Some((Value::Int(_), _)) => Some(ColumnType::Int),
+                Some((Value::UInt(_), _)) => Some(ColumnType::UInt),
+                Some((Value::Decimal(..), _)) => Some(ColumnType::Decimal(65, 30)),
+                Some((Value::Float(_), _)) => Some(ColumnType::Float),
+                _ => None,
+            };
+            if let Some(ty) = before {
+                self.nulls.insert(name.clone(), ty);
+            }
+        } else {
+            self.nulls.remove(&name);
+        }
+        self.vars.insert(name, (value, collation));
+    }
+
+    /// `name` is NULL now, of the type `ty`.
+    fn null_as(&mut self, name: &str, ty: Option<ColumnType>) {
+        let name = name.to_ascii_lowercase();
+        match ty {
+            Some(ColumnType::Bool) => self.nulls.insert(name, ColumnType::Int),
+            Some(
+                ty @ (ColumnType::Int
+                | ColumnType::UInt
+                | ColumnType::Decimal(..)
+                | ColumnType::Float),
+            ) => self.nulls.insert(name, ty),
+            _ => self.nulls.remove(&name),
+        };
     }
 
     pub(crate) fn remove(&mut self, name: &str) {
         self.vars.remove(&name.to_ascii_lowercase());
+        self.nulls.remove(&name.to_ascii_lowercase());
     }
 
     /// The value of `name`, NULL when it has none.
@@ -92,7 +125,17 @@ impl UserVars {
             }
             v => crate::exec::value_sql_literal(v),
         };
-        let start = self.literal(name, literal, Asked::No);
+        let null = match self.nulls.get(&name.to_ascii_lowercase()) {
+            Some(ColumnType::Int) => Some("SIGNED"),
+            Some(ColumnType::UInt) => Some("UNSIGNED"),
+            Some(ColumnType::Decimal(..)) => Some("DECIMAL(65,0)"),
+            Some(ColumnType::Float) => Some("DOUBLE"),
+            _ => None,
+        };
+        let start = match null {
+            Some(ty) => format!("CAST(NULL AS {ty})"),
+            None => self.literal(name, literal, Asked::No),
+        };
         format!("{READ}('{name}',{start})")
     }
 
@@ -355,7 +398,18 @@ pub(crate) fn eval(call: Call<'_>, schema: &Schema, row: &[Value]) -> Result<Val
                 }
                 _ => None,
             };
-            crate::diag::with_user_vars(|vars| vars.set(name, value.clone(), collation))?;
+            // A NULL written as such has no type.
+            let null = value.is_null() && !matches!(source, Expr::Value(SqlValue::Null));
+            let ty = null.then(|| {
+                let column = |e: &Expr| crate::predicate::column_of(e, schema).cloned();
+                crate::hybrid::expression_type(source, &column)
+            });
+            crate::diag::with_user_vars(|vars| {
+                vars.set(name, value.clone(), collation);
+                if let Some(ty) = ty {
+                    vars.null_as(name, ty);
+                }
+            })?;
             Ok(value)
         }
         Call::Read { name, start } => read(name, start, Reader::Unknown),
@@ -401,7 +455,20 @@ fn read(name: &str, start: &Expr, reader: Reader) -> Result<Value> {
     if value.is_null() {
         return Ok(value);
     }
-    let start = crate::diag::quiet(|| crate::eval::eval_expr(start))?;
+    let start = match start {
+        // A NULL of a type (see `UserVars::read`).
+        Expr::Cast {
+            expr, data_type, ..
+        } if matches!(expr.as_ref(), Expr::Value(SqlValue::Null)) => {
+            match data_type.to_string().as_str() {
+                "SIGNED" => Value::Int(0),
+                "UNSIGNED" => Value::UInt(0),
+                "DOUBLE" => Value::Float(0.0),
+                _ => Value::Decimal(0, 0),
+            }
+        }
+        start => crate::diag::quiet(|| crate::eval::eval_expr(start))?,
+    };
     let text = |v: &Value| v.to_wire_string().unwrap_or_default();
     let refused = |was: &str| {
         Error::Unsupported(format!(
