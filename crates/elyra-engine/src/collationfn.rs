@@ -421,6 +421,13 @@ impl Rule<'_> {
                 if let Some((name, level)) = crate::predicate::read_collation(collation) {
                     return Ok(text(name, level));
                 }
+                match crate::predicate::field(e) {
+                    Some(crate::predicate::Field::Bit(_) | crate::predicate::Field::BitItem(_)) => {
+                        return Ok(text(BINARY, 2))
+                    }
+                    Some(crate::predicate::Field::Date) => return Ok(Kind::Number),
+                    None => {}
+                }
                 let Some(name) = collation.0.last() else {
                     return self.unknown(e);
                 };

@@ -13,7 +13,9 @@
 //! as it is and the column is typed by all of its values ([`settle`]).
 
 use elyra_core::datetime as dt;
-use elyra_core::{ColumnDef, ColumnType, DeclaredInt, ResultColumnMetadata, Schema, Value};
+use elyra_core::{
+    BitItem, ColumnDef, ColumnType, DeclaredInt, ResultColumnMetadata, Schema, Value,
+};
 use sqlparser::ast::{BinaryOperator, DataType, Expr, UnaryOperator, Value as SqlValue};
 
 use crate::predicate::{self, function_arg_exprs};
@@ -36,6 +38,8 @@ pub(crate) struct Typed {
     pub declared_int: Option<DeclaredInt>,
     /// The width of a BIT: a number, and a binary string where text is read.
     pub bit: Option<u8>,
+    /// The width of the BIT whose number it gives, which text shows as digits.
+    pub bit_digits: Option<u8>,
 }
 
 impl Typed {
@@ -46,6 +50,7 @@ impl Typed {
             year: false,
             declared_int: None,
             bit: None,
+            bit_digits: None,
         }
     }
 
@@ -56,7 +61,14 @@ impl Typed {
             digits: metadata.fractional_digits,
             year: metadata.year,
             declared_int: metadata.declared_int,
-            bit: metadata.bit,
+            bit: match metadata.bit_item {
+                Some(BitItem::Bytes(width)) => Some(width),
+                _ => metadata.bit,
+            },
+            bit_digits: match metadata.bit_item {
+                Some(BitItem::Digits(width)) => Some(width),
+                _ => None,
+            },
         }
     }
 
@@ -92,6 +104,12 @@ impl Typed {
             ty,
             digits,
             bit: self.bit.zip(other.bit).map(|(a, b)| a.max(b)),
+            bit_digits: match self.bit.zip(other.bit) {
+                Some(_) => None,
+                None => (self.bit.or(self.bit_digits))
+                    .zip(other.bit.or(other.bit_digits))
+                    .map(|(a, b)| a.max(b)),
+            },
             year: same && self.year && other.year,
             declared_int: self
                 .declared_int
@@ -191,7 +209,35 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
     let depth = depth.checked_sub(1)?;
     let known = |ty| Some(Operand::Of(Typed::new(ty)));
     match expr {
-        Expr::Nested(e) | Expr::Collate { expr: e, .. } => return operand(e, column, depth),
+        // What `fullgroup::strip_any_value` leaves of `ANY_VALUE(b)`.
+        Expr::Nested(e) if matches!(e.as_ref(), Expr::Nested(_)) => {
+            return Some(match operand(e, column, depth)? {
+                Operand::Of(typed) if typed.bit.is_some() => Operand::Of(Typed {
+                    bit: None,
+                    bit_digits: typed.bit,
+                    ..typed
+                }),
+                operand => operand,
+            });
+        }
+        Expr::Nested(e) => return operand(e, column, depth),
+        // `+b` is `b`.
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr: e,
+        } if static_type(e, column, depth).is_some_and(|typed| typed.bit.is_some()) => {
+            return operand(e, column, depth)
+        }
+        Expr::Collate { expr: e, .. } => {
+            let field = predicate::field(expr);
+            if let Some(predicate::Field::Bit(width) | predicate::Field::BitItem(width)) = field {
+                return Some(Operand::Of(Typed {
+                    bit: Some(width),
+                    ..Typed::new(T::UInt)
+                }));
+            }
+            return operand(e, column, depth);
+        }
         Expr::Value(value) => {
             return match value {
                 SqlValue::Null => Some(Operand::Null),
@@ -208,9 +254,11 @@ fn operand(expr: &Expr, column: TypeOf<'_>, depth: usize) -> Option<Operand> {
     if let Some(branches) = branches(expr) {
         return Some(match common(branches, column, depth)? {
             // Their value is a number's, not the column's own.
-            Operand::Of(typed) if typed.bit.is_some() && !keeps_bit(expr) => {
-                Operand::Of(Typed { bit: None, ..typed })
-            }
+            Operand::Of(typed) if typed.bit.is_some() && !keeps_bit(expr) => Operand::Of(Typed {
+                bit: None,
+                bit_digits: typed.bit,
+                ..typed
+            }),
             operand => operand,
         });
     }
@@ -502,7 +550,7 @@ fn function_type(name: &str) -> Option<ColumnType> {
         | "format_bytes" | "format_pico_time" | "get_format" | "regexp_substr"
         | "regexp_replace" | "collation" | "charset" => ColumnType::Text,
         "unhex" | "char" | "inet6_aton" | "uuid_to_bin" | "random_bytes" | "from_base64"
-        | "compress" | "uncompress" => ColumnType::Bytes,
+        | "compress" | "uncompress" | "aes_encrypt" | "aes_decrypt" => ColumnType::Bytes,
         "inet_aton" | "uuid_short" | "crc32" => ColumnType::UInt,
         "length"
         | "char_length"
@@ -749,6 +797,8 @@ pub(crate) fn reads_text(name: &str) -> bool {
             | "soundex"
             | "to_base64"
             | "compress"
+            | "aes_encrypt"
+            | "aes_decrypt"
             | "regexp_like"
             | "regexp_instr"
             | "regexp_substr"
@@ -776,29 +826,138 @@ pub(crate) fn bit_bytes(bits: u64, width: u8) -> Vec<u8> {
 
 /// The width of the BIT that `expr` is; `None` for anything else.
 pub(crate) fn bit_width(expr: &Expr, schema: &Schema) -> Option<u8> {
-    let bit = |c: &ColumnDef| c.result_metadata.bit.is_some();
-    if !schema.columns.iter().any(bit) {
-        return None;
-    }
-    static_type(expr, &|e| in_schema(e, schema), MAX_DEPTH)?.bit
+    bit_type(expr, schema)?.bit
 }
 
-/// A BIT's value (`v`, of `expr`) as the binary string it is to a reader of
-/// text: `CONCAT(b)` over 65 is `A`. Any other value is as it was.
-pub(crate) fn bit_text(v: Value, expr: &Expr, schema: &Schema) -> Value {
+/// Whether `expr` is a BIT, or gives the number of one (`COALESCE(b, c)`).
+pub(crate) fn is_bit(expr: &Expr, schema: &Schema) -> bool {
+    bit_type(expr, schema).is_some_and(|typed| bit_item(&typed).is_some())
+}
+
+/// The type of `expr`, unless it is plain that it is no BIT.
+fn bit_type(expr: &Expr, schema: &Schema) -> Option<Typed> {
+    let bit = |c: &ColumnDef| c.result_metadata.bit_width().is_some();
+    if !schema.columns.iter().any(bit) && !holds_bit(expr) {
+        return None;
+    }
+    static_type(expr, &|e| in_schema(e, schema), MAX_DEPTH)
+}
+
+/// [`bit_text`] for a document, in which `COALESCE(b, c)` is a BIT of its
+/// digits.
+pub(crate) fn bit_json(v: Value, expr: &Expr, schema: &Schema, row: &[Value]) -> Value {
+    match bit_text(v, expr, schema, row) {
+        Value::UInt(bits) if is_bit(expr, schema) => Value::Bytes(bits.to_string().into_bytes()),
+        v => v,
+    }
+}
+
+/// Whether `GROUP_CONCAT` joins the bytes of the BIT `expr` is: not of one
+/// that `IF` or `COALESCE` gives, whose digits it joins.
+pub(crate) fn joins_bytes(expr: &Expr) -> bool {
+    match expr {
+        Expr::Nested(e) => joins_bytes(e),
+        e => branches(e).is_none(),
+    }
+}
+
+/// Whether a value put in the place of a subquery or a variable in `expr` is
+/// a BIT.
+fn holds_bit(expr: &Expr) -> bool {
+    use std::ops::ControlFlow;
+    match expr {
+        Expr::Nested(e) => holds_bit(e),
+        Expr::Collate { .. } => predicate::is_bit_field(expr),
+        Expr::Function(_) | Expr::Case { .. } => {
+            sqlparser::ast::visit_expressions(expr, |e| match predicate::is_bit_field(e) {
+                true => ControlFlow::Break(()),
+                false => ControlFlow::Continue(()),
+            })
+            .is_break()
+        }
+        _ => false,
+    }
+}
+
+/// A BIT's value (`v`, of `expr` over `row`) as the binary string it is to a
+/// reader of text: `CONCAT(b)` over 65 is `A`. Any other value is as it was.
+pub(crate) fn bit_text(v: Value, expr: &Expr, schema: &Schema, row: &[Value]) -> Value {
     match v {
         Value::UInt(bits) => match bit_width(expr, schema) {
-            Some(width) => Value::Bytes(bit_bytes(bits, width)),
+            Some(width) => match own_width(expr, schema, row) {
+                Own::Bytes(width) => Value::Bytes(bit_bytes(bits, width)),
+                Own::Digits => v,
+                Own::Unknown => Value::Bytes(bit_bytes(bits, width)),
+            },
             None => v,
         },
         v => v,
     }
 }
 
+/// How the branch of an `IF` or `CASE` that gives its value shows a BIT.
+enum Own {
+    Bytes(u8),
+    Digits,
+    Unknown,
+}
+
+/// `IF(c, b8, b16)` is the bytes of the one it gives, not those of the wider.
+fn own_width(expr: &Expr, schema: &Schema, row: &[Value]) -> Own {
+    let mut expr = expr;
+    while let Some(branch) = chosen(expr, schema, row) {
+        expr = branch;
+    }
+    match static_type(expr, &|e| in_schema(e, schema), MAX_DEPTH) {
+        Some(Typed {
+            bit: Some(width), ..
+        }) => Own::Bytes(width),
+        Some(Typed {
+            bit_digits: Some(_),
+            ..
+        }) => Own::Digits,
+        _ => Own::Unknown,
+    }
+}
+
+/// The branch `expr` gives the value of over `row`, when it is an `IF`, `CASE`
+/// or `NULLIF`.
+fn chosen<'e>(expr: &'e Expr, schema: &Schema, row: &[Value]) -> Option<&'e Expr> {
+    let holds = |e: &Expr| predicate::matches(e, schema, row).unwrap_or(false);
+    match expr {
+        Expr::Nested(e) => Some(e),
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            let met = conditions.iter().position(|condition| match operand {
+                None => holds(condition),
+                Some(operand) => holds(&Expr::BinaryOp {
+                    left: operand.clone(),
+                    op: BinaryOperator::Eq,
+                    right: Box::new(condition.clone()),
+                }),
+            });
+            met.map_or(else_result.as_deref(), |at| results.get(at))
+        }
+        Expr::Function(_) if keeps_bit(expr) => {
+            let Expr::Function(f) = expr else { return None };
+            match function_arg_exprs(f).ok()?.as_slice() {
+                [condition, yes, no] => Some(if holds(condition) { *yes } else { *no }),
+                [first, _] => Some(*first),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// [`bit_text`] for a regular expression, which takes a BIT with text where it
 /// refuses any other binary string.
-pub(crate) fn bit_pattern(v: Value, expr: &Expr, schema: &Schema) -> Value {
-    match bit_text(v, expr, schema) {
+pub(crate) fn bit_pattern(v: Value, expr: &Expr, schema: &Schema, row: &[Value]) -> Value {
+    match bit_text(v, expr, schema, row) {
         Value::Bytes(bytes) if bit_width(expr, schema).is_some() => {
             Value::Text(String::from_utf8_lossy(&bytes).into_owned())
         }
@@ -808,8 +967,8 @@ pub(crate) fn bit_pattern(v: Value, expr: &Expr, schema: &Schema) -> Value {
 
 /// `v`, the value of `expr`, as a reader of text gets it (see
 /// [`temporal_text`] and [`bit_text`]).
-pub(crate) fn text_value(v: Value, expr: &Expr, schema: &Schema) -> Value {
-    temporal_text(bit_text(v, expr, schema), expr, schema)
+pub(crate) fn text_value(v: Value, expr: &Expr, schema: &Schema, row: &[Value]) -> Value {
+    temporal_text(bit_text(v, expr, schema, row), expr, schema)
 }
 
 /// `v`, of type `own` where known, as a value of `ty`.
@@ -969,7 +1128,8 @@ fn may_differ(expr: &Expr) -> bool {
 /// The type a result column of `expr` has when `expr` is one of these
 /// functions and its common type is known.
 pub(crate) fn column_type(expr: &Expr, column: predicate::ColumnOf<'_>) -> Option<Typed> {
-    if !matches!(expr, Expr::Function(f) if crate::storedfn::of_call(f).is_some()) {
+    let called = matches!(expr, Expr::Function(f) if crate::storedfn::of_call(f).is_some());
+    if !called && !predicate::is_bit_field(expr) {
         branches(expr)?;
     }
     let column = |e: &Expr| column(e).map(|c| Typed::of_column(&c.ty, &c.result_metadata));
@@ -988,6 +1148,19 @@ pub(crate) fn expression_typed(expr: &Expr, column: predicate::ColumnOf<'_>) -> 
     static_type(expr, &column, MAX_DEPTH)
 }
 
+/// `MIN` and `MAX` of a BIT an expression gives are its bytes.
+pub(crate) fn store_bit(metadata: &mut ResultColumnMetadata) {
+    metadata.bit_item = metadata.bit_item.map(|item| BitItem::Bytes(item.width()));
+}
+
+/// The BIT an expression of type `typed` gives.
+pub(crate) fn bit_item(typed: &Typed) -> Option<BitItem> {
+    typed
+        .bit
+        .map(BitItem::Bytes)
+        .or(typed.bit_digits.map(BitItem::Digits))
+}
+
 /// Give `metadata` what `typed` says of a column.
 pub(crate) fn describe(metadata: &mut ResultColumnMetadata, typed: &Typed) {
     metadata.fractional_digits = match typed.ty {
@@ -996,6 +1169,7 @@ pub(crate) fn describe(metadata: &mut ResultColumnMetadata, typed: &Typed) {
     };
     metadata.year = typed.year;
     metadata.bit = None;
+    metadata.bit_item = bit_item(typed);
     metadata.declared_int = typed.declared_int;
 }
 
@@ -1003,7 +1177,33 @@ pub(crate) fn describe(metadata: &mut ResultColumnMetadata, typed: &Typed) {
 /// row, so that it can hold all of them: by its common type where that is
 /// known, else by the common type of the values -- not by the first one, which
 /// says nothing of the rest.
+///
+/// `form` is `expr` with its subqueries' values in it, which tell a BIT.
 pub(crate) fn settle(
+    column: &mut ColumnDef,
+    expr: &Expr,
+    form: &Expr,
+    column_of: predicate::ColumnOf<'_>,
+    rows: &mut [Vec<Value>],
+    index: usize,
+) {
+    settle_type(column, expr, column_of, rows, index);
+    if column.ty == ColumnType::UInt && column.result_metadata.bit_width().is_none() {
+        let typed = |e: &Expr| column_of(e).map(|c| Typed::of_column(&c.ty, &c.result_metadata));
+        let item = static_type(form, &typed, MAX_DEPTH)
+            .as_ref()
+            .and_then(bit_item);
+        match (item, crate::assign::same(expr)) {
+            // `(b)` is the column.
+            (Some(BitItem::Bytes(width)), Expr::Identifier(_) | Expr::CompoundIdentifier(_)) => {
+                column.result_metadata.bit = Some(width);
+            }
+            _ => column.result_metadata.bit_item = item,
+        }
+    }
+}
+
+fn settle_type(
     column: &mut ColumnDef,
     expr: &Expr,
     column_of: predicate::ColumnOf<'_>,

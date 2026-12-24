@@ -162,7 +162,11 @@ fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultCol
         // ... UNION SELECT 100000` was sent as a YEAR, which 100000 cannot be,
         // and the binary protocol dropped the connection mid-result.
         metadata.year &= other.year;
-        metadata.bit = metadata.bit.zip(other.bit).map(|(a, b)| a.max(b));
+        metadata.bit = metadata
+            .bit_width()
+            .zip(other.bit_width())
+            .map(|(a, b)| a.max(b));
+        metadata.bit_item = None;
         metadata.zerofill &= other.zerofill;
         // An interval's text only when every branch's is, and then the
         // text MySQL writes to the set operation's temporary table.

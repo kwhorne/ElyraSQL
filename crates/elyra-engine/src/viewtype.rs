@@ -1044,6 +1044,8 @@ fn function(f: &Function, column_of: &dyn Fn(&Expr) -> Option<ViewColumn>) -> Op
             varbinary(n + (n >> 12) + (n >> 14) + (n >> 25) + 18)
         }
         "uncompress" => named("longblob", true),
+        "aes_encrypt" => varbinary(crate::aes::encrypted_length(bytes_of(&arg(0)?))),
+        "aes_decrypt" => varbinary(char_length(&arg(0)?)),
         "random_bytes" => named("blob", true),
         "concat_ws" => {
             let parts = args.iter().map(|e| ty(e)).collect::<Option<Vec<_>>>()?;

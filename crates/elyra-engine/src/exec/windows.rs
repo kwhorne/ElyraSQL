@@ -203,6 +203,7 @@ pub(super) fn window_rows(
         // is an integer.
         column.result_metadata.year = false;
         column.result_metadata.bit = None;
+        column.result_metadata.bit_item = None;
         // `COALESCE(LAG(d) OVER w, 0)`: MySQL's type where its rules give a
         // number, not the first row's.
         if let Some(ty) = crate::viewtype::numeric_result_type(expr, &|e| {
@@ -690,6 +691,7 @@ impl<'a> Partitioned<'a> {
         // An INT is a BIGINT here, and no key of its table.
         metadata.declared_int = None;
         metadata.bit = None;
+        metadata.bit_item = None;
         metadata.number = metadata.number.map(elyra_core::DeclaredNumber::of_value);
         metadata.primary_key = false;
         metadata.unique_key = false;
@@ -839,6 +841,25 @@ impl<'a> Partitioned<'a> {
             }
             return Ok((column, out));
         }
+        // A BIT in a document is one of it: `JSON_ARRAYAGG(b) OVER ()`.
+        let document = match (name, args) {
+            ("json_arrayagg", [e]) | ("json_objectagg", [_, e]) => {
+                aggregate::bit_document(e, self.schema)
+            }
+            _ => None,
+        };
+        let documents: Vec<&Expr>;
+        let args = match (&document, args) {
+            (Some(document), [key, _]) => {
+                documents = vec![key, document];
+                &documents
+            }
+            (Some(document), _) => {
+                documents = vec![document];
+                &documents
+            }
+            _ => args,
+        };
         let (argument, values) = self.argument(args, 0, check)?;
         // In the window's order, so a frame is a slice.
         let values: Vec<Value> = {

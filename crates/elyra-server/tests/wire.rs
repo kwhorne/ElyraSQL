@@ -21445,8 +21445,9 @@ async fn a_year_united_with_an_integer_is_not_a_year() {
 
 /// A value outside a TINYINT's range is refused where it would be stored:
 /// in `CREATE TABLE ... AS SELECT`, as a DEFAULT (1067), and by an ALTER that
-/// narrows the column, in any mode. Each used to be stored, and the binary
-/// protocol then dropped the connection reading it.
+/// narrows the column, which clips it outside strict mode, as in MySQL. Each
+/// used to be stored, and the binary protocol then dropped the connection
+/// reading it.
 #[tokio::test]
 async fn a_tinyint_never_holds_what_it_cannot() {
     let srv = TestServer::start().await;
@@ -21471,19 +21472,24 @@ async fn a_tinyint_never_holds_what_it_cannot() {
         assert_eq!(code(e), 1067, "{sql}");
     }
     c.query_drop("INSERT INTO dt VALUES (1000)").await.unwrap();
-    c.query_drop("SET SESSION sql_mode = ''").await.unwrap();
     let e = c
         .query_drop("ALTER TABLE dt MODIFY id TINYINT")
         .await
         .unwrap_err();
     assert_eq!(code(e), 1264);
+    c.query_drop("SET SESSION sql_mode = ''").await.unwrap();
+    c.query_drop("ALTER TABLE dt MODIFY id TINYINT")
+        .await
+        .unwrap();
+    let raised: Option<(String, u16, String)> = c.query_first("SHOW WARNINGS").await.unwrap();
+    assert_eq!(raised.map(|(_, code, _)| code), Some(1264));
     c.query_drop("SET SESSION sql_mode = DEFAULT")
         .await
         .unwrap();
     let mode: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
     assert!(mode.contains("STRICT_TRANS_TABLES"), "{mode}");
     let ids: Vec<i64> = c.exec("SELECT id FROM dt", ()).await.unwrap();
-    assert_eq!(ids, [1000]);
+    assert_eq!(ids, [127]);
 }
 
 /// An administrator through a role is one everywhere: in the statements the

@@ -863,6 +863,7 @@ pub fn build_plan(
                             ident_index(e, schema).map(|i| schema.columns[i].clone())
                         }) {
                             crate::hybrid::describe(&mut metadata, &typed);
+                            crate::hybrid::store_bit(&mut metadata);
                         }
                     }
                     match (func, agg_arg(f).0) {
@@ -927,6 +928,10 @@ pub fn build_plan(
                 settle_hybrid(&mut out_cols, expr, &|e| {
                     ident_index(e, schema).map(|i| schema.columns[i].clone())
                 });
+                // An integer in MySQL's temporary table.
+                if let Some(column) = out_cols.last_mut() {
+                    column.result_metadata.bit_item = None;
+                }
                 describe_last(&mut out_cols, expr, schema);
                 plan.push(OutCol::Computed(Box::new(expr.clone())));
             }
@@ -1065,10 +1070,20 @@ fn interval_number(func: AggFunc, distinct: bool, e: &Expr, schema: &Schema) -> 
     })
 }
 
+/// Whether the aggregate `f` has an `ORDER BY`: `GROUP_CONCAT(b ORDER BY id)`
+/// joins a BIT's digits, which MySQL has sorted as such.
+fn is_ordered(f: &sqlparser::ast::Function) -> bool {
+    use sqlparser::ast::FunctionArgumentClause;
+    matches!(&f.args, FunctionArguments::List(list)
+        if list.clauses.iter().any(|c| matches!(c, FunctionArgumentClause::OrderBy(_))))
+}
+
 /// The BIT `e` as the value it is in a document: `CAST(e AS JSON)`. `None`
 /// for anything else.
-fn bit_document(e: &Expr, schema: &Schema) -> Option<Expr> {
-    crate::hybrid::bit_width(e, schema)?;
+pub(crate) fn bit_document(e: &Expr, schema: &Schema) -> Option<Expr> {
+    if !crate::hybrid::is_bit(e, schema) {
+        return None;
+    }
     Some(Expr::Cast {
         kind: sqlparser::ast::CastKind::Cast,
         expr: Box::new(e.clone()),
@@ -1091,6 +1106,17 @@ fn text_number(func: AggFunc, e: &Expr, schema: &Schema) -> Result<Option<Expr>>
         | AggFunc::VarSamp => (BinaryOperator::Plus, "0e0"),
         AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor => (BinaryOperator::BitwiseOr, "0"),
         AggFunc::JsonArrayAgg => return Ok(bit_document(e, schema)),
+        AggFunc::GroupConcat => {
+            let bytes = crate::hybrid::bit_width(e, schema).is_some();
+            return Ok(
+                (bytes && crate::hybrid::joins_bytes(e)).then(|| Expr::Cast {
+                    kind: sqlparser::ast::CastKind::Cast,
+                    expr: Box::new(e.clone()),
+                    data_type: sqlparser::ast::DataType::Binary(None),
+                    format: None,
+                }),
+            );
+        }
         _ => return Ok(None),
     };
     let bits = zero == "0";
@@ -1186,7 +1212,7 @@ fn register_agg(
     let number;
     // MySQL has no warning for a string of `SUM(DISTINCT s)`.
     let read = arg_expr
-        .filter(|_| !distinct)
+        .filter(|_| !distinct && !(func == AggFunc::GroupConcat && is_ordered(f)))
         .map(|e| text_number(func, e, schema))
         .transpose()?;
     let arg_expr = match read.flatten() {
@@ -1246,7 +1272,10 @@ fn register_agg(
         func = AggFunc::CountStar;
     }
     let binary = func == AggFunc::GroupConcat
-        && arg_expr.is_some_and(|e| collationfn::is_binary_text(e, schema));
+        && arg_expr.is_some_and(|e| {
+            collationfn::is_binary_text(e, schema)
+                && (crate::hybrid::joins_bytes(e) || !crate::hybrid::is_bit(e, schema))
+        });
     // A `DATETIME(3)` sums at scale 3, as MySQL's does: its fraction is the
     // number's (`20240115103000.125`).
     let temporal_digits = arg
@@ -1867,7 +1896,21 @@ fn aggregate_column(
     }
     if matches!(spec.func, AggFunc::Min | AggFunc::Max) {
         let arg = spec.arg_col?;
-        column.result_metadata.bit = schema.columns.get(arg).and_then(|c| c.result_metadata.bit);
+        match schema.columns.get(arg) {
+            Some(c) => {
+                column.result_metadata.bit = c.result_metadata.bit;
+                column.result_metadata.bit_item = c.result_metadata.bit_item;
+            }
+            None => {
+                let arg = arg_exprs.get(arg - schema.columns.len())?;
+                let column_of =
+                    |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+                if let Some(typed) = crate::hybrid::column_type(arg, &column_of) {
+                    column.result_metadata.bit_item = crate::hybrid::bit_item(&typed);
+                }
+            }
+        }
+        crate::hybrid::store_bit(&mut column.result_metadata);
         column.result_metadata.fractional_digits = match schema.columns.get(arg) {
             Some(c) => c.result_metadata.fractional_digits,
             None => crate::predicate::fractional_digits_with(

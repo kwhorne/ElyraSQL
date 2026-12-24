@@ -131,7 +131,13 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         Expr::Nested(e) => eval_row(e, schema, row),
         // `COLLATE` changes how a value compares, not the value; the comparison
         // finds it through `cmp_collation`.
-        Expr::Collate { expr, .. } => eval_row(expr, schema, row),
+        Expr::Collate { expr: e, .. } => {
+            let value = eval_row(e, schema, row)?;
+            Ok(match value {
+                Value::Int(bits) if is_bit_field(expr) => Value::UInt(bits as u64),
+                value => value,
+            })
+        }
         Expr::Identifier(id) => {
             // System variables: `@@var`, `@@session.var`, `@@global.var`.
             if id.value.starts_with("@@") {
@@ -528,7 +534,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             ..
         } => {
             let operand = |e: &Expr| -> Result<Value> {
-                let v = crate::hybrid::bit_pattern(eval_row(e, schema, row)?, e, schema);
+                let v = crate::hybrid::bit_pattern(eval_row(e, schema, row)?, e, schema, row);
                 Ok(crate::hybrid::temporal_text(v, e, schema))
             };
             let text = operand(expr)?;
@@ -1003,7 +1009,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             ) {
                 for (v, e) in vals.iter_mut().zip(&args) {
                     let own = std::mem::replace(v, Value::Null);
-                    *v = crate::hybrid::bit_text(own, e, schema);
+                    *v = crate::hybrid::bit_json(own, e, schema, row);
                 }
             }
             if vals.iter().any(|v| matches!(v, Value::Bytes(_))) {
@@ -1076,7 +1082,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             // As strings, whatever they are: `STRCMP(10, 9)` is -1.
             let text = |v: Value, e: &Expr| match v {
                 Value::Text(_) | Value::Bytes(_) => v,
-                v => match crate::hybrid::text_value(v, e, schema) {
+                v => match crate::hybrid::text_value(v, e, schema, row) {
                     v @ (Value::Text(_) | Value::Bytes(_)) => v,
                     v => Value::Text(v.to_wire_string().unwrap_or_default()),
                 },
@@ -1204,7 +1210,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         };
         for (i, (v, e)) in argv.iter_mut().zip(&args_exprs).enumerate() {
             if !numbers.contains(&i) {
-                *v = read(std::mem::replace(v, Value::Null), e, schema);
+                *v = read(std::mem::replace(v, Value::Null), e, schema, row);
             }
         }
     }
@@ -1247,7 +1253,7 @@ pub(crate) fn opaque(bytes: &[u8], e: &Expr, schema: &Schema) -> String {
     let column = is_column_ref(e).then(|| column_of(e, schema)).flatten();
     // A BLOB type is known by its length; a TINYBLOB has a VARBINARY's.
     let kind = match column.map(|c| c.result_metadata.character_max_length) {
-        _ if crate::hybrid::bit_width(e, schema).is_some() => BIT,
+        _ if crate::hybrid::is_bit(e, schema) => BIT,
         None => VARCHAR,
         Some(None | Some(65_535)) => BLOB,
         Some(Some(16_777_215)) => MEDIUM_BLOB,
@@ -2662,6 +2668,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "uuid_short" => arity == 0,
         "maketime" => arity == 3,
         "log" | "atan" | "atan2" | "uuid_to_bin" | "bin_to_uuid" => (1..=2).contains(&arity),
+        "aes_encrypt" | "aes_decrypt" => (2..=6).contains(&arity),
         "locate" | "format" | "regexp_like" => (2..=3).contains(&arity),
         "regexp_substr" => (2..=5).contains(&arity),
         "regexp_instr" => (2..=6).contains(&arity),
@@ -3472,6 +3479,7 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
     use sqlparser::ast::DataType as D;
     match expr {
         Expr::Nested(e) => static_temporal(e, column),
+        Expr::Collate { expr: e, .. } if field(expr).is_some() => static_temporal(e, column),
         Expr::Cast { data_type, .. } => match data_type {
             D::Date => Some((Temporal::Date, 0)),
             D::Datetime(_) | D::Timestamp(..) => {
@@ -5628,7 +5636,7 @@ fn eval_quiet_arithmetic(
 #[inline(never)]
 fn eval_as_text(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
     let v = eval_row(e, schema, row)?;
-    Ok(crate::hybrid::text_value(v, e, schema))
+    Ok(crate::hybrid::text_value(v, e, schema, row))
 }
 
 /// The functions that read a number they are given as an integer.
@@ -5708,15 +5716,15 @@ fn eval_operand_as(
     }
     let v = eval_row(e, schema, row)?;
     Ok(match ty {
-        D::Binary(_) | D::Varbinary(_) => crate::hybrid::bit_text(v, e, schema),
-        D::JSON => match crate::hybrid::bit_text(v, e, schema) {
+        D::Binary(_) | D::Varbinary(_) => crate::hybrid::bit_text(v, e, schema, row),
+        D::JSON => match crate::hybrid::bit_json(v, e, schema, row) {
             // Of the BIT; a cast of any other binary string is refused.
-            Value::Bytes(bytes) if crate::hybrid::bit_width(e, schema).is_some() => Value::Json(
+            Value::Bytes(bytes) if crate::hybrid::is_bit(e, schema) => Value::Json(
                 elyra_core::json::Json::opaque(&bytes, elyra_core::json::BIT).to_json_string(),
             ),
             v => v,
         },
-        ty if crate::hybrid::is_text_type(ty) => crate::hybrid::text_value(v, e, schema),
+        ty if crate::hybrid::is_text_type(ty) => crate::hybrid::text_value(v, e, schema, row),
         _ => v,
     })
 }
@@ -6581,6 +6589,19 @@ const READ: &str = "\0";
 /// `value`, read from `column`, as an operand that compares as the column
 /// does.
 pub(crate) fn read_from(value: Expr, column: &ColumnDef) -> Expr {
+    if let (Expr::Value(SqlValue::Number(..)), Some(width)) =
+        (&value, column.result_metadata.bit_width())
+    {
+        let kind = match column.result_metadata.bit {
+            Some(_) => FIELD_BIT,
+            None => FIELD_BIT_ITEM,
+        };
+        let name = sqlparser::ast::Ident::new(format!("{kind}{width}"));
+        return Expr::Collate {
+            expr: Box::new(value),
+            collation: sqlparser::ast::ObjectName(vec![name]),
+        };
+    }
     let level = column.result_metadata.coercibility.unwrap_or(2);
     let collation = match (&value, column.collation) {
         (Expr::Value(SqlValue::HexStringLiteral(_)), _) => "binary",
@@ -6618,6 +6639,76 @@ pub(crate) fn read_as(literal: &str, collation: &str) -> String {
     format!("({literal} COLLATE `{READ}2{collation}`)")
 }
 
+/// What a value put in the place of a column or variable is, where its
+/// literal does not tell: a BIT, or a date MySQL copies field to field (see
+/// [`crate::assign`]). It is written as [`READ`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    Bit(u8),
+    /// The value of a scalar subquery (see [`elyra_core::BitItem`]).
+    BitItem(u8),
+    Date,
+}
+
+const FIELD_BIT: &str = "\0bit";
+const FIELD_BIT_ITEM: &str = "\0item";
+const FIELD_DATE: &str = "\0date";
+
+/// `literal`, the text of the value `v` of a field, to put into a statement's
+/// text in its place. `bit` is the field's width when it is a BIT, and `dates`
+/// whether the statement may store a date (see [`stores_values`]).
+pub(crate) fn field_literal(v: &Value, bit: Option<u8>, dates: bool, literal: String) -> String {
+    match (v, bit) {
+        (Value::UInt(bits), Some(width)) => format!("({bits} COLLATE `{FIELD_BIT}{width}`)"),
+        (Value::Date(_), _) if dates && literal.starts_with("DATE") => {
+            format!("(({literal}) COLLATE `{FIELD_DATE}`)")
+        }
+        _ => literal,
+    }
+}
+
+/// Whether `sql` may store what is put in it in a column or a variable: a
+/// statement that does, or an expression.
+pub(crate) fn stores_values(sql: &str) -> bool {
+    let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic());
+    let word = word.into_iter().next().unwrap_or_default();
+    !["select", "with", "delete", "call", "create", "set"]
+        .iter()
+        .any(|other| word.eq_ignore_ascii_case(other))
+}
+
+/// What field `e` is the value of (see [`field_literal`]).
+pub(crate) fn field(e: &Expr) -> Option<Field> {
+    let collation = match e {
+        Expr::Nested(e) => return field(e),
+        Expr::Collate { collation, .. } => collation,
+        _ => return None,
+    };
+    let [name] = collation.0.as_slice() else {
+        return None;
+    };
+    if name.value == FIELD_DATE {
+        return Some(Field::Date);
+    }
+    match name.value.strip_prefix(FIELD_BIT) {
+        Some(width) => width.parse().ok().map(Field::Bit),
+        None => {
+            let width = name.value.strip_prefix(FIELD_BIT_ITEM)?;
+            width.parse().ok().map(Field::BitItem)
+        }
+    }
+}
+
+/// Whether `e` is the value of a BIT, which is unsigned.
+pub(crate) fn is_bit_field(e: &Expr) -> bool {
+    matches!(field(e), Some(Field::Bit(_) | Field::BitItem(_)))
+}
+
+/// Whether `collation` marks a value rather than being one a statement wrote.
+fn is_mark(collation: &sqlparser::ast::ObjectName) -> bool {
+    matches!(collation.0.as_slice(), [name] if name.value.starts_with(READ))
+}
+
 /// The collation and coercibility [`read_from`] wrote a value with.
 pub(crate) fn read_collation(collation: &sqlparser::ast::ObjectName) -> Option<(&str, i64)> {
     let [name] = collation.0.as_slice() else {
@@ -6631,7 +6722,7 @@ pub(crate) fn read_collation(collation: &sqlparser::ast::ObjectName) -> Option<(
 /// The value [`read_from`] wrote with its column's collation.
 pub(crate) fn read_value(e: &Expr) -> Option<&Expr> {
     match e {
-        Expr::Collate { expr, collation } => read_collation(collation).map(|_| expr.as_ref()),
+        Expr::Collate { expr, collation } => is_mark(collation).then_some(expr.as_ref()),
         Expr::Nested(inner) => read_value(inner),
         _ => None,
     }
@@ -6691,7 +6782,7 @@ impl sqlparser::ast::Visitor for CollateNames<'_> {
     type Break = ();
     fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
         if let Expr::Collate { collation, .. } = e {
-            let written = read_collation(collation).is_none();
+            let written = !is_mark(collation);
             if let Some(name) = collation.0.last().filter(|_| written) {
                 if let Err(error) = Collation::explicit(&name.value) {
                     *self.0 = Some(error);

@@ -176,9 +176,7 @@ judge fit before deploying.
   'x' AND ...` warns without MySQL's 1525 or its per-row text; note 1265 for
   a datetime's time cut off by a DATE column; 1690 for `CAST(-1e20 AS
   SIGNED)`; a date with a zero month or day kept as it is without
-  `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265); 1048 for
-  NULL in a NOT NULL column of a multi-row INSERT outside strict mode
-  (ElyraSQL refuses the statement, as MySQL refuses a single row), and
+  `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265), and
   1007/1305/1360 for `CREATE DATABASE IF NOT EXISTS` and `DROP
   PROCEDURE|FUNCTION|TRIGGER IF EXISTS`. An UPDATE's warnings name the row
   by its place among the rows it matched; MySQL counts the rows it read.
@@ -689,7 +687,9 @@ judge fit before deploying.
   grouped into bounded 50,000-row insert units to amortize parsing and durable
   commits without allowing an individual statement to grow indefinitely. Client-
   side `LOAD DATA LOCAL INFILE` (streaming the file over the wire) is not
-  supported.
+  supported. A `SET` clause and `@variables` in the column list are 1235 (since
+  the next release; the `SET` was ignored). `CHARACTER SET`, `LINES STARTING BY`
+  and `ESCAPED BY` are ignored.
 - Authentication offers `mysql_native_password` (default) and
   `caching_sha2_password` (MySQL 8's default; opt-in via `ELYRASQL_AUTH_PLUGIN`).
   Connection salts come from the OS CSPRNG. `caching_sha2_password` runs full

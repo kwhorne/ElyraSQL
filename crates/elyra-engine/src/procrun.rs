@@ -13,6 +13,7 @@ use std::pin::Pin;
 
 use elyra_core::{Error, Privilege, Result, Schema, Value};
 
+use crate::assign;
 use crate::diag::{self, Condition, Diagnostics, Level};
 use crate::proc::{self, Flow, HandlerKind, ProcCtx, ProcStmt, SetTarget};
 use crate::routine_check::sp_error;
@@ -62,6 +63,8 @@ pub(crate) struct TriggerRow<'r> {
     /// A BEFORE trigger, which may change `NEW`.
     pub(crate) before: bool,
     pub(crate) row_number: usize,
+    /// The columns the trigger has set to NULL (see [`crate::trigger::before`]).
+    pub(crate) nulled: Vec<usize>,
 }
 
 /// What evaluating a condition of control flow came to.
@@ -148,6 +151,23 @@ impl Frame<'_> {
             .find(|c| crate::predicate::identifier_eq(&c.name, &names[1]))?;
         let value = self.operand(&Operand::Qualified(names)).ok()??;
         Some(target.column_source(value, column))
+    }
+
+    /// `value`, of the expression `expr`, as `target` stores it (see
+    /// [`crate::assign`]).
+    fn adapted(&self, value: Value, expr: &str, target: Option<assign::Target>) -> Result<Value> {
+        let Some(target) = target else {
+            return Ok(value);
+        };
+        let mut failed = None;
+        let value = assign::adapt(value, target, || match self.with_variables(expr) {
+            Ok(expr) => assign::Source::of_text(&expr),
+            Err(error) => {
+                failed = Some(error);
+                assign::Source::COMPUTED
+            }
+        });
+        failed.map_or(Ok(value), Err)
     }
 
     fn operand(&self, operand: &Operand) -> Result<Option<Value>> {
@@ -760,7 +780,13 @@ impl Runner<'_> {
         let (value, source) = match known.and_then(|ty| frame.field(expr, ty)) {
             Some(field) => field,
             None => match self.eval(expr, frame).await {
-                Ok(value) => (value, Source::of_literal(expr)),
+                Ok(value) => {
+                    let target = known.map(VarType::target);
+                    (
+                        frame.adapted(value, expr, target)?,
+                        Source::of_literal(expr),
+                    )
+                }
                 Err(error) => {
                     frame.env.insert(name.to_ascii_lowercase(), Value::Null);
                     return Err(error);
@@ -781,10 +807,12 @@ impl Runner<'_> {
                         let _strict = diag::strict_write(self.sess.strict_sql_mode());
                         match ty.as_ref().and_then(|ty| frame.field(expr, ty)) {
                             Some(field) => Ok(field),
-                            None => self
-                                .eval(expr, frame)
-                                .await
-                                .map(|value| (value, Source::of_literal(expr))),
+                            None => match self.eval(expr, frame).await {
+                                Ok(value) => frame
+                                    .adapted(value, expr, ty.as_ref().map(VarType::target))
+                                    .map(|value| (value, Source::of_literal(expr))),
+                                Err(error) => Err(error),
+                            },
                         }
                     }
                     None => Ok((Value::Null, Source::Computed)),
@@ -893,7 +921,9 @@ impl Runner<'_> {
         };
         let (schema, number) = (row.schema, row.row_number);
         let new = row.new.as_deref_mut().ok_or_else(no_new_row)?;
-        exec::set_new_column(self.sess, schema, new, column, value, number)
+        let at = exec::set_new_column(self.sess, schema, new, column, value, number)?;
+        crate::trigger::note_null(&mut row.nulled, new, at);
+        Ok(())
     }
 
     async fn set(&self, target: &SetTarget, expr: &str, frame: &mut Frame<'_>) -> Result<()> {
@@ -911,6 +941,13 @@ impl Runner<'_> {
                     let _strict = diag::strict_write(self.sess.strict_sql_mode());
                     self.eval(expr, frame).await?
                 };
+                let target = frame.row.as_ref().and_then(|row| {
+                    let mut columns = row.schema.columns.iter();
+                    columns
+                        .find(|c| crate::predicate::identifier_eq(&c.name, column))
+                        .map(assign::Target::of)
+                });
+                let value = frame.adapted(value, expr, target)?;
                 return self.set_new(column, value, frame);
             }
             // A bare name is a variable of the program when it has one of the
@@ -1164,6 +1201,12 @@ impl Runner<'_> {
                     let source = match value {
                         Value::Text(_) => Source::Varchar,
                         _ => Source::Computed,
+                    };
+                    let value = match frame.ctx.var_types.get(&var.to_ascii_lowercase()) {
+                        Some(ty) => {
+                            assign::adapt(value, ty.target(), || assign::Source::column(None))
+                        }
+                        None => value,
                     };
                     self.assign(var, value, &source, frame)?;
                 }

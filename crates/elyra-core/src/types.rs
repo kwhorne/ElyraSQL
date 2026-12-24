@@ -150,6 +150,9 @@ pub struct ResultColumnMetadata {
     /// it. Held here rather than in [`ColumnType`] because the storage type is
     /// bincode-encoded into the catalog by position.
     pub character_max_length: Option<u32>,
+    /// A TEXT or BLOB column of any size, which MySQL stores a BIT column's
+    /// bytes in where a VARCHAR gets its digits.
+    pub long_text: bool,
     /// Fractional-second digits of a DATETIME, TIMESTAMP or TIME: the `3` of
     /// `DATETIME(3)`, 0 for a plain `DATETIME`. A value written to the column
     /// is rounded to it and sent with exactly that many digits, as in MySQL.
@@ -164,6 +167,8 @@ pub struct ResultColumnMetadata {
     /// The width of a `BIT(n)` column, and of `MIN`/`MAX` of one. Its value
     /// is an unsigned integer, sent as the bytes the width takes.
     pub bit: Option<u8>,
+    /// The BIT an expression gives (see [`BitItem`]).
+    pub bit_item: Option<BitItem>,
     /// A YEAR column's own value, which MySQL describes as `ZEROFILL` and
     /// sends four digits wide (`0000`); an expression's YEAR goes out as it
     /// is (`0`).
@@ -196,6 +201,32 @@ pub struct ResultColumnMetadata {
     /// a literal's. `None` is a column's, 2. A derived table's column keeps
     /// it, as in MySQL.
     pub coercibility: Option<u8>,
+}
+
+/// A BIT that an expression gives and no column holds: MySQL sends it as a
+/// BIT of the width here, and writes its number to a temporary table, whose
+/// column is an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitItem {
+    /// Of `IF`, `CASE`, `NULLIF` or a scalar subquery: the bytes.
+    Bytes(u8),
+    /// Of `COALESCE`, `IFNULL`, `GREATEST` or `LEAST`: the number's digits.
+    Digits(u8),
+}
+
+impl BitItem {
+    pub fn width(self) -> u8 {
+        match self {
+            BitItem::Bytes(width) | BitItem::Digits(width) => width,
+        }
+    }
+}
+
+impl ResultColumnMetadata {
+    /// The width of the BIT the column is sent as.
+    pub fn bit_width(&self) -> Option<u8> {
+        self.bit.or(self.bit_item.map(BitItem::width))
+    }
 }
 
 /// What a column holding an interval's text (see
@@ -442,9 +473,11 @@ mod schema_metadata_tests {
                     unique_key: index == 1,
                     auto_increment: index == 0,
                     character_max_length: Some(64),
+                    long_text: false,
                     fractional_digits: None,
                     year: false,
                     bit: None,
+                    bit_item: None,
                     zerofill: false,
                     hybrid: false,
                     declared_int: None,

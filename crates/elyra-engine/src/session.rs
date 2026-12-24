@@ -1408,6 +1408,12 @@ impl Session {
             "time_zone" => self.set_time_zone(&setting.text())?,
             "max_error_count" => self.diagnostics.set_max_error_count(setting.number()),
             "sql_notes" => self.diagnostics.set_sql_notes(on()),
+            "block_encryption_mode" => {
+                let mode = setting.text();
+                let place = crate::aes::MODES.iter().position(|m| *m == mode);
+                self.diagnostics
+                    .set_encryption_mode(place.unwrap_or(0) as u8);
+            }
             name => {
                 return Err(Error::Unsupported(format!(
                     "session variable is not supported: {name}"
@@ -2239,6 +2245,10 @@ impl Session {
                 Value::Int(i64::try_from(self.diagnostics.max_error_count()).unwrap_or(i64::MAX))
             }
             "sql_notes" => Value::Int(i64::from(self.diagnostics.sql_notes())),
+            "block_encryption_mode" => {
+                let mode = usize::from(self.diagnostics.encryption_mode());
+                Value::Text(crate::aes::MODES[mode].into())
+            }
             _ => {
                 let kept = self.kept_vars.lock().unwrap().get(name).cloned();
                 kept.unwrap_or_else(|| crate::predicate::system_var(raw))
