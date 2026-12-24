@@ -174,9 +174,7 @@ judge fit before deploying.
   'x' AND ...` warns without MySQL's 1525 or its per-row text; note 1265 for
   a datetime's time cut off by a DATE column; 1690 for `CAST(-1e20 AS
   SIGNED)`; a date with a zero month or day kept as it is without
-  `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265); 1048 for
-  NULL in a NOT NULL column of a multi-row INSERT outside strict mode
-  (ElyraSQL refuses the statement, as MySQL refuses a single row), and
+  `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265), and
   1007/1305/1360 for `CREATE DATABASE IF NOT EXISTS` and `DROP
   PROCEDURE|FUNCTION|TRIGGER IF EXISTS`. An UPDATE's warnings name the row
   by its place among the rows it matched; MySQL counts the rows it read.

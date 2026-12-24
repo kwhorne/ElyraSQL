@@ -2204,7 +2204,9 @@ pub(crate) fn strip_any_value<V: sqlparser::ast::VisitMut + Visit>(node: &mut V)
                             list.args.as_mut_slice()
                         {
                             let arg = std::mem::replace(arg, Expr::Value(SqlValue::Null));
-                            *expr = Expr::Nested(Box::new(arg));
+                            // Two pairs tell it from a column in one
+                            // (see `assign::same`).
+                            *expr = Expr::Nested(Box::new(Expr::Nested(Box::new(arg))));
                         }
                     }
                 }

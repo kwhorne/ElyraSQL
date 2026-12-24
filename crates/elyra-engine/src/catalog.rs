@@ -292,9 +292,11 @@ impl TableDef {
                 // Filled in by `load` from the declared-type sidecar, which is
                 // a separate storage key and so not reachable from here.
                 character_max_length: None,
+                long_text: false,
                 fractional_digits: None,
                 year: false,
                 bit: None,
+                bit_item: None,
                 zerofill: false,
                 hybrid: false,
                 declared_int: None,
@@ -983,6 +985,7 @@ impl ColumnDeclaration {
         metadata.character_max_length = self
             .character_maximum_length
             .and_then(|length| u32::try_from(length).ok());
+        metadata.long_text = self.data_type.ends_with("text") || self.data_type.ends_with("blob");
         metadata.fractional_digits = self.fractional_digits(time_marked);
         metadata.year = self.data_type == "year";
         metadata.zerofill = metadata.year;

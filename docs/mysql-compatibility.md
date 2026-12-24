@@ -179,6 +179,18 @@ Since 1.13.40, measured against MySQL 8.4.3.
   with a warning only: `mysqldump` files turn strict mode off. Find them with
   `SELECT * FROM t WHERE ABS(a) >= 1000` for a `DECIMAL(5,2)`, and give the
   column a type that holds them.
+- **A date or time in a numeric column is its number**, since the next release:
+  `20200102`, `20200102030405`, `-10203`, with the fraction rounded or kept as
+  the column's type has it, and 1264 out of its range. It was 1366. This holds
+  for literals, `CAST`, functions and columns, in `INSERT`, `UPDATE`, `REPLACE`,
+  `ON DUPLICATE KEY UPDATE`, `SET NEW.col`, variables and defaults. As in
+  MySQL, a `DATE` *column* copied to a `BIGINT`, `DECIMAL` or `DOUBLE` column
+  gets a time of zeros (`20200102000000`) where `DATE '2020-01-02'` does not,
+  and a value that MySQL passes on as text -- of a user variable, `IF`,
+  `COALESCE` or a subquery -- is read as text.
+- **Text that is not a number** is 1265 `Data truncated for column 'i' at row
+  1` when it starts with one (`'2020-01-02'`) and 1366 `Incorrect integer
+  value: 'abc' for column 'i' at row 1` when not, since the next release.
 - **`UNSIGNED` and `ZEROFILL`** on `DECIMAL`, `NUMERIC`, `FIXED`, `FLOAT`,
   `DOUBLE` and `REAL`, `FLOAT(m,d)` and `DOUBLE(m,d)`, and `ZEROFILL` on the
   integer types were 1064. A negative value is out of range. `a - 2` on an
@@ -199,6 +211,30 @@ Since 1.13.40, measured against MySQL 8.4.3.
   (MySQL checks a `STORED` one only); and
   the deprecation warnings (1681) are not given.
 
+## NULL in a NOT NULL column
+
+Since the next release, measured against MySQL 8.4.3:
+
+- **In strict mode it is 1048**, and a column left out that has no default is
+  1364, as before.
+- **Outside strict mode the column gets its implicit default** (`0`, `''`,
+  `'0000-00-00'`, JSON `null`) with warning 1048: in `INSERT` and `REPLACE` of
+  several rows or from a `SELECT` (one warning for a column, however many
+  rows), and in every `UPDATE` (one for each row), where the assignments after
+  it read the default. With `IGNORE` it is so in any mode. These were errors.
+- **It stays 1048** in `INSERT ... VALUES`, `INSERT ... SET` and `REPLACE` of
+  one row and their `ON DUPLICATE KEY UPDATE`, and in the `ON DUPLICATE KEY
+  UPDATE` of an `INSERT ... SELECT`.
+- **A column left out** gets its implicit default outside strict mode and with
+  `IGNORE`, with warning 1364 (it was an error, or 1048 with `IGNORE`). An `ENUM`
+  gets its first member in any mode, without a warning (it was 1364).
+- **`LOAD DATA`** warns of each row with 1263; in strict mode, without `LOCAL`
+  or `IGNORE`, that is its error. Columns not in its list get their implicit
+  defaults without a warning.
+- **`BEFORE` triggers** find the NULL in `NEW.col` and may replace it. One that
+  sets it to NULL itself is 1048 in any mode; `IGNORE` leaves out the row. (MySQL
+  leaves out the rows after it too, without a warning. ElyraSQL does not.)
+
 ## BIT columns
 
 Since 1.13.43, measured against MySQL 8.4.3:
@@ -212,15 +248,20 @@ Since 1.13.43, measured against MySQL 8.4.3:
 - **Where text is read it is a binary string of its bytes**, since 1.13.44:
   over 65, `CONCAT(b)`, `CAST(b AS CHAR)` and `IF(c, b, 'x')` are
   `A`, `LENGTH(b)` is 1, `b LIKE 'A'` and `b REGEXP 'A'` are true, and
-  `JSON_ARRAY(b)` is `["base64:type16:QQ=="]`. `HEX(b)`, `GROUP_CONCAT(b)`,
+  `JSON_ARRAY(b)` is `["base64:type16:QQ=="]`. `HEX(b)`,
   arithmetic and comparisons still read the number, as in MySQL: `b = 65`
   finds the row, and `b = 'A'` compares with 0.
-- Not as in MySQL: a scalar subquery over a `BIT` column, and a column of the
-  outer query in a correlated one, is a number to a string function too; so is
-  a `BIT` in `JSON_ARRAYAGG(b) OVER (...)`. `IF` and `CASE` over two of
-  different width give the wider one's bytes. A `TEXT` or `BLOB` column that is
-  assigned a `BIT` gets its digits (MySQL: its bytes there, digits in a
-  `VARCHAR`). With an index on `b`, MySQL reads the string in `b = 'A'` as
+- **A `BIT` stays one**, since the next release, through a scalar subquery, as a
+  column of the outer query, in `GROUP_CONCAT` and in `JSON_ARRAYAGG` and
+  `JSON_OBJECTAGG` over a window. `IF`, `CASE` and `NULLIF` over `BIT`s give
+  bytes; `COALESCE`, `IFNULL`, `GREATEST`, `LEAST` and `ANY_VALUE` give the
+  number's digits, as in MySQL. A `TEXT` or `BLOB` column that is assigned a
+  `BIT` gets its bytes, a `VARCHAR` its digits. Bytes that are not UTF-8 are
+  1366 in a `TEXT` column (cut, with a warning, outside strict mode).
+- Not as in MySQL: `SELECT IF(c, b8, b16)` sends the bytes of the wider of two
+  (a string function over it has the right number), and so it is through a view
+  or a derived table; `IF(c, b, 5)` is `65` where MySQL sends `A` as a
+  `DECIMAL`; a window function over a `BIT` is a `BIGINT`. With an index on `b`, MySQL reads the string in `b = 'A'` as
   bits and finds 65; here the index makes no difference. A value over 64 bits
   is 1406, not 1264.
 
@@ -507,8 +548,8 @@ MySQL 8.4.3:
     a DATE or DATETIME out of range outside strict mode (`'2024-02-30'`, and
     the zero date or a zero month or day the modes below refuse); 1366 for a
     string with no number for an integer or DECIMAL column; 1264 for an
-    integer clamped to its column; 1048 for NULL made the implicit default by
-    `IGNORE`; 1062 and 3819 for a row `IGNORE` skips. Row numbers are the
+    integer clamped to its column; 1048 for NULL made the implicit default (see
+    [below](#null-in-a-not-null-column)), 1364 for a column left out; 1062 and 3819 for a row `IGNORE` skips. Row numbers are the
     statement's.
   - Note 1051 `Unknown table 'db.t'` for `DROP TABLE|VIEW IF EXISTS` of a
     missing one, note 1050 `Table 't' already exists` for `CREATE TABLE IF

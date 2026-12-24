@@ -21,8 +21,11 @@ mod aggregate;
 mod aggregate_function_tests;
 mod aggspill;
 mod aiembed;
+mod assign;
 #[cfg(test)]
 mod before_trigger_sql_tests;
+#[cfg(test)]
+mod bit_value_tests;
 mod bits;
 mod builtin;
 mod callform;
@@ -93,6 +96,8 @@ mod multi_table_dml_tests;
 #[cfg(test)]
 mod mysql_syntax_tests;
 mod nestjoin;
+#[cfg(test)]
+mod null_default_tests;
 mod numtype;
 #[cfg(test)]
 mod only_full_group_by_tests;
@@ -159,6 +164,8 @@ mod statement_rights_tests;
 #[cfg(test)]
 mod stored_program_tests;
 mod temporal;
+#[cfg(test)]
+mod temporal_number_tests;
 mod uniontype;
 #[cfg(test)]
 mod value_list_tests;
@@ -3592,6 +3599,7 @@ impl Engine {
         // error, unless IGNORE or LOCAL make it a warning, as in MySQL.
         let strict = sess.strict_sql_mode() && !spec.lenient();
         let mut row_number = 0usize;
+        let mut written = 0usize;
         // Keep LOAD DATA on the plain-INSERT writer fast path while
         // amortising durable commits over a genuinely bulk-sized unit. Each
         // batch is built as an INSERT statement directly -- no SQL text to
@@ -3616,6 +3624,8 @@ impl Engine {
                 }
             }
             for (fields, run) in runs {
+                let first_row = written;
+                written += run.len();
                 let stmt = if fields == width {
                     exec::load_insert(&spec, run)?
                 } else {
@@ -3627,10 +3637,9 @@ impl Engine {
                     statements: vec![stmt],
                     ..Default::default()
                 };
-                for r in self
-                    .run_statements(frontend, privilege, user, sess, None)
-                    .await?
-                {
+                let run = self.run_statements(frontend, privilege, user, sess, None);
+                let first_row = std::cell::Cell::new(Some(first_row));
+                for r in exec::LOADED.scope(first_row, run).await? {
                     total += r.affected_rows().unwrap_or(0);
                 }
             }

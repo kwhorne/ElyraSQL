@@ -67,6 +67,7 @@ impl CExpr {
         match expr {
             Expr::Nested(e) => CExpr::compile(e, schema),
             // What it is compared by is asked of the operands themselves.
+            Expr::Collate { .. } if predicate::is_bit_field(expr) => ast(expr),
             Expr::Collate { .. } => match predicate::read_value(expr) {
                 Some(value) => CExpr::compile(value, schema),
                 None => ast(expr),

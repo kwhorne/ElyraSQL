@@ -6,6 +6,40 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- **Outside strict mode, NULL in a NOT NULL column is stored as the implicit
+  default** (`0`, `''`) with a warning, by `UPDATE`, `INSERT ... SELECT` and an
+  `INSERT` of several rows, as in MySQL. They were refused with 1048. So is a
+  column left out that has no default (1364). Strict mode, the default, is as
+  before.
+- **A `DATE` column copied into a `BIGINT` one** gets `20200102000000`, as in
+  MySQL. Such a statement was refused; `CAST(d AS DATE)` gives `20200102`.
+- **`BIT` values come out as bytes in more places**: from a scalar subquery, `IF`,
+  `CASE`, `GROUP_CONCAT` and `JSON_ARRAYAGG(b) OVER (...)`, and a `TEXT` or `BLOB`
+  column stores a `BIT`'s bytes, not its digits. Use `b + 0` for the number.
+- **Bytes that are not UTF-8 are refused in a `TEXT` column** (1366), as in
+  MySQL. They were replaced with U+FFFD.
+- **Outside strict mode `ALTER TABLE ... MODIFY` clips values** that do not fit
+  the new type, with warnings. It was refused.
+- **`LOAD DATA ... SET` is refused** (1235). The `SET` was ignored.
+
+### Fixed
+
+- **A date or time could not be stored in a numeric column**: 1366, with
+  internal names in the text. It is stored as its number (`20200102`,
+  `20200102030405`), by every statement, trigger and variable.
+- **`INSERT INTO t (int_col) VALUES ('2020-01-02')`** is 1265 `Data truncated
+  for column`, and `'abc'` 1366 `Incorrect integer value: 'abc'`, as in MySQL.
+- **NULL in a NOT NULL column outside strict mode**, and with `IGNORE` for every
+  type, follows MySQL, also in `ON DUPLICATE KEY UPDATE`, triggers and `LOAD
+  DATA`.
+- **An `ENUM NOT NULL` column left out of an `INSERT`** was 1364. It gets its first
+  member.
+- **A `BIT` lost its type** in a scalar subquery, as a column of the outer query,
+  in a window's `JSON_ARRAYAGG`, and in `IF`, `CASE`, `COALESCE` and `IFNULL`: a
+  string function read its digits as text, or the wrong number of bytes.
+
 ## [1.13.45] - 2026-12-24
 
 `SHOW GRANTS` answers for accounts configured at startup, and lists the
