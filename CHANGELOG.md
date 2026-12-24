@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.45] - 2026-12-24
+
+`SHOW GRANTS` answers for accounts configured at startup, and lists the
+account's own grants when no other is named, as in MySQL.
+
 ### Upgrading
 
 - `SHOW GRANTS` without `FOR` lists the account's own grants, as in MySQL. An

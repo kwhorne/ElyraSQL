@@ -17,6 +17,13 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.45"
+
+    A 1.13.44 database opens in 1.13.45 without conversion, and no
+    configuration changes are needed. `SHOW GRANTS` without `FOR` lists the
+    account's own grants; an account with global `SELECT` or `ADMIN` got every
+    account's. Scripts that relied on that ask `SHOW GRANTS FOR` each account.
+
 !!! note "Upgrading to 1.13.44"
 
     A 1.13.43 database opens in 1.13.44 without conversion, and no
@@ -1359,8 +1366,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.44   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.44
+docker pull ghcr.io/kwhorne/elyrasql:1.13.45   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.45
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
