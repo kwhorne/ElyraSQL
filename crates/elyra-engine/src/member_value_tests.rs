@@ -139,6 +139,14 @@ async fn a_number_is_read_where_one_is_wanted() {
         ("CREATE TABLE em (e ENUM('','a'))", "ok"),
         ("INSERT INTO em VALUES (''), (1), ('a')", "ok"),
         ("SELECT e + 0 FROM em", "1 1 2"),
+        // Members that differ in case only.
+        (
+            "CREATE TABLE eb (e ENUM('a','A') COLLATE utf8mb4_bin)",
+            "ok",
+        ),
+        ("INSERT INTO eb VALUES ('A'), ('a'), (2)", "ok"),
+        ("SELECT e, e + 0 FROM eb ORDER BY e", "a,1 A,2 A,2"),
+        ("SELECT e FROM eb WHERE e = 'a'", "a"),
     ])
     .await;
 }

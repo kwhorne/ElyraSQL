@@ -52,6 +52,44 @@ All notable changes to ElyraSQL are documented here. The format is based on
   MySQL.
 - **`ORDER BY` an `ENUM` or `SET` column gives another order than before**, that
   of its members. See below.
+- **`GROUP BY ... WITH ROLLUP` sorts its rows by the groups** and puts each
+  subtotal after its own group, and `LIMIT` counts in that order, as in MySQL.
+  The subtotals came after all the groups. Add an `ORDER BY` if a client counts
+  on the old order.
+- **A definition with a user variable is refused**, as in MySQL: a view (1351),
+  a `DEFAULT` or a generated column (3772), a `CHECK` (3816). The value the
+  variable had was stored. Those already created keep it; write the value itself
+  in new ones.
+- **`CAST` and `CONVERT` take MySQL's types only**; others are 1064, as in
+  MySQL. Views, columns, triggers and routines already stored go on working, and
+  are shown with MySQL's types; a dump made by an older version has to be
+  changed. Write:
+
+  | Before | Now |
+  |---|---|
+  | `CAST(x AS INT)`, `BIGINT`, `x::int` | `CAST(x AS SIGNED)` |
+  | `CAST(x AS INT UNSIGNED)` | `CAST(x AS UNSIGNED)` |
+  | `CAST(x AS TEXT)`, `VARCHAR(n)`, `STRING` | `CAST(x AS CHAR)`, `CHAR(n)` |
+  | `CAST(x AS NUMERIC(p,s))` | `CAST(x AS DECIMAL(p,s))` |
+  | `CAST(x AS TIMESTAMP)` | `CAST(x AS DATETIME)` |
+  | `CAST(x AS BLOB)`, `VARBINARY(n)` | `CAST(x AS BINARY)` |
+
+  `VARCHAR(n)` did not cut the text; `CHAR(n)` does.
+- **Outside strict mode, NULL in a NOT NULL column is stored as the implicit
+  default** (`0`, `''`) with a warning, by `UPDATE`, `INSERT ... SELECT` and an
+  `INSERT` of several rows, as in MySQL. They were refused with 1048. So is a
+  column left out that has no default (1364). Strict mode, the default, is as
+  before.
+- **A `DATE` column copied into a `BIGINT` one** gets `20200102000000`, as in
+  MySQL. Such a statement was refused; `CAST(d AS DATE)` gives `20200102`.
+- **`BIT` values come out as bytes in more places**: from a scalar subquery, `IF`,
+  `CASE`, `GROUP_CONCAT` and `JSON_ARRAYAGG(b) OVER (...)`, and a `TEXT` or `BLOB`
+  column stores a `BIT`'s bytes, not its digits. Use `b + 0` for the number.
+- **Bytes that are not UTF-8 are refused in a `TEXT` column** (1366), as in
+  MySQL. They were replaced with U+FFFD.
+- **Outside strict mode `ALTER TABLE ... MODIFY` clips values** that do not fit
+  the new type, with warnings. It was refused.
+- **`LOAD DATA ... SET` is refused** (1235). The `SET` was ignored.
 
 ### Security
 
@@ -106,7 +144,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   for in the file's name. `PARTITION (...)` is supported.
 - **An `ENUM` or `SET` value is stored as its member was declared**: `'P'` is `p`
   and `'b,a'` is `a,b`. It was stored as written, and its number was 0 when it
-  differed in more than ASCII case. `DEFAULT` too.
+  differed in more than ASCII case. `DEFAULT` too. Rows stored before keep their
+  spelling until they are written again.
 - **An `ENUM` or `SET` column is its number** in `WHERE e`, `IF(e, ...)`, `NOT e`,
   `AND`, `OR`, `ABS()`, `ROUND()` and the other functions of numbers, `CAST(e AS
   SIGNED)`, `SUM(DISTINCT e)`, `SUM(e) OVER` and `NULLIF(e, 2)`. Its text was
@@ -129,9 +168,6 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - 1451 and 1452 name the child table with its database, as in MySQL.
 - An index made for a foreign key goes when a later index can serve it, as in
   MySQL.
-The privilege tables of `information_schema` answer, `mysql.user` lists the
-accounts there are, account statements are read to their end, and `UPDATE` and
-`DELETE ... ORDER BY ... LIMIT` read an index up to the limit.
 - **`mysql.user` said `Y` in `Select_priv` for every account**, whatever it
   held, and listed `root` whether or not it was configured but no other startup
   account.
@@ -144,21 +180,6 @@ accounts there are, account statements are read to their end, and `UPDATE` and
   grants; it is 1064.
 - The views of `information_schema` have no `ENGINE` and no `TABLE_COLLATION`
   in `information_schema.TABLES`, as in MySQL.
-- **Outside strict mode, NULL in a NOT NULL column is stored as the implicit
-  default** (`0`, `''`) with a warning, by `UPDATE`, `INSERT ... SELECT` and an
-  `INSERT` of several rows, as in MySQL. They were refused with 1048. So is a
-  column left out that has no default (1364). Strict mode, the default, is as
-  before.
-- **A `DATE` column copied into a `BIGINT` one** gets `20200102000000`, as in
-  MySQL. Such a statement was refused; `CAST(d AS DATE)` gives `20200102`.
-- **`BIT` values come out as bytes in more places**: from a scalar subquery, `IF`,
-  `CASE`, `GROUP_CONCAT` and `JSON_ARRAYAGG(b) OVER (...)`, and a `TEXT` or `BLOB`
-  column stores a `BIT`'s bytes, not its digits. Use `b + 0` for the number.
-- **Bytes that are not UTF-8 are refused in a `TEXT` column** (1366), as in
-  MySQL. They were replaced with U+FFFD.
-- **Outside strict mode `ALTER TABLE ... MODIFY` clips values** that do not fit
-  the new type, with warnings. It was refused.
-- **`LOAD DATA ... SET` is refused** (1235). The `SET` was ignored.
 - **A date or time could not be stored in a numeric column**: 1366, with
   internal names in the text. It is stored as its number (`20200102`,
   `20200102030405`), by every statement, trigger and variable.
@@ -172,29 +193,6 @@ accounts there are, account statements are read to their end, and `UPDATE` and
 - **A `BIT` lost its type** in a scalar subquery, as a column of the outer query,
   in a window's `JSON_ARRAYAGG`, and in `IF`, `CASE`, `COALESCE` and `IFNULL`: a
   string function read its digits as text, or the wrong number of bytes.
-- **`GROUP BY ... WITH ROLLUP` sorts its rows by the groups** and puts each
-  subtotal after its own group, and `LIMIT` counts in that order, as in MySQL.
-  The subtotals came after all the groups. Add an `ORDER BY` if a client counts
-  on the old order.
-- **A definition with a user variable is refused**, as in MySQL: a view (1351),
-  a `DEFAULT` or a generated column (3772), a `CHECK` (3816). The value the
-  variable had was stored. Those already created keep it; write the value itself
-  in new ones.
-- **`CAST` and `CONVERT` take MySQL's types only**; others are 1064, as in
-  MySQL. Views, columns, triggers and routines already stored go on working, and
-  are shown with MySQL's types; a dump made by an older version has to be
-  changed. Write:
-
-  | Before | Now |
-  |---|---|
-  | `CAST(x AS INT)`, `BIGINT`, `x::int` | `CAST(x AS SIGNED)` |
-  | `CAST(x AS INT UNSIGNED)` | `CAST(x AS UNSIGNED)` |
-  | `CAST(x AS TEXT)`, `VARCHAR(n)`, `STRING` | `CAST(x AS CHAR)`, `CHAR(n)` |
-  | `CAST(x AS NUMERIC(p,s))` | `CAST(x AS DECIMAL(p,s))` |
-  | `CAST(x AS TIMESTAMP)` | `CAST(x AS DATETIME)` |
-  | `CAST(x AS BLOB)`, `VARBINARY(n)` | `CAST(x AS BINARY)` |
-
-  `VARCHAR(n)` did not cut the text; `CHAR(n)` does.
 - **`SELECT id, RAND(5) r FROM t ORDER BY r` sorted by other values than it
   showed**, and so did stored functions. `RAND(n)` draws in MySQL's order in
   `WHERE`, `HAVING`, `GROUP BY`, `UPDATE` and `DELETE` too.

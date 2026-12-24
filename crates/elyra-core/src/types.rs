@@ -275,22 +275,26 @@ impl Members {
         Members { set, names }
     }
 
+    /// Where the member `name` is, one spelt the same before one that is equal
+    /// under `collation`. Spaces at the end of either do not count: a table of
+    /// an older version may declare a member with some.
+    fn place(&self, name: &str, collation: crate::Collation) -> Option<usize> {
+        let name = name.trim_end_matches(' ');
+        let mut names = self.names.iter().map(|name| name.trim_end_matches(' '));
+        names.clone().position(|member| member == name).or_else(|| {
+            let name = crate::Value::Text(name.into());
+            names.position(|member| {
+                crate::Value::Text(member.into()).compare_coll(&name, collation)
+                    == Some(std::cmp::Ordering::Equal)
+            })
+        })
+    }
+
     /// The number of the member `text` names where a value is written: equal
     /// to it under `collation`, spaces at its end aside. A SET's text names
     /// several, in any order. `None` when it names one there is not.
     pub fn find(&self, text: &str, collation: crate::Collation) -> Option<u64> {
-        let place = |part: &str| {
-            let part = part.trim_end_matches(' ');
-            let exact = self.names.iter().position(|name| *name == part);
-            exact.or_else(|| {
-                let part = crate::Value::Text(part.into());
-                let equal = |name: &str| {
-                    crate::Value::Text(name.into()).compare_coll(&part, collation)
-                        == Some(std::cmp::Ordering::Equal)
-                };
-                self.names.iter().position(|name| equal(name))
-            })
-        };
+        let place = |part: &str| self.place(part, collation);
         if !self.set {
             return match (place(text), text.is_empty()) {
                 (Some(at), _) => Some(at as u64 + 1),
@@ -328,11 +332,7 @@ impl Members {
     /// 1-based position (0 for `''`), a SET's bits. `None` for text that is
     /// no member (it was refused when stored).
     pub fn number(&self, text: &str) -> Option<u64> {
-        let position = |part: &str| {
-            self.names
-                .iter()
-                .position(|name| name.eq_ignore_ascii_case(part.trim_end_matches(' ')))
-        };
+        let position = |part: &str| self.place(part, crate::Collation::default());
         if !self.set {
             return match position(text) {
                 None if text.is_empty() => Some(0),
