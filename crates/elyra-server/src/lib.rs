@@ -942,6 +942,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             };
             return info.error(kind, message.as_bytes()).await;
         }
+        // So with the types of a cast: `CAST(a AS INT)` is 1064.
+        if let Err(message) = elyra_engine::casttype::check(query) {
+            return info
+                .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
+                .await;
+        }
         // SIGNAL, RESIGNAL and GET DIAGNOSTICS cannot be prepared (1295).
         if elyra_engine::is_signal_statement(query) {
             let e = elyra_core::Error::UnsupportedPs;

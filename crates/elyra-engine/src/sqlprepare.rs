@@ -967,6 +967,10 @@ impl Engine {
         // MySQL's grammar reads a `LIMIT` operand at PREPARE: `LIMIT ?` is
         // one, `LIMIT ?+1` and `LIMIT @v` are not.
         sqllex::check_limit_operands(&text, true).map_err(crate::limit_operand_error)?;
+        // A routine from before the types were checked goes on.
+        if !sess.in_routine() {
+            crate::casttype::check(&text).map_err(Error::Parse)?;
+        }
         let count = params::count_placeholders(&text);
         // MySQL parses at PREPARE; so does this for the statements the parser
         // reads, with the markers as values (a number, else a string, for the

@@ -2430,7 +2430,7 @@ pub async fn show_triggers(
                 Value::Text(t.name.clone()),
                 Value::Text(trigger_event(&t).into()),
                 Value::Text(t.table.clone()),
-                Value::Text(t.body.clone()),
+                Value::Text(crate::casttype::shown(t.body.clone())),
                 Value::Text(trigger_timing(&t).into()),
                 trigger_created(&t),
                 Value::Text(t.sql_mode().into()),
@@ -2456,7 +2456,7 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         trigger_timing(&t),
         trigger_event(&t),
         quoted_name(&t.table),
-        t.body
+        crate::casttype::shown(t.body.clone())
     );
     let schema = text_schema(&[
         "Trigger",
@@ -2896,6 +2896,7 @@ fn shown_routine(
     definition: Option<&str>,
 ) -> QueryResult {
     let statement = definition.map(|definition| {
+        let definition = crate::casttype::shown(definition.to_string());
         format!(
             "CREATE DEFINER={} {} {}{definition}",
             quoted_account(procedure.definer()),
@@ -2941,7 +2942,7 @@ pub async fn show_create_view(db: &Session, name: &str) -> Result<Option<QueryRe
             "DEFINER"
         },
         quoted_name(name),
-        definition
+        crate::casttype::shown(definition)
     );
     let schema = text_schema(&[
         "View",
@@ -4820,7 +4821,7 @@ async fn information_schema(
                         Value::Text(t.table.clone()),
                         Value::Int(catalog::action_order(&triggers, t) as i64),
                         Value::Null,
-                        Value::Text(t.body.clone()),
+                        Value::Text(crate::casttype::shown(t.body.clone())),
                         Value::Text("ROW".into()),
                         Value::Text(trigger_timing(t).into()),
                         trigger_created(t),
@@ -4865,6 +4866,7 @@ async fn information_schema(
                         about
                             .body
                             .filter(|_| body_too)
+                            .map(crate::casttype::shown)
                             .map_or(Value::Null, Value::Text),
                         Value::Null,
                         Value::Text("SQL".into()),
@@ -4958,7 +4960,7 @@ async fn information_schema(
                 }
                 for (k, v) in &batch {
                     let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
-                    let def = String::from_utf8_lossy(v).to_string();
+                    let def = crate::casttype::shown(String::from_utf8_lossy(v).to_string());
                     let security = view_security(db, &name).await?;
                     rows.push(vec![
                         Value::Text("def".into()),

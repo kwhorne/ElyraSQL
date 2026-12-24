@@ -28,6 +28,9 @@ mod before_trigger_sql_tests;
 mod bits;
 mod builtin;
 mod callform;
+#[cfg(test)]
+mod cast_type_tests;
+pub mod casttype;
 mod catalog;
 mod cexpr;
 mod charset;
@@ -2981,9 +2984,11 @@ impl Engine {
 
     /// What a text as a client wrote it is checked for before it runs
     /// through [`Engine::execute_as`], which also runs the texts the engine
-    /// puts values into: each statement's `LIMIT` operands, as MySQL's
-    /// grammar reads them (`LIMIT @v`, `LIMIT -1` are 1064).
+    /// puts values into: each statement's `LIMIT` operands and the types it
+    /// casts to, as MySQL's grammar reads them (`LIMIT @v`, `LIMIT -1` and
+    /// `CAST(a AS INT)` are 1064).
     pub fn check_client_text(&self, sql: &str) -> Result<()> {
+        casttype::check(sql).map_err(Error::Parse)?;
         sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)
     }
 
@@ -3010,7 +3015,7 @@ impl Engine {
         // A `LIMIT` operand as MySQL's grammar takes it, in the text as the
         // client wrote it (`LIMIT -1`, `LIMIT '2'` are 1064 here; the plan
         // cache's shape would have `?` for them).
-        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
+        self.check_client_text(sql)?;
         // `SHOW WARNINGS` reads the area a planned statement would clear.
         if !diag::is_diagnostic_statement(sql) {
             if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {

@@ -3039,8 +3039,11 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
     {
         use sqlparser::ast::CharacterLength;
         let length = match ty {
-            D::Char(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            D::Char(Some(CharacterLength::IntegerLength { length, .. }))
+            | D::Character(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
             D::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            // `NCHAR(2)`.
+            D::Custom(_, length) => length.first().and_then(|n| n.parse().ok()),
             _ => None,
         };
         let text = match v {

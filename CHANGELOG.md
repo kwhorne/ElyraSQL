@@ -16,6 +16,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
   a `DEFAULT` or a generated column (3772), a `CHECK` (3816). The value the
   variable had was stored. Those already created keep it; write the value itself
   in new ones.
+- **`CAST` and `CONVERT` take MySQL's types only**; others are 1064, as in
+  MySQL. Views, columns, triggers and routines already stored go on working, and
+  are shown with MySQL's types; a dump made by an older version has to be
+  changed. Write:
+
+  | Before | Now |
+  |---|---|
+  | `CAST(x AS INT)`, `BIGINT`, `x::int` | `CAST(x AS SIGNED)` |
+  | `CAST(x AS INT UNSIGNED)` | `CAST(x AS UNSIGNED)` |
+  | `CAST(x AS TEXT)`, `VARCHAR(n)`, `STRING` | `CAST(x AS CHAR)`, `CHAR(n)` |
+  | `CAST(x AS NUMERIC(p,s))` | `CAST(x AS DECIMAL(p,s))` |
+  | `CAST(x AS TIMESTAMP)` | `CAST(x AS DATETIME)` |
+  | `CAST(x AS BLOB)`, `VARBINARY(n)` | `CAST(x AS BINARY)` |
+
+  `VARCHAR(n)` did not cut the text; `CHAR(n)` does.
 
 ### Added
 
@@ -24,6 +39,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
   v`, also in prepared statements and stored programs. Where MySQL's answer
   depends on its plan, it is 1235; see `docs/mysql-compatibility.md`.
 - `UPDATE t SET a := 1`.
+- `CAST(x AS NATIONAL CHAR(n))`.
 
 ### Fixed
 
@@ -31,6 +47,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
   showed**, and so did stored functions. `RAND(n)` draws in MySQL's order in
   `WHERE`, `HAVING`, `GROUP BY`, `UPDATE` and `DELETE` too.
 - `SET @c := (@b := 5) + 1` left `@c` NULL.
+- `CONVERT(x, DECIMAL(5,2))`, `CHAR(n)`, `DATETIME(n)` and other types with a
+  length were 1305.
+- `CAST(x AS CHARACTER(n))` and `NCHAR(n)` did not cut the text to `n`.
 
 - **`SELECT 1 ORDER BY nope` was accepted.** The names in the `ORDER BY` and
   `GROUP BY` of a query without `FROM`, in the windows of a query, and in the

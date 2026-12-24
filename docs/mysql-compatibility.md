@@ -1077,6 +1077,14 @@ gaps:
   `DELETE`, in a common table expression read more than once, and for a string
   parameter assigned to a variable that holds a number. Compute it in a derived
   table there. A variable's name in quotes (``@`a b` ``) is not supported.
+- **The types of `CAST` and `CONVERT`** (since the next release) are MySQL's:
+  `CAST(x AS INT)`, `CONVERT(x, TEXT)` and `x::int` are 1064 at the type.
+  Definitions stored by an older version (views, generated columns, `DEFAULT`s,
+  `CHECK`s, triggers, routines) go on as they were, and `SHOW CREATE` and
+  `information_schema` show them with MySQL's types, so that a dump can be read
+  again. Differences: `PREPARE` in a stored program is not checked;
+  `CHAR(n) ASCII`, `UNICODE` and `BINARY` are not known; and `TRY_CAST(x AS
+  type)`, which MySQL does not have, is taken.
 - **No variable in a definition** (since the next release): a view
   (1351), and a `DEFAULT`, a generated column (3772) and a `CHECK` (3816). The
   variable's value was stored in it.
