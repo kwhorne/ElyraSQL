@@ -50,7 +50,6 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - `CONVERT(x, DECIMAL(5,2))`, `CHAR(n)`, `DATETIME(n)` and other types with a
   length were 1305.
 - `CAST(x AS CHARACTER(n))` and `NCHAR(n)` did not cut the text to `n`.
-
 - **`SELECT 1 ORDER BY nope` was accepted.** The names in the `ORDER BY` and
   `GROUP BY` of a query without `FROM`, in the windows of a query, and in the
   query of `INSERT ... SELECT` and `CREATE TABLE ... AS`, also over no rows, are

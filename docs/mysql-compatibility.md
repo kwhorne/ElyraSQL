@@ -1079,6 +1079,7 @@ gaps:
   `DELETE`, in a common table expression read more than once, and for a string
   parameter assigned to a variable that holds a number. Compute it in a derived
   table there. A variable's name in quotes (``@`a b` ``) is not supported.
+  MySQL's warning that such assignments are deprecated (1287) is not given.
 - **The types of `CAST` and `CONVERT`** (since the next release) are MySQL's:
   `CAST(x AS INT)`, `CONVERT(x, TEXT)` and `x::int` are 1064 at the type.
   Definitions stored by an older version (views, generated columns, `DEFAULT`s,
