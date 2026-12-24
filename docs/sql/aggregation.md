@@ -199,8 +199,8 @@ SELECT region, COUNT(*) FROM sales GROUP BY region;
 
 ## Subtotals: `WITH ROLLUP` and `GROUPING()`
 
-`GROUP BY a, b WITH ROLLUP` returns the groups, then a subtotal row per `a`, then
-a grand total, re-aggregating the base rows at each level so `AVG`, `MIN` and
+`GROUP BY a, b WITH ROLLUP` returns the groups in their order, NULL first, after
+the groups of each `a` its subtotal, and a grand total at the end, re-aggregating the base rows at each level so `AVG`, `MIN` and
 `MAX` are exact. A rolled-away column is NULL on those rows -- in the projection
 and inside any expression over it.
 

@@ -9,8 +9,6 @@ use sqlparser::ast::ObjectName;
 /// server: the names a call of which is not 1305. Those of the server's own
 /// `INFORMATION_SCHEMA` views are left out, as a client cannot call them.
 const MYSQL_ONLY: &[&str] = &[
-    "aes_decrypt",
-    "aes_encrypt",
     "extractvalue",
     "geomcollection",
     "geometrycollection",

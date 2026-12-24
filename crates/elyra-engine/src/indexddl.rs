@@ -167,6 +167,16 @@ fn alter_table(sql: &str) -> Option<String> {
             None => written.push(spec),
         }
     }
+    // The commas after `ORDER BY` are the list's own.
+    let ordered = written.iter().position(|spec| {
+        let words = leading_words(spec, 2);
+        words.len() == 2 && words[0] == "order" && words[1] == "by"
+    });
+    if let Some(order) = ordered.and_then(|at| row_order(&written[at..])) {
+        changed = true;
+        written.truncate(ordered.unwrap_or_default());
+        written.push(order);
+    }
     for spec in written {
         let words = leading_words(&spec, 1);
         match words.first().map(String::as_str) {
@@ -271,6 +281,59 @@ fn ends_with_position(item: &str) -> bool {
 pub(crate) const DROPPED_INDEX: &str = "\u{1}index ";
 pub(crate) const DROPPED_FOREIGN_KEY: &str = "\u{1}foreign key ";
 pub(crate) const DROPPED_CHECK: &str = "\u{1}check ";
+/// As above, for `ORDER BY a, b DESC`, which sqlparser does not take in an
+/// `ALTER TABLE` either: the columns, a comma after each and before `desc`.
+pub(crate) const ROW_ORDER: &str = "\u{1}order ";
+
+/// `ORDER BY [t.]c [ASC | DESC] [, ...]`, the last of an `ALTER TABLE`'s
+/// clauses. MySQL takes columns there, no expressions.
+fn row_order(specs: &[String]) -> Option<String> {
+    let mut order = String::from(ROW_ORDER);
+    for (at, spec) in specs.iter().enumerate() {
+        let text = spec.trim_end().trim_end_matches(';');
+        let mut tokens = tokens(text);
+        if at == 0 {
+            tokens.drain(..2);
+        }
+        // `t.c` and `db.t.c` name the column `c`.
+        while matches!(&tokens[..], [Tok::Word(_), Tok::Other(dot, end), Tok::Word(_), ..] if &text[*dot..*end] == ".")
+        {
+            tokens.drain(..2);
+        }
+        let words: Vec<&str> = tokens
+            .iter()
+            .map(|t| match t {
+                Tok::Word(w) => Some(w.text.as_str()),
+                _ => None,
+            })
+            .collect::<Option<_>>()?;
+        let (column, direction) = match words.as_slice() {
+            [column] => (*column, "asc"),
+            [column, direction] => (*column, *direction),
+            _ => return None,
+        };
+        let descending = match direction.to_ascii_lowercase().as_str() {
+            "asc" => "",
+            "desc" => "desc",
+            _ => return None,
+        };
+        if column.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let column = unquoted(column);
+        if column.contains(',') {
+            return None;
+        }
+        order.push_str(&format!("{column},{descending},"));
+    }
+    Some(format!(" DROP CONSTRAINT {}", quoted(&order)))
+}
+
+/// The columns of a [`ROW_ORDER`], and which are descending.
+pub(crate) fn read_row_order(list: &str) -> Vec<(&str, bool)> {
+    let mut parts = list.split(',');
+    std::iter::from_fn(|| Some((parts.next()?, parts.next()? == "desc"))).collect()
+}
 
 fn dropped_key(spec: &str) -> Option<String> {
     let tokens = tokens(spec.trim_end().trim_end_matches(';'));
@@ -590,6 +653,11 @@ impl Tok {
     }
 }
 
+/// Whether `b` is part of a bare word. A byte past ASCII is: `beløp` is one.
+fn word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || !b.is_ascii()
+}
+
 /// Words (bare or backtick-quoted, and numbers), `=`, and anything else
 /// (a quoted string, punctuation) as an opaque token.
 pub(crate) fn tokens(text: &str) -> Vec<Tok> {
@@ -603,11 +671,9 @@ pub(crate) fn tokens(text: &str) -> Vec<Tok> {
         } else if b == b'=' {
             out.push(Tok::Eq);
             i += 1;
-        } else if b.is_ascii_alphanumeric() || b == b'_' || b == b'$' {
+        } else if word_byte(b) {
             let start = i;
-            while i < bytes.len()
-                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
-            {
+            while i < bytes.len() && word_byte(bytes[i]) {
                 i += 1;
             }
             out.push(Tok::Word(Word {

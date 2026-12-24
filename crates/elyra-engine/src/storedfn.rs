@@ -632,6 +632,9 @@ fn eval_call(
         running.sess.diagnostics().clone(),
         function.call(values, name, &running, view),
     );
+    // What the statement has read once, and where its `RAND(n)` are, is not
+    // the function's.
+    let _once = diag::once_scope();
     exec::cpu_bound(|| wait_for(WithStack(Box::pin(call))))
 }
 

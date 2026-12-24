@@ -131,7 +131,13 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         Expr::Nested(e) => eval_row(e, schema, row),
         // `COLLATE` changes how a value compares, not the value; the comparison
         // finds it through `cmp_collation`.
-        Expr::Collate { expr, .. } => eval_row(expr, schema, row),
+        Expr::Collate { expr: e, .. } => {
+            let value = eval_row(e, schema, row)?;
+            Ok(match value {
+                Value::Int(bits) if is_bit_field(expr) => Value::UInt(bits as u64),
+                value => value,
+            })
+        }
         Expr::Identifier(id) => {
             // System variables: `@@var`, `@@session.var`, `@@global.var`.
             if id.value.starts_with("@@") {
@@ -292,14 +298,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
         Expr::IsNull(e) => Ok(Value::Bool(eval_row(e, schema, row)?.is_null())),
         Expr::IsNotNull(e) => Ok(Value::Bool(!eval_row(e, schema, row)?.is_null())),
         // `x IS [NOT] TRUE/FALSE/UNKNOWN` (NULL is UNKNOWN, never TRUE/FALSE).
-        Expr::IsTrue(e) => Ok(Value::Bool(truthy(&eval_row(e, schema, row)?))),
-        Expr::IsNotTrue(e) => Ok(Value::Bool(!truthy(&eval_row(e, schema, row)?))),
+        Expr::IsTrue(e) => Ok(Value::Bool(matches(e, schema, row)?)),
+        Expr::IsNotTrue(e) => Ok(Value::Bool(!matches(e, schema, row)?)),
         Expr::IsFalse(e) => {
-            let v = eval_row(e, schema, row)?;
+            let v = number_of(eval_row(e, schema, row)?, e, schema);
             Ok(Value::Bool(!v.is_null() && !truthy(&v)))
         }
         Expr::IsNotFalse(e) => {
-            let v = eval_row(e, schema, row)?;
+            let v = number_of(eval_row(e, schema, row)?, e, schema);
             Ok(Value::Bool(v.is_null() || truthy(&v)))
         }
         Expr::IsUnknown(e) => Ok(Value::Bool(eval_row(e, schema, row)?.is_null())),
@@ -308,7 +314,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_row(expr, schema, row)?;
             // `-e` of an ENUM is its index negated, as `e + 0` is its index.
             let v = match op {
-                UnaryOperator::Minus | UnaryOperator::PGBitwiseNot
+                UnaryOperator::Minus
+                | UnaryOperator::PGBitwiseNot
+                | UnaryOperator::Not
+                | UnaryOperator::BangNot
                     if is_member_column(expr, schema) =>
                 {
                     member_number(expr, v, &Value::Int(0), schema)
@@ -450,10 +459,13 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             {
                 eval_quiet_arithmetic(left, op, right, schema, row)
             }
+            BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Xor => {
+                eval_logical(left, op, right, schema, row)
+            }
             _ => binary(
-                eval_row(left, schema, row)?,
+                eval_operand(left, op, right, schema, row)?,
                 op,
-                || eval_row(right, schema, row),
+                || eval_operand(right, op, left, schema, row),
                 || cmp_collation(left, right, schema),
             ),
         },
@@ -528,7 +540,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             ..
         } => {
             let operand = |e: &Expr| -> Result<Value> {
-                let v = crate::hybrid::bit_pattern(eval_row(e, schema, row)?, e, schema);
+                let v = crate::hybrid::bit_pattern(eval_row(e, schema, row)?, e, schema, row);
                 Ok(crate::hybrid::temporal_text(v, e, schema))
             };
             let text = operand(expr)?;
@@ -572,8 +584,14 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let back = !matches!(trim_where, Some(TrimWhereField::Leading));
             crate::strfn::trim(&s, what.as_ref(), front, back)
         }
-        Expr::Ceil { expr, .. } => whole(&[eval_row(expr, schema, row)?], true),
-        Expr::Floor { expr, .. } => whole(&[eval_row(expr, schema, row)?], false),
+        Expr::Ceil { expr, .. } => whole(
+            &[number_of(eval_row(expr, schema, row)?, expr, schema)],
+            true,
+        ),
+        Expr::Floor { expr, .. } => whole(
+            &[number_of(eval_row(expr, schema, row)?, expr, schema)],
+            false,
+        ),
         Expr::Position { expr, r#in } => {
             let sub = eval_as_text(expr, schema, row)?;
             let s = eval_as_text(r#in, schema, row)?;
@@ -609,7 +627,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                             crate::collationfn::among(operands, schema)
                         }) == Some(std::cmp::Ordering::Equal)
                     }
-                    None => chosen(&eval_row(cond, schema, row)?),
+                    None => chosen(&number_of(eval_row(cond, schema, row)?, cond, schema)),
                 };
                 if hit {
                     let v = eval_row(res, schema, row)?;
@@ -834,7 +852,11 @@ fn like_eval(text: &str, pattern: &str, esc: Option<char>, ci: bool) -> bool {
 
 /// Does `expr` filter `row` in or out?
 pub fn matches(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<bool> {
-    Ok(truthy(&eval_row(expr, schema, row)?))
+    Ok(truthy(&number_of(
+        eval_row(expr, schema, row)?,
+        expr,
+        schema,
+    )))
 }
 
 /// Evaluate a scalar function. Currently the ElyraSQL vector distance family.
@@ -881,6 +903,9 @@ fn json_path(
 
 fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -> Result<Value> {
     use elyra_vector::Metric;
+    if let Some(variable) = crate::uservar::call(f) {
+        return crate::uservar::eval(variable, schema, row);
+    }
     if crate::rowcmp::is_order(f) {
         return eval_row_order(&function_arg_exprs(f)?, schema, row);
     }
@@ -1003,7 +1028,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             ) {
                 for (v, e) in vals.iter_mut().zip(&args) {
                     let own = std::mem::replace(v, Value::Null);
-                    *v = crate::hybrid::bit_text(own, e, schema);
+                    *v = crate::hybrid::bit_json(own, e, schema, row);
                 }
             }
             if vals.iter().any(|v| matches!(v, Value::Bytes(_))) {
@@ -1076,7 +1101,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             // As strings, whatever they are: `STRCMP(10, 9)` is -1.
             let text = |v: Value, e: &Expr| match v {
                 Value::Text(_) | Value::Bytes(_) => v,
-                v => match crate::hybrid::text_value(v, e, schema) {
+                v => match crate::hybrid::text_value(v, e, schema, row) {
                     v @ (Value::Text(_) | Value::Bytes(_)) => v,
                     v => Value::Text(v.to_wire_string().unwrap_or_default()),
                 },
@@ -1103,8 +1128,10 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         "nullif" if args_exprs.len() == 2 => {
             let a = eval_row(args_exprs[0], schema, row)?;
             let b = eval_row(args_exprs[1], schema, row)?;
-            crate::convert::check_comparison(&a, &b)?;
-            let order = compare_under(&a, &b, || {
+            let left = member_number(args_exprs[0], a.clone(), &b, schema);
+            let b = member_number(args_exprs[1], b, &a, schema);
+            crate::convert::check_comparison(&left, &b)?;
+            let order = compare_under(&left, &b, || {
                 cmp_collation(args_exprs[0], args_exprs[1], schema)
             });
             return Ok(match order {
@@ -1113,7 +1140,8 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             });
         }
         "if" if args_exprs.len() == 3 => {
-            let c = chosen(&eval_row(args_exprs[0], schema, row)?);
+            let condition = eval_row(args_exprs[0], schema, row)?;
+            let c = chosen(&number_of(condition, args_exprs[0], schema));
             let branch = if c { args_exprs[1] } else { args_exprs[2] };
             let v = eval_row(branch, schema, row)?;
             return Ok(crate::hybrid::unify_branch(
@@ -1134,7 +1162,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         // interval's, so `1.5` is two days and a NULL is NULL.
         "rand" if args_exprs.len() == 1 => {
             let seed = eval_row(args_exprs[0], schema, row)?;
-            return Ok(Value::Float(seeded_random(args_exprs[0], &seed)));
+            return Ok(Value::Float(seeded_random(f, args_exprs[0], &seed)));
         }
         "unix_timestamp" if args_exprs.len() == 1 => {
             let v = eval_row(args_exprs[0], schema, row)?;
@@ -1178,6 +1206,19 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             argv[0] = bytes?;
         }
     }
+    if argv.iter().any(|v| matches!(v, Value::Text(_))) {
+        if let Some(numbers) = crate::hexlit::number_arguments(&name) {
+            // `ROUND(n, d)`'s table leaves out the first, which is one too.
+            let first = matches!(name.as_str(), "abs" | "round" | "truncate" | "ceiling");
+            // These read the text of one.
+            let text = matches!(name.as_str(), "bin" | "oct" | "conv");
+            for (i, (v, e)) in argv.iter_mut().zip(&args_exprs).enumerate() {
+                if !(text && i == 0) && numbers.contains(&i) || (first && i == 0) {
+                    *v = number_of(std::mem::replace(v, Value::Null), e, schema);
+                }
+            }
+        }
+    }
     let fraction = |v: &Value| matches!(v, Value::DateTime(_) | Value::Time(_));
     if argv.iter().any(fraction) && crate::hybrid::reads_text(&name) {
         let numbers = crate::hexlit::number_arguments(&name).unwrap_or(0..0);
@@ -1204,7 +1245,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         };
         for (i, (v, e)) in argv.iter_mut().zip(&args_exprs).enumerate() {
             if !numbers.contains(&i) {
-                *v = read(std::mem::replace(v, Value::Null), e, schema);
+                *v = read(std::mem::replace(v, Value::Null), e, schema, row);
             }
         }
     }
@@ -1247,7 +1288,7 @@ pub(crate) fn opaque(bytes: &[u8], e: &Expr, schema: &Schema) -> String {
     let column = is_column_ref(e).then(|| column_of(e, schema)).flatten();
     // A BLOB type is known by its length; a TINYBLOB has a VARBINARY's.
     let kind = match column.map(|c| c.result_metadata.character_max_length) {
-        _ if crate::hybrid::bit_width(e, schema).is_some() => BIT,
+        _ if crate::hybrid::is_bit(e, schema) => BIT,
         None => VARCHAR,
         Some(None | Some(65_535)) => BLOB,
         Some(Some(16_777_215)) => MEDIUM_BLOB,
@@ -1690,7 +1731,10 @@ pub fn system_var(raw: &str) -> Value {
         "hostname" => text("elyrasql"),
         "port" => Value::Int(3307),
         "sql_auto_is_null" => Value::Int(0),
-        "foreign_key_checks" | "unique_checks" | "sql_notes" => Value::Int(1),
+        "foreign_key_checks"
+        | "restrict_fk_on_non_standard_key"
+        | "unique_checks"
+        | "sql_notes" => Value::Int(1),
         "init_connect" => text(""),
         // Every granted role is active at login; `SET ROLE` changes that per
         // session. Not settable.
@@ -2659,6 +2703,7 @@ pub(crate) fn validate_scalar_function_arity(name: &str, arity: usize) -> Result
         "uuid_short" => arity == 0,
         "maketime" => arity == 3,
         "log" | "atan" | "atan2" | "uuid_to_bin" | "bin_to_uuid" => (1..=2).contains(&arity),
+        "aes_encrypt" | "aes_decrypt" => (2..=6).contains(&arity),
         "locate" | "format" | "regexp_like" => (2..=3).contains(&arity),
         "regexp_substr" => (2..=5).contains(&arity),
         "regexp_instr" => (2..=6).contains(&arity),
@@ -3036,8 +3081,11 @@ fn cast_value(v: Value, ty: &sqlparser::ast::DataType, name: &dyn Fn() -> String
     {
         use sqlparser::ast::CharacterLength;
         let length = match ty {
-            D::Char(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            D::Char(Some(CharacterLength::IntegerLength { length, .. }))
+            | D::Character(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
             D::Nvarchar(Some(CharacterLength::IntegerLength { length, .. })) => Some(*length),
+            // `NCHAR(2)`.
+            D::Custom(_, length) => length.first().and_then(|n| n.parse().ok()),
             _ => None,
         };
         let text = match v {
@@ -3338,6 +3386,7 @@ fn not_temporal(expr: &Expr, column: ColumnOf<'_>) -> bool {
             expr,
         } => not_temporal(expr, column),
         Expr::Identifier(ident) if ident.value.starts_with('@') => true,
+        Expr::Function(f) if crate::uservar::call(f).is_some() => true,
         // A YEAR is a number to this: `y + INTERVAL 1 DAY` is text in MySQL.
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
             column(expr).is_some_and(|c| !matches!(c.ty, T::Date | T::DateTime | T::Time))
@@ -3469,6 +3518,7 @@ fn static_temporal(expr: &Expr, column: ColumnOf<'_>) -> Option<(Temporal, u8)> 
     use sqlparser::ast::DataType as D;
     match expr {
         Expr::Nested(e) => static_temporal(e, column),
+        Expr::Collate { expr: e, .. } if field(expr).is_some() => static_temporal(e, column),
         Expr::Cast { data_type, .. } => match data_type {
             D::Date => Some((Temporal::Date, 0)),
             D::Datetime(_) | D::Timestamp(..) => {
@@ -3907,8 +3957,10 @@ fn fill_random(buf: &mut [u8]) {
 }
 
 /// `RAND(seed)`: MySQL's generator, so that the numbers are the same ones. A
-/// constant seeds the sequence once a statement, a column each row.
-fn seeded_random(e: &Expr, seed: &Value) -> f64 {
+/// constant seeds the sequence once a statement, a column each row. The
+/// sequence is that of the call `f` as the statement has it, by its place in
+/// the text: a copy of it (`ORDER BY` of the alias) goes on where it is.
+fn seeded_random(f: &sqlparser::ast::Function, e: &Expr, seed: &Value) -> f64 {
     const MAX: u64 = 0x3FFF_FFFF;
     let n = crate::strfn::integer(seed).unwrap_or(0) as u32;
     let start = |by: u32, add: u32| u64::from(n.wrapping_mul(by).wrapping_add(add)) % MAX;
@@ -3926,13 +3978,41 @@ fn seeded_random(e: &Expr, seed: &Value) -> f64 {
         true => {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            (std::ptr::from_ref(e) as usize, n).hash(&mut hasher);
+            let place = f.name.0.last().map_or(0, |name| {
+                let start = name.span.start;
+                match start.line {
+                    // The server made it: this one alone.
+                    0 => std::ptr::from_ref(e) as u64,
+                    line => (line << 24) | start.column,
+                }
+            });
+            (place, n).hash(&mut hasher);
             crate::diag::sequence(hasher.finish(), start, next)
         }
         false => None,
     };
     let state = state.unwrap_or_else(|| next(start));
     (state >> 32) as f64 / MAX as f64
+}
+
+/// Tell the `RAND(n)` calls of `node` from those of the statement it is put
+/// into, and of its other copies: a view's query, that of a CTE.
+pub(crate) fn separate_random(node: &mut impl sqlparser::ast::VisitMut) {
+    static COPIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut copy = None;
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if let Expr::Function(f) = e {
+            if let Some(name) = f.name.0.last_mut() {
+                if name.value.eq_ignore_ascii_case("rand") {
+                    let copy = *copy.get_or_insert_with(|| {
+                        COPIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    });
+                    name.span.start.line = (name.span.start.line & 0xFFFF) + (copy << 16);
+                }
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
 }
 
 fn rand_f64() -> f64 {
@@ -5464,17 +5544,17 @@ fn eval_comparison(
     // wherever it stands.
     let null_stops = !matches!(op, BinaryOperator::Spaceship);
     let (l, r) = if null_stops && comparison_reads_right_first(left, right, schema) {
-        let r = eval_row(right, schema, row)?;
+        let r = eval_operand(right, op, left, schema, row)?;
         if r.is_null() {
             return Ok(Value::Null);
         }
-        (eval_row(left, schema, row)?, r)
+        (eval_operand(left, op, right, schema, row)?, r)
     } else {
-        let l = eval_row(left, schema, row)?;
+        let l = eval_operand(left, op, right, schema, row)?;
         if null_stops && l.is_null() {
             return Ok(Value::Null);
         }
-        (l, eval_row(right, schema, row)?)
+        (l, eval_operand(right, op, left, schema, row)?)
     };
     let (l, r) = comparison_operands(left, l, right, r, schema)?;
     if !compared_with_constant(left, &l, right, &r)? {
@@ -5601,6 +5681,20 @@ fn eval_quantified(
     })
 }
 
+/// `AND`, `OR` and `XOR`, whose operands are conditions. Out of line, so the
+/// interpreter's own frame stays small.
+#[inline(never)]
+fn eval_logical(
+    left: &Expr,
+    op: &BinaryOperator,
+    right: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    let operand = |e: &Expr| Ok(number_of(eval_row(e, schema, row)?, e, schema));
+    binary(operand(left)?, op, || operand(right), || Collation::Ci)
+}
+
 /// Arithmetic over a COALESCE, IFNULL, GREATEST or LEAST, whose string MySQL
 /// reads as a number without a warning (see [`quiet_number`]), or over an
 /// ENUM or SET column, which is its index (see [`member_number`]).
@@ -5625,7 +5719,7 @@ fn eval_quiet_arithmetic(
 #[inline(never)]
 fn eval_as_text(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
     let v = eval_row(e, schema, row)?;
-    Ok(crate::hybrid::text_value(v, e, schema))
+    Ok(crate::hybrid::text_value(v, e, schema, row))
 }
 
 /// The functions that read a number they are given as an integer.
@@ -5668,7 +5762,8 @@ fn as_integer(v: Value, e: &Expr) -> Value {
 }
 
 fn eval_integer(e: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
-    Ok(as_integer(eval_row(e, schema, row)?, e))
+    let v = number_of(eval_row(e, schema, row)?, e, schema);
+    Ok(as_integer(v, e))
 }
 
 /// `e` as MySQL writes it in a warning: names in lower case, a negative
@@ -5705,15 +5800,16 @@ fn eval_operand_as(
     }
     let v = eval_row(e, schema, row)?;
     Ok(match ty {
-        D::Binary(_) | D::Varbinary(_) => crate::hybrid::bit_text(v, e, schema),
-        D::JSON => match crate::hybrid::bit_text(v, e, schema) {
+        D::Binary(_) | D::Varbinary(_) => crate::hybrid::bit_text(v, e, schema, row),
+        D::JSON => match crate::hybrid::bit_json(v, e, schema, row) {
             // Of the BIT; a cast of any other binary string is refused.
-            Value::Bytes(bytes) if crate::hybrid::bit_width(e, schema).is_some() => Value::Json(
+            Value::Bytes(bytes) if crate::hybrid::is_bit(e, schema) => Value::Json(
                 elyra_core::json::Json::opaque(&bytes, elyra_core::json::BIT).to_json_string(),
             ),
             v => v,
         },
-        ty if crate::hybrid::is_text_type(ty) => crate::hybrid::text_value(v, e, schema),
+        ty if crate::hybrid::is_text_type(ty) => crate::hybrid::text_value(v, e, schema, row),
+        ty if crate::hybrid::is_number_type(ty) => number_of(v, e, schema),
         _ => v,
     })
 }
@@ -5846,30 +5942,80 @@ pub(crate) fn is_interval_text_key(e: &Expr, schema: &Schema) -> bool {
             }))
 }
 
-/// [`is_interval_text_key`] for each of `order`'s keys, or `None` when none
-/// is, so a sort over ordinary keys does no more per row.
-pub(crate) fn interval_text_keys<'a>(
-    order: impl IntoIterator<Item = &'a Expr>,
-    schema: &Schema,
-) -> Option<Vec<bool>> {
-    let keys: Vec<bool> = order
-        .into_iter()
-        .map(|e| is_interval_text_key(e, schema))
-        .collect();
-    keys.contains(&true).then_some(keys)
+/// What a sort key's value is sorted as, where not as it is.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum KeyForm {
+    AsIs,
+    /// The text of an interval ([`is_interval_text_key`]).
+    Text,
+    /// The number of an ENUM's or SET's value: a column of one is sorted in
+    /// the order its members were declared in.
+    Number(elyra_core::Members),
 }
 
-/// The `at`th sort key `v`, as its text when [`interval_text_keys`] marked it.
-#[inline]
-pub(crate) fn text_key(text: Option<&[bool]>, at: usize, v: Value) -> Value {
-    match text {
-        Some(text) if text[at] && matches!(v, Value::Date(_) | Value::DateTime(_)) => {
-            match v.to_wire_string() {
+impl KeyForm {
+    /// That of a result's column.
+    pub(crate) fn of_column(column: &elyra_core::ColumnDef) -> KeyForm {
+        let about = &column.result_metadata;
+        match about.members {
+            Some(members) => KeyForm::Number(members),
+            None if column.ty == elyra_core::ColumnType::Text && about.interval_text.is_some() => {
+                KeyForm::Text
+            }
+            None => KeyForm::AsIs,
+        }
+    }
+
+    pub(crate) fn of(e: &Expr, schema: &Schema) -> KeyForm {
+        if is_interval_text_key(e, schema) {
+            return KeyForm::Text;
+        }
+        let mut e = e;
+        while let Expr::Nested(inner) = e {
+            e = inner;
+        }
+        let column = is_column_ref(e).then(|| column_of(e, schema)).flatten();
+        match column.and_then(|c| c.result_metadata.members) {
+            Some(members) => KeyForm::Number(members),
+            None => KeyForm::AsIs,
+        }
+    }
+
+    /// The key `v` in this form.
+    #[inline]
+    pub(crate) fn apply(self, v: Value) -> Value {
+        match (self, &v) {
+            (KeyForm::Text, Value::Date(_) | Value::DateTime(_)) => match v.to_wire_string() {
                 Some(wire) => Value::Text(wire),
                 None => v,
-            }
+            },
+            (KeyForm::Number(members), Value::Text(text)) => match members.number(text) {
+                Some(n) => Value::UInt(n),
+                None => v,
+            },
+            _ => v,
         }
-        _ => v,
+    }
+}
+
+/// The [`KeyForm`] of each of `order`'s keys, or `None` when all are sorted as
+/// they are, so a sort over ordinary keys does no more per row.
+pub(crate) fn key_forms<'a>(
+    order: impl IntoIterator<Item = &'a Expr>,
+    schema: &Schema,
+) -> Option<Vec<KeyForm>> {
+    let keys: Vec<KeyForm> = order.into_iter().map(|e| KeyForm::of(e, schema)).collect();
+    keys.iter()
+        .any(|form| *form != KeyForm::AsIs)
+        .then_some(keys)
+}
+
+/// The `at`th sort key `v`, in the form [`key_forms`] gave it.
+#[inline]
+pub(crate) fn sort_key(forms: Option<&[KeyForm]>, at: usize, v: Value) -> Value {
+    match forms {
+        Some(forms) => forms[at].apply(v),
+        None => v,
     }
 }
 
@@ -5888,6 +6034,15 @@ fn is_number(v: &Value) -> bool {
         v,
         Value::Int(_) | Value::UInt(_) | Value::Float(_) | Value::Decimal(..) | Value::Bool(_)
     )
+}
+
+/// `v`, of `e`, where a number is read: that of an ENUM's or SET's value.
+#[inline]
+pub(crate) fn number_of(v: Value, e: &Expr, schema: &Schema) -> Value {
+    match v {
+        Value::Text(_) => member_number(e, v, &Value::Int(0), schema),
+        v => v,
+    }
 }
 
 /// An ENUM or SET column's value (`v`, of `e`) where it meets a number
@@ -5919,7 +6074,8 @@ fn member_number(e: &Expr, v: Value, other: &Value, schema: &Schema) -> Value {
         .members
         .and_then(|members| members.number(text))
     {
-        Some(n) => Value::UInt(n),
+        // A DOUBLE, as in MySQL: `e + 1` is one.
+        Some(n) => Value::Float(n as f64),
         None => v,
     }
 }
@@ -6009,6 +6165,25 @@ pub(crate) fn bool_column_as_number(e: &Expr, v: Value, other: &Value) -> Value 
     }
 }
 
+/// The value of `e`, an operand of `op` beside `other`.
+#[inline(always)]
+fn eval_operand(
+    e: &Expr,
+    op: &BinaryOperator,
+    other: &Expr,
+    schema: &Schema,
+    row: &[Value],
+) -> Result<Value> {
+    match e {
+        Expr::Function(_) | Expr::Nested(_)
+            if !matches!(op, BinaryOperator::And | BinaryOperator::Or) =>
+        {
+            crate::uservar::eval_beside(e, other, schema, row)
+        }
+        _ => eval_row(e, schema, row),
+    }
+}
+
 pub(crate) fn is_column_ref(e: &Expr) -> bool {
     match e {
         Expr::Nested(inner) => is_column_ref(inner),
@@ -6018,8 +6193,14 @@ pub(crate) fn is_column_ref(e: &Expr) -> bool {
     }
 }
 
-/// Whether `e` calls a function that MySQL calls again for every row.
+/// Whether `e` is another value for each row: it calls a function of
+/// [`is_random`], or has a variable that the statement assigns.
 pub(crate) fn is_volatile(e: &Expr) -> bool {
+    is_random(e) || crate::uservar::uses(e)
+}
+
+/// Whether `e` calls a function that MySQL calls again for every row.
+pub(crate) fn is_random(e: &Expr) -> bool {
     const VOLATILE: [&str; 6] = [
         "rand",
         "uuid",
@@ -6528,6 +6709,19 @@ const READ: &str = "\0";
 /// `value`, read from `column`, as an operand that compares as the column
 /// does.
 pub(crate) fn read_from(value: Expr, column: &ColumnDef) -> Expr {
+    if let (Expr::Value(SqlValue::Number(..)), Some(width)) =
+        (&value, column.result_metadata.bit_width())
+    {
+        let kind = match column.result_metadata.bit {
+            Some(_) => FIELD_BIT,
+            None => FIELD_BIT_ITEM,
+        };
+        let name = sqlparser::ast::Ident::new(format!("{kind}{width}"));
+        return Expr::Collate {
+            expr: Box::new(value),
+            collation: sqlparser::ast::ObjectName(vec![name]),
+        };
+    }
     let level = column.result_metadata.coercibility.unwrap_or(2);
     let collation = match (&value, column.collation) {
         (Expr::Value(SqlValue::HexStringLiteral(_)), _) => "binary",
@@ -6565,6 +6759,76 @@ pub(crate) fn read_as(literal: &str, collation: &str) -> String {
     format!("({literal} COLLATE `{READ}2{collation}`)")
 }
 
+/// What a value put in the place of a column or variable is, where its
+/// literal does not tell: a BIT, or a date MySQL copies field to field (see
+/// [`crate::assign`]). It is written as [`READ`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Field {
+    Bit(u8),
+    /// The value of a scalar subquery (see [`elyra_core::BitItem`]).
+    BitItem(u8),
+    Date,
+}
+
+const FIELD_BIT: &str = "\0bit";
+const FIELD_BIT_ITEM: &str = "\0item";
+const FIELD_DATE: &str = "\0date";
+
+/// `literal`, the text of the value `v` of a field, to put into a statement's
+/// text in its place. `bit` is the field's width when it is a BIT, and `dates`
+/// whether the statement may store a date (see [`stores_values`]).
+pub(crate) fn field_literal(v: &Value, bit: Option<u8>, dates: bool, literal: String) -> String {
+    match (v, bit) {
+        (Value::UInt(bits), Some(width)) => format!("({bits} COLLATE `{FIELD_BIT}{width}`)"),
+        (Value::Date(_), _) if dates && literal.starts_with("DATE") => {
+            format!("(({literal}) COLLATE `{FIELD_DATE}`)")
+        }
+        _ => literal,
+    }
+}
+
+/// Whether `sql` may store what is put in it in a column or a variable: a
+/// statement that does, or an expression.
+pub(crate) fn stores_values(sql: &str) -> bool {
+    let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic());
+    let word = word.into_iter().next().unwrap_or_default();
+    !["select", "with", "delete", "call", "create", "set"]
+        .iter()
+        .any(|other| word.eq_ignore_ascii_case(other))
+}
+
+/// What field `e` is the value of (see [`field_literal`]).
+pub(crate) fn field(e: &Expr) -> Option<Field> {
+    let collation = match e {
+        Expr::Nested(e) => return field(e),
+        Expr::Collate { collation, .. } => collation,
+        _ => return None,
+    };
+    let [name] = collation.0.as_slice() else {
+        return None;
+    };
+    if name.value == FIELD_DATE {
+        return Some(Field::Date);
+    }
+    match name.value.strip_prefix(FIELD_BIT) {
+        Some(width) => width.parse().ok().map(Field::Bit),
+        None => {
+            let width = name.value.strip_prefix(FIELD_BIT_ITEM)?;
+            width.parse().ok().map(Field::BitItem)
+        }
+    }
+}
+
+/// Whether `e` is the value of a BIT, which is unsigned.
+pub(crate) fn is_bit_field(e: &Expr) -> bool {
+    matches!(field(e), Some(Field::Bit(_) | Field::BitItem(_)))
+}
+
+/// Whether `collation` marks a value rather than being one a statement wrote.
+fn is_mark(collation: &sqlparser::ast::ObjectName) -> bool {
+    matches!(collation.0.as_slice(), [name] if name.value.starts_with(READ))
+}
+
 /// The collation and coercibility [`read_from`] wrote a value with.
 pub(crate) fn read_collation(collation: &sqlparser::ast::ObjectName) -> Option<(&str, i64)> {
     let [name] = collation.0.as_slice() else {
@@ -6578,7 +6842,7 @@ pub(crate) fn read_collation(collation: &sqlparser::ast::ObjectName) -> Option<(
 /// The value [`read_from`] wrote with its column's collation.
 pub(crate) fn read_value(e: &Expr) -> Option<&Expr> {
     match e {
-        Expr::Collate { expr, collation } => read_collation(collation).map(|_| expr.as_ref()),
+        Expr::Collate { expr, collation } => is_mark(collation).then_some(expr.as_ref()),
         Expr::Nested(inner) => read_value(inner),
         _ => None,
     }
@@ -6638,7 +6902,7 @@ impl sqlparser::ast::Visitor for CollateNames<'_> {
     type Break = ();
     fn pre_visit_expr(&mut self, e: &Expr) -> std::ops::ControlFlow<()> {
         if let Expr::Collate { collation, .. } = e {
-            let written = read_collation(collation).is_none();
+            let written = !is_mark(collation);
             if let Some(name) = collation.0.last().filter(|_| written) {
                 if let Err(error) = Collation::explicit(&name.value) {
                     *self.0 = Some(error);

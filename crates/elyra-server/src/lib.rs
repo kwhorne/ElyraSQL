@@ -705,7 +705,7 @@ fn column_length(column: &elyra_core::ColumnDef) -> u32 {
     if column.result_metadata.year {
         return 4;
     }
-    if let Some(width) = column.result_metadata.bit {
+    if let Some(width) = column.result_metadata.bit_width() {
         return u32::from(width);
     }
     if let Some(declared) = declared_int(column) {
@@ -782,7 +782,7 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
         column: column.name.clone(),
         coltype: if column.result_metadata.year {
             ColumnType::MYSQL_TYPE_YEAR
-        } else if column.result_metadata.bit.is_some() {
+        } else if column.result_metadata.bit_width().is_some() {
             ColumnType::MYSQL_TYPE_BIT
         } else if let Some(declared) = declared_int(column) {
             declared_int_type(declared)
@@ -941,6 +941,12 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 ),
             };
             return info.error(kind, message.as_bytes()).await;
+        }
+        // So with the types of a cast: `CAST(a AS INT)` is 1064.
+        if let Err(message) = elyra_engine::casttype::check(query) {
+            return info
+                .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
+                .await;
         }
         // SIGNAL, RESIGNAL and GET DIAGNOSTICS cannot be prepared (1295).
         if elyra_engine::is_signal_statement(query) {
@@ -2008,12 +2014,15 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
         return rw.write_col(WireYear(year, column.result_metadata.zerofill));
     }
     // A BIT(n) goes out as the bytes its n bits take, the highest first.
-    if let Some(width) = column.result_metadata.bit {
+    if let Some(width) = column.result_metadata.bit_width() {
         let bits = match v {
             Value::UInt(u) => *u,
             Value::Int(i) => *i as u64,
             _ => numeric_wire_value(v, ty)? as u64,
         };
+        if let Some(elyra_core::BitItem::Digits(_)) = column.result_metadata.bit_item {
+            return rw.write_col(bits.to_string().as_bytes());
+        }
         let from = 8 - usize::from(width.div_ceil(8).clamp(1, 8));
         return rw.write_col(&bits.to_be_bytes()[from..]);
     }
@@ -2325,11 +2334,18 @@ pub async fn serve_on(
         let auth = auth.clone();
         let open = auth.clone();
         let tiers = auth.clone();
+        let listed = auth.clone();
         engine.set_startup_accounts(elyra_engine::StartupAccounts {
             root_is_admin: !auth.has_startup_accounts(),
             configured: Arc::new(move |name: &str| auth.is_startup_account(name)),
             open: Arc::new(move || open.is_open()),
             tier: Arc::new(move |name: &str| tiers.startup_tier(name)),
+            list: Arc::new(move || {
+                let accounts = listed.startup_accounts().into_iter();
+                accounts
+                    .map(|(name, password)| elyra_engine::StartupAccount { name, password })
+                    .collect()
+            }),
         });
     }
     warn_ambiguous_account_names(&engine, &auth).await;

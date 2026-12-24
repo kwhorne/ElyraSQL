@@ -236,6 +236,7 @@ pub(crate) fn eval(name: &str, a: &[Value], written: Written<'_>) -> Result<Opti
             }
             None => Value::Null,
         },
+        "aes_encrypt" | "aes_decrypt" => crate::aes::eval(name, a)?,
         "to_base64" => text(0).map_or(Value::Null, |s| {
             Value::Text(elyra_core::json::to_base64(&s.bytes))
         }),

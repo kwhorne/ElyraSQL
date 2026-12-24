@@ -92,11 +92,10 @@ judge fit before deploying.
   re-aggregating base rows per level so `AVG`/`MIN`/`MAX` stay correct. `GROUPING(col, ...)` tells a subtotal row from a group whose
   key is genuinely NULL, with MySQL's bit layout (leftmost argument most
   significant), and may appear in the projection, `HAVING` and `ORDER BY`.
-  `ORDER BY`/`LIMIT` apply to the combined result (NULLs sort first). Without
-  `ORDER BY` the subtotals come after all the groups, where MySQL puts each
-  after its own. A constant grouped by its position (`SELECT 1 AS a ... GROUP
-  BY 1 WITH ROLLUP`) keeps its value on the grand total, where MySQL has
-  NULL; by its alias it is NULL.
+  The rows are sorted by the groups, NULL first, and each subtotal follows its
+  own group (since the next release; before, the subtotals came after all the
+  groups). `ORDER BY`/`LIMIT` apply to that. A constant that is grouped by its
+  position or its alias is NULL on the grand total.
 - All the bitwise operators are supported: `&`, `|`, `^`, `<<`, `>>`, and unary
   `~`. They compute on 64-bit **unsigned** integers and return `BIGINT UNSIGNED`
   (`Value::UInt`), matching MySQL exactly — e.g. `~5` is `18446744073709551610`
@@ -123,7 +122,9 @@ judge fit before deploying.
 ## Constraints & integrity
 
 - Enforced: `PRIMARY KEY`, `UNIQUE`, `NOT NULL`, `CHECK`, and `FOREIGN KEY`.
-- Foreign keys reference a primary key or unique index; both `ON DELETE` and
+- Foreign keys reference a primary key or unique index, of the same type as
+  the columns that refer to it (checked where the key is defined since the next
+  release; `restrict_fk_on_non_standard_key` is always 1); both `ON DELETE` and
   `ON UPDATE` `RESTRICT`/`NO ACTION`/`CASCADE`/`SET NULL` are enforced. As in
   MySQL, a foreign key uses an index that starts with its columns, and gets an
   index of its own only when none does.
@@ -174,18 +175,15 @@ judge fit before deploying.
   'x' AND ...` warns without MySQL's 1525 or its per-row text; note 1265 for
   a datetime's time cut off by a DATE column; 1690 for `CAST(-1e20 AS
   SIGNED)`; a date with a zero month or day kept as it is without
-  `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265); 1048 for
-  NULL in a NOT NULL column of a multi-row INSERT outside strict mode
-  (ElyraSQL refuses the statement, as MySQL refuses a single row), and
+  `NO_ZERO_IN_DATE` (ElyraSQL stores the zero date, with 1265), and
   1007/1305/1360 for `CREATE DATABASE IF NOT EXISTS` and `DROP
   PROCEDURE|FUNCTION|TRIGGER IF EXISTS`. An UPDATE's warnings name the row
   by its place among the rows it matched; MySQL counts the rows it read.
 - An ALTER TABLE that MySQL runs by copying the table (a column's type
   changed, such as `INT` to `BIGINT`) reports its rows there as affected and
   in `Records:`; ElyraSQL reports 0 for every ALTER TABLE.
-- Constraint names in error messages: a `CHECK` is named `<table>_chk_<n>`
-  even when it was declared with `CONSTRAINT name`, and a foreign key declared
-  without a name is `fk_<table>_<n>` rather than MySQL's `<table>_ibfk_<n>`.
+- A foreign key declared without a name in an early version keeps the name it
+  got then, `fk_<table>_<n>`; it is `<table>_ibfk_<n>` now, as in MySQL.
 
 ## Query planning
 
@@ -252,6 +250,18 @@ judge fit before deploying.
       counted.
     - An ordered `LIMIT` **inside a transaction** falls back to the sorter below
       (correct, not yet index-accelerated).
+    - **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n`** walk an index the same
+      way since the next release, in a transaction too, where they read the
+      whole table. A composite index also serves an order by its later columns
+      when the `WHERE` holds the first ones to constants (`WHERE user_id = 5
+      ORDER BY created LIMIT 10` by `(user_id, created)`), and a range of the
+      order's first column bounds the walk. Of rows equal by the order those
+      first by primary key are taken, for `DESC` too, as before; MySQL, where
+      it walks the index backwards, takes the last. The whole table is still
+      read for an order in both directions or by an expression, by a composite
+      index with a nullable column, for a `WHERE` with a stored function,
+      `RAND()` or a correlated subquery, and when the walk passes
+      `ELYRASQL_ORDER_SCAN_BUDGET` rows without finding `n`.
 - **Single-table** `ORDER BY` (the fallback) is memory-bounded: `ORDER BY ...
   LIMIT` uses a top-N heap and large unbounded sorts spill sorted runs to temp
   files (external merge sort, `ELYRASQL_SORT_MAX_ROWS`). This spilling path now
@@ -352,9 +362,10 @@ judge fit before deploying.
   1.13.42 created with a bound that is no plain number, a date for
   example: that version did not keep the bound. Create the table again.
 - `KEY` partitioning is refused; `ADD`, `REORGANIZE`, `COALESCE` and `EXCHANGE
-  PARTITION` are not read (1064). Subpartitions are accepted and not kept.
-  With `HASH` over an expression, a row for which it is NULL is in `p0`; MySQL
-  may place it in another.
+  PARTITION` are not read (1064), nor is `ALTER TABLE ... PARTITION BY`.
+  Subpartitions are accepted and not kept. A row for which a `HASH` expression is
+  NULL is in the partition MySQL has it in since the next release; it was in
+  `p0`.
 
 ## Transactions & locking
 
@@ -440,6 +451,10 @@ judge fit before deploying.
   It still doesn't handle synonyms, and truly irregular forms (e.g. `wolves`)
   aren't unified. Changing the language invalidates an existing index
   (rebuild with `CREATE FULLTEXT INDEX`). Vector (ANN) search is also available.
+- `ENUM` and `SET` columns are sorted in the order of their members since the
+  next release (by their text before). An index on one holds the text, so
+  `ORDER BY` sorts the rows; `MIN` and `MAX` compare the text, where MySQL
+  gives the first and last member when it reads them from an index.
 - `ENUM` and `SET` values are validated against their declared members. A
   `CREATE TABLE` `ENUM('a','b',...)` column is enforced via a synthesized
   `CHECK col IN (...)`, and a `SET('a','b',...)` column via a synthesized REGEXP
@@ -524,8 +539,10 @@ judge fit before deploying.
   single-base-table selects; a column-restricted table used in a join,
   subquery, set operation or `INSERT ... SELECT`, or read by an `UPDATE` or
   `DELETE` (its `WHERE`, a join, a computed value), is denied (deny-safe).
-  `SHOW TABLES` and `information_schema` still list every table, where MySQL
-  lists only those the account has a privilege on.
+  `SHOW TABLES` and `information_schema` still list every table, with its
+  columns, views' definitions and triggers' bodies, where MySQL lists only
+  those the account has a privilege on. The values in `COLUMN_STATISTICS` are
+  shown for columns the account may read only (since the next release).
 - An optional **audit log** (`--audit-log <path>`) appends one tab-separated
   line per executed statement (`timestamp  conn_id  user  OK|ERR  sql`).
 - **Cluster/replication authentication.** Set `ELYRASQL_CLUSTER_SECRET` (the same
@@ -664,12 +681,17 @@ judge fit before deploying.
   default; PyMySQL and sqlx bind client-side and are unaffected.
 - **`LOAD DATA INFILE`** reads a **server-side** file and bulk-inserts it
   (requires ADMIN, like MySQL's `FILE` privilege): `LOAD DATA INFILE '<path>'
-  INTO TABLE t [FIELDS TERMINATED BY '...'] [ENCLOSED BY '...'] [LINES
-  TERMINATED BY '...'] [IGNORE n LINES] [(cols)]`, with `\N` for NULL. Rows are
+  [REPLACE | IGNORE] INTO TABLE t [PARTITION (...)] [FIELDS [TERMINATED BY
+  '...'] [[OPTIONALLY] ENCLOSED BY '...'] [ESCAPED BY '...']] [LINES [STARTING
+  BY '...'] [TERMINATED BY '...']] [IGNORE n LINES] [(cols)]`, with `\N` for NULL. Rows are
   grouped into bounded 50,000-row insert units to amortize parsing and durable
   commits without allowing an individual statement to grow indefinitely. Client-
   side `LOAD DATA LOCAL INFILE` (streaming the file over the wire) is not
-  supported.
+  supported. A `SET` clause and `@variables` in the column list are 1235 (since
+  the next release; the `SET` was ignored). Since the next release the file is
+  read as MySQL reads it, escapes and quotes included. It is read as UTF-8:
+  another `CHARACTER SET` is 1235, and so are fields of fixed width (`FIELDS
+  TERMINATED BY ''`).
 - Authentication offers `mysql_native_password` (default) and
   `caching_sha2_password` (MySQL 8's default; opt-in via `ELYRASQL_AUTH_PLUGIN`).
   Connection salts come from the OS CSPRNG. `caching_sha2_password` runs full

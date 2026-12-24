@@ -6,6 +6,209 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- **A number written to an `ENUM` or `SET` column is the member's place**, or a
+  `SET`'s bits. It was taken for text: `1` was refused, or stored `''` outside
+  strict mode, and `2` in an `ENUM('p','q','2')` was the third member, not the
+  second.
+- **`LOAD DATA` reads files as MySQL does.** Escapes (`\n`, `\t`, `\\`) are read,
+  a quoted field may hold separators and line ends, an empty line is a row, and
+  a clause that is misplaced or misspelt is 1064. `FIELDS TERMINATED BY ''` and
+  a `CHARACTER SET` that is not UTF-8 are 1235.
+- **An `ENUM` or `SET` that declares a member twice is refused** (1291), as is a
+  `SET` member with a comma (1367) and a `DEFAULT` that is no member (1067).
+- **A foreign key that MySQL refuses is refused**, in `CREATE TABLE` and `ALTER
+  TABLE`, also with `foreign_key_checks = 0`: one that references a column that
+  does not exist (3734), columns without a unique key (6125) or a column of
+  another type, such as `BIGINT` to `INT` (3780). One to a table that does not
+  exist is 1824 unless the checks are off. They were accepted. A dump with such
+  a key has to be corrected first. Tables that have one keep it, and can be
+  read, written and altered as before.
+- `DROP INDEX` of the index a foreign key needs is 1553, and `MODIFY` of a
+  column in one 1832, 1833 or 3780, as in MySQL. They broke the key.
+- `CREATE TABLE ... LIKE` copies no foreign keys, as in MySQL.
+- A row with NULL for a table's `HASH` expression is in the partition MySQL has
+  it in (`p2` of 3, `p3` of 5), not always `p0`. No row is moved or changed:
+  it matters to `PARTITION (p0)` and `TRUNCATE PARTITION`.
+- Dropping an index or foreign key that does not exist is 1091 in every form.
+- **Account statements that went on after their end are refused (1064).** What
+  followed was ignored and the statement carried out: `DROP USER a x` dropped
+  `a`. So are names that are none, as a reserved word without quotes: write
+  `` CREATE USER `system` ``.
+- **`GRANT` refuses what it does not do (1235)**: `INSERT`, `UPDATE` and
+  `REFERENCES` on columns, `WITH GRANT OPTION` for less than `ALL PRIVILEGES`,
+  `WITH ADMIN OPTION`. They were accepted and ignored, but for the first, which
+  gave `SELECT` on the columns. **Such grants are still stored**: `SHOW GRANTS`
+  now lists column grants, so look for `SELECT (...)` you did not give. A
+  privilege there is none of is 1149.
+- **A password with a backslash in `CREATE USER`, `ALTER USER` and `SET
+  PASSWORD` is read as MySQL reads it**: `'a\\b'` is `a\b`. The backslashes were
+  kept as written. Accounts that exist keep their password; a script that sets
+  one again with the same text may set another.
+- `mysql.user` no longer lists `root` where there is no such account, and lists
+  the other accounts configured at startup.
+- `REVOKE SELECT ON t` takes away `SELECT` on the columns of `t` too, as in
+  MySQL.
+- **`ORDER BY` an `ENUM` or `SET` column gives another order than before**, that
+  of its members. See below.
+- **`GROUP BY ... WITH ROLLUP` sorts its rows by the groups** and puts each
+  subtotal after its own group, and `LIMIT` counts in that order, as in MySQL.
+  The subtotals came after all the groups. Add an `ORDER BY` if a client counts
+  on the old order.
+- **A definition with a user variable is refused**, as in MySQL: a view (1351),
+  a `DEFAULT` or a generated column (3772), a `CHECK` (3816). The value the
+  variable had was stored. Those already created keep it; write the value itself
+  in new ones.
+- **`CAST` and `CONVERT` take MySQL's types only**; others are 1064, as in
+  MySQL. Views, columns, triggers and routines already stored go on working, and
+  are shown with MySQL's types; a dump made by an older version has to be
+  changed. Write:
+
+  | Before | Now |
+  |---|---|
+  | `CAST(x AS INT)`, `BIGINT`, `x::int` | `CAST(x AS SIGNED)` |
+  | `CAST(x AS INT UNSIGNED)` | `CAST(x AS UNSIGNED)` |
+  | `CAST(x AS TEXT)`, `VARCHAR(n)`, `STRING` | `CAST(x AS CHAR)`, `CHAR(n)` |
+  | `CAST(x AS NUMERIC(p,s))` | `CAST(x AS DECIMAL(p,s))` |
+  | `CAST(x AS TIMESTAMP)` | `CAST(x AS DATETIME)` |
+  | `CAST(x AS BLOB)`, `VARBINARY(n)` | `CAST(x AS BINARY)` |
+
+  `VARCHAR(n)` did not cut the text; `CHAR(n)` does.
+- **Outside strict mode, NULL in a NOT NULL column is stored as the implicit
+  default** (`0`, `''`) with a warning, by `UPDATE`, `INSERT ... SELECT` and an
+  `INSERT` of several rows, as in MySQL. They were refused with 1048. So is a
+  column left out that has no default (1364). Strict mode, the default, is as
+  before.
+- **A `DATE` column copied into a `BIGINT` one** gets `20200102000000`, as in
+  MySQL. Such a statement was refused; `CAST(d AS DATE)` gives `20200102`.
+- **`BIT` values come out as bytes in more places**: from a scalar subquery, `IF`,
+  `CASE`, `GROUP_CONCAT` and `JSON_ARRAYAGG(b) OVER (...)`, and a `TEXT` or `BLOB`
+  column stores a `BIT`'s bytes, not its digits. Use `b + 0` for the number.
+- **Bytes that are not UTF-8 are refused in a `TEXT` column** (1366), as in
+  MySQL. They were replaced with U+FFFD.
+- **Outside strict mode `ALTER TABLE ... MODIFY` clips values** that do not fit
+  the new type, with warnings. It was refused.
+- **`LOAD DATA ... SET` is refused** (1235). The `SET` was ignored.
+
+### Security
+
+- **`information_schema.COLUMN_STATISTICS` showed every account the least and
+  the greatest value of each column, and values between them, of any table
+  `ANALYZE TABLE` had been run on.** An account sees those of the columns it may
+  `SELECT` now.
+- **A materialized view over `information_schema.ROUTINES` stored the bodies of
+  every routine**, whoever created it. One over `ROUTINES`, `PARAMETERS`,
+  `COLUMN_STATISTICS` or a privilege table is refused (1235). Drop those there
+  are: what they stored stays until then.
+
+### Added
+
+- **`ALTER TABLE ... ORDER BY a, b DESC`** stores the rows in that order. With
+  a primary key it does nothing but warn (1105), as in MySQL. It was 1064.
+- **`information_schema.USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
+  `TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES`** (they were 1235), with MySQL's
+  columns and the rows `SHOW GRANTS` lists. An account without a global
+  `SELECT` sees its own rows only.
+- `SHOW CREATE USER` for an account configured at startup (it was 1396). Its
+  password is not shown.
+- `REVOKE IF EXISTS` and `REVOKE ... IGNORE UNKNOWN USER`.
+- **`AES_ENCRYPT` and `AES_DECRYPT`**, with `block_encryption_mode`, init vectors
+  and the key derivations `hkdf` and `pbkdf2_hmac`. The `cfb1` modes are refused
+  (1235).
+- **`:=` in an expression**: `SELECT @n := @n + 1 AS n, id FROM t ORDER BY v`,
+  running totals, ranks within a group, `UPDATE t SET n = (@n := @n + 1) ORDER BY
+  v`, also in prepared statements and stored programs. Where MySQL's answer
+  depends on its plan, it is 1235; see `docs/mysql-compatibility.md`.
+- `UPDATE t SET a := 1`.
+- `CAST(x AS NATIONAL CHAR(n))`.
+
+### Changed
+
+- **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n` read an index that has the
+  order**, forwards or backwards, and stop at the limit. They read and sorted
+  the whole table. The rows are the same. On a million rows, with a commit of
+  4 ms: `UPDATE ... ORDER BY created LIMIT 1` 216 ms -> 4 ms, `DELETE ... ORDER
+  BY created LIMIT 100` 256 ms -> 25 ms. A `WHERE` that passes next to no row
+  costs more, 167 ms -> 205 ms, as the walk gives up after 50,000 rows and the
+  table is read. A `SERIALIZABLE` transaction conflicts over what such a
+  statement read, no longer over the whole table; the same goes for any scan
+  that ended early.
+
+### Fixed
+
+- **`LOAD DATA` split a quoted field at the separators in it.** `"a,b"` in a CSV
+  file became two fields, and the row's last was dropped with a warning.
+  `ESCAPED BY`, `LINES STARTING BY` and `CHARACTER SET` were ignored, `""` in a
+  quoted field was not one quote, and words of the statement were also looked
+  for in the file's name. `PARTITION (...)` is supported.
+- **An `ENUM` or `SET` value is stored as its member was declared**: `'P'` is `p`
+  and `'b,a'` is `a,b`. It was stored as written, and its number was 0 when it
+  differed in more than ASCII case. `DEFAULT` too. Rows stored before keep their
+  spelling until they are written again.
+- **An `ENUM` or `SET` column is its number** in `WHERE e`, `IF(e, ...)`, `NOT e`,
+  `AND`, `OR`, `ABS()`, `ROUND()` and the other functions of numbers, `CAST(e AS
+  SIGNED)`, `SUM(DISTINCT e)`, `SUM(e) OVER` and `NULLIF(e, 2)`. Its text was
+  read as a number there, usually 0. `e + 1` is a `DOUBLE`.
+- Outside strict mode a `SET` keeps the members a value does have. It became `''`.
+- **`ENUM` and `SET` columns were sorted by their text**, not in the order their
+  members were declared in: in `ORDER BY`, a window's `ORDER BY` and
+  `GROUP_CONCAT(... ORDER BY ...)`. So `UPDATE` and `DELETE ... ORDER BY e LIMIT
+  1` changed another row than in MySQL. Such a sort no longer reads an index on
+  the column. (`MIN`, `MAX` and `<` compare the text, as in MySQL.)
+- A `UNION` of `ENUM` columns is `VARCHAR(n)` in `CREATE TABLE ... AS`, not
+  `LONGTEXT`.
+- **`UNION`, `INTERSECT` and `EXCEPT` of one table with qualified columns**, as
+  in `SELECT id FROM t WHERE t.k = 1 UNION SELECT id FROM t WHERE t.k = 2`, was
+  1054 "Unknown column 't.k'". So were two `t PARTITION (...)`.
+- One name for two tables of a `FROM` is 1066 where a column was named by it; it
+  was 1054.
+- `ALTER TABLE ... CONVERT TO CHARACTER SET ... COLLATE` did not look at the
+  table's foreign keys. It is 3780, unless `foreign_key_checks` is off.
+- 1451 and 1452 name the child table with its database, as in MySQL.
+- An index made for a foreign key goes when a later index can serve it, as in
+  MySQL.
+- **`mysql.user` said `Y` in `Select_priv` for every account**, whatever it
+  held, and listed `root` whether or not it was configured but no other startup
+  account.
+- **`GRANT SELECT ON *.* TO a, nobody` granted to `a`** before it failed on
+  `nobody`: now all accounts are granted to or none.
+- `GRANT SELECT (a), DELETE ON t` left out the `DELETE`.
+- `SHOW GRANTS` did not list column grants.
+- `DROP USER 'a'@` dropped `'a'@'%'`: it names the account at the empty host.
+- `SHOW GRANTS FOR` with no or an unreadable name listed every account's
+  grants; it is 1064.
+- The views of `information_schema` have no `ENGINE` and no `TABLE_COLLATION`
+  in `information_schema.TABLES`, as in MySQL.
+- **A date or time could not be stored in a numeric column**: 1366, with
+  internal names in the text. It is stored as its number (`20200102`,
+  `20200102030405`), by every statement, trigger and variable.
+- **`INSERT INTO t (int_col) VALUES ('2020-01-02')`** is 1265 `Data truncated
+  for column`, and `'abc'` 1366 `Incorrect integer value: 'abc'`, as in MySQL.
+- **NULL in a NOT NULL column outside strict mode**, and with `IGNORE` for every
+  type, follows MySQL, also in `ON DUPLICATE KEY UPDATE`, triggers and `LOAD
+  DATA`.
+- **An `ENUM NOT NULL` column left out of an `INSERT`** was 1364. It gets its first
+  member.
+- **A `BIT` lost its type** in a scalar subquery, as a column of the outer query,
+  in a window's `JSON_ARRAYAGG`, and in `IF`, `CASE`, `COALESCE` and `IFNULL`: a
+  string function read its digits as text, or the wrong number of bytes.
+- **`SELECT id, RAND(5) r FROM t ORDER BY r` sorted by other values than it
+  showed**, and so did stored functions. `RAND(n)` draws in MySQL's order in
+  `WHERE`, `HAVING`, `GROUP BY`, `UPDATE` and `DELETE` too.
+- `SET @c := (@b := 5) + 1` left `@c` NULL.
+- `CONVERT(x, DECIMAL(5,2))`, `CHAR(n)`, `DATETIME(n)` and other types with a
+  length were 1305.
+- `CAST(x AS CHARACTER(n))` and `NCHAR(n)` did not cut the text to `n`.
+- **`SELECT 1 ORDER BY nope` was accepted.** The names in the `ORDER BY` and
+  `GROUP BY` of a query without `FROM`, in the windows of a query, and in the
+  query of `INSERT ... SELECT` and `CREATE TABLE ... AS`, also over no rows, are
+  checked: 1054, 1109 and 3029 as in MySQL.
+- A constant grouped by its position is NULL on the grand total of `WITH
+  ROLLUP`.
+- A view with `WITH ROLLUP` could be created and not read (1064).
+- `GROUPING()` of what is not a group is 3602, and of a constant 1210.
+
 ## [1.13.45] - 2026-12-24
 
 `SHOW GRANTS` answers for accounts configured at startup, and lists the

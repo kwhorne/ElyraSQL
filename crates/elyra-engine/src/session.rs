@@ -574,8 +574,6 @@ pub struct State {
     functions: Mutex<Vec<(String, usize)>>,
     /// See [`Session::take_results_before_error`].
     partial_results: Mutex<Vec<PartialResult>>,
-    /// Session user variables (`@name`).
-    user_vars: Mutex<crate::uservar::UserVars>,
     /// Statements made by SQL-level `PREPARE`, by lowercased name.
     sql_prepared:
         Mutex<std::collections::HashMap<String, std::sync::Arc<crate::sqlprepare::SqlPrepared>>>,
@@ -791,7 +789,6 @@ impl Session {
             startup_accounts: Default::default(),
             pending_triggers: Mutex::new(Vec::new()),
             partial_results: Mutex::default(),
-            user_vars: Mutex::default(),
             sql_prepared: Mutex::new(std::collections::HashMap::new()),
             locks,
             held_locks: Mutex::new(Vec::new()),
@@ -1408,6 +1405,12 @@ impl Session {
             "time_zone" => self.set_time_zone(&setting.text())?,
             "max_error_count" => self.diagnostics.set_max_error_count(setting.number()),
             "sql_notes" => self.diagnostics.set_sql_notes(on()),
+            "block_encryption_mode" => {
+                let mode = setting.text();
+                let place = crate::aes::MODES.iter().position(|m| *m == mode);
+                self.diagnostics
+                    .set_encryption_mode(place.unwrap_or(0) as u8);
+            }
             name => {
                 return Err(Error::Unsupported(format!(
                     "session variable is not supported: {name}"
@@ -1933,6 +1936,18 @@ impl Session {
         memo.as_ref().map(|memo| memo.user.clone())
     }
 
+    /// Whether what runs is a stored program of the server's own
+    /// administrator, or of an account configured at startup, which
+    /// [`Session::acting_account`] has no id for.
+    pub(crate) fn acts_as_server(&self) -> bool {
+        let programs = self.programs.lock().unwrap_or_else(|e| e.into_inner());
+        programs
+            .iter()
+            .rev()
+            .find(|program| program.id.is_some() || !program.callers)
+            .is_some_and(|program| program.id.is_none())
+    }
+
     /// A statement of no account is about to run: what was resolved for the
     /// one before it is not its.
     pub(crate) fn forget_role_memo(&self) {
@@ -1985,17 +2000,17 @@ impl Session {
         value: elyra_core::Value,
         collation: Option<String>,
     ) {
-        self.user_vars.lock().unwrap().set(name, value, collation);
+        self.diagnostics.user_vars().set(name, value, collation);
     }
 
     /// Forget a session user variable.
     pub fn remove_user_var(&self, name: &str) {
-        self.user_vars.lock().unwrap().remove(name);
+        self.diagnostics.user_vars().remove(name);
     }
 
     /// Get a session user variable (NULL if unset).
     pub fn user_var(&self, name: &str) -> elyra_core::Value {
-        self.user_vars.lock().unwrap().value(name)
+        self.diagnostics.user_vars().value(name)
     }
 
     pub(crate) fn sql_prepared(
@@ -2020,7 +2035,7 @@ impl Session {
 
     /// Snapshot of all user variables (for substitution).
     pub(crate) fn user_vars_snapshot(&self) -> crate::uservar::UserVars {
-        self.user_vars.lock().unwrap().clone()
+        self.diagnostics.user_vars().clone()
     }
 
     /// Queue an AFTER trigger, for one row, to run after the current DML
@@ -2227,6 +2242,10 @@ impl Session {
                 Value::Int(i64::try_from(self.diagnostics.max_error_count()).unwrap_or(i64::MAX))
             }
             "sql_notes" => Value::Int(i64::from(self.diagnostics.sql_notes())),
+            "block_encryption_mode" => {
+                let mode = usize::from(self.diagnostics.encryption_mode());
+                Value::Text(crate::aes::MODES[mode].into())
+            }
             _ => {
                 let kept = self.kept_vars.lock().unwrap().get(name).cloned();
                 kept.unwrap_or_else(|| crate::predicate::system_var(raw))
@@ -2864,8 +2883,8 @@ impl Session {
         end: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        let mut recorded = false;
+        let first = start.clone();
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         loop {
             // The snapshot, and the first of the transaction's own writes in
             // [start, end): up to `bound`, if there are more. Taking all of
@@ -2876,11 +2895,6 @@ impl Session {
             let plan = match self.txn.lock().unwrap().as_mut() {
                 None => None,
                 Some(tx) => {
-                    if tx.serializable && !recorded && !is_meta(&start) {
-                        // Record the scanned range for phantom validation.
-                        tx.ranges.push((start.clone(), end.clone()));
-                        recorded = true;
-                    }
                     let most = wanted.max(1024);
                     let in_range = |k: &Vec<u8>| end.as_ref().is_none_or(|e| k < e);
                     let puts = tx.puts.range(start.clone()..).take_while(|p| in_range(p.0));
@@ -2934,9 +2948,103 @@ impl Session {
             out.extend(rows);
             match next {
                 Some(next) if out.len() < limit => start = next,
-                _ => return Ok(out),
+                _ => break,
             }
         }
+        // What was read, for phantom validation: to the last row, if there
+        // were as many as asked for.
+        let read_to = match out.last() {
+            Some((last, _)) if out.len() >= limit => {
+                let mut next = last.clone();
+                next.push(0);
+                Some(next)
+            }
+            _ => end,
+        };
+        self.record_range(first, read_to);
+        Ok(out)
+    }
+
+    /// Record a range a serializable transaction has read, to validate when it
+    /// commits.
+    fn record_range(&self, start: Vec<u8>, end: Option<Vec<u8>>) {
+        let mut txn = self.txn.lock().unwrap();
+        let Some(tx) = txn.as_mut().filter(|tx| tx.serializable) else {
+            return;
+        };
+        if is_meta(&start) {
+            return;
+        }
+        // The batches of one scan are one range, whose size is limited.
+        match tx.ranges.last_mut() {
+            Some((_, last)) if last.as_ref() == Some(&start) => *last = end,
+            Some((first, _)) if end.as_ref() == Some(first) => *first = start,
+            _ => tx.ranges.push((start, end)),
+        }
+    }
+
+    /// The last `limit` pairs of `[start, end)`, from its end.
+    pub async fn scan_range_rev(
+        &self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if !self.in_txn() {
+            return self.db.scan_range_rev(start, end, limit).await;
+        }
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        // What is left to read: below it.
+        let mut below = end.clone();
+        while out.len() < limit && start < below {
+            // As in `scan_range_in_txn`: the snapshot, and the last of the
+            // transaction's own writes, down to `from`.
+            let wanted = limit - out.len();
+            let mut from = start.clone();
+            let mut overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            let snapshot = self.txn.lock().unwrap().as_ref().map(|tx| {
+                let most = wanted.max(1024);
+                let range = start.clone()..below.clone();
+                for (at, (k, v)) in tx.puts.range(range.clone()).rev().enumerate() {
+                    overlay.insert(k.clone(), Some(v.clone()));
+                    if at + 1 == most {
+                        from = k.clone();
+                        break;
+                    }
+                }
+                for (at, k) in tx.deletes.range(range).rev().enumerate() {
+                    overlay.insert(k.clone(), None);
+                    if at + 1 == most {
+                        from = from.clone().max(k.clone());
+                        break;
+                    }
+                }
+                tx.snapshot.clone()
+            });
+            let Some(snapshot) = snapshot else {
+                return self.db.scan_range_rev(start, end, limit).await;
+            };
+            let (lowest, above) = (from.clone(), below.clone());
+            let committed = spawn(move || snapshot.scan_range_rev(&lowest, &above, wanted)).await?;
+            if committed.len() == wanted {
+                from = committed[wanted - 1].0.clone();
+            }
+            let mut window: BTreeMap<Vec<u8>, Vec<u8>> = committed.into_iter().collect();
+            for (k, v) in overlay.split_off(&from) {
+                match v {
+                    Some(v) => window.insert(k, v),
+                    None => window.remove(&k),
+                };
+            }
+            out.extend(window.into_iter().rev().take(wanted));
+            below = from;
+        }
+        let read_from = match out.last() {
+            Some((last, _)) if out.len() >= limit => last.clone(),
+            _ => start,
+        };
+        self.record_range(read_from, Some(end));
+        Ok(out)
     }
 
     /// [`Session::scan_batch`], for a loop that reads through the rows of a

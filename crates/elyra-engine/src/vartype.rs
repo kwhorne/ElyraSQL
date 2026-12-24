@@ -6,8 +6,9 @@
 //! [`VarType::parse`] reads a type where MySQL's grammar has one
 //! (`sp_pdparam`, `DECLARE`, `RETURNS`), and [`VarType::store`] converts.
 
-use elyra_core::{Collation, ColumnDef, ColumnType, Error, Result, Value, YearWarning};
+use elyra_core::{Collation, ColumnDef, ColumnType, Error, IntKind, Result, Value, YearWarning};
 
+use crate::assign::{self, Origin};
 use crate::convert;
 use crate::diag::{self, Level};
 use crate::proc::{Fail, Tokens};
@@ -326,12 +327,31 @@ impl VarType {
         if let (true, Some(number)) = (target.is_numeric(), self.number(&value)) {
             return (number, Source::Computed);
         }
+        let value = assign::adapt(value, target.target(), || assign::Source {
+            origin: Origin::Column,
+            bit: match self.kind {
+                Kind::Bit(width) => Some(width),
+                _ => None,
+            },
+        });
         // Text of another collation is converted, as a computed one is.
         let source = match self.is_varchar() && self.collation == target.collation {
             true => Source::Varchar,
             false => Source::Computed,
         };
         (value, source)
+    }
+
+    /// What a value assigned to the type is stored in (see [`crate::assign`]).
+    pub(crate) fn target(&self) -> assign::Target {
+        match self.kind {
+            Kind::Int { .. } => assign::Target::Integer,
+            Kind::Bit(_) => assign::Target::Bit,
+            Kind::Decimal { .. } | Kind::Float { .. } => assign::Target::Number,
+            Kind::Year => assign::Target::Year,
+            Kind::Text(_) | Kind::Blob(_) => assign::Target::LongText,
+            _ => assign::Target::Other,
+        }
     }
 
     fn is_numeric(&self) -> bool {
@@ -355,6 +375,7 @@ impl VarType {
                 return (Value::UInt(number), Source::Computed);
             }
         }
+        let value = assign::adapt(value, self.target(), || assign::Source::of_result(column));
         let varchar = column.ty == ColumnType::Text
             && about
                 .character_max_length
@@ -376,6 +397,12 @@ impl VarType {
         quoted: impl Fn(&Value) -> String,
     ) -> Option<String> {
         match (value, &self.kind) {
+            (Value::UInt(_), Kind::Bit(width)) => Some(crate::predicate::field_literal(
+                value,
+                Some(*width),
+                false,
+                String::new(),
+            )),
             // `1` would be an integer.
             (Value::Float(f), Kind::Float { .. }) if f.is_finite() => {
                 Some(match f.is_sign_negative() {
@@ -520,7 +547,7 @@ struct Target<'a> {
     column: bool,
 }
 
-/// `value` as `column`, a DECIMAL, FLOAT, DOUBLE or BIT of a table, stores it in
+/// `value` as `column`, a number of a table (a YEAR and a BIT too), stores it in
 /// row `row` of a statement: rounded, clipped or refused as MySQL does it,
 /// with its conditions. `strict` as in [`VarType::store`].
 pub(crate) fn store_number(
@@ -541,8 +568,19 @@ pub(crate) fn store_number(
     if let Some(width) = column.result_metadata.bit {
         return to.bit(&value, width);
     }
+    if column.result_metadata.year {
+        return to.year(value);
+    }
     let number = column.result_metadata.number.unwrap_or_default();
     match column.ty {
+        // It keeps whether the TINYINT(1) it is declared as is 0.
+        ColumnType::Bool => Ok(match to.integer(&value, 8, false)? {
+            Value::Int(i) => Value::Bool(i != 0),
+            other => other,
+        }),
+        ColumnType::Int | ColumnType::UInt => {
+            to.integer(&value, integer_bits(column), column.ty == ColumnType::UInt)
+        }
         ColumnType::Decimal(precision, scale) => {
             to.decimal(&value, precision, scale, number.unsigned)
         }
@@ -550,7 +588,68 @@ pub(crate) fn store_number(
     }
 }
 
-/// Whether `column`, a DECIMAL, FLOAT or DOUBLE, can hold the stored number
+/// The binary string `bytes` as the text `column` stores: refused in strict
+/// mode when they are not UTF-8, and cut before the first that is not without.
+pub(crate) fn text_of_bytes(
+    bytes: Vec<u8>,
+    column: &ColumnDef,
+    strict: bool,
+    row: usize,
+) -> Result<Value> {
+    let (mut bytes, valid) = match String::from_utf8(bytes) {
+        Ok(text) => return Ok(Value::Text(text)),
+        Err(error) => {
+            let valid = error.utf8_error().valid_up_to();
+            (error.into_bytes(), valid)
+        }
+    };
+    let message = || {
+        let rest = &bytes[valid..];
+        let mut shown = String::new();
+        for &byte in rest.iter().take(6) {
+            match byte {
+                0x20..=0x7f => shown.push(char::from(byte)),
+                _ => shown.push_str(&format!("\\x{byte:02X}")),
+            }
+        }
+        let more = if rest.len() > 6 { "..." } else { "" };
+        let name = &column.name;
+        format!("Incorrect string value: '{shown}{more}' for column '{name}' at row {row}")
+    };
+    if strict {
+        return Err(Error::Raised(1366, message()));
+    }
+    diag::warning(1366, message);
+    bytes.truncate(valid);
+    Ok(Value::Text(String::from_utf8(bytes).unwrap_or_default()))
+}
+
+/// The width of an integer column: 64 where none is declared.
+pub(crate) fn integer_bits(column: &ColumnDef) -> u8 {
+    match column.result_metadata.declared_int.map(|int| int.kind) {
+        Some(IntKind::Tiny) => 8,
+        Some(IntKind::Short) => 16,
+        Some(IntKind::Medium) => 24,
+        Some(IntKind::Long) => 32,
+        None => 64,
+    }
+}
+
+/// Whether the integer `value` is one `column` holds as it is.
+#[inline]
+pub(crate) fn is_integer_of(value: &Value, column: &ColumnDef) -> bool {
+    let bits = match (value, &column.ty) {
+        (Value::Bool(_), ColumnType::Bool) => return true,
+        (Value::Int(i), ColumnType::Int) => 65 - i.unsigned_abs().leading_zeros(),
+        (Value::UInt(u), ColumnType::UInt) => 64 - u.leading_zeros(),
+        _ => return false,
+    };
+    column.result_metadata.bit.is_none()
+        && !column.result_metadata.year
+        && bits <= u32::from(integer_bits(column))
+}
+
+/// Whether `column`, a number, can hold the stored number
 /// `value`: one stored before its range was enforced may be out of it.
 pub(crate) fn number_in_range(value: &Value, column: &ColumnDef) -> bool {
     let number = column.result_metadata.number.unwrap_or_default();
@@ -561,6 +660,14 @@ pub(crate) fn number_in_range(value: &Value, column: &ColumnDef) -> bool {
         (Value::Float(f), ColumnType::Float) => {
             let (low, high) = float_range(number.single, number.digits, number.unsigned);
             (low..=high).contains(f)
+        }
+        (Value::Int(_), ColumnType::Int) | (Value::UInt(_), ColumnType::UInt)
+            if column.result_metadata.bit.is_none() =>
+        {
+            let signed = column.ty == ColumnType::Int;
+            let low = -(1i128 << (integer_bits(column) - 1));
+            is_integer_of(value, column)
+                || signed && matches!(value, Value::Int(i) if i128::from(*i) == low)
         }
         _ => true,
     }
@@ -682,7 +789,8 @@ impl Target<'_> {
         };
         // The value rounded, and whether it was negative before it was: -0.4
         // is out of an UNSIGNED's range.
-        let (number, negative) = match self.number(value)? {
+        let rounded = crate::assign::whole_seconds(value);
+        let (number, negative) = match self.number(rounded.as_ref().unwrap_or(value))? {
             Number::Exact(units, scale) => (round_units(units, scale), units < 0),
             // MySQL rounds a DOUBLE to the even one of two integers.
             Number::Double(f) => (f.round_ties_even() as i128, f < 0.0),
@@ -856,7 +964,8 @@ impl Target<'_> {
                 bits_number(&bytes)
             }
             other => {
-                let number = match self.number(other)? {
+                let rounded = assign::whole_seconds(other);
+                let number = match self.number(rounded.as_ref().unwrap_or(other))? {
                     Number::Exact(units, 0) => units,
                     Number::Exact(units, _) if units < 0 => {
                         self.out_of_range()?;

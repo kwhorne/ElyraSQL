@@ -97,6 +97,7 @@ GRANT ALL PRIVILEGES ON *.* TO 'admin_user';          -- promote to admin
 REVOKE ALL PRIVILEGES ON *.* FROM 'app';              -- back to none
 SET PASSWORD FOR 'app' = 'newsecret';
 SHOW GRANTS FOR 'app';
+SELECT * FROM information_schema.user_privileges;     -- everyone's, or your own
 DROP USER 'app';
 ```
 
@@ -159,8 +160,31 @@ Notes and current limitations:
 - `RENAME USER old TO new` moves the account with its password, lock, grants
   and roles, in one write. Its open sessions hold nothing from their next
   statement, as after `DROP USER`: log in under the new name.
+- `SHOW GRANTS` lists column grants, and `REVOKE SELECT ON t` takes them away
+  with the table's own `SELECT` (both since the next release). Only `SELECT`
+  can be granted on columns: `GRANT INSERT (a)`, which gave `SELECT` on `a`, is
+  refused (1235).
+- `WITH GRANT OPTION` is taken with `ALL PRIVILEGES` only, which has it: `GRANT
+  OPTION` marks an administrator here. With less it is refused (1235) since
+  the next release; it was ignored.
 - `SHOW CREATE USER` shows a password's hash only to an account with both
-  ADMIN and a global SELECT; an account sees its own as `<secret>`.
+  ADMIN and a global SELECT; an account sees its own as `<secret>`. For an
+  account configured at startup (since the next release; it was 1396) it is
+  `<secret>` to everyone, and left out if there is no password.
+- `mysql.user` lists the accounts there are: the stored ones and those
+  configured at startup, which are at host `%`. Before the next release it
+  always listed `root`, configured or not, and no other startup account. The
+  `*_priv` columns are what the account itself holds. A server started without
+  accounts takes a login by any name until the first account is created; until
+  then it lists `root`, its own administrator, and the name you logged in by.
+- **Who sees whose privileges.** `information_schema.USER_PRIVILEGES`,
+  `TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES` (since the next release) list what
+  `SHOW GRANTS` lists. As in MySQL, an account sees every account's rows if it
+  may read the `mysql` schema -- here: with a global `SELECT`, its own or an
+  active role's, or configured at startup -- and otherwise its own rows only,
+  not those of its roles. A view shows its reader's rows; a stored program its
+  definer's, unless it is `SQL SECURITY INVOKER`. A materialized view over them
+  is refused (1235), since others would read what it stored.
 - `DROP USER` purges the account's global, per-table, per-column, and role-
   membership grants, so recreating a user with the same name does not inherit
   stale privileges.
@@ -172,7 +196,7 @@ Notes and current limitations:
   takes `DELETE` on `a`. In 1.13.41 it took `DELETE` on `b` and `SELECT` on
   `a`, so an account with those could delete from `a`.
 - `SET GLOBAL` and `RESET PERSIST` take `ADMIN` (1227).
-  `SHOW GRANTS` lists the global grant, each table grant and the roles
+  `SHOW GRANTS` lists the global grant, each table and column grant and the roles
   granted; for an account configured at startup, what its role gives (since
   1.13.45; there was nothing). Without `FOR` it is the account's own
   grants (since 1.13.45; an account with global `SELECT` or `ADMIN`

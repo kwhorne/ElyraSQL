@@ -500,7 +500,9 @@ pub(crate) fn condition(
         let Some(number) = (0..count).find(is) else {
             return Ok(None);
         };
-        format!("COALESCE(ABS({expr}) % {count}, 0) = {number}")
+        // NULL is hashed as the smallest BIGINT, so it is seldom in `p0`.
+        let null = i64::MIN.unsigned_abs() % u64::from(count);
+        format!("COALESCE(ABS({expr}) % {count}, {null}) = {number}")
     } else {
         let named = |p: &PartitionDef| p.name.eq_ignore_ascii_case(name);
         let Some(at) = spec.parts.iter().position(named) else {

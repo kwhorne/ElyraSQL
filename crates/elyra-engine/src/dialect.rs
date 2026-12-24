@@ -104,6 +104,9 @@ const XOR_BITS: u8 = 45;
 /// The expressions ElyraSQL parses that sqlparser does not: `JSON_VALUE(...
 /// RETURNING ...)` and MySQL's `!x`.
 fn prefix(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    if let Some(parsed) = crate::uservar::parse_prefix(parser) {
+        return Some(parsed);
+    }
     if jsonvalue::at_json_value(parser) {
         return Some(jsonvalue::parse_json_value(parser));
     }

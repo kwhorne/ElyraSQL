@@ -6,9 +6,9 @@
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{
-    BinaryOperator, CastKind, Expr, Function, FunctionArg, FunctionArgExpr, FunctionArgumentList,
-    FunctionArguments, Ident, ObjectName, Query, SelectItem, SetExpr, Statement, TableFactor,
-    Value as SqlValue, VisitMut, VisitorMut,
+    BinaryOperator, CastKind, DataType, Expr, Function, FunctionArg, FunctionArgExpr,
+    FunctionArgumentList, FunctionArguments, Ident, ObjectName, Query, SelectItem, SetExpr,
+    Statement, TableFactor, Value as SqlValue, VisitMut, VisitorMut,
 };
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError};
@@ -106,6 +106,7 @@ pub(crate) fn parse_prefix(parser: &mut Parser) -> Option<Result<Expr, ParserErr
     match next {
         Token::LParen if word.keyword == Keyword::CHAR => Some(char_using(parser, &word.value)),
         Token::LParen if word.keyword == Keyword::CAST => Some(cast(parser)),
+        Token::LParen if word.keyword == Keyword::CONVERT => Some(convert(parser)),
         Token::LParen if word.value.eq_ignore_ascii_case("get_format") => {
             get_format(parser, &word.value)
         }
@@ -178,14 +179,7 @@ fn cast(parser: &mut Parser) -> Result<Expr, ParserError> {
     parser.expect_token(&Token::LParen)?;
     let expr = Box::new(parser.parse_expr()?);
     parser.expect_keyword(Keyword::AS)?;
-    let data_type = parser.parse_data_type()?;
-    let charset = parser.parse_keywords(&[Keyword::CHARACTER, Keyword::SET])
-        || parser.parse_keyword(Keyword::CHARSET);
-    let charset = match charset {
-        true => Some(parser.parse_object_name(false)?),
-        false => None,
-    };
-    parser.expect_token(&Token::RParen)?;
+    let (data_type, charset) = cast_type(parser)?;
     Ok(match charset {
         Some(_) => Expr::Convert {
             is_try: false,
@@ -202,6 +196,50 @@ fn cast(parser: &mut Parser) -> Result<Expr, ParserError> {
             format: None,
         },
     })
+}
+
+/// `CONVERT(x, type)`, and `CONVERT(x USING charset)`.
+fn convert(parser: &mut Parser) -> Result<Expr, ParserError> {
+    parser.next_token();
+    parser.expect_token(&Token::LParen)?;
+    let expr = Box::new(parser.parse_expr()?);
+    let (data_type, charset) = if parser.parse_keyword(Keyword::USING) {
+        let charset = parser.parse_object_name(false)?;
+        parser.expect_token(&Token::RParen)?;
+        (None, Some(charset))
+    } else {
+        parser.expect_token(&Token::Comma)?;
+        let (data_type, charset) = cast_type(parser)?;
+        (Some(data_type), charset)
+    };
+    Ok(Expr::Convert {
+        is_try: false,
+        expr,
+        data_type,
+        charset,
+        target_before_value: false,
+        styles: Vec::new(),
+    })
+}
+
+/// The type of a cast and its character set, to the closing parenthesis.
+fn cast_type(parser: &mut Parser) -> Result<(DataType, Option<ObjectName>), ParserError> {
+    // `NATIONAL CHAR(3)`.
+    if let Token::Word(word) = parser.peek_token().token {
+        let national = word.quote_style.is_none() && word.value.eq_ignore_ascii_case("national");
+        if national {
+            parser.next_token();
+        }
+    }
+    let data_type = parser.parse_data_type()?;
+    let charset = parser.parse_keywords(&[Keyword::CHARACTER, Keyword::SET])
+        || parser.parse_keyword(Keyword::CHARSET);
+    let charset = match charset {
+        true => Some(parser.parse_object_name(false)?),
+        false => None,
+    };
+    parser.expect_token(&Token::RParen)?;
+    Ok((data_type, charset))
 }
 
 /// `GET_FORMAT(DATE | TIME | DATETIME | TIMESTAMP, standard)`: the type as a

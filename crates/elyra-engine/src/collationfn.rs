@@ -407,6 +407,12 @@ impl Rule<'_> {
             Expr::Identifier(ident) => self.column(std::slice::from_ref(ident), e)?,
             Expr::CompoundIdentifier(parts) => self.column(parts, e)?,
             Expr::Nested(inner) => of(inner)?,
+            Expr::Function(f) if crate::uservar::call(f).is_some() => {
+                match crate::uservar::typed_as(f) {
+                    Some(value) => of(value)?,
+                    None => return self.unknown(e),
+                }
+            }
             Expr::Function(f) if crate::storedfn::of_call(f).is_some() => {
                 let Some(column) = crate::storedfn::return_column(f) else {
                     return self.unknown(e);
@@ -420,6 +426,13 @@ impl Rule<'_> {
             Expr::Collate { collation, .. } => {
                 if let Some((name, level)) = crate::predicate::read_collation(collation) {
                     return Ok(text(name, level));
+                }
+                match crate::predicate::field(e) {
+                    Some(crate::predicate::Field::Bit(_) | crate::predicate::Field::BitItem(_)) => {
+                        return Ok(text(BINARY, 2))
+                    }
+                    Some(crate::predicate::Field::Date) => return Ok(Kind::Number),
+                    None => {}
                 }
                 let Some(name) = collation.0.last() else {
                     return self.unknown(e);

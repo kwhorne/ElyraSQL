@@ -179,6 +179,44 @@ fn niladic_name(e: &Expr) -> Option<String> {
     Some(f.name.0.last()?.value.to_ascii_lowercase())
 }
 
+/// `(SELECT RAND())` as `RAND()`: MySQL reads a subquery without a table as
+/// what it selects, computed for each row.
+pub(crate) fn unwrap_random(node: &mut impl sqlparser::ast::VisitMut) {
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        let selected = match e {
+            Expr::Subquery(query) => only_item(query),
+            _ => None,
+        };
+        if let Some(item) = selected.filter(crate::predicate::is_random) {
+            *e = Expr::Nested(Box::new(item));
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+}
+
+/// What `query` selects when that is all it does.
+fn only_item(query: &Query) -> Option<Expr> {
+    use sqlparser::ast::{GroupByExpr, SelectItem};
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let plain = query.with.is_none()
+        && query.limit.is_none()
+        && query.offset.is_none()
+        && select.from.is_empty()
+        && select.selection.is_none()
+        && select.having.is_none()
+        && matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
+    match select.projection.as_slice() {
+        [SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }]
+            if plain && !crate::aggregate::contains_aggregate(item) =>
+        {
+            Some(item.clone())
+        }
+        _ => None,
+    }
+}
+
 /// Run `rewrite` over `stmt`, keeping the column names its select lists wrote.
 ///
 /// MySQL names an unaliased select item by its text as written, and a string
@@ -292,7 +330,7 @@ fn written_name(e: &Expr) -> Option<String> {
             value: SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s),
             ..
         } => Some(s.clone()),
-        e => Some(e.to_string()),
+        e => Some(crate::uservar::written(e).map_or_else(|| e.to_string(), |e| e.to_string())),
     }
 }
 

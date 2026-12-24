@@ -415,7 +415,7 @@ fn odbc_literal(expr: &Expr) -> Option<std::result::Result<Expr, Refusal>> {
 
 /// `expr`'s text as a column's name: an ODBC escape as it was written.
 fn item_name(expr: &Expr) -> String {
-    let mut named = expr.clone();
+    let mut named = crate::uservar::written(expr).unwrap_or_else(|| expr.clone());
     let _ = sqlparser::ast::visit_expressions_mut(&mut named, |e| {
         if let Some((name, value)) = odbc(e) {
             let written = format!("{{{name} {value}}}");

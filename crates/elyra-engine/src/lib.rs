@@ -16,17 +16,33 @@ mod account_rename_tests;
 mod account_session_tests;
 #[cfg(test)]
 mod account_statement_tests;
+#[cfg(test)]
+mod account_syntax_tests;
+mod accountstmt;
+mod aes;
+#[cfg(test)]
+mod aes_tests;
 mod aggregate;
 #[cfg(test)]
 mod aggregate_function_tests;
 mod aggspill;
 mod aiembed;
+mod assign;
+#[cfg(test)]
+mod assignment_tests;
 #[cfg(test)]
 mod before_trigger_sql_tests;
+#[cfg(test)]
+mod bit_value_tests;
 mod bits;
 mod builtin;
 mod callform;
+#[cfg(test)]
+mod cast_type_tests;
+pub mod casttype;
 mod catalog;
+#[cfg(test)]
+mod catalog_leak_tests;
 mod cexpr;
 mod charset;
 mod colcache;
@@ -50,6 +66,8 @@ mod exec;
 #[cfg(test)]
 mod found_rows_tests;
 mod foundrows;
+#[cfg(test)]
+mod fromless_name_tests;
 mod ft;
 mod fullgroup;
 #[cfg(test)]
@@ -60,6 +78,7 @@ mod function_net_date_tests;
 mod function_string_tests;
 #[cfg(test)]
 mod global_variable_tests;
+mod grantees;
 #[cfg(test)]
 mod group_alias_tests;
 #[cfg(test)]
@@ -85,14 +104,25 @@ mod keyenc;
 pub mod kill;
 #[cfg(test)]
 mod limit_operand_tests;
+mod loadfile;
+#[cfg(test)]
+mod loadfile_tests;
 pub mod lockmgr;
 #[cfg(test)]
 mod matview_privilege_tests;
+#[cfg(test)]
+mod measured;
+#[cfg(test)]
+mod member_order_tests;
+#[cfg(test)]
+mod member_value_tests;
 #[cfg(test)]
 mod multi_table_dml_tests;
 #[cfg(test)]
 mod mysql_syntax_tests;
 mod nestjoin;
+#[cfg(test)]
+mod null_default_tests;
 mod numtype;
 #[cfg(test)]
 mod only_full_group_by_tests;
@@ -100,6 +130,9 @@ mod only_full_group_by_tests;
 mod operand_tests;
 mod operands;
 mod opprec;
+#[cfg(test)]
+mod order_walk_tests;
+mod orderwalk;
 pub mod params;
 mod partdef;
 #[cfg(test)]
@@ -116,8 +149,12 @@ mod prepared_full_group_by_tests;
 mod printedexpr;
 #[cfg(test)]
 mod privilege_error_tests;
+#[cfg(test)]
+mod privilege_view_tests;
 mod proc;
 mod procrun;
+#[cfg(test)]
+mod random_order_tests;
 #[cfg(test)]
 mod recorded;
 mod regexfn;
@@ -130,6 +167,8 @@ mod role_host_tests;
 mod roles;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(test)]
+mod rollup_order_tests;
 mod routine_check;
 #[cfg(test)]
 mod routine_lock_load_error_tests;
@@ -158,7 +197,11 @@ mod statement_describe_tests;
 mod statement_rights_tests;
 #[cfg(test)]
 mod stored_program_tests;
+#[cfg(test)]
+mod table_definition_tests;
 mod temporal;
+#[cfg(test)]
+mod temporal_number_tests;
 mod uniontype;
 #[cfg(test)]
 mod value_list_tests;
@@ -344,9 +387,58 @@ pub struct StartupAccounts {
     /// The tier an account configured at startup has: what a routine whose
     /// definer it is may do.
     pub tier: StartupTier,
+    /// Every account configured at startup.
+    pub list: std::sync::Arc<dyn Fn() -> Vec<StartupAccount> + Send + Sync>,
+}
+
+/// An account configured at startup, as the engine tells of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupAccount {
+    pub name: String,
+    /// Whether it has a password. The engine is never given it.
+    pub password: bool,
 }
 
 impl StartupAccounts {
+    /// The accounts of these that `sess` is told of, each at any host, as
+    /// `'u'@'%'` is: those configured. A server without accounts takes a login
+    /// by any name, without a password: of all those names, `root`, its own
+    /// administrator ([`StartupAccounts::root_is_admin`]), and the one the
+    /// session logged in by.
+    pub(crate) fn accounts(&self, sess: &Session) -> Vec<StartupAccount> {
+        if !(self.open)() {
+            return (self.list)();
+        }
+        let mut names = vec![users::ROOT_DEFINER.to_string()];
+        let own = sess.identity().user;
+        if sess.logged_in() && !names.contains(&own) {
+            names.push(own);
+        }
+        let open = |name| StartupAccount {
+            name,
+            password: false,
+        };
+        names.into_iter().map(open).collect()
+    }
+
+    /// A [`StartupAccounts::list`] of `names`, each with a password.
+    #[cfg(test)]
+    pub(crate) fn listing(
+        names: &'static [&'static str],
+    ) -> std::sync::Arc<dyn Fn() -> Vec<StartupAccount> + Send + Sync> {
+        let account = |name: &&str| StartupAccount {
+            name: name.to_string(),
+            password: true,
+        };
+        std::sync::Arc::new(move || names.iter().map(account).collect())
+    }
+
+    /// The one of [`StartupAccounts::accounts`] whose id is `id`.
+    pub(crate) fn account(&self, sess: &Session, id: &str) -> Option<StartupAccount> {
+        let mut accounts = self.accounts(sess).into_iter();
+        accounts.find(|account| account.name == id)
+    }
+
     /// The tier of `name`, which is one of these accounts: `configured`'s
     /// own, and the administrator's for any other.
     pub(crate) fn tier_of(&self, name: &str) -> Privilege {
@@ -365,6 +457,12 @@ impl Default for StartupAccounts {
             open: std::sync::Arc::new(|| false),
             root_is_admin: true,
             tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
+            list: std::sync::Arc::new(|| {
+                vec![StartupAccount {
+                    name: users::ROOT_DEFINER.into(),
+                    password: false,
+                }]
+            }),
         }
     }
 }
@@ -2108,7 +2206,8 @@ impl Engine {
                 .filter(|rest| !rest.starts_with('@'))
             {
                 if let Some(eq) = rest.find('=') {
-                    let name = rest[..eq].trim().to_string();
+                    // `SET @a := 1` is the same assignment.
+                    let name = rest[..eq].trim().trim_end_matches(':').trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
                     let (v, collation) =
                         Box::pin(self.scalar_collated(expr, privilege, user, sess)).await?;
@@ -2962,7 +3061,7 @@ impl Engine {
         let mut frontend = self.parse_frontend(sql, sess)?;
         // A prepared statement run from its text, its values put in.
         if let Some(names) = sess.take_parameter_names() {
-            sqlprepare::name_parameter_items(&mut frontend.statements, &names);
+            sqlprepare::name_parameter_items(&mut frontend.statements, &names)?;
         }
         self.run_statements(frontend, privilege, user, sess, None)
             .await
@@ -2970,9 +3069,11 @@ impl Engine {
 
     /// What a text as a client wrote it is checked for before it runs
     /// through [`Engine::execute_as`], which also runs the texts the engine
-    /// puts values into: each statement's `LIMIT` operands, as MySQL's
-    /// grammar reads them (`LIMIT @v`, `LIMIT -1` are 1064).
+    /// puts values into: each statement's `LIMIT` operands and the types it
+    /// casts to, as MySQL's grammar reads them (`LIMIT @v`, `LIMIT -1` and
+    /// `CAST(a AS INT)` are 1064).
     pub fn check_client_text(&self, sql: &str) -> Result<()> {
+        casttype::check(sql).map_err(Error::Parse)?;
         sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)
     }
 
@@ -2999,7 +3100,7 @@ impl Engine {
         // A `LIMIT` operand as MySQL's grammar takes it, in the text as the
         // client wrote it (`LIMIT -1`, `LIMIT '2'` are 1064 here; the plan
         // cache's shape would have `?` for them).
-        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
+        self.check_client_text(sql)?;
         // `SHOW WARNINGS` reads the area a planned statement would clear.
         if !diag::is_diagnostic_statement(sql) {
             if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
@@ -3208,7 +3309,7 @@ impl Engine {
                     };
                     if parameters {
                         if let Some(names) = sess.take_parameter_names() {
-                            sqlprepare::name_parameter_items(statements, &names);
+                            sqlprepare::name_parameter_items(statements, &names)?;
                         }
                         selectref::bind_position_parameters(statements, &value_of);
                         // A parameter an interval moves is typed by its value,
@@ -3309,6 +3410,8 @@ impl Engine {
             let head = self.parse_frontend(&format!("{} SELECT 1", &sql[..at]), sess)?;
             return ctewrite::join(head, self.parse_frontend(&sql[at..], sess)?);
         }
+        let plain = uservar::plain_assignments(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
             Cow::Owned(exec::substitute_uvars_pasted(
@@ -3469,6 +3572,31 @@ impl Engine {
         if pasted {
             selectref::unmark_pasted(&mut statements);
         }
+        if exec::contains_uvar_reference(sql)
+            && statements
+                .iter()
+                .any(|s| matches!(s, Statement::CreateView { .. }))
+        {
+            return Err(Error::Raised(
+                1351,
+                "View's SELECT contains a variable or parameter".into(),
+            ));
+        }
+        if exec::contains_uvar_reference(sql) && statements.iter().any(uservar::defines_table) {
+            // Read as variables, not as their values.
+            let named = exec::name_uvars(sql);
+            match named != sql {
+                true => {
+                    let named = self.parse_frontend(&named, sess)?;
+                    uservar::check_definitions(&named.statements)?;
+                }
+                false => uservar::check_definitions(&statements)?,
+            }
+        }
+        if sql.contains(":=") && uservar::uses(&statements) {
+            uservar::check(&statements)?;
+            diag::set_assigns();
+        }
 
         Ok(Frontend {
             statements,
@@ -3576,12 +3704,16 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
-        let mut spec = exec::parse_load_data(trimmed)?;
-        let table = mysql_load_data_table(trimmed)?;
-        spec.table = exec::stored_table_ident(sess, &table)?;
+        let spec = loadfile::parse_load_data(trimmed)?;
+        let table = exec::stored_table_ident(sess, &spec.table)?;
+        if spec.has_wide_separator() {
+            diag::warning(1638, || {
+                "Non-ASCII separator arguments are not fully supported".into()
+            });
+        }
         // The columns the fields go to: the column list, or the table's.
         let columns: Vec<String> = if spec.cols.is_empty() {
-            let def = catalog::load(sess, &spec.table).await?;
+            let def = catalog::load(sess, &table).await?;
             def.schema.columns.iter().map(|c| c.name.clone()).collect()
         } else {
             spec.cols.clone()
@@ -3592,6 +3724,7 @@ impl Engine {
         // error, unless IGNORE or LOCAL make it a warning, as in MySQL.
         let strict = sess.strict_sql_mode() && !spec.lenient();
         let mut row_number = 0usize;
+        let mut written = 0usize;
         // Keep LOAD DATA on the plain-INSERT writer fast path while
         // amortising durable commits over a genuinely bulk-sized unit. Each
         // batch is built as an INSERT statement directly -- no SQL text to
@@ -3599,12 +3732,18 @@ impl Engine {
         // statements all at once.
         let mut total = 0u64;
         let mut records = 0u64;
-        for mut rows in exec::load_batches(&spec, &content, 50_000) {
-            records += rows.len() as u64;
-            for row in &mut rows {
+        let mut reader = loadfile::Reader::new(&spec, &content, width);
+        loop {
+            let mut rows = Vec::new();
+            for row in reader.by_ref().take(50_000) {
                 row_number += 1;
-                fit_load_row(row, width, row_number, strict)?;
+                fit_load_row(&row, width, row_number, strict)?;
+                rows.push(row.fields);
             }
+            if rows.is_empty() {
+                break;
+            }
+            records += rows.len() as u64;
             // A short row loads into the columns it has fields for, the
             // rest taking their defaults: consecutive rows of one width
             // go as one INSERT, in file order.
@@ -3616,21 +3755,20 @@ impl Engine {
                 }
             }
             for (fields, run) in runs {
-                let stmt = if fields == width {
-                    exec::load_insert(&spec, run)?
-                } else {
-                    let mut short = spec.clone();
-                    short.cols = columns[..fields].to_vec();
-                    exec::load_insert(&short, run)?
+                let first_row = written;
+                written += run.len();
+                let cols = match fields == width {
+                    true => &spec.cols[..],
+                    false => &columns[..fields],
                 };
+                let stmt = loadfile::load_insert(&spec, &table, cols, run)?;
                 let frontend = Frontend {
                     statements: vec![stmt],
                     ..Default::default()
                 };
-                for r in self
-                    .run_statements(frontend, privilege, user, sess, None)
-                    .await?
-                {
+                let run = self.run_statements(frontend, privilege, user, sess, None);
+                let first_row = std::cell::Cell::new(Some(first_row));
+                for r in exec::LOADED.scope(first_row, run).await? {
                     total += r.affected_rows().unwrap_or(0);
                 }
             }
@@ -3705,7 +3843,13 @@ impl Engine {
                 if let Err(error) = Box::pin(fullgroup::check(sess, &stmt)).await {
                     // MySQL resolves every name before it looks at the
                     // groups: an unknown one is the error.
-                    if let Statement::Query(query) = &*stmt {
+                    let query = match &*stmt {
+                        Statement::Query(query) => Some(query),
+                        Statement::Insert(insert) => insert.source.as_ref(),
+                        Statement::CreateTable(create) => create.query.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(query) = query {
                         let names = Box::pin(exec::validate_query_columns(sess, query)).await;
                         if let Err(unknown) = names {
                             if matches!(unknown.mysql_code(), 1054 | 1305) {
@@ -3796,6 +3940,7 @@ impl Engine {
             let counted = foundrows::Counted::of(&stmt);
             let mut attempt: u32 = 0;
             let mut retry_gates = Vec::new();
+            let variables = diag::assigned_vars();
             let mut pending = Some(stmt);
             let r = loop {
                 let stmt = if statement_transaction {
@@ -3821,6 +3966,9 @@ impl Engine {
                         if statement_transaction && attempt < STATEMENT_CONFLICT_RETRIES =>
                     {
                         attempt += 1;
+                        if let Some(variables) = &variables {
+                            diag::with_user_vars(|vars| vars.clone_from(variables))?;
+                        }
                         if retry_gates.is_empty() {
                             let stmt = pending.as_ref().expect("the statement is kept for a retry");
                             let cancel = sess.cancel_token();
@@ -3851,7 +3999,7 @@ impl Engine {
             // Track ROW_COUNT(): rows changed by DML, or -1 after a result set
             // (matches MySQL).
             sess.set_row_count(r.affected_rows().map_or(-1, |n| n as i64));
-            let r = Box::pin(self.count_found_rows(sess, kept, counted, r)).await?;
+            let r = Box::pin(self.count_found_rows(sess, kept, counted, variables, r)).await?;
             out.push(r);
         }
         Ok(out)
@@ -6880,7 +7028,7 @@ fn routine_statement(head: &str) -> Option<(&'static str, elyra_core::users::Rou
 /// (`EE_FILENOTFOUND`) from the server; with `LOCAL` it is the client that
 /// reads the file, and the mysql client answers 2 for it. One that cannot be
 /// read, a directory, is 2 (`EE_READ`). Each used to be 1105.
-async fn read_load_file(spec: &exec::LoadSpec) -> Result<String> {
+async fn read_load_file(spec: &loadfile::LoadSpec) -> Result<String> {
     use tokio::io::AsyncReadExt;
     let reason = |e: &std::io::Error| {
         let text = e.to_string();
@@ -6903,41 +7051,29 @@ async fn read_load_file(spec: &exec::LoadSpec) -> Result<String> {
         .map_err(|_| Error::Query(format!("LOAD DATA: '{path}' is not UTF-8 text")))
 }
 
-/// Fit a row of a `LOAD DATA` file to the `width` columns it loads, as MySQL
-/// does: a missing field leaves its column to its default, with warning 1261
-/// for each, and fields past the last are dropped, with warning 1262 for the
-/// row. In a strict load the first such row is the error instead. Such a row
-/// used to fail the whole load with 1105.
-fn fit_load_row(
-    row: &mut Vec<sqlparser::ast::Expr>,
-    width: usize,
-    row_number: usize,
-    strict: bool,
-) -> Result<()> {
-    use std::cmp::Ordering;
-    match row.len().cmp(&width) {
-        Ordering::Equal => {}
-        Ordering::Less => {
-            let message = || format!("Row {row_number} doesn't contain data for all columns");
-            if strict {
-                return Err(Error::Raised(1261, message()));
-            }
-            for _ in row.len()..width {
-                diag::warning(1261, message);
-            }
-        }
-        Ordering::Greater => {
-            let message = || {
-                format!(
-                    "Row {row_number} was truncated; it contained more data than there were input columns"
-                )
-            };
-            if strict {
-                return Err(Error::Raised(1262, message()));
-            }
-            diag::warning(1262, message);
-            row.truncate(width);
-        }
+/// Compare row `row_number` of a `LOAD DATA` file with the `width` columns it
+/// loads, as MySQL does: a missing field leaves its column to its default,
+/// with warning 1261 for each, and fields past the last are dropped, with
+/// warning 1262 for the row. In a strict load the first such row is the error
+/// instead.
+fn fit_load_row(row: &loadfile::Row, width: usize, row_number: usize, strict: bool) -> Result<()> {
+    let missing = || format!("Row {row_number} doesn't contain data for all columns");
+    let cut = || {
+        format!(
+            "Row {row_number} was truncated; it contained more data than there were input columns"
+        )
+    };
+    if row.fields.len() < width && strict {
+        return Err(Error::Raised(1261, missing()));
+    }
+    if row.cut && strict {
+        return Err(Error::Raised(1262, cut()));
+    }
+    for _ in row.fields.len()..width {
+        diag::warning(1261, missing);
+    }
+    if row.cut {
+        diag::warning(1262, cut);
     }
     Ok(())
 }
@@ -7557,6 +7693,9 @@ fn rewrite_session_functions(
         }
         // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
         nestjoin::flatten(stmt);
+        if runs_now(stmt) {
+            sessfn::unwrap_random(stmt);
+        }
         // `||` is OR or CONCAT by the session's mode, known here.
         if !sess.pipes_as_concat() {
             rewrite_pipes(stmt, false);
@@ -8395,6 +8534,11 @@ pub(crate) fn mysql_grant_scope(
     let on = (0..end)
         .rfind(|&position| mysql_keyword(&tokens, position, "on"))
         .ok_or_else(|| Error::Parse("GRANT/REVOKE requires ON <object>".into()))?;
+    // `ON TABLE t`; a table of that name is `ON table.` or alone.
+    let on = match tokens.get(on + 1..end) {
+        Some([_, Token::Word(_), ..]) if mysql_keyword(&tokens, on + 1, "table") => on + 1,
+        _ => on,
+    };
     match tokens.get(on + 1..end).unwrap_or_default() {
         [Token::Mul] | [Token::Mul, Token::Period, Token::Mul] => Ok(None),
         [Token::Word(database), Token::Period, Token::Mul] => {
@@ -8474,28 +8618,6 @@ fn mysql_alter_partition(sql: &str) -> Option<Result<partdef::Change>> {
         return Some(Err(malformed()));
     }
     Some(Ok(partdef::Change { table, names, drop }))
-}
-
-fn mysql_load_data_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {
-    let tokens =
-        mysql_ddl_tokens(sql).ok_or_else(|| Error::Parse("invalid LOAD DATA statement".into()))?;
-    let into = (0..tokens.len())
-        .find(|&position| {
-            mysql_keyword(&tokens, position, "into")
-                && mysql_keyword(&tokens, position + 1, "table")
-        })
-        .ok_or_else(|| Error::Parse("LOAD DATA requires INTO TABLE <table>".into()))?;
-    let start = into + 2;
-    let end = (start..tokens.len())
-        .find(|&position| {
-            matches!(tokens[position], Token::LParen)
-                || ["fields", "columns", "lines", "ignore", "character", "set"]
-                    .iter()
-                    .any(|keyword| mysql_keyword(&tokens, position, keyword))
-        })
-        .unwrap_or(tokens.len());
-    mysql_table_name(&tokens, start, end)
-        .ok_or_else(|| Error::Parse("LOAD DATA has an invalid table name".into()))
 }
 
 fn mysql_lock_tables(
@@ -9769,11 +9891,15 @@ fn query_has_from(q: &sqlparser::ast::Query) -> bool {
         sqlparser::ast::SetExpr::Select(s) => {
             // A FROM-less SELECT still needs the full engine when its projection
             // or WHERE contains a subquery (scalar / EXISTS / IN), or when it
-            // has row-filtering (WHERE, HAVING) or paging clauses, which the lightweight literal
-            // evaluator does not apply, or an aggregate.
+            // has row-filtering (WHERE, HAVING), grouping, ordering or paging
+            // clauses, which the lightweight literal evaluator does not
+            // apply, or an aggregate.
             !s.from.is_empty()
                 || s.selection.is_some()
                 || s.having.is_some()
+                // The names they read are checked, and sort or group nothing.
+                || q.order_by.is_some()
+                || !matches!(&s.group_by, sqlparser::ast::GroupByExpr::Expressions(by, _) if by.is_empty())
                 || q.limit.is_some()
                 || q.offset.is_some()
                 || select_has_subquery(s)

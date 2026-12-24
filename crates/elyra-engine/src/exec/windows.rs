@@ -8,6 +8,7 @@
 //! what MySQL returns without an `ORDER BY`, and how it breaks its ties.
 
 use super::*;
+use crate::predicate::KeyForm;
 use crate::uniontype;
 use crate::windowspec::{self, bound_distance, frame_bounds, UNNAMED};
 use elyra_core::cancel::{CancelCheck, QueryCancel};
@@ -202,6 +203,7 @@ pub(super) fn window_rows(
         // is an integer.
         column.result_metadata.year = false;
         column.result_metadata.bit = None;
+        column.result_metadata.bit_item = None;
         // `COALESCE(LAG(d) OVER w, 0)`: MySQL's type where its rules give a
         // number, not the first row's.
         if let Some(ty) = crate::viewtype::numeric_result_type(expr, &|e| {
@@ -339,12 +341,12 @@ impl Sorted {
             .collect();
         let mut values = Vec::with_capacity(rows.len().saturating_mul(keys.len()));
         if !keys.is_empty() {
-            let text = predicate::interval_text_keys(keys.iter().map(|(e, _)| e), schema);
+            let forms = predicate::key_forms(keys.iter().map(|(e, _)| e), schema);
             for row in rows {
                 check.tick()?;
                 for (at, (expr, _)) in keys.iter().enumerate() {
                     let value = predicate::eval_row(expr, schema, row)?;
-                    values.push(predicate::text_key(text.as_deref(), at, value));
+                    values.push(predicate::sort_key(forms.as_deref(), at, value));
                 }
             }
         }
@@ -689,6 +691,7 @@ impl<'a> Partitioned<'a> {
         // An INT is a BIGINT here, and no key of its table.
         metadata.declared_int = None;
         metadata.bit = None;
+        metadata.bit_item = None;
         metadata.number = metadata.number.map(elyra_core::DeclaredNumber::of_value);
         metadata.primary_key = false;
         metadata.unique_key = false;
@@ -838,6 +841,25 @@ impl<'a> Partitioned<'a> {
             }
             return Ok((column, out));
         }
+        // A BIT in a document is one of it: `JSON_ARRAYAGG(b) OVER ()`.
+        let document = match (name, args) {
+            ("json_arrayagg", [e]) | ("json_objectagg", [_, e]) => {
+                aggregate::bit_document(e, self.schema)
+            }
+            _ => None,
+        };
+        let documents: Vec<&Expr>;
+        let args = match (&document, args) {
+            (Some(document), [key, _]) => {
+                documents = vec![key, document];
+                &documents
+            }
+            (Some(document), _) => {
+                documents = vec![document];
+                &documents
+            }
+            _ => args,
+        };
         let (argument, values) = self.argument(args, 0, check)?;
         // In the window's order, so a frame is a slice.
         let values: Vec<Value> = {
@@ -846,6 +868,13 @@ impl<'a> Partitioned<'a> {
                 .iter()
                 .map(|&row| std::mem::replace(&mut values[row], Value::Null))
                 .collect()
+        };
+        let values = match (crate::hexlit::number_arguments(name), args.first()) {
+            (Some(_), Some(e)) if crate::predicate::is_member_column(e, self.schema) => values
+                .into_iter()
+                .map(|v| crate::predicate::number_of(v, e, self.schema))
+                .collect(),
+            _ => values,
         };
         let mut put = |at: usize, value: Value| out[self.perm[at]] = value;
         match name {
@@ -881,7 +910,11 @@ impl<'a> Partitioned<'a> {
             "min" | "max" => {
                 column = ColumnDef {
                     collation: argument.collation,
-                    result_metadata: argument.result_metadata,
+                    // The text, no member any more.
+                    result_metadata: elyra_core::ResultColumnMetadata {
+                        members: None,
+                        ..argument.result_metadata
+                    },
                     ..column
                 };
                 let least = name == "min";
@@ -1883,7 +1916,7 @@ fn sort_output(
     let resolve =
         |ident: &Ident| predicate::resolve_index_parts(std::slice::from_ref(ident), schema).ok();
     let mut keys = Vec::with_capacity(order.len());
-    let mut text = Vec::with_capacity(order.len());
+    let mut forms = Vec::with_capacity(order.len());
     let mut collations = Vec::with_capacity(order.len());
     for (expr, _) in order {
         let position = match expr {
@@ -1896,9 +1929,7 @@ fn sort_output(
         };
         if let Some(at) = position {
             let column = &out_schema.columns[at];
-            text.push(
-                column.ty == ColumnType::Text && column.result_metadata.interval_text.is_some(),
-            );
+            forms.push(KeyForm::of_column(column));
             collations.push(column.collation);
             keys.push(Key::Output(at));
             continue;
@@ -1915,10 +1946,10 @@ fn sort_output(
             });
             found.get()
         };
-        text.push(
-            predicate::is_interval_text_key(expr, out_schema)
-                || predicate::is_interval_text_key(expr, schema),
-        );
+        forms.push(match KeyForm::of(expr, out_schema) {
+            KeyForm::AsIs => KeyForm::of(expr, schema),
+            form => form,
+        });
         let collation = collationfn::of(expr, out_schema);
         collations.push(if collation.is_bin() {
             collation
@@ -1956,7 +1987,7 @@ fn sort_output(
         check.tick()?;
         let mut values = Vec::with_capacity(keys.len());
         for (at, key) in keys.iter().enumerate() {
-            let mut value = match key {
+            let value = match key {
                 Key::Output(at) => out[*at].clone(),
                 Key::Source(at) => row[*at].clone(),
                 Key::Row(expr) => predicate::eval_row(expr, schema, row)?,
@@ -1965,10 +1996,7 @@ fn sort_output(
                     Err(_) => predicate::eval_row(expr, schema, row)?,
                 },
             };
-            if text[at] {
-                interval_text_value(&mut value);
-            }
-            values.push(value);
+            values.push(forms[at].apply(value));
         }
         keyed.push((values, i));
     }

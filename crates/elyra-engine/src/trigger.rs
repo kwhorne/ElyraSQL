@@ -192,6 +192,8 @@ pub(crate) struct Row<'r> {
 pub(crate) struct Around<'a> {
     sess: &'a Session,
     area: Option<diag::Area>,
+    /// What the statement has warned of once, for its next rows.
+    _once: diag::OnceScope,
     last_insert_id: i64,
 }
 
@@ -200,6 +202,7 @@ impl<'a> Around<'a> {
         Around {
             sess,
             area: diag::current().map(|_| sess.diagnostics().snapshot()),
+            _once: diag::once_scope(),
             last_insert_id: sess.last_insert_id(),
         }
     }
@@ -217,7 +220,16 @@ impl<'a> Around<'a> {
 
 /// Run the BEFORE `triggers` for `row`. An error refuses the statement; what
 /// it has written, and what their statements wrote, is undone with it.
-pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<'_>) -> Result<()> {
+///
+/// The answer is the columns they left NULL by setting them so. MySQL refuses
+/// that of a NOT NULL column in any mode, where a NULL the statement itself
+/// gave may become the column's implicit default (see `exec::Nulls`).
+pub(crate) async fn before(
+    sess: &Session,
+    triggers: &RowTriggers,
+    mut row: Row<'_>,
+) -> Result<Vec<usize>> {
+    let mut nulled = Vec::new();
     for t in triggers.iter() {
         // Under the trigger's own sql_mode, the statement's back afterwards,
         // and as its definer.
@@ -230,9 +242,10 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
                         .new
                         .as_deref_mut()
                         .ok_or_else(crate::procrun::no_new_row)?;
-                    exec::assign_new_column(
+                    let at = exec::assign_new_column(
                         sess, row.schema, new, row.old, column, expr, row.number,
                     )?;
+                    note_null(&mut nulled, new, at);
                 }
             }
             Body::Program(body) => {
@@ -254,11 +267,13 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
                         old: row.old,
                         before: true,
                         row_number: row.number,
+                        nulled: std::mem::take(&mut nulled),
                     }),
                     ..Frame::default()
                 };
                 let result = WithStack(runner.run(body, &mut frame)).await;
                 sess.leave_call();
+                nulled = frame.row.map(|row| row.nulled).unwrap_or_default();
                 around.end(result)?;
             }
             Body::Sql(_) => {
@@ -268,7 +283,15 @@ pub(crate) async fn before(sess: &Session, triggers: &RowTriggers, mut row: Row<
             }
         }
     }
-    Ok(())
+    Ok(nulled)
+}
+
+/// Note in `nulled` whether column `at`, just set, is NULL now.
+pub(crate) fn note_null(nulled: &mut Vec<usize>, row: &[Value], at: usize) {
+    nulled.retain(|column| *column != at);
+    if row[at].is_null() {
+        nulled.push(at);
+    }
 }
 
 /// Run the AFTER triggers queued for the row just written, before the next
@@ -382,6 +405,7 @@ impl Queued {
                         old: old.as_deref(),
                         before: false,
                         row_number: 1,
+                        nulled: Vec::new(),
                     }),
                     ..Frame::default()
                 };

@@ -34,6 +34,15 @@ impl ColumnPlan {
             .find(|(old, _)| predicate::identifier_eq(old, name))
             .map_or(name, |(_, new)| new)
     }
+
+    /// The name column `name` had before the renames.
+    pub fn earlier_name(&self, name: &str) -> String {
+        self.renames
+            .iter()
+            .find(|(_, new)| predicate::identifier_eq(new, name))
+            .map_or(name, |(old, _)| old)
+            .to_string()
+    }
 }
 
 fn unknown_column(def: &TableDef, column: &str) -> Error {
@@ -227,7 +236,10 @@ pub(super) async fn prepare_columns(
 /// key, else 3940. `DROP INDEX`, `DROP FOREIGN KEY` and `DROP CHECK` come here
 /// too, marked with which it must be (see `indexddl`).
 pub(super) async fn drop_constraint(db: &Session, def: &mut TableDef, name: &str) -> Result<()> {
-    use crate::indexddl::{DROPPED_CHECK, DROPPED_FOREIGN_KEY, DROPPED_INDEX};
+    use crate::indexddl::{DROPPED_CHECK, DROPPED_FOREIGN_KEY, DROPPED_INDEX, ROW_ORDER};
+    if let Some(list) = name.strip_prefix(ROW_ORDER) {
+        return order_rows(db, def, &crate::indexddl::read_row_order(list)).await;
+    }
     let missing = |name: &str| {
         Error::Raised(
             1091,
@@ -269,9 +281,68 @@ pub(super) async fn drop_constraint(db: &Session, def: &mut TableDef, name: &str
             .ok_or_else(|| Error::Raised(3940, format!("Constraint '{name}' does not exist.")))?
     };
     save_definition(db, def).await?;
-    drop_index(db, &def.name, &index).await?;
+    remove_index(db, &def.name, &index, false).await?;
     *def = catalog::load(db, &def.name).await?;
     Ok(())
+}
+
+/// `ALTER TABLE ... ORDER BY`: the rows stored in this order, which a query
+/// without an `ORDER BY` then gives them in. A table with a primary key is
+/// stored by that, and stays so with a warning, as in MySQL.
+async fn order_rows(db: &Session, def: &TableDef, order: &[(&str, bool)]) -> Result<()> {
+    let clustered = |index: &&IndexDef| {
+        let required = |&at: &usize| !def.schema.columns[at].nullable;
+        index.unique && index.cols.iter().all(required)
+    };
+    if def.has_pk() || def.indexes.iter().any(|index| clustered(&index)) {
+        diag::warning(1105, || {
+            format!(
+                "ORDER BY ignored as there is a user-defined clustered index in the table '{}'",
+                client_table_name(def)
+            )
+        });
+        return Ok(());
+    }
+    let mut keys = Vec::with_capacity(order.len());
+    for (name, _) in order {
+        keys.push(position_of(def, name).ok_or_else(|| {
+            Error::Raised(1054, format!("Unknown column '{name}' in 'order clause'"))
+        })?);
+    }
+    let columns = &def.schema.columns;
+    let mut sorter = crate::sort::Sorter::new(
+        order.iter().map(|(_, descending)| !descending).collect(),
+        keys.iter().map(|&at| columns[at].collation).collect(),
+        0,
+        None,
+        crate::sort::sort_max_rows(),
+    );
+    let rows = collect_matches(db, def, None, None).await?;
+    let mut places = Vec::with_capacity(rows.len());
+    let mut deletes = Vec::new();
+    for (key, row) in rows {
+        deletes.extend(index::entry_keys_for_row(def, &row, &key)?);
+        let by = keys
+            .iter()
+            .map(|&at| {
+                let value = row.get(at).cloned().unwrap_or(Value::Null);
+                predicate::KeyForm::of_column(&columns[at]).apply(value)
+            })
+            .collect();
+        places.push(key);
+        sorter.push(by, row)?;
+    }
+    places.sort();
+    let mut puts = Vec::with_capacity(places.len());
+    for (key, row) in places.into_iter().zip(sorter.finish()?) {
+        puts.extend(index::entries_for_row(def, &row, &key)?);
+        puts.push((
+            key,
+            bincode::serialize(&row).map_err(|e| Error::Storage(e.to_string()))?,
+        ));
+    }
+    puts.push(bump_wcount(db, &def.name).await?);
+    db.commit_write(puts, deletes).await
 }
 
 /// The order `ops` run in, whatever order they were written in, as in MySQL:

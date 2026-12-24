@@ -19,8 +19,8 @@ pub use error::{
 };
 pub use sqlstate::sqlstate_of;
 pub use types::{
-    Collation, ColumnDef, ColumnType, DeclaredInt, DeclaredNumber, IntKind, IntervalText, Members,
-    ResultColumnMetadata, Schema,
+    BitItem, Collation, ColumnDef, ColumnType, DeclaredInt, DeclaredNumber, IntKind, IntervalText,
+    Members, ResultColumnMetadata, Schema,
 };
 pub use value::{
     canonical_f64_bits, div_round_half_away, fold, Value, YearWarning, DIV_SCALE_INCREMENT,

@@ -179,6 +179,18 @@ Since 1.13.40, measured against MySQL 8.4.3.
   with a warning only: `mysqldump` files turn strict mode off. Find them with
   `SELECT * FROM t WHERE ABS(a) >= 1000` for a `DECIMAL(5,2)`, and give the
   column a type that holds them.
+- **A date or time in a numeric column is its number**, since the next release:
+  `20200102`, `20200102030405`, `-10203`, with the fraction rounded or kept as
+  the column's type has it, and 1264 out of its range. It was 1366. This holds
+  for literals, `CAST`, functions and columns, in `INSERT`, `UPDATE`, `REPLACE`,
+  `ON DUPLICATE KEY UPDATE`, `SET NEW.col`, variables and defaults. As in
+  MySQL, a `DATE` *column* copied to a `BIGINT`, `DECIMAL` or `DOUBLE` column
+  gets a time of zeros (`20200102000000`) where `DATE '2020-01-02'` does not,
+  and a value that MySQL passes on as text -- of a user variable, `IF`,
+  `COALESCE` or a subquery -- is read as text.
+- **Text that is not a number** is 1265 `Data truncated for column 'i' at row
+  1` when it starts with one (`'2020-01-02'`) and 1366 `Incorrect integer
+  value: 'abc' for column 'i' at row 1` when not, since the next release.
 - **`UNSIGNED` and `ZEROFILL`** on `DECIMAL`, `NUMERIC`, `FIXED`, `FLOAT`,
   `DOUBLE` and `REAL`, `FLOAT(m,d)` and `DOUBLE(m,d)`, and `ZEROFILL` on the
   integer types were 1064. A negative value is out of range. `a - 2` on an
@@ -199,6 +211,30 @@ Since 1.13.40, measured against MySQL 8.4.3.
   (MySQL checks a `STORED` one only); and
   the deprecation warnings (1681) are not given.
 
+## NULL in a NOT NULL column
+
+Since the next release, measured against MySQL 8.4.3:
+
+- **In strict mode it is 1048**, and a column left out that has no default is
+  1364, as before.
+- **Outside strict mode the column gets its implicit default** (`0`, `''`,
+  `'0000-00-00'`, JSON `null`) with warning 1048: in `INSERT` and `REPLACE` of
+  several rows or from a `SELECT` (one warning for a column, however many
+  rows), and in every `UPDATE` (one for each row), where the assignments after
+  it read the default. With `IGNORE` it is so in any mode. These were errors.
+- **It stays 1048** in `INSERT ... VALUES`, `INSERT ... SET` and `REPLACE` of
+  one row and their `ON DUPLICATE KEY UPDATE`, and in the `ON DUPLICATE KEY
+  UPDATE` of an `INSERT ... SELECT`.
+- **A column left out** gets its implicit default outside strict mode and with
+  `IGNORE`, with warning 1364 (it was an error, or 1048 with `IGNORE`). An `ENUM`
+  gets its first member in any mode, without a warning (it was 1364).
+- **`LOAD DATA`** warns of each row with 1263; in strict mode, without `LOCAL`
+  or `IGNORE`, that is its error. Columns not in its list get their implicit
+  defaults without a warning.
+- **`BEFORE` triggers** find the NULL in `NEW.col` and may replace it. One that
+  sets it to NULL itself is 1048 in any mode; `IGNORE` leaves out the row. (MySQL
+  leaves out the rows after it too, without a warning. ElyraSQL does not.)
+
 ## BIT columns
 
 Since 1.13.43, measured against MySQL 8.4.3:
@@ -212,15 +248,20 @@ Since 1.13.43, measured against MySQL 8.4.3:
 - **Where text is read it is a binary string of its bytes**, since 1.13.44:
   over 65, `CONCAT(b)`, `CAST(b AS CHAR)` and `IF(c, b, 'x')` are
   `A`, `LENGTH(b)` is 1, `b LIKE 'A'` and `b REGEXP 'A'` are true, and
-  `JSON_ARRAY(b)` is `["base64:type16:QQ=="]`. `HEX(b)`, `GROUP_CONCAT(b)`,
+  `JSON_ARRAY(b)` is `["base64:type16:QQ=="]`. `HEX(b)`,
   arithmetic and comparisons still read the number, as in MySQL: `b = 65`
   finds the row, and `b = 'A'` compares with 0.
-- Not as in MySQL: a scalar subquery over a `BIT` column, and a column of the
-  outer query in a correlated one, is a number to a string function too; so is
-  a `BIT` in `JSON_ARRAYAGG(b) OVER (...)`. `IF` and `CASE` over two of
-  different width give the wider one's bytes. A `TEXT` or `BLOB` column that is
-  assigned a `BIT` gets its digits (MySQL: its bytes there, digits in a
-  `VARCHAR`). With an index on `b`, MySQL reads the string in `b = 'A'` as
+- **A `BIT` stays one**, since the next release, through a scalar subquery, as a
+  column of the outer query, in `GROUP_CONCAT` and in `JSON_ARRAYAGG` and
+  `JSON_OBJECTAGG` over a window. `IF`, `CASE` and `NULLIF` over `BIT`s give
+  bytes; `COALESCE`, `IFNULL`, `GREATEST`, `LEAST` and `ANY_VALUE` give the
+  number's digits, as in MySQL. A `TEXT` or `BLOB` column that is assigned a
+  `BIT` gets its bytes, a `VARCHAR` its digits. Bytes that are not UTF-8 are
+  1366 in a `TEXT` column (cut, with a warning, outside strict mode).
+- Not as in MySQL: `SELECT IF(c, b8, b16)` sends the bytes of the wider of two
+  (a string function over it has the right number), and so it is through a view
+  or a derived table; `IF(c, b, 5)` is `65` where MySQL sends `A` as a
+  `DECIMAL`; a window function over a `BIT` is a `BIGINT`. With an index on `b`, MySQL reads the string in `b = 'A'` as
   bits and finds 65; here the index makes no difference. A value over 64 bits
   is 1406, not 1264.
 
@@ -507,8 +548,8 @@ MySQL 8.4.3:
     a DATE or DATETIME out of range outside strict mode (`'2024-02-30'`, and
     the zero date or a zero month or day the modes below refuse); 1366 for a
     string with no number for an integer or DECIMAL column; 1264 for an
-    integer clamped to its column; 1048 for NULL made the implicit default by
-    `IGNORE`; 1062 and 3819 for a row `IGNORE` skips. Row numbers are the
+    integer clamped to its column; 1048 for NULL made the implicit default (see
+    [below](#null-in-a-not-null-column)), 1364 for a column left out; 1062 and 3819 for a row `IGNORE` skips. Row numbers are the
     statement's.
   - Note 1051 `Unknown table 'db.t'` for `DROP TABLE|VIEW IF EXISTS` of a
     missing one, note 1050 `Table 't' already exists` for `CREATE TABLE IF
@@ -790,7 +831,8 @@ gaps:
   for another it takes a global SELECT (1044 on `mysql` otherwise, whether
   the account exists or not). The hash is shown only to an account that has
   ADMIN too, `<secret>` to others; MySQL shows it to any account with that
-  SELECT. The `DEFAULT ROLE` clause it writes is not taken by ElyraSQL's
+  SELECT. The password of an account configured at startup is `<secret>` to
+  all. The `DEFAULT ROLE` clause it writes is not taken by ElyraSQL's
   `CREATE USER`: use `SET DEFAULT ROLE`.
 - **Account clauses.** `ACCOUNT LOCK` / `UNLOCK` (3118 at login, as in
   MySQL), `IDENTIFIED BY 'pw'`, `IDENTIFIED WITH mysql_native_password |
@@ -804,6 +846,27 @@ gaps:
   ROLE` in `CREATE`/`ALTER USER`, random passwords (`IDENTIFIED BY RANDOM
   PASSWORD`, `TO RANDOM`), `REPLACE` / `RETAIN CURRENT PASSWORD`, other
   plugins, a `caching_sha2_password` hash.
+- **Account statements are read to their end** (since the next release).
+  `DROP USER a x`, `SHOW GRANTS FOR a, b`, `GRANT SELECT ON *.* TO a,` and the
+  like are 1064, where the rest was ignored and the statement carried out; so
+  are names that are none (`1`, `x-y`, a reserved word without quotes). `'a'@`
+  is the account at the empty host, not at `%`. Escapes in a password are
+  read (`'a\\b'` is `a\b`). Refused with 1235, where they were ignored: `INSERT`,
+  `UPDATE` and `REFERENCES` on columns, `WITH GRANT OPTION` for less than `ALL
+  PRIVILEGES`, `WITH ADMIN OPTION`, `GRANT ... AS`, `SHOW GRANTS ... USING`. A
+  privilege MySQL does not have is 1149; one it has and ElyraSQL has not
+  (`TRIGGER`, `CREATE VIEW`, `PROCESS`, ...) is accepted and gives nothing, and
+  no privilege view lists it. `GRANT` does not check that the table or
+  column exists (MySQL: 1146, 1054), and `REVOKE` of a grant that is not there
+  succeeds (MySQL: 1141, 1147).
+- **`information_schema.USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
+  `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`** (since the next release) have
+  MySQL's columns and rows, one for each privilege, `USAGE` for an account with
+  none, and show an account without a global `SELECT` its own rows only (see
+  [security](security.md)). Differences: the privileges are the ones ElyraSQL
+  has, its own `TRUNCATE` among them; `SCHEMA_PRIVILEGES` is empty, as a grant
+  on `db.*` is a global one and listed in `USER_PRIVILEGES`; accounts are listed
+  by host and name, where MySQL has an order of its own.
 - Refused privileges are MySQL's 1142 (table), 1143 (column), 1227 (account
   statements), 1044 and 1045 (`GRANT` on `db.*` and `*.*`), with MySQL's
   text. The host in 1142/1143 is `USER()`'s (`localhost` for a loopback
@@ -910,7 +973,7 @@ gaps:
     - `sql_mode`, `autocommit`, `foreign_key_checks`, `group_concat_max_len`,
       `max_sp_recursion_depth`, `cte_max_recursion_depth`,
       `transaction_isolation`, `transaction_read_only`, `max_error_count`,
-      `sql_notes` and `time_zone` are set and take effect.
+      `sql_notes`, `block_encryption_mode` and `time_zone` are set and take effect.
     - Buffer sizes, optimizer settings, network timeouts, `unique_checks` and
       `information_schema_stats_expiry` are kept and shown, and change nothing.
     - The character set variables are taken; the connection stays `utf8mb4`,
@@ -1024,6 +1087,15 @@ gaps:
   and `NULLIF(date, x)` as VAR_STRING, each with the right value; and a table
   or view made from such a column may declare a wider type than MySQL
   (`text` for `varchar(20)`, `decimal(21,2)` for `decimal(12,2)`).
+- **`AES_ENCRYPT` and `AES_DECRYPT`** (since the next release) give MySQL's
+  bytes, in the mode `block_encryption_mode` has: 128, 192 or 256 bits with
+  `ecb` (the default), `cbc`, `cfb8`, `cfb128` or `ofb`. The init vector, the key
+  derivations `hkdf` and `pbkdf2_hmac` and their checks are there as well (1582,
+  1618, 1882, 3235, 3236, 3238). Setting a `cfb1` mode is 1235, and a
+  `/*+ SET_VAR(block_encryption_mode = ...) */` hint, like every hint, is not
+  read. As in MySQL, `ecb` without a key derivation is weak, and a key written
+  in a statement is seen where the statement is: in `SHOW PROCESSLIST`, in logs
+  and on replicas.
 - **Large and small DOUBLEs** (since 1.13.38) are written as MySQL writes
   them, with an exponent from `1e15` up and below `1e-15` (`1e20`, not
   `100000000000000000000`), in results, `CONCAT` and `CAST(x AS CHAR)`.
@@ -1039,7 +1111,7 @@ gaps:
   `_utf8mb4 x'41'`; before a bit literal since 1.13.43).
 - **MySQL 8.4's built-in functions** (since 1.13.43) are there, with
   its results, NULLs, warnings and errors, but for these, which are 1235: the
-  `GET_LOCK` family, `AES_ENCRYPT`/`AES_DECRYPT`, `LOAD_FILE`,
+  `GET_LOCK` family, `LOAD_FILE`,
   `EXTRACTVALUE`/`UPDATEXML`, `JSON_SCHEMA_VALID` and its report,
   `JSON_STORAGE_SIZE`/`JSON_STORAGE_FREE` (the size of MySQL's binary form),
   `WEIGHT_STRING`, `STATEMENT_DIGEST` and its text,
@@ -1052,9 +1124,45 @@ gaps:
   refused in a generated column (3763), a CHECK (3814) and, where MySQL does,
   a `DEFAULT` (3770).
   Differences: `COMPRESS` may give other bytes than MySQL's zlib, which each
-  server reads; a scalar subquery with `RAND()` or `UUID()` in it that reads
-  no outer row runs once, not for each row; and `SELECT RAND() r ... ORDER BY
-  r` sorts by another draw than it shows.
+  server reads; and a scalar subquery with `RAND()` or `UUID()` in it that
+  reads a table and no outer row runs once, not for each row.
+- **`RAND(n)`** (since the next release) draws as MySQL does: a value for each
+  row in the order the rows are read, by each `RAND(n)` of the text on its own,
+  and `ORDER BY` sorts by the values shown. Differences: MySQL computes a
+  column of a derived table anew at each place it is used (`SELECT * FROM
+  (SELECT RAND(5) r FROM t) x WHERE r > 0.3` shows another `r` than it tested,
+  and `UUID()` there is one value), ElyraSQL once for each row; and
+  `GROUP_CONCAT(x ORDER BY RAND(5))` has another order.
+- **User variables assigned in an expression**, `@n := @n + 1` (since
+  the next release), in `SELECT`, its `WHERE`, `HAVING` and derived tables, in
+  the values of `INSERT` and `UPDATE`, in prepared statements and stored
+  programs. Rows are read in the order of the primary key, on one thread, and
+  the columns are computed from left to right. With an `ORDER BY`, the numbers
+  follow the sorted rows, and `(SELECT @n := 0) i` in a `FROM` is read first.
+  As in MySQL, a variable read in the statement has the type it had when the
+  statement started: one that was an integer reads 2.5 as 3, and is 1235
+  where a function would read the text it was assigned. Without an `ORDER BY`
+  MySQL may number the rows in the order of another index.
+  1235 where MySQL's answer is by the plan it chooses, or ElyraSQL computes in
+  another order: with `DISTINCT` or `GROUP BY`, beside a window function, in a
+  subquery or an `IN` list, in an `ON`, in a `WHERE` with a subquery or of a
+  join, in a join with `ORDER BY`, in an `ORDER BY` that is not one of the
+  columns, in `ON DUPLICATE KEY UPDATE`, in the `WHERE` of an `UPDATE`, in a
+  `DELETE`, in a common table expression read more than once, and for a string
+  parameter assigned to a variable that holds a number. Compute it in a derived
+  table there. A variable's name in quotes (``@`a b` ``) is not supported.
+  MySQL's warning that such assignments are deprecated (1287) is not given.
+- **The types of `CAST` and `CONVERT`** (since the next release) are MySQL's:
+  `CAST(x AS INT)`, `CONVERT(x, TEXT)` and `x::int` are 1064 at the type.
+  Definitions stored by an older version (views, generated columns, `DEFAULT`s,
+  `CHECK`s, triggers, routines) go on as they were, and `SHOW CREATE` and
+  `information_schema` show them with MySQL's types, so that a dump can be read
+  again. Differences: `PREPARE` in a stored program is not checked;
+  `CHAR(n) ASCII`, `UNICODE` and `BINARY` are not known; and `TRY_CAST(x AS
+  type)`, which MySQL does not have, is taken.
+- **No variable in a definition** (since the next release): a view
+  (1351), and a `DEFAULT`, a generated column (3772) and a `CHECK` (3816). The
+  variable's value was stored in it.
 - **`SLEEP(n)` and `BENCHMARK(n, expr)`** (since 1.13.43) end at
   `KILL` and at `ELYRASQL_QUERY_TIMEOUT_MS`, also in rows already being sent.
   A killed `SELECT SLEEP(n)`, `DO SLEEP(n)` or `SET @a = SLEEP(n)` gives 1 and
@@ -1688,9 +1796,23 @@ gaps:
   `TRUNCATE`, as in MySQL. Drop the referring tables first or in the same
   statement, or `SET foreign_key_checks = 0`. With the parent gone, an insert
   into the child is 1452. The check is made when the statement starts: a child
-  table created in another session at that moment is not seen. `ALTER TABLE p
-  DROP PRIMARY KEY` or `DROP COLUMN` of a key others refer to is 1235 (MySQL:
-  1553, 1829), and `MODIFY` may change its type (MySQL: 3780).
+  table created in another session at that moment is not seen.
+- **A foreign key is checked where it is defined**, since the next release, as
+  in MySQL: the table (1824, unless `foreign_key_checks` is off) and the
+  columns (3734, 1072) it names exist, as many on each side (1239), the
+  referenced ones are a primary or unique key (6125) and each pair has one type
+  and collation (3780). Then `ALTER TABLE` and `DROP INDEX` take nothing the
+  key needs: 1553 for its index or the key it refers to, 1828 and 1829 for its
+  columns, 1832 and 1833 for a change of type or a shorter length, 3780 for
+  another type. A key made by an earlier version that breaks these stays, and
+  its table can be altered; MySQL would refuse any `ALTER TABLE` there.
+  Differences: a column of another character set (`latin1`) is compared as
+  utf8mb4, and a rename that also changes the type is 1832 or 1833 (MySQL:
+  1846).
+- **`ALTER TABLE t ORDER BY a, b DESC`**, since the next release: the rows are
+  stored in that order, and a query without `ORDER BY` gives them in it. A
+  table with a primary key, or a unique key without NULL, is left as it is,
+  with warning 1105. It is the statement's last clause.
 - `SHOW` and `information_schema` cover what GUI tools and drivers need to
   connect and browse (`tables`, `columns`, `engines`, `schemata`, `views`,
   `routines`, `triggers`, `events`, `statistics`, `partitions`), and what

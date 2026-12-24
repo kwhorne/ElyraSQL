@@ -38,7 +38,10 @@ pub async fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         };
         let value = match crate::sleep::select_item(expr).await {
             Some(slept) => slept?,
-            None => crate::sleep::answering(|| eval_expr(expr))?,
+            None => {
+                let row = || crate::uservar::eval_whole(expr, &no_columns, &[]);
+                crate::sleep::answering(row)?
+            }
         };
         let ty = match &value {
             // `'2024-01-31' + INTERVAL 1 DAY` is text, its date sent as such.
@@ -73,7 +76,7 @@ pub async fn eval_literal_select(q: &Query) -> Result<QueryResult> {
         crate::collationfn::describe(&mut column, expr, &no_columns);
         // `COALESCE(NULL, 1.5, 2)` is of the type its arguments share.
         let mut values = [vec![value]];
-        crate::hybrid::settle(&mut column, expr, &|_| None, &mut values, 0);
+        crate::hybrid::settle(&mut column, expr, expr, &|_| None, &mut values, 0);
         columns.push(column);
         row.append(&mut values[0]);
     }

@@ -1099,6 +1099,17 @@ impl Db {
         spawn_read(move || storage.scan_range(&start, end.as_deref(), limit)).await
     }
 
+    /// See [`Storage::scan_range_rev`].
+    pub async fn scan_range_rev(
+        &self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let storage = self.storage.clone();
+        spawn_read(move || storage.scan_range_rev(&start, &end, limit)).await
+    }
+
     /// Submit a mutation to the group-commit writer and await durability.
     pub async fn commit(&self, puts: Vec<(Vec<u8>, Vec<u8>)>, deletes: Vec<Vec<u8>>) -> Result<()> {
         if let Some(c) = self.consensus() {

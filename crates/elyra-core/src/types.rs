@@ -150,6 +150,9 @@ pub struct ResultColumnMetadata {
     /// it. Held here rather than in [`ColumnType`] because the storage type is
     /// bincode-encoded into the catalog by position.
     pub character_max_length: Option<u32>,
+    /// A TEXT or BLOB column of any size, which MySQL stores a BIT column's
+    /// bytes in where a VARCHAR gets its digits.
+    pub long_text: bool,
     /// Fractional-second digits of a DATETIME, TIMESTAMP or TIME: the `3` of
     /// `DATETIME(3)`, 0 for a plain `DATETIME`. A value written to the column
     /// is rounded to it and sent with exactly that many digits, as in MySQL.
@@ -164,6 +167,8 @@ pub struct ResultColumnMetadata {
     /// The width of a `BIT(n)` column, and of `MIN`/`MAX` of one. Its value
     /// is an unsigned integer, sent as the bytes the width takes.
     pub bit: Option<u8>,
+    /// The BIT an expression gives (see [`BitItem`]).
+    pub bit_item: Option<BitItem>,
     /// A YEAR column's own value, which MySQL describes as `ZEROFILL` and
     /// sends four digits wide (`0000`); an expression's YEAR goes out as it
     /// is (`0`).
@@ -196,6 +201,32 @@ pub struct ResultColumnMetadata {
     /// a literal's. `None` is a column's, 2. A derived table's column keeps
     /// it, as in MySQL.
     pub coercibility: Option<u8>,
+}
+
+/// A BIT that an expression gives and no column holds: MySQL sends it as a
+/// BIT of the width here, and writes its number to a temporary table, whose
+/// column is an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitItem {
+    /// Of `IF`, `CASE`, `NULLIF` or a scalar subquery: the bytes.
+    Bytes(u8),
+    /// Of `COALESCE`, `IFNULL`, `GREATEST` or `LEAST`: the number's digits.
+    Digits(u8),
+}
+
+impl BitItem {
+    pub fn width(self) -> u8 {
+        match self {
+            BitItem::Bytes(width) | BitItem::Digits(width) => width,
+        }
+    }
+}
+
+impl ResultColumnMetadata {
+    /// The width of the BIT the column is sent as.
+    pub fn bit_width(&self) -> Option<u8> {
+        self.bit.or(self.bit_item.map(BitItem::width))
+    }
 }
 
 /// What a column holding an interval's text (see
@@ -244,20 +275,69 @@ impl Members {
         Members { set, names }
     }
 
+    /// Where the member `name` is, one spelt the same before one that is equal
+    /// under `collation`. Spaces at the end of either do not count: a table of
+    /// an older version may declare a member with some.
+    fn place(&self, name: &str, collation: crate::Collation) -> Option<usize> {
+        let name = name.trim_end_matches(' ');
+        let mut names = self.names.iter().map(|name| name.trim_end_matches(' '));
+        names.clone().position(|member| member == name).or_else(|| {
+            let name = crate::Value::Text(name.into());
+            names.position(|member| {
+                crate::Value::Text(member.into()).compare_coll(&name, collation)
+                    == Some(std::cmp::Ordering::Equal)
+            })
+        })
+    }
+
+    /// The number of the member `text` names where a value is written: equal
+    /// to it under `collation`, spaces at its end aside. A SET's text names
+    /// several, in any order. `None` when it names one there is not.
+    pub fn find(&self, text: &str, collation: crate::Collation) -> Option<u64> {
+        let place = |part: &str| self.place(part, collation);
+        if !self.set {
+            return match (place(text), text.is_empty()) {
+                (Some(at), _) => Some(at as u64 + 1),
+                (None, true) => Some(0),
+                (None, false) => None,
+            };
+        }
+        if text.is_empty() {
+            return Some(0);
+        }
+        let mut bits = 0u64;
+        for part in text.split(',') {
+            bits |= 1u64.checked_shl(u32::try_from(place(part)?).ok()?)?;
+        }
+        Some(bits)
+    }
+
+    /// The text of the value whose number is `number`, `None` when there is no
+    /// such value. An ENUM has none of the number 0.
+    pub fn text(&self, number: u64) -> Option<String> {
+        if !self.set {
+            let at = usize::try_from(number.checked_sub(1)?).ok()?;
+            return self.names.get(at).map(|name| name.to_string());
+        }
+        if number.checked_shr(self.names.len() as u32).unwrap_or(0) != 0 {
+            return None;
+        }
+        let held = self.names.iter().enumerate();
+        let held = held.filter(|(at, _)| number >> at & 1 == 1);
+        let held: Vec<&str> = held.map(|(_, name)| *name).collect();
+        Some(held.join(","))
+    }
+
     /// The number MySQL computes with for the stored `text`: an ENUM's
     /// 1-based position (0 for `''`), a SET's bits. `None` for text that is
     /// no member (it was refused when stored).
     pub fn number(&self, text: &str) -> Option<u64> {
-        let position = |part: &str| {
-            self.names
-                .iter()
-                .position(|name| name.eq_ignore_ascii_case(part.trim_end_matches(' ')))
-        };
+        let position = |part: &str| self.place(part, crate::Collation::default());
         if !self.set {
-            if text.is_empty() {
-                return Some(0);
-            }
-            return position(text).map(|i| i as u64 + 1);
+            return match position(text) {
+                None if text.is_empty() => Some(0),
+                at => at.map(|at| at as u64 + 1),
+            };
         }
         if text.is_empty() {
             return Some(0);
@@ -442,9 +522,11 @@ mod schema_metadata_tests {
                     unique_key: index == 1,
                     auto_increment: index == 0,
                     character_max_length: Some(64),
+                    long_text: false,
                     fractional_digits: None,
                     year: false,
                     bit: None,
+                    bit_item: None,
                     zerofill: false,
                     hybrid: false,
                     declared_int: None,

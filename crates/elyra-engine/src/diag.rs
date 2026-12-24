@@ -18,7 +18,7 @@
 //! with [`blocking`].
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use elyra_core::{ConditionItems, Error, Result, SignalCondition};
@@ -158,6 +158,8 @@ pub struct Diagnostics {
     previous_errors: AtomicU64,
     max_error_count: AtomicUsize,
     sql_notes: AtomicBool,
+    /// `block_encryption_mode`, a place in [`crate::aes::MODES`].
+    encryption_mode: AtomicU8,
     /// The statement running is an INSERT or UPDATE in strict mode without
     /// `IGNORE`, where MySQL makes some warnings errors (see [`warn_or_fail`]).
     strict_write: AtomicBool,
@@ -186,6 +188,10 @@ pub struct Diagnostics {
     offset: AtomicI64,
     /// The stored functions the statement may call (see `crate::storedfn`).
     functions: Mutex<crate::storedfn::Held>,
+    /// The statement assigns user variables in its expressions.
+    assigns: AtomicBool,
+    /// The session's user variables, which an expression can assign.
+    user_vars: Mutex<crate::uservar::UserVars>,
     /// What stops the statement (see [`crate::sleep`]).
     cancel: Mutex<Arc<elyra_core::cancel::QueryCancel>>,
     /// A strict `sql_mode` is set.
@@ -203,6 +209,7 @@ impl Default for Diagnostics {
             previous_errors: AtomicU64::new(0),
             max_error_count: AtomicUsize::new(DEFAULT_MAX_ERROR_COUNT),
             sql_notes: AtomicBool::new(true),
+            encryption_mode: AtomicU8::new(0),
             strict_write: AtomicBool::new(false),
             // MySQL's default `sql_mode` has all three.
             division_by_zero: AtomicBool::new(true),
@@ -215,6 +222,8 @@ impl Default for Diagnostics {
             started: AtomicI64::new(i64::MIN),
             offset: AtomicI64::new(0),
             functions: Mutex::default(),
+            assigns: AtomicBool::new(false),
+            user_vars: Mutex::default(),
             cancel: Mutex::default(),
             strict: AtomicBool::new(true),
         }
@@ -232,6 +241,10 @@ impl Diagnostics {
         self.functions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn user_vars(&self) -> std::sync::MutexGuard<'_, crate::uservar::UserVars> {
+        self.user_vars.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub(crate) fn cancel(&self) -> Arc<elyra_core::cancel::QueryCancel> {
         Arc::clone(&self.cancel.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -244,6 +257,7 @@ impl Diagnostics {
     /// statement is a diagnostic one, which reads it.
     pub fn begin(&self, diagnostic: bool) {
         self.strict_write.store(false, Ordering::Relaxed);
+        self.assigns.store(false, Ordering::Relaxed);
         self.today.store(i64::MIN, Ordering::Relaxed);
         self.started.store(i64::MIN, Ordering::Relaxed);
         self.read.store(diagnostic, Ordering::Relaxed);
@@ -440,6 +454,14 @@ impl Diagnostics {
         self.sql_notes.load(Ordering::Relaxed)
     }
 
+    pub(crate) fn encryption_mode(&self) -> u8 {
+        self.encryption_mode.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_encryption_mode(&self, mode: u8) {
+        self.encryption_mode.store(mode, Ordering::Relaxed);
+    }
+
     pub fn set_sql_notes(&self, on: bool) {
         self.sql_notes.store(on, Ordering::Relaxed);
     }
@@ -506,6 +528,11 @@ impl Default for ModeFlags {
 /// The current statement's `sql_mode` flags; MySQL's default outside one.
 pub fn modes() -> ModeFlags {
     with_current(Diagnostics::modes).unwrap_or_default()
+}
+
+/// The session's `block_encryption_mode`, a place in [`crate::aes::MODES`].
+pub(crate) fn encryption_mode() -> u8 {
+    with_current(Diagnostics::encryption_mode).unwrap_or_default()
 }
 
 tokio::task_local! {
@@ -631,13 +658,39 @@ pub fn sequence(key: u64, seed: u64, next: impl Fn(u64) -> u64) -> Option<u64> {
     })
 }
 
-/// The constants a statement has read once (see [`once`]) are its own: a
-/// statement run inside another -- a procedure's, a trigger's, each time it
+/// Note that the statement running assigns user variables (`:=`).
+pub(crate) fn set_assigns() {
+    with_current(|diagnostics| diagnostics.assigns.store(true, Ordering::Relaxed));
+}
+
+/// Whether the statement running, or one it runs, assigns user variables.
+pub(crate) fn assigns() -> bool {
+    with_current(|diagnostics| diagnostics.assigns.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+/// The user variables, to put back when a statement that assigns some is run
+/// again; `None` for any other.
+pub(crate) fn assigned_vars() -> Option<crate::uservar::UserVars> {
+    assigns().then(|| with_user_vars(|vars| vars.clone()).ok())?
+}
+
+/// The user variables of the session whose statement is running.
+pub(crate) fn with_user_vars<R>(
+    work: impl FnOnce(&mut crate::uservar::UserVars) -> R,
+) -> elyra_core::Result<R> {
+    with_current(|diagnostics| work(&mut diagnostics.user_vars())).ok_or_else(|| {
+        elyra_core::Error::Unsupported("a user variable assigned outside a session".into())
+    })
+}
+
+/// The constants a statement has read once (see [`once`]) are its own, and so
+/// is where its `RAND(n)` are (see [`sequence`]): a statement run inside another -- a procedure's, a trigger's, each time it
 /// runs -- starts with none. When it ends the outer one's are back, with
 /// its own added: a query's rows may be read after it returns.
 pub struct OnceScope {
     diagnostics: Option<Arc<Diagnostics>>,
     outer: std::collections::HashSet<u64>,
+    sequences: std::collections::HashMap<u64, u64>,
 }
 
 pub fn once_scope() -> OnceScope {
@@ -646,7 +699,15 @@ pub fn once_scope() -> OnceScope {
         .as_ref()
         .map(|d| std::mem::take(&mut *d.once.lock().unwrap_or_else(|e| e.into_inner())))
         .unwrap_or_default();
-    OnceScope { diagnostics, outer }
+    let sequences = diagnostics
+        .as_ref()
+        .map(|d| std::mem::take(&mut *d.sequences.lock().unwrap_or_else(|e| e.into_inner())))
+        .unwrap_or_default();
+    OnceScope {
+        diagnostics,
+        outer,
+        sequences,
+    }
 }
 
 impl Drop for OnceScope {
@@ -654,6 +715,8 @@ impl Drop for OnceScope {
         if let Some(d) = &self.diagnostics {
             let mut once = d.once.lock().unwrap_or_else(|e| e.into_inner());
             once.extend(self.outer.drain());
+            let mut sequences = d.sequences.lock().unwrap_or_else(|e| e.into_inner());
+            sequences.extend(self.sequences.drain());
         }
     }
 }
