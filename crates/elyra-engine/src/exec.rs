@@ -15941,10 +15941,10 @@ struct CompositeRangeQuery<'a> {
     hi: Option<(Value, bool)>,
 }
 
-type RangeBound = Option<(Value, bool)>;
-type ColumnBounds = (RangeBound, RangeBound);
-type EqualityConstraints = std::collections::HashMap<usize, Value>;
-type RangeConstraints = std::collections::HashMap<usize, ColumnBounds>;
+pub(crate) type RangeBound = Option<(Value, bool)>;
+pub(crate) type ColumnBounds = (RangeBound, RangeBound);
+pub(crate) type EqualityConstraints = std::collections::HashMap<usize, Value>;
+pub(crate) type RangeConstraints = std::collections::HashMap<usize, ColumnBounds>;
 
 fn merge_lower_bound(
     current: &mut Option<(Value, bool)>,
@@ -15982,7 +15982,7 @@ fn merge_upper_bound(
     }
 }
 
-fn predicate_constraints(
+pub(crate) fn predicate_constraints(
     def: &TableDef,
     filter: Option<&Expr>,
 ) -> Result<(EqualityConstraints, RangeConstraints)> {
@@ -19008,7 +19008,7 @@ fn key_eq_values(
 /// clustered scan order already satisfies the ORDER BY, so no sort is needed.
 /// Resolve an ORDER BY expression that is a plain (optionally qualified) column
 /// reference to its column index, or `None` for anything else.
-fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
+pub(crate) fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
     let name = match e {
         Expr::Identifier(id) => &id.value,
         Expr::CompoundIdentifier(parts) => &parts.last()?.value,
@@ -19948,7 +19948,7 @@ impl Drop for JoinBudget {
 /// Examine budget for a filtered ordered walk before falling back to the sorter.
 /// `ELYRASQL_ORDER_SCAN_BUDGET` overrides the default of `max(need * 256, 50k)`.
 /// Read per qualifying query (not per row), so it stays tunable at runtime.
-fn ordered_scan_budget(need: usize) -> usize {
+pub(crate) fn ordered_scan_budget(need: usize) -> usize {
     match std::env::var("ELYRASQL_ORDER_SCAN_BUDGET")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -20327,7 +20327,7 @@ async fn collect_matches_inner(
 }
 
 /// A stored row with its key.
-type KeyedRow = (Vec<u8>, Vec<Value>);
+pub(crate) type KeyedRow = (Vec<u8>, Vec<Value>);
 
 /// The rows of a table that `filter` passes, read in primary key order.
 /// `done` sees what there is after each of them, may drop some, and ends the
@@ -20416,6 +20416,24 @@ async fn mutation_matches(
     }
 }
 
+/// Whether [`collect_matches`] looks the rows `filter` passes up by a list or a
+/// range of another column than `order`. Rows equal by the order are then
+/// taken in that column's order, as they always were.
+fn finds_by_another(def: &TableDef, filter: Option<&Expr>, order: &Expr) -> Result<bool> {
+    if in_list_lookup(def, filter)?.is_some() {
+        return Ok(true);
+    }
+    let column = order_col_index(def, order);
+    if let Some(range) = composite_range_bounds(def, filter)? {
+        return Ok(range.index.cols.get(range.prefix.len()).copied() != column);
+    }
+    let (_, ranges) = predicate_constraints(def, filter)?;
+    if column.is_some_and(|column| ranges.contains_key(&column)) {
+        return Ok(false);
+    }
+    Ok(range_bounds(def, filter)?.is_some())
+}
+
 /// The rows an `UPDATE` or `DELETE ... ORDER BY ... LIMIT` takes, in the order
 /// it takes them.
 async fn ordered_mutation_matches(
@@ -20479,9 +20497,24 @@ async fn ordered_mutation_matches(
         Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
         None => None,
     };
-    // The few rows an index finds are sorted. A table that has to be read is
-    // read in primary key order, which ends at the limit where that is the
-    // order wanted, and keeps no more than the first rows of another order.
+    // An index that has the rows in the order wanted is read up to the limit,
+    // unless the filter looks its rows up with another. The few rows an index
+    // finds are sorted. A table that has to be read keeps no more than the
+    // first rows of the order.
+    let mut walk = if selective_filter(def, filter.as_ref())? {
+        None
+    } else {
+        crate::orderwalk::plan(def, &order, filter.as_ref())?
+    };
+    if walk.as_ref().is_some_and(|walk| walk.bounded)
+        && !finds_by_another(def, filter.as_ref(), &order[0].0)?
+    {
+        if let Some(walk) = walk.take() {
+            if let Some(rows) = walk.rows(db, def, filter.as_ref(), limit).await? {
+                return Ok(rows);
+            }
+        }
+    }
     if accelerable(def, filter.as_ref())? {
         if let Some(mut rows) = collect_matches_narrow(db, def, filter.as_ref()).await? {
             sort(&mut rows)?;
@@ -20489,8 +20522,10 @@ async fn ordered_mutation_matches(
             return Ok(rows);
         }
     }
-    if order_is_pk_prefix(def, &order, true) {
-        return scan_matches(db, def, filter.as_ref(), |rows| Ok(rows.len() >= limit)).await;
+    if let Some(walk) = walk {
+        if let Some(rows) = walk.rows(db, def, filter.as_ref(), limit).await? {
+            return Ok(rows);
+        }
     }
     let most = limit.saturating_mul(2).saturating_add(4096);
     let mut rows = scan_matches(db, def, filter.as_ref(), |rows| {

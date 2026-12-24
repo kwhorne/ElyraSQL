@@ -180,6 +180,34 @@ impl Snapshot {
         Ok(out)
     }
 
+    /// The last `limit` pairs of `[start, end)`, from its end.
+    pub fn scan_range_rev(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        // redb panics on an inverted range.
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let t = self
+            .rtx
+            .open_table(KV)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        for item in t
+            .range::<&[u8]>(start..end)
+            .map_err(|e| Error::Storage(e.to_string()))?
+            .rev()
+            .take(limit)
+        {
+            let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
+            out.push((k.value().to_vec(), v.value().to_vec()));
+        }
+        Ok(out)
+    }
+
     /// As [`scan_range`](Self::scan_range), but returns only the values, and the
     /// last key read -- where a scan resumes. A scan that needs no other key
     /// does not copy one out per row.
@@ -1389,6 +1417,37 @@ impl Storage {
             None => first.clone(),
         };
         Ok(Some((first, last)))
+    }
+
+    /// The last `limit` pairs of `[start, end)`, from its end.
+    pub fn scan_range_rev(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        // redb panics on an inverted range.
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let t = rtx
+            .open_table(KV)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        for item in t
+            .range::<&[u8]>(start..end)
+            .map_err(|e| Error::Storage(e.to_string()))?
+            .rev()
+            .take(limit)
+        {
+            let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
+            out.push((k.value().to_vec(), v.value().to_vec()));
+        }
+        Ok(out)
     }
 
     /// Scan keys in `[start, end)` (end exclusive; unbounded when `None`), up

@@ -2876,8 +2876,8 @@ impl Session {
         end: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let mut out = Vec::new();
-        let mut recorded = false;
+        let first = start.clone();
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         loop {
             // The snapshot, and the first of the transaction's own writes in
             // [start, end): up to `bound`, if there are more. Taking all of
@@ -2888,11 +2888,6 @@ impl Session {
             let plan = match self.txn.lock().unwrap().as_mut() {
                 None => None,
                 Some(tx) => {
-                    if tx.serializable && !recorded && !is_meta(&start) {
-                        // Record the scanned range for phantom validation.
-                        tx.ranges.push((start.clone(), end.clone()));
-                        recorded = true;
-                    }
                     let most = wanted.max(1024);
                     let in_range = |k: &Vec<u8>| end.as_ref().is_none_or(|e| k < e);
                     let puts = tx.puts.range(start.clone()..).take_while(|p| in_range(p.0));
@@ -2946,9 +2941,103 @@ impl Session {
             out.extend(rows);
             match next {
                 Some(next) if out.len() < limit => start = next,
-                _ => return Ok(out),
+                _ => break,
             }
         }
+        // What was read, for phantom validation: to the last row, if there
+        // were as many as asked for.
+        let read_to = match out.last() {
+            Some((last, _)) if out.len() >= limit => {
+                let mut next = last.clone();
+                next.push(0);
+                Some(next)
+            }
+            _ => end,
+        };
+        self.record_range(first, read_to);
+        Ok(out)
+    }
+
+    /// Record a range a serializable transaction has read, to validate when it
+    /// commits.
+    fn record_range(&self, start: Vec<u8>, end: Option<Vec<u8>>) {
+        let mut txn = self.txn.lock().unwrap();
+        let Some(tx) = txn.as_mut().filter(|tx| tx.serializable) else {
+            return;
+        };
+        if is_meta(&start) {
+            return;
+        }
+        // The batches of one scan are one range, whose size is limited.
+        match tx.ranges.last_mut() {
+            Some((_, last)) if last.as_ref() == Some(&start) => *last = end,
+            Some((first, _)) if end.as_ref() == Some(first) => *first = start,
+            _ => tx.ranges.push((start, end)),
+        }
+    }
+
+    /// The last `limit` pairs of `[start, end)`, from its end.
+    pub async fn scan_range_rev(
+        &self,
+        start: Vec<u8>,
+        end: Vec<u8>,
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if !self.in_txn() {
+            return self.db.scan_range_rev(start, end, limit).await;
+        }
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        // What is left to read: below it.
+        let mut below = end.clone();
+        while out.len() < limit && start < below {
+            // As in `scan_range_in_txn`: the snapshot, and the last of the
+            // transaction's own writes, down to `from`.
+            let wanted = limit - out.len();
+            let mut from = start.clone();
+            let mut overlay: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+            let snapshot = self.txn.lock().unwrap().as_ref().map(|tx| {
+                let most = wanted.max(1024);
+                let range = start.clone()..below.clone();
+                for (at, (k, v)) in tx.puts.range(range.clone()).rev().enumerate() {
+                    overlay.insert(k.clone(), Some(v.clone()));
+                    if at + 1 == most {
+                        from = k.clone();
+                        break;
+                    }
+                }
+                for (at, k) in tx.deletes.range(range).rev().enumerate() {
+                    overlay.insert(k.clone(), None);
+                    if at + 1 == most {
+                        from = from.clone().max(k.clone());
+                        break;
+                    }
+                }
+                tx.snapshot.clone()
+            });
+            let Some(snapshot) = snapshot else {
+                return self.db.scan_range_rev(start, end, limit).await;
+            };
+            let (lowest, above) = (from.clone(), below.clone());
+            let committed = spawn(move || snapshot.scan_range_rev(&lowest, &above, wanted)).await?;
+            if committed.len() == wanted {
+                from = committed[wanted - 1].0.clone();
+            }
+            let mut window: BTreeMap<Vec<u8>, Vec<u8>> = committed.into_iter().collect();
+            for (k, v) in overlay.split_off(&from) {
+                match v {
+                    Some(v) => window.insert(k, v),
+                    None => window.remove(&k),
+                };
+            }
+            out.extend(window.into_iter().rev().take(wanted));
+            below = from;
+        }
+        let read_from = match out.last() {
+            Some((last, _)) if out.len() >= limit => last.clone(),
+            _ => start,
+        };
+        self.record_range(read_from, Some(end));
+        Ok(out)
     }
 
     /// [`Session::scan_batch`], for a loop that reads through the rows of a

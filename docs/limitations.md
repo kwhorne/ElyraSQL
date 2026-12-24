@@ -252,6 +252,18 @@ judge fit before deploying.
       counted.
     - An ordered `LIMIT` **inside a transaction** falls back to the sorter below
       (correct, not yet index-accelerated).
+    - **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n`** walk an index the same
+      way since the next release, in a transaction too, where they read the
+      whole table. A composite index also serves an order by its later columns
+      when the `WHERE` holds the first ones to constants (`WHERE user_id = 5
+      ORDER BY created LIMIT 10` by `(user_id, created)`), and a range of the
+      order's first column bounds the walk. Of rows equal by the order those
+      first by primary key are taken, for `DESC` too, as before; MySQL, where
+      it walks the index backwards, takes the last. The whole table is still
+      read for an order in both directions or by an expression, by a composite
+      index with a nullable column, for a `WHERE` with a stored function,
+      `RAND()` or a correlated subquery, and when the walk passes
+      `ELYRASQL_ORDER_SCAN_BUDGET` rows without finding `n`.
 - **Single-table** `ORDER BY` (the fallback) is memory-bounded: `ORDER BY ...
   LIMIT` uses a top-N heap and large unbounded sorts spill sorted runs to temp
   files (external merge sort, `ELYRASQL_SORT_MAX_ROWS`). This spilling path now

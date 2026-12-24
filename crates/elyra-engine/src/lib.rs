@@ -104,6 +104,9 @@ mod only_full_group_by_tests;
 mod operand_tests;
 mod operands;
 mod opprec;
+#[cfg(test)]
+mod order_walk_tests;
+mod orderwalk;
 pub mod params;
 mod partdef;
 #[cfg(test)]
