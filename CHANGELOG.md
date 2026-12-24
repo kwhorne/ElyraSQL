@@ -6,6 +6,18 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Upgrading
+
+- `SHOW GRANTS` without `FOR` lists the account's own grants, as in MySQL. An
+  account with global `SELECT` or `ADMIN` got every account's: ask `SHOW GRANTS
+  FOR` each account in `mysql.user`.
+
+### Fixed
+
+- **`SHOW GRANTS` had no rows for an account configured at startup** (`--user`,
+  `--auth`, `ELYRASQL_USER`), and `SHOW GRANTS FOR` it was 1141. It lists what
+  the account's role gives. So too for a login to a server without accounts.
+
 ## [1.13.44] - 2026-12-23
 
 Rights to define a table can be given on that table alone, a table that a

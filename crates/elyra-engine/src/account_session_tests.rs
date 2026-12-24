@@ -518,3 +518,39 @@ async fn a_session_holds_nothing_of_an_account_created_again() {
         Ok(vec!["top".to_string()])
     );
 }
+
+/// An account both stored and configured at startup (`--user` with a name
+/// `CREATE USER` made earlier) is held to its stored grants, which `SHOW
+/// GRANTS` lists; an administrator does all but read tables without them.
+#[tokio::test]
+async fn a_stored_account_configured_at_startup_shows_what_it_may_do() {
+    let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+    let s = e.session();
+    ok(&e, &s, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    ok(&e, &s, "CREATE USER hx_b IDENTIFIED BY 'pw_both12'").await;
+    for tier in [Privilege::Admin, Privilege::Write] {
+        e.set_startup_accounts(StartupAccounts {
+            configured: std::sync::Arc::new(|name| name == "hx_b"),
+            open: std::sync::Arc::new(|| false),
+            root_is_admin: false,
+            tier: std::sync::Arc::new(move |_| Some(tier)),
+        });
+        let own = login(&e, "hx_b", true).await;
+        let grants = run(&e, &own, tier, "hx_b", "SHOW GRANTS").await.unwrap();
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        let has = |privilege: &str| {
+            let list = grants[0].trim_start_matches("GRANT ");
+            let (list, _) = list.split_once(" ON ").unwrap();
+            list.split(", ").any(|p| p == privilege)
+        };
+        for (privilege, sql) in [
+            ("SELECT", "SELECT id FROM t"),
+            ("INSERT", "INSERT INTO t VALUES (1)"),
+            ("CREATE", "CREATE TABLE made (id INT)"),
+        ] {
+            let allowed = run(&e, &own, tier, "hx_b", sql).await.is_ok();
+            assert_eq!(has(privilege), allowed, "{tier:?}: {sql}: {grants:?}");
+        }
+        assert_eq!(has("USAGE"), tier == Privilege::Write, "{grants:?}");
+    }
+}

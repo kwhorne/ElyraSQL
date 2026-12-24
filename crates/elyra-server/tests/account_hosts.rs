@@ -446,3 +446,69 @@ async fn a_session_holds_nothing_of_an_account_created_again() {
     assert_eq!(v.as_deref(), Some("top"));
     refused(&mut ra2, "CREATE USER hx_x3 IDENTIFIED BY 'pw_x1234'").await;
 }
+
+/// An account configured at startup is stored nowhere, and `SHOW GRANTS` had
+/// no rows for it, `SHOW GRANTS FOR` it 1141. It has what its tier gives:
+/// each privilege shown is one its statements are not refused for. Without
+/// FOR, an account's own grants only, as in MySQL.
+#[tokio::test]
+async fn an_account_configured_at_startup_shows_its_grants() {
+    use elyra_core::Privilege::{Admin, Read, Write};
+    let srv = TestServer::start_with_tiers(&[
+        ("root", "rootpw", Admin),
+        ("hx_w", "writepw", Write),
+        ("hx_r", "readpw", Read),
+    ])
+    .await;
+    admin(
+        &srv,
+        &[
+            "CREATE USER hx_s IDENTIFIED BY 'pw_stored1'",
+            "GRANT ALL ON *.* TO hx_s",
+        ],
+    )
+    .await;
+    let all = "GRANT ALL PRIVILEGES ON *.* TO";
+    let shown = [
+        ("root", "rootpw", format!("{all} `root`@`%`")),
+        (
+            "hx_w",
+            "writepw",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON *.* TO `hx_w`@`%`".into(),
+        ),
+        ("hx_r", "readpw", "GRANT SELECT ON *.* TO `hx_r`@`%`".into()),
+        ("hx_s", "pw_stored1", format!("{all} `hx_s`@`%`")),
+    ];
+    for (user, password, own) in &shown {
+        let mut conn = connect(&srv, user, password).await.unwrap();
+        for sql in ["SHOW GRANTS", "SHOW GRANTS FOR CURRENT_USER()"] {
+            let grants: Vec<String> = conn.query(sql).await.unwrap();
+            assert_eq!(grants, std::slice::from_ref(own), "{user}: {sql}");
+        }
+        for (other, _, theirs) in &shown {
+            let sql = format!("SHOW GRANTS FOR {other}");
+            let grants: Vec<String> = conn.query(&sql).await.unwrap();
+            assert_eq!(grants, std::slice::from_ref(theirs), "{user}: {sql}");
+        }
+        for sql in [
+            "SHOW GRANTS FOR nosuch",
+            "SHOW GRANTS FOR 'root'@'10.0.0.1'",
+        ] {
+            match conn.query_drop(sql).await {
+                Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, 1141, "{user}: {sql}"),
+                other => panic!("{user}: {sql}: {other:?}"),
+            }
+        }
+        conn.disconnect().await.unwrap();
+    }
+}
+
+/// On a server without accounts, whoever logs in is its administrator.
+#[tokio::test]
+async fn a_login_to_an_open_server_shows_its_grants() {
+    let srv = TestServer::start().await;
+    let mut conn = connect(&srv, "anyone", "").await.unwrap();
+    let grants: Vec<String> = conn.query("SHOW GRANTS").await.unwrap();
+    assert_eq!(grants, ["GRANT ALL PRIVILEGES ON *.* TO `anyone`@`%`"]);
+    conn.disconnect().await.unwrap();
+}
