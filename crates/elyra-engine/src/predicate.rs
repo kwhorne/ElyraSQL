@@ -5849,30 +5849,80 @@ pub(crate) fn is_interval_text_key(e: &Expr, schema: &Schema) -> bool {
             }))
 }
 
-/// [`is_interval_text_key`] for each of `order`'s keys, or `None` when none
-/// is, so a sort over ordinary keys does no more per row.
-pub(crate) fn interval_text_keys<'a>(
-    order: impl IntoIterator<Item = &'a Expr>,
-    schema: &Schema,
-) -> Option<Vec<bool>> {
-    let keys: Vec<bool> = order
-        .into_iter()
-        .map(|e| is_interval_text_key(e, schema))
-        .collect();
-    keys.contains(&true).then_some(keys)
+/// What a sort key's value is sorted as, where not as it is.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum KeyForm {
+    AsIs,
+    /// The text of an interval ([`is_interval_text_key`]).
+    Text,
+    /// The number of an ENUM's or SET's value: a column of one is sorted in
+    /// the order its members were declared in.
+    Number(elyra_core::Members),
 }
 
-/// The `at`th sort key `v`, as its text when [`interval_text_keys`] marked it.
-#[inline]
-pub(crate) fn text_key(text: Option<&[bool]>, at: usize, v: Value) -> Value {
-    match text {
-        Some(text) if text[at] && matches!(v, Value::Date(_) | Value::DateTime(_)) => {
-            match v.to_wire_string() {
+impl KeyForm {
+    /// That of a result's column.
+    pub(crate) fn of_column(column: &elyra_core::ColumnDef) -> KeyForm {
+        let about = &column.result_metadata;
+        match about.members {
+            Some(members) => KeyForm::Number(members),
+            None if column.ty == elyra_core::ColumnType::Text && about.interval_text.is_some() => {
+                KeyForm::Text
+            }
+            None => KeyForm::AsIs,
+        }
+    }
+
+    pub(crate) fn of(e: &Expr, schema: &Schema) -> KeyForm {
+        if is_interval_text_key(e, schema) {
+            return KeyForm::Text;
+        }
+        let mut e = e;
+        while let Expr::Nested(inner) = e {
+            e = inner;
+        }
+        let column = is_column_ref(e).then(|| column_of(e, schema)).flatten();
+        match column.and_then(|c| c.result_metadata.members) {
+            Some(members) => KeyForm::Number(members),
+            None => KeyForm::AsIs,
+        }
+    }
+
+    /// The key `v` in this form.
+    #[inline]
+    pub(crate) fn apply(self, v: Value) -> Value {
+        match (self, &v) {
+            (KeyForm::Text, Value::Date(_) | Value::DateTime(_)) => match v.to_wire_string() {
                 Some(wire) => Value::Text(wire),
                 None => v,
-            }
+            },
+            (KeyForm::Number(members), Value::Text(text)) => match members.number(text) {
+                Some(n) => Value::UInt(n),
+                None => v,
+            },
+            _ => v,
         }
-        _ => v,
+    }
+}
+
+/// The [`KeyForm`] of each of `order`'s keys, or `None` when all are sorted as
+/// they are, so a sort over ordinary keys does no more per row.
+pub(crate) fn key_forms<'a>(
+    order: impl IntoIterator<Item = &'a Expr>,
+    schema: &Schema,
+) -> Option<Vec<KeyForm>> {
+    let keys: Vec<KeyForm> = order.into_iter().map(|e| KeyForm::of(e, schema)).collect();
+    keys.iter()
+        .any(|form| *form != KeyForm::AsIs)
+        .then_some(keys)
+}
+
+/// The `at`th sort key `v`, in the form [`key_forms`] gave it.
+#[inline]
+pub(crate) fn sort_key(forms: Option<&[KeyForm]>, at: usize, v: Value) -> Value {
+    match forms {
+        Some(forms) => forms[at].apply(v),
+        None => v,
     }
 }
 

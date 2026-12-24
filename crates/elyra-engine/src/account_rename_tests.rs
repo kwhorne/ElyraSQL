@@ -10,6 +10,7 @@ async fn engine() -> (Engine, Session) {
     e.set_startup_accounts(StartupAccounts {
         tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|name: &str| name == "admin"),
+        list: StartupAccounts::listing(&["admin"]),
         open: std::sync::Arc::new(|| false),
         root_is_admin: false,
     });
@@ -361,6 +362,7 @@ async fn root_keeps_its_name_on_a_server_without_accounts() {
     e.set_startup_accounts(StartupAccounts {
         tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|_: &str| false),
+        list: StartupAccounts::listing(&[]),
         open: std::sync::Arc::new(|| false),
         root_is_admin: true,
     });

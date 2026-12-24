@@ -44,6 +44,7 @@ fn with_admin(e: &Engine) {
     e.set_startup_accounts(StartupAccounts {
         tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|name: &str| name == "admin"),
+        list: StartupAccounts::listing(&["admin"]),
         open: std::sync::Arc::new(|| false),
         root_is_admin: false,
     });
@@ -311,6 +312,7 @@ async fn root_as_a_definer_is_the_administrator_only_without_accounts() {
     e.set_startup_accounts(StartupAccounts {
         tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
         configured: std::sync::Arc::new(|_: &str| false),
+        list: StartupAccounts::listing(&[]),
         open: std::sync::Arc::new(|| false),
         root_is_admin: true,
     });
@@ -399,7 +401,7 @@ async fn a_startup_account_name_cannot_be_a_stored_user() {
             &s,
             Privilege::Admin,
             "admin",
-            "SELECT COUNT(*) FROM mysql.user WHERE user IN ('admin', 'hx_ok')"
+            "SELECT COUNT(*) FROM mysql.user WHERE user = 'hx_ok' OR host <> '%'"
         )
         .await,
         Ok(vec!["0".to_string()])
@@ -531,6 +533,7 @@ async fn a_stored_account_configured_at_startup_shows_what_it_may_do() {
     for tier in [Privilege::Admin, Privilege::Write] {
         e.set_startup_accounts(StartupAccounts {
             configured: std::sync::Arc::new(|name| name == "hx_b"),
+            list: StartupAccounts::listing(&["hx_b"]),
             open: std::sync::Arc::new(|| false),
             root_is_admin: false,
             tier: std::sync::Arc::new(move |_| Some(tier)),

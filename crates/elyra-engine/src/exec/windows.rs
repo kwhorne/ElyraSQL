@@ -8,6 +8,7 @@
 //! what MySQL returns without an `ORDER BY`, and how it breaks its ties.
 
 use super::*;
+use crate::predicate::KeyForm;
 use crate::uniontype;
 use crate::windowspec::{self, bound_distance, frame_bounds, UNNAMED};
 use elyra_core::cancel::{CancelCheck, QueryCancel};
@@ -339,12 +340,12 @@ impl Sorted {
             .collect();
         let mut values = Vec::with_capacity(rows.len().saturating_mul(keys.len()));
         if !keys.is_empty() {
-            let text = predicate::interval_text_keys(keys.iter().map(|(e, _)| e), schema);
+            let forms = predicate::key_forms(keys.iter().map(|(e, _)| e), schema);
             for row in rows {
                 check.tick()?;
                 for (at, (expr, _)) in keys.iter().enumerate() {
                     let value = predicate::eval_row(expr, schema, row)?;
-                    values.push(predicate::text_key(text.as_deref(), at, value));
+                    values.push(predicate::sort_key(forms.as_deref(), at, value));
                 }
             }
         }
@@ -881,7 +882,11 @@ impl<'a> Partitioned<'a> {
             "min" | "max" => {
                 column = ColumnDef {
                     collation: argument.collation,
-                    result_metadata: argument.result_metadata,
+                    // The text, no member any more.
+                    result_metadata: elyra_core::ResultColumnMetadata {
+                        members: None,
+                        ..argument.result_metadata
+                    },
                     ..column
                 };
                 let least = name == "min";
@@ -1883,7 +1888,7 @@ fn sort_output(
     let resolve =
         |ident: &Ident| predicate::resolve_index_parts(std::slice::from_ref(ident), schema).ok();
     let mut keys = Vec::with_capacity(order.len());
-    let mut text = Vec::with_capacity(order.len());
+    let mut forms = Vec::with_capacity(order.len());
     let mut collations = Vec::with_capacity(order.len());
     for (expr, _) in order {
         let position = match expr {
@@ -1896,9 +1901,7 @@ fn sort_output(
         };
         if let Some(at) = position {
             let column = &out_schema.columns[at];
-            text.push(
-                column.ty == ColumnType::Text && column.result_metadata.interval_text.is_some(),
-            );
+            forms.push(KeyForm::of_column(column));
             collations.push(column.collation);
             keys.push(Key::Output(at));
             continue;
@@ -1915,10 +1918,10 @@ fn sort_output(
             });
             found.get()
         };
-        text.push(
-            predicate::is_interval_text_key(expr, out_schema)
-                || predicate::is_interval_text_key(expr, schema),
-        );
+        forms.push(match KeyForm::of(expr, out_schema) {
+            KeyForm::AsIs => KeyForm::of(expr, schema),
+            form => form,
+        });
         let collation = collationfn::of(expr, out_schema);
         collations.push(if collation.is_bin() {
             collation
@@ -1956,7 +1959,7 @@ fn sort_output(
         check.tick()?;
         let mut values = Vec::with_capacity(keys.len());
         for (at, key) in keys.iter().enumerate() {
-            let mut value = match key {
+            let value = match key {
                 Key::Output(at) => out[*at].clone(),
                 Key::Source(at) => row[*at].clone(),
                 Key::Row(expr) => predicate::eval_row(expr, schema, row)?,
@@ -1965,10 +1968,7 @@ fn sort_output(
                     Err(_) => predicate::eval_row(expr, schema, row)?,
                 },
             };
-            if text[at] {
-                interval_text_value(&mut value);
-            }
-            values.push(value);
+            values.push(forms[at].apply(value));
         }
         keyed.push((values, i));
     }

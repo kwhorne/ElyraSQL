@@ -127,9 +127,25 @@ pub(crate) fn merge_types(a: &ColumnType, b: &ColumnType) -> ColumnType {
 /// A column every branch gives the same type: the first branch's metadata,
 /// widened to the longest text and the most fractional digits of any branch.
 fn merged_metadata(head: ResultColumnMetadata, rest: &[&ColumnDef]) -> ResultColumnMetadata {
-    let mut metadata = head;
+    // Two ENUMs, even of the same members, are text, as long as the longest.
+    let plain = |about: ResultColumnMetadata| ResultColumnMetadata {
+        members: None,
+        character_max_length: about.character_max_length.or_else(|| {
+            let lengths = about.members?.names.iter().map(|name| name.chars().count());
+            let longest = match about.members?.set {
+                true => (lengths.clone().sum::<usize>() + lengths.len()).saturating_sub(1),
+                false => lengths.max()?,
+            };
+            u32::try_from(longest).ok()
+        }),
+        ..about
+    };
+    let mut metadata = match rest {
+        [] => head,
+        _ => plain(head),
+    };
     for column in rest {
-        let other = column.result_metadata;
+        let other = plain(column.result_metadata);
         metadata.character_max_length = metadata
             .character_max_length
             .zip(other.character_max_length)

@@ -33,7 +33,7 @@ async fn answer(e: &Engine, s: &Session, sql: &str) -> String {
 }
 
 /// Runs `steps` in one session, each with the answer it is to have.
-async fn check(steps: &[(&str, &str)]) {
+pub(super) async fn check(steps: &[(&str, &str)]) {
     let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
     let s = e.session();
     for (sql, expected) in steps {

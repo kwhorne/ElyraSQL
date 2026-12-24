@@ -6,6 +6,7 @@
 //! kernel itself lives in `elyra-olap`.
 
 use crate::collationfn;
+use crate::predicate::KeyForm;
 use elyra_core::{ColumnDef, ColumnType, Error, Result, Schema, Value};
 use elyra_olap::{AggFunc, AggSpec, GroupAggregator};
 use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem};
@@ -1347,6 +1348,18 @@ fn register_agg(
     }
     for (e, asc) in keys {
         order_collations.push(collationfn::of(&e, schema));
+        // An ENUM or SET by its number.
+        let e = match KeyForm::of(&e, schema) {
+            KeyForm::Number(_) => Expr::BinaryOp {
+                left: Box::new(e),
+                op: sqlparser::ast::BinaryOperator::Plus,
+                right: Box::new(Expr::Value(sqlparser::ast::Value::Number(
+                    "0".into(),
+                    false,
+                ))),
+            },
+            _ => e,
+        };
         order.push((fed(e), asc));
     }
     // `('1', '12')` and `('11', '2')` are two.

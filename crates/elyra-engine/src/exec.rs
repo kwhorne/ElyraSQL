@@ -2557,22 +2557,22 @@ impl ProcedureListing {
     }
 }
 
-/// What an account may see of routines, as in MySQL: of one it has no
+/// What an account may see of the catalog. Of routines, as in MySQL: of one it has no
 /// privilege on, nothing; of one it holds a privilege on, all but its body;
 /// the body too of its own, and with SELECT on everything. One from before
 /// definers were recorded, which anyone may call, everyone sees as before.
-enum RoutineViewer {
+enum CatalogViewer {
     All,
     Account { id: String, name: String },
 }
 
-impl RoutineViewer {
+impl CatalogViewer {
     /// The account that runs `db`'s statements now. An account configured at
     /// startup sees everything, as it reads everything.
-    async fn of(db: &Session) -> Result<RoutineViewer> {
+    async fn of(db: &Session) -> Result<CatalogViewer> {
         // A program that runs as the server's administrator has no account.
         let Some(id) = db.acting_account() else {
-            return Ok(RoutineViewer::All);
+            return Ok(CatalogViewer::All);
         };
         let stored = crate::users::is_stored_account(db, &id).await? || db.account_gone(&id);
         let bits = elyra_core::users::priv_bits::SELECT;
@@ -2580,11 +2580,24 @@ impl RoutineViewer {
             || crate::users::effective_global_privset(db, &id).await? & bits != 0
             || crate::users::effective_global(db, &id).await? >= elyra_core::Privilege::Admin
         {
-            return Ok(RoutineViewer::All);
+            return Ok(CatalogViewer::All);
         }
         let host = crate::users::stored_host(db, &id).await?;
         let name = format!("{}@{host}", elyra_core::users::id_name(&id));
-        Ok(RoutineViewer::Account { id, name })
+        Ok(CatalogViewer::Account { id, name })
+    }
+
+    /// The columns of `table` it may SELECT.
+    async fn reads(&self, db: &Session, table: &str) -> Result<Readable> {
+        let CatalogViewer::Account { id, .. } = self else {
+            return Ok(Readable::All);
+        };
+        let held = crate::users::effective_table_privset(db, id, table).await?;
+        if held & elyra_core::users::priv_bits::SELECT != 0 {
+            return Ok(Readable::All);
+        }
+        let columns = crate::users::column_grants(db, id, table).await?;
+        Ok(Readable::Columns(columns.unwrap_or_default()))
     }
 
     /// Whether it sees `routine`, and its body too.
@@ -2594,7 +2607,7 @@ impl RoutineViewer {
         kind: elyra_core::users::RoutineKind,
         routine: &ProcedureListing,
     ) -> Result<Option<bool>> {
-        let RoutineViewer::Account { id, name } = self else {
+        let CatalogViewer::Account { id, name } = self else {
             return Ok(Some(true));
         };
         match &routine.definer {
@@ -2605,6 +2618,21 @@ impl RoutineViewer {
                 let some = held & elyra_core::users::priv_bits::ROUTINE != 0;
                 Ok(some.then_some(false))
             }
+        }
+    }
+}
+
+/// The columns of a table an account may read.
+enum Readable {
+    All,
+    Columns(Vec<String>),
+}
+
+impl Readable {
+    fn allows(&self, column: &str) -> bool {
+        match self {
+            Readable::All => true,
+            Readable::Columns(columns) => columns.iter().any(|c| c.eq_ignore_ascii_case(column)),
         }
     }
 }
@@ -2782,7 +2810,7 @@ async fn visible_routines(
     db: &Session,
     kind: elyra_core::users::RoutineKind,
 ) -> Result<Vec<(ProcedureListing, bool)>> {
-    let viewer = RoutineViewer::of(db).await?;
+    let viewer = CatalogViewer::of(db).await?;
     let listed = match kind {
         elyra_core::users::RoutineKind::Procedure => all_procedures(db).await?,
         elyra_core::users::RoutineKind::Function => crate::storedfn::all()
@@ -3605,7 +3633,20 @@ const INFORMATION_SCHEMA_VIEWS: &[&str] = &[
     "events",
     "schemata",
     "collation_character_set_applicability",
+    "user_privileges",
+    "schema_privileges",
+    "table_privileges",
+    "column_privileges",
 ];
+
+/// The views of who holds what (`crate::grantees`). MySQL declares their
+/// columns `VARCHAR(n) NOT NULL DEFAULT ''`.
+fn privilege_view(view: &str) -> bool {
+    matches!(
+        view,
+        "user_privileges" | "schema_privileges" | "table_privileges" | "column_privileges"
+    )
+}
 
 const COLUMN_PRIVILEGES: &str = "select,insert,update,references";
 
@@ -4280,6 +4321,32 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
         "collation_character_set_applicability" => {
             text_columns(&["COLLATION_NAME", "CHARACTER_SET_NAME"])
         }
+        view if privilege_view(view) => {
+            let object: &[(&str, u32)] = match view {
+                "user_privileges" => &[],
+                "schema_privileges" => &[("TABLE_SCHEMA", 64)],
+                "table_privileges" => &[("TABLE_SCHEMA", 64), ("TABLE_NAME", 64)],
+                _ => &[
+                    ("TABLE_SCHEMA", 64),
+                    ("TABLE_NAME", 64),
+                    ("COLUMN_NAME", 64),
+                ],
+            };
+            let columns = [("GRANTEE", 292), ("TABLE_CATALOG", 512)]
+                .iter()
+                .chain(object)
+                .chain(&[("PRIVILEGE_TYPE", 64), ("IS_GRANTABLE", 3)]);
+            Schema::new(
+                columns
+                    .map(|&(name, length)| {
+                        let mut column = text(name);
+                        column.nullable = false;
+                        column.result_metadata.character_max_length = Some(length);
+                        column
+                    })
+                    .collect(),
+            )
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "information_schema.{other} is not available"
@@ -4300,6 +4367,14 @@ async fn information_schema(
     include_catalog_rows: bool,
 ) -> Result<(Schema, Vec<Vec<Value>>)> {
     let schema = information_schema_schema(view)?;
+    // Whose rows differ by who asks: a materialized view is refreshed by the
+    // server, which sees all of them, and others read what it stored.
+    if db.in_upkeep() && matches!(view, "routines" | "parameters" | "column_statistics") {
+        return Err(Error::Unsupported(format!(
+            "information_schema.{} in a materialized view",
+            view.to_ascii_uppercase()
+        )));
+    }
     let names = catalog::list_tables(db).await?;
     let database = db.database();
     match view {
@@ -4360,12 +4435,12 @@ async fn information_schema(
                         Value::Text("information_schema".into()),
                         Value::Text(view.to_ascii_uppercase()),
                         Value::Text("SYSTEM VIEW".into()),
-                        Value::Text("MEMORY".into()),
+                        Value::Null,
                         Value::Int(0),
                         Value::Int(0),
                         Value::Int(0),
                         Value::Text(String::new()),
-                        Value::Text("utf8mb4_0900_ai_ci".into()),
+                        Value::Null,
                         Value::Null,
                         Value::Text(String::new()),
                     ]
@@ -4435,27 +4510,46 @@ async fn information_schema(
                 }
             }
             if include_catalog_rows {
+                let octets = schema
+                    .columns
+                    .iter()
+                    .position(|column| column.name == "CHARACTER_OCTET_LENGTH");
                 for view in INFORMATION_SCHEMA_VIEWS {
                     let virtual_schema = information_schema_schema(view)?;
                     for (ordinal, column) in virtual_schema.columns.iter().enumerate() {
                         let is_text = matches!(column.ty, ColumnType::Text | ColumnType::Json);
-                        rows.push(
-                            InformationSchemaColumn {
-                                schema: "information_schema".into(),
-                                table: view.to_ascii_uppercase(),
-                                name: column.name.clone(),
-                                ordinal: ordinal + 1,
-                                default: None,
-                                nullable: column.nullable,
-                                declaration: &declaration_from_storage_type(&column.ty),
-                                character: is_text.then_some(column.collation),
-                                key: "",
-                                extra: String::new(),
-                                comment: String::new(),
-                                generation_expression: String::new(),
-                            }
-                            .into_row(),
-                        );
+                        let declared = match column.result_metadata.character_max_length {
+                            // Of `VARCHAR(n)` MySQL gives a third here: its
+                            // `n` is bytes, and utf8mb3 has three of them.
+                            Some(n) => declaration(
+                                "varchar",
+                                format!("varchar({n})"),
+                                Some(u64::from(n / 3)),
+                                None,
+                                None,
+                            ),
+                            None => declaration_from_storage_type(&column.ty),
+                        };
+                        let mut row = InformationSchemaColumn {
+                            schema: "information_schema".into(),
+                            table: view.to_ascii_uppercase(),
+                            name: column.name.clone(),
+                            ordinal: ordinal + 1,
+                            default: privilege_view(view).then(String::new),
+                            nullable: column.nullable,
+                            declaration: &declared,
+                            character: is_text.then_some(column.collation),
+                            key: "",
+                            extra: String::new(),
+                            comment: String::new(),
+                            generation_expression: String::new(),
+                        }
+                        .into_row();
+                        let length = column.result_metadata.character_max_length;
+                        if let (Some(octets), Some(n)) = (octets, length) {
+                            row[octets] = Value::Int(n.into());
+                        }
+                        rows.push(row);
                     }
                 }
             }
@@ -4621,12 +4715,18 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "column_statistics" => {
+            let viewer = CatalogViewer::of(db).await?;
             let mut rows = Vec::new();
             for tname in names {
                 let Some(stats) = catalog::load_stats(db, &tname).await? else {
                     continue;
                 };
+                let readable = viewer.reads(db, &tname).await?;
                 for c in &stats.columns {
+                    // These are values of the table.
+                    if !readable.allows(&c.name) {
+                        continue;
+                    }
                     // The bucket boundaries, and the number of buckets
                     // asked for under MySQL's name for it: mysqldump reads
                     // that to write `ANALYZE TABLE ... UPDATE HISTOGRAM ...
@@ -4694,74 +4794,9 @@ async fn information_schema(
             }
             Ok((schema, rows))
         }
-        "mysql.user" => {
-            let prefix = elyra_core::users::USER_PREFIX.to_vec();
-            // Always include the built-in admin account (configured via
-            // --user/--password, not stored in the catalog) so the user list is
-            // never empty.
-            let y = Value::Text("Y".into());
-            let mut rows = vec![vec![
-                Value::Text("%".into()),
-                Value::Text("root".into()),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                Value::Text("mysql_native_password".into()),
-                Value::Text(String::new()),
-                Value::Text("N".into()),
-                Value::Text("N".into()),
-            ]];
-            let mut after: Option<Vec<u8>> = None;
-            loop {
-                let batch = db.scan_batch(prefix.clone(), after.clone(), 512).await?;
-                if batch.is_empty() {
-                    break;
-                }
-                for (k, v) in &batch {
-                    let id = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
-                    let name = elyra_core::users::id_name(&id).to_string();
-                    let tier = elyra_core::users::decode_user(v)
-                        .map(|u| u.privilege)
-                        .unwrap_or(elyra_core::Privilege::Read);
-                    let y = |on: bool| Value::Text(if on { "Y" } else { "N" }.into());
-                    let write = tier >= elyra_core::Privilege::Write;
-                    let admin = tier >= elyra_core::Privilege::Admin;
-                    // Each account with its host; a role is, as in MySQL, a
-                    // locked account, and so is one with `ACCOUNT LOCK`.
-                    let locked = db
-                        .get(elyra_core::users::role_flag_key(&id))
-                        .await?
-                        .is_some()
-                        || db
-                            .get(elyra_core::users::account_lock_key(&id))
-                            .await?
-                            .is_some();
-                    rows.push(vec![
-                        Value::Text(crate::users::stored_host(db, &id).await?),
-                        Value::Text(name),
-                        y(true),
-                        y(write),
-                        y(write),
-                        y(write),
-                        y(admin),
-                        y(admin),
-                        y(admin),
-                        Value::Text("mysql_native_password".into()),
-                        Value::Text(String::new()),
-                        y(locked),
-                        y(false),
-                    ]);
-                }
-                after = batch.last().map(|(k, _)| k.clone());
-                if batch.len() < 512 {
-                    break;
-                }
-            }
-            Ok((schema, rows))
+        "mysql.user" => Ok((schema, crate::grantees::user_rows(db).await?)),
+        view if privilege_view(view) => {
+            Ok((schema, crate::grantees::privilege_rows(db, view).await?))
         }
         "mysql.db" => {
             // No per-database grant table; report an empty, shaped result.
@@ -12841,8 +12876,7 @@ async fn select_inner(
                 .iter()
                 .map(|(e, _)| collationfn::of(e, &def.schema))
                 .collect();
-            let text_keys =
-                predicate::interval_text_keys(resolved.iter().map(|(e, _)| e), &def.schema);
+            let forms = predicate::key_forms(resolved.iter().map(|(e, _)| e), &def.schema);
             let mut sorter =
                 crate::sort::Sorter::new(asc, colls, offset, limit, crate::sort::sort_max_rows());
             // Late materialisation: with a small LIMIT nearly every scanned row
@@ -12884,7 +12918,7 @@ async fn select_inner(
                     keys.clear();
                     for (at, (e, _)) in resolved.iter().enumerate() {
                         let v = predicate::eval_row(e, &def.schema, &probe_buf)?;
-                        keys.push(predicate::text_key(text_keys.as_deref(), at, v));
+                        keys.push(predicate::sort_key(forms.as_deref(), at, v));
                     }
                     if !sorter.admits(&keys) {
                         continue;
@@ -14348,7 +14382,7 @@ async fn streaming_join_order(
     let prefix = ddef.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     let mut keybuf: Vec<Value> = Vec::with_capacity(resolved.len());
-    let text_keys = predicate::interval_text_keys(resolved.iter().map(|(e, _)| e), &schema);
+    let forms = predicate::key_forms(resolved.iter().map(|(e, _)| e), &schema);
     let selective = chain_is_selective(&steps);
     let mut bufs: Vec<ChainBuf> = (0..steps.len()).map(|_| ChainBuf::default()).collect();
     let mut permbuf: Vec<Value> = Vec::new();
@@ -14389,7 +14423,7 @@ async fn streaming_join_order(
                         keybuf.clear();
                         for (at, (e, _)) in resolved.iter().enumerate() {
                             let v = predicate::eval_row(e, &schema, combined)?;
-                            keybuf.push(predicate::text_key(text_keys.as_deref(), at, v));
+                            keybuf.push(predicate::sort_key(forms.as_deref(), at, v));
                         }
                         if sorter.admits(&keybuf) {
                             sorter.push(std::mem::take(&mut keybuf), combined.to_vec())?;
@@ -16069,10 +16103,10 @@ struct CompositeRangeQuery<'a> {
     hi: Option<(Value, bool)>,
 }
 
-type RangeBound = Option<(Value, bool)>;
-type ColumnBounds = (RangeBound, RangeBound);
-type EqualityConstraints = std::collections::HashMap<usize, Value>;
-type RangeConstraints = std::collections::HashMap<usize, ColumnBounds>;
+pub(crate) type RangeBound = Option<(Value, bool)>;
+pub(crate) type ColumnBounds = (RangeBound, RangeBound);
+pub(crate) type EqualityConstraints = std::collections::HashMap<usize, Value>;
+pub(crate) type RangeConstraints = std::collections::HashMap<usize, ColumnBounds>;
 
 fn merge_lower_bound(
     current: &mut Option<(Value, bool)>,
@@ -16110,7 +16144,7 @@ fn merge_upper_bound(
     }
 }
 
-fn predicate_constraints(
+pub(crate) fn predicate_constraints(
     def: &TableDef,
     filter: Option<&Expr>,
 ) -> Result<(EqualityConstraints, RangeConstraints)> {
@@ -19136,7 +19170,7 @@ fn key_eq_values(
 /// clustered scan order already satisfies the ORDER BY, so no sort is needed.
 /// Resolve an ORDER BY expression that is a plain (optionally qualified) column
 /// reference to its column index, or `None` for anything else.
-fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
+pub(crate) fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
     let name = match e {
         Expr::Identifier(id) => &id.value,
         Expr::CompoundIdentifier(parts) => &parts.last()?.value,
@@ -19146,6 +19180,8 @@ fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
         .columns
         .iter()
         .position(|c| predicate::identifier_eq(&c.name, name))
+        // An index holds an ENUM's or SET's text, which is not its order.
+        .filter(|&at| def.schema.columns[at].result_metadata.members.is_none())
 }
 
 fn order_is_pk_asc_prefix(def: &TableDef, order: &[(Expr, bool)]) -> bool {
@@ -20076,7 +20112,7 @@ impl Drop for JoinBudget {
 /// Examine budget for a filtered ordered walk before falling back to the sorter.
 /// `ELYRASQL_ORDER_SCAN_BUDGET` overrides the default of `max(need * 256, 50k)`.
 /// Read per qualifying query (not per row), so it stays tunable at runtime.
-fn ordered_scan_budget(need: usize) -> usize {
+pub(crate) fn ordered_scan_budget(need: usize) -> usize {
     match std::env::var("ELYRASQL_ORDER_SCAN_BUDGET")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -20455,7 +20491,7 @@ async fn collect_matches_inner(
 }
 
 /// A stored row with its key.
-type KeyedRow = (Vec<u8>, Vec<Value>);
+pub(crate) type KeyedRow = (Vec<u8>, Vec<Value>);
 
 /// The rows of a table that `filter` passes, read in primary key order.
 /// `done` sees what there is after each of them, may drop some, and ends the
@@ -20544,6 +20580,24 @@ async fn mutation_matches(
     }
 }
 
+/// Whether [`collect_matches`] looks the rows `filter` passes up by a list or a
+/// range of another column than `order`. Rows equal by the order are then
+/// taken in that column's order, as they always were.
+fn finds_by_another(def: &TableDef, filter: Option<&Expr>, order: &Expr) -> Result<bool> {
+    if in_list_lookup(def, filter)?.is_some() {
+        return Ok(true);
+    }
+    let column = order_col_index(def, order);
+    if let Some(range) = composite_range_bounds(def, filter)? {
+        return Ok(range.index.cols.get(range.prefix.len()).copied() != column);
+    }
+    let (_, ranges) = predicate_constraints(def, filter)?;
+    if column.is_some_and(|column| ranges.contains_key(&column)) {
+        return Ok(false);
+    }
+    Ok(range_bounds(def, filter)?.is_some())
+}
+
 /// The rows an `UPDATE` or `DELETE ... ORDER BY ... LIMIT` takes, in the order
 /// it takes them.
 async fn ordered_mutation_matches(
@@ -20607,9 +20661,24 @@ async fn ordered_mutation_matches(
         Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
         None => None,
     };
-    // The few rows an index finds are sorted. A table that has to be read is
-    // read in primary key order, which ends at the limit where that is the
-    // order wanted, and keeps no more than the first rows of another order.
+    // An index that has the rows in the order wanted is read up to the limit,
+    // unless the filter looks its rows up with another. The few rows an index
+    // finds are sorted. A table that has to be read keeps no more than the
+    // first rows of the order.
+    let mut walk = if selective_filter(def, filter.as_ref())? {
+        None
+    } else {
+        crate::orderwalk::plan(def, &order, filter.as_ref())?
+    };
+    if walk.as_ref().is_some_and(|walk| walk.bounded)
+        && !finds_by_another(def, filter.as_ref(), &order[0].0)?
+    {
+        if let Some(walk) = walk.take() {
+            if let Some(rows) = walk.rows(db, def, filter.as_ref(), limit).await? {
+                return Ok(rows);
+            }
+        }
+    }
     if accelerable(def, filter.as_ref())? {
         if let Some(mut rows) = collect_matches_narrow(db, def, filter.as_ref()).await? {
             sort(&mut rows)?;
@@ -20617,8 +20686,10 @@ async fn ordered_mutation_matches(
             return Ok(rows);
         }
     }
-    if order_is_pk_prefix(def, &order, true) {
-        return scan_matches(db, def, filter.as_ref(), |rows| Ok(rows.len() >= limit)).await;
+    if let Some(walk) = walk {
+        if let Some(rows) = walk.rows(db, def, filter.as_ref(), limit).await? {
+            return Ok(rows);
+        }
     }
     let most = limit.saturating_mul(2).saturating_add(4096);
     let mut rows = scan_matches(db, def, filter.as_ref(), |rows| {
@@ -29068,7 +29139,7 @@ async fn sort_rows_with_subqueries(
 ) -> Result<()> {
     let mut check = db.cancel_check();
     let mut keyed = Vec::with_capacity(rows.len());
-    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
+    let forms = predicate::key_forms(order.iter().map(|(e, _)| e), schema);
     let mut compared: Vec<Compared> = order.iter().map(|_| Compared::default()).collect();
     for (position, row) in rows.iter().enumerate() {
         check.tick()?;
@@ -29077,7 +29148,7 @@ async fn sort_rows_with_subqueries(
             let bound = bind(expr, row)?;
             let resolved = resolve_subqueries_with_outer(db, vindex, bound, schema, row).await?;
             let v = predicate::eval_row(&resolved, schema, row)?;
-            keys.push(predicate::text_key(text_keys.as_deref(), at, v));
+            keys.push(predicate::sort_key(forms.as_deref(), at, v));
             compared[at].see(resolved, schema);
         }
         keyed.push((keys, position));
@@ -32355,13 +32426,13 @@ fn sort_full_rows(
     // expensive (any expression), so observe the deadline while doing it.
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
-    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
+    let forms = predicate::key_forms(order.iter().map(|(e, _)| e), schema);
     for (i, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
         for (at, (e, _)) in order.iter().enumerate() {
             let v = predicate::eval_row(e, schema, row)?;
-            keys.push(predicate::text_key(text_keys.as_deref(), at, v));
+            keys.push(predicate::sort_key(forms.as_deref(), at, v));
         }
         keyed.push((keys, i));
     }
@@ -32379,7 +32450,7 @@ fn sort_mutation_matches(
 ) -> Result<()> {
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed = Vec::with_capacity(rows.len());
-    let text_keys = predicate::interval_text_keys(order.iter().map(|(e, _)| e), schema);
+    let forms = predicate::key_forms(order.iter().map(|(e, _)| e), schema);
     for (position, (_, row)) in rows.iter().enumerate() {
         check.tick()?;
         let keys = order
@@ -32387,7 +32458,7 @@ fn sort_mutation_matches(
             .enumerate()
             .map(|(at, (expr, _))| {
                 let v = predicate::eval_row(expr, schema, row)?;
-                Ok(predicate::text_key(text_keys.as_deref(), at, v))
+                Ok(predicate::sort_key(forms.as_deref(), at, v))
             })
             .collect::<Result<Vec<_>>>()?;
         keyed.push((keys, position));
@@ -32461,18 +32532,14 @@ fn order_output_rows(
             Key::Expr(e) => collationfn::of(e, schema),
         })
         .collect();
-    // Whether each key sorts by an interval's text, decided once.
-    let text: Vec<bool> = cols
+    // What each key sorts as, decided once.
+    let forms: Vec<predicate::KeyForm> = cols
         .iter()
         .map(|key| match key {
-            Key::Column(c) => {
-                let column = &schema.columns[*c];
-                column.ty == ColumnType::Text && column.result_metadata.interval_text.is_some()
-            }
-            Key::Expr(e) => predicate::is_interval_text_key(e, schema),
+            Key::Column(c) => predicate::KeyForm::of_column(&schema.columns[*c]),
+            Key::Expr(e) => predicate::KeyForm::of(e, schema),
         })
         .collect();
-    let text_keys = text.contains(&true).then_some(text);
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
     for (i, row) in rows.iter().enumerate() {
         let key = cols
@@ -32483,7 +32550,7 @@ fn order_output_rows(
                     Key::Column(c) => row[*c].clone(),
                     Key::Expr(e) => predicate::eval_row(e, schema, row)?,
                 };
-                Ok(predicate::text_key(text_keys.as_deref(), at, v))
+                Ok(forms[at].apply(v))
             })
             .collect::<Result<Vec<Value>>>()?;
         keyed.push((key, i));

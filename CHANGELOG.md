@@ -22,14 +22,71 @@ All notable changes to ElyraSQL are documented here. The format is based on
   it in (`p2` of 3, `p3` of 5), not always `p0`. No row is moved or changed:
   it matters to `PARTITION (p0)` and `TRUNCATE PARTITION`.
 - Dropping an index or foreign key that does not exist is 1091 in every form.
+- **Account statements that went on after their end are refused (1064).** What
+  followed was ignored and the statement carried out: `DROP USER a x` dropped
+  `a`. So are names that are none, as a reserved word without quotes: write
+  `` CREATE USER `system` ``.
+- **`GRANT` refuses what it does not do (1235)**: `INSERT`, `UPDATE` and
+  `REFERENCES` on columns, `WITH GRANT OPTION` for less than `ALL PRIVILEGES`,
+  `WITH ADMIN OPTION`. They were accepted and ignored, but for the first, which
+  gave `SELECT` on the columns. **Such grants are still stored**: `SHOW GRANTS`
+  now lists column grants, so look for `SELECT (...)` you did not give. A
+  privilege there is none of is 1149.
+- **A password with a backslash in `CREATE USER`, `ALTER USER` and `SET
+  PASSWORD` is read as MySQL reads it**: `'a\\b'` is `a\b`. The backslashes were
+  kept as written. Accounts that exist keep their password; a script that sets
+  one again with the same text may set another.
+- `mysql.user` no longer lists `root` where there is no such account, and lists
+  the other accounts configured at startup.
+- `REVOKE SELECT ON t` takes away `SELECT` on the columns of `t` too, as in
+  MySQL.
+- **`ORDER BY` an `ENUM` or `SET` column gives another order than before**, that
+  of its members. See below.
+
+### Security
+
+- **`information_schema.COLUMN_STATISTICS` showed every account the least and
+  the greatest value of each column, and values between them, of any table
+  `ANALYZE TABLE` had been run on.** An account sees those of the columns it may
+  `SELECT` now.
+- **A materialized view over `information_schema.ROUTINES` stored the bodies of
+  every routine**, whoever created it. One over `ROUTINES`, `PARAMETERS`,
+  `COLUMN_STATISTICS` or a privilege table is refused (1235). Drop those there
+  are: what they stored stays until then.
 
 ### Added
 
 - **`ALTER TABLE ... ORDER BY a, b DESC`** stores the rows in that order. With
   a primary key it does nothing but warn (1105), as in MySQL. It was 1064.
+- **`information_schema.USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
+  `TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES`** (they were 1235), with MySQL's
+  columns and the rows `SHOW GRANTS` lists. An account without a global
+  `SELECT` sees its own rows only.
+- `SHOW CREATE USER` for an account configured at startup (it was 1396). Its
+  password is not shown.
+- `REVOKE IF EXISTS` and `REVOKE ... IGNORE UNKNOWN USER`.
+
+### Changed
+
+- **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n` read an index that has the
+  order**, forwards or backwards, and stop at the limit. They read and sorted
+  the whole table. The rows are the same. On a million rows, with a commit of
+  4 ms: `UPDATE ... ORDER BY created LIMIT 1` 216 ms -> 4 ms, `DELETE ... ORDER
+  BY created LIMIT 100` 256 ms -> 25 ms. A `WHERE` that passes next to no row
+  costs more, 167 ms -> 205 ms, as the walk gives up after 50,000 rows and the
+  table is read. A `SERIALIZABLE` transaction conflicts over what such a
+  statement read, no longer over the whole table; the same goes for any scan
+  that ended early.
 
 ### Fixed
 
+- **`ENUM` and `SET` columns were sorted by their text**, not in the order their
+  members were declared in: in `ORDER BY`, a window's `ORDER BY` and
+  `GROUP_CONCAT(... ORDER BY ...)`. So `UPDATE` and `DELETE ... ORDER BY e LIMIT
+  1` changed another row than in MySQL. Such a sort no longer reads an index on
+  the column. (`MIN`, `MAX` and `<` compare the text, as in MySQL.)
+- A `UNION` of `ENUM` columns is `VARCHAR(n)` in `CREATE TABLE ... AS`, not
+  `LONGTEXT`.
 - **`UNION`, `INTERSECT` and `EXCEPT` of one table with qualified columns**, as
   in `SELECT id FROM t WHERE t.k = 1 UNION SELECT id FROM t WHERE t.k = 2`, was
   1054 "Unknown column 't.k'". So were two `t PARTITION (...)`.
@@ -40,6 +97,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - 1451 and 1452 name the child table with its database, as in MySQL.
 - An index made for a foreign key goes when a later index can serve it, as in
   MySQL.
+The privilege tables of `information_schema` answer, `mysql.user` lists the
+accounts there are, account statements are read to their end, and `UPDATE` and
+`DELETE ... ORDER BY ... LIMIT` read an index up to the limit.
+- **`mysql.user` said `Y` in `Select_priv` for every account**, whatever it
+  held, and listed `root` whether or not it was configured but no other startup
+  account.
+- **`GRANT SELECT ON *.* TO a, nobody` granted to `a`** before it failed on
+  `nobody`: now all accounts are granted to or none.
+- `GRANT SELECT (a), DELETE ON t` left out the `DELETE`.
+- `SHOW GRANTS` did not list column grants.
+- `DROP USER 'a'@` dropped `'a'@'%'`: it names the account at the empty host.
+- `SHOW GRANTS FOR` with no or an unreadable name listed every account's
+  grants; it is 1064.
+- The views of `information_schema` have no `ENGINE` and no `TABLE_COLLATION`
+  in `information_schema.TABLES`, as in MySQL.
 
 ## [1.13.45] - 2026-12-24
 

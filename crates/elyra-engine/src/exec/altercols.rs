@@ -324,7 +324,10 @@ async fn order_rows(db: &Session, def: &TableDef, order: &[(&str, bool)]) -> Res
         deletes.extend(index::entry_keys_for_row(def, &row, &key)?);
         let by = keys
             .iter()
-            .map(|&at| member_order(&columns[at], row.get(at).unwrap_or(&Value::Null)))
+            .map(|&at| {
+                let value = row.get(at).cloned().unwrap_or(Value::Null);
+                predicate::KeyForm::of_column(&columns[at]).apply(value)
+            })
             .collect();
         places.push(key);
         sorter.push(by, row)?;
@@ -340,27 +343,6 @@ async fn order_rows(db: &Session, def: &TableDef, order: &[(&str, bool)]) -> Res
     }
     puts.push(bump_wcount(db, &def.name).await?);
     db.commit_write(puts, deletes).await
-}
-
-/// `value` as `column` sorts it: an ENUM by its number, a SET by its bits.
-fn member_order(column: &ColumnDef, value: &Value) -> Value {
-    let (Some(members), Value::Text(text)) = (&column.result_metadata.members, value) else {
-        return value.clone();
-    };
-    let number = |name: &str| {
-        members
-            .names
-            .iter()
-            .position(|m| m.eq_ignore_ascii_case(name))
-    };
-    match members.set {
-        false => Value::UInt(number(text).map_or(0, |at| at as u64 + 1)),
-        true => Value::UInt(
-            text.split(',')
-                .filter_map(number)
-                .fold(0, |bits, at| bits | 1 << at.min(63)),
-        ),
-    }
 }
 
 /// The order `ops` run in, whatever order they were written in, as in MySQL:
