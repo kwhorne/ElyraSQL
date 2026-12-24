@@ -6,6 +6,68 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+The privilege tables of `information_schema` answer, `mysql.user` lists the
+accounts there are, account statements are read to their end, and `UPDATE` and
+`DELETE ... ORDER BY ... LIMIT` read an index up to the limit.
+
+### Upgrading
+
+- **Account statements that went on after their end are refused (1064).** What
+  followed was ignored and the statement carried out: `DROP USER a x` dropped
+  `a`. So are names that are none, as a reserved word without quotes: write
+  `` CREATE USER `system` ``.
+- **`GRANT` refuses what it does not do (1235)**: `INSERT`, `UPDATE` and
+  `REFERENCES` on columns, `WITH GRANT OPTION` for less than `ALL PRIVILEGES`,
+  `WITH ADMIN OPTION`. They were accepted and ignored, but for the first, which
+  gave `SELECT` on the columns. **Such grants are still stored**: `SHOW GRANTS`
+  now lists column grants, so look for `SELECT (...)` you did not give. A
+  privilege there is none of is 1149.
+- **A password with a backslash in `CREATE USER`, `ALTER USER` and `SET
+  PASSWORD` is read as MySQL reads it**: `'a\\b'` is `a\b`. The backslashes were
+  kept as written. Accounts that exist keep their password; a script that sets
+  one again with the same text may set another.
+- `mysql.user` no longer lists `root` where there is no such account, and lists
+  the other accounts configured at startup.
+- `REVOKE SELECT ON t` takes away `SELECT` on the columns of `t` too, as in
+  MySQL.
+
+### Added
+
+- **`information_schema.USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
+  `TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES`** (they were 1235), with MySQL's
+  columns and the rows `SHOW GRANTS` lists. An account without a global
+  `SELECT` sees its own rows only.
+- `SHOW CREATE USER` for an account configured at startup (it was 1396). Its
+  password is not shown.
+- `REVOKE IF EXISTS` and `REVOKE ... IGNORE UNKNOWN USER`.
+
+### Changed
+
+- **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n` read an index that has the
+  order**, forwards or backwards, and stop at the limit. They read and sorted
+  the whole table. The rows are the same. On a million rows, with a commit of
+  4 ms: `UPDATE ... ORDER BY created LIMIT 1` 216 ms -> 4 ms, `DELETE ... ORDER
+  BY created LIMIT 100` 256 ms -> 25 ms. A `WHERE` that passes next to no row
+  costs more, 167 ms -> 205 ms, as the walk gives up after 50,000 rows and the
+  table is read. A `SERIALIZABLE` transaction conflicts over what such a
+  statement read, no longer over the whole table; the same goes for any scan
+  that ended early.
+
+### Fixed
+
+- **`mysql.user` said `Y` in `Select_priv` for every account**, whatever it
+  held, and listed `root` whether or not it was configured but no other startup
+  account.
+- **`GRANT SELECT ON *.* TO a, nobody` granted to `a`** before it failed on
+  `nobody`: now all accounts are granted to or none.
+- `GRANT SELECT (a), DELETE ON t` left out the `DELETE`.
+- `SHOW GRANTS` did not list column grants.
+- `DROP USER 'a'@` dropped `'a'@'%'`: it names the account at the empty host.
+- `SHOW GRANTS FOR` with no or an unreadable name listed every account's
+  grants; it is 1064.
+- The views of `information_schema` have no `ENGINE` and no `TABLE_COLLATION`
+  in `information_schema.TABLES`, as in MySQL.
+
 ## [1.13.45] - 2026-12-24
 
 `SHOW GRANTS` answers for accounts configured at startup, and lists the
