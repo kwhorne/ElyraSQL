@@ -110,6 +110,7 @@ mod loadfile_tests;
 pub mod lockmgr;
 #[cfg(test)]
 mod matview_privilege_tests;
+#[cfg(test)]
 mod measured;
 #[cfg(test)]
 mod member_order_tests;
