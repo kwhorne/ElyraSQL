@@ -214,7 +214,7 @@ mod window_group_tests;
 mod windowspec;
 #[cfg(test)]
 mod write_privilege_tests;
-pub use exec::filter_status_rows;
+pub use exec::{filter_status_rows, statement_bound};
 pub use sessfn::Identity;
 mod session;
 mod setvar;
