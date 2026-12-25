@@ -6,6 +6,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.47] - 2026-12-25
+
+A recursive CTE or a large join no longer freezes the server while it runs, and
+`rsa` is 0.10, which closes a timing attack on `caching_sha2_password` logins
+without TLS. Upgrading from 1.13.46 needs no changes.
+
 ### Security
 
 - `rsa` is 0.10, which closes the Marvin timing attack (RUSTSEC-2023-0071,
