@@ -1928,7 +1928,7 @@ pub async fn auth_accept<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin
         return Ok(());
     };
     let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce).map_err(|_| Error::other("rng failure"))?;
+    getrandom::fill(&mut nonce).map_err(|_| Error::other("rng failure"))?;
     stream.write_all(&nonce).await?;
     let mut resp = [0u8; 20];
     stream.read_exact(&mut resp).await?;
@@ -1967,7 +1967,7 @@ pub async fn auth_verify_peer<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + 
         return Ok(());
     };
     let mut nonce = [0u8; 16];
-    getrandom::getrandom(&mut nonce).map_err(|_| Error::other("rng failure"))?;
+    getrandom::fill(&mut nonce).map_err(|_| Error::other("rng failure"))?;
     stream.write_all(&nonce).await?;
     let mut resp = [0u8; 20];
     stream.read_exact(&mut resp).await?;

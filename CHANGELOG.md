@@ -6,6 +6,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Security
+
+- `rsa` is 0.10, which closes the Marvin timing attack (RUSTSEC-2023-0071,
+  GHSA-c38w-74pg-36hr). RSA is used only by `caching_sha2_password` logins on a
+  connection without TLS. The advisory is no longer ignored in
+  `.cargo/audit.toml`.
+
 ## [1.13.46] - 2026-12-24
 
 Closes two leaks through `information_schema`, reads `LOAD DATA` files and

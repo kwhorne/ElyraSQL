@@ -86,16 +86,15 @@ pub struct Auth {
 }
 
 struct RsaKey {
-    private: rsa::RsaPrivateKey,
+    private: rsa::PrivateKey,
     public_pem: String,
 }
 
 fn generate_rsa() -> RsaKey {
     use rsa::pkcs8::EncodePublicKey;
-    let mut rng = rand::thread_rng();
-    let private = rsa::RsaPrivateKey::new(&mut rng, 2048).expect("RSA keygen");
-    let public = rsa::RsaPublicKey::from(&private);
-    let public_pem = public
+    let private = rsa::PrivateKey::new(&mut getrandom::SysRng, 2048).expect("RSA keygen");
+    let public_pem = private
+        .to_public_key()
         .to_public_key_pem(rsa::pkcs8::LineEnding::LF)
         .expect("RSA public PEM");
     RsaKey {
@@ -375,8 +374,7 @@ impl Auth {
     /// full-auth exchange (returns `password XOR nonce`, still to be un-XORed).
     pub fn caching_sha2_decrypt(&self, ciphertext: &[u8]) -> Option<Vec<u8>> {
         let key = self.rsa.get_or_init(generate_rsa);
-        let padding = rsa::Oaep::new::<sha1::Sha1>();
-        key.private.decrypt(padding, ciphertext).ok()
+        key.private.oaep_decrypt::<sha1::Sha1>(ciphertext).ok()
     }
 }
 
@@ -430,7 +428,7 @@ fn double_sha1(pw: &[u8]) -> [u8; 20] {
 /// clock+counter PRNG only if the OS RNG is unavailable.
 pub fn generate_salt() -> [u8; 20] {
     let mut raw = [0u8; 20];
-    if getrandom::getrandom(&mut raw).is_err() {
+    if getrandom::fill(&mut raw).is_err() {
         // Extremely rare fallback: seed a weak PRNG from the clock + a counter.
         static COUNTER: AtomicU64 = AtomicU64::new(0);
         let mut x = SystemTime::now()
@@ -472,6 +470,22 @@ mod tests {
         assert!(Auth::open()
             .verify(b"anyone", &local(), b"salt................", b"")
             .is_ok());
+    }
+
+    /// What a client encrypts with the key it is sent is read back; anything
+    /// else is refused.
+    #[test]
+    fn caching_sha2_rsa_roundtrip() {
+        use rsa::pkcs8::DecodePublicKey;
+        let auth = Auth::open();
+        let pem = auth.caching_sha2_public_key_pem();
+        let public = rsa::PublicKey::from_public_key_pem(&pem).unwrap();
+        let mut sent = public.oaep_encrypt::<sha1::Sha1>(b"s3cret\0").unwrap();
+        assert_eq!(sent.len(), 256, "a 2048-bit key");
+        assert_eq!(auth.caching_sha2_decrypt(&sent).unwrap(), b"s3cret\0");
+        sent[100] ^= 1;
+        assert_eq!(auth.caching_sha2_decrypt(&sent), None);
+        assert_eq!(auth.caching_sha2_decrypt(b"short"), None);
     }
 
     #[test]
