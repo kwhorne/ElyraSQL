@@ -78,11 +78,38 @@ fn max_failures() -> u32 {
 pub struct Auth {
     bootstrap: HashMap<String, ([u8; 20], Privilege)>,
     db: Option<Db>,
+    /// Whether `db` holds an account, as last read.
+    stored: StoredAccounts,
     /// Bounded failed-login state: only known accounts are inserted.
     failures: Mutex<HashMap<String, FailState>>,
     /// RSA keypair for `caching_sha2_password` full auth over a non-TLS channel
     /// (the client encrypts the password with this key). Generated on first use.
     rsa: std::sync::OnceLock<RsaKey>,
+}
+
+/// Whether the database holds an account, and the schema generation (see
+/// [`elyra_storage::schema_generation`]) that was read at: twice the
+/// generation, plus one if it does. Zero, which no generation gives, until it
+/// is read.
+#[derive(Default)]
+struct StoredAccounts(std::sync::atomic::AtomicU64);
+
+impl StoredAccounts {
+    /// The answer, by `read` when an account may have come or gone since the
+    /// last. `None`, which it answers when it cannot tell, is not kept.
+    fn any(&self, read: impl FnOnce() -> Option<bool>) -> Option<bool> {
+        use std::sync::atomic::Ordering;
+        // Before the read: a commit it misses moves the generation past this.
+        let generation = elyra_storage::schema_generation();
+        let known = self.0.load(Ordering::Acquire);
+        if known >> 1 == generation {
+            return Some(known & 1 == 1);
+        }
+        let any = read()?;
+        self.0
+            .store(generation << 1 | u64::from(any), Ordering::Release);
+        Some(any)
+    }
 }
 
 struct RsaKey {
@@ -110,6 +137,7 @@ impl Auth {
         Auth {
             bootstrap: HashMap::new(),
             db: None,
+            stored: StoredAccounts::default(),
             failures: Mutex::new(HashMap::new()),
             rsa: std::sync::OnceLock::new(),
         }
@@ -133,6 +161,7 @@ impl Auth {
         Auth {
             bootstrap,
             db: None,
+            stored: StoredAccounts::default(),
             failures: Mutex::new(HashMap::new()),
             rsa: std::sync::OnceLock::new(),
         }
@@ -203,18 +232,26 @@ impl Auth {
     }
 
     /// Whether any persistent account exists (turns off dev open mode).
+    ///
+    /// Asked for every statement. It is read again only once the schema has
+    /// changed, and never on the runtime's worker: to go over a range of keys,
+    /// redb takes the lock a commit holds while it writes its pages out. A
+    /// large `UPDATE` kept the worker here for as long, and with it, if it was
+    /// the one waiting for the sockets, every other connection.
     fn any_persistent(&self) -> bool {
         let Some(db) = &self.db else {
             return false;
         };
-        let Ok(snap) = db.snapshot() else {
-            // A configured persistent store must never become open authentication
-            // merely because its account catalogue cannot currently be read.
-            return true;
+        let read = || {
+            elyra_storage::read_batch_in_place(|| {
+                let rows = db.snapshot()?.scan_range(USER_PREFIX, None, 1)?;
+                Ok(rows.iter().any(|(k, _)| k.starts_with(USER_PREFIX)))
+            })
+            .ok()
         };
-        snap.scan_range(USER_PREFIX, None, 1)
-            .map(|rows| rows.iter().any(|(k, _)| k.starts_with(USER_PREFIX)))
-            .unwrap_or(true)
+        // A configured persistent store must never become open authentication
+        // merely because its account catalogue cannot currently be read.
+        self.stored.any(read).unwrap_or(true)
     }
 
     /// The account a login as `user` from `client` uses: one configured at
@@ -230,7 +267,10 @@ impl Auth {
                 instance: LEGACY_INSTANCE,
             });
         }
-        self.persistent(user, client)
+        // Off the worker, as in `any_persistent`.
+        elyra_storage::read_batch_in_place(|| Ok(self.persistent(user, client)))
+            .ok()
+            .flatten()
     }
 
     /// True when authentication is disabled (no accounts at all).
@@ -511,6 +551,65 @@ mod tests {
     #[test]
     fn salts_differ() {
         assert_ne!(generate_salt(), generate_salt());
+    }
+
+    /// The database is open to anyone until the commit that stores its first
+    /// account, and closed from then on, however often others ask meanwhile.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_account_closes_the_server_at_once() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let db = Db::in_memory().expect("in-memory database");
+        let auth = std::sync::Arc::new(Auth::open().with_db(db.clone()));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let askers: Vec<_> = (0..3)
+            .map(|_| {
+                let (auth, stop) = (auth.clone(), stop.clone());
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::hint::black_box(auth.is_open());
+                    }
+                })
+            })
+            .collect();
+        let account = elyra_core::users::encode_user(&UserRecord {
+            digest: double_sha1(b"pw"),
+            privilege: Privilege::Read,
+        });
+        assert!(auth.is_open());
+        for round in 0..300 {
+            db.commit(vec![(user_key("a"), account.clone())], vec![])
+                .await
+                .expect("store the account");
+            assert!(!auth.is_open(), "round {round}");
+            let refused = auth.verify(b"b", &local(), b"salt................", b"");
+            assert_eq!(refused, Err(Refusal::Denied), "round {round}");
+            db.commit(vec![], vec![user_key("a")])
+                .await
+                .expect("drop the account");
+            assert!(auth.is_open(), "round {round}");
+        }
+        stop.store(true, Ordering::Relaxed);
+        for asker in askers {
+            asker.join().expect("asker");
+        }
+    }
+
+    /// Whether there are accounts is not read for every statement, and an
+    /// answer that could not be read is not kept.
+    #[test]
+    fn stored_accounts_are_read_when_they_may_have_changed() {
+        let stored = StoredAccounts::default();
+        assert_eq!(stored.any(|| None), None);
+        let mut reads = 0;
+        for _ in 0..10_000 {
+            let any = stored.any(|| {
+                reads += 1;
+                Some(true)
+            });
+            assert_eq!(any, Some(true));
+        }
+        // Once, but for what other tests in this process change.
+        assert!((1..5_000).contains(&reads), "{reads} reads");
     }
 
     #[tokio::test]

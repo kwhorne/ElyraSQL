@@ -14,6 +14,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `UNION`, building an `IN (SELECT ...)` list, staging an `UPDATE`. With one CPU
   nobody else was answered meanwhile, for longer the more rows there were. A
   statement that has read some thousand rows now leaves the worker to the others.
+- **Committing a large write no longer stops every other connection** on a server
+  started without accounts (`--user`, `--auth`). Each statement looked up whether
+  any account is stored, and that waited for the commit to write its pages out:
+  about half a second for an `UPDATE` of 1.2 million rows. The answer is now kept
+  until an account is created or dropped.
 
 ## [1.13.47] - 2026-12-25
 
