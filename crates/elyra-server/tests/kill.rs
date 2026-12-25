@@ -199,6 +199,50 @@ async fn kill_query_stops_the_running_statement_and_nothing_else() {
     }
 }
 
+/// A statement that computes leaves the runtime to the others: with a single
+/// worker the server reads and answers a `KILL` all the same. It used to hear
+/// nothing until the statement ended, now and then with many workers too. The
+/// recursion ends by itself in some seconds, to fail here and not hang.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_recursive_cte_does_not_keep_the_server_from_a_kill() {
+    let sql = "WITH RECURSIVE c (i) AS (SELECT 1 UNION ALL SELECT 1 FROM c) SELECT COUNT(*) FROM c";
+    // It was down to chance, some seven times in eight on a server that has
+    // done nothing yet, and hardly ever on one that has.
+    for _ in 0..5 {
+        let srv = TestServer::start().await;
+        let mut admin = srv.conn().await;
+        let mut victim = srv.conn().await;
+        all(
+            &mut victim,
+            &[
+                "SET SESSION cte_max_recursion_depth = 100000",
+                "WITH RECURSIVE c (i) AS \
+                 (SELECT 1 UNION ALL SELECT i + 1 FROM c WHERE i < 50) SELECT COUNT(*) FROM c",
+            ],
+        )
+        .await;
+        let (mut victim, outcome) = kill_running(&mut admin, victim, sql, "KILL QUERY").await;
+        assert_eq!(outcome, Err(Some(INTERRUPTED.into())));
+        assert_eq!(number(&mut victim, "SELECT 1").await, 1);
+    }
+}
+
+/// So does a join, however many rows one row of its first table makes.
+/// (Outside a transaction, where joins are streamed.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_join_does_not_keep_the_server_from_a_kill() {
+    let (srv, mut admin) = server().await;
+    for sql in [
+        "SELECT COUNT(*) FROM t a, n b, n c WHERE a.a + b.a + c.a < 0",
+        "SELECT b.s FROM t a, n b, n c ORDER BY CONCAT(b.s, a.id, c.id) LIMIT 1",
+    ] {
+        let victim = srv.conn().await;
+        let (mut victim, outcome) = kill_running(&mut admin, victim, sql, "KILL QUERY").await;
+        assert_eq!(outcome, Err(Some(INTERRUPTED.into())), "{sql}");
+        assert_eq!(number(&mut victim, "SELECT 1").await, 1);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_reaches_a_statement_that_waits_for_a_lock() {
     let (srv, mut admin) = server().await;

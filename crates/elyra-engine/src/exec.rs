@@ -14298,7 +14298,22 @@ pub(crate) fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
         _ => f(),
     }
 }
-/// Cooperative yielding for a long-running async loop.
+
+/// [`cpu_bound`] for async work that computes far more than it waits: every
+/// poll of `work` is one such stretch, so what it waits for is waited for like
+/// anything else.
+///
+/// An async loop whose awaits are all ready at once never gives its worker
+/// back. If that worker was the one waiting for the sockets and timers, nobody
+/// takes that over: the other workers are asleep, and the server hears nothing
+/// -- not even the `KILL` of this statement -- until the loop ends.
+pub(crate) async fn cpu_bound_async<F: std::future::Future>(work: F) -> F::Output {
+    let mut work = Box::pin(work);
+    std::future::poll_fn(|context| cpu_bound(|| work.as_mut().poll(context))).await
+}
+
+/// Cooperative yielding for a long-running async loop whose iterations are each
+/// short. Where one iteration can be long, use [`cpu_bound`].
 ///
 /// Statement execution shares the async runtime's worker threads with the
 /// connection listener and every other session, so a long synchronous stretch
@@ -14628,7 +14643,6 @@ async fn streaming_join_aggregate(
     let mut permbuf: Vec<Value> = Vec::new();
     let mut fedbuf: Vec<Value> = Vec::new();
     let mut check = db.cancel_check();
-    let mut pacer = Pacer::new();
     loop {
         let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
         if batch.is_empty() {
@@ -14636,41 +14650,42 @@ async fn streaming_join_aggregate(
         }
         let last = batch.len() < 4096;
         cursor = batch.last().map(|(k, _)| k.clone());
-        for (_, v) in batch {
-            // Expanding one driving row is synchronous and can be large, so give
-            // the runtime a chance to run other tasks between rows.
-            pacer.tick().await;
-            let l: Vec<Value> = decode_driving_row(&v, dlen, dmask.as_deref())?;
-            // Stream the expansion straight into the aggregator: a cross join's
-            // product must never be buffered, not even for one driving row. The
-            // row is borrowed, so an aggregate that keeps nothing (COUNT(*), SUM)
-            // costs no allocation per emitted row at all.
-            stream_chain(
-                selective,
-                &l,
-                &steps,
-                &mut bufs,
-                &mut check,
-                &mut |combined| {
-                    let combined: &[Value] = match &reorder {
-                        Some(perm) => {
-                            apply_perm_into(combined, perm, &mut permbuf);
-                            &permbuf
+        // Expanding even one driving row can be a product of any size.
+        cpu_bound(|| -> Result<()> {
+            for (_, v) in batch {
+                let l: Vec<Value> = decode_driving_row(&v, dlen, dmask.as_deref())?;
+                // Stream the expansion straight into the aggregator: a cross join's
+                // product must never be buffered, not even for one driving row. The
+                // row is borrowed, so an aggregate that keeps nothing (COUNT(*), SUM)
+                // costs no allocation per emitted row at all.
+                stream_chain(
+                    selective,
+                    &l,
+                    &steps,
+                    &mut bufs,
+                    &mut check,
+                    &mut |combined| {
+                        let combined: &[Value] = match &reorder {
+                            Some(perm) => {
+                                apply_perm_into(combined, perm, &mut permbuf);
+                                &permbuf
+                            }
+                            None => combined,
+                        };
+                        if !keep(combined)? {
+                            return Ok(());
                         }
-                        None => combined,
-                    };
-                    if !keep(combined)? {
-                        return Ok(());
-                    }
-                    if extend {
-                        plan.extend_row_into(combined, &mut fedbuf)?;
-                        sa.feed_extended(&fedbuf)
-                    } else {
-                        sa.feed_extended(combined)
-                    }
-                },
-            )?;
-        }
+                        if extend {
+                            plan.extend_row_into(combined, &mut fedbuf)?;
+                            sa.feed_extended(&fedbuf)
+                        } else {
+                            sa.feed_extended(combined)
+                        }
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
         if last {
             break;
         }
@@ -14804,7 +14819,6 @@ async fn streaming_join_order(
     let mut bufs: Vec<ChainBuf> = (0..steps.len()).map(|_| ChainBuf::default()).collect();
     let mut permbuf: Vec<Value> = Vec::new();
     let mut check = db.cancel_check();
-    let mut pacer = Pacer::new();
     loop {
         let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
         if batch.is_empty() {
@@ -14812,44 +14826,45 @@ async fn streaming_join_order(
         }
         let last = batch.len() < 4096;
         cursor = batch.last().map(|(k, _)| k.clone());
-        for (_, v) in batch {
-            // Expanding one driving row is synchronous and can be large, so give
-            // the runtime a chance to run other tasks between rows.
-            pacer.tick().await;
-            let l: Vec<Value> = decode_driving_row(&v, dlen, dmask.as_deref())?;
-            // Stream into the spilling sorter for the same reason as the
-            // aggregate path: the product is never held, only the top-N / spill.
-            stream_chain(
-                selective,
-                &l,
-                &steps,
-                &mut bufs,
-                &mut check,
-                &mut |combined| {
-                    let combined: &[Value] = match &reorder {
-                        Some(perm) => {
-                            apply_perm_into(combined, perm, &mut permbuf);
-                            &permbuf
+        // Expanding even one driving row can be a product of any size.
+        cpu_bound(|| -> Result<()> {
+            for (_, v) in batch {
+                let l: Vec<Value> = decode_driving_row(&v, dlen, dmask.as_deref())?;
+                // Stream into the spilling sorter for the same reason as the
+                // aggregate path: the product is never held, only the top-N / spill.
+                stream_chain(
+                    selective,
+                    &l,
+                    &steps,
+                    &mut bufs,
+                    &mut check,
+                    &mut |combined| {
+                        let combined: &[Value] = match &reorder {
+                            Some(perm) => {
+                                apply_perm_into(combined, perm, &mut permbuf);
+                                &permbuf
+                            }
+                            None => combined,
+                        };
+                        if keep(combined)? {
+                            // Evaluate the keys into a reusable buffer and run the top-N
+                            // admission test first: under `LIMIT k` almost every joined
+                            // row loses it, and a losing row should not be copied at all.
+                            keybuf.clear();
+                            for (at, (e, _)) in resolved.iter().enumerate() {
+                                let v = predicate::eval_row(e, &schema, combined)?;
+                                keybuf.push(predicate::sort_key(forms.as_deref(), at, v));
+                            }
+                            if sorter.admits(&keybuf) {
+                                sorter.push(std::mem::take(&mut keybuf), combined.to_vec())?;
+                            }
                         }
-                        None => combined,
-                    };
-                    if keep(combined)? {
-                        // Evaluate the keys into a reusable buffer and run the top-N
-                        // admission test first: under `LIMIT k` almost every joined
-                        // row loses it, and a losing row should not be copied at all.
-                        keybuf.clear();
-                        for (at, (e, _)) in resolved.iter().enumerate() {
-                            let v = predicate::eval_row(e, &schema, combined)?;
-                            keybuf.push(predicate::sort_key(forms.as_deref(), at, v));
-                        }
-                        if sorter.admits(&keybuf) {
-                            sorter.push(std::mem::take(&mut keybuf), combined.to_vec())?;
-                        }
-                    }
-                    Ok(())
-                },
-            )?;
-        }
+                        Ok(())
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
         if last {
             break;
         }
@@ -27879,7 +27894,15 @@ async fn execute_recursive_cte(
                 .collect();
 
             let temp = if query_refs_table(&body, &cname) {
-                materialize_recursive(db, vindex, &cname, &body, &alias_cols, &mut created).await?
+                cpu_bound_async(materialize_recursive(
+                    db,
+                    vindex,
+                    &cname,
+                    &body,
+                    &alias_cols,
+                    &mut created,
+                ))
+                .await?
             } else {
                 let (schema, rows) = run_subquery_schema(db, vindex, &body).await?;
                 let schema = apply_col_aliases(schema, &alias_cols)?;

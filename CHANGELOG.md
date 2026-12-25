@@ -13,6 +13,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
   connection without TLS. The advisory is no longer ignored in
   `.cargo/audit.toml`.
 
+### Fixed
+
+- **A recursive CTE or a large join could freeze the whole server** until it
+  ended: no other connection was answered or accepted, no timer fired, and a
+  `KILL` of the statement was not read. A CTE did it by chance, more often with
+  few CPUs; a join streamed outside a transaction did between every 256 rows of
+  its first table, however many combinations those made. Both now leave the
+  runtime's worker to the other connections while they compute.
+
 ## [1.13.46] - 2026-12-24
 
 Closes two leaks through `information_schema`, reads `LOAD DATA` files and
