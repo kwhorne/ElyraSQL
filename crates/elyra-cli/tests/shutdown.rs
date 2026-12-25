@@ -97,3 +97,57 @@ async fn sigterm_stops_the_server_cleanly_and_keeps_its_commits() {
     let _ = std::fs::remove_file(&data);
     assert_eq!(n, Some(50), "commits acknowledged before SIGTERM were lost");
 }
+
+/// A query that would run for minutes does not hold the server up.
+#[tokio::test]
+async fn sigterm_does_not_wait_for_a_long_query() {
+    let data = std::env::temp_dir().join(format!("elyrasql-longq-{}.edb", std::process::id()));
+    let _ = std::fs::remove_file(&data);
+    let port = free_port();
+    let mut server = spawn(&data, port, &[]);
+    let mut c = connect(port).await;
+    c.query_drop("CREATE TABLE n (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    let rows: Vec<String> = (0..3000).map(|i| format!("({i})")).collect();
+    c.query_drop(format!("INSERT INTO n VALUES {}", rows.join(",")))
+        .await
+        .unwrap();
+    let mut busy = connect(port).await;
+    let query = tokio::spawn(async move {
+        busy.query_drop("SELECT COUNT(*) FROM n a JOIN n b ON a.id < b.id JOIN n c ON b.id < c.id")
+            .await
+    });
+    loop {
+        let list: Vec<mysql_async::Row> = c.query("SHOW PROCESSLIST").await.unwrap();
+        let running = |row: &mysql_async::Row| {
+            row.get::<Option<String>, _>(7)
+                .flatten()
+                .is_some_and(|sql| sql.contains("b.id < c.id"))
+        };
+        if list.iter().any(running) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent = Command::new("kill")
+        .args(["-TERM", &server.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = server.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > Duration::from_secs(20) {
+            server.kill().ok();
+            panic!("the query held the server up");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(status.success(), "SIGTERM ended the server with {status}");
+    assert!(query.await.unwrap().is_err());
+    let _ = std::fs::remove_file(&data);
+}

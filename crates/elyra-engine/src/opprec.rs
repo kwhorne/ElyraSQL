@@ -43,18 +43,91 @@ const XOR_MARK: &str = "__elyra_xor__";
 /// Parse `sql` with `DIV` and `MOD` at their MySQL precedence. Use this, not
 /// `Parser::parse_sql`, for any SQL that may contain them.
 pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statement>, ParserError> {
+    let refused = |e: elyra_core::Error| {
+        ParserError::ParserError(match e {
+            elyra_core::Error::Parse(message) => message,
+            e => e.to_string(),
+        })
+    };
+    let forms = crate::stmtform::rewrite(sql).map_err(refused)?;
+    let mut statements = parse_rewritten(dialect, forms.sql.as_deref().unwrap_or(sql))?;
+    crate::stmtform::finish(&mut statements, &forms).map_err(refused)?;
+    Ok(statements)
+}
+
+/// [`parse_sql`] for a text `stmtform::rewrite` has been over, whose caller
+/// has what `stmtform::finish` finds to look after.
+pub(crate) fn parse_rewritten(
+    dialect: &dyn Dialect,
+    sql: &str,
+) -> Result<Vec<Statement>, ParserError> {
     let rewritten = rewrite(sql);
     let mut statements = Parser::parse_sql(dialect, rewritten.as_deref().unwrap_or(sql))?;
     if rewritten.is_some() {
         restore(&mut statements);
     }
+    let dual = |word: &[u8]| word.eq_ignore_ascii_case(b"dual");
+    if sql.as_bytes().windows(4).any(dual) {
+        crate::callform::drop_dual(&mut statements);
+    }
     // `DATE '2024-01-15'` and the other typed temporal literals (see the module).
     crate::temporal::rewrite(&mut statements);
+    crate::storedfn::name_calls(&mut statements);
+    refuse_returning(sql, &statements)?;
     Ok(statements)
 }
 
-/// `sql` with each `DIV` / `MOD` / `XOR` operator rewritten (see the module docs), or
-/// `None` if it has neither. Literals, quoted identifiers and comments are left
+/// MySQL has no `INSERT`/`REPLACE`/`UPDATE`/`DELETE ... RETURNING` (MariaDB
+/// and PostgreSQL do), and refuses it as a syntax error. The parser takes
+/// the clause, and it was ignored: the row was written and no row came
+/// back, so a client that asked for the inserted id got nothing and no
+/// error.
+fn refuse_returning(sql: &str, statements: &[Statement]) -> Result<(), ParserError> {
+    let returning = statements.iter().any(|s| match s {
+        Statement::Insert(i) => i.returning.is_some(),
+        Statement::Update { returning, .. } => returning.is_some(),
+        Statement::Delete(d) => d.returning.is_some(),
+        _ => false,
+    });
+    if !returning {
+        return Ok(());
+    }
+    // The clause is at the top level, after the statement's own parentheses
+    // (a `JSON_VALUE(... RETURNING type)` is inside its call's).
+    let near = crate::sqllex::code_bytes(sql)
+        .filter(|c| c.depth == 0 && crate::sqllex::keyword_at(sql, c.index, "RETURNING"))
+        .last()
+        .map(|c| sql[c.index..].trim_end().trim_end_matches(';').trim_end())
+        .unwrap_or("RETURNING");
+    Err(ParserError::ParserError(format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to your \
+         MySQL server version for the right syntax to use near '{near}' at line 1"
+    )))
+}
+
+/// The `INTEGER` or `INT` of the cast type `SIGNED INTEGER` or `UNSIGNED INT`,
+/// which adds nothing to the type and which the parser does not read. `i` is
+/// where the sign begins.
+fn integer_after_sign(sql: &str, i: usize) -> Option<(usize, usize)> {
+    let sign = ["SIGNED", "UNSIGNED"]
+        .into_iter()
+        .find(|word| crate::sqllex::keyword_at(sql, i, word))?;
+    let mut code = crate::sqllex::code_bytes(&sql[i + sign.len()..])
+        .filter(|c| !c.byte.is_ascii_whitespace())
+        .map(|c| i + sign.len() + c.index);
+    let at = code.next()?;
+    let word = ["INTEGER", "INT"]
+        .into_iter()
+        .find(|word| crate::sqllex::keyword_at(sql, at, word))?;
+    // The type of a CAST or CONVERT ends at its parenthesis; a column's
+    // `INT UNSIGNED` has the words the other way round.
+    let close = code.find(|&c| c >= at + word.len())?;
+    (sql.as_bytes()[close] == b')').then_some((at, word.len()))
+}
+
+/// `sql` with each `DIV` / `MOD` / `XOR` operator rewritten, and the `INTEGER`
+/// of a cast to `UNSIGNED INTEGER` left out (see the module docs), or
+/// `None` if it has none of them. Literals, quoted identifiers and comments are left
 /// alone, as is a word that is part of a longer one or follows a `.`
 /// (`t.div`), and `MOD(` -- the function.
 pub(crate) fn rewrite(sql: &str) -> Option<String> {
@@ -62,7 +135,7 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
     let mut edits: Vec<(usize, usize, &str)> = Vec::new();
     for code in crate::sqllex::code_bytes(sql) {
         let i = code.index;
-        if !matches!(code.byte, b'd' | b'D' | b'm' | b'M' | b'x' | b'X') {
+        if !matches!(code.byte | 0x20, b'd' | b'm' | b'x' | b's' | b'u') {
             continue;
         }
         if edits.last().is_some_and(|(start, len, _)| i < start + len) {
@@ -85,6 +158,8 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
             if next != Some(&b'(') {
                 edits.push((i, 3, "%"));
             }
+        } else if let Some((start, len)) = integer_after_sign(sql, i) {
+            edits.push((start, len, ""));
         }
     }
     if edits.is_empty() {

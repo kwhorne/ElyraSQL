@@ -154,6 +154,7 @@ impl Value {
     pub fn as_mysql_f64(&self) -> Option<f64> {
         match self {
             Value::Text(s) => Some(mysql_numeric_prefix(s)),
+            Value::Bytes(b) => Some(mysql_numeric_prefix(&String::from_utf8_lossy(b))),
             Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
                 self.temporal_number().and_then(|n| n.as_f64())
             }
@@ -367,6 +368,20 @@ impl Value {
         Some(Value::Decimal(units, scale))
     }
 
+    /// [`Value::temporal_number`] as an integer: rounded to a whole second
+    /// first, so that `10:11:59.5` is 101200 and not 101160.
+    pub fn temporal_integer(&self) -> Option<Value> {
+        const SECOND: i64 = 1_000_000;
+        let whole = |t: i64| (t.abs() + SECOND / 2) / SECOND * SECOND * t.signum();
+        match self {
+            Value::Time(t) => Value::Time(whole(*t)).temporal_number(),
+            Value::DateTime(t) => {
+                Value::DateTime((t + SECOND / 2).div_euclid(SECOND) * SECOND).temporal_number()
+            }
+            other => other.temporal_number(),
+        }
+    }
+
     /// SQL comparison with implicit cross-type coercion. `None` when either
     /// operand is NULL (three-valued logic) or the types are incomparable.
     pub fn compare(&self, other: &Value) -> Option<Ordering> {
@@ -421,6 +436,11 @@ impl Value {
             (Date(_), Text(_)) | (Text(_), Date(_)) => to_micros(self)
                 .zip(to_micros(other))
                 .map(|(a, b)| a.cmp(&b)),
+            // A date against a datetime compares as datetimes, as in MySQL:
+            // 2024-01-15 is 2024-01-15 00:00:00, not equal to 10:00 that day.
+            (Date(_), DateTime(_)) | (DateTime(_), Date(_)) => to_micros(self)
+                .zip(to_micros(other))
+                .map(|(a, b)| a.cmp(&b)),
             (Date(_), _) | (_, Date(_)) => {
                 to_days(self).zip(to_days(other)).map(|(a, b)| a.cmp(&b))
             }
@@ -452,11 +472,18 @@ impl Value {
             (Json(a), Text(b)) | (Text(b), Json(a)) => Some(fold_cmp(a, b)),
             (Bool(a), Bool(b)) => Some(a.cmp(b)),
             (Bytes(a), Bytes(b)) => Some(a.cmp(b)),
-            // A binary string against a text one compares as bytes, as in MySQL:
-            // `CAST(s AS BINARY) = 'cafe'` is an exact match. It fell through to
-            // the numeric comparison below and never matched.
-            (Bytes(a), Text(b)) | (Bytes(a), Json(b)) => Some(a.as_slice().cmp(b.as_bytes())),
-            (Text(a), Bytes(b)) | (Json(a), Bytes(b)) => Some(a.as_bytes().cmp(b.as_slice())),
+            // A binary string against a text one compares as bytes, as in MySQL
+            // (`CAST(s AS BINARY) = 'cafe'` is an exact match), unless the
+            // text's collation outranks the bytes: `s = x'41'` over a column
+            // compares as text.
+            (Bytes(a), Text(b) | Json(b)) => Some(match std::str::from_utf8(a) {
+                Ok(a) if !coll.is_bin() => fold_cmp(a, b),
+                _ => a.as_slice().cmp(b.as_bytes()),
+            }),
+            (Text(a) | Json(a), Bytes(b)) => Some(match std::str::from_utf8(b) {
+                Ok(b) if !coll.is_bin() => fold_cmp(a, b),
+                _ => a.as_bytes().cmp(b.as_slice()),
+            }),
             // Exact integer comparisons (avoid f64 precision loss above 2^53).
             (UInt(a), UInt(b)) => Some(a.cmp(b)),
             (Int(a), Int(b)) => Some(a.cmp(b)),
@@ -701,7 +728,7 @@ impl Value {
             Value::Bool(b) => Some(if *b { "1".into() } else { "0".into() }),
             Value::Int(i) => Some(i.to_string()),
             Value::UInt(u) => Some(u.to_string()),
-            Value::Float(f) => Some(f.to_string()),
+            Value::Float(f) => Some(double_text(*f)),
             Value::Text(s) => Some(s.clone()),
             Value::Bytes(b) => Some(String::from_utf8_lossy(b).into_owned()),
             Value::Vector(v) => {
@@ -718,6 +745,18 @@ impl Value {
             Value::Time(t) => Some(crate::datetime::format_time(*t)),
             Value::Json(s) => Some(s.clone()),
         }
+    }
+}
+
+/// A DOUBLE as MySQL writes it: its shortest digits, in full where the point
+/// falls within 15 places of them and with an exponent beyond (`1e15`,
+/// `1.5e-16`).
+pub fn double_text(f: f64) -> String {
+    let size = f.abs();
+    if f == 0.0 || (1e-15..1e15).contains(&size) || !f.is_finite() {
+        f.to_string()
+    } else {
+        format!("{f:e}")
     }
 }
 
@@ -990,16 +1029,15 @@ fn parse_json_string(b: &[u8], p: &mut usize) -> bool {
     false
 }
 
+/// A JSON number as `json::parse` reads one (see `json::number_end`).
 fn parse_json_number(b: &[u8], p: &mut usize) -> bool {
-    let start = *p;
-    while *p < b.len() && matches!(b[*p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-        *p += 1;
+    match crate::json::number_end(b, *p) {
+        Some(end) => {
+            *p = end;
+            true
+        }
+        None => false,
     }
-    *p > start && s_from(b, start, *p).parse::<f64>().is_ok()
-}
-
-fn s_from(b: &[u8], a: usize, z: usize) -> std::borrow::Cow<'_, str> {
-    String::from_utf8_lossy(&b[a..z])
 }
 
 fn parse_json_array(b: &[u8], p: &mut usize, depth: u32) -> bool {

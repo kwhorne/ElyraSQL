@@ -1918,16 +1918,92 @@ pub enum ErrorKind {
     /// Invalid data type for JSON data in argument %u to function %s; a JSON
     /// string or JSON type is required.
     ER_INVALID_TYPE_FOR_JSON = 3146,
+    /// JSON column '%s' supports indexing only via generated columns on a specified JSON path.
+    ER_JSON_USED_AS_KEY = 3152,
     /// The oneOrAll argument to %s may take these values: 'one' or 'all'.
     ER_JSON_BAD_ONE_OR_ALL_ARG = 3154,
     /// JSON documents may not contain NULL member names.
     ER_JSON_DOCUMENT_NULL_KEY = 3158,
+    /// The value specified for generated column '%s' in table '%s' is not allowed.
+    ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN = 3105,
     /// A path expression is not a path to a cell in an array.
     ER_INVALID_JSON_PATH_ARRAY_CELL = 3165,
+    /// Recursive query aborted after %u iterations. Try increasing
+    /// @@cte_max_recursion_depth to a larger value.
+    ER_CTE_MAX_RECURSION_DEPTH = 3636,
+    /// Access denied for user '%s'@'%s'. Account is locked.
+    ER_ACCOUNT_HAS_BEEN_LOCKED = 3118,
+    /// Unknown authorization ID `%s`@`%s`
+    ER_UNKNOWN_AUTHID = 3523,
+    /// `%s`@`%s` is not granted to `%s`@`%s`
+    ER_ROLE_NOT_GRANTED = 3530,
+    /// `RENAME USER` of an account granted to another.
+    ER_RENAME_ROLE = 3532,
+
+    /// Expression #%u of ORDER BY contains aggregate function and applies to
+    /// the result of a non-aggregated query
+    ER_AGGREGATE_ORDER_NON_AGG_QUERY = 3029,
+    /// Expression #%u of ORDER BY clause is not in SELECT list, references
+    /// column '%s' which is not in SELECT list; this is incompatible with
+    /// DISTINCT
+    ER_FIELD_IN_ORDER_NOT_SELECT = 3065,
+    /// Window '%s': ORDER BY or PARTITION BY uses legacy position indication
+    /// which is not supported, use expression.
+    ER_WINDOW_ILLEGAL_ORDER_BY = 3592,
+    /// Expression #%u of ORDER BY contains aggregate function and applies to
+    /// a UNION, EXCEPT or INTERSECT
+    ER_AGGREGATE_ORDER_FOR_UNION = 3028,
+    /// Recursive Common Table Expression '%s' can contain neither aggregation
+    /// nor window functions in recursive query block
+    ER_CTE_RECURSIVE_FORBIDS_AGGREGATION = 3575,
+    /// Window name '%s' is not defined.
+    ER_WINDOW_NO_SUCH_WINDOW = 3579,
+    /// There is a circularity in the window dependency graph.
+    ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH = 3580,
+    /// A window which depends on another cannot define partitioning.
+    ER_WINDOW_NO_CHILD_PARTITIONING = 3581,
+    /// Window '%s' has a frame definition, so cannot be referenced by another
+    /// window.
+    ER_WINDOW_NO_INHERIT_FRAME = 3582,
+    /// Window '%s' cannot inherit '%s' since both contain an ORDER BY clause.
+    ER_WINDOW_NO_REDEFINE_ORDER_BY = 3583,
+    /// Window '%s': frame start cannot be UNBOUNDED FOLLOWING.
+    ER_WINDOW_FRAME_START_ILLEGAL = 3584,
+    /// Window '%s': frame end cannot be UNBOUNDED PRECEDING.
+    ER_WINDOW_FRAME_END_ILLEGAL = 3585,
+    /// Window '%s': frame start or end is negative, NULL or of non-integral
+    /// type
+    ER_WINDOW_FRAME_ILLEGAL = 3586,
+    /// Window '%s' with RANGE N PRECEDING/FOLLOWING frame requires exactly
+    /// one ORDER BY expression, of numeric or temporal type
+    ER_WINDOW_RANGE_FRAME_ORDER_TYPE = 3587,
+    /// Window '%s' with RANGE frame has ORDER BY expression of datetime type.
+    /// Only INTERVAL bound value allowed.
+    ER_WINDOW_RANGE_FRAME_TEMPORAL_TYPE = 3588,
+    /// Window '%s' with RANGE frame has ORDER BY expression of numeric type,
+    /// INTERVAL bound value not allowed.
+    ER_WINDOW_RANGE_FRAME_NUMERIC_TYPE = 3589,
+    /// Window '%s' is defined twice.
+    ER_WINDOW_DUPLICATE_NAME = 3591,
+    /// You cannot use the window function '%s' in this context.'
+    ER_WINDOW_INVALID_WINDOW_FUNC_USE = 3593,
+    /// You cannot use the alias '%s' of an expression containing a window
+    /// function in this context.'
+    ER_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE = 3594,
+    /// You cannot nest a window function in the specification of window '%s'.
+    ER_WINDOW_NESTED_WINDOW_FUNC_USE_IN_WINDOW_SPEC = 3595,
+    /// Window '%s': INTERVAL can only be used with RANGE frames.
+    ER_WINDOW_ROWS_INTERVAL_USE = 3596,
     /// Check constraint '%s' is violated.
     ER_CHECK_CONSTRAINT_VIOLATED = 3819,
     /// No value was found by '%s' on the specified path.
     ER_MISSING_JSON_VALUE = 3966,
+    /// Error reading file '%s' (OS errno %d - %s). A mysys error, as MySQL
+    /// reports a file `LOAD DATA` cannot read.
+    EE_READ = 2,
+    /// File '%s' not found (OS errno %d - %s). A mysys error, as MySQL
+    /// reports a file `LOAD DATA` cannot open.
+    EE_FILENOTFOUND = 29,
 }
 
 impl From<u16> for ErrorKind {
@@ -2821,14 +2897,44 @@ impl From<u16> for ErrorKind {
             1883_u16 => ErrorKind::ER_PLUGIN_CANNOT_BE_UNINSTALLED,
             1884_u16 => ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP,
             1885_u16 => ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER,
+            3105_u16 => ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN,
+            3029_u16 => ErrorKind::ER_AGGREGATE_ORDER_NON_AGG_QUERY,
             3141_u16 => ErrorKind::ER_INVALID_JSON_TEXT_IN_PARAM,
             3143_u16 => ErrorKind::ER_INVALID_JSON_PATH,
             3146_u16 => ErrorKind::ER_INVALID_TYPE_FOR_JSON,
+            3152_u16 => ErrorKind::ER_JSON_USED_AS_KEY,
             3154_u16 => ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG,
             3158_u16 => ErrorKind::ER_JSON_DOCUMENT_NULL_KEY,
             3165_u16 => ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL,
+            3118_u16 => ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED,
+            3523_u16 => ErrorKind::ER_UNKNOWN_AUTHID,
+            3530_u16 => ErrorKind::ER_ROLE_NOT_GRANTED,
+            3532_u16 => ErrorKind::ER_RENAME_ROLE,
+            3065_u16 => ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT,
+            3592_u16 => ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY,
+            3028_u16 => ErrorKind::ER_AGGREGATE_ORDER_FOR_UNION,
+            3575_u16 => ErrorKind::ER_CTE_RECURSIVE_FORBIDS_AGGREGATION,
+            3579_u16 => ErrorKind::ER_WINDOW_NO_SUCH_WINDOW,
+            3580_u16 => ErrorKind::ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH,
+            3581_u16 => ErrorKind::ER_WINDOW_NO_CHILD_PARTITIONING,
+            3582_u16 => ErrorKind::ER_WINDOW_NO_INHERIT_FRAME,
+            3583_u16 => ErrorKind::ER_WINDOW_NO_REDEFINE_ORDER_BY,
+            3584_u16 => ErrorKind::ER_WINDOW_FRAME_START_ILLEGAL,
+            3585_u16 => ErrorKind::ER_WINDOW_FRAME_END_ILLEGAL,
+            3586_u16 => ErrorKind::ER_WINDOW_FRAME_ILLEGAL,
+            3587_u16 => ErrorKind::ER_WINDOW_RANGE_FRAME_ORDER_TYPE,
+            3588_u16 => ErrorKind::ER_WINDOW_RANGE_FRAME_TEMPORAL_TYPE,
+            3589_u16 => ErrorKind::ER_WINDOW_RANGE_FRAME_NUMERIC_TYPE,
+            3591_u16 => ErrorKind::ER_WINDOW_DUPLICATE_NAME,
+            3593_u16 => ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_USE,
+            3594_u16 => ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE,
+            3595_u16 => ErrorKind::ER_WINDOW_NESTED_WINDOW_FUNC_USE_IN_WINDOW_SPEC,
+            3596_u16 => ErrorKind::ER_WINDOW_ROWS_INTERVAL_USE,
+            3636_u16 => ErrorKind::ER_CTE_MAX_RECURSION_DEPTH,
             3819_u16 => ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED,
             3966_u16 => ErrorKind::ER_MISSING_JSON_VALUE,
+            2_u16 => ErrorKind::EE_READ,
+            29_u16 => ErrorKind::EE_FILENOTFOUND,
             // A code missing from this table is a server bug, but one that
             // must not cost the client its connection: this panicked, in the
             // connection's task, for any code not listed.
@@ -3728,7 +3834,36 @@ impl ErrorKind {
             | ErrorKind::ER_PLUGIN_CANNOT_BE_UNINSTALLED
             | ErrorKind::ER_GTID_UNSAFE_BINLOG_SPLITTABLE_STATEMENT_AND_GTID_GROUP
             | ErrorKind::ER_SLAVE_HAS_MORE_GTIDS_THAN_MASTER
-            | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED => b"HY000",
+            | ErrorKind::ER_NON_DEFAULT_VALUE_FOR_GENERATED_COLUMN
+            | ErrorKind::ER_AGGREGATE_ORDER_NON_AGG_QUERY
+            | ErrorKind::ER_FIELD_IN_ORDER_NOT_SELECT
+            | ErrorKind::ER_WINDOW_ILLEGAL_ORDER_BY
+            | ErrorKind::ER_AGGREGATE_ORDER_FOR_UNION
+            | ErrorKind::ER_CTE_RECURSIVE_FORBIDS_AGGREGATION
+            | ErrorKind::ER_WINDOW_NO_SUCH_WINDOW
+            | ErrorKind::ER_WINDOW_CIRCULARITY_IN_WINDOW_GRAPH
+            | ErrorKind::ER_WINDOW_NO_CHILD_PARTITIONING
+            | ErrorKind::ER_WINDOW_NO_INHERIT_FRAME
+            | ErrorKind::ER_WINDOW_NO_REDEFINE_ORDER_BY
+            | ErrorKind::ER_WINDOW_FRAME_START_ILLEGAL
+            | ErrorKind::ER_WINDOW_FRAME_END_ILLEGAL
+            | ErrorKind::ER_WINDOW_FRAME_ILLEGAL
+            | ErrorKind::ER_WINDOW_RANGE_FRAME_ORDER_TYPE
+            | ErrorKind::ER_WINDOW_RANGE_FRAME_TEMPORAL_TYPE
+            | ErrorKind::ER_WINDOW_RANGE_FRAME_NUMERIC_TYPE
+            | ErrorKind::ER_WINDOW_DUPLICATE_NAME
+            | ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_USE
+            | ErrorKind::ER_WINDOW_INVALID_WINDOW_FUNC_ALIAS_USE
+            | ErrorKind::ER_WINDOW_NESTED_WINDOW_FUNC_USE_IN_WINDOW_SPEC
+            | ErrorKind::ER_WINDOW_ROWS_INTERVAL_USE
+            | ErrorKind::ER_CTE_MAX_RECURSION_DEPTH
+            | ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED
+            | ErrorKind::ER_UNKNOWN_AUTHID
+            | ErrorKind::ER_ROLE_NOT_GRANTED
+            | ErrorKind::ER_RENAME_ROLE
+            | ErrorKind::ER_CHECK_CONSTRAINT_VIOLATED
+            | ErrorKind::EE_READ
+            | ErrorKind::EE_FILENOTFOUND => b"HY000",
             ErrorKind::ER_XAER_NOTA => b"XAE04",
             ErrorKind::ER_XA_RBROLLBACK => b"XA100",
             ErrorKind::ER_DATA_TOO_LONG => b"22001",
@@ -3738,6 +3873,7 @@ impl ErrorKind {
             ErrorKind::ER_MISSING_JSON_VALUE => b"22035",
             ErrorKind::ER_INVALID_JSON_PATH
             | ErrorKind::ER_JSON_BAD_ONE_OR_ALL_ARG
+            | ErrorKind::ER_JSON_USED_AS_KEY
             | ErrorKind::ER_INVALID_JSON_PATH_ARRAY_CELL => b"42000",
             ErrorKind::ER_LOCK_DEADLOCK => b"40001",
             ErrorKind::ER_WRONG_NUMBER_OF_COLUMNS_IN_SELECT

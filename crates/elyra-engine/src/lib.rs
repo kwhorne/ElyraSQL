@@ -6,52 +6,247 @@
 //! never fully materialised. This is what lets ElyraSQL handle large data
 //! under high traffic.
 
+#[cfg(test)]
+mod account_clause_tests;
+#[cfg(test)]
+mod account_host_tests;
+#[cfg(test)]
+mod account_rename_tests;
+#[cfg(test)]
+mod account_session_tests;
+#[cfg(test)]
+mod account_statement_tests;
+#[cfg(test)]
+mod account_syntax_tests;
+mod accountstmt;
+mod aes;
+#[cfg(test)]
+mod aes_tests;
 mod aggregate;
+#[cfg(test)]
+mod aggregate_function_tests;
 mod aggspill;
 mod aiembed;
+mod assign;
+#[cfg(test)]
+mod assignment_tests;
+#[cfg(test)]
+mod before_trigger_sql_tests;
+#[cfg(test)]
+mod bit_value_tests;
+mod bits;
+mod builtin;
+mod callform;
+#[cfg(test)]
+mod cast_type_tests;
+pub mod casttype;
 mod catalog;
+#[cfg(test)]
+mod catalog_leak_tests;
 mod cexpr;
+mod charset;
 mod colcache;
+mod collationfn;
 pub mod collmig;
+mod convert;
 mod cpred;
+#[cfg(test)]
+mod cte_write_tests;
+mod ctewrite;
+#[cfg(test)]
+mod ddl_tests;
 mod definer;
+#[cfg(test)]
+mod delete_order_tests;
+pub mod diag;
 mod dialect;
 pub mod embedix;
 mod eval;
 mod exec;
+#[cfg(test)]
+mod found_rows_tests;
+mod foundrows;
+#[cfg(test)]
+mod fromless_name_tests;
 mod ft;
+mod fullgroup;
+#[cfg(test)]
+mod function_compat_tests;
+#[cfg(test)]
+mod function_net_date_tests;
+#[cfg(test)]
+mod function_string_tests;
+#[cfg(test)]
+mod global_variable_tests;
+mod grantees;
+#[cfg(test)]
+mod group_alias_tests;
+#[cfg(test)]
+mod group_subquery_tests;
+mod hexlit;
+#[cfg(test)]
+mod hexlit_tests;
+mod hybrid;
 mod idalloc;
 mod index;
+#[cfg(test)]
+mod index_hint_tests;
 mod indexddl;
+mod interval;
+#[cfg(test)]
+mod interval_tests;
+#[cfg(test)]
+mod json_table_tests;
+mod jsonerror;
+mod jsontable;
 mod jsonvalue;
 mod keyenc;
+pub mod kill;
+#[cfg(test)]
+mod limit_operand_tests;
+mod loadfile;
+#[cfg(test)]
+mod loadfile_tests;
 pub mod lockmgr;
+#[cfg(test)]
+mod matview_privilege_tests;
+#[cfg(test)]
+mod measured;
+#[cfg(test)]
+mod member_order_tests;
+#[cfg(test)]
+mod member_value_tests;
+#[cfg(test)]
+mod multi_table_dml_tests;
+#[cfg(test)]
+mod mysql_syntax_tests;
 mod nestjoin;
+#[cfg(test)]
+mod null_default_tests;
+mod numtype;
+#[cfg(test)]
+mod only_full_group_by_tests;
+#[cfg(test)]
+mod operand_tests;
+mod operands;
 mod opprec;
+#[cfg(test)]
+mod order_walk_tests;
+mod orderwalk;
 pub mod params;
+mod partdef;
+#[cfg(test)]
+mod partition_selection_tests;
+mod partsel;
+#[cfg(test)]
+mod pasted_mark_tests;
 mod plancache;
 mod predicate;
+#[cfg(test)]
+mod prepare_check_tests;
+#[cfg(test)]
+mod prepared_full_group_by_tests;
+mod printedexpr;
+#[cfg(test)]
+mod privilege_error_tests;
+#[cfg(test)]
+mod privilege_view_tests;
 mod proc;
+mod procrun;
+#[cfg(test)]
+mod random_order_tests;
+#[cfg(test)]
+mod recorded;
+mod regexfn;
+#[cfg(test)]
+mod regexp_function_tests;
+mod renameuser;
+mod revokeall;
+#[cfg(test)]
+mod role_host_tests;
+mod roles;
+#[cfg(test)]
+mod roles_tests;
+#[cfg(test)]
+mod rollup_order_tests;
+mod routine_check;
+#[cfg(test)]
+mod routine_lock_load_error_tests;
+#[cfg(test)]
+mod routine_privilege_tests;
+#[cfg(test)]
+mod routine_sql_mode_tests;
+mod routineddl;
+mod routinegrant;
+mod rowcmp;
 mod rowdec;
+mod rowkey;
+mod runas;
+#[cfg(test)]
+mod savepoint_tests;
 mod schemacache;
+#[cfg(test)]
+mod select_position_tests;
+mod selectref;
 mod sessfn;
+#[cfg(test)]
+mod session_variable_tests;
+#[cfg(test)]
+mod statement_describe_tests;
+#[cfg(test)]
+mod statement_rights_tests;
+#[cfg(test)]
+mod stored_program_tests;
+#[cfg(test)]
+mod table_definition_tests;
 mod temporal;
+#[cfg(test)]
+mod temporal_number_tests;
+mod uniontype;
+#[cfg(test)]
+mod value_list_tests;
+#[cfg(test)]
+mod variable_type_tests;
+#[cfg(test)]
+mod window_from_tests;
+#[cfg(test)]
+mod window_group_tests;
+mod windowspec;
+#[cfg(test)]
+mod write_privilege_tests;
+pub use exec::filter_status_rows;
 pub use sessfn::Identity;
 mod session;
+mod setvar;
+mod signal;
+mod sleep;
 mod sort;
 pub mod sqllex;
 pub mod sqlprepare;
+mod stmtform;
+#[cfg(test)]
+mod stored_function_tests;
+mod storedfn;
 mod stream;
+mod strfn;
+mod sysvars;
 mod tableopts;
+mod trigger;
+#[cfg(test)]
+mod trigger_order_tests;
+mod unknownfn;
 mod users;
+mod uservar;
+mod vartype;
 mod viewtype;
 mod vindex;
 mod zonemap;
 
-pub use session::{Isolation, Session};
+pub use session::{client_table_names, Isolation, PreparedGroupCheck, Session};
 pub use sort::cleanup_stale_tempfiles;
 
 use crate::dialect::MySqlDialect;
+use elyra_core::users::{priv_bits, RoutineKind};
 use elyra_core::{CatalogError, ColumnType, Error, Privilege, Result, Schema, Value};
 use elyra_storage::Db;
 use sqlparser::ast::Statement;
@@ -61,6 +256,12 @@ use sqlparser::tokenizer::{Token, Tokenizer};
 use std::borrow::Cow;
 
 pub use stream::RowStream;
+
+/// Whether `sql` is a `SIGNAL`, `RESIGNAL` or `GET DIAGNOSTICS` statement,
+/// which cannot be prepared.
+pub fn is_signal_statement(sql: &str) -> bool {
+    signal::is_statement(sql)
+}
 
 #[derive(Clone)]
 struct UpdateModifiers {
@@ -150,7 +351,124 @@ pub struct Engine {
     retry_gates: RetryGates,
     /// Text queries' plans, by shape (see `plancache`).
     plans: std::sync::Arc<plancache::PlanCache>,
+    /// Set while this node only serves reads -- a replica, or a cluster node
+    /// that is not the leader (see [`Engine::with_node_read_only`]).
+    node_read_only: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// The global system variables `SET GLOBAL` changes.
+    globals: std::sync::Arc<session::GlobalVars>,
+    /// Which names are accounts configured at startup (see
+    /// [`Engine::set_startup_accounts`]).
+    startup_accounts: SharedStartupAccounts,
+    /// What carries out a `KILL` (see [`Engine::with_kill`]).
+    kill: Option<kill::KillHandler>,
 }
+
+/// The tier an account configured at startup was given, by its name.
+pub type StartupTier = std::sync::Arc<dyn Fn(&str) -> Option<Privilege> + Send + Sync>;
+
+/// The accounts a server has that are stored nowhere: those configured at
+/// startup, and, while it has no accounts at all, whoever logs in.
+#[derive(Clone)]
+pub struct StartupAccounts {
+    /// Whether a name is an account configured at startup (`--user`,
+    /// `--auth`). It matches every host, and every login by that name uses
+    /// it.
+    pub configured: std::sync::Arc<dyn Fn(&str) -> bool + Send + Sync>,
+    /// Whether the server has no accounts at all now: every login is its
+    /// administrator, by any name.
+    pub open: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    /// Whether `root`, when no stored account matches it, is the server's
+    /// own administrator as a definer: on a server started with no account
+    /// configured, the one procedures and triggers run as
+    /// (`crate::sessfn::DEFINER`) and its first views were created by. Not
+    /// on a server with accounts configured, where `root` is a name like
+    /// any other.
+    pub root_is_admin: bool,
+    /// The tier an account configured at startup has: what a routine whose
+    /// definer it is may do.
+    pub tier: StartupTier,
+    /// Every account configured at startup.
+    pub list: std::sync::Arc<dyn Fn() -> Vec<StartupAccount> + Send + Sync>,
+}
+
+/// An account configured at startup, as the engine tells of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupAccount {
+    pub name: String,
+    /// Whether it has a password. The engine is never given it.
+    pub password: bool,
+}
+
+impl StartupAccounts {
+    /// The accounts of these that `sess` is told of, each at any host, as
+    /// `'u'@'%'` is: those configured. A server without accounts takes a login
+    /// by any name, without a password: of all those names, `root`, its own
+    /// administrator ([`StartupAccounts::root_is_admin`]), and the one the
+    /// session logged in by.
+    pub(crate) fn accounts(&self, sess: &Session) -> Vec<StartupAccount> {
+        if !(self.open)() {
+            return (self.list)();
+        }
+        let mut names = vec![users::ROOT_DEFINER.to_string()];
+        let own = sess.identity().user;
+        if sess.logged_in() && !names.contains(&own) {
+            names.push(own);
+        }
+        let open = |name| StartupAccount {
+            name,
+            password: false,
+        };
+        names.into_iter().map(open).collect()
+    }
+
+    /// A [`StartupAccounts::list`] of `names`, each with a password.
+    #[cfg(test)]
+    pub(crate) fn listing(
+        names: &'static [&'static str],
+    ) -> std::sync::Arc<dyn Fn() -> Vec<StartupAccount> + Send + Sync> {
+        let account = |name: &&str| StartupAccount {
+            name: name.to_string(),
+            password: true,
+        };
+        std::sync::Arc::new(move || names.iter().map(account).collect())
+    }
+
+    /// The one of [`StartupAccounts::accounts`] whose id is `id`.
+    pub(crate) fn account(&self, sess: &Session, id: &str) -> Option<StartupAccount> {
+        let mut accounts = self.accounts(sess).into_iter();
+        accounts.find(|account| account.name == id)
+    }
+
+    /// The tier of `name`, which is one of these accounts: `configured`'s
+    /// own, and the administrator's for any other.
+    pub(crate) fn tier_of(&self, name: &str) -> Privilege {
+        if (self.open)() || !(self.configured)(name) {
+            return Privilege::Admin;
+        }
+        (self.tier)(name).unwrap_or(Privilege::Read)
+    }
+}
+
+impl Default for StartupAccounts {
+    /// An embedded engine's: `root` (`CURRENT_USER()` is `root@%`).
+    fn default() -> Self {
+        Self {
+            configured: std::sync::Arc::new(|name: &str| name == "root"),
+            open: std::sync::Arc::new(|| false),
+            root_is_admin: true,
+            tier: std::sync::Arc::new(|_| Some(Privilege::Admin)),
+            list: std::sync::Arc::new(|| {
+                vec![StartupAccount {
+                    name: users::ROOT_DEFINER.into(),
+                    password: false,
+                }]
+            }),
+        }
+    }
+}
+
+/// An engine's [`StartupAccounts`], shared with its sessions.
+pub(crate) type SharedStartupAccounts = std::sync::Arc<std::sync::RwLock<StartupAccounts>>;
 
 /// One queue per table for autocommit statements re-run after losing a write
 /// conflict (see [`Engine::acquire_retry_gates`]).
@@ -160,13 +478,236 @@ type RetryGates = std::sync::Arc<
 
 impl Engine {
     pub fn new(db: Db) -> Self {
+        diag::carry_into_reads();
         Self {
             db,
             vindex: vindex::VectorRegistry::new(),
             locks: std::sync::Arc::new(lockmgr::LockManager::new()),
             retry_gates: RetryGates::default(),
             plans: std::sync::Arc::new(plancache::PlanCache::new()),
+            node_read_only: None,
+            globals: std::sync::Arc::default(),
+            startup_accounts: std::sync::Arc::new(std::sync::RwLock::new(
+                StartupAccounts::default(),
+            )),
+            kill: None,
         }
+    }
+
+    /// Tell the engine which accounts are stored nowhere -- the server's
+    /// `--user` and `--auth` accounts, or any name while it has no accounts
+    /// at all. Such an account holds the tier it was configured with and
+    /// reads everything: a view whose definer it is runs with no checks. A
+    /// view whose definer matches no account and is none of these is
+    /// refused (1449), as in MySQL; a session whose account is none of
+    /// these and no longer stored holds nothing. Until this is called,
+    /// `root` is the one such account: an embedded session's
+    /// (`CURRENT_USER()` is `root@%`).
+    pub fn set_startup_accounts(&self, accounts: StartupAccounts) {
+        *self
+            .startup_accounts
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = accounts;
+    }
+
+    /// The stored accounts whose name has `::` in it or ends in `:` --
+    /// created by an earlier version, and no longer: their grants' keys can
+    /// be read as another account's (`'k::b'`'s grant on `secret` as
+    /// `'k'`'s on `b::secret`).
+    pub async fn ambiguous_account_names(&self) -> elyra_core::Result<Vec<String>> {
+        Ok(self
+            .stored_account_names()
+            .await?
+            .into_iter()
+            .filter(|name| name.contains("::") || name.ends_with(':'))
+            .collect())
+    }
+
+    /// The name of every stored account (users and roles), once per
+    /// account: a name stored at two hosts is listed twice.
+    pub async fn stored_account_names(&self) -> elyra_core::Result<Vec<String>> {
+        let sess = self.own_session();
+        let prefix = elyra_core::users::USER_PREFIX.to_vec();
+        let mut names = Vec::new();
+        let mut after = None;
+        loop {
+            let batch = sess.scan_batch(prefix.clone(), after, 512).await?;
+            for (key, _) in &batch {
+                let id = String::from_utf8_lossy(&key[prefix.len()..]).to_string();
+                names.push(elyra_core::users::id_name(&id).to_string());
+            }
+            if batch.len() < 512 {
+                break;
+            }
+            after = batch.last().map(|(k, _)| k.clone());
+        }
+        Ok(names)
+    }
+
+    fn startup_accounts(&self) -> StartupAccounts {
+        self.startup_accounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether `name` is an account stored nowhere: configured at startup,
+    /// or anyone while the server has no accounts.
+    fn is_startup_account(&self, name: &str) -> bool {
+        let accounts = self.startup_accounts();
+        (accounts.configured)(name) || (accounts.open)()
+    }
+
+    /// Whether `user`, as `sess` runs statements, is an account the server
+    /// vouches for without a stored record: one stored nowhere
+    /// ([`Engine::is_startup_account`]), the one the session logged in as
+    /// while the server had no accounts ([`Identity::configured`]), or any
+    /// account an embedded session -- one no server logged in -- is told
+    /// to run as. It keeps the tier the connection was given.
+    fn configured_account(&self, user: &str, sess: &Session) -> bool {
+        if self.is_startup_account(user) || !sess.logged_in() {
+            return true;
+        }
+        let identity = sess.identity();
+        identity.configured && identity.user == user
+    }
+
+    /// Whether `user` reads every table by being a configured account that
+    /// is stored nowhere ([`Engine::configured_account`]), as such an
+    /// account always has. A stored one has its grants.
+    async fn reads_every_table(&self, user: &str, sess: &Session) -> Result<bool> {
+        Ok(self.configured_account(user, sess) && !users::is_stored_account(sess, user).await?)
+    }
+
+    /// The tier a connection's `privilege` is worth for its next statement:
+    /// as given, unless the connection's account is a stored one that is
+    /// stored no more -- dropped while the session was open, or dropped and
+    /// created again, which is another account ([`Identity::instance`]).
+    /// Such a session holds nothing past `Read`, and no grant (they went with
+    /// the account, and the new one's are not its), so it reads no table
+    /// either: an account without privileges. MySQL keeps a dropped
+    /// account's global privileges in its open sessions until they end, and
+    /// gives a session the privileges of an account created again under its
+    /// name; ElyraSQL does neither. The tier the connection was given at
+    /// login -- its global grants then -- used to stay, and with no record
+    /// the account read every table.
+    ///
+    /// One lookup in the schema cache per statement (the account's
+    /// instance), as the account's record was looked up before.
+    async fn login_privilege(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        if user.is_empty() || self.configured_account(user, sess) {
+            return Ok(privilege);
+        }
+        let current = match sess.login_instance(user) {
+            // A login bound to the instance it logged in to.
+            Some(instance) => {
+                !sess.account_gone(user)
+                    && users::stored_instance(sess, user).await? == Some(instance)
+            }
+            None => users::is_stored_account(sess, user).await?,
+        };
+        if current {
+            return Ok(privilege);
+        }
+        if sess.login_instance(user).is_some() {
+            // Every privilege read by its id answers as for no account now.
+            sess.set_account_gone();
+        }
+        Ok(Privilege::Read)
+    }
+
+    /// Tell the engine when its node serves reads only: the flag a server
+    /// holds for a replica, or for a cluster node while it is not the leader.
+    /// The server already caps every connection at `Read` there; with the
+    /// flag, the engine also never raises a connection past that by its
+    /// account's grants or roles, and does not refresh a stale materialized
+    /// view (a write) but reads it as last refreshed.
+    pub fn with_node_read_only(
+        mut self,
+        flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.node_read_only = Some(flag);
+        self
+    }
+
+    fn node_read_only(&self) -> bool {
+        self.node_read_only
+            .as_ref()
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    /// The privilege tier `user` holds now: `privilege` -- the connection's
+    /// own, its account's or the tier it was configured with at startup --
+    /// raised by every role granted to the account. Roles are read fresh, so
+    /// one granted or revoked applies to the next statement. (The roles that
+    /// count are those active on `sess`: every granted one, as with MySQL's
+    /// `activate_all_roles_on_login`, until `SET ROLE` narrows them.)
+    ///
+    /// This is who the account is. The server asks it for what only an
+    /// administrator may do outside any statement -- the reserved connection
+    /// slot, `COM_DEBUG`, every session in the process list -- and so does not
+    /// cap it on a read-only node: an operator must still get in to a replica.
+    pub async fn account_privilege(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        let privilege = self.login_privilege(privilege, user, sess).await?;
+        let cap = sess.privilege_cap();
+        if privilege >= Privilege::Admin || user.is_empty() {
+            return Ok(privilege.min(cap));
+        }
+        Ok(privilege
+            .max(users::effective_global(sess, user).await?)
+            .min(cap))
+    }
+
+    /// Read what `CURRENT_ROLE()` answers for `user` on `sess` before a
+    /// statement, so every place that evaluates it -- the statement, a view,
+    /// a column DEFAULT -- finds it in the session (`Session::current_role`).
+    /// Read again only when the schema generation has moved (a grant, a
+    /// revoke, a role dropped, anywhere) or SET ROLE changed it: otherwise
+    /// it costs a lock and a load. A statement the engine runs for itself
+    /// (no account) or inside a procedure or trigger keeps the caller's.
+    async fn resolve_current_role(&self, user: &str, sess: &Session) -> Result<()> {
+        if user.is_empty() {
+            sess.forget_role_memo();
+            return Ok(());
+        }
+        if !sess.has_roles() {
+            return Ok(());
+        }
+        // Loaded before the read, so a change committed during it leaves the
+        // memo stale rather than missed.
+        let generation = elyra_storage::schema_generation();
+        if sess.role_memo_holds(user, generation) {
+            return Ok(());
+        }
+        let roles = roles::current_role(sess, user).await?;
+        sess.set_role_memo(user, generation, roles);
+        Ok(())
+    }
+
+    /// What a statement is checked against: [`Engine::account_privilege`],
+    /// except on a read-only node, where it stays what the server gave the
+    /// connection (`Read`). Raised there, an account granted writes -- its
+    /// own or through a role -- wrote to a replica what its primary never had.
+    async fn statement_privilege(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        if self.node_read_only() {
+            return Ok(privilege);
+        }
+        self.account_privilege(privilege, user, sess).await
     }
 
     /// Queue behind the other statements re-running on the tables `stmt` writes.
@@ -177,7 +718,11 @@ impl Engine {
     /// again -- with 32 sessions on one row, pure retrying left some losing
     /// every attempt. Gates are taken in name order, so two statements never
     /// wait for each other's.
-    async fn acquire_retry_gates(&self, stmt: &Statement) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+    async fn acquire_retry_gates(
+        &self,
+        stmt: &Statement,
+        cancel: &elyra_core::cancel::QueryCancel,
+    ) -> Result<Vec<tokio::sync::OwnedMutexGuard<()>>> {
         let mut tables: Vec<String> = stmt_targets(stmt)
             .into_iter()
             .map(|t| t.to_ascii_lowercase())
@@ -197,9 +742,9 @@ impl Engine {
         };
         let mut held = Vec::with_capacity(gates.len());
         for gate in gates {
-            held.push(gate.lock_owned().await);
+            held.push(lockmgr::unless_stopped(cancel, gate.lock_owned()).await?);
         }
-        held
+        Ok(held)
     }
 
     /// Parse and execute one or more `;`-separated statements, enforcing that
@@ -211,13 +756,41 @@ impl Engine {
     /// Must run before the server accepts connections: no query may observe a
     /// half-migrated keyspace.
     pub async fn migrate_collation(&self) -> elyra_core::Result<()> {
-        crate::collmig::migrate(&self.session()).await?;
-        crate::collmig::migrate_index_keys(&self.session()).await?;
+        crate::collmig::migrate(&self.own_session()).await?;
+        crate::collmig::migrate_index_keys(&self.own_session()).await?;
         crate::exec::resume_generation_cleanup(&self.db).await
     }
 
+    /// A session for a client: its variables start from the global ones.
     pub fn session(&self) -> Session {
+        self.own_session().with_globals(self.globals.clone())
+    }
+
+    /// A session for the server's own work, which what `SET GLOBAL` says --
+    /// `autocommit = 0`, a mode -- is not for.
+    fn own_session(&self) -> Session {
         Session::new(self.db.clone(), self.locks.clone())
+            .with_startup_accounts(self.startup_accounts.clone())
+            .with_engine(self.clone())
+    }
+
+    /// Drop every temporary table left in the database by a run that ended
+    /// without dropping them (a crash, a kill). Call it at start, before any
+    /// session: a temporary table belongs to a session, and none survives
+    /// its run. Returns how many were dropped.
+    pub async fn drop_orphan_temp_tables(&self) -> elyra_core::Result<usize> {
+        exec::drop_orphan_temp_tables(&self.own_session()).await
+    }
+
+    /// Drop `sess`'s temporary tables now, as its end does. For a caller
+    /// that ends a session outside a runtime (an embedded connection), where
+    /// the session's own drop cannot run them.
+    pub async fn drop_temp_tables(&self, sess: &Session) -> elyra_core::Result<()> {
+        sess.rollback();
+        for stored in sess.take_temp_tables() {
+            exec::drop_temp_table_storage(sess, &stored).await?;
+        }
+        Ok(())
     }
 
     /// Bring every declared embedding index up to date once, and wait for it.
@@ -228,7 +801,7 @@ impl Engine {
     /// application, a test, an operator filling in a backlog by hand.
     pub async fn sweep_embeddings(&self) -> elyra_core::Result<Option<embedix::SweepReport>> {
         let embedder = embedix::live_embedder();
-        embedix::sweep_all(&self.session(), &embedder).await
+        embedix::sweep_all(&self.own_session(), &embedder).await
     }
 
     /// Keep every declared embedding index in step, sweeping on `interval`.
@@ -249,7 +822,7 @@ impl Engine {
             let embedder = embedix::live_embedder();
             loop {
                 tokio::time::sleep(interval).await;
-                let session = engine.session();
+                let session = engine.own_session();
                 match embedix::sweep_all(&session, &embedder).await {
                     Ok(None) => {}
                     Ok(Some(report)) => {
@@ -276,331 +849,160 @@ impl Engine {
         self.db.clone()
     }
 
-    /// Interpret a parsed procedure body against a variable environment,
-    /// returning any control-flow signal that escaped it.
-    async fn run_proc(
+    /// The *specific* privilege (INSERT/UPDATE/DELETE) `stmt` needs on each
+    /// table it writes, within the write tier.
+    async fn authorize_writes(
         &self,
-        stmts: &[proc::ProcStmt],
-        env: &mut std::collections::HashMap<String, Value>,
-        ctx: &mut proc::ProcCtx,
         privilege: Privilege,
         user: &str,
+        stmt: &Statement,
         sess: &Session,
-    ) -> Result<proc::Flow> {
-        use proc::{Flow, ProcStmt};
-        const MAX_LOOP: u64 = 10_000_000;
-        let cond = |c: &str, env: &std::collections::HashMap<String, Value>| -> Result<bool> {
-            Ok(truthy(&exec::eval_scalar_as(
-                sess,
-                &subst_proc(c, env, sess),
-            )?))
-        };
-        // How a loop body's escape signal is handled by a loop with `label`.
-        enum Act {
-            Continue,
-            Break,
-            Bubble(Flow),
-        }
-        let act = |f: Flow, label: &Option<String>| -> Act {
-            match f {
-                Flow::Normal => Act::Continue,
-                Flow::Iterate(ref l) if label.as_deref() == Some(l.as_str()) => Act::Continue,
-                Flow::Leave(ref l) if label.as_deref() == Some(l.as_str()) => Act::Break,
-                other => Act::Bubble(other),
+    ) -> Result<()> {
+        let need_bits = required_privset(stmt);
+        // Only a stored account (CREATE USER) has grants to check. An account
+        // configured at startup (`--auth user:pass:write`, `--user`) has no
+        // record; its configured tier, already enforced above, is all it
+        // has. Checking it against grants found none and fell back to read,
+        // so a `write` account could not INSERT, UPDATE or DELETE at all.
+        if need_bits != 0
+            && privilege < Privilege::Admin
+            && !user.is_empty()
+            && users::is_stored_account(sess, user).await?
+        {
+            let targets = privilege_targets(sess, stmt).await?;
+            if targets.is_empty() {
+                let have = users::effective_global_privset(sess, user).await?;
+                if have & need_bits != need_bits {
+                    let missing = elyra_core::users::privset_to_names(need_bits & !have);
+                    return Err(Error::Query(format!(
+                        "access denied: {missing} command denied to user '{}'",
+                        elyra_core::users::id_name(user)
+                    )));
+                }
             }
-        };
-        for stmt in stmts {
-            match stmt {
-                ProcStmt::Declare { name, default } => {
-                    let v = match default {
-                        Some(e) => exec::eval_scalar_as(sess, &subst_proc(e, env, sess))?,
-                        None => Value::Null,
-                    };
-                    env.insert(name.to_ascii_lowercase(), v);
-                }
-                ProcStmt::Set { name, expr } => {
-                    let v = exec::eval_scalar_as(sess, &subst_proc(expr, env, sess))?;
-                    // A `@user` variable belongs to the session and outlives the
-                    // CALL (as in MySQL); a bare name is a procedure local. `@@`
-                    // system variables are left to the dispatcher, unchanged.
-                    match name.strip_prefix('@') {
-                        Some(uvar) if !uvar.starts_with('@') => sess.set_user_var(uvar, v),
-                        _ => {
-                            env.insert(name.to_ascii_lowercase(), v);
-                        }
-                    }
-                }
-                ProcStmt::Leave(l) => return Ok(Flow::Leave(l.clone())),
-                ProcStmt::Iterate(l) => return Ok(Flow::Iterate(l.clone())),
-                ProcStmt::If { branches, els } => {
-                    let mut ran = false;
-                    for (c, body) in branches {
-                        if cond(c, env)? {
-                            let f = Box::pin(self.run_proc(body, env, ctx, privilege, user, sess))
-                                .await?;
-                            if f != Flow::Normal {
-                                return Ok(f);
-                            }
-                            ran = true;
-                            break;
-                        }
-                    }
-                    if !ran {
-                        if let Some(body) = els {
-                            let f = Box::pin(self.run_proc(body, env, ctx, privilege, user, sess))
-                                .await?;
-                            if f != Flow::Normal {
-                                return Ok(f);
-                            }
-                        }
-                    }
-                }
-                ProcStmt::While {
-                    label,
-                    cond: c,
-                    body,
-                } => {
-                    let mut n = 0u64;
-                    while cond(c, env)? {
-                        let f =
-                            Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await?;
-                        match act(f, label) {
-                            Act::Continue => {}
-                            Act::Break => break,
-                            Act::Bubble(o) => return Ok(o),
-                        }
-                        n += 1;
-                        if n.is_multiple_of(1024) {
-                            tokio::task::yield_now().await;
-                        }
-                        if n >= MAX_LOOP {
-                            return Err(Error::Query("WHILE exceeded iteration limit".into()));
-                        }
-                    }
-                }
-                ProcStmt::Loop { label, body } => {
-                    let mut n = 0u64;
-                    loop {
-                        let f =
-                            Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await?;
-                        match act(f, label) {
-                            Act::Continue => {}
-                            Act::Break => break,
-                            Act::Bubble(o) => return Ok(o),
-                        }
-                        n += 1;
-                        if n.is_multiple_of(1024) {
-                            tokio::task::yield_now().await;
-                        }
-                        if n >= MAX_LOOP {
-                            return Err(Error::Query("LOOP exceeded iteration limit".into()));
-                        }
-                    }
-                }
-                ProcStmt::Repeat { label, body, until } => {
-                    let mut n = 0u64;
-                    loop {
-                        let f =
-                            Box::pin(self.run_proc(body, env, ctx, privilege, user, sess)).await?;
-                        match act(f, label) {
-                            Act::Continue => {}
-                            Act::Break => break,
-                            Act::Bubble(o) => return Ok(o),
-                        }
-                        if cond(until, env)? {
-                            break;
-                        }
-                        n += 1;
-                        if n.is_multiple_of(1024) {
-                            tokio::task::yield_now().await;
-                        }
-                        if n >= MAX_LOOP {
-                            return Err(Error::Query("REPEAT exceeded iteration limit".into()));
-                        }
-                    }
-                }
-                ProcStmt::DeclareHandler(h) => {
-                    ctx.handlers.push(h.clone());
-                }
-                ProcStmt::DeclareCursor { name, query } => {
-                    ctx.cursor_defs
-                        .insert(name.to_ascii_lowercase(), query.clone());
-                }
-                ProcStmt::OpenCursor(name) => {
-                    let key = name.to_ascii_lowercase();
-                    let query =
-                        ctx.cursor_defs.get(&key).cloned().ok_or_else(|| {
-                            Error::Query(format!("cursor '{name}' is not declared"))
-                        })?;
-                    let sql = exec::substitute_vars(&query, env);
-                    let rows = self.materialize_rows(&sql, privilege, user, sess).await?;
-                    ctx.cursors.insert(key, proc::Cursor { rows, pos: 0 });
-                }
-                ProcStmt::CloseCursor(name) => {
-                    ctx.cursors.remove(&name.to_ascii_lowercase());
-                }
-                ProcStmt::Fetch { cursor, vars } => {
-                    let key = cursor.to_ascii_lowercase();
-                    let row = {
-                        let cur = ctx.cursors.get_mut(&key).ok_or_else(|| {
-                            Error::Query(format!("cursor '{cursor}' is not open"))
-                        })?;
-                        if cur.pos < cur.rows.len() {
-                            let r = cur.rows[cur.pos].clone();
-                            cur.pos += 1;
-                            Some(r)
-                        } else {
-                            None
-                        }
-                    };
-                    match row {
-                        Some(r) => {
-                            for (v, val) in vars.iter().zip(r) {
-                                env.insert(v.to_ascii_lowercase(), val);
-                            }
-                        }
-                        None => {
-                            // NOT FOUND: run a matching handler if one is declared.
-                            if let Some(flow) = self
-                                .run_handler(ctx, env, true, privilege, user, sess)
-                                .await?
-                            {
-                                if flow == Flow::Exit {
-                                    return Ok(Flow::Exit);
-                                }
-                            }
-                        }
-                    }
-                }
-                ProcStmt::Sql(s) if split_select_into(s).is_some() => {
-                    // SELECT ... INTO locals and @variables. The targets are cut
-                    // out before locals are substituted: substituting them made
-                    // `INTO n` read `INTO 0`, a syntax error.
-                    let outcome = async {
-                        let (query, targets) = split_select_into(s).expect("checked")?;
-                        for target in &targets {
-                            if let IntoTarget::Local(name) = target {
-                                if !env.contains_key(&name.to_ascii_lowercase()) {
-                                    return Err(Error::UndeclaredVariable(name.clone()));
-                                }
-                            }
-                        }
-                        let query = exec::substitute_vars(&query, env);
-                        let (row, more) = self
-                            .select_into_row(&query, targets.len(), privilege, user, sess)
-                            .await?;
-                        let found = row.is_some();
-                        for (target, value) in targets.iter().zip(row.unwrap_or_default()) {
-                            match target {
-                                IntoTarget::User(name) => sess.set_user_var(name, value),
-                                IntoTarget::Local(name) => {
-                                    env.insert(name.to_ascii_lowercase(), value);
-                                }
-                            }
-                        }
-                        if more {
-                            return Err(Error::TooManyRows);
-                        }
-                        Ok(found)
-                    }
-                    .await;
-                    ctx.last_affected = 0;
-                    match outcome {
-                        Ok(true) => {}
-                        // No row: MySQL's NOT FOUND condition, as for FETCH.
-                        Ok(false) => {
-                            if let Some(Flow::Exit) = self
-                                .run_handler(ctx, env, true, privilege, user, sess)
-                                .await?
-                            {
-                                return Ok(Flow::Exit);
-                            }
-                        }
-                        Err(e) => {
-                            match self
-                                .run_handler(ctx, env, false, privilege, user, sess)
-                                .await?
-                            {
-                                Some(Flow::Exit) => return Ok(Flow::Exit),
-                                Some(_) => {}
-                                None => return Err(e),
-                            }
-                        }
-                    }
-                }
-                ProcStmt::Sql(s) => {
-                    let sql = exec::substitute_vars(s, env);
-                    match Box::pin(self.execute_as(&sql, privilege, user, sess)).await {
-                        Ok(results) => {
-                            for result in results {
-                                ctx.last_affected = match result {
-                                    QueryResult::Rows(mut rows) => {
-                                        let mut all = Vec::new();
-                                        loop {
-                                            let batch = rows.next_batch(1024).await?;
-                                            if batch.is_empty() {
-                                                break;
-                                            }
-                                            all.extend(batch);
-                                        }
-                                        ctx.results.push((rows.schema.clone(), all));
-                                        0
-                                    }
-                                    other => other.affected_rows().unwrap_or(0),
-                                };
-                            }
-                        }
-                        Err(e) => {
-                            match self
-                                .run_handler(ctx, env, false, privilege, user, sess)
-                                .await?
-                            {
-                                Some(Flow::Exit) => return Ok(Flow::Exit),
-                                Some(_) => {} // CONTINUE handler ran: swallow the error
-                                None => return Err(e),
-                            }
-                        }
-                    }
+            for t in targets {
+                let have = users::effective_table_privset(sess, user, &t).await?;
+                if have & need_bits != need_bits {
+                    let missing = elyra_core::users::privset_to_names(need_bits & !have);
+                    return Err(users::table_denied(sess, user, &missing, &t));
                 }
             }
         }
-        Ok(Flow::Normal)
+        Ok(())
     }
 
-    /// Find and run a declared handler matching the current condition. Returns
-    /// `Some(Flow)` if a handler ran (its kind decides continue vs exit), or
-    /// `None` if no handler matched.
-    async fn run_handler(
+    /// What a statement that changes the definition of a table takes: the
+    /// privileges `needs` has on each table, granted on it or on all, as in
+    /// MySQL (1142 naming those missing). It used to take the administrator's
+    /// tier, so `GRANT ALTER ON t` gave nothing.
+    async fn authorize_definition(
         &self,
-        ctx: &mut proc::ProcCtx,
-        env: &mut std::collections::HashMap<String, Value>,
-        not_found: bool,
         privilege: Privilege,
         user: &str,
         sess: &Session,
-    ) -> Result<Option<proc::Flow>> {
-        let found = ctx
-            .handlers
-            .iter()
-            .rev()
-            .find(|h| h.matches(not_found))
-            .map(|h| (h.kind, (*h.action).clone()));
-        let Some((kind, action)) = found else {
-            return Ok(None);
+        needs: &[(sqlparser::ast::ObjectName, u32)],
+    ) -> Result<()> {
+        let granted = self.statement_privilege(privilege, user, sess).await?;
+        if granted >= Privilege::Admin {
+            return Ok(());
+        }
+        // No account to ask, or a node or a session that is held below it
+        // whatever the account has.
+        let capped = self.node_read_only() || sess.privilege_cap() < Privilege::Admin;
+        if user.is_empty() || self.node_read_only() {
+            return require_privilege(granted, PrivilegedAction::AlterTable);
+        }
+        let stored = users::is_stored_account(sess, user).await?;
+        for (table, need) in needs {
+            let Some(table) = object_name_last(table) else {
+                return require_privilege(granted, PrivilegedAction::AlterTable);
+            };
+            let have = match stored && !capped {
+                true => users::definition_privset(sess, user, &table).await?,
+                false => 0,
+            };
+            if have & need != *need {
+                let missing = elyra_core::users::privset_to_names(need & !have);
+                return Err(users::table_denied(sess, user, &missing, &table));
+            }
+        }
+        Ok(())
+    }
+
+    /// What renaming the table `old` to `new` takes, as in MySQL: ALTER and
+    /// DROP on the one, CREATE and INSERT on the other.
+    async fn authorize_rename(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        old: &str,
+        new: &str,
+        sess: &Session,
+    ) -> Result<()> {
+        use elyra_core::users::priv_bits::*;
+        let stored = !user.is_empty() && users::is_stored_account(sess, user).await?;
+        if self.node_read_only() || privilege >= Privilege::Admin || !stored {
+            return require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::Rename,
+            );
+        }
+        for (table, need) in [(old, DROP | ALTER), (new, INSERT | CREATE)] {
+            let have = users::effective_table_privset(sess, user, table).await?;
+            if have & need != need {
+                let missing = elyra_core::users::privset_to_names(need & !have);
+                return Err(users::table_denied(sess, user, &missing, table));
+            }
+        }
+        Ok(())
+    }
+
+    /// `CHECK` and `CHECKSUM TABLE` take SELECT on every table they name;
+    /// `OPTIMIZE`, `REPAIR` and `ANALYZE TABLE`, INSERT too.
+    async fn authorize_maintenance(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        what: exec::maintain::Maintenance,
+        tables: &[sqlparser::ast::ObjectName],
+        sess: &Session,
+    ) -> Result<()> {
+        use elyra_core::users::priv_bits::*;
+        let (tier, need) = match what.writes() {
+            true => (Privilege::Write, SELECT | INSERT),
+            false => (Privilege::Read, SELECT),
         };
-        Box::pin(self.run_proc(
-            std::slice::from_ref(&action),
-            env,
-            ctx,
-            privilege,
-            user,
-            sess,
-        ))
-        .await?;
-        Ok(Some(match kind {
-            proc::HandlerKind::Exit => proc::Flow::Exit,
-            proc::HandlerKind::Continue => proc::Flow::Normal,
-        }))
+        if what.writes() && sess.read_only_now() {
+            return Err(Error::ReadOnlyTransaction);
+        }
+        let stored = !user.is_empty() && users::is_stored_account(sess, user).await?;
+        if self.node_read_only() && what.writes() || !stored {
+            return require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::Statement(tier),
+            );
+        }
+        if privilege >= Privilege::Admin {
+            return Ok(());
+        }
+        for name in tables {
+            // A table of another database is reported as a row.
+            let Ok(table) = exec::object_ident(sess, name) else {
+                continue;
+            };
+            if sess.temp_table(&table).is_some() {
+                continue;
+            }
+            let have = users::effective_table_privset(sess, user, &table).await?;
+            // CHECK TABLE takes any right on the table, though MySQL's error
+            // names SELECT.
+            let any = what == exec::maintain::Maintenance::Check && have & !GRANT_OPTION != 0;
+            if have & need != need && !any {
+                let missing = elyra_core::users::privset_to_names(need & !have);
+                return Err(users::table_denied(sess, user, &missing, &table));
+            }
+        }
+        Ok(())
     }
 
     /// Authorize every table `stmt` reads rows from, for `user`.
@@ -632,14 +1034,27 @@ impl Engine {
     ) -> Result<()> {
         use sqlparser::ast::{SelectItem, SetExpr};
 
+        // The `mysql` grant tables take global SELECT: ElyraSQL has no grants
+        // on the `mysql` schema, which MySQL would also accept.
+        if let Some(table) = grant_tables_read(stmt).first() {
+            let global_select = self.reads_every_table(user, sess).await?
+                || users::effective_global_privset(sess, user).await?
+                    & elyra_core::users::priv_bits::SELECT
+                    != 0;
+            if !global_select {
+                return Err(users::table_denied(sess, user, "SELECT", table));
+            }
+        }
         let tables = read_relations(stmt);
         if tables.is_empty() {
             return Ok(());
         }
         let restricted_possible = catalog::colgrants_exist(sess).await;
-        let global_select = users::effective_global_privset(sess, user).await?
-            & elyra_core::users::priv_bits::SELECT
-            != 0;
+        // An account stored nowhere reads every table; it has no grants.
+        let global_select = self.reads_every_table(user, sess).await?
+            || users::effective_global_privset(sess, user).await?
+                & elyra_core::users::priv_bits::SELECT
+                != 0;
         for t in &tables {
             let table_select = users::table_grant_privset(sess, user, t).await?
                 & elyra_core::users::priv_bits::SELECT
@@ -662,9 +1077,7 @@ impl Engine {
                 if !is_relation {
                     continue;
                 }
-                return Err(Error::Query(format!(
-                    "access denied: SELECT command denied to user '{user}' for table '{t}'"
-                )));
+                return Err(users::table_denied(sess, user, "SELECT", t));
             };
             // Column-restricted: only a plain single-table SELECT can be verified.
             let simple = match stmt {
@@ -713,6 +1126,11 @@ impl Engine {
             if let Some(having) = &select.having {
                 ok &= collect_col_refs(having, &mut refs);
             }
+            for sqlparser::ast::NamedWindowDefinition(_, window) in &select.named_window {
+                if let sqlparser::ast::NamedWindowExpr::WindowSpec(spec) = window {
+                    ok &= collect_window_refs(spec, &mut refs);
+                }
+            }
             if let Some(ob) = &q.order_by {
                 for o in &ob.exprs {
                     ok &= collect_col_refs(&o.expr, &mut refs);
@@ -736,19 +1154,28 @@ impl Engine {
                     .iter()
                     .any(|column| predicate::identifier_eq(column, r))
                 {
-                    return Err(Error::Query(format!(
-                        "access denied: no SELECT privilege on column '{t}.{r}'"
-                    )));
+                    // `SELECT *` is refused for the table, a column named for
+                    // the column, as in MySQL (1142, 1143).
+                    if all {
+                        return Err(users::table_denied(sess, user, "SELECT", t));
+                    }
+                    return Err(Error::ColumnAccessDenied(Box::new([
+                        "SELECT".into(),
+                        elyra_core::users::id_name(user).into(),
+                        users::client_host(sess, user),
+                        r.clone(),
+                        t.clone(),
+                    ])));
                 }
             }
         }
         // What a view reads, it reads with its definer's privileges -- or,
         // `SQL SECURITY INVOKER`, with the querying user's -- as in MySQL. Both
-        // are checked here, a view inside a view included. A definer that is no
-        // stored account (`root@%`, an account configured at startup) is an
-        // administrator and reads everything; every view created before
-        // definers were recorded is one. A refusal names the view, not the
-        // table behind it.
+        // are checked here, a view inside a view included. A definer that is
+        // an account configured at startup reads everything; every view
+        // created before definers were recorded is one (`root@%`). A definer
+        // that matches no account is refused (1449). A refusal names the
+        // view, not the table behind it.
         for t in &tables {
             if catalog::load_view(sess, t).await?.is_some() {
                 Box::pin(self.authorize_view_body(user, t, sess, depth)).await?;
@@ -776,9 +1203,34 @@ impl Engine {
             Some(lockmgr::LockMode::Shared) => Err(Error::TableLockedForRead(table.to_string())),
             None if sess.holds_table_locks() => Err(Error::TableNotLocked(table.to_string())),
             None => Ok(Some(
-                lockmgr::transient(&self.locks, table, lockmgr::LockMode::Exclusive).await?,
+                lockmgr::transient(
+                    &self.locks,
+                    table,
+                    lockmgr::LockMode::Exclusive,
+                    &sess.cancel_token(),
+                )
+                .await?,
             )),
         }
+    }
+
+    /// A view whose definer matches no account, as MySQL 8.4.3 answers it
+    /// (measured): 1449 naming the definer to an administrator, and to
+    /// anyone else 1045 naming their own account, which does not tell them
+    /// the definer.
+    async fn missing_definer(&self, sess: &Session, definer: &str) -> Result<Error> {
+        let (name, host) = definer.rsplit_once('@').unwrap_or((definer, "%"));
+        let caller = sess.identity().user;
+        let caller_name = elyra_core::users::id_name(&caller).to_string();
+        if self.is_startup_account(&caller)
+            || users::effective_global(sess, &caller).await? >= Privilege::Admin
+        {
+            return Ok(Error::NoSuchDefiner(name.to_string(), host.to_lowercase()));
+        }
+        Ok(Error::AccessDeniedGlobalGrant(
+            caller_name,
+            users::stored_host(sess, &caller).await?,
+        ))
     }
 
     async fn authorize_view_body(
@@ -797,38 +1249,97 @@ impl Engine {
         let Some(sql) = catalog::load_view(sess, view).await? else {
             return Ok(());
         };
-        // A view from before definers were recorded reads as it always has.
+        let body = Statement::Query(Box::new(exec::parse_query(&sql)?));
+        let refused = || Error::ViewRights(format!("{}.{view}", sess.database()));
+        // A view from before definers were recorded reads as it always has,
+        // and whoever reads it calls its functions.
         let Some(security) = exec::recorded_view_security(sess, view).await? else {
+            if self.authorize_calls(user, &body, sess).await.is_err() {
+                return Err(refused());
+            }
+            for inner in read_relations(&body) {
+                if catalog::load_view(sess, &inner).await?.is_some()
+                    && exec::recorded_view_security(sess, &inner).await?.is_none()
+                {
+                    Box::pin(self.authorize_view_body(user, &inner, sess, depth + 1)).await?;
+                }
+            }
             return Ok(());
         };
         let reader = if security.invoker {
             user.to_string()
         } else {
-            let definer = security
-                .definer
-                .split('@')
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            if !users::is_stored_account(sess, &definer).await? {
-                return Ok(());
+            let accounts = self.startup_accounts();
+            match users::definer_account(sess, &security.definer, &accounts).await? {
+                users::Definer::Account(id) => id,
+                users::Definer::Startup => return Ok(()),
+                users::Definer::Missing => {
+                    return Err(Box::pin(self.missing_definer(sess, &security.definer)).await?)
+                }
             }
-            definer
         };
-        let body = Statement::Query(Box::new(exec::parse_query(&sql)?));
-        match Box::pin(self.authorize_reads_at(&reader, &body, sess, depth + 1)).await {
+        let allowed = match Box::pin(self.authorize_reads_at(&reader, &body, sess, depth + 1)).await
+        {
+            Ok(()) => self.authorize_calls(&reader, &body, sess).await,
+            refused => refused,
+        };
+        match allowed {
             Ok(()) => Ok(()),
             Err(e @ Error::ViewRights(_)) => Err(e),
-            Err(_) => Err(Error::ViewRights(format!("{}.{view}", sess.database()))),
+            Err(_) => Err(refused()),
+        }
+    }
+
+    /// Whether `user` may execute every stored function `stmt` itself calls
+    /// (a view's are checked with the view): 1370 for one it may not. The
+    /// functions the called ones call are their own to check.
+    async fn authorize_calls(&self, user: &str, stmt: &Statement, sess: &Session) -> Result<()> {
+        for name in storedfn::recorded_calls(stmt) {
+            if !self
+                .may_execute(user, sess, RoutineKind::Function, &name)
+                .await?
+            {
+                return Err(routinegrant::denied(sess, user, "execute", &name).await);
+            }
+        }
+        Ok(())
+    }
+
+    /// `error`, unless it tells an account that a function is not there which
+    /// it could not call if it were: MySQL answers 1370 for both.
+    async fn hide_function(&self, error: Error, user: &str, sess: &Session) -> Error {
+        let Error::RoutineMissing("FUNCTION", name) = &error else {
+            return error;
+        };
+        // One without its database is SHOW CREATE FUNCTION's.
+        let Some((_, name)) = name.split_once('.') else {
+            return error;
+        };
+        match self
+            .may_execute(user, sess, RoutineKind::Function, name)
+            .await
+        {
+            Ok(true) => error,
+            Ok(false) => routinegrant::denied(sess, user, "execute", name).await,
+            Err(other) => other,
         }
     }
 
     /// Handle CREATE / REFRESH / DROP MATERIALIZED VIEW by driving ordinary
     /// CTAS / DROP / catalog writes.
+    ///
+    /// `granted` is what the caller holds for this statement (at least WRITE).
+    /// CREATE and REFRESH need no more: the DROP TABLE and CREATE TABLE ... AS
+    /// they run inside are the server's upkeep of the view and run with its
+    /// own authority, as the refresh of a stale view on read does. What the
+    /// view's query reads is checked against the caller first, so a view
+    /// never shows anyone what they could not read themselves. DROP is the
+    /// DROP TABLE it amounts to, checked as the caller's.
     async fn materialized_view(
         &self,
         sql: &str,
         privilege: Privilege,
+        granted: Privilege,
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
@@ -851,11 +1362,30 @@ impl Engine {
             }
             let name = mysql_table_name_fragment(raw_name)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            let ctas = format!("CREATE TABLE `{name}` AS {query}");
-            Box::pin(self.execute_as(&ctas, privilege, user, sess)).await?;
+            // Checked before it is stored: every refresh runs it again, with
+            // the server's authority.
+            let view = self.matview_definition(&name, &query, sess)?;
+            let query = view.query;
+            if granted < Privilege::Admin {
+                self.authorize_matview_create(&name, user, sess).await?;
+                if !user.is_empty() {
+                    self.authorize_reads(user, &view.select, sess).await?;
+                    self.authorize_calls(user, &view.select, sess).await?;
+                }
+            }
+            {
+                let _upkeep = runas::upkeep(sess);
+                Box::pin(self.execute_as(&view.ctas, Privilege::Admin, "", sess)).await?;
+            }
             let dep = exec::matview_deps_put(sess, &name, &query).await?;
+            // Every refresh runs the query under the mode it was created in.
+            let sql_mode = session::canonical_sql_mode(&sess.sql_mode());
             sess.commit_write(
-                vec![(catalog::matview_key(&name), query.into_bytes()), dep],
+                vec![
+                    (catalog::matview_key(&name), query.into_bytes()),
+                    (catalog::matview_mode_key(&name), sql_mode.into_bytes()),
+                    dep,
+                ],
                 vec![],
             )
             .await?;
@@ -866,7 +1396,22 @@ impl Engine {
             let raw_name = rest.trim().trim_end_matches(';');
             let name = mysql_table_name_fragment(raw_name)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            self.refresh_matview_atomic(&name, privilege, user, sess)
+            if granted < Privilege::Admin {
+                let Some(query) = sess.get(catalog::matview_key(&name)).await? else {
+                    return Err(Error::Catalog(
+                        CatalogError::Missing,
+                        format!("no such materialized view: {name}"),
+                    ));
+                };
+                let view =
+                    self.matview_definition(&name, &String::from_utf8_lossy(&query), sess)?;
+                if !user.is_empty() {
+                    self.authorize_reads(user, &view.select, sess).await?;
+                    self.authorize_calls(user, &view.select, sess).await?;
+                }
+            }
+            let _upkeep = runas::upkeep(sess);
+            self.refresh_matview_atomic(&name, Privilege::Admin, "", sess)
                 .await?;
             return Ok(vec![QueryResult::empty_ok()]);
         }
@@ -885,13 +1430,77 @@ impl Engine {
                 format!("no such materialized view: {name}"),
             ));
         }
-        Box::pin(self.execute_as(&format!("DROP TABLE `{name}`"), privilege, user, sess)).await?;
+        let drop = format!("DROP TABLE {}", quote_ident(&name));
+        Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
         sess.commit_write(
             vec![],
-            vec![catalog::matview_key(&name), catalog::matdep_key(&name)],
+            vec![
+                catalog::matview_key(&name),
+                catalog::matview_mode_key(&name),
+                catalog::matdep_key(&name),
+            ],
         )
         .await?;
         Ok(vec![QueryResult::empty_ok()])
+    }
+
+    /// What a materialized view `name` runs, from its stored `query`: the
+    /// `CREATE TABLE ... AS` and the query alone, parsed, for the caller's
+    /// read check (`authorize_reads`).
+    ///
+    /// That text runs with the server's authority, on create and on every
+    /// refresh, so it is refused unless it is exactly one query, and the
+    /// `CREATE TABLE` exactly one statement naming the view. The check is on
+    /// the text as it will run: version comments, which run as code, are
+    /// expanded first, and the name is quoted (a backtick doubled). Built
+    /// from a name with a backtick, or a query that was more than one
+    /// statement, it ran each of them -- a `DROP TABLE` of anyone's table
+    /// included -- as ADMIN. A view stored by an earlier version is checked
+    /// the same way when it is refreshed.
+    fn matview_definition(&self, name: &str, query: &str, sess: &Session) -> Result<MatviewSql> {
+        let expanded = sqllex::expand_version_comments(query, sqllex::mysql_version_id());
+        let query = expanded.as_deref().unwrap_or(query).trim();
+        let not_one_query = || {
+            Error::Parse(format!(
+                "the query of materialized view {name} must be one SELECT statement"
+            ))
+        };
+        let parsed = self.parse_frontend(query, sess)?;
+        let select = match <[Statement; 1]>::try_from(parsed.statements) {
+            Ok([select @ Statement::Query(_)]) => select,
+            _ => return Err(not_one_query()),
+        };
+        let ctas = format!("CREATE TABLE {} AS {query}", quote_ident(name));
+        let names_the_view = match self.parse_frontend(&ctas, sess)?.statements.as_slice() {
+            [Statement::CreateTable(ct)] => {
+                ct.query.is_some() && matches!(ct.name.0.as_slice(), [ident] if ident.value == name)
+            }
+            _ => false,
+        };
+        if !names_the_view {
+            return Err(not_one_query());
+        }
+        Ok(MatviewSql {
+            ctas,
+            query: query.to_string(),
+            select,
+        })
+    }
+
+    /// Whether `user` -- holding WRITE, short of ADMIN -- may create the
+    /// materialized view `name`: an account created with CREATE USER needs the
+    /// CREATE privilege, on every table or on that one, as for `CREATE TABLE
+    /// ... AS SELECT` in MySQL. An account configured at startup with `write`
+    /// has it.
+    async fn authorize_matview_create(&self, name: &str, user: &str, sess: &Session) -> Result<()> {
+        if user.is_empty() || !users::is_stored_account(sess, user).await? {
+            return Ok(());
+        }
+        let have = users::effective_table_privset(sess, user, name).await?;
+        if have & elyra_core::users::priv_bits::CREATE == 0 {
+            return Err(users::table_denied(sess, user, "CREATE", name));
+        }
+        Ok(())
     }
 
     /// Recompute a materialized view (DROP + CTAS) and refresh its dependency
@@ -915,15 +1524,16 @@ impl Engine {
                 ))
             }
         };
-        Box::pin(self.execute_as(&format!("DROP TABLE `{name}`"), privilege, user, sess)).await?;
-        Box::pin(self.execute_as(
-            &format!("CREATE TABLE `{name}` AS {query}"),
-            privilege,
-            user,
-            sess,
-        ))
-        .await?;
-        let dep = exec::matview_deps_put(sess, name, &query).await?;
+        let view = self.matview_definition(name, &query, sess)?;
+        // Under the mode the view was created in, as a stored routine runs,
+        // whoever reads or refreshes it: one stored by 1.13.34 with a loose
+        // GROUP BY failed every read in a default session, refresh included.
+        let sql_mode = catalog::matview_sql_mode(sess, name).await?;
+        let _sql_mode = sess.switch_sql_mode(&sql_mode);
+        let drop = format!("DROP TABLE {}", quote_ident(name));
+        Box::pin(self.execute_as(&drop, privilege, user, sess)).await?;
+        Box::pin(self.execute_as(&view.ctas, privilege, user, sess)).await?;
+        let dep = exec::matview_deps_put(sess, name, &view.query).await?;
         sess.commit_write(vec![dep], vec![]).await?;
         Ok(())
     }
@@ -1007,24 +1617,66 @@ impl Engine {
         Ok(out)
     }
 
+    /// The value of the expression `expr`, outside a query: with the user
+    /// variables of the session, and with the stored functions it calls.
+    async fn scalar(
+        &self,
+        expr: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Value> {
+        let collated = self.scalar_collated(expr, privilege, user, sess).await?;
+        Ok(collated.0)
+    }
+
+    /// [`Self::scalar`], and the collation of a string that has another than
+    /// the default.
+    async fn scalar_collated(
+        &self,
+        expr: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<(Value, Option<String>)> {
+        let expr = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
+        if !procrun::is_query(&expr) && !contains_ci(&expr, "binary ") {
+            return exec::eval_scalar_collated(sess, &expr);
+        }
+        let query = format!("SELECT {expr}");
+        let (row_count, found_rows) = (sess.row_count(), sess.found_rows());
+        let (schema, row, _) =
+            Box::pin(self.select_into_row(&query, 1, privilege, user, sess)).await?;
+        sess.set_row_count(row_count);
+        sess.set_found_rows(found_rows);
+        let value = row.and_then(|mut row| row.pop()).unwrap_or(Value::Null);
+        Ok((value, collationfn::other_name_of_column(&schema.columns[0])))
+    }
+
     /// Run any trigger bodies queued by the last DML (with definer/admin rights),
     /// depth-guarded against runaway recursion.
-    async fn fire_triggers(&self, sess: &Session) -> Result<()> {
+    ///
+    /// What a trigger's statements raise is not the statement's that fired
+    /// it: as in MySQL, once they succeed the diagnostics area is as it was.
+    pub(crate) async fn fire_triggers(&self, sess: &Session) -> Result<()> {
         let pending = sess.take_triggers();
         if pending.is_empty() {
             return Ok(());
         }
         sess.enter_call()?;
-        let _definer = sess.as_definer();
+        let around = trigger::Around::new(sess);
         let mut result = Ok(());
-        for sql in pending {
-            if let Err(e) = Box::pin(self.execute_as(&sql, Privilege::Admin, "", sess)).await {
-                result = Err(e);
+        for queued in pending {
+            // Under the trigger's own sql_mode; the statement's comes back after.
+            let _sql_mode = sess.switch_sql_mode(queued.sql_mode());
+            let _strict = diag::strict_write(diag::in_strict_write() && sess.strict_sql_mode());
+            result = trigger::WithStack(Box::pin(queued.run(self, sess))).await;
+            if result.is_err() {
                 break;
             }
         }
         sess.leave_call();
-        result
+        around.end(result)
     }
 
     pub async fn execute(
@@ -1033,6 +1685,8 @@ impl Engine {
         privilege: Privilege,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
+        // A text as a client wrote it: see `execute_text`.
+        self.check_client_text(sql)?;
         self.execute_as(sql, privilege, "", sess).await
     }
 
@@ -1048,6 +1702,7 @@ impl Engine {
         guard_sql_complexity(sql).ok()?;
         let sql = crate::sqllex::keep_like_escapes(sql).unwrap_or_else(|| sql.to_string());
         let mut stmts = opprec::parse_sql(&MySqlDialect {}, &sql).ok()?;
+        rowcmp::lower(&mut stmts).ok()?;
         if stmts.len() != 1 {
             return None;
         }
@@ -1056,9 +1711,28 @@ impl Engine {
         let Statement::Query(q) = &stmts[0] else {
             return None;
         };
+        if matches!(q.body.as_ref(), SetExpr::SetOperation { .. }) {
+            return exec::describe_set_query(sess, q).await.ok();
+        }
         let SetExpr::Select(sel) = q.body.as_ref() else {
             return None;
         };
+        // What a CTE, a derived table or a JSON_TABLE has is known to the
+        // executor's own typing only.
+        let computed = |factor: &TableFactor| {
+            matches!(
+                factor,
+                TableFactor::Derived { .. } | TableFactor::JsonTable { .. }
+            )
+        };
+        let from_computed = sel.from.iter().any(|table| {
+            computed(&table.relation) || table.joins.iter().any(|join| computed(&join.relation))
+        });
+        if q.with.is_some() || from_computed {
+            if let Ok(schema) = Box::pin(exec::describe_set_query(sess, q)).await {
+                return Some(schema);
+            }
+        }
         // USING/NATURAL changes both wildcard width and column order by
         // coalescing its key columns. The generic descriptor below only sees
         // independent physical relations, so returning those columns would
@@ -1130,7 +1804,7 @@ impl Engine {
                 Expr::Value(V::SingleQuotedString(_)) | Expr::Value(V::DoubleQuotedString(_)) => {
                     ColumnType::Text
                 }
-                Expr::Value(V::Boolean(_)) => ColumnType::Bool,
+                Expr::Value(V::Boolean(_)) => ColumnType::Int,
                 Expr::Nested(inner) | Expr::Collate { expr: inner, .. } => expr_type(inner, col),
                 Expr::Function(f) => {
                     match f
@@ -1140,7 +1814,7 @@ impl Engine {
                         .map(|i| i.value.to_ascii_lowercase())
                         .as_deref()
                     {
-                        Some("count") => ColumnType::Int,
+                        Some("count" | "found_rows" | "row_count") => ColumnType::Int,
                         Some(
                             "sum" | "min" | "max" | "abs" | "round" | "floor" | "ceil" | "ceiling",
                         ) => ColumnType::Int,
@@ -1218,6 +1892,97 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
+        // Boxed: the statement's future is large, and nested statements
+        // (triggers, procedures) recurse through here.
+        self.statement(
+            sql,
+            sess,
+            Box::pin(self.execute_as_body(sql, privilege, user, sess)),
+        )
+        .await
+    }
+
+    /// Run `body`, the statement `sql`, as MySQL runs a statement against its
+    /// diagnostics area (see `crate::diag`): a statement from the client
+    /// clears it as it starts (unless it reads it: `SHOW WARNINGS`), raises
+    /// its conditions into it as it runs -- its result set's rows too, read
+    /// after it returns -- and ends it with its error if it fails. A
+    /// statement run from inside another (a trigger's, a procedure's) leaves
+    /// that to the outer one.
+    async fn statement<F>(&self, sql: &str, sess: &Session, body: F) -> Result<Vec<QueryResult>>
+    where
+        F: std::future::Future<Output = Result<Vec<QueryResult>>>,
+    {
+        if let Some(statement) = diag::parse_diagnostic_statement(sql) {
+            if !diag::in_scope() {
+                sess.diagnostics().begin(true);
+            }
+            return Ok(vec![show_diagnostics(sess.diagnostics(), statement)]);
+        }
+        if !storedfn::is_current(sess) {
+            Box::pin(storedfn::refresh(self, sess, sess.diagnostics())).await;
+        }
+        if diag::in_scope() {
+            return body.await;
+        }
+        // Only what this statement leaves behind when it fails.
+        sess.take_partial_results();
+        let diagnostics = sess.diagnostics().clone();
+        // `GET DIAGNOSTICS` reads the area, and a `RESIGNAL` outside a handler
+        // adds its error to it. Any other error of theirs replaces what the
+        // area had, but for the one of having no handler to read from.
+        if signal::keeps_area(sql) {
+            diagnostics.begin(true);
+            let result = diag::scope(diagnostics.clone(), body).await;
+            if let Err(error) = &result {
+                match error.mysql_code() {
+                    diag::GET_STACKED_WITHOUT_HANDLER => {}
+                    signal::RESIGNAL_WITHOUT_HANDLER => diagnostics.push_error(error),
+                    _ => {
+                        diagnostics.clear();
+                        diagnostics.push_error(error);
+                    }
+                }
+            }
+            return result;
+        }
+        // A SHOW the recogniser does not read but the parser reads as SHOW
+        // WARNINGS or SHOW ERRORS reads the area too: it is not cleared.
+        diagnostics.begin(diag::starts_with_show(sql) && parses_as_show_warnings(sql));
+        let mut result = diag::scope(diagnostics.clone(), body).await;
+        match &mut result {
+            Err(error) => diagnostics.push_error(error),
+            Ok(results) => {
+                let called = sqllex::keyword_at(sql.trim_start(), 0, "call");
+                for result in results.iter_mut() {
+                    match result {
+                        QueryResult::Rows(rows) => {
+                            rows.set_diagnostics(diagnostics.clone());
+                            // A SHOW's rows. (A CALL's statements were counted
+                            // as they ran.)
+                            if !rows.is_counted() && !called {
+                                sess.count_found_rows(rows, 0);
+                            }
+                        }
+                        QueryResult::Insert { info, .. }
+                        | QueryResult::AffectedInfo { info, .. } => {
+                            count_warnings(info, diagnostics.warning_count())
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        result
+    }
+
+    async fn execute_as_body(
+        &self,
+        sql: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Vec<QueryResult>> {
         // Apply the query timeout for the duration of this statement. Held as a
         // guard so every exit path clears it, and nesting-aware so a trigger or
         // procedure body inherits the outer deadline instead of resetting it.
@@ -1229,10 +1994,19 @@ impl Engine {
         // Reject pathologically deep expressions before any parsing/evaluation so
         // a hostile query can't overflow the worker stack and abort the process.
         guard_sql_complexity(sql)?;
+        // A session whose account was dropped holds nothing more (its roles
+        // included, so this comes first).
+        let privilege = self.login_privilege(privilege, user, sess).await?;
+        Box::pin(self.resolve_current_role(user, sess)).await?;
         // MySQL's version comments, `/*!50001 CREATE ... */`, are code up to
         // this server's version: mysqldump writes every view this way.
         if let Some(expanded) = sqllex::expand_version_comments(sql, sqllex::mysql_version_id()) {
             return Box::pin(self.execute_as(&expanded, privilege, user, sess)).await;
+        }
+        // `1--1` is `1 - -1` to MySQL, whose `--` starts a comment only before
+        // a space or a control character; sqlparser starts one at any `--`.
+        if let Some(spaced) = sqllex::separate_double_minus(sql) {
+            return Box::pin(self.execute_as(&spaced, privilege, user, sess)).await;
         }
         // `CREATE [ALGORITHM=...] [DEFINER=...] [SQL SECURITY ...] VIEW` and
         // `CREATE DEFINER=... PROCEDURE|TRIGGER|...`, as mysqldump writes them:
@@ -1247,11 +2021,34 @@ impl Engine {
         // Cheap keyword dispatch on a short prefix — statements can be huge
         // (bulk INSERT), so never lowercase the whole thing here.
         let trimmed = sql.trim_start();
+        // An account statement with comments, a tab or a newline between its
+        // words, or a trailing `;` runs as its plain form: the checks below
+        // that read the statement's first bytes (implicit commit, read-only
+        // transaction) know it only in that form. `/* c */ CREATE USER ...`
+        // was a syntax error, and `SHOW GRANTS;` on a read-only node refused.
+        if users::is_user_stmt(trimmed) {
+            let statement = trimmed.trim_end().trim_end_matches(';');
+            let plain = sqllex::plain_code(statement);
+            let plain = plain.as_deref().unwrap_or(statement);
+            // Never longer, and the same once plain: this recurses at most a
+            // few times.
+            if plain != trimmed {
+                return Box::pin(self.execute_as(plain, privilege, user, sess)).await;
+            }
+        }
+        // So does one of a stored procedure or function.
+        if let Some(plain) = routineddl::plain_head(trimmed) {
+            return Box::pin(self.execute_as(&plain, privilege, user, sess)).await;
+        }
         let head: String = trimmed
             .chars()
             .take(24)
             .collect::<String>()
             .to_ascii_lowercase();
+
+        if let Some(killed) = self.run_kill(trimmed, privilege, user, sess).await {
+            return killed.map(|()| vec![QueryResult::empty_ok()]);
+        }
 
         // PREPARE / EXECUTE / DEALLOCATE PREPARE: before the implicit commit
         // (MySQL's do not commit) and the read-only check (DROP PREPARE is no
@@ -1264,6 +2061,12 @@ impl Engine {
         // transaction first, as in MySQL -- even when the statement then fails.
         // They used to run inside it, so a ROLLBACK undid the transaction's
         // earlier writes too, and a second BEGIN discarded them.
+        // A trigger's statements may not: the statement that fired it is one
+        // unit with them. (What its own body says was refused when it was
+        // created; a procedure it calls may say it too.)
+        if sess.in_trigger() && sess.implicit_commit_allowed() {
+            routine_check::restricted_in_trigger(trimmed)?;
+        }
         if sess.in_txn() && sess.implicit_commit_allowed() && text_commits_implicitly(&head) {
             sess.commit().await?;
         }
@@ -1274,12 +2077,44 @@ impl Engine {
             return Err(Error::ReadOnlyTransaction);
         }
 
+        // SET ROLE (this session's active roles) and SET DEFAULT ROLE (an
+        // account's): parsed here, as the other account statements are.
+        if head.starts_with("set") {
+            if let Some(kind) = roles::role_statement(trimmed) {
+                match kind {
+                    // Boxed, as every branch here: inlined, each grew the
+                    // future of every statement this function runs.
+                    roles::RoleStatement::SetRole => {
+                        Box::pin(roles::set_role(trimmed, sess, user)).await?
+                    }
+                    roles::RoleStatement::SetDefaultRole => {
+                        // It writes accounts, as GRANT does: a read-only
+                        // session refuses it however it is spelled.
+                        if sess.read_only_now() {
+                            return Err(Error::ReadOnlyTransaction);
+                        }
+                        let granted =
+                            Box::pin(self.statement_privilege(privilege, user, sess)).await?;
+                        let writable =
+                            !self.node_read_only() && sess.privilege_cap() > Privilege::Read;
+                        Box::pin(roles::set_default_role(
+                            trimmed, sess, user, granted, writable,
+                        ))
+                        .await?
+                    }
+                }
+                return Ok(vec![QueryResult::empty_ok()]);
+            }
+        }
+
         // START TRANSACTION with MySQL's modes, which sqlparser does not all
         // accept (`WITH CONSISTENT SNAPSHOT` -- every transaction here reads a
         // snapshot, so it is a no-op).
         if head.starts_with("start transaction") {
             if let Some(access) = start_transaction_modes(trimmed) {
-                sess.begin_with_access(access?)?;
+                let access = access?;
+                release_table_locks_for_transaction(sess);
+                sess.begin_with_access(access)?;
                 return Ok(vec![QueryResult::empty_ok()]);
             }
         }
@@ -1292,20 +2127,12 @@ impl Engine {
         // statement (`SET @x = 1, @y = @x` gives `@y` the old `@x`), and then
         // the assignments are made left to right.
         if head.starts_with("set") {
-            if let Some(assignments) = set_assignment_list(trimmed) {
-                let uvars = sess.user_vars_snapshot();
-                let resolved: Vec<String> = assignments
-                    .iter()
-                    .map(|(target, value)| {
-                        let value = exec::substitute_uvars(value, &uvars);
-                        let value =
-                            exec::substitute_system_vars(&value, |name| sess.system_var(name));
-                        format!("SET {target} = {value}")
-                    })
-                    .collect();
-                for one in resolved {
-                    Box::pin(self.execute_as(&one, privilege, user, sess)).await?;
-                }
+            let list = setvar::assignments(trimmed).filter(|list| {
+                let mut scopes = list.iter().filter_map(|a| a.variable.as_ref());
+                list.len() > 1 || scopes.any(|(scope, _)| *scope != setvar::Scope::Session)
+            });
+            if let Some(list) = list {
+                Box::pin(self.set_variables(list, privilege, user, sess)).await?;
                 return Ok(vec![QueryResult::empty_ok()]);
             }
         }
@@ -1316,6 +2143,9 @@ impl Engine {
         if head.starts_with("alter table") {
             if let Some(table) = alter_table_keys(trimmed) {
                 let name = mysql_table_name_fragment(&table)?;
+                let needs = [(name.clone(), priv_bits::ALTER)];
+                self.authorize_definition(privilege, user, sess, &needs)
+                    .await?;
                 let table = exec::stored_table_ident(sess, &name)?;
                 if !catalog::exists(sess, &table).await? {
                     return Err(Error::Catalog(
@@ -1333,9 +2163,27 @@ impl Engine {
             if let Some(characteristics) = set_transaction_characteristics(trimmed) {
                 let TransactionCharacteristics {
                     session,
+                    global,
                     isolation,
                     read_only,
                 } = characteristics?;
+                if global {
+                    self.require_variables_admin(privilege, user, sess).await?;
+                    let level = isolation.map(|level| Value::Text(level.replace(' ', "-")));
+                    let read_only = read_only.map(|on| Value::Int(i64::from(on)));
+                    let set = [
+                        ("transaction_isolation", level),
+                        ("transaction_read_only", read_only),
+                    ];
+                    for (name, value) in set {
+                        if let Some(value) = value {
+                            let scope = setvar::Scope::Global;
+                            let setting = setvar::check_value(scope, name, value, Value::Null)?;
+                            self.globals.set(&setting);
+                        }
+                    }
+                    return Ok(vec![QueryResult::empty_ok()]);
+                }
                 // Unscoped, it is aimed at the next transaction: MySQL refuses it
                 // while one is open.
                 if !session && sess.in_txn() {
@@ -1358,11 +2206,12 @@ impl Engine {
                 .filter(|rest| !rest.starts_with('@'))
             {
                 if let Some(eq) = rest.find('=') {
-                    let name = rest[..eq].trim().to_string();
+                    // `SET @a := 1` is the same assignment.
+                    let name = rest[..eq].trim().trim_end_matches(':').trim().to_string();
                     let expr = rest[eq + 1..].trim().trim_end_matches(';');
-                    let subst = exec::substitute_uvars(expr, &sess.user_vars_snapshot());
-                    let v = exec::eval_scalar_as(sess, &subst)?;
-                    sess.set_user_var(&name, v);
+                    let (v, collation) =
+                        Box::pin(self.scalar_collated(expr, privilege, user, sess)).await?;
+                    sess.set_user_var_as(&name, v, collation);
                     return Ok(vec![QueryResult::empty_ok()]);
                 }
             }
@@ -1372,7 +2221,7 @@ impl Engine {
         if head.starts_with("show index") || head.starts_with("show key") {
             let name = mysql_show_index_table(trimmed)?;
             let name = exec::stored_table_ident(sess, &name)?;
-            return Ok(vec![exec::show_index(sess, &name).await?]);
+            return Ok(vec![Box::pin(exec::show_index(sess, &name)).await?]);
         }
 
         // sqlparser flattens SHOW TABLE STATUS into an identifier list and
@@ -1425,7 +2274,9 @@ impl Engine {
         // rejects; see `tableopts`. The other specifications run as usual.
         if head.starts_with("alter table") {
             if let Some(alter) = tableopts::alter_table(trimmed) {
-                require_privilege(privilege, PrivilegedAction::AlterTable)?;
+                let named = mysql_table_name_fragment(&alter.table)?;
+                self.authorize_definition(privilege, user, sess, &[(named, priv_bits::ALTER)])
+                    .await?;
                 let table =
                     exec::stored_table_ident(sess, &mysql_table_name_fragment(&alter.table)?)?;
                 // As for any ALTER, the table must exist (1146).
@@ -1447,15 +2298,8 @@ impl Engine {
                 if let Some(collation) = alter.options.convert {
                     exec::convert_table_collation(sess, &table, collation).await?;
                 }
-                self.apply_table_options(
-                    &alter.table,
-                    &table,
-                    &alter.options,
-                    privilege,
-                    user,
-                    sess,
-                )
-                .await?;
+                self.apply_table_options(&alter.table, &table, &alter.options, sess)
+                    .await?;
                 sess.set_row_count(0);
                 if let Some(QueryResult::Affected(n)) = out.last() {
                     let n = *n;
@@ -1480,11 +2324,20 @@ impl Engine {
                 if let Some((name, if_not_exists, options)) =
                     tableopts::create_table(trimmed, column_list)
                 {
-                    let table = exec::stored_table_ident(sess, &mysql_table_name_fragment(&name)?)?;
-                    let existed = if_not_exists && catalog::exists(sess, &table).await?;
+                    let object = mysql_table_name_fragment(&name)?;
+                    // A temporary table exists for this purpose only as this
+                    // session's; its stored name is known once it is created.
+                    let existed = if_not_exists
+                        && if head.starts_with("create temporary") {
+                            sess.temp_table(&exec::object_ident(sess, &object)?)
+                                .is_some()
+                        } else {
+                            catalog::exists(sess, &exec::object_ident(sess, &object)?).await?
+                        };
                     let out = Box::pin(self.execute_as(&stripped, privilege, user, sess)).await?;
+                    let table = exec::stored_table_ident(sess, &object)?;
                     if !existed {
-                        self.apply_table_options(&name, &table, &options, privilege, user, sess)
+                        self.apply_table_options(&name, &table, &options, sess)
                             .await?;
                         // DDL leaves ROW_COUNT() at 0; the counter's MAX()
                         // query moved it.
@@ -1499,15 +2352,34 @@ impl Engine {
         // ALTER TABLE ... RENAME INDEX as a malformed column rename. Handle
         // those narrow MySQL forms before the generic frontend.
         if let Some(rename) = parse_mysql_rename(trimmed) {
-            require_privilege(privilege, PrivilegedAction::Rename)?;
             let result = match rename {
-                MysqlRename::Table { old, new } => {
-                    let old = exec::stored_table_ident(sess, &old)?;
-                    let new = exec::stored_table_ident(sess, &new)?;
-                    exec::rename_table(sess, &old, &new).await?
+                MysqlRename::Tables(named) => {
+                    // RENAME TABLE names tables in the database, never a
+                    // session's temporary ones (1146 for those), as in MySQL.
+                    let mut pairs: Vec<(String, String)> = Vec::new();
+                    for (old, new) in &named {
+                        pairs.push((
+                            exec::object_ident(sess, old)?,
+                            exec::object_ident(sess, new)?,
+                        ));
+                    }
+                    for (old, new) in &pairs {
+                        self.authorize_rename(privilege, user, old, new, sess)
+                            .await?;
+                    }
+                    for (at, (old, _)) in pairs.iter().enumerate() {
+                        if !pairs[..at].iter().any(|(_, new)| new == old) {
+                            own_write_lock(sess, old)?;
+                        }
+                    }
+                    Box::pin(exec::rename_tables(sess, &pairs)).await?
                 }
                 MysqlRename::Index { table, old, new } => {
+                    let needs = [(table.clone(), priv_bits::ALTER)];
+                    self.authorize_definition(privilege, user, sess, &needs)
+                        .await?;
                     let table = exec::stored_table_ident(sess, &table)?;
+                    own_write_lock(sess, &table)?;
                     with_records_info(exec::rename_index(sess, &table, &old, &new).await?)
                 }
             };
@@ -1515,12 +2387,42 @@ impl Engine {
             return Ok(vec![result]);
         }
 
+        // CHECK, CHECKSUM, OPTIMIZE, REPAIR and ANALYZE TABLE, over a list.
+        if ["check ", "checksum ", "optimize ", "repair ", "analyze "]
+            .iter()
+            .any(|word| head.starts_with(word))
+        {
+            let read = mysql_ddl_tokens(trimmed).and_then(|t| exec::maintain::parse(&t));
+            if let Some((what, tables)) = read {
+                if sess.in_trigger() {
+                    return Err(Error::Raised(
+                        1415,
+                        "Not allowed to return a result set from a trigger".into(),
+                    ));
+                }
+                self.authorize_maintenance(privilege, user, what, &tables, sess)
+                    .await?;
+                let result =
+                    Box::pin(exec::maintain::run(sess, &self.vindex, what, &tables)).await?;
+                sess.set_row_count(-1);
+                return Ok(vec![result]);
+            }
+        }
+
         // sqlparser 0.53 does not recognize MySQL's DROP INDEX / DROP FOREIGN
         // KEY forms. Parse these narrow DDL statements before the generic
         // frontend so schema tools can remove indexes and keys.
         if let Some(drop) = parse_mysql_drop(trimmed) {
-            require_privilege(privilege, PrivilegedAction::AlterTable)?;
+            // `DROP INDEX i ON t` needs INDEX; `ALTER TABLE t DROP ...`, ALTER.
+            let need = if head.starts_with("drop") {
+                priv_bits::INDEX
+            } else {
+                priv_bits::ALTER
+            };
+            self.authorize_definition(privilege, user, sess, &[(drop.table.clone(), need)])
+                .await?;
             let table = exec::stored_table_ident(sess, &drop.table)?;
+            own_write_lock(sess, &table)?;
             let result = match drop.kind {
                 MysqlDropKind::Index => exec::drop_index(sess, &table, &drop.name).await?,
                 MysqlDropKind::ForeignKey => {
@@ -1534,7 +2436,10 @@ impl Engine {
         // BACKUP [DATABASE] TO '<path>' — hot, consistent copy of the whole
         // database to a new file. Not standard SQL, so handled here.
         if head.starts_with("backup") {
-            require_privilege(privilege, PrivilegedAction::Backup)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::Backup,
+            )?;
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
             let path = toks
                 .iter()
@@ -1552,7 +2457,6 @@ impl Engine {
 
         // CREATE FULLTEXT INDEX (not reliably parsed by the frontend).
         if head.starts_with("create fulltext index") {
-            require_privilege(privilege, PrivilegedAction::CreateFulltextIndex)?;
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
             let name = toks
                 .iter()
@@ -1569,6 +2473,9 @@ impl Engine {
                 .find('(')
                 .ok_or_else(|| Error::Parse("CREATE FULLTEXT INDEX requires (columns)".into()))?;
             let table = mysql_table_name_fragment(rest[..open].trim())?;
+            let needs = [(table.clone(), priv_bits::INDEX)];
+            self.authorize_definition(privilege, user, sess, &needs)
+                .await?;
             let table = exec::stored_table_ident(sess, &table)?;
             let close = rest
                 .rfind(')')
@@ -1588,21 +2495,26 @@ impl Engine {
         // partition scheme as managed primary-key ranges (metadata + cheap
         // DROP/TRUNCATE PARTITION; scan pruning comes free from PK range scans).
         if head.starts_with("create table") {
-            let lower = trimmed.to_ascii_lowercase();
-            if let Some(pb) = lower.find(" partition by ") {
-                let base = trimmed[..pb].trim_end().trim_end_matches(';').to_string();
-                let clause = trimmed[pb + " partition by ".len()..]
-                    .trim()
-                    .trim_end_matches(';');
-                let spec = exec::parse_partition_clause(clause)?;
-                let statements = opprec::parse_sql(&MySqlDialect {}, &base)
+            if let Some((base, clause)) = split_partition_by(trimmed) {
+                let spec = partdef::read(sess, clause)?;
+                let statements = opprec::parse_sql(&MySqlDialect {}, base)
                     .map_err(|error| Error::Parse(error.to_string()))?;
                 let table = match statements.as_slice() {
-                    [Statement::CreateTable(table)] => table.name.clone(),
+                    [Statement::CreateTable(table)] => {
+                        if table.query.is_none() {
+                            partdef::check_columns(sess, &spec, &table.columns)?;
+                        }
+                        table.name.clone()
+                    }
                     _ => return Err(Error::Parse("expected one CREATE TABLE statement".into())),
                 };
                 let table = exec::stored_table_ident(sess, &table)?;
-                Box::pin(self.execute_as(&base, privilege, user, sess)).await?;
+                // One that is there already, with IF NOT EXISTS, stays as it is.
+                let there = sess.get(catalog::catalog_key(&table)).await?.is_some();
+                let created = Box::pin(self.execute_as(base, privilege, user, sess)).await?;
+                if there {
+                    return Ok(created);
+                }
                 let enc = bincode::serialize(&spec).map_err(|e| Error::Storage(e.to_string()))?;
                 sess.commit_write(vec![(catalog::partmeta_key(&table), enc)], vec![])
                     .await?;
@@ -1611,38 +2523,33 @@ impl Engine {
         }
         // ALTER TABLE t DROP|TRUNCATE PARTITION p
         if head.starts_with("alter table") {
-            let lower = trimmed.to_ascii_lowercase();
-            let op = if lower.contains("drop partition") {
-                Some(("drop partition", true))
-            } else if lower.contains("truncate partition") {
-                Some(("truncate partition", false))
-            } else {
-                None
-            };
-            if let Some((kw, drop_meta)) = op {
-                require_privilege(privilege, PrivilegedAction::AlterPartition)?;
-                let (table, pname) = mysql_alter_partition_target(trimmed, kw)?;
-                let table = exec::stored_table_ident(sess, &table)?;
-                let spec = catalog::load_partspec(sess, &table).await?.ok_or_else(|| {
-                    Error::Catalog(
-                        CatalogError::Missing,
-                        format!("table '{table}' is not partitioned"),
-                    )
-                })?;
-                let where_ = exec::partition_where(&spec, &pname).ok_or_else(|| {
-                    Error::Query(format!("cannot drop partition '{pname}' (unknown or HASH)"))
-                })?;
-                let del = format!("DELETE FROM `{table}` WHERE {where_}");
-                let r = Box::pin(self.execute_as(&del, privilege, user, sess)).await?;
-                if drop_meta {
-                    let mut spec2 = spec;
-                    spec2.parts.retain(|p| !p.name.eq_ignore_ascii_case(&pname));
+            if let Some(change) = mysql_alter_partition(trimmed) {
+                let change = change?;
+                let needs = [(change.table.clone(), priv_bits::ALTER | priv_bits::DROP)];
+                self.authorize_definition(privilege, user, sess, &needs)
+                    .await?;
+                let table = exec::stored_table_ident(sess, &change.table)?;
+                let def = catalog::load(sess, &table).await?;
+                let Some(spec) = catalog::load_partspec(sess, &table).await? else {
+                    return Err(Error::Raised(
+                        1505,
+                        "Partition management on a not partitioned table is not possible".into(),
+                    ));
+                };
+                let shown = session::temp_table_client_name(&table);
+                let (rows, left) = partdef::changed(spec, shown, &def.schema, &change)?;
+                let name = table.replace('`', "``");
+                let del = format!("DELETE FROM `{name}` WHERE {rows}");
+                // By the rights on the definition, checked above: it takes no
+                // DELETE or SELECT.
+                Box::pin(self.execute_as(&del, Privilege::Admin, "", sess)).await?;
+                if change.drop {
                     let enc =
-                        bincode::serialize(&spec2).map_err(|e| Error::Storage(e.to_string()))?;
+                        bincode::serialize(&left).map_err(|e| Error::Storage(e.to_string()))?;
                     sess.commit_write(vec![(catalog::partmeta_key(&table), enc)], vec![])
                         .await?;
                 }
-                return Ok(r);
+                return Ok(vec![QueryResult::empty_ok()]);
             }
         }
 
@@ -1653,42 +2560,28 @@ impl Engine {
             || head.starts_with("refresh materialized")
             || head.starts_with("drop materialized")
         {
-            require_privilege(privilege, PrivilegedAction::MaterializedViews)?;
-            return self.materialized_view(trimmed, privilege, user, sess).await;
+            let granted = self.statement_privilege(privilege, user, sess).await?;
+            require_privilege(granted, PrivilegedAction::MaterializedViews)?;
+            return Box::pin(self.materialized_view(trimmed, privilege, granted, user, sess)).await;
+        }
+
+        // `RESET PERSIST`: nothing is persisted (`SET PERSIST` is refused).
+        if head.starts_with("reset persist") {
+            if let Some(reset) = reset_persist(trimmed) {
+                self.require_variables_admin(privilege, user, sess).await?;
+                reset?;
+                return Ok(vec![QueryResult::empty_ok()]);
+            }
         }
 
         // LOAD DATA INFILE '<server-side path>' INTO TABLE t ... — reads a file on
         // the server and bulk-inserts it (requires ADMIN, like MySQL's FILE priv).
         if head.starts_with("load data") {
-            require_privilege(privilege, PrivilegedAction::LoadDataInfile)?;
-            let mut spec = exec::parse_load_data(trimmed)?;
-            let table = mysql_load_data_table(trimmed)?;
-            spec.table = exec::stored_table_ident(sess, &table)?;
-            let content = tokio::fs::read_to_string(&spec.path).await.map_err(|e| {
-                Error::Query(format!("LOAD DATA: cannot read '{}': {e}", spec.path))
-            })?;
-            // Keep LOAD DATA on the plain-INSERT writer fast path while
-            // amortising durable commits over a genuinely bulk-sized unit. Each
-            // batch is built as an INSERT statement directly -- no SQL text to
-            // parse -- and one at a time, so a large file never exists as
-            // statements all at once.
-            let mut total = 0u64;
-            let mut records = 0u64;
-            for rows in exec::load_batches(&spec, &content, 50_000) {
-                records += rows.len() as u64;
-                let stmt = exec::load_insert(&spec, rows)?;
-                for r in self
-                    .run_statements(vec![stmt], privilege, user, sess, None, None, None)
-                    .await?
-                {
-                    total += r.affected_rows().unwrap_or(0);
-                }
-            }
-            sess.set_row_count(total as i64);
-            return Ok(vec![QueryResult::AffectedInfo {
-                affected_rows: total,
-                info: exec::load_data_info(records, total),
-            }]);
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::LoadDataInfile,
+            )?;
+            return Box::pin(self.load_data(trimmed, privilege, user, sess)).await;
         }
 
         // FLUSH: mysqldump --lock-all-tables opens with `FLUSH /*!40101 LOCAL
@@ -1702,10 +2595,16 @@ impl Engine {
             if let Some(flush) = mysql_flush(trimmed) {
                 match flush? {
                     MysqlFlush::Tables => {
-                        require_privilege(privilege, PrivilegedAction::LockTables)?;
+                        require_privilege(
+                            self.statement_privilege(privilege, user, sess).await?,
+                            PrivilegedAction::LockTables,
+                        )?;
                     }
                     MysqlFlush::TablesWithReadLock => {
-                        require_privilege(privilege, PrivilegedAction::LockTables)?;
+                        require_privilege(
+                            self.statement_privilege(privilege, user, sess).await?,
+                            PrivilegedAction::LockTables,
+                        )?;
                         let tables = catalog::list_tables(sess)
                             .await?
                             .into_iter()
@@ -1715,7 +2614,7 @@ impl Engine {
                     }
                     MysqlFlush::Privileges => {
                         require_privilege(
-                            privilege,
+                            self.statement_privilege(privilege, user, sess).await?,
                             PrivilegedAction::Statement(Privilege::Admin),
                         )?;
                     }
@@ -1737,25 +2636,47 @@ impl Engine {
         // Pessimistic table locking (LOCK TABLES / UNLOCK TABLES) — not parsed by
         // the SQL frontend.
         if head.starts_with("lock tables") || head.starts_with("lock table ") {
-            require_privilege(privilege, PrivilegedAction::LockTables)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::LockTables,
+            )?;
             // Resolve every qualifier before taking the first lock. Otherwise a
             // later invalid database leaves the earlier locks held even though
             // the statement itself was rejected.
             let locks = mysql_lock_tables(trimmed)?
                 .into_iter()
-                .map(|(table, mode)| Ok((exec::stored_table_ident(sess, &table)?, mode)))
+                .map(|(table, alias, mode)| {
+                    Ok((exec::stored_table_ident(sess, &table)?, alias, mode))
+                })
                 .collect::<Result<Vec<_>>>()?;
+            // Under FLUSH TABLES WITH READ LOCK a table cannot be locked for
+            // writing: MySQL's 1223. Locking for reading keeps the global
+            // lock until UNLOCK TABLES, as in MySQL; either used to release
+            // it.
+            let global = sess.under_global_read_lock();
+            if global
+                && locks
+                    .iter()
+                    .any(|(_, _, mode)| *mode == lockmgr::LockMode::Exclusive)
+            {
+                return Err(Error::ConflictingReadLock);
+            }
             // A new LOCK TABLES first releases what the session held, as in
             // MySQL; it used to keep the old locks, so READ could not become
             // WRITE and a table no longer named stayed locked.
-            sess.unlock_tables();
+            if !global {
+                sess.unlock_tables();
+            }
             let mut named: Vec<String> = Vec::new();
             let mut all: Vec<(String, lockmgr::LockMode)> = Vec::new();
-            for (table, mode) in locks {
-                if named.iter().any(|n| n.eq_ignore_ascii_case(&table)) {
-                    return Err(Error::NotUniqueTable(table));
+            for (table, alias, mode) in locks {
+                // A table may be locked under several aliases (`t READ, t AS
+                // s WRITE`), as in MySQL; one name twice is 1066.
+                let name = alias.unwrap_or_else(|| table.clone());
+                if named.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    return Err(Error::NotUniqueTable(name));
                 }
-                named.push(table.clone());
+                named.push(name);
                 // Locking a view locks the tables it reads, as in MySQL.
                 let is_view = catalog::load_view(sess, &table).await?.is_some();
                 if !is_view {
@@ -1766,7 +2687,11 @@ impl Engine {
                 }
                 all.push((table, mode));
             }
-            sess.lock_tables(&strongest_locks(all), false).await?;
+            if global {
+                sess.lock_tables_under_global(&strongest_locks(all)).await?;
+            } else {
+                sess.lock_tables(&strongest_locks(all), false).await?;
+            }
             return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("unlock tables") || head.starts_with("unlock table") {
@@ -1775,37 +2700,82 @@ impl Engine {
         }
 
         // Triggers (MySQL CREATE/DROP TRIGGER, not parsed by the frontend).
-        if head.starts_with("create trigger") || head.starts_with("create or replace trigger") {
-            require_privilege(privilege, PrivilegedAction::CreateTrigger)?;
-            let mut t = parse_create_trigger(trimmed)?;
+        if head.starts_with("create trigger") {
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::CreateTrigger,
+            )?;
+            let (mut t, beside) = parse_create_trigger(trimmed)?;
             let trigger = mysql_named_object(trimmed, "trigger")?;
-            t.name = exec::stored_table_ident(sess, &trigger)?;
+            t.name = exec::object_ident(sess, &trigger)?;
             let table = mysql_trigger_table(trimmed)?;
             t.table = exec::stored_table_ident(sess, &table)?;
+            trigger::check(sess, trimmed, &t).await?;
+            // Its body runs under the mode it is created under, as in MySQL.
+            t.sql_mode = Some(session::canonical_sql_mode(&sess.sql_mode()));
+            t.created = Some(predicate::wall_micros());
+            if session::is_temp_table_name(&t.table) {
+                return Err(Error::TriggerTempTable(
+                    session::temp_table_client_name(&t.table).to_string(),
+                ));
+            }
+            // And as its definer.
+            t.definer = Some(Box::pin(runas::definer_of_new(sess, true)).await?);
             let _guard = self.lock_trigger_table(sess, &t.table).await?;
-            sess.commit_write(
-                vec![
-                    (
-                        catalog::trigger_key(&t.table, &t.name),
-                        bincode::serialize(&t).map_err(|e| Error::Storage(e.to_string()))?,
+            // A trigger of that name: MySQL's 1359, or with IF NOT EXISTS
+            // note 4099, the trigger kept. It was replaced, and IF NOT
+            // EXISTS read as the trigger's name.
+            let existing = catalog::find_trigger(sess, &t.name).await?;
+            if let Some(existing) = existing {
+                if !mysql_if_not_exists(trimmed, "trigger") {
+                    return Err(Error::Raised(1359, "Trigger already exists".into()));
+                }
+                let database = sess.database();
+                let name = t.name.clone();
+                diag::note(4099, || {
+                    format!(
+                        "Trigger '{name}' already exists on the table '{database}'.'{}'.",
+                        session::temp_table_client_name(&existing.table)
+                    )
+                });
+                return Ok(vec![QueryResult::empty_ok()]);
+            }
+            // The table's triggers are numbered in the order they run in:
+            // every one whose place changes is written again.
+            let stored = catalog::stored_triggers(sess, &t.table).await?;
+            let triggers = catalog::in_order(stored.into_iter().map(|(_, other)| other).collect());
+            let beside = beside.as_ref().map(|(after, name)| (*after, name.as_str()));
+            let placed = catalog::place(&triggers, &t, beside).ok_or_else(|| {
+                Error::Raised(
+                    3011,
+                    format!(
+                        "Referenced trigger '{}' for the given action time and event type does \
+                         not exist.",
+                        beside.map_or("", |(_, name)| name)
                     ),
-                    // Name->table index for O(1) DROP TRIGGER.
-                    (catalog::trigname_key(&t.name), t.table.clone().into_bytes()),
-                ],
-                vec![],
-            )
-            .await?;
+                )
+            })?;
+            let mut puts = trigger_writes(&placed)?;
+            // Name->table index for O(1) DROP TRIGGER.
+            puts.push((catalog::trigname_key(&t.name), t.table.clone().into_bytes()));
+            sess.commit_write(puts, vec![]).await?;
             return Ok(vec![QueryResult::empty_ok()]);
         }
         if head.starts_with("drop trigger") {
-            require_privilege(privilege, PrivilegedAction::DropTrigger)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::DropTrigger,
+            )?;
             let trigger = mysql_named_object(trimmed, "trigger")?;
-            let name = exec::stored_table_ident(sess, &trigger)?;
+            let name = exec::object_ident(sess, &trigger)?;
             match catalog::find_trigger(sess, &name).await? {
                 Some(t) => {
                     let _guard = self.lock_trigger_table(sess, &t.table).await?;
+                    let stored = catalog::stored_triggers(sess, &t.table).await?;
+                    let triggers =
+                        catalog::in_order(stored.into_iter().map(|(_, other)| other).collect());
                     sess.commit_write(
-                        vec![],
+                        trigger_writes(&catalog::close_gap(&triggers, &t))?,
                         vec![
                             catalog::trigger_key(&t.table, &t.name),
                             catalog::trigname_key(&t.name),
@@ -1813,11 +2783,12 @@ impl Engine {
                     )
                     .await?;
                 }
-                None => {
-                    if !trimmed.to_ascii_lowercase().contains("if exists") {
-                        return Err(Error::Query(format!("trigger does not exist: {name}")));
-                    }
+                // MySQL's 1360, or with IF EXISTS its note; it was 1105 and
+                // nothing.
+                None if mysql_if_exists(trimmed, "trigger") => {
+                    diag::note(1360, || "Trigger does not exist".to_string());
                 }
+                None => return Err(Error::TriggerMissing),
             }
             return Ok(vec![QueryResult::empty_ok()]);
         }
@@ -1827,7 +2798,10 @@ impl Engine {
             return Ok(vec![exec::show_binary_logs(sess).await?]);
         }
         if head.starts_with("purge binary") || head.starts_with("purge master") {
-            require_privilege(privilege, PrivilegedAction::PurgeBinaryLogs)?;
+            require_privilege(
+                self.statement_privilege(privilege, user, sess).await?,
+                PrivilegedAction::PurgeBinaryLogs,
+            )?;
             let toks: Vec<&str> = trimmed.split_whitespace().collect();
             let to = toks
                 .iter()
@@ -1838,98 +2812,80 @@ impl Engine {
             return Ok(vec![exec::purge_binary_logs(sess, &to).await?]);
         }
 
-        // Stored procedures (CREATE/DROP PROCEDURE, CALL): the MySQL BEGIN..END
-        // body is not parsed by the SQL frontend, so handle it here.
-        if head.starts_with("create procedure") || head.starts_with("create or replace procedure") {
-            require_privilege(privilege, PrivilegedAction::CreateProcedure)?;
-            let (_, def, definition) = parse_create_procedure(trimmed)?;
-            // Parse the body now, not first at CALL. A body that cannot be
-            // parsed should fail for the person who wrote it, with the statement
-            // in front of them -- not for whoever calls the procedure later,
-            // after it has been stored and has survived a restart.
-            proc::parse(&def.body)?;
-            let procedure = mysql_named_object(trimmed, "procedure")?;
-            let name = exec::stored_table_ident(sess, &procedure)?;
-            let enc = bincode::serialize(&def).map_err(|e| Error::Storage(e.to_string()))?;
-            let source = catalog::ProcSource {
-                name: name.clone(),
-                definition,
-                created: predicate::wall_micros() / 1_000_000 * 1_000_000,
+        // Stored procedures and functions: the MySQL BEGIN..END body is not
+        // parsed by the SQL frontend, so handle them here.
+        if let Some((verb, kind)) = routine_statement(&head) {
+            let caller = runas::Caller { privilege, user };
+            return match verb {
+                "create" => Box::pin(self.create_routine(trimmed, kind, caller, sess)).await,
+                "drop" => Box::pin(self.drop_routine(trimmed, kind, caller, sess)).await,
+                _ => Box::pin(self.alter_routine(trimmed, kind, caller, sess)).await,
             };
-            let source = bincode::serialize(&source).map_err(|e| Error::Storage(e.to_string()))?;
-            sess.commit_write(
-                vec![
-                    (catalog::proc_key(&name), enc),
-                    (catalog::procsrc_key(&name), source),
-                ],
-                vec![],
-            )
-            .await?;
+        }
+        if head.starts_with("create aggregate ") {
+            return Err(Error::Unsupported("CREATE AGGREGATE FUNCTION".into()));
+        }
+        // `DO expression, ...`: a SELECT whose row nobody reads.
+        if sqllex::keyword_at(trimmed, 0, "do") {
+            let expressions = trimmed[2..].trim().trim_end_matches(';');
+            if sqllex::find_top_level(expressions, |s, c| {
+                ["from", "into"]
+                    .iter()
+                    .any(|kw| sqllex::keyword_at(s, c.index, kw))
+            })
+            .is_some()
+            {
+                return Err(Error::Parse(format!("near '{expressions}'")));
+            }
+            let query = format!("SELECT {expressions}");
+            sess.set_row_count(-1);
+            Box::pin(self.materialize_rows(&query, privilege, user, sess)).await?;
+            sess.set_row_count(0);
             return Ok(vec![QueryResult::empty_ok()]);
         }
-        if head.starts_with("drop procedure") {
-            require_privilege(privilege, PrivilegedAction::DropProcedure)?;
-            let procedure = mysql_named_object(trimmed, "procedure")?;
-            let name = exec::stored_table_ident(sess, &procedure)?;
-            // A missing procedure is MySQL's 1305 unless `IF EXISTS`; it used to
-            // be dropped silently either way.
-            if sess.get(catalog::proc_key(&name)).await?.is_none() {
-                if drop_if_exists(trimmed) {
-                    return Ok(vec![QueryResult::empty_ok()]);
-                }
-                return Err(Error::RoutineMissing(
-                    "PROCEDURE",
-                    format!("{}.{name}", sess.database()),
-                ));
-            }
-            sess.commit_write(
-                vec![],
-                vec![catalog::proc_key(&name), catalog::procsrc_key(&name)],
-            )
-            .await?;
+        // SIGNAL, RESIGNAL and GET DIAGNOSTICS outside a stored program.
+        if signal::is_statement(trimmed) {
+            signal::run_statement(trimmed, sess)?;
             return Ok(vec![QueryResult::empty_ok()]);
-        }
-        // Stored functions are not supported, so none exists: `DROP FUNCTION IF
-        // EXISTS`, which mysqldump writes before every function, has nothing to
-        // do, and the plain form fails as MySQL's does for a missing one.
-        if head.starts_with("drop function") {
-            require_privilege(privilege, PrivilegedAction::DropProcedure)?;
-            let function = mysql_named_object(trimmed, "function")?;
-            let name = exec::stored_table_ident(sess, &function)?;
-            if drop_if_exists(trimmed) {
-                return Ok(vec![QueryResult::empty_ok()]);
-            }
-            return Err(Error::RoutineMissing(
-                "FUNCTION",
-                format!("{}.{name}", sess.database()),
-            ));
         }
         if head.starts_with("call ") {
             let call = trimmed[4..].trim().trim_end_matches(';');
-            let procedure = mysql_named_object(trimmed, "call")?;
-            let name = exec::stored_table_ident(sess, &procedure)?;
-            let def: proc::ProcDef = match sess.get(catalog::proc_key(&name)).await? {
-                Some(b) => bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?,
-                None => {
-                    return Err(Error::RoutineMissing(
-                        "PROCEDURE",
-                        format!("{}.{name}", sess.database()),
-                    ))
-                }
-            };
+            let (name, def, source) = Box::pin(self.called_procedure(trimmed, user, sess)).await?;
             // Bind arguments to parameters (IN evaluated; OUT/INOUT bound to a
             // @user variable to write back).
             let mut env: std::collections::HashMap<String, Value> =
                 std::collections::HashMap::new();
             let mut writeback: Vec<(String, String)> = Vec::new();
-            let uvars = sess.user_vars_snapshot();
-            if let (Some(open), Some(close)) = (call.find('('), call.rfind(')')) {
+            // The arguments are converted to the parameters' types under the
+            // caller's sql_mode, before the body starts: an error is the
+            // CALL's, which no handler of the procedure takes.
+            let types: std::collections::HashMap<String, vartype::VarType> = source
+                .iter()
+                .flat_map(|source| proc::Parameter::stored(&source.definition))
+                .filter_map(|p| Some((p.name, p.ty?)))
+                .collect();
+            let strict = sess.strict_sql_mode();
+            let argument = |parameter: &str, value: Value, source: &vartype::Source| match types
+                .get(parameter)
+            {
+                Some(ty) => ty.store(parameter, value, source, strict),
+                None => Ok(value),
+            };
+            let parens = (call.find('('), call.rfind(')'));
+            if !matches!(parens, (Some(_), Some(_))) {
+                check_call_arguments(sess, &name, &def, &[])?;
+            }
+            if let (Some(open), Some(close)) = parens {
                 let args_s = &call[open + 1..close];
-                let args: Vec<&str> = if args_s.trim().is_empty() {
+                // Split at the commas between arguments only: `CONCAT('a',
+                // 'b')` is one.
+                let args: Vec<String> = if args_s.trim().is_empty() {
                     Vec::new()
                 } else {
-                    args_s.split(',').collect()
+                    crate::sqllex::split_top_level(args_s, ',')
                 };
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                check_call_arguments(sess, &name, &def, &args)?;
                 for (i, a) in args.iter().enumerate() {
                     let Some((pname, mode)) = def.params.get(i) else {
                         continue;
@@ -1937,13 +2893,12 @@ impl Engine {
                     let a = a.trim();
                     match mode {
                         proc::ParamMode::In => {
-                            env.insert(
-                                pname.clone(),
-                                exec::eval_scalar_as(sess, &exec::substitute_uvars(a, &uvars))?,
-                            );
+                            let value = self.scalar(a, privilege, user, sess).await?;
+                            let source = vartype::Source::of_literal(a);
+                            env.insert(pname.clone(), argument(pname, value, &source)?);
                         }
                         proc::ParamMode::Out | proc::ParamMode::Inout => {
-                            let var = a.trim_start_matches('@').to_string();
+                            let var = user_var_name(a.trim_start_matches('@'));
                             if a.starts_with('@') {
                                 writeback.push((pname.clone(), var.clone()));
                             }
@@ -1952,20 +2907,67 @@ impl Engine {
                             } else {
                                 Value::Null
                             };
+                            let init = argument(pname, init, &Default::default())?;
                             env.insert(pname.clone(), init);
                         }
                     }
                 }
             }
+            // The body runs under the sql_mode the procedure was created with,
+            // and the caller's comes back when it ends, however it ends -- as
+            // in MySQL. One from before modes were recorded runs under the
+            // default it always ran under.
+            let sql_mode = source
+                .as_ref()
+                .map_or(session::LEGACY_ROUTINE_SQL_MODE.to_string(), |source| {
+                    source.sql_mode().to_string()
+                });
+            let _sql_mode = sess.switch_sql_mode(&sql_mode);
             let stmts = proc::parse(&def.body)?;
-            let mut ctx = proc::ProcCtx::default();
-            sess.enter_call()?;
-            let r = {
-                let _definer = sess.as_definer();
-                Box::pin(self.run_proc(&stmts, &mut env, &mut ctx, privilege, user, sess)).await
+            let ctx = proc::ProcCtx {
+                var_types: types,
+                ..Default::default()
             };
-            sess.leave_call();
-            r?; // Flow::Exit from an EXIT handler is normal completion
+            // The definer's rights, or the caller's (see `runas`).
+            let invoker = source
+                .as_ref()
+                .and_then(|source| proc::definition_parts(&source.definition))
+                .is_some_and(|(_, about, _)| about.invoker == Some(true));
+            let program = Box::pin(runas::routine(
+                sess,
+                elyra_core::users::RoutineKind::Procedure,
+                source.as_ref(),
+                invoker,
+                runas::Caller { privilege, user },
+                None,
+            ))
+            .await?;
+            sess.enter_procedure(&name)?;
+            let mut frame = procrun::Frame {
+                env,
+                ctx,
+                row: None,
+                returns: None,
+            };
+            let r = {
+                let runner = procrun::Runner {
+                    engine: Some(self),
+                    sess,
+                    privilege: program.privilege,
+                    user: &program.user,
+                };
+                runner.run(&stmts, &mut frame).await
+            };
+            sess.leave_procedure();
+            drop(program);
+            let procrun::Frame { env, mut ctx, .. } = frame;
+            // Flow::Exit from an EXIT handler is normal completion.
+            if let Err(error) = r {
+                // The result sets it returned before it failed are the
+                // client's still, as in MySQL (see `take_partial_results`).
+                sess.put_partial_results(ctx.results);
+                return Err(error);
+            }
             for (pname, var) in writeback {
                 sess.set_user_var(&var, env.get(&pname).cloned().unwrap_or(Value::Null));
             }
@@ -1978,18 +2980,44 @@ impl Engine {
                 .map(|(schema, rows)| QueryResult::Rows(RowStream::literal(schema, rows)))
                 .collect();
             out.push(QueryResult::Affected(ctx.last_affected));
+            // The CALL's own OK has no -1, which a SELECT leaves.
+            sess.set_row_count(sess.row_count().max(0));
             return Ok(out);
         }
 
         // User management (CREATE USER / GRANT / REVOKE / ...): parsed and
         // executed here, not by the SQL frontend.
         if users::is_user_stmt(trimmed) {
-            return Ok(vec![users::execute(sql, sess, privilege).await?]);
+            let granted = self.statement_privilege(privilege, user, sess).await?;
+            // A read-only node refuses account changes for what it is, not
+            // with MySQL's missing-privilege errors.
+            // Nor does an account stored nowhere change accounts through a
+            // definer's rights.
+            if (self.node_read_only() || sess.privilege_cap() < Privilege::Admin)
+                && granted < Privilege::Admin
+                && !users::is_account_show(trimmed)
+            {
+                return Err(Error::Query(
+                    "access denied: user management requires ADMIN privilege".into(),
+                ));
+            }
+            return Ok(vec![
+                Box::pin(users::execute(
+                    sql,
+                    sess,
+                    user,
+                    granted,
+                    self.reads_every_table(user, sess).await?,
+                    &self.startup_accounts(),
+                ))
+                .await?,
+            ]);
         }
 
         // Embedding-index DDL: also parsed here, for the same reason.
         if embedix::is_embedding_stmt(trimmed) {
-            return Ok(vec![embedix::execute(sql, sess, privilege).await?]);
+            let granted = self.statement_privilege(privilege, user, sess).await?;
+            return Ok(vec![embedix::execute(sql, sess, granted).await?]);
         }
 
         if let Some(r) = self.intercept_session(sql, sess) {
@@ -2000,7 +3028,7 @@ impl Engine {
         // @user variables are substituted below, which used to turn `INTO @y`
         // into `INTO <value of @y>` -- a syntax error, or an INTO the parser
         // took and the engine ignored, returning the row instead.
-        if head.starts_with("select") {
+        if starts_query(&head) {
             if let Some(split) = split_select_into(trimmed) {
                 let (query, targets) = split?;
                 // Outside a procedure only @variables exist, as in MySQL.
@@ -2009,38 +3037,44 @@ impl Engine {
                 {
                     return Err(Error::UndeclaredVariable(name.clone()));
                 }
-                let (row, more) = self
+                let (schema, row, more) = self
                     .select_into_row(&query, targets.len(), privilege, user, sess)
                     .await?;
+                let found = u64::from(row.is_some());
                 if let Some(row) = row {
-                    for (target, value) in targets.iter().zip(row) {
+                    let row = schema.columns.iter().zip(row);
+                    for (target, (column, value)) in targets.iter().zip(row) {
                         if let IntoTarget::User(name) = target {
-                            sess.set_user_var(name, value);
+                            let collation = collationfn::other_name_of_column(column);
+                            sess.set_user_var_as(name, value, collation);
                         }
                     }
                 }
                 if more {
                     return Err(Error::TooManyRows);
                 }
-                return Ok(vec![QueryResult::empty_ok()]);
+                sess.set_row_count(found as i64);
+                return Ok(vec![QueryResult::Affected(found)]);
             }
         }
 
-        let Frontend {
-            statements,
-            update_modifiers,
-            dml_limit,
-        } = self.parse_frontend(sql, sess)?;
-        self.run_statements(
-            statements,
-            privilege,
-            user,
-            sess,
-            update_modifiers,
-            dml_limit,
-            None,
-        )
-        .await
+        let mut frontend = self.parse_frontend(sql, sess)?;
+        // A prepared statement run from its text, its values put in.
+        if let Some(names) = sess.take_parameter_names() {
+            sqlprepare::name_parameter_items(&mut frontend.statements, &names)?;
+        }
+        self.run_statements(frontend, privilege, user, sess, None)
+            .await
+    }
+
+    /// What a text as a client wrote it is checked for before it runs
+    /// through [`Engine::execute_as`], which also runs the texts the engine
+    /// puts values into: each statement's `LIMIT` operands and the types it
+    /// casts to, as MySQL's grammar reads them (`LIMIT @v`, `LIMIT -1` and
+    /// `CAST(a AS INT)` are 1064).
+    pub fn check_client_text(&self, sql: &str) -> Result<()> {
+        casttype::check(sql).map_err(Error::Parse)?;
+        sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)
     }
 
     /// Run a client's text query: through the plan cache when its shape is
@@ -2053,8 +3087,25 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Result<Vec<QueryResult>> {
-        if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
-            return res;
+        // Several statements run one by one, each as if sent alone; see
+        // `sqllex::split_statements`. A server that writes a result per
+        // statement splits them itself.
+        if let Some(statements) = sqllex::split_statements(sql) {
+            let mut out = Vec::new();
+            for statement in &statements {
+                out.extend(Box::pin(self.execute_text(statement, privilege, user, sess)).await?);
+            }
+            return Ok(out);
+        }
+        // A `LIMIT` operand as MySQL's grammar takes it, in the text as the
+        // client wrote it (`LIMIT -1`, `LIMIT '2'` are 1064 here; the plan
+        // cache's shape would have `?` for them).
+        self.check_client_text(sql)?;
+        // `SHOW WARNINGS` reads the area a planned statement would clear.
+        if !diag::is_diagnostic_statement(sql) {
+            if let Some(res) = self.execute_cached(sql, privilege, user, sess).await {
+                return res;
+            }
         }
         self.execute_as(sql, privilege, user, sess).await
     }
@@ -2083,7 +3134,7 @@ impl Engine {
                 plan?
             }
         };
-        self.execute_plan(&plan, &literals, privilege, user, sess)
+        self.run_plan(&plan, &literals, false, privilege, user, sess)
             .await
     }
 
@@ -2111,6 +3162,7 @@ impl Engine {
         let sql = numbered_sql;
         guard_sql_complexity(sql).ok()?;
         if sqllex::expand_version_comments(sql, sqllex::mysql_version_id()).is_some()
+            || sqllex::separate_double_minus(sql).is_some()
             || definer::strip(sql).is_some()
             || exec::contains_uvar_reference(sql)
             || sql.contains("@@")
@@ -2130,19 +3182,21 @@ impl Engine {
             .unwrap_or("");
         if !matches!(
             first,
-            "select" | "insert" | "replace" | "update" | "delete" | "with"
+            "select" | "insert" | "replace" | "update" | "delete" | "with" | "table" | "values"
         ) {
             return None;
         }
         // `SELECT ... INTO @var` assigns, through a path of its own. `BINARY
-        // <operand>` is rewritten as text, and `?` is not an operand that
-        // rewrite takes.
-        if (head.starts_with("select") && split_select_into(sql.trim_start()).is_some())
+        // <operand>` is rewritten as text, which can lose an operand's
+        // parameter.
+        if (starts_query(&head) && split_select_into(sql.trim_start()).is_some())
             || contains_ci(sql, "binary")
         {
             return None;
         }
-        let frontend = self.parse_frontend(sql, sess).ok()?;
+        let (frontend, item_names) =
+            temporal::recording_item_names(|| self.parse_frontend(sql, sess));
+        let frontend = frontend.ok()?;
         let [stmt] = frontend.statements.as_slice() else {
             return None;
         };
@@ -2177,12 +3231,15 @@ impl Engine {
         // every time.
         let columns_checked = (matches!(stmt, Statement::Query(_)) && !contains_ci(sql, "__cte_"))
             .then(std::sync::Arc::default);
+        let windows = !selectref::is_values_insert(stmt) && contains_ci(sql, "over");
         Some(PreparedPlan {
             frontend,
             params,
+            windows,
             ansi_quotes: sess.ansi_quotes(),
             writes: text_statement_writes(&head),
             columns_checked,
+            item_names: item_names.into(),
         })
     }
 
@@ -2199,42 +3256,101 @@ impl Engine {
         user: &str,
         sess: &Session,
     ) -> Option<Result<Vec<QueryResult>>> {
+        self.run_plan(plan, literals, true, privilege, user, sess)
+            .await
+    }
+
+    /// [`Engine::execute_plan`], for parameters (`parameters`) or for the
+    /// values the plan cache took out of a query's text, which are the
+    /// query's own literals: `GROUP BY 1` in the text is a position, a
+    /// parameter bound to 1 is a value.
+    async fn run_plan(
+        &self,
+        plan: &PreparedPlan,
+        literals: &[impl AsRef<str>],
+        parameters: bool,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Option<Result<Vec<QueryResult>>> {
         if literals.len() != plan.params || sess.ansi_quotes() != plan.ansi_quotes {
             return None;
+        }
+        // A session whose account was dropped holds nothing more (its roles
+        // included, so this comes first).
+        let privilege = match self.login_privilege(privilege, user, sess).await {
+            Ok(privilege) => privilege,
+            Err(error) => return Some(Err(error)),
+        };
+        if let Err(error) = Box::pin(self.resolve_current_role(user, sess)).await {
+            return Some(Err(error));
         }
         let mut values = Vec::with_capacity(literals.len());
         for literal in literals {
             values.push(literal_expr(literal.as_ref())?);
         }
-        let _cancel = CancelGuard::new(sess);
-        if let Some(why) = self.db.fence() {
-            return Some(Err(Error::Storage(why)));
-        }
-        if plan.writes && sess.read_only_now() {
-            return Some(Err(Error::ReadOnlyTransaction));
-        }
-        let Frontend {
-            mut statements,
-            update_modifiers,
-            dml_limit,
-        } = plan.frontend.clone();
-        let _ = sqlparser::ast::visit_expressions_mut(&mut statements, |e| {
-            if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) = e {
-                if let Some(k) = p.strip_prefix('?').and_then(|n| n.parse::<usize>().ok()) {
-                    *e = values[k - 1].clone();
-                }
-            }
-            std::ops::ControlFlow::<()>::Continue(())
-        });
         Some(
-            self.run_statements(
-                statements,
-                privilege,
-                user,
+            self.statement(
+                "",
                 sess,
-                update_modifiers,
-                dml_limit,
-                plan.columns_checked.as_deref(),
+                Box::pin(async {
+                    let _cancel = CancelGuard::new(sess);
+                    if let Some(why) = self.db.fence() {
+                        return Err(Error::Storage(why));
+                    }
+                    if plan.writes && sess.read_only_now() {
+                        return Err(Error::ReadOnlyTransaction);
+                    }
+                    let mut frontend = plan.frontend.clone();
+                    let statements = &mut frontend.statements;
+                    let value_of = |placeholder: &str| {
+                        let k = placeholder.strip_prefix('?')?.parse::<usize>().ok()?;
+                        values.get(k.checked_sub(1)?).cloned()
+                    };
+                    if parameters {
+                        if let Some(names) = sess.take_parameter_names() {
+                            sqlprepare::name_parameter_items(statements, &names)?;
+                        }
+                        selectref::bind_position_parameters(statements, &value_of);
+                        // A parameter an interval moves is typed by its value,
+                        // not as the text literal it is bound as.
+                        temporal::parenthesize_interval_parameters(statements);
+                    }
+                    let _ = sqlparser::ast::visit_expressions_mut(statements, |e| {
+                        if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) =
+                            e
+                        {
+                            if let Some(k) =
+                                p.strip_prefix('?').and_then(|n| n.parse::<usize>().ok())
+                            {
+                                *e = values[k - 1].clone();
+                            }
+                        }
+                        std::ops::ControlFlow::<()>::Continue(())
+                    });
+                    if plan.windows && !parameters {
+                        windowspec::check_grammar(statements, false)?;
+                    }
+                    // A select item named by its text names it with the
+                    // values, as the query wrote them.
+                    temporal::bind_item_names(statements, &plan.item_names, &|k| {
+                        if parameters {
+                            Some("?".into())
+                        } else {
+                            literals
+                                .get(k.checked_sub(1)?)
+                                .map(|l| l.as_ref().to_string())
+                        }
+                    });
+                    self.run_statements(
+                        frontend,
+                        privilege,
+                        user,
+                        sess,
+                        plan.columns_checked.as_deref(),
+                    )
+                    .await
+                }),
             )
             .await,
         )
@@ -2247,19 +3363,19 @@ impl Engine {
         written: &str,
         table: &str,
         options: &tableopts::TableOptions,
-        privilege: Privilege,
-        user: &str,
         sess: &Session,
     ) -> Result<()> {
         if let Some(comment) = &options.comment {
             exec::set_table_comment(sess, table, comment).await?;
         }
         if let Some(next) = options.auto_increment {
-            // MySQL goes no lower than one past the largest value held.
+            // MySQL goes no lower than one past the largest value held, which
+            // it finds itself: the account needs no SELECT.
             let max = match exec::auto_increment_column(sess, table).await? {
                 Some(column) => {
                     let sql = format!("SELECT MAX(`{}`) FROM {written}", column.replace('`', "``"));
-                    let mut out = Box::pin(self.execute_as(&sql, privilege, user, sess)).await?;
+                    let mut out =
+                        Box::pin(self.execute_as(&sql, Privilege::Admin, "", sess)).await?;
                     let mut largest = 0i64;
                     if let Some(QueryResult::Rows(mut rows)) = out.pop() {
                         if let Some(row) = rows.next_batch(1).await?.first() {
@@ -2285,9 +3401,23 @@ impl Engine {
     /// once on a prepared statement's text.
     fn parse_frontend(&self, sql: &str, sess: &Session) -> Result<Frontend> {
         let dialect = MySqlDialect {};
+        // A `LIMIT` operand as MySQL's grammar takes it, read before user
+        // variables are put into the text: `LIMIT @v` is 1064, as `LIMIT
+        // 1+1` is. The text may hold values put in (an EXECUTE's, a
+        // routine's), which the evaluation takes.
+        sqllex::check_limit_operands(sql, false).map_err(limit_operand_error)?;
+        if let Some(at) = ctewrite::split(sql)? {
+            let head = self.parse_frontend(&format!("{} SELECT 1", &sql[..at]), sess)?;
+            return ctewrite::join(head, self.parse_frontend(&sql[at..], sess)?);
+        }
+        let plain = uservar::plain_assignments(sql);
+        let sql = plain.as_deref().unwrap_or(sql);
         // Substitute @user variables (leaving @@system vars) before parsing.
         let mut subst_sql: Cow<'_, str> = if exec::contains_uvar_reference(sql) {
-            Cow::Owned(exec::substitute_uvars(sql, &sess.user_vars_snapshot()))
+            Cow::Owned(exec::substitute_uvars_pasted(
+                sql,
+                &sess.user_vars_snapshot(),
+            ))
         } else {
             Cow::Borrowed(sql)
         };
@@ -2295,7 +3425,7 @@ impl Engine {
             subst_sql = Cow::Owned(rewritten);
         }
         if subst_sql.contains("@@") {
-            subst_sql = Cow::Owned(exec::substitute_system_vars(&subst_sql, |name| {
+            subst_sql = Cow::Owned(exec::substitute_system_vars_pasted(&subst_sql, |name| {
                 sess.system_var(name)
             }));
         }
@@ -2304,6 +3434,12 @@ impl Engine {
         }
         if let Some(rewritten) = rewrite_multi_set(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
+        }
+        // Index hints, `TABLE t`, `VALUES ROW(...)`, a SELECT's modifiers: before
+        // the passes that look for an `ORDER BY` or a `SET` of the statement's.
+        let forms = stmtform::rewrite(&subst_sql)?;
+        if let Some(rewritten) = &forms.sql {
+            subst_sql = Cow::Owned(rewritten.clone());
         }
         // `LOCK IN SHARE MODE` is a synonym for `FOR SHARE` (not parsed by the
         // MySQL dialect on its own).
@@ -2324,6 +3460,9 @@ impl Engine {
         if let Some(stripped) = strip_create_table_options(&subst_sql) {
             subst_sql = Cow::Owned(stripped);
         }
+        if let Some(rewritten) = printedexpr::rewrite(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
+        }
         // Index types, key-part directions and index options sqlparser 0.53
         // rejects (`KEY k (a DESC) USING BTREE COMMENT 'x'`), as mysqldump,
         // Navicat and SHOW CREATE TABLE write them; see `indexddl`.
@@ -2336,6 +3475,13 @@ impl Engine {
         // spelling while retaining the existing full-column index behaviour.
         if let Some(stripped) = strip_index_prefix_lengths(&subst_sql) {
             subst_sql = Cow::Owned(stripped);
+        }
+        if let Some(rewritten) = rewrite_text_lengths(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
+        }
+        // `DECIMAL(5,2) UNSIGNED`, `FLOAT(7,3)`, `INT ZEROFILL`: see `numtype`.
+        if let Some(rewritten) = numtype::rewrite(&subst_sql) {
+            subst_sql = Cow::Owned(rewritten);
         }
         // CHANGE/MODIFY parse column options manually in sqlparser 0.53 and
         // omit COLLATE. Rewrite only top-level ALTER TABLE collation clauses to
@@ -2373,14 +3519,6 @@ impl Engine {
         if let Some(rewritten) = rewrite_comma_update(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
-        // Rewrite unary bitwise-NOT `~x` into `(x ^ 18446744073709551615)` (the
-        // parser has no `~` prefix); the result is BIGINT UNSIGNED.
-        if let Some(rewritten) = rewrite_tilde(&subst_sql) {
-            subst_sql = Cow::Owned(rewritten);
-        }
-        if let Some(rewritten) = strip_sql_no_cache(&subst_sql) {
-            subst_sql = Cow::Owned(rewritten);
-        }
         if let Some(rewritten) = strip_update_histogram(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
@@ -2391,34 +3529,80 @@ impl Engine {
         if let Some(rewritten) = crate::sqllex::keep_like_escapes(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
-        let statements = match opprec::parse_sql(&dialect, subst_sql.as_ref()) {
+        // Values were put into the text marked (`@v`, a parameter, a
+        // routine's variable): the mark is the parse's, and an error about
+        // the text does not show it.
+        let pasted = subst_sql.contains(params::PASTED);
+        let parse_error = |e: &dyn std::fmt::Display| {
+            let message = e.to_string();
+            Error::Parse(if pasted {
+                params::unmark_text(&message).into_owned()
+            } else {
+                message
+            })
+        };
+        let mut statements = match opprec::parse_rewritten(&dialect, subst_sql.as_ref()) {
             Ok(s) => s,
             Err(e) => {
-                // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP` and the
-                // `<<` / `>>` shift operators; the generic dialect parses both
-                // (ROLLUP into a group-by modifier, shifts into
-                // PGBitwiseShiftLeft/Right, which the evaluator handles). Only
-                // retry for those so all other syntax stays on the MySQL dialect.
-                if contains_ci(&subst_sql, "rollup")
-                    || subst_sql.contains("<<")
-                    || subst_sql.contains(">>")
-                {
-                    opprec::parse_sql(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
-                        .map_err(|_| Error::Parse(e.to_string()))?
+                // The MySQL dialect rejects `GROUP BY ... WITH ROLLUP`; the
+                // generic dialect parses it into a group-by modifier. Only
+                // retry for that so all other syntax stays on the MySQL dialect.
+                if contains_ci(&subst_sql, "rollup") {
+                    opprec::parse_rewritten(&crate::dialect::GenericDialect {}, subst_sql.as_ref())
+                        .map_err(|_| parse_error(&e))?
                 } else {
-                    return Err(Error::Parse(e.to_string()));
+                    return Err(parse_error(&e));
                 }
             }
         };
+        let extras = stmtform::finish(&mut statements, &forms)?;
         // An invalid `DATE '…'` / `TIME '…'` / `TIMESTAMP '…'` is an error
         // before the statement runs, as in MySQL (1525), even where it would
         // never be evaluated.
-        temporal::check(&statements)?;
+        let rows = temporal::check(&statements)?;
+        // `(a, b) = (1, 2)` as comparisons of the columns, and MySQL's 1241.
+        if rows {
+            rowcmp::lower(&mut statements)?;
+        }
+        if !statements.iter().all(selectref::is_values_insert) && contains_ci(&subst_sql, "over") {
+            windowspec::check_grammar(&statements, pasted)?;
+        }
+        // Values put into the text (`@v`, a parameter, a routine's variable)
+        // are values, never positions: `GROUP BY @v`.
+        if pasted {
+            selectref::unmark_pasted(&mut statements);
+        }
+        if exec::contains_uvar_reference(sql)
+            && statements
+                .iter()
+                .any(|s| matches!(s, Statement::CreateView { .. }))
+        {
+            return Err(Error::Raised(
+                1351,
+                "View's SELECT contains a variable or parameter".into(),
+            ));
+        }
+        if exec::contains_uvar_reference(sql) && statements.iter().any(uservar::defines_table) {
+            // Read as variables, not as their values.
+            let named = exec::name_uvars(sql);
+            match named != sql {
+                true => {
+                    let named = self.parse_frontend(&named, sess)?;
+                    uservar::check_definitions(&named.statements)?;
+                }
+                false => uservar::check_definitions(&statements)?,
+            }
+        }
+        if sql.contains(":=") && uservar::uses(&statements) {
+            uservar::check(&statements)?;
+            diag::set_assigns();
+        }
 
         Ok(Frontend {
             statements,
             update_modifiers,
             dml_limit,
+            extras,
         })
     }
 
@@ -2434,7 +3618,7 @@ impl Engine {
         privilege: Privilege,
         user: &str,
         sess: &Session,
-    ) -> Result<(Option<Vec<Value>>, bool)> {
+    ) -> Result<(Schema, Option<Vec<Value>>, bool)> {
         let mut results = Box::pin(self.execute_as(query, privilege, user, sess)).await?;
         let Some(QueryResult::Rows(mut rows)) = results.pop() else {
             return Err(Error::Query(
@@ -2446,10 +3630,154 @@ impl Engine {
         }
         let mut found = rows.next_batch(2).await?;
         if found.is_empty() {
-            return Ok((None, false));
+            return Ok((rows.schema, None, false));
         }
         let first = found.remove(0);
-        Ok((Some(first), !found.is_empty()))
+        Ok((rows.schema, Some(first), !found.is_empty()))
+    }
+
+    /// For each `?` of the prepared `CALL` text `sql`, in order: the name of
+    /// the OUT or INOUT parameter it is the whole argument for, or `None`.
+    /// Empty when `sql` is no `CALL` of a procedure that exists. A client
+    /// that executes it over the binary protocol gets those parameters'
+    /// values back, as MySQL sends them.
+    pub async fn call_out_parameters(&self, sql: &str, sess: &Session) -> Vec<Option<String>> {
+        let Ok(procedure) = mysql_named_object(sql, "call") else {
+            return Vec::new();
+        };
+        let Ok(name) = routine_ident(sess, &procedure, "PROCEDURE") else {
+            return Vec::new();
+        };
+        let Ok(Some(bytes)) = sess.get(catalog::proc_key(&name)).await else {
+            return Vec::new();
+        };
+        let Ok(def) = bincode::deserialize::<proc::ProcDef>(&bytes) else {
+            return Vec::new();
+        };
+        let call = sql.trim().trim_end_matches(';');
+        let (Some(open), Some(close)) = (call.find('('), call.rfind(')')) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (i, arg) in crate::sqllex::split_top_level(&call[open + 1..close], ',')
+            .iter()
+            .enumerate()
+        {
+            let count = params::count_placeholders(arg);
+            match def.params.get(i) {
+                Some((pname, mode)) if *mode != proc::ParamMode::In && arg.trim() == "?" => {
+                    out.push(Some(pname.clone()));
+                }
+                _ => out.extend(std::iter::repeat_n(None, count)),
+            }
+        }
+        out
+    }
+
+    /// Set user variable `name` to the value of the SQL literal `literal`.
+    pub fn set_user_var_literal(&self, sess: &Session, name: &str, literal: &str) -> Result<()> {
+        let value = exec::eval_scalar_as(sess, literal)?;
+        sess.set_user_var(name, value);
+        Ok(())
+    }
+
+    /// The result set of a prepared `CALL`'s OUT and INOUT parameters, one
+    /// row of `(name, value)`, as MySQL sends it over the binary protocol.
+    pub fn out_parameters_result(parameters: Vec<(String, Value)>) -> QueryResult {
+        let columns = parameters
+            .iter()
+            .map(|(name, value)| {
+                elyra_core::ColumnDef::new(name.clone(), eval::infer_type(value), true)
+            })
+            .collect();
+        let row = parameters.into_iter().map(|(_, value)| value).collect();
+        QueryResult::Rows(RowStream::literal(Schema::new(columns), vec![row]))
+    }
+
+    /// `LOAD DATA [LOCAL] INFILE`, its privilege checked. A future of its own,
+    /// boxed by the caller, so its state takes no room in the statement
+    /// dispatcher's (whose frame a deep expression on a small stack needs).
+    async fn load_data(
+        &self,
+        trimmed: &str,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Vec<QueryResult>> {
+        let spec = loadfile::parse_load_data(trimmed)?;
+        let table = exec::stored_table_ident(sess, &spec.table)?;
+        if spec.has_wide_separator() {
+            diag::warning(1638, || {
+                "Non-ASCII separator arguments are not fully supported".into()
+            });
+        }
+        // The columns the fields go to: the column list, or the table's.
+        let columns: Vec<String> = if spec.cols.is_empty() {
+            let def = catalog::load(sess, &table).await?;
+            def.schema.columns.iter().map(|c| c.name.clone()).collect()
+        } else {
+            spec.cols.clone()
+        };
+        let width = columns.len();
+        let content = read_load_file(&spec).await?;
+        // In strict mode a row with too few or too many fields is an
+        // error, unless IGNORE or LOCAL make it a warning, as in MySQL.
+        let strict = sess.strict_sql_mode() && !spec.lenient();
+        let mut row_number = 0usize;
+        let mut written = 0usize;
+        // Keep LOAD DATA on the plain-INSERT writer fast path while
+        // amortising durable commits over a genuinely bulk-sized unit. Each
+        // batch is built as an INSERT statement directly -- no SQL text to
+        // parse -- and one at a time, so a large file never exists as
+        // statements all at once.
+        let mut total = 0u64;
+        let mut records = 0u64;
+        let mut reader = loadfile::Reader::new(&spec, &content, width);
+        loop {
+            let mut rows = Vec::new();
+            for row in reader.by_ref().take(50_000) {
+                row_number += 1;
+                fit_load_row(&row, width, row_number, strict)?;
+                rows.push(row.fields);
+            }
+            if rows.is_empty() {
+                break;
+            }
+            records += rows.len() as u64;
+            // A short row loads into the columns it has fields for, the
+            // rest taking their defaults: consecutive rows of one width
+            // go as one INSERT, in file order.
+            let mut runs: Vec<(usize, Vec<Vec<sqlparser::ast::Expr>>)> = Vec::new();
+            for row in rows {
+                match runs.last_mut() {
+                    Some((fields, run)) if *fields == row.len() => run.push(row),
+                    _ => runs.push((row.len(), vec![row])),
+                }
+            }
+            for (fields, run) in runs {
+                let first_row = written;
+                written += run.len();
+                let cols = match fields == width {
+                    true => &spec.cols[..],
+                    false => &columns[..fields],
+                };
+                let stmt = loadfile::load_insert(&spec, &table, cols, run)?;
+                let frontend = Frontend {
+                    statements: vec![stmt],
+                    ..Default::default()
+                };
+                let run = self.run_statements(frontend, privilege, user, sess, None);
+                let first_row = std::cell::Cell::new(Some(first_row));
+                for r in exec::LOADED.scope(first_row, run).await? {
+                    total += r.affected_rows().unwrap_or(0);
+                }
+            }
+        }
+        sess.set_row_count(total as i64);
+        Ok(vec![QueryResult::AffectedInfo {
+            affected_rows: total,
+            info: exec::load_data_info(records, total),
+        }])
     }
 
     /// Run parsed statements: the per-statement privilege checks, session
@@ -2459,17 +3787,20 @@ impl Engine {
     ///
     /// `columns_checked`: a plan's record of its query's column check (see
     /// [`ColumnsChecked`]); `None` checks every time.
-    #[allow(clippy::too_many_arguments)]
     async fn run_statements(
         &self,
-        statements: Vec<Statement>,
+        frontend: Frontend,
         privilege: Privilege,
         user: &str,
         sess: &Session,
-        update_modifiers: Option<UpdateModifiers>,
-        dml_limit: Option<usize>,
         columns_checked: Option<&ColumnsChecked>,
     ) -> Result<Vec<QueryResult>> {
+        let Frontend {
+            statements,
+            update_modifiers,
+            dml_limit,
+            extras,
+        } = frontend;
         let mut out = Vec::with_capacity(statements.len());
         for stmt in statements {
             // Boxed: a statement is 1.9 KB, and held by value it was copied
@@ -2477,57 +3808,59 @@ impl Engine {
             // `execute_stmt` -- about half of the 18 KB the attempt's future
             // allocated and copied for every statement.
             let mut stmt = Box::new(stmt);
+            storedfn::name_calls(&mut *stmt);
             // Resolve session-backed functions before execution because the
             // stateless evaluator cannot read connection state.
             let database = sess.database();
-            let rewrite = |stmt: &mut Statement| {
-                sessfn::rewrite(
-                    stmt,
-                    sess.last_insert_id(),
-                    sess.row_count(),
-                    &database,
-                    // One instant per statement, so every NOW()-family read agrees.
-                    predicate::wall_micros(),
-                    // The session offset: the local now-family and
-                    // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
-                    sess.time_zone_offset_minutes(),
-                );
-                if sessfn::resolves_identity(stmt) {
-                    sessfn::rewrite_identity(stmt, &sess.identity(), sess.definer());
-                }
-                // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
-                nestjoin::flatten(stmt);
-                // `||` is OR or CONCAT by the session's mode, known here.
-                if !sess.pipes_as_concat() {
-                    rewrite_pipes(stmt, false);
-                } else if !runs_now(stmt) {
-                    rewrite_pipes(stmt, true);
-                }
-                rewrite_introducers(stmt);
+            // One instant per statement, so every NOW()-family read agrees,
+            // and a TIME read as a date is on CURDATE()'s date.
+            // A trigger's statements have the instant of the one that fired it.
+            let now = match diag::statement_clock() {
+                Some((started, _)) if sess.in_trigger() => started,
+                _ => predicate::wall_micros(),
             };
-            // The rewrites replace expressions; the columns of a query, a view
-            // and a table created from a query keep the names it wrote, as
-            // MySQL's do. No other statement names columns by its expressions.
-            if matches!(
-                &*stmt,
-                Statement::Query(_)
-                    | Statement::CreateView { .. }
-                    | Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
-            ) {
-                sessfn::keeping_column_names(&mut *stmt, rewrite);
-            } else {
-                rewrite(&mut stmt);
+            sess.diagnostics()
+                .set_clock(now, i64::from(sess.time_zone_offset_minutes()) * 60_000_000);
+            if rewrite_session_functions(&mut stmt, sess, &database, now) {
+                Box::pin(hexlit::resolve(sess, &mut stmt)).await?;
             }
+            // `ORDER BY c` where the select list has `'c'` and `c`: the item
+            // MySQL means, or its 1052.
+            selectref_resolve(sess, &mut stmt).await?;
             predicate::check_collations(&stmt)?;
-            let need = required_privilege(&stmt);
-            let effective = self
-                .effective_privilege(privilege, user, &stmt, sess)
-                .await?;
-            require_privilege(effective, PrivilegedAction::Statement(need))?;
-            // Every table the statement reads, column grants included.
-            if !user.is_empty() {
-                self.authorize_reads(user, &stmt, sess).await?;
+            let need = self.check_privileges(&stmt, privilege, user, sess).await?;
+            if !extras.hints.is_empty() {
+                Box::pin(exec::check_index_hints(sess, &extras.hints)).await?;
             }
+            if extras.partitions {
+                Box::pin(partsel::apply(sess, &mut stmt)).await?;
+            }
+            // `ONLY_FULL_GROUP_BY`: MySQL's 1055 / 1140 / 3065, after the
+            // privilege checks as in MySQL. `ANY_VALUE(x)` is `x` once checked.
+            // A prepared statement was checked when it was prepared, under the
+            // mode of then (see `Engine::prepared_group_check`).
+            if !sess.take_group_checked_at_prepare() && sess.only_full_group_by() {
+                if let Err(error) = Box::pin(fullgroup::check(sess, &stmt)).await {
+                    // MySQL resolves every name before it looks at the
+                    // groups: an unknown one is the error.
+                    let query = match &*stmt {
+                        Statement::Query(query) => Some(query),
+                        Statement::Insert(insert) => insert.source.as_ref(),
+                        Statement::CreateTable(create) => create.query.as_ref(),
+                        _ => None,
+                    };
+                    if let Some(query) = query {
+                        let names = Box::pin(exec::validate_query_columns(sess, query)).await;
+                        if let Err(unknown) = names {
+                            if matches!(unknown.mysql_code(), 1054 | 1305) {
+                                return Err(Box::pin(self.hide_function(unknown, user, sess)).await);
+                            }
+                        }
+                    }
+                    return Err(error);
+                }
+            }
+            fullgroup::strip_any_value_in(&mut stmt);
             // A statement after the first in one query string: the same implicit
             // commit as above, per statement.
             if sess.in_txn() && sess.implicit_commit_allowed() && commits_implicitly(&stmt) {
@@ -2546,41 +3879,6 @@ impl Engine {
             if statement_writes(&stmt) || !read_relations(&stmt).is_empty() {
                 sess.consume_next_access_unless_implicit();
             }
-            // Fine-grained write enforcement: within the write tier, require the
-            // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
-            // not merely "some write". Skipped for Admin/open-auth connections
-            // (full access) and for reads/DDL (handled by the tier/Admin gates).
-            let need_bits = required_privset(&stmt);
-            // Only a stored account (CREATE USER) has grants to check. An account
-            // configured at startup (`--auth user:pass:write`, `--user`) has no
-            // record; its configured tier, already enforced above, is all it
-            // has. Checking it against grants found none and fell back to read,
-            // so a `write` account could not INSERT, UPDATE or DELETE at all.
-            if need_bits != 0
-                && privilege < Privilege::Admin
-                && !user.is_empty()
-                && users::is_stored_account(sess, user).await?
-            {
-                let targets = stmt_targets(&stmt);
-                if targets.is_empty() {
-                    let have = users::effective_global_privset(sess, user).await?;
-                    if have & need_bits != need_bits {
-                        let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{user}'"
-                        )));
-                    }
-                }
-                for t in targets {
-                    let have = users::effective_table_privset(sess, user, &t).await?;
-                    if have & need_bits != need_bits {
-                        let missing = elyra_core::users::privset_to_names(need_bits & !have);
-                        return Err(Error::Query(format!(
-                            "access denied: {missing} command denied to user '{user}' for table '{t}'"
-                        )));
-                    }
-                }
-            }
             // Outbound embedding calls are side effects and resource consumers;
             // resolve them only after every statement-level authorization gate.
             aiembed::resolve_stmt(&mut stmt).await?;
@@ -2595,9 +3893,54 @@ impl Engine {
             // A conflict re-runs the statement on fresh data, as MySQL's row
             // lock would have made it wait for the first; only a statement that
             // keeps losing reports 1213.
-            let statement_transaction = !sess.in_txn() && reads_then_writes_rows(&stmt);
+            //
+            // So does one that fires triggers: a trigger that fails undoes
+            // the statement, and what the triggers before it wrote.
+            let fires = trigger::fired_by(sess, &stmt).await?;
+            // What a trigger runs may not write a table that a statement
+            // around it uses.
+            if sess.in_trigger() {
+                for table in write_targets(&stmt) {
+                    if sess.table_in_use(&sess.temp_table(&table).unwrap_or(table.clone())) {
+                        return Err(table_used_outside(&table));
+                    }
+                }
+            }
+            //
+            // And so does one that calls a stored function, which is not to
+            // write a table the statement uses either.
+            let calls = Box::pin(storedfn::called(sess, &stmt)).await?;
+            if calls
+                || matches!(
+                    *stmt,
+                    Statement::CreateTable(_) | Statement::AlterTable { .. }
+                )
+            {
+                storedfn::refuse_in_definition(&stmt)?;
+            }
+            let _running = calls.then(|| storedfn::run(sess, &stmt, privilege, user));
+            let fires = fires || calls;
+            let used_tables = match fires {
+                true => Some(Box::pin(used_tables(sess, &stmt)).await?),
+                false => None,
+            };
+            let statement_transaction = !sess.in_txn() && (fires || reads_then_writes_rows(&stmt));
+            let undo = if fires && sess.in_txn() {
+                Some(sess.transaction_checkpoint()?)
+            } else {
+                None
+            };
+            // `SQL_CALC_FOUND_ROWS`: every row is made, to be counted, and
+            // those of the LIMIT are kept.
+            let kept = if extras.calc_found_rows {
+                foundrows::take_limit(&mut stmt)?
+            } else {
+                None
+            };
+            let counted = foundrows::Counted::of(&stmt);
             let mut attempt: u32 = 0;
             let mut retry_gates = Vec::new();
+            let variables = diag::assigned_vars();
             let mut pending = Some(stmt);
             let r = loop {
                 let stmt = if statement_transaction {
@@ -2610,13 +3953,12 @@ impl Engine {
                 let outcome = Box::pin(self.run_statement_attempt(
                     stmt,
                     sess,
-                    privilege,
-                    user,
                     need,
                     update_modifiers.as_ref(),
                     dml_limit,
                     statement_transaction,
                     columns_checked,
+                    used_tables.as_deref(),
                 ))
                 .await;
                 match outcome {
@@ -2624,23 +3966,111 @@ impl Engine {
                         if statement_transaction && attempt < STATEMENT_CONFLICT_RETRIES =>
                     {
                         attempt += 1;
+                        if let Some(variables) = &variables {
+                            diag::with_user_vars(|vars| vars.clone_from(variables))?;
+                        }
                         if retry_gates.is_empty() {
                             let stmt = pending.as_ref().expect("the statement is kept for a retry");
-                            retry_gates = self.acquire_retry_gates(stmt).await;
+                            let cancel = sess.cancel_token();
+                            retry_gates = match self.acquire_retry_gates(stmt, &cancel).await {
+                                Ok(gates) => gates,
+                                Err(error) => break Err(error),
+                            };
                         } else {
                             conflict_backoff(attempt).await;
                         }
                     }
-                    outcome => break outcome?,
+                    outcome => break outcome,
                 }
             };
             drop(retry_gates);
+            // In a transaction only the statement is undone. (A trigger that
+            // ended the transaction has left no checkpoint to go back to.)
+            if let Some(checkpoint) = undo {
+                let _ = match &r {
+                    Ok(_) => sess.release_transaction_checkpoint(checkpoint),
+                    Err(_) => sess.rollback_transaction_checkpoint(checkpoint),
+                };
+            }
+            let r = match r {
+                Ok(r) => r,
+                Err(error) => return Err(Box::pin(self.hide_function(error, user, sess)).await),
+            };
             // Track ROW_COUNT(): rows changed by DML, or -1 after a result set
             // (matches MySQL).
             sess.set_row_count(r.affected_rows().map_or(-1, |n| n as i64));
+            let r = Box::pin(self.count_found_rows(sess, kept, counted, variables, r)).await?;
             out.push(r);
         }
         Ok(out)
+    }
+
+    /// What `stmt` needs `user` to hold, checked before it runs or is
+    /// prepared: its tier, the specific privileges on each table it writes,
+    /// and the reads. Returns the tier.
+    async fn check_privileges(
+        &self,
+        stmt: &Statement,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<Privilege> {
+        let need = required_privilege(stmt);
+        let effective = self
+            .effective_privilege(privilege, user, stmt, sess)
+            .await?;
+        let definition = match effective < need {
+            true => definition_needs(sess, stmt),
+            false => None,
+        };
+        if let Some(needs) = &definition {
+            self.authorize_definition(privilege, user, sess, needs)
+                .await?;
+        }
+        let checked = match definition {
+            Some(_) => Ok(()),
+            None => require_privilege(effective, PrivilegedAction::Statement(need)),
+        };
+        checked.map_err(|error| {
+            // A session with no account (the MCP server's) keeps the
+            // tier's message, MySQL's naming an account; so does a
+            // read-only node, whose cap is no missing privilege.
+            match statement_denial(stmt) {
+                Some((privileges, table)) if !user.is_empty() && !self.node_read_only() => {
+                    users::table_denied(sess, user, privileges, &table)
+                }
+                _ => error,
+            }
+        })?;
+        if let Statement::AlterTable {
+            name, operations, ..
+        } = stmt
+        {
+            for operation in operations {
+                if let sqlparser::ast::AlterTableOperation::RenameTable { table_name } = operation {
+                    let old = exec::stored_table_ident(sess, name)?;
+                    if !session::is_temp_table_name(&old) {
+                        let new = exec::object_ident(sess, table_name)?;
+                        self.authorize_rename(privilege, user, &old, &new, sess)
+                            .await?;
+                    }
+                }
+            }
+        }
+        // Fine-grained write enforcement, before the reads as in MySQL
+        // (`REPLACE INTO t SELECT ... FROM s` names DELETE on `t` before
+        // SELECT on `s`): within the write tier, require the
+        // *specific* privilege (INSERT/UPDATE/DELETE) on each target table,
+        // not merely "some write". Skipped for Admin/open-auth connections
+        // (full access) and for reads/DDL (handled by the tier/Admin gates).
+        self.authorize_writes(privilege, user, stmt, sess).await?;
+        // Every table the statement reads, column grants included, and then
+        // the functions it calls, in MySQL's order.
+        if !user.is_empty() {
+            self.authorize_reads(user, stmt, sess).await?;
+            self.authorize_calls(user, stmt, sess).await?;
+        }
+        Ok(need)
     }
 
     /// One attempt at a statement, in its own transaction when
@@ -2654,23 +4084,26 @@ impl Engine {
         &self,
         stmt: Box<Statement>,
         sess: &Session,
-        privilege: Privilege,
-        user: &str,
         need: Privilege,
         update_modifiers: Option<&UpdateModifiers>,
         dml_limit: Option<usize>,
         statement_transaction: bool,
         columns_checked: Option<&ColumnsChecked>,
+        used_tables: Option<&[String]>,
     ) -> Result<QueryResult> {
         if statement_transaction {
-            sess.begin()?;
+            sess.begin_statement()?;
         }
         // Refreshes and the query that consumes them are one atomic unit.
         // Autocommit uses a temporary transaction; an explicit transaction
         // uses a private checkpoint outside the client's savepoint namespace.
         // Refreshing a stale materialized view is a write; a read-only
-        // transaction reads it as last refreshed.
-        let stale_matviews = if !sess.read_only_now() && catalog::matviews_exist(sess).await {
+        // transaction, and a read-only node (a replica, a cluster follower),
+        // read it as last refreshed.
+        let stale_matviews = if !sess.read_only_now()
+            && !self.node_read_only()
+            && catalog::matviews_exist(sess).await
+        {
             match self.stale_matviews(&stmt, sess).await {
                 Ok(views) => views,
                 Err(error) => {
@@ -2702,11 +4135,22 @@ impl Engine {
             None
         };
         let own_transaction = refresh_transaction || statement_transaction;
+        let reads = matches!(*stmt, Statement::Query(_));
 
         let statement_result: Result<QueryResult> = async {
+            // The refresh is the server's upkeep, not the reader's statement:
+            // it runs with internal authority, whoever's query found the view
+            // stale. With the reader's own privilege its DROP TABLE and CREATE
+            // TABLE ... AS needed ADMIN, so every other reader's SELECT failed.
+            // It shows the reader nothing new: the view's rows are what its
+            // definition selects, refreshed or not, and the reader's right to
+            // read the view was checked before this statement got here.
+            let _upkeep = (!stale_matviews.is_empty()).then(|| runas::upkeep(sess));
             for table in &stale_matviews {
-                self.refresh_matview(table, privilege, user, sess).await?;
+                self.refresh_matview(table, Privilege::Admin, "", sess)
+                    .await?;
             }
+            drop(_upkeep);
 
             // Pessimistic locking, skipped entirely while no session holds
             // an explicit lock. This session, under LOCK TABLES, may use
@@ -2719,11 +4163,27 @@ impl Engine {
                 let access = lock_access(sess, &stmt).await?;
                 check_own_locks(sess, &stmt, &access, need)?;
                 for (t, mode) in transient_locks(sess, &access).await? {
-                    _guards.push(lockmgr::transient(&self.locks, &t, mode).await?);
+                    _guards.push(
+                        lockmgr::transient(&self.locks, &t, mode, &sess.cancel_token()).await?,
+                    );
                 }
             }
-            self.execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
-                .await
+            // Once its own locks are taken: what its triggers run need not
+            // wait for them.
+            let _used = used_tables.map(|tables| sess.use_tables(tables.to_vec()));
+            // The constants this statement reads once are its own.
+            let _once = diag::once_scope();
+            let result = self
+                .execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
+                .await?;
+            // The rows of a query that calls a stored function are read while
+            // it can be called, and in the statement's transaction.
+            match result {
+                QueryResult::Rows(rows) if used_tables.is_some() => {
+                    rows.read_all().await.map(QueryResult::Rows)
+                }
+                result => Ok(result),
+            }
         }
         .await;
 
@@ -2741,7 +4201,15 @@ impl Engine {
                         Err(error)
                     }
                     Ok(()) if own_transaction => sess.commit().await.map(|()| result),
-                    Ok(()) => Ok(result),
+                    Ok(()) => {
+                        // The rows it sends are still its work, and can be
+                        // stopped: nothing it wrote is committed.
+                        let mut result = result;
+                        if let (true, QueryResult::Rows(rows)) = (reads, &mut result) {
+                            rows.set_cancel(sess.cancel_token());
+                        }
+                        Ok(result)
+                    }
                 }
             }
             Err(error) => {
@@ -2773,16 +4241,17 @@ impl Engine {
         if global >= need {
             return Ok(global);
         }
+        // A read-only node grants nothing past what the server gave the
+        // connection (see `statement_privilege`), per table neither.
+        if self.node_read_only() {
+            return Ok(global);
+        }
         // Raise the connection's baseline by any roles granted to the user.
-        let global = if user.is_empty() {
-            global
-        } else {
-            global.max(users::effective_global(sess, user).await?)
-        };
+        let global = self.account_privilege(global, user, sess).await?;
         if need <= Privilege::Read {
             return Ok(global.max(Privilege::Read));
         }
-        let targets = stmt_targets(stmt);
+        let targets = privilege_targets(sess, stmt).await?;
         if targets.is_empty() {
             return Ok(global);
         }
@@ -2796,7 +4265,7 @@ impl Engine {
                 eff = e;
             }
         }
-        Ok(eff)
+        Ok(eff.min(sess.privilege_cap()))
     }
 
     async fn execute_stmt(
@@ -2812,6 +4281,11 @@ impl Engine {
             Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)
         ) {
             check_subquery_targets(sess, &stmt).await?;
+        }
+        // From here on it is not stopped for its client being gone. A stored
+        // function may write.
+        if statement_writes(&stmt) || !storedfn::recorded_calls(&stmt).is_empty() {
+            sess.cancel_token().writes();
         }
         match *stmt {
             Statement::Query(q) => {
@@ -2832,10 +4306,12 @@ impl Engine {
                     }
                     exec::select(sess, &self.vindex, &q).await
                 } else {
-                    eval::eval_literal_select(&q)
+                    eval::eval_literal_select(&q).await
                 }
             }
-            Statement::CreateTable(ct) => exec::create_table(sess, &self.vindex, ct).await,
+            Statement::CreateTable(ct) => {
+                Box::pin(exec::create_table(sess, &self.vindex, ct)).await
+            }
             Statement::Truncate { table_names, .. } => {
                 let name = table_names
                     .first()
@@ -2853,11 +4329,22 @@ impl Engine {
                 or_replace,
                 ..
             } => exec::create_view(sess, &name, &columns, &query, or_replace).await,
-            Statement::CreateIndex(ci) => exec::create_index(sess, ci).await.map(with_records_info),
+            Statement::CreateIndex(ci) => Box::pin(exec::create_index(sess, ci))
+                .await
+                .map(with_records_info),
             Statement::AlterTable {
                 name, operations, ..
             } => {
-                let r = exec::alter_table(sess, &name, &operations).await?;
+                let r = Box::pin(exec::alter_table(sess, &name, &operations)).await?;
+                for operation in &operations {
+                    if let sqlparser::ast::AlterTableOperation::RenameTable { table_name } =
+                        operation
+                    {
+                        let old = exec::object_ident(sess, &name)?;
+                        let new = exec::object_ident(sess, table_name)?;
+                        sess.rename_held_lock(&old, &new).await?;
+                    }
+                }
                 // A rename alone answers without MySQL's info, as MySQL's does.
                 Ok(match operations.as_slice() {
                     [sqlparser::ast::AlterTableOperation::RenameTable { .. }] => r,
@@ -2915,24 +4402,52 @@ impl Engine {
                 object_type: sqlparser::ast::ObjectType::Table,
                 names,
                 if_exists,
+                temporary,
                 ..
             } => {
-                let table_names = names
-                    .iter()
-                    .map(|name| exec::stored_table_ident(sess, name))
-                    .collect::<Result<Vec<_>>>()?;
-                if !if_exists {
-                    for name in &table_names {
-                        if !catalog::exists(sess, name).await? {
-                            return Err(Error::Catalog(
-                                CatalogError::Missing,
-                                format!("no such table: {name}"),
-                            ));
-                        }
+                // Each name drops the session's temporary table of that name
+                // if it has one, the table in the database if not; `DROP
+                // TEMPORARY TABLE` drops only temporary tables, as in MySQL.
+                // A missing table drops nothing: 1051 names every one.
+                let mut targets = Vec::with_capacity(names.len());
+                let mut missing = Vec::new();
+                for name in names {
+                    let client = exec::object_ident(sess, &name)?;
+                    match sess.temp_table(&client) {
+                        Some(stored) => targets.push((client, stored, true)),
+                        None if temporary => missing.push(client),
+                        None if !catalog::exists(sess, &client).await? => missing.push(client),
+                        None => targets.push((client.clone(), client, false)),
                     }
                 }
-                for name in table_names {
-                    exec::drop_table(sess, &name, true).await?;
+                let database = sess.database();
+                if if_exists {
+                    // A note for each, as MySQL raises them.
+                    for table in &missing {
+                        diag::note(1051, || format!("Unknown table '{database}.{table}'"));
+                    }
+                } else if !missing.is_empty() {
+                    return Err(Error::BadTable(
+                        missing
+                            .iter()
+                            .map(|table| format!("{database}.{table}"))
+                            .collect::<Vec<_>>()
+                            .join(","),
+                    ));
+                }
+                let dropped: Vec<String> = targets
+                    .iter()
+                    .filter(|(_, _, temp)| !temp)
+                    .map(|(_, stored, _)| stored.clone())
+                    .collect();
+                exec::refuse_referenced(sess, &dropped, false).await?;
+                for (client, stored, temp) in targets {
+                    if temp {
+                        exec::drop_temp_table_storage(sess, &stored).await?;
+                        sess.forget_dropped_temp_table(&client, &stored);
+                    } else {
+                        exec::drop_table(sess, &stored, true).await?;
+                    }
                 }
                 Ok(QueryResult::Affected(0))
             }
@@ -2946,14 +4461,16 @@ impl Engine {
                     .iter()
                     .map(|name| exec::stored_table_ident(sess, name))
                     .collect::<Result<Vec<_>>>()?;
-                if !if_exists {
-                    for name in &view_names {
-                        if catalog::load_view(sess, name).await?.is_none() {
+                for name in &view_names {
+                    if catalog::load_view(sess, name).await?.is_none() {
+                        if !if_exists {
                             return Err(Error::Catalog(
                                 CatalogError::Missing,
                                 format!("no such view: {name}"),
                             ));
                         }
+                        let database = sess.database();
+                        diag::note(1051, || format!("Unknown table '{database}.{name}'"));
                     }
                 }
                 for name in view_names {
@@ -2962,6 +4479,7 @@ impl Engine {
                 Ok(QueryResult::Affected(0))
             }
             Statement::StartTransaction { modes, .. } => {
+                release_table_locks_for_transaction(sess);
                 let access = modes.iter().rev().find_map(|mode| match mode {
                     sqlparser::ast::TransactionMode::AccessMode(access) => {
                         Some(*access == sqlparser::ast::TransactionAccessMode::ReadOnly)
@@ -3008,13 +4526,25 @@ impl Engine {
             }
             Statement::ShowCreate { obj_type, obj_name } => {
                 use sqlparser::ast::ShowCreateObject;
-                let name = exec::stored_table_ident(sess, &obj_name)?;
+                // MySQL names a routine it does not have without its database.
+                let routine = match obj_type {
+                    ShowCreateObject::Procedure => Some("PROCEDURE"),
+                    ShowCreateObject::Function => Some("FUNCTION"),
+                    _ => None,
+                };
+                let name = match (exec::stored_table_ident(sess, &obj_name), routine) {
+                    (Err(Error::UnknownDatabase(_)), Some(kind)) => {
+                        let name = obj_name.0.last().map(|ident| ident.value.clone());
+                        Err(Error::RoutineMissing(kind, name.unwrap_or_default()))
+                    }
+                    (name, _) => name,
+                }?;
                 match obj_type {
                     // A view answers SHOW CREATE TABLE as SHOW CREATE VIEW, as
                     // in MySQL; mysqldump asks for every view this way.
                     ShowCreateObject::Table => match exec::show_create_view(sess, &name).await? {
                         Some(view) => Ok(view),
-                        None => exec::show_create_table(sess, &name).await,
+                        None => Box::pin(exec::show_create_table(sess, &name)).await,
                     },
                     ShowCreateObject::View => match exec::show_create_view(sess, &name).await? {
                         Some(view) => Ok(view),
@@ -3027,15 +4557,24 @@ impl Engine {
                         )),
                     },
                     ShowCreateObject::Trigger => exec::show_create_trigger(sess, &name).await,
-                    ShowCreateObject::Procedure => exec::show_create_procedure(sess, &name).await,
-                    // Stored functions are not supported, so none exists.
-                    ShowCreateObject::Function => Err(Error::RoutineMissing("FUNCTION", name)),
+                    ShowCreateObject::Procedure => {
+                        exec::show_create_routine(sess, RoutineKind::Procedure, &name).await
+                    }
+                    ShowCreateObject::Function => {
+                        exec::show_create_routine(sess, RoutineKind::Function, &name).await
+                    }
                     ShowCreateObject::Event => {
                         Err(Error::Unsupported("events are not supported".into()))
                     }
                 }
             }
-            Statement::ShowColumns { show_options, .. } => {
+            Statement::ShowColumns {
+                full, show_options, ..
+            } => {
+                use sqlparser::ast::ShowStatementFilterPosition as Position;
+                let filter = show_options.filter_position.map(|position| match position {
+                    Position::Infix(filter) | Position::Suffix(filter) => filter,
+                });
                 let name = show_options
                     .show_in
                     .and_then(|si| si.parent_name)
@@ -3046,16 +4585,23 @@ impl Engine {
                         )
                     })?;
                 let name = exec::stored_table_ident(sess, &name)?;
-                exec::show_columns(sess, &self.vindex, &name).await
+                Box::pin(exec::show_columns(
+                    sess,
+                    &self.vindex,
+                    &name,
+                    full,
+                    filter.as_ref(),
+                ))
+                .await
             }
             Statement::ExplainTable { table_name, .. } => {
                 let name = exec::stored_table_ident(sess, &table_name)?;
-                exec::show_columns(sess, &self.vindex, &name).await
+                Box::pin(exec::show_columns(sess, &self.vindex, &name, false, None)).await
             }
             Statement::SetVariable {
                 variables, value, ..
             } => {
-                self.apply_session_variables(sess, variables, value).await?;
+                Box::pin(self.apply_session_variables(sess, variables, value)).await?;
                 Ok(QueryResult::empty_ok())
             }
             // ElyraSQL always uses utf8mb4, so changing its connection encoding
@@ -3112,7 +4658,9 @@ impl Engine {
                 drop_database_result(&sess.database(), if_exists, target.as_deref())
             }
             // Session/introspection queries GUI tools and ORMs fire on connect.
-            Statement::ShowVariables { filter, .. } => exec::show_variables(sess, filter.as_ref()),
+            Statement::ShowVariables { filter, global, .. } => {
+                exec::show_variables(sess, filter.as_ref(), global)
+            }
             Statement::ShowStatus { filter, .. } => exec::show_status(filter.as_ref()),
             Statement::ShowCollation { filter } => exec::show_collation(filter.as_ref()),
             Statement::ShowDatabases { .. } => exec::show_databases(sess),
@@ -3123,7 +4671,15 @@ impl Engine {
                     .collect::<Vec<_>>()
                     .join(" ");
                 match kw.as_str() {
-                    "warnings" | "errors" => exec::show_warnings(),
+                    "warnings" | "errors" => Ok(show_diagnostics(
+                        sess.diagnostics(),
+                        diag::DiagnosticStatement {
+                            count: false,
+                            errors: kw == "errors",
+                            offset: 0,
+                            limit: None,
+                        },
+                    )),
                     _ if kw.starts_with("table status") => {
                         exec::show_table_status(sess, None).await
                     }
@@ -3152,6 +4708,8 @@ impl Engine {
         }
         for (variable, expr) in variables.into_iter().zip(values) {
             let name = session_variable_name(&variable);
+            let scope = setvar::Scope::Session;
+            setvar::check_target(scope, &name)?;
             let value = match scalar_subquery(&expr) {
                 // `SET sql_mode = (SELECT CONCAT(@@sql_mode, ',...'))` is how
                 // sqlx opens every connection. The scalar evaluator has no
@@ -3162,63 +4720,99 @@ impl Engine {
                 // in this position is a query like any other: run it, and
                 // require the one row and one column MySQL requires.
                 Some(query) => self.set_value_from_query(sess, query).await?,
+                None if is_default_keyword(&expr) => sess.system_var(&format!("global.{name}")),
+                None if storedfn::text_calls(&expr.to_string()) => {
+                    let query = exec::parse_query(&format!("SELECT {expr}"))?;
+                    self.set_value_from_query(sess, &query).await?
+                }
                 None => set_expression_value(&expr)?,
             };
-            match name.as_str() {
-                "autocommit" => {
-                    sess.set_autocommit(session_bool(&value, "autocommit")?)
-                        .await?
-                }
-                "sql_mode" => sess.set_sql_mode(session_text(value, "sql_mode")?),
-                "foreign_key_checks" => {
-                    sess.set_foreign_key_checks(session_bool(&value, "foreign_key_checks")?)
-                }
-                "group_concat_max_len" => {
-                    sess.set_group_concat_max_len(session_usize(&value, "group_concat_max_len")?)
-                }
-                "transaction_isolation" | "tx_isolation" => {
-                    sess.set_transaction_isolation(&session_text(value, "transaction_isolation")?)?
-                }
-                "transaction_read_only" | "tx_read_only" => {
-                    sess.set_session_read_only(session_bool(&value, "transaction_read_only")?)
-                }
-                "time_zone" => sess.set_time_zone(&session_text(value, "time_zone")?)?,
-                // The connection's character sets, as `SET NAMES` sets them:
-                // accepted, and the server goes on speaking utf8mb4, which is
-                // what `@@character_set_client` and the rest report. `sql_notes`
-                // (there are no notes to suppress) and `unique_checks` (keys are
-                // always checked) are accepted the same way. mysqldump saves,
-                // sets and restores all of them around every table and view.
-                // `information_schema_stats_expiry` is how long MySQL may serve
-                // cached table statistics; ElyraSQL computes them on every
-                // read, so any expiry is already met. mysqldump sets it to 0
-                // before anything else, and then raises the network timeouts
-                // to a day; ElyraSQL never closes a connection for a slow read
-                // or write, so there is nothing to raise.
-                "character_set_client"
-                | "character_set_results"
-                | "character_set_connection"
-                | "collation_connection"
-                | "information_schema_stats_expiry"
-                | "net_read_timeout"
-                | "net_write_timeout"
-                | "sql_notes"
-                | "unique_checks" => {}
-                // `SHOW CREATE` always quotes names, which is what 1 asks for;
-                // mysqldump sets it before every table.
-                "sql_quote_show_create" => {
-                    if !session_bool(&value, "sql_quote_show_create")? {
-                        return Err(Error::Unsupported(
-                            "sql_quote_show_create = 0: SHOW CREATE always quotes names".into(),
-                        ));
+            let setting = setvar::check_value(scope, &name, value, sess.system_var(&name))?;
+            take_session_setting(sess, &setting).await?;
+        }
+        Ok(())
+    }
+
+    /// `SET` of several variables, or of global ones. As in MySQL, every name
+    /// and value is checked, and every value read, before any is set.
+    async fn set_variables(
+        &self,
+        list: Vec<setvar::Assignment>,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<()> {
+        use setvar::Scope;
+        let variables = || list.iter().filter_map(|a| a.variable.as_ref());
+        for (scope, name) in variables() {
+            setvar::check_target(*scope, name)?;
+        }
+        if variables().any(|(scope, _)| *scope != Scope::Session) {
+            self.require_variables_admin(privilege, user, sess).await?;
+        }
+        if variables().any(|(scope, _)| *scope == Scope::Persist) {
+            return Err(Error::Unsupported(
+                "SET PERSIST: a global value lasts until the server stops; use SET GLOBAL".into(),
+            ));
+        }
+        let uvars = sess.user_vars_snapshot();
+        let mut settings = Vec::with_capacity(list.len());
+        for assignment in &list {
+            let text = exec::substitute_uvars(&assignment.value, &uvars);
+            let text = exec::substitute_system_vars(&text, |name| sess.system_var(name));
+            let Some((scope, name)) = &assignment.variable else {
+                let value = self.scalar_collated(&text, privilege, user, sess).await?;
+                settings.push((assignment, Err(value)));
+                continue;
+            };
+            let global = sess.system_var(&format!("global.{name}"));
+            let now = match scope {
+                Scope::Session => sess.system_var(name),
+                _ => global.clone(),
+            };
+            let value = match spanned_tokens(&text).as_slice() {
+                [(SpanTok::Word, _)] if text.trim().eq_ignore_ascii_case("default") => {
+                    match scope {
+                        Scope::Session => global,
+                        _ => setvar::default_value(name).unwrap_or(Value::Null),
                     }
                 }
-                unsupported => {
-                    return Err(Error::Unsupported(format!(
-                        "session variable is not supported: {unsupported}"
-                    )))
+                // A bare word is its own value: `SET autocommit = ON`.
+                [(SpanTok::Word, range)] if is_bare_word(&text[range.clone()]) => {
+                    Value::Text(text[range.clone()].to_string())
                 }
+                _ => self.scalar(&text, privilege, user, sess).await?,
+            };
+            let setting = setvar::check_value(*scope, name, value, now)?;
+            settings.push((assignment, Ok(setting)));
+        }
+        for (assignment, setting) in settings {
+            match (setting, &assignment.variable) {
+                (Err((value, collation)), _) => {
+                    let name = assignment.target.trim_start_matches('@').trim();
+                    sess.set_user_var_as(name, value, collation);
+                }
+                (Ok(setting), Some((Scope::Session, _))) => {
+                    take_session_setting(sess, &setting).await?;
+                }
+                (Ok(setting), _) if setting.is_kept() => self.globals.set(&setting),
+                _ => {}
             }
+        }
+        Ok(())
+    }
+
+    /// 1227 unless the account may set global variables.
+    async fn require_variables_admin(
+        &self,
+        privilege: Privilege,
+        user: &str,
+        sess: &Session,
+    ) -> Result<()> {
+        if self.statement_privilege(privilege, user, sess).await? < Privilege::Admin {
+            return Err(Error::SpecificAccessDenied(
+                "SUPER or SYSTEM_VARIABLES_ADMIN",
+            ));
         }
         Ok(())
     }
@@ -3254,17 +4848,82 @@ impl Engine {
     }
 }
 
+/// The result of a diagnostic statement (see `crate::diag`): the conditions
+/// of the last statement, or their count, as MySQL lists them.
+fn show_diagnostics(
+    diagnostics: &diag::Diagnostics,
+    statement: diag::DiagnosticStatement,
+) -> QueryResult {
+    if statement.count {
+        let (name, count) = if statement.errors {
+            ("@@session.error_count", diagnostics.error_count())
+        } else {
+            ("@@session.warning_count", diagnostics.warning_count())
+        };
+        return QueryResult::scalar(name, ColumnType::UInt, Value::UInt(count));
+    }
+    let rows: Vec<Vec<Value>> = diagnostics
+        .conditions()
+        .into_iter()
+        .filter(|condition| !statement.errors || condition.level == diag::Level::Error)
+        .skip(statement.offset)
+        .take(statement.limit.unwrap_or(usize::MAX))
+        .map(|condition| {
+            vec![
+                Value::Text(condition.level.name().into()),
+                Value::UInt(u64::from(condition.code)),
+                Value::Text(condition.message),
+            ]
+        })
+        .collect();
+    let schema = Schema::new(vec![
+        elyra_core::ColumnDef::new("Level", ColumnType::Text, false),
+        elyra_core::ColumnDef::new("Code", ColumnType::UInt, false),
+        elyra_core::ColumnDef::new("Message", ColumnType::Text, false),
+    ]);
+    QueryResult::Rows(RowStream::literal(schema, rows))
+}
+
+/// Whether the parser reads `sql` as `SHOW WARNINGS` or `SHOW ERRORS`.
+fn parses_as_show_warnings(sql: &str) -> bool {
+    let Ok(statements) = sqlparser::parser::Parser::parse_sql(&MySqlDialect {}, sql) else {
+        return false;
+    };
+    matches!(statements.as_slice(), [Statement::ShowVariable { variable }]
+        if variable.len() == 1
+            && ["warnings", "errors"]
+                .iter()
+                .any(|word| variable[0].value.eq_ignore_ascii_case(word)))
+}
+
+/// Put the statement's warning count in its info text, which the statement
+/// wrote before its rows' warnings were all counted: `Records: 2
+/// Duplicates: 0  Warnings: 1`.
+fn count_warnings(info: &mut String, warnings: u64) {
+    if let Some(at) = info.rfind("Warnings: ") {
+        info.truncate(at + "Warnings: ".len());
+        info.push_str(&warnings.to_string());
+    }
+}
+
 /// A prepared statement's text passes and parse, done once (see
 /// [`Engine::prepare_plan`]).
 #[derive(Clone)]
 pub struct PreparedPlan {
     frontend: Frontend,
     params: usize,
+    /// Whether it may have a window function, whose arguments MySQL's grammar
+    /// limits: checked with a query's own literals put in (`NTILE(2)` is one,
+    /// `NTILE('2')` a syntax error of the same plan).
+    windows: bool,
     ansi_quotes: bool,
     writes: bool,
     /// For a SELECT: when its column check last passed. Shared by the clones
     /// of a plan, as by the sessions that run it from the plan cache.
     columns_checked: Option<std::sync::Arc<ColumnsChecked>>,
+    /// The names `temporal::rewrite` gave select items from the statement's
+    /// text, which hold its placeholders (see `temporal::bind_item_names`).
+    item_names: std::sync::Arc<[String]>,
 }
 
 /// When a plan's query last passed the column check `execute_stmt` runs
@@ -3285,8 +4944,12 @@ impl ColumnsChecked {
     /// now: the current one, through the caches (`schema_cache_ok`: not a
     /// transaction that wrote schema, or began before a schema change), in
     /// the same database.
+    ///
+    /// Never with temporary tables: a name the query uses may be one of
+    /// them, with columns of its own (and the plan is the server's).
     fn holds(&self, sess: &Session) -> bool {
         sess.schema_cache_ok()
+            && !sess.has_temp_tables()
             && self
                 .0
                 .lock()
@@ -3301,7 +4964,7 @@ impl ColumnsChecked {
     /// before it): a schema change committed since moved the tag on, so a
     /// later `holds` checks again.
     fn record(&self, tag: catalog::CacheTag, sess: &Session) {
-        if sess.schema_cache_ok() {
+        if sess.schema_cache_ok() && !sess.has_temp_tables() {
             *self.0.lock().unwrap() = Some((tag, sess.database()));
         }
     }
@@ -3325,7 +4988,7 @@ fn literal_expr(literal: &str) -> Option<sqlparser::ast::Expr> {
         .parse_expr()
         .ok()?;
     let plain = match &expr {
-        Expr::Value(_) => true,
+        Expr::Value(_) | Expr::IntroducedString { .. } => true,
         Expr::UnaryOp {
             op: UnaryOperator::Minus,
             expr,
@@ -3386,13 +5049,34 @@ fn plain_literal_expr(literal: &str) -> Option<sqlparser::ast::Expr> {
     })
 }
 
+/// What a materialized view runs (see [`Engine::matview_definition`]).
+struct MatviewSql {
+    /// `CREATE TABLE <name> AS <query>`.
+    ctas: String,
+    /// The query, as stored and run.
+    query: String,
+    /// The query, parsed.
+    select: Statement,
+}
+
+/// `name` as an identifier in SQL text: in backticks, each backtick doubled.
+fn quote_ident(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
 /// A statement through the text passes and the parse (see
 /// `Engine::parse_frontend`).
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Frontend {
     statements: Vec<Statement>,
     update_modifiers: Option<UpdateModifiers>,
     dml_limit: Option<usize>,
+    extras: stmtform::Extras,
+}
+
+/// The UPDATE or DELETE in `sql`, a `WITH ... UPDATE` or `WITH ... DELETE`.
+pub fn write_after_with(sql: &str) -> Option<&str> {
+    ctewrite::split(sql).ok().flatten().map(|at| &sql[at..])
 }
 
 /// The query inside `(SELECT ...)` when a SET value is a scalar subquery.
@@ -3458,6 +5142,12 @@ fn session_variable_name(variable: &sqlparser::ast::ObjectName) -> String {
     parts.join(".")
 }
 
+/// `DEFAULT` as the value of a `SET`, unquoted.
+fn is_default_keyword(expr: &sqlparser::ast::Expr) -> bool {
+    matches!(expr, sqlparser::ast::Expr::Identifier(identifier)
+        if identifier.quote_style.is_none() && identifier.value.eq_ignore_ascii_case("default"))
+}
+
 fn set_expression_value(expr: &sqlparser::ast::Expr) -> Result<Value> {
     // A bare word assigned to a system variable is its value, as in MySQL:
     // `SET autocommit = ON`, `SET character_set_client = utf8mb4`.
@@ -3473,50 +5163,44 @@ fn set_expression_value(expr: &sqlparser::ast::Expr) -> Result<Value> {
     eval::eval_expr(expr)
 }
 
-/// The assignments of `SET a = 1, @b = 2, ...` when it has more than one, as
-/// `(target, value)`; `None` for a single assignment, and for the `SET` forms
-/// whose commas do not separate assignments (`SET ROLE a, b`, `SET NAMES ...`,
-/// `SET TRANSACTION ...`, `SET PASSWORD ...`).
-fn set_assignment_list(sql: &str) -> Option<Vec<(String, String)>> {
-    let body = sql.trim().trim_end_matches(';');
-    if !crate::sqllex::keyword_at(body, 0, "set") {
-        return None;
+/// Whether `word`, the whole value of a variable, stands for itself.
+fn is_bare_word(word: &str) -> bool {
+    !word.starts_with(|c: char| c.is_ascii_digit())
+        && !["null", "true", "false"]
+            .iter()
+            .any(|literal| word.eq_ignore_ascii_case(literal))
+}
+
+/// Set a variable of the session.
+async fn take_session_setting(sess: &Session, setting: &setvar::Setting) -> Result<()> {
+    if setting.name == "autocommit" {
+        sess.set_autocommit(setting.number() == 1).await?;
+    } else if setting.sets() {
+        sess.take_setting(setting)?;
+    } else if setting.is_kept() {
+        sess.keep_setting(setting);
     }
-    let rest = body[3..].trim_start();
-    for form in [
-        "names",
-        "character",
-        "charset",
-        "role",
-        "default",
-        "password",
-        "transaction",
-    ] {
-        if crate::sqllex::keyword_at(rest, 0, form) {
-            return None;
+    Ok(())
+}
+
+/// `RESET PERSIST [[IF EXISTS] name]`: 3615 for a name, a warning with `IF
+/// EXISTS`, since no variable is persisted. `None` for anything else.
+fn reset_persist(sql: &str) -> Option<Result<()>> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let words: Vec<&str> = sql.split_ascii_whitespace().collect();
+    let missing = |name: &str| {
+        let name = name.trim_matches('`');
+        format!("Variable {name} does not exist in persisted config file")
+    };
+    Some(match words[2..] {
+        [] => Ok(()),
+        [name] => Err(Error::Raised(3615, missing(name))),
+        [a, b, name] if a.eq_ignore_ascii_case("if") && b.eq_ignore_ascii_case("exists") => {
+            diag::warning(3615, || missing(name));
+            Ok(())
         }
-    }
-    for scope in ["session", "global", "local", "persist"] {
-        if crate::sqllex::keyword_at(rest, 0, scope)
-            && crate::sqllex::keyword_at(rest[scope.len()..].trim_start(), 0, "transaction")
-        {
-            return None;
-        }
-    }
-    let parts = crate::sqllex::split_top_level(rest, ',');
-    if parts.len() < 2 {
-        return None;
-    }
-    // Every part must be an assignment; otherwise this is not a list.
-    parts
-        .iter()
-        .map(|p| {
-            let eq = crate::sqllex::find_top_level(p, |_, c| c.byte == b'=')?;
-            // `@a := 1` is the same assignment.
-            let target = p[..eq].trim().trim_end_matches(':').trim();
-            Some((target.to_string(), p[eq + 1..].trim().to_string()))
-        })
-        .collect()
+        _ => return None,
+    })
 }
 
 /// The table of `ALTER TABLE t {DISABLE|ENABLE} KEYS`, unquoted, or `None`.
@@ -3545,70 +5229,14 @@ fn alter_table_keys(sql: &str) -> Option<String> {
     Some(original.to_string())
 }
 
-fn session_bool(value: &Value, variable: &str) -> Result<bool> {
-    match value {
-        Value::Bool(value) => Ok(*value),
-        Value::Int(0) | Value::UInt(0) => Ok(false),
-        Value::Int(1) | Value::UInt(1) => Ok(true),
-        Value::Text(value) | Value::Json(value)
-            if matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "0" | "off" | "false" | "no"
-            ) =>
-        {
-            Ok(false)
-        }
-        Value::Text(value) | Value::Json(value)
-            if matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "on" | "true" | "yes"
-            ) =>
-        {
-            Ok(true)
-        }
-        _ => Err(Error::Query(format!(
-            "{variable} expects ON/OFF or 0/1, got {value:?}"
-        ))),
-    }
-}
-
-fn session_text(value: Value, variable: &str) -> Result<String> {
-    match value {
-        Value::Null => Ok(String::new()),
-        value @ (Value::Text(_) | Value::Json(_)) => Ok(value.to_wire_string().unwrap_or_default()),
-        other => Err(Error::Query(format!(
-            "{variable} expects a string, got {other:?}"
-        ))),
-    }
-}
-
-fn session_usize(value: &Value, variable: &str) -> Result<usize> {
-    let value = match value {
-        Value::Int(value) if *value >= 0 => *value as u64,
-        Value::UInt(value) => *value,
-        Value::Text(value) | Value::Json(value) => value.trim().parse::<u64>().map_err(|_| {
-            Error::Query(format!(
-                "{variable} expects a non-negative integer, got {value:?}"
-            ))
-        })?,
-        _ => {
-            return Err(Error::Query(format!(
-                "{variable} expects a non-negative integer, got {value:?}"
-            )))
-        }
-    };
-    usize::try_from(value)
-        .map_err(|_| Error::OutOfRange(format!("{variable} is too large: {value}")))
-}
-
-/// `SET [SESSION | LOCAL] TRANSACTION <characteristic> [, <characteristic>]`,
+/// `SET [SESSION | LOCAL | GLOBAL] TRANSACTION <characteristic> [, <characteristic>]`,
 /// where a characteristic is `ISOLATION LEVEL <level>`, `READ ONLY` or `READ
 /// WRITE`. `session` is false for the unscoped form, which MySQL aims at the
 /// next transaction only. sqlparser does not accept MySQL's spellings of these,
-/// so they are read here. `None` when the statement is not this form at all
-/// (`SET GLOBAL TRANSACTION` included, which stays unsupported).
+/// so they are read here. `None` when the statement is not this form at all.
 struct TransactionCharacteristics {
     session: bool,
+    global: bool,
     isolation: Option<String>,
     read_only: Option<bool>,
 }
@@ -3621,7 +5249,8 @@ fn set_transaction_characteristics(sql: &str) -> Option<Result<TransactionCharac
     }
     let mut word = words.next()?;
     let session = word.eq_ignore_ascii_case("session") || word.eq_ignore_ascii_case("local");
-    if session {
+    let global = word.eq_ignore_ascii_case("global");
+    if session || global {
         word = words.next()?;
     }
     if !word.eq_ignore_ascii_case("transaction") {
@@ -3630,6 +5259,7 @@ fn set_transaction_characteristics(sql: &str) -> Option<Result<TransactionCharac
     let rest = words.collect::<Vec<_>>().join(" ");
     let mut characteristics = TransactionCharacteristics {
         session,
+        global,
         isolation: None,
         read_only: None,
     };
@@ -3707,6 +5337,7 @@ fn text_commits_implicitly(head: &str) -> bool {
         "grant ",
         "revoke ",
         "set password",
+        "set default role",
         "lock table",
         "flush ",
         "analyze ",
@@ -3796,6 +5427,7 @@ fn text_statement_writes(head: &str) -> bool {
         "load data",
         "grant ",
         "revoke ",
+        "set default role",
         "refresh materialized",
     ]
     .iter()
@@ -3810,6 +5442,14 @@ enum IntoTarget {
     Local(String),
 }
 
+/// Whether a statement whose first letters, in lower case, are `head` is a
+/// query [`split_select_into`] reads.
+fn starts_query(head: &str) -> bool {
+    ["select", "table", "values", "with"]
+        .iter()
+        .any(|word| head.starts_with(word))
+}
+
 /// Split `SELECT ... INTO a [, @b ...] ...` into the query without the INTO
 /// clause and its targets. MySQL accepts the clause after the select list or at
 /// the end; either way it is the top-level `INTO`, outside literals, comments
@@ -3818,7 +5458,14 @@ enum IntoTarget {
 fn split_select_into(sql: &str) -> Option<Result<(String, Vec<IntoTarget>)>> {
     use crate::sqllex::{find_top_level, keyword_at};
     let sql = sql.trim().trim_end_matches(';').trim_end();
-    if !keyword_at(sql, 0, "select") {
+    if !["select", "table", "values", "with"]
+        .iter()
+        .any(|word| keyword_at(sql, 0, word))
+    {
+        return None;
+    }
+    // `WITH ... INSERT INTO t`, which the parse refuses.
+    if !matches!(ctewrite::split(sql), Ok(None)) {
         return None;
     }
     let into = find_top_level(sql, |s, c| keyword_at(s, c.index, "into"))?;
@@ -3958,16 +5605,28 @@ pub(crate) fn rewrite_pipes<V: sqlparser::ast::VisitMut>(node: &mut V, concat: b
 /// bytes of `'x'`, and `_utf8mb4 'x'` (or `_utf8mb3`, `_utf8`) the string as
 /// it is, which every string here already is. mysqldump writes every BLOB
 /// value as `_binary '...'`, and the evaluator took neither form.
-fn rewrite_introducers(stmt: &mut Statement) {
+///
+/// A hex or bit literal without one is marked for [`hexlit::resolve`]; `true`
+/// when there is any.
+pub(crate) fn rewrite_introducers<V: sqlparser::ast::VisitMut>(stmt: &mut V) -> bool {
     use sqlparser::ast::{Expr, Value as SqlValue};
+    let mut marked = false;
     let _ = sqlparser::ast::visit_expressions_mut(stmt, |e| {
-        if let Expr::IntroducedString { introducer, value } = e {
+        if hexlit::mark(e) {
+            marked = true;
+        } else if let Expr::IntroducedString { introducer, value } = e {
             let replacement = match (introducer.to_ascii_lowercase().as_str(), &*value) {
                 ("_binary", SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s)) => {
                     let hex: String = s.bytes().map(|b| format!("{b:02x}")).collect();
                     Some(SqlValue::HexStringLiteral(hex))
                 }
                 ("_binary", SqlValue::HexStringLiteral(_)) => Some(value.clone()),
+                ("_utf8mb4" | "_utf8mb3" | "_utf8", SqlValue::HexStringLiteral(hex)) => {
+                    let text = hexlit::bytes(hex).and_then(|b| String::from_utf8(b).ok());
+                    // Bytes that are no text stay, for `hexlit` to refuse.
+                    marked |= text.is_none();
+                    text.map(SqlValue::SingleQuotedString)
+                }
                 ("_utf8mb4" | "_utf8mb3" | "_utf8", _) => Some(value.clone()),
                 _ => None,
             };
@@ -3977,6 +5636,7 @@ fn rewrite_introducers(stmt: &mut Statement) {
         }
         std::ops::ControlFlow::<()>::Continue(())
     });
+    marked
 }
 
 /// sqlparser accepts one SET assignment at a time, while MySQL accepts a
@@ -4098,11 +5758,24 @@ fn truthy(v: &Value) -> bool {
 /// caller set and accumulate into one across loop iterations. The condition and
 /// SET/DECLARE right-hand sides evaluate directly (not via `execute_as`, which
 /// resolves `@vars` itself), so they need this pre-pass.
-fn subst_proc(sql: &str, env: &std::collections::HashMap<String, Value>, sess: &Session) -> String {
-    exec::substitute_vars(
-        &exec::substitute_uvars(sql, &sess.user_vars_snapshot()),
-        env,
-    )
+fn subst_proc(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+    types: &std::collections::HashMap<String, vartype::VarType>,
+    sess: &Session,
+) -> String {
+    let sql = exec::substitute_uvars(sql, &sess.user_vars_snapshot());
+    // `@@name` reads the session's variable, as it does outside a body -- the
+    // routine's sql_mode for `@@sql_mode` -- and before the body's variables
+    // are put in, so that a parameter or local named `sql_mode` is not.
+    // An expression the body evaluates itself (`SET x = @@sql_mode`) used to
+    // read the server default.
+    let sql = if sql.contains("@@") {
+        exec::substitute_system_vars(&sql, |name| sess.system_var(name))
+    } else {
+        sql
+    };
+    exec::substitute_typed_vars(&sql, env, types)
 }
 
 fn object_name_last(name: &sqlparser::ast::ObjectName) -> Option<String> {
@@ -4336,7 +6009,15 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
             collect_col_refs(expr, out) && collect_col_refs(pattern, out)
         }
         Function(f) => {
-            use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+            use sqlparser::ast::{
+                FunctionArg, FunctionArgExpr, FunctionArgumentClause, FunctionArguments, WindowType,
+            };
+            // What a window sorts by shows in its values.
+            if let Some(WindowType::WindowSpec(spec)) = &f.over {
+                if !collect_window_refs(spec, out) {
+                    return false;
+                }
+            }
             if let FunctionArguments::List(list) = &f.args {
                 for a in &list.args {
                     match a {
@@ -4354,7 +6035,18 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
                         _ => return false,
                     }
                 }
-                true
+                // Nor does the order leave the values out: `GROUP_CONCAT(id
+                // ORDER BY secret)`.
+                list.clauses.iter().all(|clause| match clause {
+                    FunctionArgumentClause::OrderBy(order) => {
+                        order.iter().all(|o| collect_col_refs(&o.expr, out))
+                    }
+                    FunctionArgumentClause::Separator(_)
+                    | FunctionArgumentClause::IgnoreOrRespectNulls(_) => true,
+                    _ => false,
+                }) && f.filter.is_none()
+                    && f.within_group.is_empty()
+                    && matches!(f.parameters, FunctionArguments::None)
             } else {
                 false
             }
@@ -4387,6 +6079,14 @@ fn collect_col_refs(e: &sqlparser::ast::Expr, out: &mut Vec<String>) -> bool {
         }
         _ => false, // unknown node: be conservative
     }
+}
+
+/// [`collect_col_refs`] of a window: its frame names no column.
+fn collect_window_refs(spec: &sqlparser::ast::WindowSpec, out: &mut Vec<String>) -> bool {
+    spec.partition_by
+        .iter()
+        .chain(spec.order_by.iter().map(|order| &order.expr))
+        .all(|expr| collect_col_refs(expr, out))
 }
 
 /// Allocation-free ASCII case-insensitive substring search.
@@ -4547,7 +6247,19 @@ fn read_relations(stmt: &Statement) -> Vec<String> {
             let mut v = ins.source.as_ref().map(relations).unwrap_or_default();
             if let Some(on) = &ins.on {
                 v.extend(relations(on));
-                v.push(ins.table_name.clone());
+                // `ON DUPLICATE KEY UPDATE c = <literal>` reads nothing of the
+                // row it updates, and MySQL asks no SELECT for it; any other
+                // expression may (`c = c + 1`, `VALUES(c)`), and takes SELECT
+                // on the table.
+                let reads_row = match on {
+                    sqlparser::ast::OnInsert::DuplicateKeyUpdate(assignments) => assignments
+                        .iter()
+                        .any(|a| !matches!(a.value, Expr::Value(_))),
+                    _ => true,
+                };
+                if reads_row {
+                    v.push(ins.table_name.clone());
+                }
             }
             v
         }
@@ -4611,6 +6323,37 @@ fn read_relations(stmt: &Statement) -> Vec<String> {
     tables
 }
 
+/// The `mysql` grant tables `stmt` reads: `user`, `db`, `role_edges` and
+/// `default_roles`, every one ElyraSQL has. MySQL lets only an account with
+/// SELECT on them (or on `mysql.*` or `*.*`) read them: 1142 otherwise.
+fn grant_tables_read(stmt: &Statement) -> Vec<String> {
+    use sqlparser::ast::{ObjectName, Visit, Visitor};
+    use std::ops::ControlFlow;
+
+    #[derive(Default)]
+    struct Relations(Vec<String>);
+    impl Visitor for Relations {
+        type Break = ();
+        fn pre_visit_relation(&mut self, relation: &ObjectName) -> ControlFlow<()> {
+            if let [schema, table] = relation.0.as_slice() {
+                let table = table.value.to_ascii_lowercase();
+                if schema.value.eq_ignore_ascii_case("mysql")
+                    && matches!(
+                        table.as_str(),
+                        "user" | "db" | "role_edges" | "default_roles"
+                    )
+                {
+                    self.0.push(table);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut r = Relations::default();
+    let _ = stmt.visit(&mut r);
+    r.0
+}
+
 /// The tables a statement uses, for table locks: those it writes, and those
 /// it reads besides (views by name, not yet expanded). Names that are no table
 /// or view -- a CTE, a system schema's -- are left out.
@@ -4664,22 +6407,108 @@ fn check_own_locks(
             | Statement::Update { .. }
             | Statement::Delete(_)
     );
-    if !dml || !sess.holds_table_locks() || sess.in_routine() {
+    if !sess.holds_table_locks() || sess.in_trigger() {
         return Ok(());
     }
-    for t in &access.writes {
-        match sess.held_lock(t) {
-            Some(lockmgr::LockMode::Exclusive) => {}
-            Some(lockmgr::LockMode::Shared) => return Err(Error::TableLockedForRead(t.clone())),
-            None => return Err(Error::TableNotLocked(t.clone())),
-        }
+    if let Some(checked) = ddl_own_locks(sess, stmt) {
+        return checked;
     }
-    for t in &access.reads {
-        if sess.held_lock(t).is_none() {
-            return Err(Error::TableNotLocked(t.clone()));
+    if !dml {
+        return Ok(());
+    }
+    // A temporary table is not locked, nor needs to be: it used to be
+    // refused (1100).
+    let temporary = |t: &str| session::is_temp_table_name(t) || sess.temp_table(t).is_some();
+    for t in &access.writes {
+        own_write_lock(sess, t)?;
+    }
+    // `SELECT ... FOR UPDATE` writes, to MySQL's locks: 1099 under READ.
+    let for_update = matches!(stmt, Statement::Query(q) if q.locks.iter().any(|l| {
+        l.lock_type == sqlparser::ast::LockType::Update
+    }));
+    for t in access.reads.iter().filter(|t| !temporary(t)) {
+        match sess.held_lock(t) {
+            None => return Err(Error::TableNotLocked(t.clone())),
+            Some(lockmgr::LockMode::Shared) if for_update => {
+                return Err(Error::TableLockedForRead(t.clone()))
+            }
+            Some(_) => {}
         }
     }
     Ok(())
+}
+
+/// `START TRANSACTION` / `BEGIN` releases the session's `LOCK TABLES` locks,
+/// as in MySQL; a global read lock stays. They used to be kept, and the
+/// transaction could use only the tables locked.
+fn release_table_locks_for_transaction(sess: &Session) {
+    if sess.holds_table_locks() && !sess.in_routine() {
+        sess.release_table_locks();
+    }
+}
+
+/// Under this session's `LOCK TABLES`, a statement that changes table
+/// `table` needs it locked `WRITE`: 1099 for a `READ` lock, 1100 for none, as
+/// in MySQL. A temporary table needs no lock.
+fn own_write_lock(sess: &Session, table: &str) -> Result<()> {
+    if !sess.holds_table_locks()
+        || sess.in_trigger()
+        || session::is_temp_table_name(table)
+        || sess.temp_table(table).is_some()
+    {
+        return Ok(());
+    }
+    match sess.held_lock(table) {
+        Some(lockmgr::LockMode::Exclusive) => Ok(()),
+        Some(lockmgr::LockMode::Shared) => Err(Error::TableLockedForRead(table.to_string())),
+        None => Err(Error::TableNotLocked(table.to_string())),
+    }
+}
+
+/// What MySQL refuses of a schema statement under `LOCK TABLES`, or `None`
+/// for a statement that is none: `TRUNCATE`, `DROP TABLE`, `ALTER TABLE` and
+/// `CREATE INDEX` need their table locked `WRITE` (1099, 1100), `CREATE
+/// TABLE` makes a table that is not locked (1100), and `CREATE VIEW` cannot
+/// run at all (1192). A temporary table is not locked, nor needs to be. These
+/// all used to run, and dropped or changed a table another statement was
+/// told it held.
+fn ddl_own_locks(sess: &Session, stmt: &Statement) -> Option<Result<()>> {
+    use sqlparser::ast::ObjectType;
+    let write = |name: &sqlparser::ast::ObjectName| match exec::object_ident(sess, name) {
+        Ok(table) => own_write_lock(sess, &table),
+        // Another database's: the statement reports it.
+        Err(_) => Ok(()),
+    };
+    Some(match stmt {
+        Statement::Truncate { table_names, .. } => {
+            table_names.iter().try_for_each(|t| write(&t.name))
+        }
+        Statement::Drop {
+            object_type: ObjectType::Table,
+            names,
+            temporary: false,
+            ..
+        } => names.iter().try_for_each(write),
+        Statement::AlterTable { name, .. } => write(name),
+        Statement::CreateIndex(index) => write(&index.table_name),
+        Statement::CreateTable(table) if !table.temporary => {
+            match exec::object_ident(sess, &table.name) {
+                // `IF NOT EXISTS` of a table this session locked: nothing to
+                // create.
+                Ok(name) if table.if_not_exists && sess.held_lock(&name).is_some() => Ok(()),
+                // Under a global read lock as well, nothing is created: 1223.
+                Ok(_) if sess.under_global_read_lock() => Err(Error::ConflictingReadLock),
+                Ok(name) => Err(Error::TableNotLocked(name)),
+                Err(_) => Ok(()),
+            }
+        }
+        Statement::CreateView { .. } => Err(Error::Raised(
+            1192,
+            "Can't execute the given command because you have active locked tables or an active transaction"
+                .into(),
+        )),
+        _ => return None,
+    })
 }
 
 /// The statement-long locks to wait for: every table written, exclusively, and
@@ -4706,8 +6535,32 @@ async fn transient_locks(
     );
     Ok(strongest_locks(locks)
         .into_iter()
-        .filter(|(t, _)| sess.held_lock(t).is_none())
+        .filter(|(t, _)| sess.held_lock(t).is_none() && !sess.table_in_use(t))
         .collect())
+}
+
+/// The tables `stmt` uses, those its views read included.
+async fn used_tables(sess: &Session, stmt: &Statement) -> Result<Vec<String>> {
+    let access = lock_access(sess, stmt).await?;
+    let mut tables = base_tables(sess, &access.reads).await?;
+    tables.extend(access.writes);
+    tables.extend(access.reads);
+    for table in &mut tables {
+        if let Some(stored) = sess.temp_table(table) {
+            *table = stored;
+        }
+    }
+    Ok(tables)
+}
+
+/// MySQL's error for a trigger that writes a table in use around it.
+fn table_used_outside(table: &str) -> Error {
+    Error::Raised(
+        1442,
+        format!(
+            "Can't update table '{table}' in stored function/trigger because it is already used by statement which invoked this stored function/trigger."
+        ),
+    )
 }
 
 /// One lock per table, the strongest asked for, in name order.
@@ -4934,32 +6787,14 @@ async fn check_subquery_targets(sess: &Session, stmt: &Statement) -> Result<()> 
 /// table, if a column is unqualified), and a multi-table `DELETE` the tables
 /// it names before `FROM`.
 fn write_targets(stmt: &Statement) -> Vec<String> {
-    use sqlparser::ast::{AssignmentTarget, FromTable, TableFactor, TableWithJoins};
+    write_targets_by(stmt, &|_| None)
+}
 
-    /// `(alias or name, table)` for each table in `twj`, nested joins included.
-    fn factors(twj: &TableWithJoins, out: &mut Vec<(String, String)>) {
-        fn factor(tf: &TableFactor, out: &mut Vec<(String, String)>) {
-            match tf {
-                TableFactor::Table { name, alias, .. } => {
-                    if let Some(table) = object_name_last(name) {
-                        let key = alias
-                            .as_ref()
-                            .map(|a| a.name.value.clone())
-                            .unwrap_or_else(|| table.clone());
-                        out.push((key, table));
-                    }
-                }
-                TableFactor::NestedJoin {
-                    table_with_joins, ..
-                } => factors(table_with_joins, out),
-                _ => {}
-            }
-        }
-        factor(&twj.relation, out);
-        for join in &twj.joins {
-            factor(&join.relation, out);
-        }
-    }
+/// [`write_targets`], with `owner` naming the table that has an unqualified
+/// column, if it is one.
+fn write_targets_by(stmt: &Statement, owner: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    use sqlparser::ast::{AssignmentTarget, FromTable};
+
     fn resolve(names: &[(String, String)], qualifier: &str) -> Option<String> {
         names
             .iter()
@@ -4967,6 +6802,7 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
             .map(|(_, table)| table.clone())
     }
 
+    let names = joined_tables(stmt);
     let mut out: Vec<String> = match stmt {
         Statement::Update {
             table,
@@ -4974,20 +6810,16 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
             assignments,
             ..
         } if from.is_some() || !table.joins.is_empty() => {
-            let mut names = Vec::new();
-            factors(table, &mut names);
-            if let Some(from) = from {
-                factors(from, &mut names);
-            }
             let mut out = Vec::new();
             for a in assignments {
-                let qualified = match &a.target {
+                let written = match &a.target {
                     AssignmentTarget::ColumnName(n) if n.0.len() >= 2 => {
                         resolve(&names, &n.0[n.0.len() - 2].value)
                     }
+                    AssignmentTarget::ColumnName(n) => n.0.last().and_then(|c| owner(&c.value)),
                     _ => None,
                 };
-                match qualified {
+                match written {
                     Some(t) => out.push(t),
                     None => {
                         out.extend(names.iter().map(|(_, t)| t.clone()));
@@ -4997,20 +6829,22 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
             }
             out
         }
-        Statement::Delete(del) if !del.tables.is_empty() => {
-            let mut names = Vec::new();
+        Statement::Delete(del) if !del.tables.is_empty() => del
+            .tables
+            .iter()
+            .filter_map(object_name_last)
+            .map(|t| resolve(&names, &t).unwrap_or(t))
+            .collect(),
+        Statement::Delete(del) if del.using.is_some() => {
+            let mut named = Vec::new();
             match &del.from {
                 FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => {
-                    v.iter().for_each(|t| factors(t, &mut names))
+                    v.iter().for_each(|t| table_factors(t, &mut named))
                 }
             }
-            if let Some(using) = &del.using {
-                using.iter().for_each(|t| factors(t, &mut names));
-            }
-            del.tables
-                .iter()
-                .filter_map(object_name_last)
-                .map(|t| resolve(&names, &t).unwrap_or(t))
+            named
+                .into_iter()
+                .map(|(_, t)| resolve(&names, &t).unwrap_or(t))
                 .collect()
         }
         _ => stmt_targets(stmt),
@@ -5018,6 +6852,81 @@ fn write_targets(stmt: &Statement) -> Vec<String> {
     out.sort_unstable_by_key(|t| t.to_ascii_lowercase());
     out.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
     out
+}
+
+/// `(alias or name, table)` for each table in `twj`, nested joins included.
+fn table_factors(twj: &sqlparser::ast::TableWithJoins, out: &mut Vec<(String, String)>) {
+    use sqlparser::ast::TableFactor;
+    fn factor(tf: &TableFactor, out: &mut Vec<(String, String)>) {
+        match tf {
+            TableFactor::Table { name, alias, .. } => {
+                if let Some(table) = object_name_last(name) {
+                    let key = alias
+                        .as_ref()
+                        .map(|a| a.name.value.clone())
+                        .unwrap_or_else(|| table.clone());
+                    out.push((key, table));
+                }
+            }
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => table_factors(table_with_joins, out),
+            _ => {}
+        }
+    }
+    factor(&twj.relation, out);
+    for join in &twj.joins {
+        factor(&join.relation, out);
+    }
+}
+
+/// The tables a multi-table UPDATE or DELETE joins, as [`table_factors`] has
+/// them. None for any other statement.
+fn joined_tables(stmt: &Statement) -> Vec<(String, String)> {
+    use sqlparser::ast::FromTable;
+    let mut names = Vec::new();
+    match stmt {
+        Statement::Update { table, from, .. } if from.is_some() || !table.joins.is_empty() => {
+            table_factors(table, &mut names);
+            if let Some(from) = from {
+                table_factors(from, &mut names);
+            }
+        }
+        Statement::Delete(del) if !del.tables.is_empty() || del.using.is_some() => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &del.from;
+            for table in del.using.as_ref().unwrap_or(from) {
+                table_factors(table, &mut names);
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+/// The tables whose privileges a write needs. As [`stmt_targets`], but for a
+/// multi-table UPDATE or DELETE the tables it writes, an unqualified column
+/// being the one table's that has it.
+async fn privilege_targets(sess: &Session, stmt: &Statement) -> Result<Vec<String>> {
+    let joined = joined_tables(stmt);
+    if joined.is_empty() {
+        return Ok(stmt_targets(stmt));
+    }
+    let mut columns: Vec<(String, String)> = Vec::new();
+    for (_, table) in &joined {
+        if catalog::exists(sess, table).await? {
+            let def = catalog::load(sess, table).await?;
+            let names = def.schema.columns.iter().map(|c| c.name.clone());
+            columns.extend(names.map(|c| (c, table.clone())));
+        }
+    }
+    let owner = |column: &str| {
+        let mut having = columns
+            .iter()
+            .filter(|(c, _)| c.eq_ignore_ascii_case(column))
+            .map(|(_, table)| table.clone());
+        having.next().filter(|_| having.next().is_none())
+    };
+    Ok(write_targets_by(stmt, &owner))
 }
 
 /// The base tables a write/DDL statement targets (that must satisfy its
@@ -5031,8 +6940,9 @@ fn stmt_targets(stmt: &Statement) -> Vec<String> {
             table, from: None, ..
         } => single_base_table(table).into_iter().collect(),
         Statement::Delete(del) => {
-            // Only a simple single-table DELETE has a determinable target.
-            if !del.tables.is_empty() {
+            // Only a simple single-table DELETE has a determinable target:
+            // `DELETE FROM a USING t a` names an alias.
+            if !del.tables.is_empty() || del.using.is_some() {
                 return vec![];
             }
             let froms = match &del.from {
@@ -5060,138 +6970,373 @@ fn stmt_targets(stmt: &Statement) -> Vec<String> {
 }
 
 /// Parse `CREATE TRIGGER name {BEFORE|AFTER} {INSERT|UPDATE|DELETE} ON table
-/// FOR EACH ROW <body>`.
-fn parse_create_trigger(sql: &str) -> Result<catalog::TriggerDef> {
-    use catalog::TrigEvent;
-    let lower = sql.to_ascii_lowercase();
-    let after = lower
-        .find("trigger")
-        .map(|i| i + "trigger".len())
-        .ok_or_else(|| Error::Parse("malformed CREATE TRIGGER".into()))?;
-    // name is the first token after TRIGGER
-    let toks: Vec<&str> = sql[after..].split_whitespace().collect();
-    let name = toks
-        .first()
-        .map(|s| s.trim_matches(['`', '"']).to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires a name".into()))?;
-    // The timing/event clause lives before ` ON <table> `; restrict the search
-    // to the header so keywords inside the body (e.g. an INSERT statement) are
-    // not mistaken for the trigger event.
-    let on = lower
-        .find(" on ")
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires ON <table>".into()))?;
-    let header = &lower[..on];
-    let before = if header.contains(" before ") {
-        true
-    } else if header.contains(" after ") {
-        false
-    } else {
-        return Err(Error::Parse(
-            "CREATE TRIGGER requires BEFORE or AFTER".into(),
-        ));
+/// FOR EACH ROW [{FOLLOWS|PRECEDES} other] <body>`: the trigger, and where
+/// beside the other it goes (`true`: after it).
+#[allow(clippy::type_complexity)]
+fn parse_create_trigger(sql: &str) -> Result<(catalog::TriggerDef, Option<(bool, String)>)> {
+    let header =
+        proc::trigger_header(&mut proc::Tokens::new(sql)).map_err(|fail| fail.into_error(sql))?;
+    let trigger = catalog::TriggerDef {
+        // The caller names it and its table.
+        name: String::new(),
+        table: String::new(),
+        before: header.before,
+        event: header.event,
+        body: sql[header.body..]
+            .trim()
+            .trim_end_matches(';')
+            .trim()
+            .to_string(),
+        sql_mode: None,
+        definer: None,
+        created: None,
+        order: 0,
     };
-    let event = if header.contains("insert") {
-        TrigEvent::Insert
-    } else if header.contains("update") {
-        TrigEvent::Update
-    } else if header.contains("delete") {
-        TrigEvent::Delete
-    } else {
-        return Err(Error::Parse(
-            "CREATE TRIGGER requires INSERT, UPDATE or DELETE".into(),
-        ));
-    };
-    let table = sql[on + 4..]
-        .split_whitespace()
-        .next()
-        .map(|s| s.trim_matches(['`', '"']).to_string())
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires ON <table>".into()))?;
-    // body: everything after FOR EACH ROW
-    let fer = lower
-        .find("for each row")
-        .map(|i| i + "for each row".len())
-        .ok_or_else(|| Error::Parse("CREATE TRIGGER requires FOR EACH ROW <body>".into()))?;
-    let body = sql[fer..].trim().trim_end_matches(';').trim().to_string();
-    if body.is_empty() {
-        return Err(Error::Parse("CREATE TRIGGER has an empty body".into()));
-    }
-    Ok(catalog::TriggerDef {
-        name,
-        table,
-        before,
-        event,
-        body,
-    })
+    Ok((trigger, header.beside))
 }
 
-/// Parse `CREATE [OR REPLACE] PROCEDURE name(params) BEGIN <body> END` into the
-/// procedure name, its definition (parameter names + body), and the text after
+/// The writes that store `triggers`.
+fn trigger_writes(triggers: &[catalog::TriggerDef]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut puts = Vec::with_capacity(triggers.len());
+    for t in triggers {
+        let value = bincode::serialize(t).map_err(|e| Error::Storage(e.to_string()))?;
+        puts.push((catalog::trigger_key(&t.table, &t.name), value));
+    }
+    Ok(puts)
+}
+
+/// Whether the statement that starts with `head` creates, drops or alters a
+/// stored procedure or function: the verb, and which.
+fn routine_statement(head: &str) -> Option<(&'static str, elyra_core::users::RoutineKind)> {
+    use elyra_core::users::RoutineKind::{Function, Procedure};
+    [
+        ("create procedure", "create", Procedure),
+        ("create function", "create", Function),
+        ("drop procedure", "drop", Procedure),
+        ("drop function", "drop", Function),
+        ("alter procedure", "alter", Procedure),
+        ("alter function", "alter", Function),
+    ]
+    .into_iter()
+    .find(|(start, _, _)| head.starts_with(start))
+    .map(|(_, verb, kind)| (verb, kind))
+}
+
+/// The text of a `LOAD DATA` file, or MySQL's error for one it cannot read:
+/// the file's name and the system's reason, as `File '/x.csv' not found (OS
+/// errno 2 - No such file or directory)`. One that cannot be opened is 29
+/// (`EE_FILENOTFOUND`) from the server; with `LOCAL` it is the client that
+/// reads the file, and the mysql client answers 2 for it. One that cannot be
+/// read, a directory, is 2 (`EE_READ`). Each used to be 1105.
+async fn read_load_file(spec: &loadfile::LoadSpec) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+    let reason = |e: &std::io::Error| {
+        let text = e.to_string();
+        let text = match text.rfind(" (os error ") {
+            Some(cut) => text[..cut].to_string(),
+            None => text,
+        };
+        format!("OS errno {} - {text}", e.raw_os_error().unwrap_or(0))
+    };
+    let path = &spec.path;
+    let mut file = tokio::fs::File::open(path).await.map_err(|e| {
+        let code = if spec.local { 2 } else { 29 };
+        Error::Raised(code, format!("File '{path}' not found ({})", reason(&e)))
+    })?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .await
+        .map_err(|e| Error::Raised(2, format!("Error reading file '{path}' ({})", reason(&e))))?;
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Query(format!("LOAD DATA: '{path}' is not UTF-8 text")))
+}
+
+/// Compare row `row_number` of a `LOAD DATA` file with the `width` columns it
+/// loads, as MySQL does: a missing field leaves its column to its default,
+/// with warning 1261 for each, and fields past the last are dropped, with
+/// warning 1262 for the row. In a strict load the first such row is the error
+/// instead.
+fn fit_load_row(row: &loadfile::Row, width: usize, row_number: usize, strict: bool) -> Result<()> {
+    let missing = || format!("Row {row_number} doesn't contain data for all columns");
+    let cut = || {
+        format!(
+            "Row {row_number} was truncated; it contained more data than there were input columns"
+        )
+    };
+    if row.fields.len() < width && strict {
+        return Err(Error::Raised(1261, missing()));
+    }
+    if row.cut && strict {
+        return Err(Error::Raised(1262, cut()));
+    }
+    for _ in row.fields.len()..width {
+        diag::warning(1261, missing);
+    }
+    if row.cut {
+        diag::warning(1262, cut);
+    }
+    Ok(())
+}
+
+/// The stored name of the routine `object` names. ElyraSQL has one database,
+/// so a routine of another is one that does not exist: MySQL's 1305, which
+/// names it as written, rather than 1049.
+/// Whether `sql` is a `CALL` statement.
+pub(crate) fn is_call_text(sql: &str) -> bool {
+    let sql = sql.trim_start();
+    sql.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("call"))
+        && sql[4..].starts_with(|c: char| c.is_whitespace() || c == '`')
+}
+
+/// A user variable's name as written after its `@`: `` `a b` `` is `a b`.
+fn user_var_name(written: &str) -> String {
+    let written = written.trim();
+    match written
+        .strip_prefix('`')
+        .and_then(|name| name.strip_suffix('`'))
+    {
+        Some(name) => name.replace("``", "`"),
+        None => written.trim_matches(['\'', '"']).to_string(),
+    }
+}
+
+fn routine_ident(
+    sess: &Session,
+    object: &sqlparser::ast::ObjectName,
+    kind: &'static str,
+) -> Result<String> {
+    match exec::object_ident(sess, object) {
+        Err(Error::UnknownDatabase(database)) => Err(Error::RoutineMissing(
+            kind,
+            format!(
+                "{database}.{}",
+                object.0.last().map_or("", |ident| ident.value.as_str())
+            ),
+        )),
+        other => other,
+    }
+}
+
+/// MySQL's checks of a `CALL`'s arguments: as many as the procedure has
+/// parameters (1318), and a variable for each OUT or INOUT one (1414). In a
+/// procedure a local variable is one too: it reaches here as a user variable
+/// (see `procrun::Runner::out_arguments`).
+fn check_call_arguments(
+    sess: &Session,
+    name: &str,
+    def: &proc::ProcDef,
+    args: &[&str],
+) -> Result<()> {
+    let qualified = format!("{}.{name}", sess.database());
+    if args.len() != def.params.len() {
+        return Err(routine_check::sp_error(
+            1318,
+            format!(
+                "Incorrect number of arguments for PROCEDURE {qualified}; expected {}, got {}",
+                def.params.len(),
+                args.len()
+            ),
+        ));
+    }
+    for (i, (arg, (_, mode))) in args.iter().zip(&def.params).enumerate() {
+        let arg = arg.trim();
+        let variable = arg.strip_prefix('@').is_some_and(|v| {
+            !v.is_empty()
+                && !v.starts_with('@')
+                && (v.starts_with(['`', '\'', '"'])
+                    || v.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b == b'.'))
+        });
+        if *mode != proc::ParamMode::In && !variable {
+            return Err(routine_check::sp_error(
+                1414,
+                format!(
+                    "OUT or INOUT argument {} for routine {qualified} is not a variable or NEW pseudo-variable in BEFORE trigger",
+                    i + 1
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Parse `CREATE [OR REPLACE] PROCEDURE name(params) [characteristics] <body>`
+/// into the procedure name, its definition (parameter names + body), and the text after
 /// the name as written.
-fn parse_create_procedure(sql: &str) -> Result<(String, proc::ProcDef, String)> {
-    let lower = sql.to_ascii_lowercase();
-    let after_proc = lower
-        .find("procedure")
-        .map(|i| i + "procedure".len())
-        .ok_or_else(|| Error::Parse("malformed CREATE PROCEDURE".into()))?;
-    let rest = sql[after_proc..].trim_start();
-    let name: String = rest
-        .chars()
-        .take_while(|c| !c.is_whitespace() && *c != '(')
-        .collect();
-    let definition = rest[name.len()..]
+fn parse_create_procedure(sql: &str) -> Result<CreateProcedure> {
+    // A `LIMIT` in the body takes an integer or a local variable, not a
+    // user variable: MySQL refuses `LIMIT @v` here (1064), not at CALL.
+    sqllex::check_limit_operands(sql, true).map_err(limit_operand_error)?;
+    let malformed = || Error::Parse("malformed CREATE PROCEDURE".into());
+    let tokens = spanned_tokens(sql);
+    let word = |i: usize, kw: &str| {
+        tokens
+            .get(i)
+            .is_some_and(|(t, r)| *t == SpanTok::Word && sql[r.clone()].eq_ignore_ascii_case(kw))
+    };
+    let named = |i: usize| matches!(tokens.get(i), Some((SpanTok::Word | SpanTok::Quoted, _)));
+    let unquoted = |r: &std::ops::Range<usize>| {
+        let text = &sql[r.clone()];
+        match text.strip_prefix('`').and_then(|t| t.strip_suffix('`')) {
+            Some(inner) => inner.replace("``", "`"),
+            None => text.to_string(),
+        }
+    };
+    let procedure = (0..tokens.len())
+        .find(|&i| word(i, "procedure"))
+        .ok_or_else(malformed)?;
+    let mut at = procedure + 1;
+    // `IF NOT EXISTS`: it used to be read as a procedure named `IF`.
+    let if_not_exists = word(at, "if") && word(at + 1, "not") && word(at + 2, "exists");
+    if if_not_exists {
+        at += 3;
+    }
+    if !named(at) {
+        return Err(Error::Parse("CREATE PROCEDURE requires a name".into()));
+    }
+    // `name` or `db.name`.
+    let mut name_end = at;
+    if matches!(tokens.get(at + 1), Some((SpanTok::Punct(b'.'), _))) && named(at + 2) {
+        name_end = at + 2;
+    }
+    let name = unquoted(&tokens[name_end].1);
+    let after_name = tokens[name_end].1.end;
+    // Up to the last token: a comment after END, or the `*/` closing a
+    // `/*! ... */` around the statement, is not part of it.
+    let last = tokens.last().map_or(sql.len(), |(_, range)| range.end);
+    let definition = sql[after_name..last.max(after_name)]
         .trim()
         .trim_end_matches(';')
         .trim_end()
         .to_string();
-    let name = name.trim_matches(['`', '"']).to_string();
-    if name.is_empty() {
-        return Err(Error::Parse("CREATE PROCEDURE requires a name".into()));
-    }
-    // Parameter list, if any, between the first '(' and its matching ')'.
-    let mut params = Vec::new();
-    if let Some(open) = sql[after_proc..].find('(') {
-        let open = after_proc + open;
-        // The matching `)`, and the commas between parameters only: a type
-        // such as `DECIMAL(10,2)` has its own.
-        if let Some(close) = crate::sqllex::matching_paren_end(sql, open) {
-            let inner = &sql[open + 1..close - 1];
-            for p in crate::sqllex::split_top_level(inner, ',') {
-                // [IN|OUT|INOUT] name type -> take the name token.
-                let toks: Vec<&str> = p.split_whitespace().collect();
-                let (mode, nm) = match toks.as_slice() {
-                    [] => continue,
-                    [a] => (proc::ParamMode::In, *a),
-                    [a, b, ..] => match a.to_ascii_lowercase().as_str() {
-                        "out" => (proc::ParamMode::Out, *b),
-                        "inout" => (proc::ParamMode::Inout, *b),
-                        "in" => (proc::ParamMode::In, *b),
-                        _ => (proc::ParamMode::In, *a),
-                    },
-                };
-                params.push((nm.trim_matches(['`', '"']).to_ascii_lowercase(), mode));
+    let mut t = proc::Tokens::at_byte(sql, after_name);
+    let failed = |fail: proc::Fail| fail.into_error(sql);
+    let params = match t.is_punct(b'(') {
+        true => proc::Parameter::parse_all(&mut t).map_err(failed)?,
+        false => Vec::new(),
+    };
+    // The characteristics, then the body: one statement, a block or any
+    // other.
+    let about = proc::Characteristics::parse(&mut t).map_err(failed)?;
+    routineddl::sql_only(&about)?;
+    let body = proc::parse_body(sql, t.at(), &params).map_err(failed)?;
+    proc::Tokens::at_byte(sql, body.end)
+        .end_of_statement()
+        .map_err(failed)?;
+    Ok(CreateProcedure {
+        name,
+        def: proc::ProcDef {
+            params: params.into_iter().map(|p| (p.name, p.mode)).collect(),
+            body: sql[body.stored].trim().to_string(),
+        },
+        definition,
+        label: body.label.filter(|label| !label.is_empty()),
+        statements: body.statements,
+        if_not_exists,
+    })
+}
+
+/// A `CREATE PROCEDURE` statement, read.
+struct CreateProcedure {
+    /// The procedure's name as written, without a database.
+    #[allow(dead_code)]
+    name: String,
+    def: proc::ProcDef,
+    /// The text after the name: what `SHOW CREATE PROCEDURE` shows of it.
+    definition: String,
+    /// The label of the body's block (`label: BEGIN`), which LEAVE may name.
+    label: Option<String>,
+    /// The body's statements: the block's, or the one that is the body.
+    statements: Vec<proc::ProcStmt>,
+    if_not_exists: bool,
+}
+
+/// A token of [`spanned_tokens`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SpanTok {
+    /// A run of identifier characters: a keyword, a name or a number.
+    Word,
+    /// A `` `quoted` `` name.
+    Quoted,
+    /// A `'...'` or `"..."` string.
+    Str,
+    /// One other byte.
+    Punct(u8),
+}
+
+/// The tokens of `sql` with their byte ranges, as MySQL lexes them: words,
+/// quoted names, strings and single punctuation bytes. Whitespace and
+/// comments (`#`, `-- `, `/* */`) are skipped; the text of a `/*! ... */`
+/// comment is lexed, as MySQL runs it.
+fn spanned_tokens(sql: &str) -> Vec<(SpanTok, std::ops::Range<usize>)> {
+    let b = sql.as_bytes();
+    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+    let mut out = Vec::new();
+    let mut i = 0;
+    // Inside a `/*! ... */` comment, which MySQL runs as code.
+    let mut versioned = false;
+    while i < b.len() {
+        let c = b[i];
+        let start = i;
+        if c.is_ascii_whitespace() {
+            i += 1;
+        } else if versioned && c == b'*' && b.get(i + 1) == Some(&b'/') {
+            versioned = false;
+            i += 2;
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') && b.get(i + 2) == Some(&b'!') {
+            versioned = true;
+            i += 3;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
             }
+        } else if c == b'#' || (c == b'-' && sqllex::dash_comment_at(b, i)) {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if c == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            while i < b.len() && !(b[i] == b'*' && b.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+        } else if matches!(c, b'\'' | b'"' | b'`') {
+            i += 1;
+            while i < b.len() {
+                let escaped = b[i] == b'\\' && c != b'`';
+                if escaped || (b[i] == c && b.get(i + 1) == Some(&c)) {
+                    i += 2;
+                } else if b[i] == c {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            let i = i.min(b.len());
+            let kind = if c == b'`' {
+                SpanTok::Quoted
+            } else {
+                SpanTok::Str
+            };
+            out.push((kind, start..i));
+        } else if ident(c) {
+            while i < b.len() && ident(b[i]) {
+                i += 1;
+            }
+            out.push((SpanTok::Word, start..i));
+        } else {
+            i += 1;
+            out.push((SpanTok::Punct(c), start..i));
         }
     }
-    let begin = lower
-        .find("begin")
-        .map(|i| i + "begin".len())
-        .ok_or_else(|| Error::Parse("CREATE PROCEDURE requires a BEGIN ... END body".into()))?;
-    let end = lower
-        .rfind("end")
-        .filter(|e| *e >= begin)
-        .ok_or_else(|| Error::Parse("CREATE PROCEDURE requires a BEGIN ... END body".into()))?;
-    let body = sql[begin..end].trim().to_string();
-    Ok((name, proc::ProcDef { params, body }, definition))
+    out
 }
 
 #[derive(Clone, Copy)]
 enum PrivilegedAction {
     Rename,
     AlterTable,
-    AlterPartition,
     Backup,
-    CreateFulltextIndex,
     MaterializedViews,
     LoadDataInfile,
     LockTables,
@@ -5200,33 +7345,39 @@ enum PrivilegedAction {
     PurgeBinaryLogs,
     CreateProcedure,
     DropProcedure,
+    AlterProcedure,
+    CreateFunction,
+    DropFunction,
+    AlterFunction,
     Statement(Privilege),
 }
 
 impl PrivilegedAction {
     fn required(self) -> Privilege {
         match self {
-            Self::AlterPartition | Self::MaterializedViews | Self::LockTables => Privilege::Write,
+            Self::MaterializedViews | Self::LockTables => Privilege::Write,
             Self::Statement(required) => required,
             Self::Rename
             | Self::AlterTable
             | Self::Backup
-            | Self::CreateFulltextIndex
             | Self::LoadDataInfile
             | Self::CreateTrigger
             | Self::DropTrigger
             | Self::PurgeBinaryLogs
             | Self::CreateProcedure
-            | Self::DropProcedure => Privilege::Admin,
+            | Self::DropProcedure
+            | Self::AlterProcedure
+            | Self::CreateFunction
+            | Self::DropFunction
+            | Self::AlterFunction => Privilege::Admin,
         }
     }
 
     fn label(self) -> &'static str {
         match self {
             Self::Rename => "RENAME",
-            Self::AlterTable | Self::AlterPartition => "ALTER TABLE",
+            Self::AlterTable => "ALTER TABLE",
             Self::Backup => "BACKUP",
-            Self::CreateFulltextIndex => "CREATE FULLTEXT INDEX",
             Self::MaterializedViews => "materialized views",
             Self::LoadDataInfile => "LOAD DATA INFILE",
             Self::LockTables => "LOCK TABLES",
@@ -5235,9 +7386,132 @@ impl PrivilegedAction {
             Self::PurgeBinaryLogs => "PURGE BINARY LOGS",
             Self::CreateProcedure => "CREATE PROCEDURE",
             Self::DropProcedure => "DROP PROCEDURE",
+            Self::CreateFunction => "CREATE FUNCTION",
+            Self::DropFunction => "DROP FUNCTION",
+            Self::AlterProcedure => "ALTER PROCEDURE",
+            Self::AlterFunction => "ALTER FUNCTION",
             Self::Statement(_) => "statement",
         }
     }
+}
+
+/// What MySQL names when it refuses `stmt` a table privilege (1142): the
+/// privileges the statement needs and the table, for the statements on one
+/// table. `REPLACE` needs INSERT and DELETE, `TRUNCATE` DROP.
+fn statement_denial(stmt: &Statement) -> Option<(&'static str, String)> {
+    use sqlparser::ast::ObjectType;
+    let (privileges, name) = match stmt {
+        Statement::Insert(ins) => (
+            if ins.replace_into {
+                "INSERT, DELETE"
+            } else if insert_updates(ins) {
+                "INSERT, UPDATE"
+            } else {
+                "INSERT"
+            },
+            object_name_last(&ins.table_name),
+        ),
+        Statement::Update { .. } => ("UPDATE", write_targets(stmt).into_iter().next()),
+        Statement::Delete(_) => ("DELETE", write_targets(stmt).into_iter().next()),
+        Statement::CreateTable(ct) => ("CREATE", object_name_last(&ct.name)),
+        Statement::CreateView { name, .. } => ("CREATE VIEW", object_name_last(name)),
+        Statement::AlterTable { name, .. } => ("ALTER", object_name_last(name)),
+        Statement::CreateIndex(ci) => ("INDEX", object_name_last(&ci.table_name)),
+        Statement::Truncate { table_names, .. } => (
+            "DROP",
+            table_names.first().and_then(|t| object_name_last(&t.name)),
+        ),
+        Statement::Drop {
+            object_type: ObjectType::Table | ObjectType::View,
+            names,
+            ..
+        } => ("DROP", names.first().and_then(object_name_last)),
+        _ => return None,
+    };
+    name.map(|name| (privileges, name))
+}
+
+/// Whether an INSERT updates the row it collides with: `ON DUPLICATE KEY
+/// UPDATE`, or an `ON CONFLICT ... DO UPDATE`.
+fn insert_updates(ins: &sqlparser::ast::Insert) -> bool {
+    use sqlparser::ast::{OnConflictAction, OnInsert};
+    match &ins.on {
+        Some(OnInsert::DuplicateKeyUpdate(_)) => true,
+        Some(OnInsert::OnConflict(conflict)) => {
+            matches!(conflict.action, OnConflictAction::DoUpdate(_))
+        }
+        _ => false,
+    }
+}
+
+/// The privileges `stmt` takes on each table whose definition it changes, or
+/// `None` for a statement that is none of these.
+fn definition_needs(
+    sess: &Session,
+    stmt: &Statement,
+) -> Option<Vec<(sqlparser::ast::ObjectName, u32)>> {
+    use sqlparser::ast::{AlterTableOperation, ObjectType, TableConstraint};
+    // The parents of a statement's foreign keys. A column's own `REFERENCES`
+    // makes none, as in MySQL.
+    let parent = |constraint: &TableConstraint| match constraint {
+        TableConstraint::ForeignKey { foreign_table, .. } => {
+            Some((foreign_table.clone(), priv_bits::REFERENCES))
+        }
+        _ => None,
+    };
+    Some(
+        match stmt {
+            Statement::AlterTable {
+                name, operations, ..
+            } => {
+                let mut needs = vec![(name.clone(), priv_bits::ALTER)];
+                for operation in operations {
+                    if let AlterTableOperation::AddConstraint(constraint) = operation {
+                        needs.extend(parent(constraint));
+                    }
+                }
+                needs
+            }
+            Statement::CreateIndex(index) => vec![(index.table_name.clone(), priv_bits::INDEX)],
+            Statement::Truncate { table_names, .. } => table_names
+                .iter()
+                .map(|t| (t.name.clone(), priv_bits::DROP))
+                .collect(),
+            Statement::Drop {
+                object_type: ObjectType::Table,
+                names,
+                temporary: false,
+                ..
+            } => names
+                .iter()
+                .map(|name| (name.clone(), priv_bits::DROP))
+                .collect(),
+            Statement::CreateTable(table) if !table.temporary && !table.or_replace => {
+                // The rows of `CREATE TABLE ... SELECT` are inserted.
+                let rows = match table.query {
+                    Some(_) => priv_bits::INSERT,
+                    None => 0,
+                };
+                let mut needs = vec![(table.name.clone(), priv_bits::CREATE | rows)];
+                needs.extend(table.constraints.iter().filter_map(parent));
+                // The copy shows how its source is defined.
+                needs.extend(
+                    table
+                        .like
+                        .iter()
+                        .map(|like| (like.clone(), priv_bits::SELECT)),
+                );
+                needs
+            }
+            _ => return None,
+        }
+        .into_iter()
+        // A temporary table is the session's own.
+        .filter(|(name, _)| {
+            !object_name_last(name).is_some_and(|name| sess.temp_table(&name).is_some())
+        })
+        .collect(),
+    )
 }
 
 fn require_privilege(granted: Privilege, action: PrivilegedAction) -> Result<()> {
@@ -5294,6 +7568,13 @@ fn required_privilege(stmt: &Statement) -> Privilege {
 fn required_privset(stmt: &Statement) -> u32 {
     use elyra_core::users::priv_bits::*;
     match stmt {
+        // REPLACE deletes the row it replaces, and ON DUPLICATE KEY UPDATE
+        // updates it: MySQL takes DELETE and UPDATE for them as well, before
+        // any row is written (1142 naming the one missing, INSERT first).
+        // INSERT alone used to be enough, so an account with only INSERT
+        // rewrote rows it had no right to delete or update.
+        Statement::Insert(ins) if ins.replace_into => INSERT | DELETE,
+        Statement::Insert(ins) if insert_updates(ins) => INSERT | UPDATE,
         Statement::Insert(_) => INSERT,
         Statement::Update { .. } => UPDATE,
         Statement::Delete(_) => DELETE,
@@ -5339,25 +7620,30 @@ fn configured_max_expr_depth() -> usize {
 ///
 /// - **Expression nesting** (`1+1+1...`, nested parens/functions, boolean
 ///   chains) is evaluated by [`crate::predicate::eval_row`], whose frame is
-///   huge -- measured at ~18 KiB in debug, ~720 B in release. This is the acute
-///   overflow: ~90 levels exhaust a 2 MiB debug stack, so this ceiling is the one
-///   derived from the current thread's remaining stack.
+///   huge -- measured at ~33 KiB a level in debug, ~4.4 KiB in release (in
+///   1.13.37; it was ~18 KiB and ~720 B when this guard was written). This is
+///   the acute overflow: ~50 levels exhaust a 2 MiB debug stack, so this
+///   ceiling is the one derived from the current thread's remaining stack.
 /// - **Total AST depth**, which also counts `UNION`/`INTERSECT`/`EXCEPT` chains,
 ///   is kept at the configured ceiling. Set-operation execution is iterative (it
 ///   does not recurse per branch), so a chain is shallow to evaluate; its
 ///   behaviour is unchanged, and large chains are exercised against a running
 ///   server, where a worker's stack is generous, rather than in-process.
 fn depth_limits() -> DepthLimits {
-    // Per recursion level of the evaluator, over the measured frame, with
-    // headroom. A debug build's frames are ~25x a release build's.
+    // Per recursion level of the evaluator, over the measured frame (33,440 B
+    // in debug, 4,464 B in release), with headroom. The frame grows as the
+    // evaluator does: these were 24 KiB and 2 KiB, which a release build's
+    // 4.4 KiB frame outgrew -- a depth the guard let through could abort a
+    // small stack, or a server with ELYRASQL_MAX_EXPR_DEPTH set high.
     const EXPR_FRAME: usize = if cfg!(debug_assertions) {
-        24 * 1024
+        40 * 1024
     } else {
-        2 * 1024
+        6 * 1024
     };
     // Overhead on the stack when the evaluator runs but not here at the guard
-    // (the async execution frames between the two), plus a safety margin.
-    const RESERVE: usize = 384 * 1024;
+    // (the async execution frames between the two: 385,280 B in debug,
+    // 37,856 B in release), plus a safety margin.
+    const RESERVE: usize = 448 * 1024;
     let configured = configured_max_expr_depth();
     let expr = match stacker::remaining_stack() {
         Some(remaining) => configured.min(remaining.saturating_sub(RESERVE) / EXPR_FRAME),
@@ -5368,6 +7654,96 @@ fn depth_limits() -> DepthLimits {
         total: configured,
         configured,
     }
+}
+
+/// How deep an expression may nest on the current thread's stack (see
+/// [`depth_limits`]), for a rewrite that makes one deeper than it was written.
+pub(crate) fn expression_depth_limit() -> usize {
+    depth_limits().expr
+}
+
+/// Resolve what `stmt` reads of its session -- `NOW()`, `USER()`, `||` by the
+/// `sql_mode`, character set introducers -- as of `now`.
+///
+/// `true` when it has hex or bit literals for [`hexlit::resolve`] to read.
+#[must_use]
+fn rewrite_session_functions(
+    stmt: &mut Statement,
+    sess: &Session,
+    database: &str,
+    now: i64,
+) -> bool {
+    let mut literals = false;
+    let mut rewrite = |stmt: &mut Statement| {
+        sessfn::rewrite(
+            stmt,
+            sess.last_insert_id(),
+            sess.row_count(),
+            sess.found_rows(),
+            database,
+            now,
+            // The session offset: the local now-family and
+            // UNIX_TIMESTAMP/FROM_UNIXTIME are resolved against it.
+            sess.time_zone_offset_minutes(),
+        );
+        if sessfn::resolves_identity(stmt) {
+            let definer = sess.definer();
+            let roles = sess.current_role();
+            sessfn::rewrite_identity(stmt, &sess.identity(), definer.as_deref(), &roles);
+        }
+        // `FROM (a JOIN b ON ...)`, as MySQL stores every view with a join.
+        nestjoin::flatten(stmt);
+        if runs_now(stmt) {
+            sessfn::unwrap_random(stmt);
+        }
+        // `||` is OR or CONCAT by the session's mode, known here.
+        if !sess.pipes_as_concat() {
+            rewrite_pipes(stmt, false);
+        } else if !runs_now(stmt) {
+            rewrite_pipes(stmt, true);
+        }
+        literals = rewrite_introducers(stmt);
+    };
+    // The rewrites replace expressions; the columns of a query, a view
+    // and a table created from a query keep the names it wrote, as
+    // MySQL's do. No other statement names columns by its expressions.
+    if matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::CreateView { .. }
+            | Statement::CreateTable(sqlparser::ast::CreateTable { query: Some(_), .. })
+    ) {
+        sessfn::keeping_column_names(stmt, rewrite);
+    } else {
+        rewrite(stmt);
+    }
+    literals
+}
+
+/// [`selectref::resolve`] on `stmt`, with the FROM columns it needs read
+/// from the catalog first.
+///
+/// The future is built and boxed here, in a frame of its own: built in the
+/// caller's, it took a slot of the caller's frame that stayed on the stack
+/// down to execution, which a deep expression on a small stack needs.
+#[inline(never)]
+fn selectref_resolve<'a>(
+    sess: &'a Session,
+    stmt: &'a mut Statement,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let sources = if selectref::wants_sources(stmt) {
+            exec::select_sources(sess, stmt, selectref::needs_sources).await
+        } else {
+            selectref::Sources::new()
+        };
+        // MySQL raises the warnings of a prepared statement's names (1052)
+        // when it is prepared, not again when it runs.
+        if sess.group_checked_at_prepare() {
+            return diag::quiet(|| selectref::resolve(stmt, &sources));
+        }
+        selectref::resolve(stmt, &sources)
+    })
 }
 
 /// The depth ceilings in force for one statement (see [`depth_limits`]).
@@ -5869,62 +8245,6 @@ fn mysql_show_create_database(sql: &str) -> Result<(sqlparser::ast::ObjectName, 
     Ok((name, if_not_exists))
 }
 
-/// Take `SQL_NO_CACHE` out of a select's modifiers. MySQL 8 has no query cache
-/// and accepts the word, deprecated, to change nothing; mysqldump reads every
-/// table with `SELECT /*!40001 SQL_NO_CACHE */ * FROM ...`. It is a keyword
-/// there, so it is only taken where a modifier can stand: right after `SELECT`
-/// or another modifier.
-fn strip_sql_no_cache(sql: &str) -> Option<String> {
-    const WORD: &str = "sql_no_cache";
-    const AFTER: &[&str] = &[
-        "select",
-        "all",
-        "distinct",
-        "distinctrow",
-        "high_priority",
-        "straight_join",
-        "sql_small_result",
-        "sql_big_result",
-        "sql_buffer_result",
-        "sql_calc_found_rows",
-    ];
-    if !contains_ci(sql, WORD) {
-        return None;
-    }
-    let bytes = sql.as_bytes();
-    let mut cuts = Vec::new();
-    for c in crate::sqllex::code_bytes(sql) {
-        if !crate::sqllex::keyword_at(sql, c.index, WORD) {
-            continue;
-        }
-        let mut end = c.index;
-        while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-            end -= 1;
-        }
-        let mut start = end;
-        while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
-            start -= 1;
-        }
-        if AFTER
-            .iter()
-            .any(|word| sql[start..end].eq_ignore_ascii_case(word))
-        {
-            cuts.push(c.index);
-        }
-    }
-    if cuts.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(sql.len());
-    let mut last = 0;
-    for cut in cuts {
-        out.push_str(&sql[last..cut]);
-        last = cut + WORD.len();
-    }
-    out.push_str(&sql[last..]);
-    Some(out)
-}
-
 /// MySQL's `BINARY expr` operator as `CAST(expr AS BINARY)`, which is what it
 /// means. The parser reads `BINARY s` as a typed string literal whose text is
 /// `s`, losing the column, and `BINARY w.s` or `BINARY UPPER(s)` not at all.
@@ -5939,7 +8259,7 @@ fn rewrite_binary_operator(sql: &str) -> Option<String> {
     }
     let head = sql.trim_start();
     if ![
-        "select", "with", "insert", "replace", "update", "delete", "(",
+        "select", "with", "insert", "replace", "update", "delete", "(", "create", "alter",
     ]
     .iter()
     .any(|w| head.len() >= w.len() && head[..w.len()].eq_ignore_ascii_case(w))
@@ -5971,6 +8291,14 @@ fn rewrite_binary_operator(sql: &str) -> Option<String> {
         }
         if b == b'\'' || b == b'"' {
             return Some(quoted_end(i));
+        }
+        // A numbered parameter, `?1`, as a statement is read when prepared.
+        if b == b'?' {
+            let digits = bytes[i + 1..].iter().take_while(|c| c.is_ascii_digit());
+            return match digits.count() {
+                0 => None,
+                n => Some(i + 1 + n),
+            };
         }
         if b == b'@' && bytes.get(i + 1).is_some_and(|&c| word(c)) {
             let mut j = i + 1;
@@ -6088,6 +8416,30 @@ fn strip_update_histogram(sql: &str) -> Option<String> {
     crate::sqllex::keyword_at(rest, 0, "histogram").then(|| sql[..at].trim_end().to_string())
 }
 
+/// Whether `IF NOT EXISTS` follows `keyword` in a DDL statement.
+fn mysql_if_not_exists(sql: &str, keyword: &str) -> bool {
+    mysql_ddl_tokens(sql).is_some_and(|tokens| {
+        (0..tokens.len())
+            .find(|&at| mysql_keyword(&tokens, at, keyword))
+            .is_some_and(|at| {
+                mysql_keyword(&tokens, at + 1, "if")
+                    && mysql_keyword(&tokens, at + 2, "not")
+                    && mysql_keyword(&tokens, at + 3, "exists")
+            })
+    })
+}
+
+/// Whether `IF EXISTS` follows `keyword` in a DDL statement.
+fn mysql_if_exists(sql: &str, keyword: &str) -> bool {
+    mysql_ddl_tokens(sql).is_some_and(|tokens| {
+        (0..tokens.len())
+            .find(|&at| mysql_keyword(&tokens, at, keyword))
+            .is_some_and(|at| {
+                mysql_keyword(&tokens, at + 1, "if") && mysql_keyword(&tokens, at + 2, "exists")
+            })
+    })
+}
+
 fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::ObjectName> {
     let tokens = mysql_ddl_tokens(sql)
         .ok_or_else(|| Error::Parse(format!("invalid {keyword} object name")))?;
@@ -6097,6 +8449,11 @@ fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::Object
     let mut start = keyword_position + 1;
     if mysql_keyword(&tokens, start, "if") && mysql_keyword(&tokens, start + 1, "exists") {
         start += 2;
+    } else if mysql_keyword(&tokens, start, "if")
+        && mysql_keyword(&tokens, start + 1, "not")
+        && mysql_keyword(&tokens, start + 2, "exists")
+    {
+        start += 3;
     }
     let end = if matches!(tokens.get(start + 1), Some(Token::Period)) {
         start + 3
@@ -6112,12 +8469,57 @@ fn mysql_named_object(sql: &str, keyword: &str) -> Result<sqlparser::ast::Object
         .ok_or_else(|| Error::Parse(format!("invalid qualified {keyword} object name")))
 }
 
+/// `sql` with the quoted host of every `'user'@'host'` replaced by a plain
+/// word: the SQL tokenizer refuses `@'host'`, so `GRANT ... TO 'u'@'%'` was
+/// a syntax error. Only the object scope is read from what this returns.
+fn without_quoted_hosts(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                // A quoted string or name, copied whole ('' and \' inside).
+                out.push(c);
+                while let Some(d) = chars.next() {
+                    out.push(d);
+                    if d == '\\' && c != '`' {
+                        if let Some(e) = chars.next() {
+                            out.push(e);
+                        }
+                    } else if d == c {
+                        if chars.peek() == Some(&c) {
+                            out.push(chars.next().unwrap_or(c));
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '@' if matches!(chars.peek(), Some('\'' | '"' | '`')) => {
+                let quote = chars.next().unwrap_or('\'');
+                while let Some(d) = chars.next() {
+                    if d == quote {
+                        if chars.peek() == Some(&quote) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push_str("@host");
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 pub(crate) fn mysql_grant_scope(
     sql: &str,
     db: &Session,
     separator: &str,
 ) -> Result<Option<String>> {
-    let tokens = mysql_ddl_tokens(sql)
+    let tokens = mysql_ddl_tokens(&without_quoted_hosts(sql))
         .ok_or_else(|| Error::Parse("invalid GRANT/REVOKE object scope".into()))?;
     let end = (0..tokens.len())
         .rfind(|&position| mysql_keyword(&tokens, position, separator))
@@ -6132,6 +8534,11 @@ pub(crate) fn mysql_grant_scope(
     let on = (0..end)
         .rfind(|&position| mysql_keyword(&tokens, position, "on"))
         .ok_or_else(|| Error::Parse("GRANT/REVOKE requires ON <object>".into()))?;
+    // `ON TABLE t`; a table of that name is `ON table.` or alone.
+    let on = match tokens.get(on + 1..end) {
+        Some([_, Token::Word(_), ..]) if mysql_keyword(&tokens, on + 1, "table") => on + 1,
+        _ => on,
+    };
     match tokens.get(on + 1..end).unwrap_or_default() {
         [Token::Mul] | [Token::Mul, Token::Period, Token::Mul] => Ok(None),
         [Token::Word(database), Token::Period, Token::Mul] => {
@@ -6156,58 +8563,72 @@ fn mysql_table_name_fragment(raw_name: &str) -> Result<sqlparser::ast::ObjectNam
         .ok_or_else(|| Error::Parse(format!("invalid qualified table name: {raw_name}")))
 }
 
-fn mysql_alter_partition_target(
-    sql: &str,
-    operation: &str,
-) -> Result<(sqlparser::ast::ObjectName, String)> {
-    let tokens = mysql_ddl_tokens(sql)
-        .ok_or_else(|| Error::Parse("invalid ALTER TABLE partition statement".into()))?;
-    let verb = operation
-        .split_whitespace()
-        .next()
-        .ok_or_else(|| Error::Parse("missing partition operation".into()))?;
-    let operation = (2..tokens.len())
-        .find(|&position| {
-            mysql_keyword(&tokens, position, verb)
-                && mysql_keyword(&tokens, position + 1, "partition")
-        })
-        .ok_or_else(|| Error::Parse("ALTER TABLE requires a partition operation".into()))?;
-    let table = mysql_table_name(&tokens, 2, operation)
-        .ok_or_else(|| Error::Parse("ALTER TABLE has an invalid table name".into()))?;
-    let partition = match tokens.get(operation + 2) {
-        Some(Token::Word(name)) if operation + 3 == tokens.len() => name.value.clone(),
-        _ => {
-            return Err(Error::Parse(
-                "ALTER TABLE partition operation requires one partition name".into(),
-            ))
+/// A `CREATE TABLE` with a `PARTITION BY`: the statement before that, and what
+/// follows it.
+fn split_partition_by(sql: &str) -> Option<(&str, &str)> {
+    if !contains_ci(sql, "partition") {
+        return None;
+    }
+    let tokens = spanned_tokens(sql);
+    let mut depth = 0usize;
+    for (i, (kind, range)) in tokens.iter().enumerate() {
+        let word = |i: usize, word: &str| {
+            tokens.get(i).is_some_and(|(kind, range)| {
+                *kind == SpanTok::Word && sql[range.clone()].eq_ignore_ascii_case(word)
+            })
+        };
+        match kind {
+            SpanTok::Punct(b'(') => depth += 1,
+            SpanTok::Punct(b')') => depth = depth.saturating_sub(1),
+            SpanTok::Word if depth == 0 && word(i, "partition") && word(i + 1, "by") => {
+                let after = tokens[i + 1].1.end;
+                let clause = sql[after..].trim().trim_end_matches(';');
+                return Some((sql[..range.start].trim_end(), clause));
+            }
+            _ => {}
         }
-    };
-    Ok((table, partition))
+    }
+    None
 }
 
-fn mysql_load_data_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {
-    let tokens =
-        mysql_ddl_tokens(sql).ok_or_else(|| Error::Parse("invalid LOAD DATA statement".into()))?;
-    let into = (0..tokens.len())
-        .find(|&position| {
-            mysql_keyword(&tokens, position, "into")
-                && mysql_keyword(&tokens, position + 1, "table")
-        })
-        .ok_or_else(|| Error::Parse("LOAD DATA requires INTO TABLE <table>".into()))?;
-    let start = into + 2;
-    let end = (start..tokens.len())
-        .find(|&position| {
-            matches!(tokens[position], Token::LParen)
-                || ["fields", "columns", "lines", "ignore", "character", "set"]
-                    .iter()
-                    .any(|keyword| mysql_keyword(&tokens, position, keyword))
-        })
-        .unwrap_or(tokens.len());
-    mysql_table_name(&tokens, start, end)
-        .ok_or_else(|| Error::Parse("LOAD DATA has an invalid table name".into()))
+/// `ALTER TABLE t {DROP | TRUNCATE} PARTITION {p [, p ...] | ALL}`, if `sql` is
+/// one: DROP takes no ALL.
+fn mysql_alter_partition(sql: &str) -> Option<Result<partdef::Change>> {
+    let tokens = mysql_ddl_tokens(sql)?;
+    let at = (2..tokens.len()).find(|&at| {
+        (mysql_keyword(&tokens, at, "drop") || mysql_keyword(&tokens, at, "truncate"))
+            && mysql_keyword(&tokens, at + 1, "partition")
+    })?;
+    // Not after another clause: `ADD COLUMN c INT, DROP PARTITION p`.
+    let table = mysql_table_name(&tokens, 2, at)?;
+    let drop = mysql_keyword(&tokens, at, "drop");
+    let malformed = || Error::Parse("expected the names of partitions".into());
+    let mut names = Vec::new();
+    if !drop && at + 3 == tokens.len() && mysql_keyword(&tokens, at + 2, "all") {
+        return Some(Ok(partdef::Change { table, names, drop }));
+    }
+    for (i, token) in tokens[at + 2..].iter().enumerate() {
+        match token {
+            Token::Word(name) if i % 2 == 0 => names.push(name.value.clone()),
+            Token::Comma if i % 2 == 1 => {}
+            _ => return Some(Err(malformed())),
+        }
+    }
+    if (tokens.len() - at) % 2 == 0 {
+        return Some(Err(malformed()));
+    }
+    Some(Ok(partdef::Change { table, names, drop }))
 }
 
-fn mysql_lock_tables(sql: &str) -> Result<Vec<(sqlparser::ast::ObjectName, lockmgr::LockMode)>> {
+fn mysql_lock_tables(
+    sql: &str,
+) -> Result<
+    Vec<(
+        sqlparser::ast::ObjectName,
+        Option<String>,
+        lockmgr::LockMode,
+    )>,
+> {
     let tokens = mysql_ddl_tokens(sql)
         .ok_or_else(|| Error::Parse("invalid LOCK TABLES statement".into()))?;
     if !mysql_keyword(&tokens, 0, "lock")
@@ -6242,8 +8663,20 @@ fn mysql_lock_tables(sql: &str) -> Result<Vec<(sqlparser::ast::ObjectName, lockm
                 "LOCK TABLES requires READ or WRITE for each table".into(),
             ));
         }
+        // `t [AS] alias READ`: the alias, the name the lock goes by.
+        let alias = modifiers.iter().find_map(|token| match token {
+            Token::Word(word)
+                if !["as", "read", "write", "local", "low_priority"]
+                    .iter()
+                    .any(|k| word.value.eq_ignore_ascii_case(k)) =>
+            {
+                Some(word.value.clone())
+            }
+            _ => None,
+        });
         entries.push((
             name,
+            alias,
             if write {
                 lockmgr::LockMode::Exclusive
             } else {
@@ -6362,10 +8795,8 @@ fn mysql_show_index_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {
 }
 
 enum MysqlRename {
-    Table {
-        old: sqlparser::ast::ObjectName,
-        new: sqlparser::ast::ObjectName,
-    },
+    /// `RENAME TABLE a TO b [, c TO d]`: the old and the new names.
+    Tables(Vec<(sqlparser::ast::ObjectName, sqlparser::ast::ObjectName)>),
     Index {
         table: sqlparser::ast::ObjectName,
         old: String,
@@ -6373,17 +8804,26 @@ enum MysqlRename {
     },
 }
 
-/// Parse MySQL rename forms absent from sqlparser 0.53. The commonly emitted
-/// single-pair `RENAME TABLE` form accepts quoted and schema-qualified names.
+/// Parse MySQL rename forms absent from sqlparser 0.53: `RENAME TABLE a TO b
+/// [, c TO d]`, with quoted and schema-qualified names, and `RENAME INDEX`.
 fn parse_mysql_rename(sql: &str) -> Option<MysqlRename> {
     let tokens = mysql_ddl_tokens(sql)?;
 
-    if mysql_keyword(&tokens, 0, "rename") && mysql_keyword(&tokens, 1, "table") {
-        let to_position = (2..tokens.len()).find(|&i| mysql_keyword(&tokens, i, "to"))?;
-        return Some(MysqlRename::Table {
-            old: mysql_table_name(&tokens, 2, to_position)?,
-            new: mysql_table_name(&tokens, to_position + 1, tokens.len())?,
-        });
+    if mysql_keyword(&tokens, 0, "rename")
+        && (mysql_keyword(&tokens, 1, "table") || mysql_keyword(&tokens, 1, "tables"))
+    {
+        let pairs = tokens[2..].split(|token| *token == Token::Comma);
+        return pairs
+            .map(|pair| {
+                // A table may be called `to`, and is then quoted.
+                let to = (1..pair.len()).find(|&i| mysql_keyword(pair, i, "to"))?;
+                Some((
+                    mysql_table_name(pair, 0, to)?,
+                    mysql_table_name(pair, to + 1, pair.len())?,
+                ))
+            })
+            .collect::<Option<Vec<_>>>()
+            .map(MysqlRename::Tables);
     }
 
     if tokens.len() >= 7 && mysql_keyword(&tokens, 0, "alter") && mysql_keyword(&tokens, 1, "table")
@@ -6618,7 +9058,7 @@ fn find_top_level_keyword(sql: &str, keyword: &[u8]) -> Option<usize> {
                     }
                     continue;
                 }
-                b'-' if bytes.get(position + 1) == Some(&b'-') => {
+                b'-' if crate::sqllex::dash_comment_at(bytes, position) => {
                     position += 2;
                     while position < bytes.len() && bytes[position] != b'\n' {
                         position += 1;
@@ -6749,6 +9189,15 @@ fn strip_create_table_options(sql: &str) -> Option<String> {
     if tail_up.contains("PARTITION") || tail_up.contains("SELECT") || tail_up.starts_with("LIKE") {
         return None;
     }
+    // `CREATE TABLE t (...) VALUES ROW(...)` and `... TABLE u` have a query.
+    let queries = crate::sqllex::find_top_level(tail, |s, c| {
+        ["values", "table"]
+            .iter()
+            .any(|word| crate::sqllex::keyword_at(s, c.index, word))
+    });
+    if queries.is_some() {
+        return None;
+    }
     // Everything after the column list is table options -> drop it, but for
     // the table's collation when it compares exactly: written back in the one
     // spelling the parser reads, it reaches the columns (see `create_table`).
@@ -6765,6 +9214,112 @@ fn strip_create_table_options(sql: &str) -> Option<String> {
 /// The table option `strip_create_table_options` keeps for a table whose
 /// collation compares exactly.
 const EXACT_TABLE_COLLATION: &str = " COLLATE=utf8mb4_bin";
+
+/// `TEXT(n)` in a column definition, as the TEXT type MySQL makes of it:
+/// the smallest that holds `n` characters of the column's character set --
+/// four bytes each in utf8mb4, so `TEXT(63)` is a `TINYTEXT` (252 bytes),
+/// `TEXT(64)` a `TEXT` and `TEXT(16384)` a `MEDIUMTEXT`. A `CHARACTER SET`
+/// after it counts too: `TEXT(255) CHARACTER SET latin1` is a `TINYTEXT`.
+/// `sqlparser` 0.53 has no length on `TEXT`, and refused it.
+///
+/// Only a `TEXT` right after a name is one, in `CREATE` and `ALTER`: a key
+/// part `KEY (text(10))` follows a parenthesis or a comma, and is left alone.
+/// A length past 4294967295 is left too, for the parser to refuse.
+fn rewrite_text_lengths(sql: &str) -> Option<String> {
+    let statement = sql.trim_start().as_bytes();
+    if !(keyword_at(statement, 0, b"create") || keyword_at(statement, 0, b"alter"))
+        || !contains_ci(sql, "text")
+    {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let skip_space = |mut i: usize| {
+        while bytes.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let mut out = String::new();
+    let mut copied = 0;
+    for code in crate::sqllex::code_bytes(sql) {
+        let at = code.index;
+        if !code.byte.eq_ignore_ascii_case(&b't')
+            || at < copied
+            || !crate::sqllex::keyword_at(sql, at, "text")
+        {
+            continue;
+        }
+        let follows_name = sql[..at]
+            .trim_end()
+            .bytes()
+            .last()
+            .is_some_and(|b| b == b'`' || b == b'"' || b == b'_' || b.is_ascii_alphanumeric());
+        let open = skip_space(at + 4);
+        if !follows_name || bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let digits_start = skip_space(open + 1);
+        let mut digits_end = digits_start;
+        while bytes.get(digits_end).is_some_and(u8::is_ascii_digit) {
+            digits_end += 1;
+        }
+        let close = skip_space(digits_end);
+        if digits_end == digits_start || bytes.get(close) != Some(&b')') {
+            continue;
+        }
+        let Some(length) = sql[digits_start..digits_end]
+            .parse::<u64>()
+            .ok()
+            .filter(|&length| length <= u64::from(u32::MAX))
+        else {
+            continue;
+        };
+        let octets = length.saturating_mul(text_charset_bytes(&sql[close + 1..]));
+        let keyword = match octets {
+            0..=255 => "TINYTEXT",
+            256..=65_535 => "TEXT",
+            65_536..=16_777_215 => "MEDIUMTEXT",
+            _ => "LONGTEXT",
+        };
+        out.push_str(&sql[copied..at]);
+        out.push_str(keyword);
+        copied = close + 1;
+    }
+    (copied > 0).then(|| {
+        out.push_str(&sql[copied..]);
+        out
+    })
+}
+
+/// The most bytes a character takes in the character set a column
+/// definition's rest names first (`CHARACTER SET latin1`, `CHARSET ascii`),
+/// before the next column: 4 for utf8mb4 and when none is named.
+fn text_charset_bytes(rest: &str) -> u64 {
+    let words: Vec<&str> = rest
+        .split(|c: char| c.is_whitespace() || c == ',' || c == ')' || c == '(' || c == '=')
+        .filter(|word| !word.is_empty())
+        .take(3)
+        .collect();
+    let name = match words.as_slice() {
+        [character, set, name, ..]
+            if character.eq_ignore_ascii_case("character") && set.eq_ignore_ascii_case("set") =>
+        {
+            *name
+        }
+        [charset, name, ..] if charset.eq_ignore_ascii_case("charset") => *name,
+        _ => return 4,
+    };
+    match name
+        .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "latin1" | "ascii" | "binary" | "latin2" | "cp1250" | "cp1251" | "cp1252" => 1,
+        "ucs2" => 2,
+        "utf8" | "utf8mb3" => 3,
+        _ => 4,
+    }
+}
 
 /// Strip MySQL key-part prefix lengths from inline `CREATE TABLE` indexes.
 ///
@@ -7010,111 +9565,6 @@ fn parse_dml_limit(sql: &str) -> Option<DmlLimit> {
     None
 }
 
-/// Rewrite MySQL's unary bitwise-NOT `~<operand>` into `(<operand> ^
-/// 18446744073709551615)` (XOR with all-ones = 64-bit NOT), which the parser
-/// accepts and the evaluator computes as `BIGINT UNSIGNED` (see `Value::UInt`).
-/// The MySQL/generic dialects have no prefix parser for `~`, so this bridges it.
-/// Quote-aware; processes right-to-left so nested `~~x` works. Returns None if
-/// there is no top-level `~`, or if any `~`'s operand isn't a shape we can bound
-/// safely (then the original is left to fail parsing rather than be mis-scoped).
-fn rewrite_tilde(sql: &str) -> Option<String> {
-    if !sql.contains('~') {
-        return None;
-    }
-    let mut s = sql.to_string();
-    // Rewrite the right-most `~` each pass until none remain (nested `~~x` works
-    // because the inner one becomes `(...)` before the outer is processed).
-    while let Some(p) = last_top_level_tilde(&s) {
-        // Operand starts at the first non-space after `~`.
-        let b = s.as_bytes();
-        let mut j = p + 1;
-        while j < b.len() && (b[j] == b' ' || b[j] == b'\t') {
-            j += 1;
-        }
-        let Some(end) = tilde_operand_end(&s, j) else {
-            return None; // un-boundable operand -> abandon the rewrite
-        };
-        let operand = &s[j..end];
-        let replaced = format!("({operand} ^ 18446744073709551615)");
-        s = format!("{}{}{}", &s[..p], replaced, &s[end..]);
-    }
-    Some(s)
-}
-
-/// Byte offset of the right-most `~` that is outside any string literal.
-fn last_top_level_tilde(s: &str) -> Option<usize> {
-    crate::sqllex::rfind_top_level(s, |_, c| c.byte == b'~')
-}
-
-/// End (exclusive) of the unary operand starting at byte `start`, for the safe
-/// shapes: parenthesised expr, number, backtick/plain identifier chain
-/// (optionally a function call). Returns None for anything else.
-fn tilde_operand_end(s: &str, start: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    if start >= b.len() {
-        return None;
-    }
-    match b[start] {
-        b'(' => matching_paren_end(s, start),
-        b'0'..=b'9' => {
-            let mut i = start;
-            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
-                i += 1;
-            }
-            Some(i)
-        }
-        b'`' => {
-            // backtick identifier, then optional `.col` / call
-            let mut i = start + 1;
-            while i < b.len() && b[i] != b'`' {
-                i += 1;
-            }
-            if i >= b.len() {
-                return None;
-            }
-            i += 1; // closing backtick
-            ident_tail_end(s, i)
-        }
-        c if c.is_ascii_alphabetic() || c == b'_' || c == b'@' => {
-            let mut i = start;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'@') {
-                i += 1;
-            }
-            ident_tail_end(s, i)
-        }
-        _ => None,
-    }
-}
-
-/// Extend an identifier operand across `.member` and a trailing `(...)` call.
-fn ident_tail_end(s: &str, mut i: usize) -> Option<usize> {
-    let b = s.as_bytes();
-    loop {
-        if i < b.len() && b[i] == b'.' {
-            i += 1;
-            if i < b.len() && b[i] == b'`' {
-                i += 1;
-                while i < b.len() && b[i] != b'`' {
-                    i += 1;
-                }
-                if i >= b.len() {
-                    return None;
-                }
-                i += 1;
-            } else {
-                while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_' || b[i] == b'@')
-                {
-                    i += 1;
-                }
-            }
-        } else if i < b.len() && b[i] == b'(' {
-            return matching_paren_end(s, i);
-        } else {
-            return Some(i);
-        }
-    }
-}
-
 /// End (exclusive) of a balanced parenthesised group starting at `start` (`(`),
 /// quote-aware. None if unbalanced.
 fn matching_paren_end(s: &str, start: usize) -> Option<usize> {
@@ -7144,10 +9594,19 @@ pub fn fuzz_preprocess_parse(sql: &str) {
     if let Some(x) = strip_create_table_options(&s) {
         s = x;
     }
+    if let Some(x) = printedexpr::rewrite(&s) {
+        s = x;
+    }
     if let Some(x) = indexddl::normalize(&s) {
         s = x;
     }
     if let Some(x) = strip_index_prefix_lengths(&s) {
+        s = x;
+    }
+    if let Some(x) = rewrite_text_lengths(&s) {
+        s = x;
+    }
+    if let Some(x) = numtype::rewrite(&s) {
         s = x;
     }
     let _ = parse_update_modifiers(&s);
@@ -7161,12 +9620,6 @@ pub fn fuzz_preprocess_parse(sql: &str) {
         s = x;
     }
     if let Some(x) = rewrite_comma_update(&s) {
-        s = x;
-    }
-    if let Some(x) = rewrite_tilde(&s) {
-        s = x;
-    }
-    if let Some(x) = strip_sql_no_cache(&s) {
         s = x;
     }
     if let Some(x) = strip_update_histogram(&s) {
@@ -7196,7 +9649,25 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     crate::sqllex::split_top_level(s, sep)
 }
 
-/// Rewrite MySQL's `INSERT [options] INTO t SET a = 1, b = 2
+/// Whether the table of `insert`, the text before an INSERT's `SET`, is what
+/// `qualifier` names.
+fn ends_with_name(insert: &str, qualifier: &str) -> bool {
+    let names = |text: &str| -> Vec<String> {
+        let tokens = spanned_tokens(text);
+        tokens
+            .iter()
+            .filter(|(kind, _)| matches!(kind, SpanTok::Word | SpanTok::Quoted))
+            .map(|(_, at)| text[at.clone()].trim_matches('`').to_string())
+            .take_while(|name| !name.eq_ignore_ascii_case("partition"))
+            .collect()
+    };
+    match (names(insert).last(), names(qualifier).last()) {
+        (Some(table), Some(named)) => table == named,
+        _ => false,
+    }
+}
+
+/// Rewrite MySQL's `{INSERT | REPLACE} [options] INTO t SET a = 1, b = 2
 /// [ON DUPLICATE KEY UPDATE ...]` into the standard
 /// `INSERT [options] INTO t (a, b) VALUES (1, 2) [ON DUPLICATE KEY UPDATE ...]`,
 /// which the parser accepts. Returns None if the statement is not an
@@ -7204,12 +9675,10 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
 /// unchanged. Quote- and paren-aware, so commas/`=` inside string literals or
 /// function calls are respected.
 fn rewrite_insert_set(sql: &str) -> Option<String> {
+    use crate::sqllex::{find_top_level, keyword_at};
     let head = sql.trim_start();
-    if !head
-        .as_bytes()
-        .get(..6)
-        .is_some_and(|b| b.eq_ignore_ascii_case(b"INSERT"))
-    {
+    let replaces = crate::sqllex::keyword_at(head, 0, "REPLACE");
+    if !replaces && !crate::sqllex::keyword_at(head, 0, "INSERT") {
         return None;
     }
     let mut set_pos: Option<usize> = None;
@@ -7237,7 +9706,7 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
     // Split off a trailing ON DUPLICATE KEY UPDATE clause (kept verbatim).
     let mut odku: Option<usize> = None;
     for c in crate::sqllex::code_bytes(after) {
-        if c.depth != 0 || !crate::sqllex::keyword_at(after, c.index, "ON") {
+        if replaces || c.depth != 0 || !crate::sqllex::keyword_at(after, c.index, "ON") {
             continue;
         }
         // Require "ON DUPLICATE" to avoid false positives.
@@ -7255,6 +9724,18 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
         Some(k) => (after[..k].trim_end(), Some(after[k..].trim())),
         None => (after, None),
     };
+    // A row alias, `SET a = 1 AS new [(x)]`, follows the assignments; it
+    // goes after the VALUES list. A top-level AS cannot be part of an
+    // assignment's value (a CAST's AS is inside its parentheses).
+    let (assigns, row_alias) = match crate::sqllex::code_bytes(assigns)
+        .find(|c| c.depth == 0 && crate::sqllex::keyword_at(assigns, c.index, "AS"))
+    {
+        Some(c) => (
+            assigns[..c.index].trim_end(),
+            Some(assigns[c.index..].trim()),
+        ),
+        None => (assigns, None),
+    };
 
     let mut cols = Vec::new();
     let mut vals = Vec::new();
@@ -7263,7 +9744,11 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
         if eqs.len() < 2 {
             return None; // not a clean `col = expr`
         }
-        let col = eqs[0].trim();
+        // `t.a = 1`, of the table inserted into, is `a = 1`.
+        let col = match eqs[0].trim().rsplit_once('.') {
+            Some((qualifier, col)) if ends_with_name(prefix, qualifier) => col.trim(),
+            _ => eqs[0].trim(),
+        };
         if col.is_empty() {
             return None;
         }
@@ -7278,11 +9763,21 @@ fn rewrite_insert_set(sql: &str) -> Option<String> {
         return None;
     }
 
+    // The parser reads the columns before a `PARTITION (...)`.
+    let (table, partitions) =
+        match find_top_level(prefix, |s, c| keyword_at(s, c.index, "PARTITION")) {
+            Some(at) => (&prefix[..at], format!("{} ", &prefix[at..])),
+            None => (prefix, String::new()),
+        };
     let mut out = format!(
-        "{prefix} ({}) VALUES ({})",
+        "{table} ({}) {partitions}VALUES ({})",
         cols.join(", "),
         vals.join(", ")
     );
+    if let Some(alias) = row_alias {
+        out.push(' ');
+        out.push_str(alias);
+    }
     if let Some(sfx) = suffix {
         out.push(' ');
         out.push_str(sfx);
@@ -7396,17 +9891,39 @@ fn query_has_from(q: &sqlparser::ast::Query) -> bool {
         sqlparser::ast::SetExpr::Select(s) => {
             // A FROM-less SELECT still needs the full engine when its projection
             // or WHERE contains a subquery (scalar / EXISTS / IN), or when it
-            // has row-filtering (WHERE, HAVING) or paging clauses, which the lightweight literal
-            // evaluator does not apply.
+            // has row-filtering (WHERE, HAVING), grouping, ordering or paging
+            // clauses, which the lightweight literal evaluator does not
+            // apply, or an aggregate.
             !s.from.is_empty()
                 || s.selection.is_some()
                 || s.having.is_some()
+                // The names they read are checked, and sort or group nothing.
+                || q.order_by.is_some()
+                || !matches!(&s.group_by, sqlparser::ast::GroupByExpr::Expressions(by, _) if by.is_empty())
                 || q.limit.is_some()
                 || q.offset.is_some()
                 || select_has_subquery(s)
+                // `SELECT AVG(10)`, `SELECT COUNT(*)`: an aggregate over the
+                // one row a FROM-less SELECT has, or a window over it.
+                || crate::aggregate::projection_has_aggregate(&s.projection)
+                || has_window(q, s)
         }
         _ => true,
     }
+}
+
+/// Whether SELECT `s`, the body of `q`, computes a window function.
+fn has_window(q: &sqlparser::ast::Query, s: &sqlparser::ast::Select) -> bool {
+    use sqlparser::ast::SelectItem;
+    s.projection.iter().any(|item| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+            windowspec::has_window(e)
+        }
+        _ => false,
+    }) || q
+        .order_by
+        .as_ref()
+        .is_some_and(|o| o.exprs.iter().any(|o| windowspec::has_window(&o.expr)))
 }
 
 /// Whether a SELECT's projection or WHERE contains a subquery expression.
@@ -7434,6 +9951,19 @@ mod insert_set_tests {
         assert_eq!(
             rewrite_insert_set("INSERT INTO t SET a = 1, b = 2").unwrap(),
             "INSERT INTO t (a, b) VALUES (1, 2)"
+        );
+    }
+
+    #[test]
+    fn row_alias_follows_the_values() {
+        assert_eq!(
+            rewrite_insert_set(
+                "INSERT INTO t SET a = CAST(1 AS CHAR), b = 2 AS new (x, y) \
+                 ON DUPLICATE KEY UPDATE b = new.y"
+            )
+            .unwrap(),
+            "INSERT INTO t (a, b) VALUES (CAST(1 AS CHAR), 2) AS new (x, y) \
+             ON DUPLICATE KEY UPDATE b = new.y"
         );
     }
 
@@ -7540,6 +10070,38 @@ mod deep_statement_small_stack_tests {
         );
     }
 
+    /// Every depth the guard lets through runs, up to the first it refuses:
+    /// its per-level estimate covers the evaluator's real frame. The fixed
+    /// depths above skipped the band where a release build's frame, grown past
+    /// the estimate, overflowed a depth the guard allowed.
+    #[test]
+    fn every_depth_the_guard_allows_runs_on_a_small_stack() {
+        let (allowed, refused) = on_small_stack(1024, || {
+            block_on(async {
+                let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+                let session = engine.session();
+                let mut allowed = 0;
+                for depth in 1usize..=2000 {
+                    let sql = format!("SELECT 1{}", "+1".repeat(depth));
+                    if engine
+                        .execute(&sql, Privilege::Admin, &session)
+                        .await
+                        .is_err()
+                    {
+                        return (allowed, Some(depth));
+                    }
+                    allowed = depth;
+                }
+                (allowed, None)
+            })
+        });
+        assert!(allowed >= 1, "depth 1 should run");
+        assert!(
+            refused.is_some(),
+            "a 1 MiB stack refuses some depth up to 2000"
+        );
+    }
+
     /// The refusal is the guard's clean error, not a panic, and names the cause.
     #[test]
     fn the_refusal_is_a_clean_error() {
@@ -7580,9 +10142,11 @@ mod deep_statement_small_stack_tests {
                     .execute(&union, Privilege::Admin, &session)
                     .await
                     .is_ok();
-                // A 200-deep arithmetic expression is far shallower in the AST
-                // but recurses the evaluator 200 frames deep -- refused here.
-                let expr = format!("SELECT 1{}", "+1".repeat(200));
+                // A 400-deep arithmetic expression is far shallower in the AST
+                // but recurses the evaluator 400 frames deep -- refused here,
+                // in a debug build and a release one (whose ~4.4 KiB frame
+                // runs 200 levels on 2 MiB).
+                let expr = format!("SELECT 1{}", "+1".repeat(400));
                 let expr_ok = engine
                     .execute(&expr, Privilege::Admin, &session)
                     .await
@@ -7591,7 +10155,7 @@ mod deep_statement_small_stack_tests {
             })
         });
         assert!(union_ok, "a 100-branch UNION should run on a 2 MiB stack");
-        assert!(!expr_ok, "a 200-deep expression should be refused there");
+        assert!(!expr_ok, "a 400-deep expression should be refused there");
     }
 
     /// The limit follows the stack: a deep expression refused on a small stack
@@ -7707,8 +10271,8 @@ mod comma_update_tests {
 mod mysql_ddl_compat_tests {
     use super::{
         mysql_show_index_table, parse_mysql_rename, require_privilege,
-        rewrite_alter_column_collations, strip_create_table_options, strip_index_prefix_lengths,
-        Engine, MysqlRename, PrivilegedAction,
+        rewrite_alter_column_collations, rewrite_text_lengths, strip_create_table_options,
+        strip_index_prefix_lengths, Engine, MysqlRename, PrivilegedAction,
     };
     use crate::catalog;
     use crate::dialect::MySqlDialect;
@@ -7745,6 +10309,35 @@ mod mysql_ddl_compat_tests {
                 .as_deref(),
             Some("CREATE TABLE `as_of` (id INT)")
         );
+    }
+
+    /// `TEXT(n)` after a column's name is the TEXT type that holds it; a key
+    /// part, a literal, a quoted name and other statements are left alone.
+    #[test]
+    fn text_lengths_become_the_type_that_holds_them() {
+        assert_eq!(
+            rewrite_text_lengths(
+                "CREATE TABLE t (a TEXT(63), `b` text ( 64 ), c TEXT(255) CHARSET latin1, \
+                 d VARCHAR(5) DEFAULT 'TEXT(9)', KEY k (text(5)), KEY j (a, text(4)))"
+            )
+            .as_deref(),
+            Some(
+                "CREATE TABLE t (a TINYTEXT, `b` TEXT, c TINYTEXT CHARSET latin1, \
+                 d VARCHAR(5) DEFAULT 'TEXT(9)', KEY k (text(5)), KEY j (a, text(4)))"
+            )
+        );
+        assert_eq!(
+            rewrite_text_lengths("ALTER TABLE t MODIFY a TEXT(16384)").as_deref(),
+            Some("ALTER TABLE t MODIFY a MEDIUMTEXT")
+        );
+        for unchanged in [
+            "SELECT 'a TEXT(5)'",
+            "CREATE TABLE t (a TEXT)",
+            "CREATE TABLE t (a TEXT(4294967296))",
+            "CREATE TABLE t (`a TEXT(5)` INT)",
+        ] {
+            assert_eq!(rewrite_text_lengths(unchanged), None, "{unchanged}");
+        }
     }
 
     #[test]
@@ -7804,7 +10397,7 @@ mod mysql_ddl_compat_tests {
         engine
             .execute(
                 "CREATE TABLE `prefixes` (\
-                    `id` INT,\
+                    `id` VARCHAR(20),\
                     `select` VARCHAR(255),\
                     `body` VARCHAR(255),\
                     PRIMARY KEY (`id`(8)),\
@@ -7861,7 +10454,10 @@ mod mysql_ddl_compat_tests {
     #[test]
     fn parses_mysql_rename_forms() {
         match parse_mysql_rename("RENAME TABLE `old_table` TO `new_table`") {
-            Some(MysqlRename::Table { old, new }) => {
+            Some(MysqlRename::Tables(pairs)) => {
+                let [(old, new)] = pairs.as_slice() else {
+                    panic!("expected one pair");
+                };
                 assert_eq!(old.to_string(), "old_table");
                 assert_eq!(new.to_string(), "new_table");
             }
@@ -8607,25 +11203,6 @@ mod mysqldump_statement_tests {
     use super::*;
 
     #[test]
-    fn sql_no_cache_is_taken_out_where_a_modifier_stands() {
-        for (sql, want) in [
-            ("SELECT  SQL_NO_CACHE  * FROM t", Some("SELECT    * FROM t")),
-            (
-                "select distinct sql_no_cache a FROM t",
-                Some("select distinct  a FROM t"),
-            ),
-            (
-                "SELECT a FROM (SELECT SQL_NO_CACHE a FROM t) x",
-                Some("SELECT a FROM (SELECT  a FROM t) x"),
-            ),
-            ("SELECT 'SQL_NO_CACHE', `sql_no_cache` FROM t", None),
-            ("SELECT a, sql_no_cache FROM t", None),
-        ] {
-            assert_eq!(strip_sql_no_cache(sql).as_deref(), want, "{sql}");
-        }
-    }
-
-    #[test]
     fn update_histogram_is_an_analyze() {
         assert_eq!(
             strip_update_histogram("ANALYZE TABLE `t` UPDATE HISTOGRAM ON `c` WITH 32 BUCKETS")
@@ -8713,7 +11290,7 @@ mod mysqldump_statement_tests {
         assert_eq!(
             recorded,
             "CREATE DEFINER=`root`@`%` PROCEDURE `Old_Proc`(IN a INT, OUT n INT, \
-             INOUT m DECIMAL(10,2)) BEGIN SELECT COUNT(*) INTO n FROM pc; SET m = m + a; END"
+             INOUT m DECIMAL(10,2))\nBEGIN SELECT COUNT(*) INTO n FROM pc; SET m = m + a; END"
         );
         s.commit_write(vec![], vec![catalog::procsrc_key("Old_Proc")])
             .await
@@ -8721,7 +11298,8 @@ mod mysqldump_statement_tests {
         let rebuilt = text(&engine, &s, "SHOW CREATE PROCEDURE old_proc", 2).await;
         assert_eq!(
             rebuilt,
-            "CREATE DEFINER=`root`@`%` PROCEDURE `old_proc`(a, OUT n, INOUT m)\nBEGIN\n\
+            "CREATE DEFINER=`root`@`%` PROCEDURE `old_proc`(a, OUT n, INOUT m)\n    \
+             SQL SECURITY INVOKER\nBEGIN\n\
              SELECT COUNT(*) INTO n FROM pc; SET m = m + a;\nEND"
         );
         // ... which recreates a procedure that does the same.
@@ -8857,12 +11435,12 @@ mod sqlx_session_setup_tests {
         assert!(none.unwrap_err().to_string().contains("exactly one row"));
 
         let wide = run(&engine, &session, "SET sql_mode = (SELECT 'A', 'B')").await;
-        assert!(wide.unwrap_err().to_string().contains("exactly one column"));
+        assert_eq!(wide.unwrap_err().mysql_code(), 1241);
 
         // And the variable is untouched by any of them.
         assert_eq!(
             text(&row(&engine, &session, "SELECT @@sql_mode").await[0]),
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION"
+            crate::session::DEFAULT_SQL_MODE
         );
     }
 
@@ -8920,7 +11498,7 @@ mod sqlx_session_setup_tests {
                 .await
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("not a recognised time zone"), "{bad}: {err}");
+            assert!(err.contains("incorrect time zone"), "{bad}: {err}");
         }
         // Refused means unchanged.
         assert_eq!(
@@ -9861,6 +12439,22 @@ mod schema_cache_tests {
         fails("INSERT INTO fw VALUES (2, 'abcdef')").await;
         ok("ALTER TABLE fw MODIFY s VARCHAR(10)").await;
         ok("INSERT INTO fw VALUES (2, 'abcdef')").await;
+    }
+
+    /// A stored function that arrives below the session is called.
+    #[tokio::test]
+    async fn a_function_written_below_the_session_is_called() {
+        let primary = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let p = primary.session();
+        let create = "CREATE FUNCTION inc(a INT) RETURNS INT RETURN a + 1";
+        setup(&primary, &p, &[create]).await;
+        let follower = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let f = follower.session();
+        let call = "SELECT inc(1)";
+        let missing = follower.execute(call, Privilege::Admin, &f).await;
+        assert_eq!(missing.err().map(|e| e.mysql_code()), Some(1305));
+        replicate(&p, &f, crate::catalog::FUNCTION_PREFIX).await;
+        setup(&follower, &f, &[call]).await;
     }
 
     /// A trigger that arrives below the session fires: a cluster follower that
@@ -11783,3 +14377,2381 @@ mod schema_cache_race_tests {
 
 #[cfg(test)]
 mod prepared_plan_tests;
+
+#[cfg(test)]
+mod conversion_warnings_tests;
+#[cfg(test)]
+mod expression_collation_tests;
+#[cfg(test)]
+mod group_by_subquery_tests;
+#[cfg(test)]
+mod insert_column_count_tests;
+#[cfg(test)]
+mod join_comparison_tests;
+#[cfg(test)]
+mod name_alias_tests;
+#[cfg(test)]
+mod number_type_tests;
+#[cfg(test)]
+mod quantified_tests;
+#[cfg(test)]
+mod row_comparison_tests;
+#[cfg(test)]
+mod text_limit_tests;
+#[cfg(test)]
+mod truncation_tests;
+#[cfg(test)]
+mod warnings_tests;
+
+#[cfg(test)]
+mod upsert_tests {
+    //! `INSERT ... ON DUPLICATE KEY UPDATE` updates the row it collides with
+    //! as an UPDATE would. Every expected value is one MySQL 8.4 returned for
+    //! the same statements.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    async fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    /// The rows of `sql`, each as its values joined by spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn err(e: &Engine, s: &crate::Session, sql: &str) -> Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    /// The insert id an INSERT's OK reports.
+    async fn insert_id(e: &Engine, s: &crate::Session, sql: &str) -> u64 {
+        match run(e, s, sql).await {
+            QueryResult::Insert { last_insert_id, .. } => last_insert_id,
+            _ => panic!("expected an insert: {sql}"),
+        }
+    }
+
+    /// A new primary key moves the row, and its new keys must be free. The row
+    /// used to stay under its old key: `WHERE id = 3` found nothing, and the
+    /// unique key it took from another row was not checked.
+    #[tokio::test]
+    async fn an_update_that_changes_a_key_moves_the_row_and_checks_its_keys() {
+        let (e, s) = engine().await;
+        run(&e, &s, "CREATE TABLE t (id INT PRIMARY KEY, u INT UNIQUE)").await;
+        run(&e, &s, "INSERT INTO t VALUES (1, 10), (2, 20)").await;
+        let dup = "INSERT INTO t VALUES (1, 99) ON DUPLICATE KEY UPDATE id = 3, u = 20";
+        assert_eq!(err(&e, &s, dup).await.mysql_code(), 1062);
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM t ORDER BY id").await,
+            ["1 10", "2 20"]
+        );
+
+        run(
+            &e,
+            &s,
+            "INSERT INTO t VALUES (1, 99) ON DUPLICATE KEY UPDATE id = 3",
+        )
+        .await;
+        assert_eq!(rows(&e, &s, "SELECT * FROM t WHERE id = 3").await, ["3 10"]);
+        assert!(rows(&e, &s, "SELECT * FROM t WHERE id = 1")
+            .await
+            .is_empty());
+        assert_eq!(rows(&e, &s, "SELECT id FROM t WHERE u = 10").await, ["3"]);
+        let dup = "INSERT INTO t VALUES (3, 0) ON DUPLICATE KEY UPDATE id = 2";
+        assert_eq!(err(&e, &s, dup).await.mysql_code(), 1062);
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM t ORDER BY id").await,
+            ["2 20", "3 10"]
+        );
+    }
+
+    /// The updated row has its generated columns recomputed and must satisfy
+    /// NOT NULL and its CHECK constraints; a generated column is not assigned.
+    #[tokio::test]
+    async fn an_updated_row_is_validated_as_an_update_is() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE g (id INT PRIMARY KEY, a INT NOT NULL, \
+             x INT AS (a * 2) STORED, CHECK (a < 100))",
+        )
+        .await;
+        run(&e, &s, "INSERT INTO g (id, a) VALUES (1, 1)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO g (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE a = VALUES(a) + 1",
+        )
+        .await;
+        assert_eq!(rows(&e, &s, "SELECT * FROM g").await, ["1 6 12"]);
+        for (update, code) in [("x = 7", 3105), ("a = NULL", 1048), ("a = 500", 3819)] {
+            let sql =
+                format!("INSERT INTO g (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE {update}");
+            assert_eq!(err(&e, &s, &sql).await.mysql_code(), code, "{update}");
+        }
+        assert_eq!(
+            err(
+                &e,
+                &s,
+                "INSERT INTO g (id, a) VALUES (1, 5) ON DUPLICATE KEY UPDATE x = 7"
+            )
+            .await
+            .to_string(),
+            "The value specified for generated column 'x' in table 'g' is not allowed."
+        );
+        assert_eq!(rows(&e, &s, "SELECT * FROM g").await, ["1 6 12"]);
+    }
+
+    /// A new row fires AFTER INSERT; a row that collided fires the UPDATE
+    /// triggers, also when it is left as it was. It used to fire AFTER INSERT.
+    #[tokio::test]
+    async fn an_updated_row_fires_the_update_triggers() {
+        let (e, s) = engine().await;
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE log (n INT AUTO_INCREMENT PRIMARY KEY, ev VARCHAR(40))",
+            "CREATE TRIGGER ai AFTER INSERT ON t FOR EACH ROW \
+             INSERT INTO log (ev) VALUES (CONCAT('AI ', NEW.id, ' ', NEW.v))",
+            "CREATE TRIGGER bu BEFORE UPDATE ON t FOR EACH ROW \
+             SET NEW.v = NEW.v + 1000 * (NEW.v <> OLD.v)",
+            "CREATE TRIGGER au AFTER UPDATE ON t FOR EACH ROW \
+             INSERT INTO log (ev) VALUES (CONCAT('AU ', OLD.id, ' ', OLD.v, '->', NEW.id, ' ', NEW.v))",
+            "INSERT INTO t VALUES (1, 1)",
+            "INSERT INTO t VALUES (1, 2) ON DUPLICATE KEY UPDATE v = VALUES(v)",
+            "INSERT INTO t VALUES (1, 2) ON DUPLICATE KEY UPDATE v = v",
+            "INSERT INTO t VALUES (5, 1), (5, 2), (6, 1) ON DUPLICATE KEY UPDATE v = VALUES(v)",
+        ] {
+            run(&e, &s, sql).await;
+        }
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM t ORDER BY id").await,
+            ["1 1002", "5 1002", "6 1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT ev FROM log ORDER BY n").await,
+            [
+                "AI 1 1",
+                "AU 1 1->1 1002",
+                "AU 1 1002->1 1002",
+                "AI 5 1",
+                "AU 5 1->5 1002",
+                "AI 6 1",
+            ]
+        );
+    }
+
+    /// Each row sees the rows before it as the statement left them: a key one
+    /// row gave up is free for the next, and a unique value one row took is
+    /// where the next collides.
+    #[tokio::test]
+    async fn each_row_sees_the_rows_before_it() {
+        let (e, s) = engine().await;
+        run(&e, &s, "CREATE TABLE m (id INT PRIMARY KEY, v INT)").await;
+        run(&e, &s, "INSERT INTO m VALUES (1, 1)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO m VALUES (1, 0), (1, 7) ON DUPLICATE KEY UPDATE id = id + 2, v = VALUES(v)",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM m ORDER BY id").await,
+            ["1 7", "3 0"]
+        );
+
+        run(
+            &e,
+            &s,
+            "CREATE TABLE u (id INT PRIMARY KEY, k INT UNIQUE, v INT)",
+        )
+        .await;
+        run(&e, &s, "INSERT INTO u VALUES (1, 10, 0), (2, 20, 0)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO u VALUES (1, 0, 0) ON DUPLICATE KEY UPDATE k = 30",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO u VALUES (3, 30, 0) ON DUPLICATE KEY UPDATE v = v + 1",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO u VALUES (9, 10, 0) ON DUPLICATE KEY UPDATE k = k + 1",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM u ORDER BY id").await,
+            ["1 30 1", "2 20 0", "9 10 0"]
+        );
+
+        // Colliding with two rows, the primary key's is updated, else the
+        // first unique key's.
+        run(
+            &e,
+            &s,
+            "CREATE TABLE two (id INT PRIMARY KEY, a INT UNIQUE, b INT UNIQUE, c INT)",
+        )
+        .await;
+        run(&e, &s, "INSERT INTO two VALUES (1, 1, 1, 0), (2, 2, 2, 0)").await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO two VALUES (3, 1, 2, 0) ON DUPLICATE KEY UPDATE c = c + 1",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO two VALUES (2, 1, 9, 0) ON DUPLICATE KEY UPDATE c = c + 10",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM two ORDER BY id").await,
+            ["1 1 1 1", "2 2 2 10"]
+        );
+    }
+
+    /// A changed key applies the ON UPDATE actions of the foreign keys that
+    /// reference it.
+    #[tokio::test]
+    async fn a_changed_key_applies_on_update_actions() {
+        let (e, s) = engine().await;
+        for sql in [
+            "CREATE TABLE p (id INT PRIMARY KEY, v INT)",
+            "CREATE TABLE c (id INT PRIMARY KEY, pid INT, \
+             FOREIGN KEY (pid) REFERENCES p (id) ON UPDATE CASCADE)",
+            "CREATE TABLE c2 (id INT PRIMARY KEY, pid INT, FOREIGN KEY (pid) REFERENCES p (id))",
+            "INSERT INTO p VALUES (1, 0), (2, 0)",
+            "INSERT INTO c VALUES (1, 1)",
+            "INSERT INTO c2 VALUES (1, 2)",
+            "INSERT INTO p VALUES (1, 0) ON DUPLICATE KEY UPDATE id = 5",
+        ] {
+            run(&e, &s, sql).await;
+        }
+        assert_eq!(rows(&e, &s, "SELECT * FROM c").await, ["1 5"]);
+        let restricted = "INSERT INTO p VALUES (2, 0) ON DUPLICATE KEY UPDATE id = 6";
+        assert_eq!(err(&e, &s, restricted).await.mysql_code(), 1451);
+        assert_eq!(
+            rows(&e, &s, "SELECT * FROM p ORDER BY id").await,
+            ["2 0", "5 0"]
+        );
+    }
+
+    /// LAST_INSERT_ID() is the first id given to a row that was inserted; a row
+    /// that updated another leaves it, and `LAST_INSERT_ID(expr)` sets it.
+    /// The OK reports the updated row's id. `id = LAST_INSERT_ID(id)` used to
+    /// set the id to 0.
+    #[tokio::test]
+    async fn last_insert_id_follows_mysql() {
+        let (e, s) = engine().await;
+        let (e, s) = (&e, &s);
+        run(
+            e,
+            s,
+            "CREATE TABLE a (id INT AUTO_INCREMENT PRIMARY KEY, k INT UNIQUE, n INT)",
+        )
+        .await;
+        assert_eq!(
+            insert_id(e, s, "INSERT INTO a (k, n) VALUES (1, 1), (2, 1)").await,
+            1
+        );
+        let upd = "INSERT INTO a (k, n) VALUES (2, 0) ON DUPLICATE KEY UPDATE n = n + 1";
+        assert_eq!(insert_id(e, s, upd).await, 2);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "1");
+        let upd = "INSERT INTO a (k, n) VALUES (2, 0) \
+                   ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), n = n + 1";
+        assert_eq!(insert_id(e, s, upd).await, 2);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "2");
+        let both = "INSERT INTO a (k, n) VALUES (9, 0), (1, 0) ON DUPLICATE KEY UPDATE n = n + 1";
+        assert_eq!(insert_id(e, s, both).await, 5);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "5");
+        let set =
+            "INSERT INTO a (k, n) VALUES (1, 0) ON DUPLICATE KEY UPDATE n = LAST_INSERT_ID(n + 40)";
+        assert_eq!(insert_id(e, s, set).await, 42);
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID()").await[0], "42");
+        assert_eq!(
+            rows(e, s, "SELECT * FROM a ORDER BY id").await,
+            ["1 1 42", "2 2 3", "5 9 0"]
+        );
+        assert_eq!(rows(e, s, "SELECT LAST_INSERT_ID(77)").await, ["77"]);
+    }
+}
+
+#[cfg(test)]
+mod json_key_tests {
+    //! A SQL value against JSON compares as JSON, in every join path, and a
+    //! key on a JSON column is refused (3152). Every expected value is one
+    //! MySQL 8.4 returned for the same statements.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    async fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    /// The rows of `sql`, each as its values joined by spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn err(e: &Engine, s: &crate::Session, sql: &str) -> Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    async fn tables(e: &Engine, s: &crate::Session) {
+        for sql in [
+            "CREATE TABLE m1 (id INT PRIMARY KEY, s VARCHAR(10), d DECIMAL(6,2), dt DATE, j JSON)",
+            "CREATE TABLE m2 (id INT PRIMARY KEY, n INT, s VARCHAR(10), dtt DATETIME, f DOUBLE, j JSON)",
+            "INSERT INTO m1 VALUES (1,'1',1.00,'2020-01-01','\"x\"'),(2,'2x',2.50,'2020-01-02','1'),\
+             (3,' 3',3.00,'2020-01-03','\"X\"')",
+            "INSERT INTO m2 VALUES (1,1,'X','2020-01-01 00:00:00',1.0,'\"1\"'),\
+             (2,2,'1','2020-01-02 10:00:00',2.5,'1.0'),(3,3,'x','2020-01-03 00:00:00',3,'\"x\"')",
+        ] {
+            run(e, s, sql).await;
+        }
+    }
+
+    /// TEXT against JSON: the string is a JSON string, compared exactly, so
+    /// `'x'` meets `"x"` but not `"X"`, and `'1'` is not the number `1`. The
+    /// hash join keyed the two apart and returned no rows; the per-pair and
+    /// correlated paths compared the document's text instead.
+    #[tokio::test]
+    async fn text_against_json_joins_as_json_in_every_path() {
+        let (e, s) = engine().await;
+        tables(&e, &s).await;
+        let pairs = ["1 3", "3 1"];
+        for sql in [
+            "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.s ORDER BY 1, 2",
+            "SELECT m1.id, m2.id FROM m2 JOIN m1 ON m2.s = m1.j ORDER BY 1, 2",
+            "SELECT a.id, b.id FROM m1 a, m2 b WHERE a.j = b.s ORDER BY 1, 2",
+            "SELECT a.id, b.id FROM (SELECT id, j FROM m1) a \
+             JOIN (SELECT id, s FROM m2) b ON a.j = b.s ORDER BY 1, 2",
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, pairs, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 LEFT JOIN m2 ON m1.j = m2.s ORDER BY 1, 2"
+            )
+            .await,
+            ["1 3", "2 NULL", "3 1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT COUNT(*) FROM m1 JOIN m2 ON m1.j = m2.s").await,
+            ["2"]
+        );
+        for sql in [
+            "SELECT id FROM m1 WHERE EXISTS (SELECT 1 FROM m2 WHERE m2.s = m1.j) ORDER BY 1",
+            "SELECT id FROM m1 WHERE j IN (SELECT s FROM m2) ORDER BY 1",
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, ["1", "3"], "{sql}");
+        }
+        // A residual comparison after another key, and the reverse direction.
+        assert!(rows(
+            &e,
+            &s,
+            "SELECT a.id FROM m1 a JOIN m2 b ON a.id = b.id WHERE a.j = b.s"
+        )
+        .await
+        .is_empty());
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.s = m2.j ORDER BY 1, 2"
+            )
+            .await,
+            ["1 1"]
+        );
+        // JSON against JSON and against numbers compares values: 1 = 1.0.
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.j ORDER BY 1, 2"
+            )
+            .await,
+            ["1 3", "2 2"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.n ORDER BY 1, 2"
+            )
+            .await,
+            ["2 1"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.j = m2.f ORDER BY 1, 2"
+            )
+            .await,
+            ["2 1"]
+        );
+    }
+
+    /// Columns of different types join with SQL's coercions. The streamed
+    /// join hashed them on keys that never meet, and returned no rows.
+    #[tokio::test]
+    async fn columns_of_different_types_join_with_sql_coercions() {
+        let (e, s) = engine().await;
+        tables(&e, &s).await;
+        for (sql, want) in [
+            // '2x' and ' 3' read as 2 and 3, as in MySQL.
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.s = m2.n ORDER BY 1, 2",
+                &["1 1", "2 2", "3 3"][..],
+            ),
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.d = m2.f ORDER BY 1, 2",
+                &["1 1", "2 2", "3 3"],
+            ),
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.d = m2.n ORDER BY 1, 2",
+                &["1 1", "3 3"],
+            ),
+            // A date is midnight: 2020-01-02 is not 2020-01-02 10:00:00.
+            (
+                "SELECT m1.id, m2.id FROM m1 JOIN m2 ON m1.dt = m2.dtt ORDER BY 1, 2",
+                &["1 1", "3 3"],
+            ),
+            (
+                "SELECT a.id, b.id FROM m1 a, m2 b WHERE a.s = b.n ORDER BY 1, 2",
+                &["1 1", "2 2", "3 3"],
+            ),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, want, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT DATE'2020-01-02' = TIMESTAMP'2020-01-02 10:00:00', \
+                 DATE'2020-01-02' = TIMESTAMP'2020-01-02 00:00:00', \
+                 DATE'2020-01-02' < TIMESTAMP'2020-01-02 10:00:00'"
+            )
+            .await,
+            ["0 1 1"]
+        );
+    }
+
+    /// A key on a JSON column is refused with 3152, however it is declared.
+    #[tokio::test]
+    async fn a_key_on_a_json_column_is_refused() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE base (id INT PRIMARY KEY, j JSON, v VARCHAR(10), INDEX (v))",
+        )
+        .await;
+        for (sql, column) in [
+            ("CREATE TABLE t1 (j JSON, INDEX (j))", "j"),
+            ("CREATE TABLE t2 (j JSON, UNIQUE (j))", "j"),
+            ("CREATE TABLE t3 (j JSON, PRIMARY KEY (j))", "j"),
+            ("CREATE TABLE t4 (j JSON PRIMARY KEY)", "j"),
+            ("CREATE TABLE t5 (id INT, j JSON UNIQUE)", "j"),
+            (
+                "CREATE TABLE t6 (id INT PRIMARY KEY, s VARCHAR(5), j JSON, KEY (s, j))",
+                "j",
+            ),
+            ("CREATE INDEX ix ON base (j)", "j"),
+            ("CREATE UNIQUE INDEX ix ON base (v, j)", "j"),
+            ("ALTER TABLE base ADD INDEX (j)", "j"),
+            ("ALTER TABLE base ADD UNIQUE (j)", "j"),
+            ("ALTER TABLE base ADD COLUMN k JSON UNIQUE", "k"),
+            ("ALTER TABLE base ADD COLUMN k JSON, ADD INDEX (k)", "k"),
+            ("ALTER TABLE base MODIFY v JSON", "v"),
+            ("ALTER TABLE base CHANGE v w JSON", "w"),
+        ] {
+            match err(&e, &s, sql).await {
+                Error::JsonKey(c) => assert_eq!(c, column, "{sql}"),
+                other => panic!("{sql}\n  -> {other}"),
+            }
+        }
+        for table in ["t1", "t2", "t3", "t4", "t5", "t6"] {
+            assert!(
+                e.execute(&format!("SELECT * FROM {table}"), Privilege::Admin, &s)
+                    .await
+                    .is_err(),
+                "{table} was created"
+            );
+        }
+        // Nothing of the refused ALTERs stayed behind.
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT COLUMN_NAME, DATA_TYPE FROM information_schema.columns \
+                          WHERE table_name = 'base' ORDER BY ORDINAL_POSITION"
+            )
+            .await,
+            ["id int", "j json", "v varchar"]
+        );
+        assert_eq!(
+            Error::JsonKey("j".into()).to_string(),
+            "JSON column 'j' supports indexing only via generated columns on a specified JSON path."
+        );
+        assert_eq!(Error::JsonKey("j".into()).mysql_code(), 3152);
+        assert_eq!(Error::JsonKey("j".into()).sqlstate(), b"42000");
+    }
+
+    /// An index on JSON that an older ElyraSQL built is not read: its keys
+    /// are the document's text, so `1.0` missed `1`. The table still answers,
+    /// takes writes and ALTERs, and the index can be dropped.
+    #[tokio::test]
+    async fn an_older_index_on_json_is_not_read() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE lj (id INT PRIMARY KEY, j JSON, s VARCHAR(10))",
+        )
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO lj VALUES (1,'1','a'),(2,'1.0','b'),(3,'\"x\"','c'),(4,'\"X\"','d'),(5,'2','e')",
+        )
+        .await;
+        // The index as an older release stored it, with no entries at all:
+        // any answer read from it would be missing rows.
+        let mut def = crate::catalog::load(&s, "lj").await.unwrap();
+        for (name, cols, unique) in [("ij", vec![1], false), ("uj", vec![2, 1], true)] {
+            def.indexes.push(crate::catalog::IndexDef {
+                name: name.into(),
+                col_collations: vec![elyra_core::Collation::Ci; cols.len()],
+                indexes_nulls: cols.len() == 1,
+                cols,
+                unique,
+                vector: false,
+                fulltext: false,
+            });
+        }
+        s.raw_db()
+            .commit(
+                vec![(crate::catalog::catalog_key("lj"), def.encode().unwrap())],
+                vec![],
+            )
+            .await
+            .unwrap();
+
+        for (sql, want) in [
+            (
+                "SELECT id FROM lj WHERE j = CAST('1.0' AS JSON) ORDER BY id",
+                &["1", "2"][..],
+            ),
+            ("SELECT id FROM lj WHERE j = 1 ORDER BY id", &["1", "2"]),
+            ("SELECT COUNT(*) FROM lj WHERE j = 1", &["2"]),
+            (
+                "SELECT id FROM lj WHERE j > 1 ORDER BY id",
+                &["3", "4", "5"],
+            ),
+            (
+                "SELECT id FROM lj WHERE j IN (1, 2) ORDER BY id",
+                &["1", "2", "5"],
+            ),
+            ("SELECT id FROM lj WHERE s = 'b' AND j = 1", &["2"]),
+            ("SELECT id FROM lj WHERE s = 'b' AND j > 0", &["2"]),
+            (
+                "SELECT id FROM lj ORDER BY j DESC, id LIMIT 3",
+                &["3", "4", "5"],
+            ),
+            ("SELECT id FROM lj ORDER BY j, id LIMIT 3", &["1", "2", "5"]),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, want, "{sql}");
+        }
+        run(&e, &s, "UPDATE lj SET j = '3' WHERE id = 5").await;
+        run(&e, &s, "ALTER TABLE lj ADD COLUMN extra INT").await;
+        assert_eq!(rows(&e, &s, "SELECT id FROM lj WHERE j = 3").await, ["5"]);
+        assert!(matches!(
+            err(&e, &s, "CREATE INDEX ij2 ON lj (j)").await,
+            Error::JsonKey(_)
+        ));
+        run(&e, &s, "DROP INDEX ij ON lj").await;
+        run(&e, &s, "ALTER TABLE lj DROP INDEX uj").await;
+        assert!(crate::catalog::load(&s, "lj")
+            .await
+            .unwrap()
+            .indexes
+            .is_empty());
+    }
+}
+
+#[cfg(test)]
+mod inline_key_tests {
+    //! `UNIQUE` on a column in `ALTER TABLE`, the names of keys declared
+    //! without one, and a second primary key. Every expected value is one
+    //! MySQL 8.4 returned for the same statements.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    async fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn err(e: &Engine, s: &crate::Session, sql: &str) -> Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    /// `name columns non_unique` per key of `table`, by name.
+    async fn keys(e: &Engine, s: &crate::Session, table: &str) -> Vec<String> {
+        rows(
+            e,
+            s,
+            &format!(
+                "SELECT index_name, GROUP_CONCAT(column_name ORDER BY seq_in_index), non_unique \
+                 FROM information_schema.statistics WHERE table_name = '{table}' \
+                 GROUP BY index_name, non_unique ORDER BY index_name"
+            ),
+        )
+        .await
+    }
+
+    fn duplicate(error: Error, key: &str) {
+        let text = error.to_string();
+        assert_eq!(error.mysql_code(), 1062, "{text}");
+        assert!(text.contains(&format!("for key '{key}'")), "{text}");
+    }
+
+    /// `ADD COLUMN u INT UNIQUE` builds the unique index; the UNIQUE was
+    /// dropped without a word and the column took duplicates.
+    #[tokio::test]
+    async fn unique_on_an_added_or_changed_column_builds_the_index() {
+        let (e, s) = engine().await;
+        run(&e, &s, "CREATE TABLE acu (id INT PRIMARY KEY, c INT)").await;
+        run(&e, &s, "INSERT INTO acu VALUES (1, 1), (2, 2)").await;
+        run(&e, &s, "ALTER TABLE acu ADD COLUMN u INT UNIQUE").await;
+        assert_eq!(keys(&e, &s, "acu").await, ["PRIMARY id 0", "u u 0"]);
+        duplicate(err(&e, &s, "UPDATE acu SET u = 5").await, "acu.u");
+
+        // Existing rows that would repeat a value refuse the whole ALTER.
+        duplicate(
+            err(
+                &e,
+                &s,
+                "ALTER TABLE acu ADD COLUMN z INT NOT NULL DEFAULT 0 UNIQUE",
+            )
+            .await,
+            "acu.z",
+        );
+        run(
+            &e,
+            &s,
+            "ALTER TABLE acu ADD COLUMN v VARCHAR(10) UNIQUE KEY, ADD COLUMN w INT UNIQUE",
+        )
+        .await;
+        run(&e, &s, "ALTER TABLE acu ADD INDEX c (c)").await;
+        run(&e, &s, "ALTER TABLE acu ADD COLUMN c2 INT UNIQUE").await;
+        run(&e, &s, "ALTER TABLE acu ADD UNIQUE c3 (c)").await;
+        run(&e, &s, "ALTER TABLE acu ADD COLUMN c3 INT UNIQUE").await;
+        run(&e, &s, "ALTER TABLE acu MODIFY c INT UNIQUE").await;
+        assert_eq!(
+            keys(&e, &s, "acu").await,
+            [
+                "c c 1",
+                "c2 c2 0",
+                "c3 c 0",
+                "c3_2 c3 0",
+                "c_2 c 0",
+                "PRIMARY id 0",
+                "u u 0",
+                "v v 0",
+                "w w 0",
+            ]
+        );
+        assert!(rows(&e, &s, "SHOW COLUMNS FROM acu")
+            .await
+            .iter()
+            .all(|column| !column.starts_with("z ")));
+        run(
+            &e,
+            &s,
+            "INSERT INTO acu (id, c, u, v, w) VALUES (3, 3, 7, 'a', 1)",
+        )
+        .await;
+        duplicate(
+            err(
+                &e,
+                &s,
+                "INSERT INTO acu (id, c, u, v, w) VALUES (4, 4, 7, 'b', 2)",
+            )
+            .await,
+            "acu.u",
+        );
+        // The default collation is case-insensitive, as in MySQL.
+        duplicate(
+            err(
+                &e,
+                &s,
+                "INSERT INTO acu (id, c, u, v, w) VALUES (5, 5, 8, 'A', 3)",
+            )
+            .await,
+            "acu.v",
+        );
+
+        run(&e, &s, "CREATE TABLE ct4 (id INT PRIMARY KEY, v INT)").await;
+        run(&e, &s, "INSERT INTO ct4 VALUES (1, 5), (2, 5)").await;
+        duplicate(
+            err(&e, &s, "ALTER TABLE ct4 MODIFY v INT UNIQUE").await,
+            "ct4.v",
+        );
+        duplicate(
+            err(&e, &s, "ALTER TABLE ct4 CHANGE v w BIGINT UNIQUE KEY").await,
+            "ct4.w",
+        );
+        // Nothing of either refused ALTER stayed.
+        assert_eq!(keys(&e, &s, "ct4").await, ["PRIMARY id 0"]);
+        assert_eq!(
+            rows(&e, &s, "SELECT id, v FROM ct4 ORDER BY id").await,
+            ["1 5", "2 5"]
+        );
+        run(&e, &s, "UPDATE ct4 SET v = id").await;
+        run(&e, &s, "ALTER TABLE ct4 CHANGE v w BIGINT UNIQUE KEY").await;
+        assert_eq!(keys(&e, &s, "ct4").await, ["PRIMARY id 0", "w w 0"]);
+        duplicate(err(&e, &s, "INSERT INTO ct4 VALUES (3, 1)").await, "ct4.w");
+    }
+
+    /// Keys declared without a name are named as MySQL names them. Two used
+    /// to share a generated name (`a INT UNIQUE, UNIQUE (a)`).
+    #[tokio::test]
+    async fn keys_without_a_name_are_named_as_mysql_names_them() {
+        let (e, s) = engine().await;
+        run(
+            &e,
+            &s,
+            "CREATE TABLE nm (id INT PRIMARY KEY, a INT UNIQUE, b INT, c INT, d INT, \
+             UNIQUE (a), UNIQUE (b, c), KEY (c), KEY (c, d), INDEX (a))",
+        )
+        .await;
+        assert_eq!(
+            keys(&e, &s, "nm").await,
+            [
+                "a a 0",
+                "a_2 a 0",
+                "a_3 a 1",
+                "b b,c 0",
+                "c c 1",
+                "c_2 c,d 1",
+                "PRIMARY id 0",
+            ]
+        );
+        run(&e, &s, "INSERT INTO nm VALUES (1, 1, 1, 1, 1)").await;
+        duplicate(
+            err(&e, &s, "INSERT INTO nm VALUES (2, 1, 2, 2, 2)").await,
+            "nm.a",
+        );
+        duplicate(
+            err(&e, &s, "INSERT INTO nm VALUES (3, 3, 1, 1, 3)").await,
+            "nm.b",
+        );
+        assert_eq!(rows(&e, &s, "SELECT id FROM nm WHERE a = 1").await, ["1"]);
+
+        for sql in [
+            "CREATE TABLE nm2 (a INT UNIQUE, c INT, UNIQUE KEY a (c))",
+            "CREATE TABLE nm2 (a INT, KEY k (a), UNIQUE k (a))",
+        ] {
+            assert_eq!(err(&e, &s, sql).await.mysql_code(), 1061, "{sql}");
+        }
+
+        run(
+            &e,
+            &s,
+            "CREATE TABLE nm3 (id INT PRIMARY KEY, a INT, b INT)",
+        )
+        .await;
+        run(&e, &s, "ALTER TABLE nm3 ADD UNIQUE (a)").await;
+        run(&e, &s, "ALTER TABLE nm3 ADD INDEX (a, b)").await;
+        run(&e, &s, "ALTER TABLE nm3 ADD KEY (b)").await;
+        run(&e, &s, "ALTER TABLE nm3 ADD COLUMN a_2 INT UNIQUE").await;
+        assert_eq!(
+            keys(&e, &s, "nm3").await,
+            ["a a 0", "a_2 a,b 1", "a_2_2 a_2 0", "b b 1", "PRIMARY id 0"]
+        );
+        run(&e, &s, "ALTER TABLE nm3 DROP INDEX a").await;
+        assert_eq!(
+            keys(&e, &s, "nm3").await,
+            ["a_2 a,b 1", "a_2_2 a_2 0", "b b 1", "PRIMARY id 0"]
+        );
+    }
+
+    /// A second primary key is 1068. In CREATE TABLE two inline ones made a
+    /// composite key and a table-level one replaced an inline one.
+    #[tokio::test]
+    async fn a_second_primary_key_is_refused() {
+        let (e, s) = engine().await;
+        for sql in [
+            "CREATE TABLE mp (a INT PRIMARY KEY, b INT, PRIMARY KEY (b))",
+            "CREATE TABLE mp (a INT PRIMARY KEY, b INT PRIMARY KEY)",
+            "CREATE TABLE mp (a INT, PRIMARY KEY (a), PRIMARY KEY (a))",
+        ] {
+            assert!(
+                matches!(err(&e, &s, sql).await, Error::MultiplePrimaryKey),
+                "{sql}"
+            );
+        }
+        run(&e, &s, "CREATE TABLE mp (id INT PRIMARY KEY, k INT)").await;
+        for sql in [
+            "ALTER TABLE mp ADD COLUMN j INT PRIMARY KEY",
+            "ALTER TABLE mp ADD PRIMARY KEY (k)",
+        ] {
+            let error = err(&e, &s, sql).await;
+            assert_eq!(error.mysql_code(), 1068, "{sql}");
+            assert_eq!(error.to_string(), "Multiple primary key defined");
+            assert_eq!(error.sqlstate(), b"42000");
+        }
+    }
+}
+
+#[cfg(test)]
+mod temp_table_tests {
+    //! `CREATE TEMPORARY TABLE`: a table of one session, hiding a table of the
+    //! same name, gone with the session. Every expected value is one MySQL
+    //! 8.4 returned for the same statements, unless a test says otherwise.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    fn engine() -> Engine {
+        Engine::new(elyra_storage::Db::in_memory().unwrap())
+    }
+
+    async fn run(e: &Engine, s: &crate::Session, sql: &str) -> QueryResult {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0)
+    }
+
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let QueryResult::Rows(mut stream) = run(e, s, sql).await else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn code(e: &Engine, s: &crate::Session, sql: &str) -> u16 {
+        let error: Error = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"));
+        error.mysql_code()
+    }
+
+    /// The stored names of every temporary table in the database.
+    async fn stored_temp_tables(s: &crate::Session) -> Vec<String> {
+        let prefix = format!("catalog::{}", crate::session::TEMP_TABLE_PREFIX);
+        s.scan_batch(prefix.clone().into_bytes(), None, 1024)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| String::from_utf8_lossy(&key).into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_is_its_sessions_only() {
+        let e = engine();
+        let (a, b) = (e.session(), e.session());
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        run(&e, &a, "INSERT INTO t VALUES (1), (2)").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["2"]);
+        assert_eq!(code(&e, &b, "SELECT * FROM t").await, 1146);
+        // The other session has one of its own under the same name.
+        run(&e, &b, "CREATE TEMPORARY TABLE t (x VARCHAR(5), y INT)").await;
+        run(&e, &b, "INSERT INTO t VALUES ('b', 9)").await;
+        assert_eq!(rows(&e, &b, "SELECT x, y FROM t").await, ["b 9"]);
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["2"]);
+        // No listing shows one.
+        assert!(rows(&e, &a, "SHOW TABLES").await.is_empty());
+        assert_eq!(
+            rows(
+                &e,
+                &a,
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 't'"
+            )
+            .await,
+            ["0"]
+        );
+        assert_eq!(
+            code(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await,
+            1050
+        );
+        run(&e, &a, "CREATE TEMPORARY TABLE IF NOT EXISTS t (id INT)").await;
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_hides_a_table_of_the_same_name() {
+        let e = engine();
+        let (a, b) = (e.session(), e.session());
+        run(&e, &a, "CREATE TABLE p (id INT PRIMARY KEY, v VARCHAR(10))").await;
+        run(&e, &a, "INSERT INTO p VALUES (1, 'perm')").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE p (id INT, v VARCHAR(10))").await;
+        assert!(rows(&e, &a, "SELECT v FROM p").await.is_empty());
+        run(&e, &a, "INSERT INTO p VALUES (9, 'tmp')").await;
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["tmp"]);
+        assert_eq!(rows(&e, &b, "SELECT v FROM p").await, ["perm"]);
+        let create = rows(&e, &a, "SHOW CREATE TABLE p").await;
+        assert!(
+            create[0].starts_with("p CREATE TEMPORARY TABLE `p` ("),
+            "{create:?}"
+        );
+        // DROP TABLE drops the temporary one; the table is there again.
+        run(&e, &a, "DROP TABLE p").await;
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["perm"]);
+        // DROP TEMPORARY TABLE drops only temporary tables.
+        assert_eq!(code(&e, &a, "DROP TEMPORARY TABLE p").await, 1051);
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["perm"]);
+        run(&e, &a, "DROP TEMPORARY TABLE IF EXISTS p").await;
+        assert_eq!(rows(&e, &a, "SELECT v FROM p").await, ["perm"]);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_goes_with_its_session() {
+        let e = engine();
+        let a = e.session();
+        run(
+            &e,
+            &a,
+            "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY, k INT, KEY (k))",
+        )
+        .await;
+        run(&e, &a, "INSERT INTO t VALUES (1, 1), (2, 2)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE u (id INT)").await;
+        let watcher = e.session();
+        assert_eq!(stored_temp_tables(&watcher).await.len(), 2);
+        drop(a);
+        for _ in 0..200 {
+            if stored_temp_tables(&watcher).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(stored_temp_tables(&watcher).await.is_empty());
+        // Nor any of its rows or index entries.
+        let left = watcher
+            .scan_batch(Vec::new(), None, 4096)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|(key, _)| {
+                String::from_utf8_lossy(key).contains(crate::session::TEMP_TABLE_PREFIX)
+            })
+            .count();
+        assert_eq!(left, 0);
+    }
+
+    #[tokio::test]
+    async fn a_start_drops_the_temporary_tables_a_crash_left() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE keep (id INT)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        // A session that never ends, as one of a run that crashed.
+        std::mem::forget(a);
+        assert_eq!(e.drop_orphan_temp_tables().await.unwrap(), 1);
+        let s = e.session();
+        assert!(stored_temp_tables(&s).await.is_empty());
+        assert_eq!(rows(&e, &s, "SHOW TABLES").await, ["keep"]);
+        assert_eq!(e.drop_orphan_temp_tables().await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_table_does_not_commit_and_a_rollback_takes_its_creation() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE p (id INT)").await;
+        run(&e, &a, "START TRANSACTION").await;
+        run(&e, &a, "INSERT INTO p VALUES (1)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        run(&e, &a, "ROLLBACK").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM p").await, ["0"]);
+        // MySQL keeps the (empty) table; here the rollback took it, and the
+        // name is free again.
+        assert_eq!(code(&e, &a, "SELECT * FROM t").await, 1146);
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT)").await;
+        // Rows written to a temporary table in a transaction roll back.
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        run(&e, &a, "START TRANSACTION").await;
+        run(&e, &a, "INSERT INTO t VALUES (2)").await;
+        run(&e, &a, "ROLLBACK").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["1"]);
+    }
+
+    #[tokio::test]
+    async fn what_a_temporary_table_cannot_be_part_of() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE p (id INT PRIMARY KEY)").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE t (id INT PRIMARY KEY)").await;
+        assert_eq!(code(&e, &a, "CREATE VIEW v AS SELECT * FROM t").await, 1352);
+        assert_eq!(
+            code(
+                &e,
+                &a,
+                "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW SET NEW.id = 1"
+            )
+            .await,
+            1361
+        );
+        assert_eq!(
+            code(
+                &e,
+                &a,
+                "CREATE TEMPORARY TABLE c (id INT, p INT, FOREIGN KEY (p) REFERENCES p (id))"
+            )
+            .await,
+            1215
+        );
+        assert_eq!(
+            code(
+                &e,
+                &a,
+                "CREATE TABLE c (id INT, p INT, FOREIGN KEY (p) REFERENCES t (id))"
+            )
+            .await,
+            1824
+        );
+        // RENAME TABLE names tables in the database only; ALTER renames.
+        assert_eq!(code(&e, &a, "RENAME TABLE t TO t2").await, 1146);
+        run(&e, &a, "INSERT INTO t VALUES (1)").await;
+        run(&e, &a, "ALTER TABLE t RENAME TO t2").await;
+        assert_eq!(rows(&e, &a, "SELECT id FROM t2").await, ["1"]);
+        assert_eq!(code(&e, &a, "SELECT * FROM t").await, 1146);
+        // The stored names are ElyraSQL's own (MySQL would create this one).
+        assert_eq!(
+            code(&e, &a, "CREATE TABLE `elyra$tmp$x` (a INT)").await,
+            1103
+        );
+    }
+
+    #[tokio::test]
+    async fn statements_on_a_temporary_table() {
+        let e = engine();
+        let a = e.session();
+        run(&e, &a, "CREATE TABLE p (id INT PRIMARY KEY, v VARCHAR(10))").await;
+        run(
+            &e,
+            &a,
+            "INSERT INTO p VALUES (1, 'p1'), (2, 'p2'), (3, 'p3')",
+        )
+        .await;
+        run(
+            &e,
+            &a,
+            "CREATE TEMPORARY TABLE t (id INT AUTO_INCREMENT PRIMARY KEY, k INT, \
+             v VARCHAR(10), UNIQUE KEY uk (k)) AUTO_INCREMENT = 100",
+        )
+        .await;
+        run(
+            &e,
+            &a,
+            "INSERT INTO t (k, v) VALUES (1, 'a'), (2, 'b'), (3, 'c')",
+        )
+        .await;
+        assert_eq!(rows(&e, &a, "SELECT MAX(id) FROM t").await, ["102"]);
+        run(
+            &e,
+            &a,
+            "INSERT INTO t (k, v) VALUES (1, 'dup') ON DUPLICATE KEY UPDATE v = 'upd'",
+        )
+        .await;
+        run(&e, &a, "REPLACE INTO t (id, k, v) VALUES (101, 2, 'rep')").await;
+        run(&e, &a, "UPDATE t SET v = CONCAT(v, '!') WHERE k >= 2").await;
+        run(&e, &a, "DELETE FROM t WHERE k = 3").await;
+        assert_eq!(
+            rows(&e, &a, "SELECT id, k, v FROM t ORDER BY id").await,
+            ["100 1 upd", "101 2 rep!"]
+        );
+        run(&e, &a, "UPDATE t JOIN p ON p.id = t.k SET t.v = p.v").await;
+        run(
+            &e,
+            &a,
+            "DELETE t FROM t JOIN p ON p.id = t.k WHERE p.v = 'p2'",
+        )
+        .await;
+        assert_eq!(rows(&e, &a, "SELECT k, v FROM t").await, ["1 p1"]);
+        run(&e, &a, "INSERT INTO p SELECT 10 + k, v FROM t").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM p").await, ["4"]);
+        run(&e, &a, "CREATE INDEX ix_v ON t (v)").await;
+        assert_eq!(
+            rows(&e, &a, "SHOW INDEX FROM t").await[0].split(' ').next(),
+            Some("t")
+        );
+        run(&e, &a, "ALTER TABLE t ADD COLUMN w INT DEFAULT 5").await;
+        assert_eq!(rows(&e, &a, "SELECT k, w FROM t").await, ["1 5"]);
+        run(&e, &a, "CREATE TEMPORARY TABLE c AS SELECT k, v FROM t").await;
+        run(&e, &a, "CREATE TEMPORARY TABLE l LIKE t").await;
+        assert_eq!(rows(&e, &a, "SELECT k, v FROM c").await, ["1 p1"]);
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM l").await, ["0"]);
+        run(&e, &a, "TRUNCATE TABLE t").await;
+        assert_eq!(rows(&e, &a, "SELECT COUNT(*) FROM t").await, ["0"]);
+        assert_eq!(rows(&e, &a, "SHOW TABLES").await, ["p"]);
+    }
+
+    #[test]
+    fn an_error_names_a_temporary_table_as_the_client_does() {
+        let text = "Duplicate entry '1' for key 'elyra$tmp$18f2_a$t.PRIMARY'";
+        assert_eq!(
+            crate::session::client_table_names(text),
+            "Duplicate entry '1' for key 't.PRIMARY'"
+        );
+        assert_eq!(
+            crate::session::temp_table_client_name("elyra$tmp$18f2_a$my$table"),
+            "my$table"
+        );
+        assert_eq!(
+            crate::session::client_table_names("no such table: t"),
+            "no such table: t"
+        );
+    }
+}
+
+#[cfg(test)]
+mod recursive_cte_tests {
+    //! A recursive CTE's `LIMIT` / `OFFSET`, `ORDER BY`, depth and memory.
+    //! Every expected value is one MySQL 8.4 returned for the same statement,
+    //! unless a test says otherwise.
+    use super::{Engine, Privilege, QueryResult};
+
+    fn engine() -> (Engine, crate::Session) {
+        let engine = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let session = engine.session();
+        (engine, session)
+    }
+
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let result = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"))
+            .remove(0);
+        let QueryResult::Rows(mut stream) = result else {
+            panic!("expected rows: {sql}");
+        };
+        let mut out = Vec::new();
+        loop {
+            let batch = stream.next_batch(256).await.unwrap();
+            if batch.is_empty() {
+                return out;
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn error(e: &Engine, s: &crate::Session, sql: &str) -> elyra_core::Error {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"))
+    }
+
+    #[tokio::test]
+    async fn limit_and_offset_apply_to_the_whole_cte_and_end_the_recursion() {
+        let (e, s) = engine();
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 5 OFFSET 1",
+                &["2", "3", "4", "5", "6"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 4",
+                &["1", "2", "3", "4"],
+            ),
+            (
+                "SELECT 1 UNION SELECT n + 1 FROM c LIMIT 3",
+                &["1", "2", "3"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 2, 3",
+                &["3", "4", "5"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT n + 2 FROM c LIMIT 5",
+                &["1", "2", "3", "4", "5"],
+            ),
+            (
+                "SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3 LIMIT 10 OFFSET 1",
+                &["2", "3"],
+            ),
+            ("SELECT 1 UNION ALL SELECT n + 1 FROM c LIMIT 0", &[]),
+        ];
+        for (body, want) in cases {
+            let sql = format!("WITH RECURSIVE c(n) AS ({body}) SELECT n FROM c");
+            assert_eq!(rows(&e, &s, &sql).await, *want, "{sql}");
+        }
+        // The outer query's own LIMIT is the outer query's.
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 3) \
+                 SELECT n FROM c ORDER BY n DESC LIMIT 2"
+            )
+            .await,
+            ["3", "2"]
+        );
+        let order = error(
+            &e,
+            &s,
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10 \
+             ORDER BY n DESC LIMIT 3) SELECT * FROM c",
+        )
+        .await;
+        assert_eq!(order.mysql_code(), 1235, "{order}");
+    }
+
+    #[tokio::test]
+    async fn the_recursion_depth_is_cte_max_recursion_depth() {
+        let (e, s) = engine();
+        let deep = "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 10) \
+                    SELECT COUNT(*) FROM c";
+        assert_eq!(rows(&e, &s, deep).await, ["10"]);
+        e.execute(
+            "SET SESSION cte_max_recursion_depth = 5",
+            Privilege::Admin,
+            &s,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows(&e, &s, "SELECT @@cte_max_recursion_depth").await,
+            ["5"]
+        );
+        let too_deep = error(&e, &s, deep).await;
+        assert_eq!(too_deep.mysql_code(), 3636);
+        assert_eq!(
+            too_deep.to_string(),
+            "Recursive query aborted after 6 iterations. Try increasing \
+             @@cte_max_recursion_depth to a larger value."
+        );
+        // The default, 1000: a CTE that needs 1001 iterations is refused.
+        let (e, s) = engine();
+        let error = error(
+            &e,
+            &s,
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 1001) \
+             SELECT COUNT(*) FROM c",
+        )
+        .await;
+        assert_eq!(error.mysql_code(), 3636);
+        assert!(
+            error.to_string().contains("after 1001 iterations"),
+            "{error}"
+        );
+    }
+
+    /// Not MySQL's: it spills to disk. Here the rows are held in memory, and
+    /// a CTE that would hold more than its budget is refused instead of
+    /// taking the server's memory.
+    #[tokio::test]
+    async fn a_cte_that_outgrows_its_memory_is_refused() {
+        let (e, s) = engine();
+        crate::exec::CTE_MAX_BYTES_FOR_TEST.with(|bytes| bytes.set(Some(1 << 20)));
+        let boom = "WITH RECURSIVE boom(n) AS (SELECT 1 UNION ALL SELECT b.n + 1 FROM boom b, \
+                    (SELECT 1 UNION ALL SELECT 2) t WHERE b.n < 31) SELECT COUNT(*) FROM boom";
+        let error = error(&e, &s, boom).await;
+        crate::exec::CTE_MAX_BYTES_FOR_TEST.with(|bytes| bytes.set(None));
+        assert!(
+            error.to_string().contains("ELYRASQL_CTE_MAX_BYTES"),
+            "{error}"
+        );
+        // Within the budget, the same shape runs.
+        let small = boom.replace("b.n < 31", "b.n < 12");
+        assert_eq!(rows(&e, &s, &small).await, ["4095"]);
+    }
+}
+
+#[cfg(test)]
+mod sql_semantics_tests {
+    //! HAVING after `*`, `_bin` in set operations and windows, session
+    //! functions everywhere in a statement, row aliases, binary values and
+    //! BIGINT UNSIGNED. Every expected value is one MySQL 8.4 returned for the
+    //! same statements.
+    use super::{Engine, Privilege, QueryResult};
+
+    async fn run(
+        e: &Engine,
+        s: &crate::Session,
+        sql: &str,
+    ) -> Result<Vec<String>, elyra_core::Error> {
+        let mut out = Vec::new();
+        let result = e.execute(sql, Privilege::Admin, s).await?.remove(0);
+        let QueryResult::Rows(mut stream) = result else {
+            return Ok(out);
+        };
+        loop {
+            let batch = stream.next_batch(256).await?;
+            if batch.is_empty() {
+                return Ok(out);
+            }
+            out.extend(batch.into_iter().map(|row| {
+                row.iter()
+                    .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            }));
+        }
+    }
+
+    async fn setup(sql: &[&str]) -> (Engine, crate::Session) {
+        let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let s = e.session();
+        for statement in sql {
+            run(&e, &s, statement).await.unwrap();
+        }
+        (e, s)
+    }
+
+    #[tokio::test]
+    async fn having_after_a_star_tests_its_own_expression() {
+        let (e, s) = setup(&[
+            "CREATE TABLE th (a INT, b INT)",
+            "INSERT INTO th VALUES (1,1),(1,1),(2,5),(2,6)",
+        ])
+        .await;
+        let rows = run(
+            &e,
+            &s,
+            "SELECT th.*, COUNT(*) FROM th GROUP BY a, b HAVING COUNT(*) > 1",
+        )
+        .await
+        .unwrap();
+        assert_eq!(rows, ["1 1 2"]);
+    }
+
+    #[tokio::test]
+    async fn a_bin_column_keeps_case_in_sets_windows_and_group_concat() {
+        let (e, s) = setup(&[
+            "CREATE TABLE cb (s VARCHAR(10) COLLATE utf8mb4_bin)",
+            "CREATE TABLE cc (s VARCHAR(10))",
+            "INSERT INTO cb VALUES ('a'), ('A'), ('b'), ('B')",
+            "INSERT INTO cc VALUES ('a')",
+        ])
+        .await;
+        let one = |sql: &'static str| {
+            let (e, s) = (&e, &s);
+            async move { run(e, s, sql).await.unwrap() }
+        };
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cb UNION SELECT s FROM cb) d").await,
+            ["4"]
+        );
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cc UNION SELECT s FROM cb) d").await,
+            ["4"]
+        );
+        assert_eq!(
+            one("SELECT COUNT(*) FROM (SELECT s FROM cb INTERSECT SELECT 'a') d").await,
+            ["1"]
+        );
+        assert_eq!(
+            one("SELECT s, COUNT(*) OVER (PARTITION BY s) FROM cb ORDER BY 1").await,
+            ["A 1", "B 1", "a 1", "b 1"]
+        );
+        assert_eq!(
+            one("SELECT GROUP_CONCAT(s ORDER BY s) FROM cb").await,
+            ["A,B,a,b"]
+        );
+        assert_eq!(
+            one("SELECT s, ROW_NUMBER() OVER (ORDER BY s) FROM cb ORDER BY 2").await,
+            ["A 1", "B 2", "a 3", "b 4"]
+        );
+    }
+
+    #[tokio::test]
+    async fn session_functions_are_read_everywhere_in_a_statement() {
+        let (e, s) = setup(&["CREATE TABLE sf (id INT AUTO_INCREMENT PRIMARY KEY, v INT)"]).await;
+        run(&e, &s, "INSERT INTO sf (v) VALUES (1)").await.unwrap();
+        run(&e, &s, "INSERT INTO sf (v) VALUES (2)").await.unwrap();
+        run(&e, &s, "DELETE FROM sf WHERE id = LAST_INSERT_ID()")
+            .await
+            .unwrap();
+        assert_eq!(run(&e, &s, "SELECT id FROM sf").await.unwrap(), ["1"]);
+        let database = run(&e, &s, "SELECT DATABASE()").await.unwrap();
+        for sql in [
+            "WITH c AS (SELECT DATABASE() AS d) SELECT d FROM c",
+            "SELECT d FROM (SELECT DATABASE() AS d) x",
+            "SELECT 'x' UNION ALL SELECT DATABASE() LIMIT 1 OFFSET 1",
+        ] {
+            assert_eq!(run(&e, &s, sql).await.unwrap(), database, "{sql}");
+        }
+        // NOW() in a DELETE is the session's local time: two hours ahead of
+        // UTC here, so a row stamped an hour ago in local time is not older
+        // than ninety minutes.
+        run(&e, &s, "SET time_zone = '+02:00'").await.unwrap();
+        run(&e, &s, "CREATE TABLE st (at DATETIME)").await.unwrap();
+        run(&e, &s, "INSERT INTO st VALUES (NOW() - INTERVAL 1 HOUR)")
+            .await
+            .unwrap();
+        run(
+            &e,
+            &s,
+            "DELETE FROM st WHERE at < NOW() - INTERVAL 90 MINUTE",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT COUNT(*) FROM st").await.unwrap(), ["1"]);
+        run(
+            &e,
+            &s,
+            "DELETE FROM st WHERE at > NOW() - INTERVAL 61 MINUTE",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT COUNT(*) FROM st").await.unwrap(), ["0"]);
+    }
+
+    #[tokio::test]
+    async fn a_row_alias_is_ambiguous_only_where_mysql_says() {
+        let (e, s) = setup(&[
+            "CREATE TABLE ro (id INT PRIMARY KEY, a INT, b INT DEFAULT 0, v VARBINARY(4))",
+            "INSERT INTO ro (id, a) VALUES (1, 5)",
+        ])
+        .await;
+        run(
+            &e,
+            &s,
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new ON DUPLICATE KEY UPDATE b = b + new.a",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT a, b FROM ro").await.unwrap(), ["5 7"]);
+        for sql in [
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new ON DUPLICATE KEY UPDATE b = a",
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new(x, b) ON DUPLICATE KEY UPDATE a = b",
+            "INSERT INTO ro (id, a) VALUES (1, 9) AS new(id, a) ON DUPLICATE KEY UPDATE b = a",
+        ] {
+            let err = run(&e, &s, sql).await.unwrap_err();
+            assert_eq!(err.mysql_code(), 1052, "{sql}");
+        }
+        run(
+            &e,
+            &s,
+            "INSERT INTO ro (id, a) VALUES (1, 7) AS new(x, y) ON DUPLICATE KEY UPDATE b = y + b",
+        )
+        .await
+        .unwrap();
+        assert_eq!(run(&e, &s, "SELECT b FROM ro").await.unwrap(), ["14"]);
+        // Binary values stay whole through the row alias and VALUES().
+        run(&e, &s, "INSERT INTO ro (id, a, v) VALUES (1, 7, X'FF00FE01') AS new ON DUPLICATE KEY UPDATE v = new.v")
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&e, &s, "SELECT HEX(v) FROM ro").await.unwrap(),
+            ["FF00FE01"]
+        );
+        run(&e, &s, "INSERT INTO ro (id, a, v) VALUES (1, 7, X'C3FFC328') ON DUPLICATE KEY UPDATE v = VALUES(v)")
+            .await
+            .unwrap();
+        assert_eq!(
+            run(&e, &s, "SELECT HEX(v) FROM ro").await.unwrap(),
+            ["C3FFC328"]
+        );
+    }
+
+    #[tokio::test]
+    async fn bigint_unsigned_keeps_all_64_bits() {
+        let (e, s) = setup(&[
+            "CREATE TABLE rb (u BIGINT UNSIGNED)",
+            "INSERT INTO rb VALUES (18446744073709551615), (9223372036854775808)",
+        ])
+        .await;
+        assert_eq!(
+            run(&e, &s, "SELECT CAST('18446744073709551615' AS UNSIGNED), CAST('9223372036854775809' AS UNSIGNED) - 1, CAST('-1' AS UNSIGNED)")
+                .await
+                .unwrap(),
+            ["18446744073709551615 9223372036854775808 18446744073709551615"]
+        );
+        assert_eq!(
+            run(&e, &s, "SELECT BIT_OR(u), BIT_AND(u), BIT_XOR(u) FROM rb")
+                .await
+                .unwrap(),
+            ["18446744073709551615 9223372036854775808 9223372036854775807"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod sql_edge_case_tests {
+    //! Edge cases of an external audit (P2-3). Every expected value is one
+    //! MySQL 8.4 returned for the same statement.
+    use super::{Engine, Privilege, QueryResult};
+    use elyra_core::Error;
+
+    fn engine() -> Engine {
+        Engine::new(elyra_storage::Db::in_memory().unwrap())
+    }
+
+    /// Every row of every result `sql` gives, a row's values joined by spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let results = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"));
+        let mut out = Vec::new();
+        for result in results {
+            let QueryResult::Rows(mut stream) = result else {
+                continue;
+            };
+            loop {
+                let batch = stream.next_batch(256).await.unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                out.extend(batch.into_iter().map(|row| {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }));
+            }
+        }
+        out
+    }
+
+    async fn code(e: &Engine, s: &crate::Session, sql: &str) -> u16 {
+        let error: Error = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("expected an error: {sql}"));
+        error.mysql_code()
+    }
+
+    /// A negated literal beyond BIGINT is a DECIMAL, so the interpreter
+    /// (`SELECT *`) answers as the compiled predicate (`SELECT COUNT(*)`)
+    /// does; it refused with 1690.
+    #[tokio::test]
+    async fn a_negated_literal_beyond_bigint_is_a_decimal() {
+        let e = engine();
+        let s = e.session();
+        rows(&e, &s, "CREATE TABLE t (a BIGINT, b INT)").await;
+        rows(&e, &s, "INSERT INTO t VALUES (1, 1), (2, 2)").await;
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT -9223372036854775809, -(18446744073709551615)"
+            )
+            .await,
+            ["-9223372036854775809 -18446744073709551615"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT -9223372036854775808, -(-9223372036854775809)"
+            )
+            .await,
+            ["-9223372036854775808 9223372036854775809"]
+        );
+        for sql in [
+            "SELECT a FROM t WHERE a > -18446744073709551615",
+            "SELECT a FROM t WHERE b > -9223372036854775809",
+            "SELECT a FROM t WHERE -a > -9223372036854775809",
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, ["1", "2"], "{sql}");
+            let count = sql.replacen("SELECT a", "SELECT COUNT(*)", 1);
+            assert_eq!(rows(&e, &s, &count).await, ["2"], "{count}");
+        }
+        // A column's value negated is still out of range.
+        rows(&e, &s, "CREATE TABLE u (x BIGINT UNSIGNED)").await;
+        rows(&e, &s, "INSERT INTO u VALUES (9223372036854775809)").await;
+        assert_eq!(code(&e, &s, "SELECT -x FROM u").await, 1690);
+    }
+
+    /// Rows compare three-valued in IN and NOT IN, and a subquery's rows are
+    /// whole rows.
+    #[tokio::test]
+    async fn a_row_in_a_list_is_three_valued() {
+        let e = engine();
+        let s = e.session();
+        for (sql, want) in [
+            ("SELECT (1, 9) NOT IN ((1, NULL))", "NULL"),
+            ("SELECT (1, 9) IN ((1, NULL))", "NULL"),
+            ("SELECT (1, 9) IN ((2, NULL))", "0"),
+            ("SELECT (1, 9) NOT IN ((2, NULL))", "1"),
+            ("SELECT (1, 9) IN ((1, NULL), (1, 9))", "1"),
+            ("SELECT (1, 9) NOT IN ((1, NULL), (2, 3))", "NULL"),
+            ("SELECT (1, NULL) IN ((1, 9))", "NULL"),
+            ("SELECT (NULL, NULL) IN ((1, 9))", "NULL"),
+            ("SELECT (1, 9) IN (SELECT 1, 9)", "1"),
+            ("SELECT (1, 9) IN (SELECT 1, NULL)", "NULL"),
+            ("SELECT (1, 9) NOT IN (SELECT 2, NULL)", "1"),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, [want], "{sql}");
+        }
+        rows(&e, &s, "CREATE TABLE t (a INT, b INT, c VARCHAR(5))").await;
+        rows(&e, &s, "INSERT INTO t VALUES (1, 1, 'x'), (2, 2, 'y')").await;
+        for (sql, want) in [
+            ("SELECT a FROM t WHERE (a, b) NOT IN ((1, NULL))", vec!["2"]),
+            (
+                "SELECT COUNT(*) FROM t WHERE (a, b) NOT IN ((1, NULL))",
+                vec!["1"],
+            ),
+            (
+                "SELECT a FROM t WHERE (a, b) IN (SELECT a, b FROM t)",
+                vec!["1", "2"],
+            ),
+            ("SELECT a FROM t WHERE (a, c) IN (SELECT 2, 'y')", vec!["2"]),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, want, "{sql}");
+        }
+        assert_eq!(code(&e, &s, "SELECT (1, 9) IN ((1, 9, 3))").await, 1241);
+        assert_eq!(code(&e, &s, "SELECT (1, 9) IN ((1, 9), 3)").await, 1241);
+    }
+
+    /// A UNION sorts by an expression of its output columns.
+    #[tokio::test]
+    async fn a_union_orders_by_an_expression() {
+        let e = engine();
+        let s = e.session();
+        assert_eq!(
+            rows(&e, &s, "SELECT 1 AS a UNION SELECT 2 AS a ORDER BY -a").await,
+            ["2", "1"]
+        );
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT 1 AS a UNION ALL SELECT 2 ORDER BY a DESC, -a"
+            )
+            .await,
+            ["2", "1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT 3 AS a UNION SELECT 2 ORDER BY ABS(a - 2.6)").await,
+            ["3", "2"]
+        );
+        assert_eq!(
+            code(&e, &s, "SELECT 1 AS a UNION SELECT 2 ORDER BY -b").await,
+            1054
+        );
+    }
+
+    /// Intervals and counts at the ends of `i64` overflowed and panicked;
+    /// MySQL answers NULL (warning 1441) for a date past year 9999 or before
+    /// year 0, and SUBSTRING_INDEX takes any count.
+    #[tokio::test]
+    async fn huge_intervals_and_counts_do_not_overflow() {
+        let e = engine();
+        let s = e.session();
+        for unit in [
+            "MICROSECOND",
+            "SECOND",
+            "MINUTE",
+            "HOUR",
+            "DAY",
+            "WEEK",
+            "MONTH",
+            "QUARTER",
+            "YEAR",
+        ] {
+            for n in ["9223372036854775807", "-9223372036854775808"] {
+                for sql in [
+                    format!("SELECT DATE_ADD('2020-01-01', INTERVAL {n} {unit})"),
+                    format!("SELECT DATE_SUB('2020-01-01', INTERVAL {n} {unit})"),
+                    format!("SELECT '2020-01-01' - INTERVAL {n} {unit}"),
+                    format!("SELECT TIMESTAMPADD({unit}, {n}, '2020-01-01')"),
+                ] {
+                    assert_eq!(rows(&e, &s, &sql).await, ["NULL"], "{sql}");
+                }
+            }
+        }
+        for (sql, want) in [
+            ("SELECT ADDDATE('2020-01-01', 9223372036854775807)", "NULL"),
+            ("SELECT DATE_ADD('9999-12-31', INTERVAL 1 DAY)", "NULL"),
+            (
+                "SELECT DATE_ADD('9999-12-31 23:59:59', INTERVAL 1 SECOND)",
+                "NULL",
+            ),
+            ("SELECT DATE_ADD('9999-12-01', INTERVAL 1 MONTH)", "NULL"),
+            (
+                "SELECT DATE_ADD('2020-01-01', INTERVAL 3000000 DAY)",
+                "NULL",
+            ),
+            ("SELECT DATE_SUB('2020-01-01', INTERVAL 2021 YEAR)", "NULL"),
+            (
+                "SELECT DATE_SUB('2020-01-01', INTERVAL 2020 YEAR)",
+                "0000-01-01",
+            ),
+            (
+                "SELECT DATE_ADD('9999-12-31 23:59:59', INTERVAL 0 SECOND)",
+                "9999-12-31 23:59:59",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', -9223372036854775808)",
+                "a,b",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', -9223372036854775807)",
+                "a,b",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b,c', ',', -9223372036854775809)",
+                "a,b,c",
+            ),
+            (
+                "SELECT SUBSTRING_INDEX('a,b', ',', 18446744073709551615)",
+                "a,b",
+            ),
+            ("SELECT SUBSTRING_INDEX('a,b,c', ',', -2)", "b,c"),
+        ] {
+            assert_eq!(rows(&e, &s, sql).await, [want], "{sql}");
+        }
+    }
+
+    /// An unclosed path is no path (3143), and a number JSON's grammar does
+    /// not have is no JSON (3141, or 0 from JSON_VALID).
+    #[tokio::test]
+    async fn json_paths_and_numbers_follow_the_grammar() {
+        let e = engine();
+        let s = e.session();
+        for sql in [
+            r#"SELECT JSON_EXTRACT('{"abc":1}', '$."abc')"#,
+            r#"SELECT JSON_EXTRACT('{"a":1}', '$."')"#,
+            "SELECT JSON_EXTRACT('[1,2]', '$[0')",
+            "SELECT JSON_SET('[1,2]', '$[0', 5)",
+            r#"SELECT JSON_CONTAINS_PATH('{"abc":1}', 'one', '$."abc')"#,
+        ] {
+            assert_eq!(code(&e, &s, sql).await, 3143, "{sql}");
+        }
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                r#"SELECT JSON_EXTRACT('{"abc":1}', '$."abc"'), JSON_EXTRACT('[1,2]', '$[1]')"#
+            )
+            .await,
+            ["1 2"]
+        );
+        for bad in [
+            "1e500",
+            "-1e500",
+            "1e309",
+            "+1",
+            ".5",
+            "01",
+            "-01",
+            "1.",
+            "1.e5",
+            "[01]",
+            r#"{"a":+1}"#,
+        ] {
+            let sql = format!("SELECT JSON_VALID('{bad}')");
+            assert_eq!(rows(&e, &s, &sql).await, ["0"], "{sql}");
+        }
+        for good in [
+            "1E+5",
+            "-0",
+            "0.0e-0",
+            "1e-500",
+            "1.7976931348623157e308",
+            "[0, -1.5e3]",
+        ] {
+            let sql = format!("SELECT JSON_VALID('{good}')");
+            assert_eq!(rows(&e, &s, &sql).await, ["1"], "{sql}");
+        }
+        for sql in [
+            "SELECT CAST('1e500' AS JSON)",
+            "SELECT CAST('+1' AS JSON)",
+            "SELECT CAST('.5' AS JSON)",
+            "SELECT CAST('01' AS JSON)",
+            "SELECT JSON_TYPE('01')",
+        ] {
+            assert_eq!(code(&e, &s, sql).await, 3141, "{sql}");
+        }
+    }
+
+    /// A `;` in a `\'`-escaped string, a double-quoted string, a quoted name
+    /// or a comment does not end a procedure's statement, and a keyword in
+    /// one does not start a block.
+    #[tokio::test]
+    async fn a_procedure_body_splits_outside_quotes_and_comments() {
+        let e = engine();
+        let s = e.session();
+        for (body, want) in [
+            (r"SELECT 'a\';b' AS x; SELECT 2;", vec!["a';b", "2"]),
+            (r#"SELECT "a;b" AS x; SELECT 2;"#, vec!["a;b", "2"]),
+            ("SELECT 1 AS `a;b`; SELECT 2;", vec!["1", "2"]),
+            ("SELECT 1; -- c;d\nSELECT 2;", vec!["1", "2"]),
+            ("SELECT 1 /* x;y */; SELECT 2;", vec!["1", "2"]),
+            ("SELECT 1; # e;f\nSELECT 2;", vec!["1", "2"]),
+            (
+                "DECLARE x INT DEFAULT 1; -- end if; then\n\
+                 IF x = 1 THEN SELECT \"then; end\"; /* end loop; */ ELSE SELECT 'no'; END IF;",
+                vec!["then; end"],
+            ),
+        ] {
+            rows(&e, &s, "DROP PROCEDURE IF EXISTS p").await;
+            rows(&e, &s, &format!("CREATE PROCEDURE p() BEGIN {body} END")).await;
+            assert_eq!(rows(&e, &s, "CALL p()").await, want, "{body}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod granted_role_tests {
+    use super::*;
+
+    async fn admin(e: &Engine, s: &Session, sql: &str) {
+        e.execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}\n  -> {error}"));
+    }
+
+    /// The first column of every row, as text.
+    async fn column(e: &Engine, s: &Session, user: &str, sql: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for result in e
+            .execute_as(sql, Privilege::Read, user, s)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}\n  -> {error}"))
+        {
+            if let QueryResult::Rows(mut rows) = result {
+                loop {
+                    let batch = rows.next_batch(64).await.unwrap();
+                    if batch.is_empty() {
+                        break;
+                    }
+                    out.extend(
+                        batch
+                            .iter()
+                            .map(|row| row[0].to_wire_string().unwrap_or_default()),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// `bob` has no privilege of his own and everything through the role
+    /// `adm`; `rd` may read every table.
+    async fn accounts() -> (Engine, Session) {
+        let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+        let s = e.session();
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO t VALUES (1, 1)",
+            "CREATE USER bob IDENTIFIED BY 'bob-secret1'",
+            "CREATE ROLE adm",
+            "GRANT ALL PRIVILEGES ON *.* TO adm",
+            "GRANT adm TO bob",
+            "CREATE USER rd IDENTIFIED BY 'rd-secret1'",
+            "GRANT SELECT ON *.* TO rd",
+        ] {
+            admin(&e, &s, sql).await;
+        }
+        (e, s)
+    }
+
+    /// Statements the engine handles as text were checked against the
+    /// connection's own tier alone, so a user who is an administrator through
+    /// a role could CREATE TABLE (parsed, roles counted) but not CREATE
+    /// PROCEDURE, CREATE TRIGGER, RENAME TABLE, GRANT, table options or LOCK
+    /// TABLES. Revoking the role takes them away again.
+    #[tokio::test]
+    async fn text_statements_count_the_roles_granted() {
+        let (e, s) = accounts().await;
+        let bob = e.session();
+        let statements = [
+            "CREATE PROCEDURE p_role() BEGIN SELECT 1; END",
+            "CREATE TRIGGER t_role BEFORE INSERT ON t FOR EACH ROW SET NEW.v = NEW.v",
+            "CREATE TABLE r1 (id INT PRIMARY KEY)",
+            "RENAME TABLE r1 TO r2",
+            "ALTER TABLE r2 COMMENT = 'renamed'",
+            "GRANT SELECT ON r2 TO rd",
+            "LOCK TABLES r2 WRITE",
+            "UNLOCK TABLES",
+            "DROP TRIGGER t_role",
+            "DROP PROCEDURE p_role",
+        ];
+        for sql in statements {
+            e.execute_as(sql, Privilege::Read, "bob", &bob)
+                .await
+                .unwrap_or_else(|error| panic!("{sql}\n  -> {error}"));
+        }
+
+        admin(&e, &s, "REVOKE adm FROM bob").await;
+        for sql in [
+            "CREATE PROCEDURE p_role() BEGIN SELECT 1; END",
+            "RENAME TABLE r2 TO r3",
+            "GRANT SELECT ON t TO rd",
+            "LOCK TABLES r2 WRITE",
+        ] {
+            let error = e
+                .execute_as(sql, Privilege::Read, "bob", &bob)
+                .await
+                .err()
+                .expect(sql);
+            // MySQL's 1142 where MySQL names a table, its 1044 for a
+            // routine, ElyraSQL's own refusal for the rest.
+            assert!(
+                matches!(error.mysql_code(), 1044 | 1142)
+                    || error.to_string().contains("access denied"),
+                "{sql}: {error}"
+            );
+        }
+    }
+
+    /// A replica or a cluster follower caps every connection at `Read`, and
+    /// nothing the account was granted -- its own privileges or a role's --
+    /// lifts it past that: a stored account with INSERT wrote to a replica
+    /// what its primary never had.
+    #[tokio::test]
+    async fn a_read_only_node_raises_no_connection_past_read() {
+        let (e, s) = accounts().await;
+        admin(&e, &s, "CREATE USER wr IDENTIFIED BY 'wr-secret1'").await;
+        admin(&e, &s, "GRANT SELECT, INSERT ON *.* TO wr").await;
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let e = e.with_node_read_only(flag.clone());
+        let c = e.session();
+        for (user, sql) in [
+            ("wr", "INSERT INTO t VALUES (2, 2)"),
+            ("bob", "INSERT INTO t VALUES (2, 2)"),
+            ("bob", "CREATE TABLE r1 (id INT PRIMARY KEY)"),
+            ("bob", "CREATE PROCEDURE p_ro() BEGIN SELECT 1; END"),
+            ("bob", "GRANT SELECT ON t TO wr"),
+        ] {
+            let error = e
+                .execute_as(sql, Privilege::Read, user, &c)
+                .await
+                .err()
+                .expect(sql);
+            assert!(
+                error.to_string().contains("access denied"),
+                "{sql}: {error}"
+            );
+        }
+        assert_eq!(column(&e, &c, "wr", "SELECT COUNT(*) FROM t").await, ["1"]);
+
+        // The leader again: the same statement is allowed.
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        e.execute_as("INSERT INTO t VALUES (2, 2)", Privilege::Read, "wr", &c)
+            .await
+            .unwrap();
+    }
+
+    /// Reading a stale materialized view refreshed it with the reader's own
+    /// privilege, and its DROP TABLE needs ADMIN: every SELECT on it by anyone
+    /// else failed. The refresh is internal now; a read-only node, which may
+    /// not write, reads the view as last refreshed.
+    #[tokio::test]
+    async fn any_reader_of_a_stale_materialized_view_gets_rows() {
+        let (e, s) = accounts().await;
+        admin(
+            &e,
+            &s,
+            "CREATE MATERIALIZED VIEW mv AS SELECT COUNT(*) AS n FROM t",
+        )
+        .await;
+        admin(&e, &s, "INSERT INTO t VALUES (2, 2)").await;
+
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let e = e.with_node_read_only(flag.clone());
+        let reader = e.session();
+        // A read-only node: the last refresh, and the view stays stale.
+        assert_eq!(column(&e, &reader, "rd", "SELECT n FROM mv").await, ["1"]);
+        assert_eq!(column(&e, &reader, "rd", "SELECT n FROM mv").await, ["1"]);
+
+        flag.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(column(&e, &reader, "rd", "SELECT n FROM mv").await, ["2"]);
+        // So does a session with no account (`elyrasql mcp`, read-only).
+        admin(&e, &s, "INSERT INTO t VALUES (3, 3)").await;
+        let anonymous = e.session();
+        assert_eq!(column(&e, &anonymous, "", "SELECT n FROM mv").await, ["3"]);
+
+        // The refresh reads nothing the reader may not: one who may not read
+        // the view is refused before it is refreshed.
+        admin(&e, &s, "CREATE USER nobody IDENTIFIED BY 'nobody-secret1'").await;
+        admin(&e, &s, "INSERT INTO t VALUES (4, 4)").await;
+        let error = e
+            .execute_as("SELECT n FROM mv", Privilege::Read, "nobody", &reader)
+            .await
+            .err()
+            .expect("no SELECT on mv");
+        assert!(error.to_string().contains("denied"), "{error}");
+        // A read-only transaction reads the view as it is stored.
+        let look = e.session();
+        admin(&e, &look, "START TRANSACTION READ ONLY").await;
+        assert_eq!(column(&e, &look, "", "SELECT n FROM mv").await, ["3"]);
+        admin(&e, &look, "ROLLBACK").await;
+    }
+}
+
+#[cfg(test)]
+mod binary_padding_tests {
+    //! `BINARY(n)` holds n bytes, padded with `0x00`. Every expected value is
+    //! one MySQL 8.4 returned for the same statements.
+    use super::{Engine, Privilege, QueryResult};
+
+    fn engine() -> Engine {
+        Engine::new(elyra_storage::Db::in_memory().unwrap())
+    }
+
+    /// The rows of the last result `sql` gives, a row's values joined by
+    /// spaces.
+    async fn rows(e: &Engine, s: &crate::Session, sql: &str) -> Vec<String> {
+        let results = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .unwrap_or_else(|err| panic!("{sql}\n  -> {err}"));
+        let mut out = Vec::new();
+        for result in results {
+            let QueryResult::Rows(mut stream) = result else {
+                continue;
+            };
+            out.clear();
+            loop {
+                let batch = stream.next_batch(256).await.unwrap();
+                if batch.is_empty() {
+                    break;
+                }
+                out.extend(batch.into_iter().map(|row| {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_else(|| "NULL".into()))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                }));
+            }
+        }
+        out
+    }
+
+    async fn error(e: &Engine, s: &crate::Session, sql: &str) -> (u16, String) {
+        let err = e
+            .execute(sql, Privilege::Admin, s)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{sql} should fail"));
+        (err.mysql_code(), err.to_string())
+    }
+
+    /// Values are padded on INSERT, UPDATE and upsert, and a comparison, a
+    /// key and a function see the padded value. They were stored as given.
+    #[tokio::test]
+    async fn a_binary_n_value_is_n_bytes() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tb (id INT PRIMARY KEY, b BINARY(4), vb VARBINARY(4), b1 BINARY)",
+        )
+        .await;
+        rows(
+            &e,
+            &s,
+            "INSERT INTO tb VALUES (1, X'61', X'61', 'a'), (2, 'ab', 'ab', NULL), (3, '', '', '')",
+        )
+        .await;
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT id, HEX(b), LENGTH(b), HEX(vb), HEX(b1) FROM tb ORDER BY id"
+            )
+            .await,
+            [
+                "1 61000000 4 61 61",
+                "2 61620000 4 6162 NULL",
+                "3 00000000 4  00"
+            ]
+        );
+        assert!(rows(&e, &s, "SELECT id FROM tb WHERE b = 'a'")
+            .await
+            .is_empty());
+        assert_eq!(
+            rows(&e, &s, "SELECT id FROM tb WHERE b = X'61000000'").await,
+            ["1"]
+        );
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(CONCAT(b, 'x')) FROM tb WHERE id = 1").await,
+            ["6100000078"]
+        );
+        rows(&e, &s, "UPDATE tb SET b = 'q' WHERE id = 3").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tb WHERE id = 3").await,
+            ["71000000"]
+        );
+        rows(
+            &e,
+            &s,
+            "INSERT INTO tb VALUES (3, 'x', 'x', 'x') ON DUPLICATE KEY UPDATE b = 'r'",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tb WHERE id = 3").await,
+            ["72000000"]
+        );
+        // A default is padded too.
+        rows(&e, &s, "CREATE TABLE td (id INT, b BINARY(3) DEFAULT 'x')").await;
+        rows(&e, &s, "INSERT INTO td (id) VALUES (1)").await;
+        assert_eq!(rows(&e, &s, "SELECT HEX(b) FROM td").await, ["780000"]);
+    }
+
+    /// `'a'` and `X'610000'` are one key in a `BINARY(3)`, as they are one
+    /// value; a 1062 shows the value as MySQL does.
+    #[tokio::test]
+    async fn padded_values_are_one_key() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tk (b BINARY(4) PRIMARY KEY, v VARBINARY(4) UNIQUE)",
+        )
+        .await;
+        rows(
+            &e,
+            &s,
+            "INSERT INTO tk VALUES (X'00610000', X'00FF'), ('a', X'01')",
+        )
+        .await;
+        assert_eq!(
+            error(&e, &s, "INSERT INTO tk VALUES (X'0061', X'02')").await,
+            (1062, "Duplicate entry '\\x00a' for key 'tk.PRIMARY'".into())
+        );
+        assert_eq!(
+            error(&e, &s, "INSERT INTO tk VALUES (X'61000000', X'03')").await,
+            (1062, "Duplicate entry 'a' for key 'tk.PRIMARY'".into())
+        );
+        assert_eq!(
+            error(&e, &s, "INSERT INTO tk VALUES (X'02', X'00FF')").await,
+            (1062, "Duplicate entry '\\x00\\xFF' for key 'tk.v'".into())
+        );
+    }
+
+    /// A binary string longer than its column is 1406 in strict mode, trailing
+    /// space and all; `INSERT IGNORE` cuts it. Both were stored whole.
+    #[tokio::test]
+    async fn a_binary_string_holds_its_length() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tl (id INT PRIMARY KEY, b BINARY(4), v VARBINARY(4))",
+        )
+        .await;
+        for sql in [
+            "INSERT INTO tl (id, b) VALUES (1, 'abcde')",
+            "INSERT INTO tl (id, b) VALUES (1, 'abcd ')",
+            "INSERT INTO tl (id, v) VALUES (1, 'abcde')",
+        ] {
+            let column = if sql.contains("(id, b)") { 'b' } else { 'v' };
+            assert_eq!(
+                error(&e, &s, sql).await,
+                (
+                    1406,
+                    format!("Data too long for column '{column}' at row 1")
+                )
+            );
+        }
+        rows(
+            &e,
+            &s,
+            "INSERT IGNORE INTO tl VALUES (2, X'0102030405', X'0102030405')",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b), HEX(v) FROM tl").await,
+            ["01020304 01020304"]
+        );
+    }
+
+    /// `ALTER ... MODIFY` to a `BINARY(n)` pads what the column holds, and a
+    /// key that padding makes equal to another is 1062; `CAST(x AS
+    /// BINARY(n))` is n bytes.
+    #[tokio::test]
+    async fn alter_and_cast_give_n_bytes() {
+        let e = engine();
+        let s = e.session();
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tm (id INT PRIMARY KEY, b VARBINARY(4))",
+        )
+        .await;
+        rows(&e, &s, "INSERT INTO tm VALUES (1, X'61'), (2, X'6162')").await;
+        rows(&e, &s, "ALTER TABLE tm MODIFY b BINARY(4)").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT id, HEX(b) FROM tm ORDER BY id").await,
+            ["1 61000000", "2 61620000"]
+        );
+        rows(&e, &s, "ALTER TABLE tm MODIFY b BINARY(5)").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tm WHERE id = 1").await,
+            ["6100000000"]
+        );
+        rows(
+            &e,
+            &s,
+            "ALTER TABLE tm ADD COLUMN c BINARY(2) DEFAULT X'01'",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(c) FROM tm WHERE id = 1").await,
+            ["0100"]
+        );
+
+        rows(&e, &s, "CREATE TABLE tp (b VARBINARY(3) PRIMARY KEY)").await;
+        rows(&e, &s, "INSERT INTO tp VALUES (X'61'), (X'610000')").await;
+        assert_eq!(
+            error(&e, &s, "ALTER TABLE tp MODIFY b BINARY(3)").await,
+            (1062, "Duplicate entry 'a' for key 'tp.PRIMARY'".into())
+        );
+        rows(&e, &s, "CREATE TABLE tq (b VARBINARY(3) PRIMARY KEY)").await;
+        rows(&e, &s, "INSERT INTO tq VALUES (X'61'), (X'62')").await;
+        rows(&e, &s, "ALTER TABLE tq MODIFY b BINARY(3)").await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b) FROM tq WHERE b = X'610000'").await,
+            ["610000"]
+        );
+
+        assert_eq!(
+            rows(
+                &e,
+                &s,
+                "SELECT HEX(CAST('a' AS BINARY(4))), HEX(CAST('abcdef' AS BINARY(4))), HEX(CAST('a' AS BINARY))"
+            )
+            .await,
+            ["61000000 61626364 61"]
+        );
+        rows(
+            &e,
+            &s,
+            "CREATE TABLE tc AS SELECT CAST('a' AS BINARY(3)) AS b",
+        )
+        .await;
+        assert_eq!(
+            rows(&e, &s, "SELECT HEX(b), LENGTH(b) FROM tc").await,
+            ["610000 3"]
+        );
+    }
+}
+
+/// The error of a `LIMIT` operand MySQL's grammar does not take.
+pub(crate) fn limit_operand_error(error: sqllex::LimitOperandError) -> Error {
+    match error {
+        sqllex::LimitOperandError::Syntax(message) => Error::Parse(message),
+        sqllex::LimitOperandError::Undeclared(name) => Error::UndeclaredVariable(name),
+    }
+}

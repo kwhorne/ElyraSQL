@@ -95,8 +95,15 @@ writes — no manual intervention.
 # 3-node cluster (each node lists the others as peers by control address)
 elyrasql cluster --id 1 --data /var/lib/elyrasql/n1.edb \
   --listen 0.0.0.0:3307 --control-listen 0.0.0.0:4501 --replication-listen 0.0.0.0:5501 \
-  --peer 2@node2:4502 --peer 3@node3:4503
+  --peer 2@node2:4502 --peer 3@node3:4503 \
+  --user root --password s3cret
 ```
+
+A cluster node takes accounts for its MySQL listener as `serve` does:
+`--user`/`--password` (`ELYRASQL_USER`/`ELYRASQL_PASSWORD`) and `--auth
+USER:PASS:ROLE`. Without any, and without accounts made with `CREATE USER`, it
+accepts any login as `Admin`, and one listening off loopback refuses to start
+(see [Security](security.md)).
 
 A write is only accepted while a node believes it is the leader for the current
 term (fencing). Election needs a **majority**, so run an odd number of nodes

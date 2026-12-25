@@ -6,12 +6,17 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use elyra_core::cancel::QueryCancel;
+use elyra_engine::kill::Kill;
+use tokio::net::TcpStream;
 use tracing::warn;
 
-/// Coarse classification of a statement for `Com_*` counters.
+use crate::commands::{self, Commands};
+
+/// Coarse classification of a statement for the Prometheus counters.
 fn classify(sql: &str) -> &'static str {
     let s = sql.trim_start();
     let kw: String = s
@@ -20,7 +25,11 @@ fn classify(sql: &str) -> &'static str {
         .collect::<String>()
         .to_ascii_lowercase();
     match kw.as_str() {
-        "select" | "with" | "show" | "describe" | "desc" | "explain" => "select",
+        "with" => match elyra_engine::write_after_with(s) {
+            Some(write) => classify(write),
+            None => "select",
+        },
+        "select" | "show" | "describe" | "desc" | "explain" => "select",
         "insert" | "replace" => "insert",
         "update" => "update",
         "delete" | "truncate" => "delete",
@@ -37,6 +46,8 @@ pub struct Metrics {
     com_update: AtomicU64,
     com_delete: AtomicU64,
     com_other: AtomicU64,
+    /// `SHOW STATUS`'s `Com_*`; the five above are the Prometheus endpoint's.
+    commands: Commands,
     errors: AtomicU64,
     slow: AtomicU64,
     conns_current: AtomicU64,
@@ -55,6 +66,7 @@ impl Metrics {
             com_update: AtomicU64::new(0),
             com_delete: AtomicU64::new(0),
             com_other: AtomicU64::new(0),
+            commands: Commands::default(),
             errors: AtomicU64::new(0),
             slow: AtomicU64::new(0),
             conns_current: AtomicU64::new(0),
@@ -77,6 +89,13 @@ impl Metrics {
     /// so operators can alert on hitting the limit rather than guessing.
     pub fn refused(&self) {
         self.conns_refused.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count a statement in its `Com_*`, the server's and its `connection`'s.
+    pub fn count(&self, connection: &Commands, sql: &str) {
+        let kind = commands::kind(sql);
+        self.commands.count(kind);
+        connection.count(kind);
     }
 
     /// Record a completed query: bump counters, and slow-log if over threshold.
@@ -179,23 +198,39 @@ impl Metrics {
         s
     }
 
-    /// `(Variable_name, Value)` rows for `SHOW STATUS`.
-    pub fn status_rows(&self) -> Vec<(String, String)> {
+    /// The one line `COM_STATISTICS` answers, in MySQL's form. There is no
+    /// table cache, so its opens and open tables are 0.
+    pub fn statistics_line(&self) -> String {
+        let uptime = self.start.elapsed().as_secs();
+        let questions = self.questions.load(Ordering::Relaxed);
+        let per_second = if uptime == 0 {
+            0.0
+        } else {
+            questions as f64 / uptime as f64
+        };
+        format!(
+            "Uptime: {uptime}  Threads: {}  Questions: {questions}  Slow queries: {}  \
+             Opens: 0  Flush tables: 0  Open tables: 0  Queries per second avg: {per_second:.3}",
+            self.conns_current.load(Ordering::Relaxed),
+            self.slow.load(Ordering::Relaxed),
+        )
+    }
+
+    /// `(Variable_name, Value)` rows for `SHOW STATUS`: the `Com_*` are those
+    /// of `connection`, or the server's.
+    pub fn status_rows(&self, connection: Option<&Commands>) -> Vec<(String, String)> {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed).to_string();
-        vec![
+        let mut rows = vec![
             ("Uptime".into(), self.start.elapsed().as_secs().to_string()),
             ("Threads_connected".into(), g(&self.conns_current)),
             ("Connections".into(), g(&self.conns_total)),
             ("Questions".into(), g(&self.questions)),
             ("Queries".into(), g(&self.questions)),
-            ("Com_select".into(), g(&self.com_select)),
-            ("Com_insert".into(), g(&self.com_insert)),
-            ("Com_update".into(), g(&self.com_update)),
-            ("Com_delete".into(), g(&self.com_delete)),
-            ("Com_other".into(), g(&self.com_other)),
-            ("Errors".into(), g(&self.errors)),
-            ("Slow_queries".into(), g(&self.slow)),
-        ]
+        ];
+        rows.extend(connection.unwrap_or(&self.commands).status_rows());
+        rows.push(("Errors".into(), g(&self.errors)));
+        rows.push(("Slow_queries".into(), g(&self.slow)));
+        rows
     }
 }
 
@@ -213,11 +248,33 @@ fn truncate(s: &str, max: usize) -> String {
 
 /// One connection's live state, shown by `SHOW PROCESSLIST`.
 struct ProcEntry {
+    /// The account's id (`elyra_core::users::account_id`): `'u'@'localhost'`
+    /// and `'u'@'%'` are two accounts, and see each other's sessions no more
+    /// than any other two do. The list shows its name.
     user: String,
     host: String,
     connected_at: Instant,
     /// The currently executing statement and when it started, if any.
     current: Option<(String, Instant)>,
+    /// What stops it, or the whole connection: `KILL`.
+    cancel: Arc<QueryCancel>,
+    /// Its client's socket, to see whether the client is still there.
+    socket: Weak<TcpStream>,
+}
+
+/// A statement of a connection, listed and open to `KILL QUERY` until this is
+/// dropped: when its result is sent.
+pub struct RunningStatement {
+    procs: Arc<ProcRegistry>,
+    id: u32,
+    cancel: Arc<QueryCancel>,
+}
+
+impl Drop for RunningStatement {
+    fn drop(&mut self) {
+        self.cancel.end();
+        self.procs.end_query(self.id);
+    }
 }
 
 /// Registry of live connections.
@@ -238,7 +295,13 @@ impl ProcRegistry {
         }
     }
 
-    pub fn register(&self, id: u32, host: String) {
+    pub fn register(
+        &self,
+        id: u32,
+        host: String,
+        cancel: Arc<QueryCancel>,
+        socket: Weak<TcpStream>,
+    ) {
         self.inner.lock().unwrap().insert(
             id,
             ProcEntry {
@@ -246,6 +309,8 @@ impl ProcRegistry {
                 host,
                 connected_at: Instant::now(),
                 current: None,
+                cancel,
+                socket,
             },
         );
     }
@@ -261,13 +326,87 @@ impl ProcRegistry {
         self.inner.lock().unwrap().get(&id).map(|e| e.host.clone())
     }
 
-    pub fn begin_query(&self, id: u32, sql: &str) {
+    /// Connection `id`, whose token is `cancel`, starts to run `sql`. `None`
+    /// when it was killed: it runs nothing more.
+    pub fn start(
+        self: &Arc<Self>,
+        id: u32,
+        sql: &str,
+        cancel: Arc<QueryCancel>,
+    ) -> Option<RunningStatement> {
+        let started = cancel.begin();
+        let running = RunningStatement {
+            procs: self.clone(),
+            id,
+            cancel,
+        };
+        if !started {
+            return None;
+        }
+        if commands::is_query(sql) {
+            running.cancel.reads();
+        }
         if let Some(e) = self.inner.lock().unwrap().get_mut(&id) {
             e.current = Some((truncate(sql, 1000), Instant::now()));
         }
+        Some(running)
     }
 
-    pub fn end_query(&self, id: u32) {
+    /// Carry out a `KILL`, as MySQL answers it: 1094 for an id no connection
+    /// has, whoever asks, and 1095 for another account's connection unless an
+    /// administrator asks. An account is its name and host, as in the process
+    /// list. A connection may always kill itself.
+    pub fn kill(&self, kill: &Kill) -> elyra_core::Result<()> {
+        let connections = self.inner.lock().unwrap();
+        let target = u32::try_from(kill.id)
+            .ok()
+            .and_then(|id| connections.get(&id))
+            .ok_or(elyra_core::Error::NoSuchThread(kill.id))?;
+        let itself = kill.id == kill.by;
+        let owner = match &kill.user {
+            Some(user) => !user.is_empty() && *user == target.user,
+            None => itself,
+        };
+        if !kill.admin && !owner {
+            return Err(elyra_core::Error::KillDenied(kill.id));
+        }
+        match kill.connection {
+            true => target.cancel.kill_connection(!itself),
+            false => target.cancel.kill_query(),
+        }
+        Ok(())
+    }
+
+    /// Stop the queries whose clients are gone. Only those that have run for
+    /// `after`: by then a statement that writes has said so
+    /// ([`QueryCancel::writes`]).
+    fn stop_abandoned(&self, after: Duration) {
+        for entry in self.inner.lock().unwrap().values() {
+            let long = matches!(&entry.current, Some((_, since)) if since.elapsed() >= after);
+            if long
+                && entry.cancel.only_reads()
+                && entry
+                    .socket
+                    .upgrade()
+                    .is_some_and(|s| crate::killable::client_gone(&s))
+            {
+                entry.cancel.abandon();
+            }
+        }
+    }
+
+    /// Look for them every second, for as long as the server runs.
+    pub async fn watch_clients(self: Arc<Self>) {
+        const EVERY: Duration = Duration::from_secs(1);
+        let mut tick = tokio::time::interval(EVERY);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tick.tick().await;
+            self.stop_abandoned(EVERY);
+        }
+    }
+
+    fn end_query(&self, id: u32) {
         if let Some(e) = self.inner.lock().unwrap().get_mut(&id) {
             e.current = None;
         }
@@ -290,12 +429,16 @@ impl ProcRegistry {
                     Some((sql, since)) => ("Query", since.elapsed().as_secs(), sql.clone()),
                     None => ("Sleep", e.connected_at.elapsed().as_secs(), String::new()),
                 };
+                let command = match e.cancel.connection_killed() {
+                    true => "Killed",
+                    false => command,
+                };
                 vec![
                     id.to_string(),
                     if e.user.is_empty() {
                         "unauthenticated".into()
                     } else {
-                        e.user.clone()
+                        elyra_core::users::id_name(&e.user).to_string()
                     },
                     e.host.clone(),
                     String::new(), // db (single catalog)
@@ -356,7 +499,19 @@ impl AuditLog {
             .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
             .collect();
         let status = if ok { "OK" } else { "ERR" };
-        let user = if user.is_empty() { "-" } else { user };
+        // An account at `%` by its name, as always; one at another host as
+        // `name@host`.
+        let user = if user.is_empty() {
+            "-".to_string()
+        } else if elyra_core::users::id_name(user) == user {
+            user.to_string()
+        } else {
+            format!(
+                "{}@{}",
+                elyra_core::users::id_name(user),
+                elyra_core::users::id_host(user)
+            )
+        };
         if let Ok(mut f) = self.file.lock() {
             let _ = writeln!(f, "{ts}\t{conn_id}\t{user}\t{status}\t{flat}");
         }
@@ -365,11 +520,18 @@ impl AuditLog {
 
 /// Remove literal values before SQL text crosses an observability boundary.
 fn redact_sql(sql: &str) -> String {
-    let lower = sql.trim_start().to_ascii_lowercase();
-    if lower.starts_with("create user")
-        || lower.starts_with("alter user")
-        || lower.starts_with("set password")
-    {
+    // By the first words, as the engine recognises the statement: a comment
+    // or a newline before or between them still makes it one that carries a
+    // password, and the engine runs it.
+    let words = elyra_engine::sqllex::leading_words(sql, 2);
+    if matches!(
+        words
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice(),
+        ["create" | "alter", "user"] | ["set", "password"]
+    ) {
         return "[REDACTED CREDENTIAL STATEMENT]".into();
     }
 
@@ -415,6 +577,14 @@ mod truncate_tests {
             redact_sql("SELECT * FROM t WHERE token = 'secret'"),
             "SELECT * FROM t WHERE token = ?"
         );
+        // The engine runs these too; their passwords are no less secret.
+        for sql in [
+            "/* c */ CREATE USER alice IDENTIFIED BY \"secret\"",
+            "ALTER\nUSER alice IDENTIFIED BY \"secret\"",
+            "-- c\nSET PASSWORD = \"secret\"",
+        ] {
+            assert_eq!(redact_sql(sql), "[REDACTED CREDENTIAL STATEMENT]", "{sql}");
+        }
     }
 
     #[test]

@@ -365,3 +365,43 @@ fn reopening_works_with_the_retry_disabled() {
     drop(db);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A client's text is checked as a server checks a query: `LIMIT -1` and
+/// `LIMIT @v` are MySQL 8.4.3's 1064, and a `DELETE` with one deletes
+/// nothing; a routine's variable is a `LIMIT` operand.
+#[test]
+fn limit_operands_are_checked_as_a_servers_query() {
+    let db = Database::temporary().unwrap();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1), (2), (3)").unwrap();
+    conn.execute("SET @v = 1").unwrap();
+    for sql in [
+        "DELETE FROM t LIMIT -1",
+        "DELETE FROM t ORDER BY id LIMIT @v",
+        "SELECT id FROM t LIMIT NULL",
+        "SELECT 1; SELECT id FROM t LIMIT 1+1",
+    ] {
+        let err = conn.execute(sql).unwrap_err();
+        assert_eq!(err.mysql_code(), 1064, "{sql}: {err}");
+    }
+    let err = conn.execute("SELECT id FROM t LIMIT n").unwrap_err();
+    assert_eq!(err.mysql_code(), 1327, "{err}");
+    let rows = conn.query("SELECT COUNT(*) FROM t").unwrap();
+    assert_eq!(rows.iter().next().unwrap()[0], Value::Int(3));
+    // A routine's variable is a `LIMIT` operand in its body, and only there.
+    let err = conn
+        .execute(
+            "CREATE PROCEDURE q(n INT) BEGIN SELECT id FROM t LIMIT n; END; \
+             SELECT id FROM t LIMIT n",
+        )
+        .unwrap_err();
+    assert_eq!(err.mysql_code(), 1327, "{err}");
+    conn.execute("CREATE PROCEDURE p(n INT) BEGIN SELECT id FROM t ORDER BY id LIMIT n; END")
+        .unwrap();
+    let ids: Vec<Value> = match conn.execute("CALL p(2)").unwrap().remove(0) {
+        Outcome::Rows(rows) => rows.iter().map(|row| row[0].clone()).collect(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(ids, vec![Value::Int(1), Value::Int(2)]);
+}

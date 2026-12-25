@@ -150,6 +150,9 @@ pub struct ResultColumnMetadata {
     /// it. Held here rather than in [`ColumnType`] because the storage type is
     /// bincode-encoded into the catalog by position.
     pub character_max_length: Option<u32>,
+    /// A TEXT or BLOB column of any size, which MySQL stores a BIT column's
+    /// bytes in where a VARCHAR gets its digits.
+    pub long_text: bool,
     /// Fractional-second digits of a DATETIME, TIMESTAMP or TIME: the `3` of
     /// `DATETIME(3)`, 0 for a plain `DATETIME`. A value written to the column
     /// is rounded to it and sent with exactly that many digits, as in MySQL.
@@ -161,6 +164,11 @@ pub struct ResultColumnMetadata {
     /// `MIN`/`MAX` of one. Its integer value is a year (0 for 0000), written
     /// to a column by MySQL's YEAR rules and sent with the YEAR type code.
     pub year: bool,
+    /// The width of a `BIT(n)` column, and of `MIN`/`MAX` of one. Its value
+    /// is an unsigned integer, sent as the bytes the width takes.
+    pub bit: Option<u8>,
+    /// The BIT an expression gives (see [`BitItem`]).
+    pub bit_item: Option<BitItem>,
     /// A YEAR column's own value, which MySQL describes as `ZEROFILL` and
     /// sends four digits wide (`0000`); an expression's YEAR goes out as it
     /// is (`0`).
@@ -169,6 +177,220 @@ pub struct ResultColumnMetadata {
     /// `GREATEST` or `LEAST`, which MySQL describes as text: in utf8mb4,
     /// without the BINARY flag every other DATE, DATETIME and TIME has.
     pub hybrid: bool,
+    /// A TINYINT, SMALLINT, MEDIUMINT or INT column, and `MIN`/`MAX` of one:
+    /// which, and its display width. It is stored as a 64-bit integer, as
+    /// every integer is, but MySQL describes it as a `TINY`, `SHORT`, `INT24`
+    /// or `LONG` and sends it that wide over the binary protocol. `None` for
+    /// a BIGINT and for an expression.
+    pub declared_int: Option<DeclaredInt>,
+    /// What a numeric column is declared with beyond its storage type:
+    /// `UNSIGNED`, `ZEROFILL`, the `(M,D)` of a FLOAT or DOUBLE. `None` for a
+    /// column without any, and for an expression.
+    pub number: Option<DeclaredNumber>,
+    /// An ENUM or SET column's members. Its value is stored as text, but
+    /// MySQL computes with and compares against a number by its index (an
+    /// ENUM's 1-based position, a SET's bits): `WHERE e = 1`, `e + 0`.
+    pub members: Option<Members>,
+    /// An interval over an operand typed as neither a date nor a time, such
+    /// as `DATE_ADD(varchar_col, INTERVAL 1 DAY)` or `ADDDATE(20240131, 1)`:
+    /// MySQL's `Item_date_add_interval` makes it text, a `VARCHAR(29)`. Only
+    /// read for a `Text` column. See [`IntervalText`].
+    pub interval_text: Option<IntervalText>,
+    /// The coercibility of a text expression's collation, where it is not a
+    /// column's: 0 after an explicit `COLLATE`, 3 or 4 for a function's own or
+    /// a literal's. `None` is a column's, 2. A derived table's column keeps
+    /// it, as in MySQL.
+    pub coercibility: Option<u8>,
+}
+
+/// A BIT that an expression gives and no column holds: MySQL sends it as a
+/// BIT of the width here, and writes its number to a temporary table, whose
+/// column is an integer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitItem {
+    /// Of `IF`, `CASE`, `NULLIF` or a scalar subquery: the bytes.
+    Bytes(u8),
+    /// Of `COALESCE`, `IFNULL`, `GREATEST` or `LEAST`: the number's digits.
+    Digits(u8),
+}
+
+impl BitItem {
+    pub fn width(self) -> u8 {
+        match self {
+            BitItem::Bytes(width) | BitItem::Digits(width) => width,
+        }
+    }
+}
+
+impl ResultColumnMetadata {
+    /// The width of the BIT the column is sent as.
+    pub fn bit_width(&self) -> Option<u8> {
+        self.bit.or(self.bit_item.map(BitItem::width))
+    }
+}
+
+/// What a column holding an interval's text (see
+/// [`ResultColumnMetadata::interval_text`]) still is.
+///
+/// While the interval is an expression of the query that selects it, its
+/// values are the dates and times it computed: MySQL reads one as a number
+/// as it reads a date (`+ 0` is `20240201`), and describes the column as a
+/// `STRING` with 31 decimals. Once MySQL has written it to a temporary table
+/// -- de-duplicated, grouped, beside a window, a set operation's or a
+/// materialised derived table's row -- it is the text, a `VARCHAR(29)`, and
+/// reads as text does (`+ 0` is `2024`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntervalText {
+    /// The text, stored: a `VAR_STRING` column, its values text.
+    Stored,
+    /// The interval itself: values may be dates, sent as their text.
+    Item,
+}
+
+/// The members of an ENUM or SET column, interned: a column's metadata is
+/// copied freely, and the distinct member lists are as few as the tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Members {
+    pub set: bool,
+    pub names: &'static [&'static str],
+}
+
+impl Members {
+    /// The members `names` of an ENUM, or of a SET (`set`), interned.
+    pub fn intern(set: bool, names: Vec<String>) -> Members {
+        type Interned = std::collections::HashMap<(bool, Vec<String>), &'static [&'static str]>;
+        static INTERNED: std::sync::OnceLock<std::sync::Mutex<Interned>> =
+            std::sync::OnceLock::new();
+        let mut interned = INTERNED
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let names = *interned.entry((set, names.clone())).or_insert_with(|| {
+            let leaked: Vec<&'static str> = names
+                .into_iter()
+                .map(|n| &*Box::leak(n.into_boxed_str()))
+                .collect();
+            Box::leak(leaked.into_boxed_slice())
+        });
+        Members { set, names }
+    }
+
+    /// Where the member `name` is, one spelt the same before one that is equal
+    /// under `collation`. Spaces at the end of either do not count: a table of
+    /// an older version may declare a member with some.
+    fn place(&self, name: &str, collation: crate::Collation) -> Option<usize> {
+        let name = name.trim_end_matches(' ');
+        let mut names = self.names.iter().map(|name| name.trim_end_matches(' '));
+        names.clone().position(|member| member == name).or_else(|| {
+            let name = crate::Value::Text(name.into());
+            names.position(|member| {
+                crate::Value::Text(member.into()).compare_coll(&name, collation)
+                    == Some(std::cmp::Ordering::Equal)
+            })
+        })
+    }
+
+    /// The number of the member `text` names where a value is written: equal
+    /// to it under `collation`, spaces at its end aside. A SET's text names
+    /// several, in any order. `None` when it names one there is not.
+    pub fn find(&self, text: &str, collation: crate::Collation) -> Option<u64> {
+        let place = |part: &str| self.place(part, collation);
+        if !self.set {
+            return match (place(text), text.is_empty()) {
+                (Some(at), _) => Some(at as u64 + 1),
+                (None, true) => Some(0),
+                (None, false) => None,
+            };
+        }
+        if text.is_empty() {
+            return Some(0);
+        }
+        let mut bits = 0u64;
+        for part in text.split(',') {
+            bits |= 1u64.checked_shl(u32::try_from(place(part)?).ok()?)?;
+        }
+        Some(bits)
+    }
+
+    /// The text of the value whose number is `number`, `None` when there is no
+    /// such value. An ENUM has none of the number 0.
+    pub fn text(&self, number: u64) -> Option<String> {
+        if !self.set {
+            let at = usize::try_from(number.checked_sub(1)?).ok()?;
+            return self.names.get(at).map(|name| name.to_string());
+        }
+        if number.checked_shr(self.names.len() as u32).unwrap_or(0) != 0 {
+            return None;
+        }
+        let held = self.names.iter().enumerate();
+        let held = held.filter(|(at, _)| number >> at & 1 == 1);
+        let held: Vec<&str> = held.map(|(_, name)| *name).collect();
+        Some(held.join(","))
+    }
+
+    /// The number MySQL computes with for the stored `text`: an ENUM's
+    /// 1-based position (0 for `''`), a SET's bits. `None` for text that is
+    /// no member (it was refused when stored).
+    pub fn number(&self, text: &str) -> Option<u64> {
+        let position = |part: &str| self.place(part, crate::Collation::default());
+        if !self.set {
+            return match position(text) {
+                None if text.is_empty() => Some(0),
+                at => at.map(|at| at as u64 + 1),
+            };
+        }
+        if text.is_empty() {
+            return Some(0);
+        }
+        let mut bits = 0u64;
+        for part in text.split(',') {
+            bits |= 1u64.checked_shl(u32::try_from(position(part)?).ok()?)?;
+        }
+        Some(bits)
+    }
+}
+
+/// The integer type a column was declared with, narrower than the BIGINT it
+/// is stored as. Ordered by width, so the wider of two is their `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IntKind {
+    Tiny,
+    Short,
+    Medium,
+    Long,
+}
+
+/// A declared [`IntKind`] and its display width: the `1` of `TINYINT(1)`, 11
+/// for a plain INT, 10 for an INT UNSIGNED.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DeclaredInt {
+    pub kind: IntKind,
+    pub width: u8,
+}
+
+/// See [`ResultColumnMetadata::number`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DeclaredNumber {
+    /// An UNSIGNED DECIMAL, FLOAT or DOUBLE: a negative number is out of its
+    /// range. An integer's sign is its storage type's.
+    pub unsigned: bool,
+    /// ZEROFILL: the characters a value is padded to with zeros when it is
+    /// sent as text (`0004.50`).
+    pub fill: Option<u8>,
+    /// A FLOAT, which holds numbers up to about 3.4e38. Its values have the
+    /// precision of a DOUBLE.
+    pub single: bool,
+    /// The `(M,D)` of a FLOAT or DOUBLE: `D` decimals are stored and sent,
+    /// of `M` digits.
+    pub digits: Option<(u8, u8)>,
+}
+
+impl DeclaredNumber {
+    /// What `MIN` or `MAX` of a column, or a window function over it, keeps:
+    /// all but the zeros it is sent with, as in MySQL.
+    pub fn of_value(self) -> DeclaredNumber {
+        DeclaredNumber { fill: None, ..self }
+    }
 }
 
 impl ColumnDef {
@@ -300,10 +522,18 @@ mod schema_metadata_tests {
                     unique_key: index == 1,
                     auto_increment: index == 0,
                     character_max_length: Some(64),
+                    long_text: false,
                     fractional_digits: None,
                     year: false,
+                    bit: None,
+                    bit_item: None,
                     zerofill: false,
                     hybrid: false,
+                    declared_int: None,
+                    number: None,
+                    members: None,
+                    interval_text: None,
+                    coercibility: Some(4),
                 };
                 column
             })

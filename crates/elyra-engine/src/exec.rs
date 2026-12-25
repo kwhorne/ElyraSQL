@@ -3,8 +3,15 @@
 //! Implements `CREATE TABLE`, `INSERT`, `SELECT ... FROM`, `DROP TABLE`.
 //! Inserts are batched into one group-commit; scans stream.
 
+use crate::assign::{self, Source};
 use crate::cexpr::CExpr;
+use crate::collationfn;
+use crate::diag::{self, Level};
+use crate::numtype::NumberType;
 use crate::session::Session;
+use crate::trigger;
+use crate::uservar::UserVars;
+use crate::vartype::VarType;
 use crate::viewtype::ViewColumn;
 use elyra_core::{
     CatalogError, ColumnDef, ColumnType, DuplicateError, Error, Result, Schema, Value,
@@ -17,6 +24,21 @@ use sqlparser::ast::{
     VisitMut, Visitor, VisitorMut, With,
 };
 use std::ops::ControlFlow;
+
+mod altercols;
+mod declared;
+mod fkdef;
+pub(crate) mod groups;
+pub(crate) mod maintain;
+mod onupdate;
+mod rename;
+mod serial;
+pub use rename::rename_tables;
+mod showtable;
+use showtable::{catalog_expression, column_key, index_parts, is_character_declaration};
+pub use showtable::{show_columns, show_create_table, show_index};
+mod windows;
+pub(crate) use declared::Declared;
 
 use crate::aggregate;
 use crate::aggregate::AggPlan;
@@ -45,6 +67,13 @@ use sqlparser::ast::Expr;
 /// ElyraSQL has one physical catalog per session, so silently discarding a
 /// different schema qualifier would read the wrong relation.
 pub(crate) fn stored_table_ident(db: &Session, name: &ObjectName) -> Result<String> {
+    let table = object_ident(db, name)?;
+    Ok(db.temp_table(&table).unwrap_or(table))
+}
+
+/// [`stored_table_ident`] without this session's temporary tables: the name
+/// of a table in the database, or of a view, trigger or routine.
+pub(crate) fn object_ident(db: &Session, name: &ObjectName) -> Result<String> {
     match name.0.as_slice() {
         [table] => Ok(table.value.clone()),
         [schema, table] if schema.value == db.database() => Ok(table.value.clone()),
@@ -144,6 +173,32 @@ fn column_collation(
 /// was, or `a unique key`; code that reads the key's name from it -- which
 /// field was taken -- found the wrong one or none.
 pub(crate) fn duplicate_entry(def: &TableDef, row: &[Value], key: &[u8]) -> Error {
+    // A BIT is shown as its bytes.
+    let shown: Vec<Value>;
+    let row = match def
+        .schema
+        .columns
+        .iter()
+        .any(|c| c.result_metadata.bit.is_some())
+    {
+        true => {
+            let columns = def.schema.columns.iter();
+            shown = row
+                .iter()
+                .zip(columns)
+                .map(
+                    |(value, column)| match (value, column.result_metadata.bit) {
+                        (Value::UInt(bits), Some(width)) => {
+                            Value::Bytes(crate::hybrid::bit_bytes(*bits, width))
+                        }
+                        _ => value.clone(),
+                    },
+                )
+                .collect();
+            &shown
+        }
+        false => row,
+    };
     match index::key_owner(def, key) {
         Some(None) => duplicate_entry_on(&def.name, "PRIMARY", &def.pk_cols, row),
         Some(Some(index)) => duplicate_entry_on(&def.name, &index.name, &index.cols, row),
@@ -197,10 +252,11 @@ pub(crate) fn duplicate_entry_on(
 ) -> Error {
     let value = columns
         .iter()
-        .map(|&c| {
-            row.get(c)
+        .map(|&c| match row.get(c) {
+            Some(Value::Bytes(bytes)) => duplicate_bytes_text(bytes),
+            other => other
                 .and_then(Value::to_wire_string)
-                .unwrap_or_else(|| "NULL".into())
+                .unwrap_or_else(|| "NULL".into()),
         })
         .collect::<Vec<_>>()
         .join("-");
@@ -210,6 +266,25 @@ pub(crate) fn duplicate_entry_on(
         DuplicateError::Entry,
         format!("Duplicate entry '{value}' for key '{key}'"),
     )
+}
+
+/// A binary string as MySQL shows it in a 1062: printable ASCII as it is,
+/// any other byte as `\xHH`, and without the `0x00` bytes a `BINARY(n)` is
+/// padded with (`'a'`, not `'a\x00\x00'`). The bytes went out raw, and a
+/// client cut the message at the first `0x00`. A `VARBINARY` value ending in
+/// `0x00` loses those bytes here too; this has no column type to tell them
+/// apart.
+fn duplicate_bytes_text(bytes: &[u8]) -> String {
+    let end = bytes.iter().rposition(|&b| b != 0).map_or(0, |at| at + 1);
+    let mut out = String::new();
+    for &b in &bytes[..end] {
+        if (0x20..0x7f).contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("\\x{b:02X}"));
+        }
+    }
+    out
 }
 
 /// The MySQL name a collation is shown as.
@@ -266,7 +341,7 @@ fn declared_int_bits(dt: &DataType) -> Option<u8> {
         | DataType::Integer(_)
         | DataType::UnsignedInt(_)
         | DataType::UnsignedInteger(_) => Some(32),
-        _ => None,
+        _ => NumberType::of(dt)?.int_bits(),
     }
 }
 
@@ -282,7 +357,9 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
                     sqlparser::ast::EnumMember::Name(s) => s,
                     sqlparser::ast::EnumMember::NamedValue(s, _) => s,
                 })
-                .map(|v| format!("'{}'", v.replace('\'', "''")))
+                // MySQL drops the spaces at a member's end.
+                .map(|name| name.trim_end_matches(' '))
+                .map(|v| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "''")))
                 .collect::<Vec<_>>()
                 .join(", ");
             Some(format!("`{column}` IN ({list})"))
@@ -290,10 +367,12 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
         DataType::Set(members) if !members.is_empty() => {
             let group = members
                 .iter()
-                .map(|m| regex_escape(m))
+                .map(|m| regex_escape(m.trim_end_matches(' ')))
                 .collect::<Vec<_>>()
                 .join("|");
-            let pattern = format!("^({group})(,({group}))*$").replace('\'', "''");
+            let pattern = format!("^({group})(,({group}))*$")
+                .replace('\\', "\\\\")
+                .replace('\'', "''");
             Some(format!(
                 "`{column}` IS NULL OR `{column}` = '' OR `{column}` REGEXP '{pattern}'"
             ))
@@ -303,12 +382,186 @@ fn member_check(column: &str, data_type: &DataType) -> Option<String> {
 }
 
 /// Inclusive range a value must fall in for a column of `bits` width.
-fn int_bounds(bits: u8, unsigned: bool) -> (i128, i128) {
+pub(crate) fn int_bounds(bits: u8, unsigned: bool) -> (i128, i128) {
     if unsigned {
         (0, (1i128 << bits) - 1)
     } else {
         (-(1i128 << (bits - 1)), (1i128 << (bits - 1)) - 1)
     }
+}
+
+/// Refuse a DEFAULT outside an integer column's range, as MySQL does (1067).
+/// Only a literal is judged here; an expression is checked when it is used.
+/// It was taken as is, and a row inserted without the column then held a
+/// value the column cannot, which the binary protocol cannot send.
+fn check_int_default(column: &str, data_type: &DataType, options: &[ColumnOption]) -> Result<()> {
+    let Some(bits) = declared_int_bits(data_type) else {
+        return Ok(());
+    };
+    let unsigned = matches!(map_type(data_type)?, ColumnType::UInt);
+    for option in options {
+        if let ColumnOption::Default(expr) = option {
+            check_int_default_expr(column, bits, unsigned, expr)?;
+        }
+    }
+    Ok(())
+}
+
+/// Refuse a literal DEFAULT out of a DECIMAL, FLOAT or DOUBLE column's range
+/// with 1067, as MySQL does in any mode, and in strict mode one that is no
+/// number. One with too many decimals is rounded, with a note. One of an ENUM
+/// or SET has to name a member, and becomes the member as declared.
+fn check_literal_default(column: &ColumnDef, expr: &mut Expr, strict: bool) -> Result<()> {
+    fn literal(expr: &Expr) -> bool {
+        match expr {
+            Expr::UnaryOp { expr, .. } => literal(expr),
+            Expr::Value(_) => true,
+            _ => false,
+        }
+    }
+    if column.result_metadata.members.is_some() && literal(expr) {
+        let value = assign::member_default(eval_expr(expr)?, column)
+            .map_err(|()| Error::InvalidDefault(column.name.clone()))?;
+        if let Value::Text(text) = value {
+            *expr = Expr::Value(sqlparser::ast::Value::SingleQuotedString(text));
+        }
+        return Ok(());
+    }
+    if !is_fitted_number(column) || !literal(expr) {
+        return Ok(());
+    }
+    let value = eval_expr(expr)?;
+    let stored = diag::quiet(|| assigned_value(true, value.clone(), column, 1));
+    if let Err(error) = stored {
+        if strict || error.mysql_code() == 1264 {
+            diag::raise(Level::Error, error.mysql_code(), || {
+                column_condition_text(&error, 1)
+            });
+            return Err(Error::InvalidDefault(column.name.clone()));
+        }
+    }
+    assigned_value(strict, value, column, 1).map(|_| ())
+}
+
+/// [`check_literal_default`] for the options a column is declared with, and
+/// the members of an ENUM or SET. `collation` is the column's unless an option
+/// names one.
+fn check_literal_defaults(
+    column: &str,
+    data_type: &DataType,
+    options: &mut [ColumnOption],
+    collation: elyra_core::Collation,
+    strict: bool,
+) -> Result<()> {
+    let mut column = declared_column(column, data_type)?;
+    let named = options.iter().rev().find_map(option_collation);
+    column.collation = named.unwrap_or(collation);
+    assign::check_members(&column)?;
+    for option in options {
+        if let ColumnOption::Default(expr) = option {
+            check_literal_default(&column, expr, strict)?;
+        }
+    }
+    Ok(())
+}
+
+/// The column `name` of type `data_type`, with what its declaration says of
+/// its values.
+pub(crate) fn declared_column(name: &str, data_type: &DataType) -> Result<ColumnDef> {
+    let mut column = ColumnDef::new(name, map_type(data_type)?, true);
+    declaration_from_data_type(data_type)?.describe(&mut column, true);
+    Ok(column)
+}
+
+fn check_int_default_expr(column: &str, bits: u8, unsigned: bool, expr: &Expr) -> Result<()> {
+    fn literal(expr: &Expr) -> Option<f64> {
+        match expr {
+            Expr::Nested(inner) => literal(inner),
+            Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Minus,
+                expr,
+            } => literal(expr).map(|v| -v),
+            Expr::Value(sqlparser::ast::Value::Number(n, _)) => n.parse().ok(),
+            // Text that is no number is out of any range.
+            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
+                Some(s.trim().parse().unwrap_or(f64::INFINITY))
+            }
+            _ => None,
+        }
+    }
+    let Some(value) = literal(expr) else {
+        return Ok(());
+    };
+    let (lo, hi) = int_bounds(bits, unsigned);
+    let rounded = value.round();
+    if rounded < lo as f64 || rounded > hi as f64 {
+        return Err(Error::InvalidDefault(column.to_string()));
+    }
+    Ok(())
+}
+
+/// Refuse a literal DEFAULT a DATE, DATETIME or TIMESTAMP column cannot
+/// hold, as MySQL does in strict mode (1067, after the 1292 it reads the
+/// value with): `'garbage'`, `'2024-02-30'`, and the zero date or a zero
+/// part where `NO_ZERO_DATE` or `NO_ZERO_IN_DATE` refuses it. Without strict
+/// mode it is the warning a stored value raises.
+fn check_temporal_default(
+    column: &str,
+    data_type: &DataType,
+    options: &[ColumnOption],
+    strict: bool,
+) -> Result<()> {
+    let ty = map_type(data_type)?;
+    let kind = match ty {
+        ColumnType::Date => "date",
+        ColumnType::DateTime => "datetime",
+        _ => return Ok(()),
+    };
+    // MySQL's YEAR is an integer here.
+    if matches!(data_type, DataType::Custom(..)) {
+        return Ok(());
+    }
+    fn literal(expr: &Expr) -> Option<Value> {
+        match expr {
+            Expr::Nested(inner) => literal(inner),
+            Expr::Value(sqlparser::ast::Value::Number(n, _)) => Some(
+                n.parse::<i64>()
+                    .map(Value::Int)
+                    .unwrap_or_else(|_| Value::Text(n.clone())),
+            ),
+            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
+                Some(Value::Text(s.clone()))
+            }
+            _ => None,
+        }
+    }
+    for option in options {
+        let ColumnOption::Default(expr) = option else {
+            continue;
+        };
+        let Some(value) = literal(expr) else {
+            continue;
+        };
+        if coerce(value.clone(), &ty, column).is_ok() {
+            continue;
+        }
+        let text = value.to_wire_string().unwrap_or_default();
+        if strict {
+            diag::raise(Level::Error, 1292, || {
+                format!("Incorrect {kind} value: '{text}' for column '{column}' at row 1")
+            });
+            return Err(Error::InvalidDefault(column.to_string()));
+        }
+        let code = temporal_warning_code(&value, &ty);
+        diag::warning(code, || {
+            if code == 1264 {
+                format!("Out of range value for column '{column}' at row 1")
+            } else {
+                format!("Data truncated for column '{column}' at row 1")
+            }
+        });
+    }
+    Ok(())
 }
 
 fn character_length(length: &Option<CharacterLength>) -> Option<u64> {
@@ -319,11 +572,7 @@ fn character_length(length: &Option<CharacterLength>) -> Option<u64> {
 }
 
 fn exact_number(precision: &ExactNumberInfo) -> (u64, u64) {
-    match precision {
-        ExactNumberInfo::None => (10, 0),
-        ExactNumberInfo::Precision(precision) => (*precision, 0),
-        ExactNumberInfo::PrecisionAndScale(precision, scale) => (*precision, *scale),
-    }
+    crate::convert::decimal_precision(precision)
 }
 
 fn declaration(
@@ -339,6 +588,7 @@ fn declaration(
         character_maximum_length,
         numeric_precision,
         numeric_scale,
+        unlimited_text: false,
     }
 }
 
@@ -363,6 +613,9 @@ fn integer_declaration(
 /// `ColumnType` intentionally merges families that share a representation
 /// (for example `INT` and `BIGINT`), so it cannot reconstruct this later.
 pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::ColumnDeclaration> {
+    if let Some(number) = NumberType::of(dt) {
+        return Ok(number.declaration());
+    }
     Ok(match dt {
         DataType::Bool | DataType::Boolean => {
             declaration("tinyint", "tinyint(1)", None, Some(3), Some(0))
@@ -422,6 +675,59 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
             declaration("mediumtext", "mediumtext", Some(16_777_215), None, None)
         }
         DataType::LongText => declaration("longtext", "longtext", Some(4_294_967_295), None, None),
+        // ENUM and SET are stored as text, but described as MySQL describes
+        // them: `enum('a','bbb')` as long as its longest member, a SET as
+        // its members and the commas between them. They were `text`.
+        DataType::Enum(members, _) => {
+            let members: Vec<&str> = members
+                .iter()
+                .map(|member| match member {
+                    sqlparser::ast::EnumMember::Name(name)
+                    | sqlparser::ast::EnumMember::NamedValue(name, _) => name.trim_end_matches(' '),
+                })
+                .collect();
+            let longest = members.iter().map(|m| m.chars().count()).max();
+            declaration(
+                "enum",
+                format!("enum({})", quoted_members(&members)),
+                Some(longest.unwrap_or(0) as u64),
+                None,
+                None,
+            )
+        }
+        DataType::Set(members) => {
+            let members: Vec<&str> = members.iter().map(|m| m.trim_end_matches(' ')).collect();
+            let length = members.iter().map(|m| m.chars().count()).sum::<usize>()
+                + members.len().saturating_sub(1);
+            declaration(
+                "set",
+                format!("set({})", quoted_members(&members)),
+                Some(length as u64),
+                None,
+                None,
+            )
+        }
+        // The BLOB family keeps its own name and byte limit, as MySQL reports
+        // them: a `TINYBLOB` holds 255 bytes. `BLOB(n)` is the smallest of
+        // them that holds `n` bytes, as in MySQL. They were all `blob`
+        // without a limit.
+        DataType::TinyBlob => declaration("tinyblob", "tinyblob", Some(255), None, None),
+        DataType::Blob(length) => match length {
+            Some(length) if *length <= 255 => {
+                declaration("tinyblob", "tinyblob", Some(255), None, None)
+            }
+            Some(length) if *length > 16_777_215 => {
+                declaration("longblob", "longblob", Some(4_294_967_295), None, None)
+            }
+            Some(length) if *length > 65_535 => {
+                declaration("mediumblob", "mediumblob", Some(16_777_215), None, None)
+            }
+            _ => declaration("blob", "blob", Some(65_535), None, None),
+        },
+        DataType::MediumBlob => {
+            declaration("mediumblob", "mediumblob", Some(16_777_215), None, None)
+        }
+        DataType::LongBlob => declaration("longblob", "longblob", Some(4_294_967_295), None, None),
         DataType::Datetime(precision) => {
             let column_type = precision
                 .map(|precision| format!("datetime({precision})"))
@@ -452,12 +758,66 @@ pub(crate) fn declaration_from_data_type(dt: &DataType) -> Result<catalog::Colum
                 Some(scale),
             )
         }
+        DataType::Bit(width) | DataType::BitVarying(width) => {
+            let width = width.unwrap_or(1);
+            declaration("bit", format!("bit({width})"), None, Some(width), None)
+        }
         DataType::Custom(name, _) if is_year_type(name) => {
             map_type(dt)?;
             declaration("year", "year", None, None, None)
         }
+        // A spatial column is stored as WKT text, but declared as MySQL
+        // declares it: `point`, `geomcollection` for both spellings, without
+        // a length. It was `text`, which could not be told from a TEXT.
+        DataType::Custom(name, _) if spatial_type(name).is_some() => {
+            let name = spatial_type(name).unwrap_or_default();
+            declaration(name, name, None, None, None)
+        }
         _ => declaration_from_storage_type(&map_type(dt)?),
     })
+}
+
+/// ENUM or SET members as MySQL lists them in a column type: `'a','it''s'`.
+fn quoted_members(members: &[&str]) -> String {
+    members
+        .iter()
+        .map(|member| format!("'{}'", member.replace('\'', "''")))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// The spatial type a column type names, as MySQL declares it (lowercase,
+/// `GEOMETRYCOLLECTION` as `geomcollection`), or `None` for any other type.
+pub(crate) fn spatial_type(name: &sqlparser::ast::ObjectName) -> Option<&'static str> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    Some(match part.value.to_ascii_lowercase().as_str() {
+        "geometry" => "geometry",
+        "point" => "point",
+        "linestring" => "linestring",
+        "polygon" => "polygon",
+        "multipoint" => "multipoint",
+        "multilinestring" => "multilinestring",
+        "multipolygon" => "multipolygon",
+        "geometrycollection" | "geomcollection" => "geomcollection",
+        _ => return None,
+    })
+}
+
+/// A declared spatial type: stored as text, but not a character column.
+pub(crate) fn is_spatial_declaration(declaration: &catalog::ColumnDeclaration) -> bool {
+    matches!(
+        declaration.data_type.as_str(),
+        "geometry"
+            | "point"
+            | "linestring"
+            | "polygon"
+            | "multipoint"
+            | "multilinestring"
+            | "multipolygon"
+            | "geomcollection"
+    )
 }
 
 /// `YEAR` as a column type or a CAST target.
@@ -466,13 +826,18 @@ pub(crate) fn is_year_type(name: &sqlparser::ast::ObjectName) -> bool {
 }
 
 /// Metadata fallback for catalogs created before declared-type sidecars existed.
-fn declaration_from_storage_type(ty: &ColumnType) -> catalog::ColumnDeclaration {
+pub(crate) fn declaration_from_storage_type(ty: &ColumnType) -> catalog::ColumnDeclaration {
     match ty {
         ColumnType::Bool => declaration("tinyint", "tinyint(1)", None, Some(3), Some(0)),
         ColumnType::Int => declaration("bigint", "bigint", None, Some(19), Some(0)),
         ColumnType::UInt => declaration("bigint", "bigint unsigned", None, Some(20), Some(0)),
-        ColumnType::Float => declaration("double", "double", None, Some(53), None),
-        ColumnType::Text => declaration("text", "text", Some(65_535), None, None),
+        ColumnType::Float => declaration("double", "double", None, Some(22), None),
+        // Typed by its storage alone, a `text` may be any string column, so
+        // it is not held to a TEXT's length.
+        ColumnType::Text => catalog::ColumnDeclaration {
+            unlimited_text: true,
+            ..declaration("text", "text", Some(65_535), None, None)
+        },
         ColumnType::Bytes => declaration("blob", "blob", None, None, None),
         ColumnType::Vector(dimension) => {
             declaration("vector", format!("vector({dimension})"), None, None, None)
@@ -509,23 +874,206 @@ fn optional_u64_value(value: Option<u64>) -> Value {
         .unwrap_or(Value::Null)
 }
 
+/// The width a `BINARY(n)` column's values are padded to with `0x00` bytes,
+/// as MySQL stores them: `X'61'` in a `BINARY(4)` is `X'61000000'`, and it is
+/// that value a comparison, a key and a client see.
+fn binary_width(declaration: &catalog::ColumnDeclaration) -> Option<usize> {
+    (declaration.data_type == "binary")
+        .then_some(declaration.character_maximum_length)
+        .flatten()
+        .and_then(|width| usize::try_from(width).ok())
+}
+
+/// The `BINARY(n)` columns of a table, by position, with their widths. Empty
+/// for a table without one, read without a lookup when it has no binary
+/// column at all, and for a table from before declarations were stored.
+async fn binary_widths(db: &Session, def: &TableDef) -> Result<Vec<(usize, usize)>> {
+    if !def
+        .schema
+        .columns
+        .iter()
+        .any(|column| column.ty == ColumnType::Bytes)
+    {
+        return Ok(Vec::new());
+    }
+    let Some(declarations) = catalog::load_declarations(db, &def.name).await? else {
+        return Ok(Vec::new());
+    };
+    Ok(declarations
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, declaration)| binary_width(declaration).map(|width| (i, width)))
+        .collect())
+}
+
+/// Pad a value for a `BINARY(n)` column to its width (see [`binary_width`]).
+/// A longer value is left alone, for the length check to refuse or the
+/// `IGNORE` leniency to cut.
+fn pad_binary(value: &mut Value, width: usize) {
+    if let Value::Bytes(bytes) = value {
+        if bytes.len() < width {
+            bytes.resize(width, 0);
+        }
+    }
+}
+
+fn pad_binary_row(row: &mut [Value], widths: &[(usize, usize)]) {
+    for &(i, width) in widths {
+        if let Some(value) = row.get_mut(i) {
+            pad_binary(value, width);
+        }
+    }
+}
+
+/// How a column's declared length limits the strings stored in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StringLimit {
+    /// `VARCHAR(n)`: `n` characters.
+    Chars(usize),
+    /// `CHAR(n)`: `n` characters, its trailing spaces cut without a note.
+    PaddedChars(usize),
+    /// The TEXT family: bytes, cut at a character boundary.
+    TextBytes(usize),
+    /// `BINARY(n)` / `VARBINARY(n)` and the BLOB family: bytes.
+    Bytes(usize),
+}
+
+/// The limit a column's declaration puts on its strings, or `None` for a
+/// column without one (or a table from before declarations were stored, and
+/// a BLOB declared before its own limit was).
+///
+/// A `text` that is [`unlimited`](catalog::ColumnDeclaration::unlimited_text)
+/// has none: a table from before spatial columns, ENUM/SET and `CREATE
+/// TABLE ... SELECT` columns had declarations of their own declared them
+/// `text` too, and a geometry's WKT can be longer than a TEXT holds. Its
+/// values are stored whole, as they were. A spatial column has no limit.
+fn declared_string_limit(declaration: &catalog::ColumnDeclaration) -> Option<StringLimit> {
+    let maximum = usize::try_from(declaration.character_maximum_length?).unwrap_or(usize::MAX);
+    Some(match declaration.data_type.as_str() {
+        "char" => StringLimit::PaddedChars(maximum),
+        "varchar" => StringLimit::Chars(maximum),
+        "text" if declaration.unlimited_text => return None,
+        "tinytext" | "text" | "mediumtext" | "longtext" => StringLimit::TextBytes(maximum),
+        "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => {
+            StringLimit::Bytes(maximum)
+        }
+        _ => return None,
+    })
+}
+
+/// Where a string too long for `limit` is cut, in bytes, or `None` when it
+/// fits. A TEXT value is cut at the last character boundary within its
+/// limit: 200 two-byte characters in a `TINYTEXT` keep 127 (254 bytes), as
+/// in MySQL.
+fn string_cut(limit: StringLimit, value: &Value) -> Option<usize> {
+    let limit = match limit {
+        StringLimit::PaddedChars(maximum) => StringLimit::Chars(maximum),
+        other => other,
+    };
+    match (limit, value) {
+        // No more bytes than the limit is no more characters, without
+        // counting them: the common case of every write.
+        (StringLimit::Chars(maximum), Value::Text(text)) if text.len() <= maximum => None,
+        (StringLimit::Chars(maximum), Value::Text(text)) => {
+            text.char_indices().nth(maximum).map(|(cut, _)| cut)
+        }
+        (StringLimit::TextBytes(maximum), Value::Text(text)) => (text.len() > maximum).then(|| {
+            let mut cut = maximum;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            cut
+        }),
+        (StringLimit::Bytes(maximum), Value::Bytes(bytes)) => {
+            (bytes.len() > maximum).then_some(maximum)
+        }
+        (StringLimit::Bytes(maximum), Value::Text(text)) => {
+            (text.len() > maximum).then_some(maximum)
+        }
+        _ => None,
+    }
+}
+
+/// Fit a string to its column's declared length, as MySQL stores it.
+///
+/// What is cut off a character string that is nothing but spaces is cut in
+/// every mode: MySQL stores `'abc  '` in a `VARCHAR(3)` as `'abc'` with note
+/// 1265, even in strict mode, and in a `CHAR(3)` without one. Anything else
+/// is cut only when `cut` is set -- an `IGNORE` statement, or any statement
+/// outside strict mode, where MySQL stores the leading part with warning
+/// 1265 -- and left whole otherwise, for the length check to refuse with
+/// 1406. A binary string's trailing spaces are data: `'abc '` is too long
+/// for a `BINARY(3)` in strict mode.
+fn fit_declared_string(limit: StringLimit, value: &mut Value, cut: bool) -> Option<Level> {
+    let at = string_cut(limit, value)?;
+    match value {
+        Value::Text(text) if !matches!(limit, StringLimit::Bytes(_)) => {
+            let spaces = text[at..].bytes().all(|byte| byte == b' ');
+            if cut || spaces {
+                text.truncate(at);
+                return match (spaces, limit) {
+                    (true, StringLimit::PaddedChars(_)) => None,
+                    (true, _) => Some(Level::Note),
+                    (false, _) => Some(Level::Warning),
+                };
+            }
+            None
+        }
+        Value::Bytes(bytes) if cut => {
+            bytes.truncate(at);
+            Some(Level::Warning)
+        }
+        Value::Text(text) if cut => {
+            let mut bytes = std::mem::take(text).into_bytes();
+            bytes.truncate(at);
+            *value = Value::Bytes(bytes);
+            Some(Level::Warning)
+        }
+        _ => None,
+    }
+}
+
+/// [`fit_declared_string`] for a value bound for `column` in row
+/// `row_number` of a statement, raising what it cut as MySQL does: note
+/// 1265 for spaces, warning 1265 for anything else.
+fn fit_declared_string_noting(
+    limit: StringLimit,
+    value: &mut Value,
+    cut: bool,
+    column: &str,
+    row_number: usize,
+) {
+    if let Some(level) = fit_declared_string(limit, value, cut) {
+        diag::raise(level, 1265, || {
+            format!("Data truncated for column '{column}' at row {row_number}")
+        });
+    }
+}
+
+/// The columns of a table whose strings have a declared limit, by position.
+fn string_limits(declarations: &catalog::ColumnDeclarations) -> Vec<(usize, StringLimit)> {
+    declarations
+        .columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, declaration)| declared_string_limit(declaration).map(|limit| (i, limit)))
+        .collect()
+}
+
 fn check_declared_character_length(
     declaration: &catalog::ColumnDeclaration,
     value: &Value,
     column: &str,
     row_number: usize,
 ) -> Result<()> {
-    if !matches!(declaration.data_type.as_str(), "char" | "varchar") {
-        return Ok(());
-    }
-    let Some(maximum) = declaration.character_maximum_length else {
-        return Ok(());
-    };
-    let Some(value) = value.to_wire_string() else {
+    // A binary string's limit is in bytes: MySQL refuses `'abcd '` for a
+    // `BINARY(4)` and a `VARBINARY(4)`, trailing space and all. A
+    // `TINYTEXT`'s is in bytes too: 300 bytes are too long for it.
+    let Some(limit) = declared_string_limit(declaration) else {
         return Ok(());
     };
-    let too_long = usize::try_from(maximum).map_or(true, |maximum| value.chars().count() > maximum);
-    if too_long {
+    if string_cut(limit, value).is_some() {
         return Err(Error::DataTooLong(format!(
             "Data too long for column '{column}' at row {row_number}"
         )));
@@ -533,7 +1081,10 @@ fn check_declared_character_length(
     Ok(())
 }
 
-fn map_type(dt: &DataType) -> Result<ColumnType> {
+pub(crate) fn map_type(dt: &DataType) -> Result<ColumnType> {
+    if let Some(number) = NumberType::of(dt) {
+        return Ok(number.storage());
+    }
     Ok(match dt {
         DataType::TinyInt(_) if is_tinyint_bool(dt) => ColumnType::Bool,
         DataType::Bool | DataType::Boolean => ColumnType::Bool,
@@ -579,19 +1130,18 @@ fn map_type(dt: &DataType) -> Result<ColumnType> {
         | DataType::Bytea
         | DataType::Binary(_)
         | DataType::Varbinary(_) => ColumnType::Bytes,
-        // BIT(n) is stored as an integer.
-        DataType::Bit(_) | DataType::BitVarying(_) => ColumnType::Int,
+        // A BIT(n) is stored as an unsigned integer; its declaration has its
+        // width. It was an INT until 1.13.41, and declared as a BIGINT.
+        DataType::Bit(_) | DataType::BitVarying(_) => ColumnType::UInt,
         DataType::Date => ColumnType::Date,
         DataType::Datetime(_) | DataType::Timestamp(_, _) => ColumnType::DateTime,
         DataType::Time(_, _) => ColumnType::Time,
         DataType::JSON | DataType::JSONB => ColumnType::Json,
         DataType::Decimal(info) | DataType::Numeric(info) | DataType::Dec(info) => {
-            let (p, s) = match info {
-                sqlparser::ast::ExactNumberInfo::None => (10, 0),
-                sqlparser::ast::ExactNumberInfo::Precision(p) => (*p as u8, 0),
-                sqlparser::ast::ExactNumberInfo::PrecisionAndScale(p, s) => (*p as u8, *s as u8),
-            };
-            ColumnType::Decimal(p, s)
+            // DECIMAL(0) is DECIMAL(10,0), as in MySQL; a precision beyond
+            // 65 was refused before (see `convert::check_number_column`).
+            let (p, s) = crate::convert::decimal_precision(info);
+            ColumnType::Decimal(p.min(65) as u8, s.min(30) as u8)
         }
         DataType::Custom(name, args)
             if name
@@ -618,27 +1168,7 @@ fn map_type(dt: &DataType) -> Result<ColumnType> {
             ColumnType::Int
         }
         // Spatial geometry columns are stored as WKT text.
-        DataType::Custom(name, _)
-            if name
-                .0
-                .last()
-                .map(|i| {
-                    matches!(
-                        i.value.to_ascii_lowercase().as_str(),
-                        "point"
-                            | "geometry"
-                            | "linestring"
-                            | "polygon"
-                            | "geometrycollection"
-                            | "multipoint"
-                            | "multilinestring"
-                            | "multipolygon"
-                    )
-                })
-                .unwrap_or(false) =>
-        {
-            ColumnType::Text
-        }
+        DataType::Custom(name, _) if spatial_type(name).is_some() => ColumnType::Text,
         other => {
             return Err(Error::Unsupported(format!(
                 "column type not supported: {other}"
@@ -656,10 +1186,40 @@ pub async fn create_table(
     vindex: &VectorRegistry,
     ct: CreateTable,
 ) -> Result<QueryResult> {
-    let name = stored_table_ident(db, &ct.name)?;
+    let client_name = object_ident(db, &ct.name)?;
+    if crate::session::is_temp_table_name(&client_name) {
+        return Err(Error::WrongTableName(client_name));
+    }
+    if !ct.temporary {
+        return create_table_named(db, vindex, client_name, ct).await;
+    }
+    // A temporary table is this session's, under a stored name of its own;
+    // it hides a table of the same name (see `stored_table_ident`).
+    if db.temp_table(&client_name).is_some() {
+        if ct.if_not_exists {
+            diag::note(1050, || format!("Table '{client_name}' already exists"));
+            return Ok(QueryResult::Affected(0));
+        }
+        return Err(Error::Catalog(
+            CatalogError::Exists,
+            format!("table already exists: {client_name}"),
+        ));
+    }
+    let stored = db.new_temp_table_name(&client_name);
+    let result = create_table_named(db, vindex, stored.clone(), ct).await?;
+    db.register_new_temp_table(&client_name, &stored);
+    Ok(result)
+}
 
+async fn create_table_named(
+    db: &Session,
+    vindex: &VectorRegistry,
+    name: String,
+    ct: CreateTable,
+) -> Result<QueryResult> {
     if catalog::exists(db, &name).await? {
         if ct.if_not_exists {
+            diag::note(1050, || format!("Table '{name}' already exists"));
             return Ok(QueryResult::Affected(0));
         }
         return Err(Error::Catalog(
@@ -672,8 +1232,18 @@ pub async fn create_table(
     if let Some(src) = &ct.like {
         let sname = stored_table_ident(db, src)?;
         let mut def = catalog::load(db, &sname).await?;
+        for (_, check) in &mut def.extras.check_names {
+            if let Some(n) = generated_number(client_table_name_of(&sname), "_chk_", check) {
+                *check = format!("{}_chk_{n}", client_table_name_of(&name));
+            }
+        }
         def.name = name.clone();
-        let mut puts = vec![(catalog_key(&name), def.encode()?)];
+        // The copy has the source's keys but, as in MySQL, no foreign keys.
+        // They were copied under the source's names for them.
+        def.foreign_keys.clear();
+        let declared = catalog::load_declarations(db, &sname).await?;
+        fkdef::check_as_parent(db, &fkdef::Defined::new(def.clone(), declared)).await?;
+        let (mut puts, _) = def.stored()?;
         // Declarations and integer constraints are table-scoped sidecars, not
         // part of `TableDef`; `CREATE ... LIKE` must copy them alongside the
         // catalog entry or the clone becomes a lossy schema copy.
@@ -709,9 +1279,21 @@ pub async fn create_table(
     let mut declarations = Vec::with_capacity(ct.columns.len());
     let mut col_meta: Vec<ColMeta> = Vec::with_capacity(ct.columns.len());
     let mut pk_cols: Vec<usize> = Vec::new();
+    // Each `PRIMARY KEY` declared, inline or table-level: a second is 1068,
+    // as in MySQL. Two inline ones made a composite key, and a table-level
+    // one replaced an inline one.
+    let mut primary_keys = 0usize;
     let mut indexes: Vec<IndexDef> = Vec::new();
     let mut checks: Vec<String> = Vec::new();
+    let mut extras = catalog::TableExtras::default();
+    // By position in `indexes`, whose unnamed ones are named last.
+    let mut index_extras: Vec<(usize, catalog::IndexExtra)> = Vec::new();
+    // The indexes made for a foreign key that had none.
+    let mut implied: Vec<usize> = Vec::new();
+    // The declared CHECKs, columns' first as MySQL numbers them.
+    let mut constraints: Vec<(Option<&str>, String)> = Vec::new();
     let mut foreign_keys: Vec<ForeignKey> = Vec::new();
+    let mut unnamed_keys = 0;
 
     for (idx, col) in ct.columns.iter().enumerate() {
         // Same rule as ALTER TABLE ADD COLUMN: a table cannot hold two columns
@@ -725,8 +1307,27 @@ pub async fn create_table(
                 format!("Duplicate column name '{}'", col.name.value),
             ));
         }
+        crate::convert::check_number_column(&col.name.value, &col.data_type)?;
         let ty = map_type(&col.data_type)?;
         let declared_type = declaration_from_data_type(&col.data_type)?;
+        let mut column_options: Vec<ColumnOption> =
+            col.options.iter().map(|o| o.option.clone()).collect();
+        check_int_default(&col.name.value, &col.data_type, &column_options)?;
+        check_literal_defaults(
+            &col.name.value,
+            &col.data_type,
+            &mut column_options,
+            col.collation
+                .as_ref()
+                .map_or(table_collation, map_collation),
+            db.strict_sql_mode(),
+        )?;
+        check_temporal_default(
+            &col.name.value,
+            &col.data_type,
+            &column_options,
+            db.strict_sql_mode(),
+        )?;
         // ENUM columns are constrained to their declared members via a synthesized
         // CHECK (`col IN ('a','b',...)`), reusing the existing CHECK enforcement.
         // No on-disk format change (checks already live in TableDef); NULL passes
@@ -747,16 +1348,21 @@ pub async fn create_table(
             &ty,
             table_collation,
         );
-        for opt in &col.options {
-            match &opt.option {
+        for (opt, option) in col.options.iter().zip(&column_options) {
+            match option {
                 ColumnOption::NotNull => nullable = false,
                 ColumnOption::Unique { is_primary, .. } => {
                     if *is_primary {
+                        primary_keys += 1;
+                        if primary_keys > 1 {
+                            return Err(Error::MultiplePrimaryKey);
+                        }
                         pk_cols.push(idx);
                         nullable = false;
                     } else {
                         indexes.push(IndexDef {
-                            name: format!("uniq_{}", col.name.value),
+                            // Named after the column once all keys are in.
+                            name: String::new(),
                             cols: vec![idx],
                             unique: true,
                             vector: false,
@@ -766,11 +1372,11 @@ pub async fn create_table(
                         });
                     }
                 }
-                ColumnOption::Default(e) => meta.default = Some(e.to_string()),
+                ColumnOption::Default(e) => meta.default = Some(stored_expr(e)),
                 ColumnOption::Generated {
                     generation_expr: Some(e),
                     ..
-                } => meta.generated = Some(e.to_string()),
+                } => meta.generated = Some(stored_expr(e)),
                 ColumnOption::DialectSpecific(tokens)
                     if tokens
                         .iter()
@@ -778,10 +1384,16 @@ pub async fn create_table(
                 {
                     meta.auto_increment = true;
                 }
-                ColumnOption::Check(e) => checks.push(e.to_string()),
+                ColumnOption::Check(e) => {
+                    constraints.push((opt.name.as_ref().map(|n| n.value.as_str()), stored_expr(e)))
+                }
                 _ => {}
             }
         }
+        extras.set_column(
+            &col.name.value,
+            column_extras(&col.name.value, &col.data_type, &column_options)?,
+        );
         columns.push(ColumnDef {
             name: col.name.value.clone(),
             ty,
@@ -798,20 +1410,16 @@ pub async fn create_table(
     for c in &ct.constraints {
         match c {
             TableConstraint::PrimaryKey { columns: cols, .. } => {
-                pk_cols.clear();
-                for ident in cols {
-                    let i = columns
-                        .iter()
-                        .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown primary key column: {}", ident.value),
-                            )
-                        })?;
-                    columns[i].nullable = false;
-                    pk_cols.push(i);
+                primary_keys += 1;
+                if primary_keys > 1 {
+                    return Err(Error::MultiplePrimaryKey);
                 }
+                let (key, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                for &i in &key {
+                    columns[i].nullable = false;
+                }
+                pk_cols = key;
+                extras.set_index("PRIMARY", extra);
             }
             TableConstraint::Unique {
                 name: constraint_name,
@@ -819,32 +1427,13 @@ pub async fn create_table(
                 columns: cols,
                 ..
             } => {
-                let mut idxs = Vec::new();
-                for ident in cols {
-                    let i = columns
-                        .iter()
-                        .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown unique column: {}", ident.value),
-                            )
-                        })?;
-                    idxs.push(i);
-                }
+                let (idxs, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                index_extras.push((indexes.len(), extra));
                 let iname = index_name
                     .as_ref()
                     .or(constraint_name.as_ref())
                     .map(|name| name.value.clone())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "uniq_{}",
-                            idxs.iter()
-                                .map(|&i| columns[i].name.clone())
-                                .collect::<Vec<_>>()
-                                .join("_")
-                        )
-                    });
+                    .unwrap_or_default();
                 let ucolls: Vec<elyra_core::Collation> =
                     idxs.iter().map(|&i| columns[i].collation).collect();
                 let single = idxs.len() == 1;
@@ -863,31 +1452,12 @@ pub async fn create_table(
                 columns: cols,
                 ..
             } => {
-                let mut idxs = Vec::new();
-                for ident in cols {
-                    let i = columns
-                        .iter()
-                        .position(|column| predicate::identifier_eq(&column.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown index column: {}", ident.value),
-                            )
-                        })?;
-                    idxs.push(i);
-                }
+                let (idxs, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                index_extras.push((indexes.len(), extra));
                 let name = index_name
                     .as_ref()
                     .map(|name| name.value.clone())
-                    .unwrap_or_else(|| {
-                        format!(
-                            "{name}_{}_idx",
-                            idxs.iter()
-                                .map(|&i| columns[i].name.clone())
-                                .collect::<Vec<_>>()
-                                .join("_")
-                        )
-                    });
+                    .unwrap_or_default();
                 let col_collations = idxs
                     .iter()
                     .map(|&i| columns[i].collation)
@@ -902,7 +1472,30 @@ pub async fn create_table(
                     col_collations,
                 });
             }
-            TableConstraint::Check { expr, .. } => checks.push(expr.to_string()),
+            TableConstraint::FulltextOrSpatial {
+                fulltext: true,
+                opt_index_name,
+                columns: cols,
+                ..
+            } => {
+                let (cols, extra) = key_columns(&columns, cols.iter().map(|c| c.value.as_str()))?;
+                index_extras.push((indexes.len(), extra));
+                indexes.push(IndexDef {
+                    name: opt_index_name
+                        .as_ref()
+                        .map(|name| name.value.clone())
+                        .unwrap_or_default(),
+                    cols,
+                    unique: false,
+                    vector: false,
+                    fulltext: true,
+                    col_collations: Vec::new(),
+                    indexes_nulls: false,
+                });
+            }
+            TableConstraint::Check { name, expr } => {
+                constraints.push((name.as_ref().map(|n| n.value.as_str()), stored_expr(expr)))
+            }
             TableConstraint::ForeignKey {
                 name: fname,
                 columns: cols,
@@ -912,18 +1505,15 @@ pub async fn create_table(
                 on_update,
                 ..
             } => {
+                fkdef::check_lengths(fname.as_ref(), cols, referred_columns)?;
                 let ref_table = stored_table_ident(db, foreign_table)?;
+                refuse_temp_foreign_key(&name, &ref_table)?;
                 let mut fk_cols = Vec::new();
                 for ident in cols {
                     let i = columns
                         .iter()
                         .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                        .ok_or_else(|| {
-                            Error::Catalog(
-                                CatalogError::UnknownColumn,
-                                format!("unknown foreign key column: {}", ident.value),
-                            )
-                        })?;
+                        .ok_or_else(|| fkdef::unknown_key_column(&ident.value))?;
                     fk_cols.push(i);
                 }
                 // Index the referencing columns so parent-side checks (RESTRICT
@@ -933,8 +1523,10 @@ pub async fn create_table(
                 if !indexes.iter().any(|ix| fk_index_serves(ix, &fk_cols)) && pk_cols != fk_cols {
                     let fkcolls: Vec<elyra_core::Collation> =
                         fk_cols.iter().map(|&i| columns[i].collation).collect();
+                    // Named after the key, or as an index without a name.
+                    implied.push(indexes.len());
                     indexes.push(IndexDef {
-                        name: format!("fk_{name}_{}", foreign_keys.len()),
+                        name: fname.as_ref().map(|n| n.value.clone()).unwrap_or_default(),
                         cols: fk_cols.clone(),
                         unique: false,
                         vector: false,
@@ -943,11 +1535,16 @@ pub async fn create_table(
                         indexes_nulls: fk_cols.len() == 1,
                     });
                 }
+                let key_name = match fname {
+                    Some(name) => name.value.clone(),
+                    None => {
+                        unnamed_keys += 1;
+                        format!("{}_ibfk_{unnamed_keys}", client_table_name_of(&name))
+                    }
+                };
+                refuse_taken_key_name(&foreign_keys, &key_name)?;
                 foreign_keys.push(ForeignKey {
-                    name: fname
-                        .as_ref()
-                        .map(|n| n.value.clone())
-                        .unwrap_or_else(|| format!("fk_{name}_{}", foreign_keys.len())),
+                    name: key_name,
                     columns: fk_cols,
                     ref_table,
                     ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -959,7 +1556,71 @@ pub async fn create_table(
         }
     }
 
-    let def = TableDef {
+    for &i in &pk_cols {
+        let options: Vec<ColumnOption> = ct.columns[i]
+            .options
+            .iter()
+            .map(|o| o.option.clone())
+            .collect();
+        refuse_nullable_key(&options)?;
+    }
+
+    // A key declared after the foreign key may serve it as well.
+    let mut kept = Vec::with_capacity(indexes.len());
+    for (at, index) in indexes.iter().enumerate() {
+        let served = implied.contains(&at)
+            && indexes
+                .iter()
+                .enumerate()
+                .any(|(other, by)| !implied.contains(&other) && fk_index_serves(by, &index.cols));
+        if !served {
+            kept.push(at);
+        }
+    }
+    let mut indexes: Vec<IndexDef> = kept.iter().map(|&at| indexes[at].clone()).collect();
+    for (at, _) in &mut index_extras {
+        *at = kept.iter().position(|kept| kept == at).unwrap_or_default();
+    }
+    for at in kept
+        .iter()
+        .enumerate()
+        .filter(|(_, at)| implied.contains(at))
+    {
+        index_extras.push((
+            at.0,
+            catalog::IndexExtra {
+                implied: true,
+                ..Default::default()
+            },
+        ));
+    }
+
+    // Name the keys declared without one as MySQL does, in declaration
+    // order: after their first column, `a_2`, `a_3`, ... when that is taken.
+    // A name given twice is 1061. Two keys used to share a generated name --
+    // `a INT UNIQUE, UNIQUE (a)` -- and wrote their entries over each other.
+    let mut named: Vec<String> = Vec::with_capacity(indexes.len());
+    for index in &mut indexes {
+        let taken = |name: &str, named: &[String]| {
+            name.eq_ignore_ascii_case("PRIMARY")
+                || named.iter().any(|other| other.eq_ignore_ascii_case(name))
+        };
+        if index.name.is_empty() {
+            let first = &columns[index.cols[0]].name;
+            index.name = implicit_index_name(first, |name| taken(name, &named));
+        } else if taken(&index.name, &named) {
+            return Err(Error::Catalog(
+                CatalogError::IndexExists,
+                format!("Duplicate key name '{}'", index.name),
+            ));
+        }
+        named.push(index.name.clone());
+    }
+    for (at, extra) in index_extras {
+        extras.set_index(&indexes[at].name, extra);
+    }
+
+    let mut def = TableDef {
         name: name.clone(),
         schema: Schema::new(columns),
         pk_cols,
@@ -968,7 +1629,19 @@ pub async fn create_table(
         checks,
         foreign_keys,
         storage_generation: 0,
+        extras: Box::new(extras),
     };
+    // Without a name they are numbered in their order, whatever numbers the
+    // names given have.
+    let mut unnamed = 0;
+    for (constraint, expr) in constraints {
+        let name = constraint.map(str::to_string).unwrap_or_else(|| {
+            unnamed += 1;
+            format!("{}_chk_{unnamed}", client_table_name_of(&name))
+        });
+        declare_check(&mut def, Some(&name), expr)?;
+    }
+    refuse_json_keys(None, &def)?;
     let widths = catalog::ColumnWidths {
         bits: ct
             .columns
@@ -979,21 +1652,23 @@ pub async fn create_table(
     let declarations = catalog::ColumnDeclarations {
         columns: declarations,
     };
+    fkdef::check_created(
+        db,
+        &fkdef::Defined::new(def.clone(), Some(declarations.clone())),
+    )
+    .await?;
     // Written unconditionally: a table re-created under a name that previously
     // had widths must not inherit them.
-    let mut puts = vec![
-        (catalog_key(&name), def.encode()?),
+    let (mut puts, _) = def.stored()?;
+    puts.extend([
         (
             catalog::colwidth_key(&name),
             bincode::serialize(&widths).map_err(|e| Error::Storage(e.to_string()))?,
         ),
-        (
-            catalog::coldecl_key(&name),
-            bincode::serialize(&declarations).map_err(|e| Error::Storage(e.to_string()))?,
-        ),
+        (catalog::coldecl_key(&name), declarations.encode()?),
         // Its declarations say `TIME(n)` as `time(n)` (see the key).
         (catalog::coldecl_time_key(&name), b"1".to_vec()),
-    ];
+    ]);
     // Kept for the columns added later (DROP removes it).
     if table_collation == elyra_core::Collation::Bin {
         puts.push((catalog::tblcollation_key(&name), b"bin".to_vec()));
@@ -1384,6 +2059,7 @@ pub async fn explain(db: &Session, stmt: &sqlparser::ast::Statement) -> Result<Q
 /// behave (character sets, timeouts, case sensitivity, packet size, ...).
 fn system_variables() -> Vec<(&'static str, String)> {
     vec![
+        ("activate_all_roles_on_login", "ON".into()),
         ("auto_increment_increment", "1".into()),
         ("autocommit", "ON".into()),
         ("character_set_client", "utf8mb4".into()),
@@ -1395,6 +2071,7 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("collation_connection", "utf8mb4_0900_ai_ci".into()),
         ("collation_database", "utf8mb4_0900_ai_ci".into()),
         ("collation_server", "utf8mb4_0900_ai_ci".into()),
+        ("cte_max_recursion_depth", "1000".into()),
         ("default_storage_engine", "InnoDB".into()),
         ("event_scheduler", "OFF".into()),
         ("foreign_key_checks", "ON".into()),
@@ -1409,15 +2086,16 @@ fn system_variables() -> Vec<(&'static str, String)> {
         ("lower_case_table_names", "0".into()),
         ("max_allowed_packet", "67108864".into()),
         ("max_connections", "151".into()),
+        ("max_error_count", diag::DEFAULT_MAX_ERROR_COUNT.to_string()),
+        ("max_sp_recursion_depth", "0".into()),
         ("net_buffer_length", "16384".into()),
         ("net_read_timeout", "30".into()),
         ("net_write_timeout", "60".into()),
         ("performance_schema", "OFF".into()),
         ("protocol_version", "10".into()),
-        (
-            "sql_mode",
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
-        ),
+        ("restrict_fk_on_non_standard_key", "ON".into()),
+        ("sql_mode", crate::session::DEFAULT_SQL_MODE.into()),
+        ("sql_notes", "ON".into()),
         ("system_time_zone", "UTC".into()),
         ("time_zone", "SYSTEM".into()),
         ("transaction_isolation", "REPEATABLE-READ".into()),
@@ -1515,20 +2193,26 @@ fn show_filter_pattern(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> 
 pub fn show_variables(
     db: &Session,
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
+    global: bool,
 ) -> Result<QueryResult> {
     let pat = show_filter_pattern(filter);
-    let rows: Vec<Vec<Value>> = system_variables()
+    let mut variables = system_variables();
+    let listed: std::collections::HashSet<&str> = variables.iter().map(|(name, _)| *name).collect();
+    variables.extend(
+        crate::setvar::names()
+            .filter(|name| !listed.contains(name))
+            .map(|name| (name, String::new())),
+    );
+    variables.sort_by_key(|(name, _)| *name);
+    let rows: Vec<Vec<Value>> = variables
         .into_iter()
         .filter(|(name, _)| pat.as_deref().is_none_or(|p| show_like(name, p)))
         .map(|(name, val)| {
-            let value = match name {
-                "autocommit" => if db.autocommit() { "ON" } else { "OFF" }.into(),
-                "foreign_key_checks" => if db.foreign_key_checks() { "ON" } else { "OFF" }.into(),
-                "group_concat_max_len" => db.group_concat_max_len().to_string(),
-                "sql_mode" => db.sql_mode(),
-                "transaction_isolation" | "tx_isolation" => db.transaction_isolation(),
-                _ => val,
+            let current = match global {
+                true => db.system_var(&format!("global.{name}")),
+                false => db.system_var(name),
             };
+            let value = crate::setvar::shown(name, &current).unwrap_or(val);
             vec![Value::Text(name.to_string()), Value::Text(value)]
         })
         .collect();
@@ -1558,9 +2242,9 @@ mod system_variable_tests {
     }
 }
 
-/// `SHOW [GLOBAL|SESSION] STATUS [LIKE ...]` — minimal counters.
+/// `SHOW [GLOBAL|SESSION] STATUS [LIKE ... | WHERE ...]` — minimal counters:
+/// the server, which has more, answers it itself.
 pub fn show_status(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> Result<QueryResult> {
-    let pat = show_filter_pattern(filter);
     let rows: Vec<Vec<Value>> = [
         ("Uptime", "0"),
         ("Threads_connected", "1"),
@@ -1568,13 +2252,35 @@ pub fn show_status(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> Resu
         ("Queries", "0"),
     ]
     .into_iter()
-    .filter(|(name, _)| pat.as_deref().is_none_or(|p| show_like(name, p)))
     .map(|(name, val)| vec![Value::Text(name.to_string()), Value::Text(val.to_string())])
     .collect();
-    Ok(QueryResult::Rows(RowStream::literal(
-        text_schema(&["Variable_name", "Value"]),
-        rows,
-    )))
+    let schema = text_schema(&["Variable_name", "Value"]);
+    let rows = filter_show_rows(&schema, rows, filter, 0, false)?;
+    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
+}
+
+/// The `(Variable_name, Value)` rows of a `SHOW STATUS` that `filter`, what is
+/// written after it, keeps; `None` when it is not one this reads.
+pub fn filter_status_rows(filter: &str, rows: Vec<(String, String)>) -> Option<Vec<Vec<String>>> {
+    let sql = format!("SHOW STATUS {filter}");
+    let sql = crate::sqllex::keep_like_escapes(&sql).unwrap_or(sql);
+    let parsed =
+        sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::MySqlDialect {}, &sql).ok()?;
+    let [sqlparser::ast::Statement::ShowStatus { filter, .. }] = parsed.as_slice() else {
+        return None;
+    };
+    let rows = rows
+        .into_iter()
+        .map(|(name, value)| vec![Value::Text(name), Value::Text(value)])
+        .collect();
+    let schema = text_schema(&["Variable_name", "Value"]);
+    let kept = filter_show_rows(&schema, rows, filter.as_ref(), 0, false).ok()?;
+    let text = |value: Value| value.to_wire_string().unwrap_or_default();
+    Some(
+        (kept.into_iter())
+            .map(|row| row.into_iter().map(text).collect())
+            .collect(),
+    )
 }
 
 /// `SHOW COLLATION [LIKE ...]` — the collations ElyraSQL supports.
@@ -1647,14 +2353,6 @@ pub fn show_processlist(db: &Session) -> Result<QueryResult> {
     )))
 }
 
-/// `SHOW WARNINGS` / `SHOW ERRORS` — always empty (errors surface inline).
-pub fn show_warnings() -> Result<QueryResult> {
-    Ok(QueryResult::Rows(RowStream::literal(
-        text_schema(&["Level", "Code", "Message"]),
-        Vec::new(),
-    )))
-}
-
 /// The rows of a SHOW result its filter keeps: `LIKE` matches the column at
 /// `like_column` (case-sensitively for a table name, as MySQL's does), and
 /// `WHERE` is evaluated over the result's own columns.
@@ -1700,11 +2398,6 @@ fn quoted_account(account: &str) -> String {
     }
 }
 
-/// The sql_mode a trigger or procedure reports. ElyraSQL does not record the
-/// mode one was created under -- its body runs under the caller's -- so it is
-/// the server's default, which is what `SET sql_mode` in a dump then restores.
-const ROUTINE_SQL_MODE: &str = crate::session::DEFAULT_SQL_MODE;
-
 /// The character set, connection collation and database collation every
 /// stored object reports: ElyraSQL speaks only utf8mb4.
 fn object_charset_columns() -> [Value; 3] {
@@ -1715,7 +2408,8 @@ fn object_charset_columns() -> [Value; 3] {
     ]
 }
 
-/// Every trigger, by table and then name: the order they fire in.
+/// Every trigger, by table, each table's in the order MySQL lists them in
+/// and they run in ([`catalog::in_order`]).
 pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef>> {
     let prefix = b"sys::trigger::".to_vec();
     let mut triggers = Vec::new();
@@ -1728,14 +2422,30 @@ pub(crate) async fn all_triggers(db: &Session) -> Result<Vec<catalog::TriggerDef
         triggers.extend(
             batch
                 .iter()
-                .filter_map(|(_, v)| bincode::deserialize::<catalog::TriggerDef>(v).ok()),
+                .filter_map(|(_, v)| catalog::TriggerDef::decode(v)),
         );
         after = batch.last().map(|(k, _)| k.clone());
         if batch.len() < 512 {
             break;
         }
     }
+    let mut triggers = catalog::in_order(triggers);
+    triggers.sort_by_key(|t| t.table.to_ascii_lowercase());
     Ok(triggers)
+}
+
+/// Whom a trigger runs as, `user@host`.
+fn trigger_definer(t: &catalog::TriggerDef) -> &str {
+    t.definer.as_deref().unwrap_or(crate::sessfn::DEFINER)
+}
+
+/// When a trigger was created; NULL, as MySQL has it for one from before it
+/// recorded that, for one from before ElyraSQL did.
+fn trigger_created(t: &catalog::TriggerDef) -> Value {
+    // A TIMESTAMP(2), as MySQL shows it.
+    t.created.map_or(Value::Null, |at| {
+        Value::Text(elyra_core::datetime::format_datetime_digits(at, 2))
+    })
 }
 
 fn trigger_event(t: &catalog::TriggerDef) -> &'static str {
@@ -1756,8 +2466,7 @@ fn trigger_timing(t: &catalog::TriggerDef) -> &'static str {
 
 /// `SHOW TRIGGERS [FROM db] [LIKE 'table' | WHERE ...]`. `LIKE` matches the
 /// table a trigger is on, not its name, as in MySQL: mysqldump asks it for
-/// each table's triggers. `Created` is NULL, as MySQL reports it for a
-/// trigger from before it recorded one; ElyraSQL does not record it.
+/// each table's triggers.
 pub async fn show_triggers(
     db: &Session,
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
@@ -1783,11 +2492,11 @@ pub async fn show_triggers(
                 Value::Text(t.name.clone()),
                 Value::Text(trigger_event(&t).into()),
                 Value::Text(t.table.clone()),
-                Value::Text(t.body.clone()),
+                Value::Text(crate::casttype::shown(t.body.clone())),
                 Value::Text(trigger_timing(&t).into()),
-                Value::Null,
-                Value::Text(ROUTINE_SQL_MODE.into()),
-                Value::Text(crate::sessfn::DEFINER.into()),
+                trigger_created(&t),
+                Value::Text(t.sql_mode().into()),
+                Value::Text(trigger_definer(&t).into()),
             ];
             row.extend(object_charset_columns());
             row
@@ -1804,12 +2513,12 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         .ok_or(Error::TriggerMissing)?;
     let statement = format!(
         "CREATE DEFINER={} TRIGGER {} {} {} ON {} FOR EACH ROW {}",
-        quoted_account(crate::sessfn::DEFINER),
+        quoted_account(trigger_definer(&t)),
         quoted_name(&t.name),
         trigger_timing(&t),
         trigger_event(&t),
         quoted_name(&t.table),
-        t.body
+        crate::casttype::shown(t.body.clone())
     );
     let schema = text_schema(&[
         "Trigger",
@@ -1820,13 +2529,15 @@ pub async fn show_create_trigger(db: &Session, name: &str) -> Result<QueryResult
         "Database Collation",
         "Created",
     ]);
+    let sql_mode = t.sql_mode().to_string();
+    let created = trigger_created(&t);
     let mut row = vec![
         Value::Text(t.name),
-        Value::Text(ROUTINE_SQL_MODE.into()),
+        Value::Text(sql_mode),
         Value::Text(statement),
     ];
     row.extend(object_charset_columns());
-    row.push(Value::Null);
+    row.push(created);
     Ok(QueryResult::Rows(RowStream::literal(schema, vec![row])))
 }
 
@@ -1838,6 +2549,219 @@ pub(crate) struct ProcedureListing {
     /// Microseconds since the epoch; `None` for a procedure created before
     /// ElyraSQL recorded it.
     pub created: Option<i64>,
+    /// When it was last altered, or created.
+    pub modified: Option<i64>,
+    /// The sql_mode its body runs under.
+    pub sql_mode: String,
+    /// The account it is of; `None` for one from before ElyraSQL recorded
+    /// it, which is shown as `root@%`'s and runs with its caller's rights.
+    pub definer: Option<String>,
+    altered: catalog::Altered,
+}
+
+impl ProcedureListing {
+    /// The routine `source`: a function's definition has what it returns
+    /// between its parameters and its characteristics.
+    fn of(source: &catalog::ProcSource) -> ProcedureListing {
+        ProcedureListing {
+            name: source.name.clone(),
+            definition: source.definition.clone(),
+            created: Some(source.created),
+            modified: Some(source.modified.unwrap_or(source.created)),
+            sql_mode: source.sql_mode().to_string(),
+            definer: source.definer.clone(),
+            altered: source.altered.clone(),
+        }
+    }
+
+    fn definer(&self) -> &str {
+        self.definer.as_deref().unwrap_or(crate::sessfn::DEFINER)
+    }
+}
+
+/// What an account may see of the catalog. Of routines, as in MySQL: of one it has no
+/// privilege on, nothing; of one it holds a privilege on, all but its body;
+/// the body too of its own, and with SELECT on everything. One from before
+/// definers were recorded, which anyone may call, everyone sees as before.
+enum CatalogViewer {
+    All,
+    Account { id: String, name: String },
+}
+
+impl CatalogViewer {
+    /// The account that runs `db`'s statements now. An account configured at
+    /// startup sees everything, as it reads everything.
+    async fn of(db: &Session) -> Result<CatalogViewer> {
+        // A program that runs as the server's administrator has no account.
+        let Some(id) = db.acting_account() else {
+            return Ok(CatalogViewer::All);
+        };
+        let stored = crate::users::is_stored_account(db, &id).await? || db.account_gone(&id);
+        let bits = elyra_core::users::priv_bits::SELECT;
+        if !stored
+            || crate::users::effective_global_privset(db, &id).await? & bits != 0
+            || crate::users::effective_global(db, &id).await? >= elyra_core::Privilege::Admin
+        {
+            return Ok(CatalogViewer::All);
+        }
+        let host = crate::users::stored_host(db, &id).await?;
+        let name = format!("{}@{host}", elyra_core::users::id_name(&id));
+        Ok(CatalogViewer::Account { id, name })
+    }
+
+    /// The columns of `table` it may SELECT.
+    async fn reads(&self, db: &Session, table: &str) -> Result<Readable> {
+        let CatalogViewer::Account { id, .. } = self else {
+            return Ok(Readable::All);
+        };
+        let held = crate::users::effective_table_privset(db, id, table).await?;
+        if held & elyra_core::users::priv_bits::SELECT != 0 {
+            return Ok(Readable::All);
+        }
+        let columns = crate::users::column_grants(db, id, table).await?;
+        Ok(Readable::Columns(columns.unwrap_or_default()))
+    }
+
+    /// Whether it sees `routine`, and its body too.
+    async fn sees(
+        &self,
+        db: &Session,
+        kind: elyra_core::users::RoutineKind,
+        routine: &ProcedureListing,
+    ) -> Result<Option<bool>> {
+        let CatalogViewer::Account { id, name } = self else {
+            return Ok(Some(true));
+        };
+        match &routine.definer {
+            None => Ok(Some(true)),
+            Some(definer) if definer == name => Ok(Some(true)),
+            Some(_) => {
+                let held = crate::routinegrant::held(db, id, kind, &routine.name).await?;
+                let some = held & elyra_core::users::priv_bits::ROUTINE != 0;
+                Ok(some.then_some(false))
+            }
+        }
+    }
+}
+
+/// The columns of a table an account may read.
+enum Readable {
+    All,
+    Columns(Vec<String>),
+}
+
+impl Readable {
+    fn allows(&self, column: &str) -> bool {
+        match self {
+            Readable::All => true,
+            Readable::Columns(columns) => columns.iter().any(|c| c.eq_ignore_ascii_case(column)),
+        }
+    }
+}
+
+/// `DATA_TYPE` to `DTD_IDENTIFIER` of `information_schema.routines` and
+/// `parameters`; of a procedure, which returns nothing, `''` and NULLs.
+fn type_columns(declared: Option<&Declared>) -> Vec<Value> {
+    let Some(declared) = declared else {
+        let mut row = vec![Value::Text(String::new())];
+        row.resize(9, Value::Null);
+        return row;
+    };
+    let column = declared.column();
+    let about = &declared.declaration;
+    let number = |n: Option<u64>| n.map_or(Value::Null, |n| Value::Text(n.to_string()));
+    let text = column.ty == ColumnType::Text;
+    let characters = about.character_maximum_length;
+    let bytes = if text && !about.data_type.ends_with("text") {
+        characters.map(|n| n * 4)
+    } else {
+        characters
+    };
+    let temporal = matches!(column.ty, ColumnType::DateTime | ColumnType::Time);
+    let digits = column.result_metadata.fractional_digits;
+    let named = |name: &str| match text {
+        true => Value::Text(name.into()),
+        false => Value::Null,
+    };
+    vec![
+        Value::Text(about.data_type.clone()),
+        number(characters),
+        number(bytes),
+        number(about.numeric_precision),
+        number(about.numeric_scale),
+        number(temporal.then(|| u64::from(digits.unwrap_or(0)))),
+        named("utf8mb4"),
+        named(match column.collation {
+            elyra_core::Collation::Bin => "utf8mb4_bin",
+            _ => "utf8mb4_0900_ai_ci",
+        }),
+        Value::Text(about.column_type.clone()),
+    ]
+}
+
+/// What `information_schema.routines` and `SHOW PROCEDURE STATUS` say of a
+/// procedure, read from its definition.
+struct RoutineAttributes {
+    /// The body as written: `BEGIN ... END`, or its one statement.
+    body: Option<String>,
+    data_access: &'static str,
+    security: &'static str,
+    deterministic: bool,
+    comment: String,
+}
+
+impl RoutineAttributes {
+    fn of(procedure: &ProcedureListing) -> RoutineAttributes {
+        let sql = &procedure.definition;
+        let function = crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql));
+        let (mut about, body) = match (function, crate::proc::definition_parts(sql)) {
+            (Ok(f), _) => (f.about, Some(sql[f.body_start..f.body.end].to_string())),
+            (_, Some((_, about, body))) => (about, Some(body.to_string())),
+            _ => (crate::proc::Characteristics::default(), None),
+        };
+        procedure.alter(&mut about);
+        RoutineAttributes {
+            body,
+            data_access: about.data_access.unwrap_or("CONTAINS SQL"),
+            security: match about.invoker {
+                Some(true) => "INVOKER",
+                _ => "DEFINER",
+            },
+            deterministic: about.deterministic,
+            comment: about
+                .comment
+                .as_deref()
+                .map_or_else(String::new, literal_text),
+        }
+    }
+}
+
+/// The text of a characteristic's string literal, read as any other.
+pub(crate) fn literal_text(literal: &str) -> String {
+    parse_scalar_expr(literal)
+        .ok()
+        .and_then(|expr| predicate::eval_row(&expr, &Schema::new(vec![]), &[]).ok())
+        .and_then(|value| value.to_wire_string())
+        .unwrap_or_default()
+}
+
+impl ProcedureListing {
+    /// Make of `about`, what its `CREATE` said, what holds now.
+    fn alter(&self, about: &mut crate::proc::Characteristics) {
+        if let Some(comment) = &self.altered.comment {
+            about.comment = Some(comment.clone());
+        }
+        if let Some(access) = &self.altered.data_access {
+            about.data_access = ["NO SQL", "READS SQL DATA", "MODIFIES SQL DATA"]
+                .into_iter()
+                .find(|known| known == access);
+        }
+        about.invoker = match (&self.definer, self.altered.invoker) {
+            (None, _) => Some(true),
+            (Some(_), Some(invoker)) => Some(invoker),
+            (Some(_), None) => about.invoker,
+        };
+    }
 }
 
 /// Every stored procedure, by name.
@@ -1858,31 +2782,14 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
         for (k, v) in &batch {
             let key = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
             if let Some(source) = catalog::load_proc_source(db, &key).await? {
+                procedures.push(ProcedureListing::of(&source));
+            } else if let Some(source) = rebuilt_source(key, v) {
                 procedures.push(ProcedureListing {
-                    name: source.name,
-                    definition: source.definition,
-                    created: Some(source.created),
+                    created: None,
+                    modified: None,
+                    ..ProcedureListing::of(&source)
                 });
-                continue;
             }
-            let Ok(def) = bincode::deserialize::<crate::proc::ProcDef>(v) else {
-                continue;
-            };
-            let params = def
-                .params
-                .iter()
-                .map(|(name, mode)| match mode {
-                    crate::proc::ParamMode::In => name.clone(),
-                    crate::proc::ParamMode::Out => format!("OUT {name}"),
-                    crate::proc::ParamMode::Inout => format!("INOUT {name}"),
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            procedures.push(ProcedureListing {
-                name: key,
-                definition: format!("({params})\nBEGIN\n{}\nEND", def.body),
-                created: None,
-            });
         }
         after = batch.last().map(|(k, _)| k.clone());
         if batch.len() < 512 {
@@ -1892,10 +2799,58 @@ pub(crate) async fn all_procedures(db: &Session) -> Result<Vec<ProcedureListing>
     Ok(procedures)
 }
 
+/// The source of the procedure `name` from its stored [`crate::proc::ProcDef`]
+/// `def` (see [`all_procedures`]).
+fn rebuilt_source(name: String, def: &[u8]) -> Option<catalog::ProcSource> {
+    let def: crate::proc::ProcDef = bincode::deserialize(def).ok()?;
+    let params = def
+        .params
+        .iter()
+        .map(|(name, mode)| match mode {
+            crate::proc::ParamMode::In => name.clone(),
+            crate::proc::ParamMode::Out => format!("OUT {name}"),
+            crate::proc::ParamMode::Inout => format!("INOUT {name}"),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let definition = format!("({params})\nBEGIN\n{}\nEND", def.body);
+    Some(catalog::ProcSource::unrecorded(name, definition, 0))
+}
+
+/// The source to record of the procedure `name`, which has none.
+pub(crate) async fn procedure_source(
+    db: &Session,
+    name: &str,
+) -> Result<Option<catalog::ProcSource>> {
+    let def = db.get(catalog::proc_key(name)).await?;
+    Ok(def.and_then(|def| rebuilt_source(name.to_string(), &def)))
+}
+
+/// Every stored procedure, or every function, by name, that whoever asks may
+/// see, and whether its body too.
+async fn visible_routines(
+    db: &Session,
+    kind: elyra_core::users::RoutineKind,
+) -> Result<Vec<(ProcedureListing, bool)>> {
+    let viewer = CatalogViewer::of(db).await?;
+    let listed = match kind {
+        elyra_core::users::RoutineKind::Procedure => all_procedures(db).await?,
+        elyra_core::users::RoutineKind::Function => crate::storedfn::all()
+            .iter()
+            .map(|function| ProcedureListing::of(&function.source))
+            .collect(),
+    };
+    let mut visible = Vec::with_capacity(listed.len());
+    for routine in listed {
+        if let Some(body) = viewer.sees(db, kind, &routine).await? {
+            visible.push((routine, body));
+        }
+    }
+    Ok(visible)
+}
+
 /// `SHOW {FUNCTION|PROCEDURE} STATUS [LIKE ... | WHERE ...]`: one row per
-/// routine of that kind. There are no stored functions, so that listing is
-/// empty. mysqldump finds the procedures it dumps here; this used to be empty
-/// for both, and a dump left every procedure out.
+/// routine of that kind. mysqldump finds the routines it dumps here.
 pub async fn show_routine_status(
     db: &Session,
     procedures: bool,
@@ -1916,19 +2871,27 @@ pub async fn show_routine_status(
         "Database Collation",
     ]);
     let mut rows = Vec::new();
-    if procedures {
-        for p in all_procedures(db).await? {
+    let kind = if procedures {
+        elyra_core::users::RoutineKind::Procedure
+    } else {
+        elyra_core::users::RoutineKind::Function
+    };
+    {
+        for (p, _) in visible_routines(db, kind).await? {
             let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
+            let modified = p.modified.map(Value::DateTime).unwrap_or(Value::Null);
+            let about = RoutineAttributes::of(&p);
+            let definer = p.definer().to_string();
             let mut row = vec![
                 Value::Text(db.database()),
                 Value::Text(p.name),
-                Value::Text("PROCEDURE".into()),
+                Value::Text(kind.name().into()),
                 Value::Text("SQL".into()),
-                Value::Text(crate::sessfn::DEFINER.into()),
-                created.clone(),
+                Value::Text(definer),
+                modified,
                 created,
-                Value::Text("DEFINER".into()),
-                Value::Text(String::new()),
+                Value::Text(about.security.into()),
+                Value::Text(about.comment),
             ];
             row.extend(object_charset_columns());
             rows.push(row);
@@ -1938,34 +2901,118 @@ pub async fn show_routine_status(
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
-/// `SHOW CREATE PROCEDURE name`.
-pub async fn show_create_procedure(db: &Session, name: &str) -> Result<QueryResult> {
-    let procedure = all_procedures(db)
+/// `SHOW CREATE PROCEDURE name` and `SHOW CREATE FUNCTION name`: NULL for the
+/// statement to one who may only execute it, as in MySQL.
+pub(crate) async fn show_create_routine(
+    db: &Session,
+    kind: elyra_core::users::RoutineKind,
+    name: &str,
+) -> Result<QueryResult> {
+    let (routine, body_too) = visible_routines(db, kind)
         .await?
         .into_iter()
-        .find(|p| p.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| Error::RoutineMissing("PROCEDURE", name.to_string()))?;
-    let statement = format!(
-        "CREATE DEFINER={} PROCEDURE {}{}",
-        quoted_account(crate::sessfn::DEFINER),
-        quoted_name(&procedure.name),
-        procedure.definition
-    );
+        .find(|(routine, _)| routine.name.eq_ignore_ascii_case(name))
+        .ok_or_else(|| Error::RoutineMissing(kind.name(), name.to_string()))?;
+    if !body_too {
+        return Ok(shown_routine(kind, routine, None));
+    }
+    let comment = RoutineAttributes::of(&routine).comment;
+    let sql = &routine.definition;
+    let definition = match kind {
+        elyra_core::users::RoutineKind::Procedure => {
+            crate::proc::definition_parts(sql).map(|(params, mut about, body)| {
+                routine.alter(&mut about);
+                shown_definition(params, &about, &comment, body)
+            })
+        }
+        elyra_core::users::RoutineKind::Function => {
+            let function = crate::storedfn::named(name);
+            match (
+                crate::proc::Function::parse(&mut crate::proc::Tokens::new(sql)),
+                function.as_ref().and_then(|function| function.types()),
+            ) {
+                (Ok(mut parsed), Some((returns, _))) => {
+                    routine.alter(&mut parsed.about);
+                    Some(shown_definition(
+                        &format!("{} RETURNS {}", &sql[parsed.list], returns.text()),
+                        &parsed.about,
+                        &comment,
+                        &sql[parsed.body_start..parsed.body.end],
+                    ))
+                }
+                _ => None,
+            }
+        }
+    };
+    let definition = definition.unwrap_or_else(|| sql.clone());
+    Ok(shown_routine(kind, routine, Some(&definition)))
+}
+
+/// A routine's definition as MySQL writes it: `declared`, its parameters as
+/// they were given and what it returns, then what differs from the defaults,
+/// each on a line, and the body.
+fn shown_definition(
+    declared: &str,
+    about: &crate::proc::Characteristics,
+    comment: &str,
+    body: &str,
+) -> String {
+    let mut text = declared.to_string();
+    if let Some(access) = about.data_access.filter(|a| *a != "CONTAINS SQL") {
+        text.push_str(&format!("\n    {access}"));
+    }
+    if about.deterministic {
+        text.push_str("\n    DETERMINISTIC");
+    }
+    if about.invoker == Some(true) {
+        text.push_str("\n    SQL SECURITY INVOKER");
+    }
+    if !comment.is_empty() {
+        let comment = comment
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('\'', "''");
+        text.push_str(&format!("\n    COMMENT '{comment}'"));
+    }
+    text.push('\n');
+    text.push_str(body);
+    text
+}
+
+/// What `SHOW CREATE PROCEDURE` or `FUNCTION`, as `kind` says, answers.
+fn shown_routine(
+    kind: elyra_core::users::RoutineKind,
+    procedure: ProcedureListing,
+    definition: Option<&str>,
+) -> QueryResult {
+    let statement = definition.map(|definition| {
+        let definition = crate::casttype::shown(definition.to_string());
+        format!(
+            "CREATE DEFINER={} {} {}{definition}",
+            quoted_account(procedure.definer()),
+            kind.name(),
+            quoted_name(&procedure.name),
+        )
+    });
+    let kind = match kind {
+        elyra_core::users::RoutineKind::Procedure => "Procedure",
+        elyra_core::users::RoutineKind::Function => "Function",
+    };
     let schema = text_schema(&[
-        "Procedure",
+        kind,
         "sql_mode",
-        "Create Procedure",
+        &format!("Create {kind}"),
         "character_set_client",
         "collation_connection",
         "Database Collation",
     ]);
     let mut row = vec![
         Value::Text(procedure.name),
-        Value::Text(ROUTINE_SQL_MODE.into()),
-        Value::Text(statement),
+        Value::Text(procedure.sql_mode),
+        statement.map_or(Value::Null, Value::Text),
     ];
     row.extend(object_charset_columns());
-    Ok(QueryResult::Rows(RowStream::literal(schema, vec![row])))
+    QueryResult::Rows(RowStream::literal(schema, vec![row]))
 }
 
 /// `SHOW CREATE VIEW name`, and `SHOW CREATE TABLE` of a view, which answers
@@ -1985,7 +3032,7 @@ pub async fn show_create_view(db: &Session, name: &str) -> Result<Option<QueryRe
             "DEFINER"
         },
         quoted_name(name),
-        definition
+        crate::casttype::shown(definition)
     );
     let schema = text_schema(&[
         "View",
@@ -2205,6 +3252,7 @@ async fn query_columns(
                         nullable: column.nullable,
                         collation: column.collation,
                         default: None,
+                        extra: String::new(),
                         literal_digits: None,
                     }
                 }
@@ -2399,6 +3447,22 @@ async fn view_column_sources(
     };
     let ungrouped_aggregate = aggregate::projection_has_aggregate(&select.projection)
         && matches!(&select.group_by, sqlparser::ast::GroupByExpr::Expressions(e, _) if e.is_empty());
+    // The relations' columns as an expression over them compares them.
+    let schema = Schema::new(
+        relations
+            .iter()
+            .flat_map(|(known_as, columns)| {
+                columns.iter().flatten().map(move |c| ColumnDef {
+                    name: format!("{known_as}.{}", c.name),
+                    ty: crate::viewtype::storage_kind(c),
+                    nullable: c.nullable,
+                    collation: c.collation,
+                    qualifier: vec![known_as.clone()],
+                    result_metadata: Default::default(),
+                })
+            })
+            .collect(),
+    );
     let mut sources = Vec::new();
     for item in &select.projection {
         match item {
@@ -2422,6 +3486,9 @@ async fn view_column_sources(
             }
             SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
                 let mut source = crate::viewtype::expr_column(expr, &column_of);
+                if let Some(source) = source.as_mut() {
+                    source.collation = collationfn::of(expr, &schema);
+                }
                 // Without GROUP BY, an aggregating view returns its one row over
                 // no rows too, with NULL in every column but a count.
                 if ungrouped_aggregate {
@@ -2458,371 +3525,74 @@ async fn table_view_columns(db: &Session, table: &str) -> Result<Vec<ViewColumn>
         .columns
         .iter()
         .enumerate()
-        .map(|(i, c)| ViewColumn {
-            name: c.name.clone(),
-            declaration: column_declaration(declarations.as_ref(), c, i).into_owned(),
-            nullable: c.nullable,
-            collation: c.collation,
-            // MySQL shows an auto-increment column's default as `0` in a view.
-            default: {
-                let meta = def.meta(i);
-                meta.default
-                    .or_else(|| meta.auto_increment.then(|| "0".to_string()))
-            },
-            literal_digits: None,
+        .map(|(i, c)| {
+            let declaration = column_declaration(declarations.as_ref(), c, i).into_owned();
+            let described = showtable::describe(&def, i, &declaration);
+            let meta = def.meta(i);
+            // A view's column is neither AUTO_INCREMENT, whose default MySQL
+            // shows as `0`, nor generated.
+            let plain = !meta.auto_increment && meta.generated.is_none();
+            ViewColumn {
+                name: c.name.clone(),
+                declaration,
+                nullable: c.nullable,
+                collation: c.collation,
+                default: described
+                    .default
+                    .or_else(|| meta.auto_increment.then(|| "0".to_string())),
+                extra: if plain {
+                    described.extra
+                } else {
+                    String::new()
+                },
+                literal_digits: None,
+            }
         })
         .collect())
 }
 
-/// SHOW COLUMNS / DESCRIBE: column metadata (Field/Type/Null/Key/Default/Extra).
-pub async fn show_columns(
+/// 1176 for an index hint that names an index its table does not have. What is
+/// not a stored table -- a CTE, or a table that is not there, which the
+/// statement itself reports -- has nothing to look in.
+pub(crate) async fn check_index_hints(
     db: &Session,
-    vindex: &VectorRegistry,
-    table: &str,
-) -> Result<QueryResult> {
-    if catalog::load_view(db, table).await?.is_some() {
-        return Box::pin(show_view_columns(db, vindex, table)).await;
-    }
-    let def = catalog::load(db, table).await?;
-    let declarations = catalog::load_declarations(db, table).await?;
-    let head = ["Field", "Type", "Null", "Key", "Default", "Extra"];
-    let schema = Schema::new(
-        head.iter()
-            .map(|n| ColumnDef {
-                name: (*n).to_string(),
-                ty: ColumnType::Text,
-                nullable: *n == "Default",
-                collation: elyra_core::Collation::Ci,
-                qualifier: Vec::new(),
-                result_metadata: Default::default(),
-            })
-            .collect(),
-    );
-    let mut rows = Vec::with_capacity(def.schema.columns.len());
-    for (i, c) in def.schema.columns.iter().enumerate() {
-        let declaration = column_declaration(declarations.as_ref(), c, i);
-        let meta = def.meta(i);
-        let key = if def.pk_cols.contains(&i) {
-            "PRI"
-        } else if def.indexes.iter().any(|idx| idx.unique && idx.cols == [i]) {
-            "UNI"
-        } else if def.indexes.iter().any(|idx| idx.cols.first() == Some(&i)) {
-            "MUL"
-        } else {
-            ""
+    hints: &[crate::stmtform::IndexHint],
+) -> Result<()> {
+    for hint in hints {
+        let Ok(table) = stored_table_ident(db, &hint.relation) else {
+            continue;
         };
-        let default = match &meta.default {
-            Some(d) => Value::Text(d.clone()),
-            None => Value::Null,
+        // A view has no index to name.
+        let indexes = match catalog::load(db, &table).await {
+            Ok(def) => {
+                let primary = (!def.pk_cols.is_empty()).then(|| "PRIMARY".to_string());
+                let names = def.indexes.iter().map(|index| index.name.clone());
+                primary.into_iter().chain(names).collect()
+            }
+            Err(_) if catalog::load_view(db, &table).await?.is_some() => Vec::new(),
+            Err(_) => continue,
         };
-        let extra = if meta.auto_increment {
-            "auto_increment"
-        } else if meta.generated.is_some() {
-            "STORED GENERATED"
-        } else {
-            ""
-        };
-        rows.push(vec![
-            Value::Text(c.name.clone()),
-            Value::Text(declaration.column_type.clone()),
-            Value::Text(if c.nullable { "YES" } else { "NO" }.to_string()),
-            Value::Text(key.to_string()),
-            default,
-            Value::Text(extra.to_string()),
-        ]);
-    }
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
-}
-
-/// SHOW COLUMNS of a view: a view has no keys and no `Extra`.
-async fn show_view_columns(
-    db: &Session,
-    vindex: &VectorRegistry,
-    view: &str,
-) -> Result<QueryResult> {
-    let schema = Schema::new(
-        ["Field", "Type", "Null", "Key", "Default", "Extra"]
+        let missing = hint
+            .indexes
             .iter()
-            .map(|n| ColumnDef {
-                name: (*n).to_string(),
-                ty: ColumnType::Text,
-                nullable: *n == "Default",
-                collation: elyra_core::Collation::Ci,
-                qualifier: Vec::new(),
-                result_metadata: Default::default(),
-            })
-            .collect(),
-    );
-    // A view that no longer resolves -- a table it reads was dropped -- is
-    // MySQL's 1356, naming the view.
-    let columns = match Box::pin(view_columns(db, vindex, view, 0)).await {
-        Ok(columns) => columns,
-        Err(e @ Error::ViewRights(_)) => return Err(e),
-        Err(_) => return Err(Error::ViewRights(format!("{}.{view}", db.database()))),
-    };
-    let rows = columns
-        .into_iter()
-        .map(|c| {
-            vec![
-                Value::Text(c.name),
-                Value::Text(c.declaration.column_type),
-                Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                Value::Text(String::new()),
-                c.default.map(Value::Text).unwrap_or(Value::Null),
-                Value::Text(String::new()),
-            ]
-        })
-        .collect();
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
-}
-
-/// The `ON DELETE`/`ON UPDATE` clause to echo for a referential action, or
-/// `None` for the default that MySQL leaves implicit.
-fn ref_action_sql(action: catalog::RefAction) -> Option<&'static str> {
-    match action {
-        catalog::RefAction::NoAction => None,
-        catalog::RefAction::Restrict => Some("RESTRICT"),
-        catalog::RefAction::Cascade => Some("CASCADE"),
-        catalog::RefAction::SetNull => Some("SET NULL"),
-    }
-}
-
-/// SHOW CREATE TABLE: reconstruct the DDL from the catalog definition.
-pub async fn show_create_table(db: &Session, name: &str) -> Result<QueryResult> {
-    let def = catalog::load(db, name).await?;
-    let declarations = catalog::load_declarations(db, name).await?;
-    let mut lines: Vec<String> = Vec::new();
-    for (i, c) in def.schema.columns.iter().enumerate() {
-        let declaration = column_declaration(declarations.as_ref(), c, i);
-        let meta = def.meta(i);
-        let mut s = format!(
-            "  {} {}",
-            quoted_name(&c.name),
-            declaration.column_type.to_ascii_uppercase()
-        );
-        // A text column's collation when it is not the default, as MySQL
-        // writes it; a dump left it out, and the column came back
-        // case-insensitive.
-        if c.ty == ColumnType::Text && c.collation == elyra_core::Collation::Bin {
-            s.push_str(" COLLATE utf8mb4_bin");
-        }
-        if !c.nullable {
-            s.push_str(" NOT NULL");
-        }
-        if let Some(d) = &meta.default {
-            s.push_str(&format!(" DEFAULT {d}"));
-        }
-        if meta.auto_increment {
-            s.push_str(" AUTO_INCREMENT");
-        }
-        if let Some(g) = &meta.generated {
-            s.push_str(&format!(" GENERATED ALWAYS AS ({g}) STORED"));
-        }
-        lines.push(s);
-    }
-    if !def.pk_cols.is_empty() {
-        let cols = def
-            .pk_cols
-            .iter()
-            .map(|&i| quoted_name(&def.schema.columns[i].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("  PRIMARY KEY ({cols})"));
-    }
-    for idx in &def.indexes {
-        let kind = if idx.vector {
-            "VECTOR KEY"
-        } else if idx.unique {
-            "UNIQUE KEY"
-        } else {
-            "KEY"
-        };
-        let cols = idx
-            .cols
-            .iter()
-            .map(|&i| quoted_name(&def.schema.columns[i].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        lines.push(format!("  {kind} {} ({cols})", quoted_name(&idx.name)));
-    }
-    // CHECK and FOREIGN KEY constraints are enforced but used to be invisible
-    // here, so a dump taken through SHOW CREATE TABLE silently dropped them and
-    // schema-diff tools saw a table that did not match the one they had.
-    for chk in &def.checks {
-        lines.push(format!("  CHECK ({chk})"));
-    }
-    for fk in &def.foreign_keys {
-        let cols = fk
-            .columns
-            .iter()
-            .map(|&i| quoted_name(&def.schema.columns[i].name))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let ref_cols = fk
-            .ref_columns
-            .iter()
-            .map(|c| quoted_name(c))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut line = format!(
-            "  CONSTRAINT {} FOREIGN KEY ({cols}) REFERENCES {} ({ref_cols})",
-            quoted_name(&fk.name),
-            quoted_name(&fk.ref_table)
-        );
-        // MySQL omits the default NO ACTION, so only referential actions that
-        // were actually asked for are echoed back.
-        if let Some(action) = ref_action_sql(fk.on_delete) {
-            line.push_str(&format!(" ON DELETE {action}"));
-        }
-        if let Some(action) = ref_action_sql(fk.on_update) {
-            line.push_str(&format!(" ON UPDATE {action}"));
-        }
-        lines.push(line);
-    }
-    let mut ddl = format!(
-        "CREATE TABLE {} (\n{}\n)",
-        quoted_name(name),
-        lines.join(",\n")
-    );
-    // The counter and the comment, as MySQL writes them: a dump that
-    // recreates the table goes on from the same AUTO_INCREMENT, rather than
-    // reusing the ids of rows deleted from its end.
-    if (0..def.schema.columns.len()).any(|i| def.meta(i).auto_increment) {
-        let next = read_autoinc(db, name).await?.saturating_add(1);
-        if next > 1 {
-            ddl.push_str(&format!(" AUTO_INCREMENT={next}"));
-        }
-    }
-    if catalog::load_table_collation(db, name).await? == elyra_core::Collation::Bin {
-        ddl.push_str(" DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin");
-    }
-    let comment = catalog::load_table_comment(db, name).await?;
-    if !comment.is_empty() {
-        ddl.push_str(&format!(
-            " COMMENT='{}'",
-            comment.replace('\\', "\\\\").replace('\'', "''")
-        ));
-    }
-    // Partitioning, as MySQL writes it, so a dump recreates it.
-    if let Some(spec) = catalog::load_partspec(db, name).await? {
-        ddl.push_str(&partition_clause_sql(&spec));
-    }
-    let schema = Schema::new(vec![
-        ColumnDef {
-            name: "Table".into(),
-            ty: ColumnType::Text,
-            nullable: false,
-            collation: elyra_core::Collation::Ci,
-            qualifier: Vec::new(),
-            result_metadata: Default::default(),
-        },
-        ColumnDef {
-            name: "Create Table".into(),
-            ty: ColumnType::Text,
-            nullable: false,
-            collation: elyra_core::Collation::Ci,
-            qualifier: Vec::new(),
-            result_metadata: Default::default(),
-        },
-    ]);
-    let rows = vec![vec![Value::Text(name.to_string()), Value::Text(ddl)]];
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
-}
-
-/// A table's `PARTITION BY` clause in MySQL's `SHOW CREATE TABLE` form.
-fn partition_clause_sql(spec: &catalog::PartitionSpec) -> String {
-    let head = format!(
-        "\n/*!50100 PARTITION BY {} ({})",
-        spec.method,
-        quoted_name(&spec.column)
-    );
-    if spec.method == "HASH" && spec.parts.is_empty() {
-        return format!("{head}\nPARTITIONS {} */", spec.hash_count);
-    }
-    let parts = spec
-        .parts
-        .iter()
-        .map(|p| {
-            let values = if spec.method == "LIST" {
-                let list = p
-                    .list_values
-                    .iter()
-                    .map(|v| v.to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                format!("VALUES IN ({list})")
-            } else {
-                match p.less_than {
-                    Some(bound) => format!("VALUES LESS THAN ({bound})"),
-                    None => "VALUES LESS THAN MAXVALUE".to_string(),
-                }
+            .find(|index| !indexes.iter().any(|have| have.eq_ignore_ascii_case(index)));
+        if let Some(index) = missing {
+            let shown = match (&hint.alias, hint.relation.0.last()) {
+                (Some(alias), _) => alias.value.as_str(),
+                (None, Some(name)) => name.value.as_str(),
+                (None, None) => table.as_str(),
             };
-            format!(
-                "PARTITION {} {values} ENGINE = InnoDB",
-                quoted_name(&p.name)
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(",\n ");
-    format!("{head}\n({parts}) */")
-}
-
-/// SHOW INDEX FROM table: one row per index column.
-pub async fn show_index(db: &Session, name: &str) -> Result<QueryResult> {
-    let def = catalog::load(db, name).await?;
-    let head = [
-        "Table",
-        "Non_unique",
-        "Key_name",
-        "Seq_in_index",
-        "Column_name",
-        "Collation",
-        "Cardinality",
-        "Null",
-        "Index_type",
-    ];
-    let schema = Schema::new(
-        head.iter()
-            .map(|n| ColumnDef {
-                name: (*n).to_string(),
-                ty: if matches!(*n, "Non_unique" | "Seq_in_index" | "Cardinality") {
-                    ColumnType::Int
-                } else {
-                    ColumnType::Text
-                },
-                nullable: true,
-                collation: elyra_core::Collation::Ci,
-                qualifier: Vec::new(),
-                result_metadata: Default::default(),
-            })
-            .collect(),
-    );
-    let mk = |non_unique: i64, key: &str, seq: usize, ci: usize, itype: &str| -> Vec<Value> {
-        let c = &def.schema.columns[ci];
-        vec![
-            Value::Text(name.to_string()),
-            Value::Int(non_unique),
-            Value::Text(key.to_string()),
-            Value::Int(seq as i64),
-            Value::Text(c.name.clone()),
-            Value::Text("A".into()),
-            Value::Null,
-            Value::Text(if c.nullable { "YES" } else { "" }.into()),
-            Value::Text(itype.to_string()),
-        ]
-    };
-    let mut rows = Vec::new();
-    for (seq, &ci) in def.pk_cols.iter().enumerate() {
-        rows.push(mk(0, "PRIMARY", seq + 1, ci, "BTREE"));
-    }
-    for idx in &def.indexes {
-        let non_unique = if idx.unique { 0 } else { 1 };
-        let itype = if idx.vector { "HNSW" } else { "BTREE" };
-        for (seq, &ci) in idx.cols.iter().enumerate() {
-            rows.push(mk(non_unique, &idx.name, seq + 1, ci, itype));
+            return Err(Error::Raised(
+                1176,
+                format!("Key '{index}' doesn't exist in table '{shown}'"),
+            ));
         }
     }
-    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
+    Ok(())
+}
+
+fn no_derived_alias() -> Error {
+    Error::Raised(1248, "Every derived table must have its own alias".into())
 }
 
 /// The working relation `tf` names, if it names one of this session's (a
@@ -2881,13 +3651,100 @@ const INFORMATION_SCHEMA_VIEWS: &[&str] = &[
     "engines",
     "triggers",
     "routines",
+    "parameters",
     "views",
     "events",
     "schemata",
     "collation_character_set_applicability",
+    "user_privileges",
+    "schema_privileges",
+    "table_privileges",
+    "column_privileges",
 ];
 
+/// The views of who holds what (`crate::grantees`). MySQL declares their
+/// columns `VARCHAR(n) NOT NULL DEFAULT ''`.
+fn privilege_view(view: &str) -> bool {
+    matches!(
+        view,
+        "user_privileges" | "schema_privileges" | "table_privileges" | "column_privileges"
+    )
+}
+
 const COLUMN_PRIVILEGES: &str = "select,insert,update,references";
+
+/// One row of `information_schema.COLUMNS`.
+struct InformationSchemaColumn<'a> {
+    schema: String,
+    table: String,
+    name: String,
+    ordinal: usize,
+    default: Option<String>,
+    nullable: bool,
+    declaration: &'a catalog::ColumnDeclaration,
+    /// The collation of a character column; `None` for any other, which
+    /// has neither collation nor character set.
+    character: Option<elyra_core::Collation>,
+    key: &'a str,
+    extra: String,
+    comment: String,
+    generation_expression: String,
+}
+
+impl InformationSchemaColumn<'_> {
+    /// The row, in the order of [`information_schema_schema`]'s `columns`.
+    fn into_row(self) -> Vec<Value> {
+        let (charset, collation) = match self.character {
+            None => (Value::Null, Value::Null),
+            Some(elyra_core::Collation::Bin) => (
+                Value::Text("utf8mb4".into()),
+                Value::Text("utf8mb4_bin".into()),
+            ),
+            Some(_) => (
+                Value::Text("utf8mb4".into()),
+                Value::Text("utf8mb4_0900_ai_ci".into()),
+            ),
+        };
+        vec![
+            Value::Text("def".into()),
+            Value::Text(self.schema),
+            Value::Text(self.table),
+            Value::Text(self.name),
+            Value::Int(i64::try_from(self.ordinal).unwrap_or(i64::MAX)),
+            self.default.map(Value::Text).unwrap_or(Value::Null),
+            Value::Text(if self.nullable { "YES" } else { "NO" }.into()),
+            Value::Text(self.declaration.data_type.clone()),
+            optional_u64_value(self.declaration.character_maximum_length),
+            optional_u64_value(character_octet_length(self.declaration)),
+            optional_u64_value(self.declaration.numeric_precision),
+            optional_u64_value(self.declaration.numeric_scale),
+            optional_u64_value(self.declaration.fractional_digits(true).map(u64::from)),
+            charset,
+            collation,
+            Value::Text(self.declaration.column_type.clone()),
+            Value::Text(self.key.into()),
+            Value::Text(self.extra),
+            Value::Text(COLUMN_PRIVILEGES.into()),
+            Value::Text(self.comment),
+            Value::Text(self.generation_expression),
+            Value::Null,
+        ]
+    }
+}
+
+/// `CHARACTER_OCTET_LENGTH`, as MySQL reports it: the most bytes a value
+/// takes. A character column's characters are utf8mb4, four bytes each at
+/// most (`VARCHAR(10)` is 40); a TEXT's and a binary string's limit is in
+/// bytes already. `NULL` for a column that is not a string.
+fn character_octet_length(declaration: &catalog::ColumnDeclaration) -> Option<u64> {
+    let maximum = declaration.character_maximum_length?;
+    match declaration.data_type.as_str() {
+        "char" | "varchar" | "enum" | "set" => Some(maximum.saturating_mul(4)),
+        "tinytext" | "text" | "mediumtext" | "longtext" | "binary" | "varbinary" | "tinyblob"
+        | "blob" | "mediumblob" | "longblob" => Some(maximum),
+        _ => None,
+    }
+}
 
 /// Whether a table factor names a persisted ElyraSQL table rather than one of
 /// the virtual information_schema/mysql relations. Streaming join plans need a
@@ -2895,31 +3752,23 @@ const COLUMN_PRIVILEGES: &str = "select,insert,update,references";
 /// obtains their schema and rows from [`information_schema`].
 fn stored_table_factor(tf: &TableFactor) -> bool {
     matches!(tf, TableFactor::Table { .. })
+        && !carries_row_key(tf)
         && information_schema_view(tf).is_none()
         && !names_local_relation(tf)
 }
 
-/// The `Key` letter (PRI/UNI/MUL/empty) for column `i` of a table.
-fn column_key(def: &TableDef, i: usize) -> &'static str {
-    if def.pk_cols.contains(&i) {
-        "PRI"
-    } else if def.indexes.iter().any(|idx| idx.unique && idx.cols == [i]) {
-        "UNI"
-    } else if def.indexes.iter().any(|idx| idx.cols.first() == Some(&i)) {
-        "MUL"
-    } else {
-        ""
-    }
-}
-
-fn column_extra(meta: &ColMeta) -> &'static str {
-    if meta.auto_increment {
-        "auto_increment"
-    } else if meta.generated.is_some() {
-        "STORED GENERATED"
-    } else {
-        ""
-    }
+/// Whether the rows of `tf` are to carry their storage keys: it is the target
+/// of a multi-table UPDATE or DELETE and has no primary key to find them by
+/// (see [`mark_keyless_targets`]). Only [`load_relation`] gives them. The mark
+/// is a flag of the parser's that MySQL has no syntax for.
+fn carries_row_key(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Table {
+            with_ordinality: true,
+            ..
+        }
+    )
 }
 
 fn ref_action_name(action: RefAction) -> &'static str {
@@ -2942,24 +3791,139 @@ fn check_constraint_name(table_name: &str, ordinal: usize) -> String {
 /// numbers them (`t_chk_1`, ...). The CHECKs ElyraSQL stores for `ENUM` /
 /// `SET` membership are not constraints in MySQL and are left out.
 fn declared_checks(def: &TableDef) -> Vec<(String, &str)> {
+    let mut named: Vec<Option<&(String, String)>> =
+        def.extras.check_names.iter().map(Some).collect();
     def.checks
         .iter()
         .filter(|text| member_check_column(def, text).is_none())
         .enumerate()
-        .map(|(ordinal, text)| (check_constraint_name(&def.name, ordinal), text.as_str()))
+        .map(|(ordinal, text)| {
+            let name = named
+                .iter_mut()
+                .find(|entry| entry.is_some_and(|(of, _)| of == text))
+                .and_then(Option::take)
+                .map_or_else(
+                    || check_constraint_name(client_table_name(def), ordinal),
+                    |(_, name)| name.clone(),
+                );
+            (name, text.as_str())
+        })
         .collect()
+}
+
+/// The name of `def`'s table as its session or the database knows it.
+fn client_table_name(def: &TableDef) -> &str {
+    client_table_name_of(&def.name)
+}
+
+fn client_table_name_of(stored: &str) -> &str {
+    crate::session::temp_table_client_name(stored)
+}
+
+/// Add the CHECK `expr` to `def` as `name`, or as MySQL names one without:
+/// `t_chk_1`, `t_chk_2`, ... past the highest number there is. A name in use
+/// is 3822.
+fn declare_check(def: &mut TableDef, name: Option<&str>, expr: String) -> Result<()> {
+    let taken: Vec<String> = declared_checks(def)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    let name = match name {
+        Some(name) if taken.iter().any(|t| t.eq_ignore_ascii_case(name)) => {
+            return Err(Error::Raised(
+                3822,
+                format!("Duplicate check constraint name '{name}'."),
+            ))
+        }
+        Some(name) => name.to_string(),
+        None => next_generated_name(client_table_name(def), "_chk_", taken.iter()),
+    };
+    // Every name is recorded: unrecorded ones follow the constraints' order.
+    let names = declared_checks(def)
+        .into_iter()
+        .map(|(name, text)| (text.to_string(), name))
+        .chain(std::iter::once((expr.clone(), name)))
+        .collect();
+    def.extras.check_names = names;
+    def.checks.push(expr);
+    Ok(())
+}
+
+/// MySQL's 1171 for a primary key's column declared `NULL` or `DEFAULT NULL`.
+fn refuse_nullable_key(options: &[ColumnOption]) -> Result<()> {
+    let null = options.iter().any(|option| match option {
+        ColumnOption::Null => true,
+        ColumnOption::Default(value) => {
+            matches!(value, Expr::Value(sqlparser::ast::Value::Null))
+        }
+        _ => false,
+    });
+    if null {
+        return Err(Error::Raised(
+            1171,
+            "All parts of a PRIMARY KEY must be NOT NULL; if you need NULL in a key, use \
+             UNIQUE instead"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+/// MySQL's 1826 when one of `keys` is called `name`.
+fn refuse_taken_key_name(keys: &[ForeignKey], name: &str) -> Result<()> {
+    if keys.iter().any(|key| key.name.eq_ignore_ascii_case(name)) {
+        return Err(Error::Raised(
+            1826,
+            format!("Duplicate foreign key constraint name '{name}'"),
+        ));
+    }
+    Ok(())
+}
+
+/// `{table}{infix}{n}` for the next `n` past those among `names`.
+fn next_generated_name<'a>(
+    table: &str,
+    infix: &str,
+    names: impl Iterator<Item = &'a String>,
+) -> String {
+    let highest = names
+        .filter_map(|name| generated_number(table, infix, name))
+        .max()
+        .unwrap_or(0);
+    format!("{table}{infix}{}", highest + 1)
+}
+
+/// The `n` of a constraint named `{table}{infix}{n}`.
+fn generated_number(table: &str, infix: &str, name: &str) -> Option<u32> {
+    name.strip_prefix(table)?.strip_prefix(infix)?.parse().ok()
 }
 
 /// The column whose `ENUM` / `SET` membership `check` is, if it is the CHECK
 /// `create_table` writes for one.
 fn member_check_column(def: &TableDef, check: &str) -> Option<usize> {
-    def.schema.columns.iter().position(|col| {
-        let quoted = format!("`{}`", col.name);
-        check.starts_with(&format!("{quoted} IN ("))
-            || check.starts_with(&format!(
-                "{quoted} IS NULL OR {quoted} = '' OR {quoted} REGEXP '"
-            ))
-    })
+    def.schema
+        .columns
+        .iter()
+        .position(|col| is_member_check_of(&col.name, check))
+}
+
+fn is_member_check_of(column: &str, check: &str) -> bool {
+    let quoted = format!("`{column}`");
+    check.starts_with(&format!("{quoted} IN ("))
+        || check.starts_with(&format!(
+            "{quoted} IS NULL OR {quoted} = '' OR {quoted} REGEXP '"
+        ))
+}
+
+/// The membership check of column `old`, for the column renamed `new`.
+fn renamed_member_check(check: &str, old: &str, new: &str) -> String {
+    let (old, new) = (format!("`{old}`"), format!("`{new}`"));
+    let columns = if check.starts_with(&format!("{old} IN (")) {
+        1
+    } else {
+        3
+    };
+    check.replacen(&old, &new, columns)
 }
 
 /// The unique key targeted by a foreign key, if the referenced table still has
@@ -3067,7 +4031,10 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             int("AUTO_INCREMENT"),
             text("CREATE_OPTIONS"),
         ]),
+        // MySQL's columns, in MySQL's order: `SELECT *` (Adminer's fields
+        // query) reads them by position.
         "columns" => Schema::new(vec![
+            text("TABLE_CATALOG"),
             text("TABLE_SCHEMA"),
             text("TABLE_NAME"),
             text("COLUMN_NAME"),
@@ -3076,16 +4043,19 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             text("IS_NULLABLE"),
             text("DATA_TYPE"),
             int("CHARACTER_MAXIMUM_LENGTH"),
+            int("CHARACTER_OCTET_LENGTH"),
             int("NUMERIC_PRECISION"),
             int("NUMERIC_SCALE"),
+            int("DATETIME_PRECISION"),
+            text("CHARACTER_SET_NAME"),
+            text("COLLATION_NAME"),
             text("COLUMN_TYPE"),
             text("COLUMN_KEY"),
             text("EXTRA"),
-            text("COLLATION_NAME"),
+            text("PRIVILEGES"),
             text("COLUMN_COMMENT"),
             text("GENERATION_EXPRESSION"),
-            text("CHARACTER_SET_NAME"),
-            text("PRIVILEGES"),
+            int("SRS_ID"),
         ]),
         "statistics" => Schema::new(vec![
             text("TABLE_SCHEMA"),
@@ -3233,6 +4203,16 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "password_expired",
         ]),
         "mysql.db" => text_columns(&["Host", "Db", "User", "Select_priv", "Insert_priv"]),
+        "mysql.role_edges" => text_columns(&[
+            "FROM_HOST",
+            "FROM_USER",
+            "TO_HOST",
+            "TO_USER",
+            "WITH_ADMIN_OPTION",
+        ]),
+        "mysql.default_roles" => {
+            text_columns(&["HOST", "USER", "DEFAULT_ROLE_HOST", "DEFAULT_ROLE_USER"])
+        }
         "engines" => text_columns(&[
             "ENGINE",
             "SUPPORT",
@@ -3241,26 +4221,30 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "XA",
             "SAVEPOINTS",
         ]),
-        "triggers" => text_columns(&[
-            "TRIGGER_CATALOG",
-            "TRIGGER_SCHEMA",
-            "TRIGGER_NAME",
-            "EVENT_MANIPULATION",
-            "EVENT_OBJECT_CATALOG",
-            "EVENT_OBJECT_SCHEMA",
-            "EVENT_OBJECT_TABLE",
-            "ACTION_ORDER",
-            "ACTION_CONDITION",
-            "ACTION_STATEMENT",
-            "ACTION_ORIENTATION",
-            "ACTION_TIMING",
-            "CREATED",
-            "SQL_MODE",
-            "DEFINER",
-            "CHARACTER_SET_CLIENT",
-            "COLLATION_CONNECTION",
-            "DATABASE_COLLATION",
-        ]),
+        "triggers" => {
+            let mut schema = text_columns(&[
+                "TRIGGER_CATALOG",
+                "TRIGGER_SCHEMA",
+                "TRIGGER_NAME",
+                "EVENT_MANIPULATION",
+                "EVENT_OBJECT_CATALOG",
+                "EVENT_OBJECT_SCHEMA",
+                "EVENT_OBJECT_TABLE",
+                "ACTION_ORDER",
+                "ACTION_CONDITION",
+                "ACTION_STATEMENT",
+                "ACTION_ORIENTATION",
+                "ACTION_TIMING",
+                "CREATED",
+                "SQL_MODE",
+                "DEFINER",
+                "CHARACTER_SET_CLIENT",
+                "COLLATION_CONNECTION",
+                "DATABASE_COLLATION",
+            ]);
+            schema.columns[7] = int("ACTION_ORDER");
+            schema
+        }
         "routines" => text_columns(&[
             "SPECIFIC_NAME",
             "ROUTINE_CATALOG",
@@ -3268,9 +4252,22 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "ROUTINE_NAME",
             "ROUTINE_TYPE",
             "DATA_TYPE",
+            "CHARACTER_MAXIMUM_LENGTH",
+            "CHARACTER_OCTET_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+            "CHARACTER_SET_NAME",
+            "COLLATION_NAME",
+            "DTD_IDENTIFIER",
             "ROUTINE_BODY",
             "ROUTINE_DEFINITION",
+            "EXTERNAL_NAME",
+            "EXTERNAL_LANGUAGE",
+            "PARAMETER_STYLE",
+            "IS_DETERMINISTIC",
             "SQL_DATA_ACCESS",
+            "SQL_PATH",
             "SECURITY_TYPE",
             "CREATED",
             "LAST_ALTERED",
@@ -3280,7 +4277,24 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
             "CHARACTER_SET_CLIENT",
             "COLLATION_CONNECTION",
             "DATABASE_COLLATION",
+        ]),
+        "parameters" => text_columns(&[
+            "SPECIFIC_CATALOG",
+            "SPECIFIC_SCHEMA",
+            "SPECIFIC_NAME",
+            "ORDINAL_POSITION",
+            "PARAMETER_MODE",
+            "PARAMETER_NAME",
+            "DATA_TYPE",
+            "CHARACTER_MAXIMUM_LENGTH",
+            "CHARACTER_OCTET_LENGTH",
+            "NUMERIC_PRECISION",
+            "NUMERIC_SCALE",
+            "DATETIME_PRECISION",
+            "CHARACTER_SET_NAME",
+            "COLLATION_NAME",
             "DTD_IDENTIFIER",
+            "ROUTINE_TYPE",
         ]),
         "views" => text_columns(&[
             "TABLE_CATALOG",
@@ -3330,6 +4344,32 @@ fn information_schema_schema(view: &str) -> Result<Schema> {
         "collation_character_set_applicability" => {
             text_columns(&["COLLATION_NAME", "CHARACTER_SET_NAME"])
         }
+        view if privilege_view(view) => {
+            let object: &[(&str, u32)] = match view {
+                "user_privileges" => &[],
+                "schema_privileges" => &[("TABLE_SCHEMA", 64)],
+                "table_privileges" => &[("TABLE_SCHEMA", 64), ("TABLE_NAME", 64)],
+                _ => &[
+                    ("TABLE_SCHEMA", 64),
+                    ("TABLE_NAME", 64),
+                    ("COLUMN_NAME", 64),
+                ],
+            };
+            let columns = [("GRANTEE", 292), ("TABLE_CATALOG", 512)]
+                .iter()
+                .chain(object)
+                .chain(&[("PRIVILEGE_TYPE", 64), ("IS_GRANTABLE", 3)]);
+            Schema::new(
+                columns
+                    .map(|&(name, length)| {
+                        let mut column = text(name);
+                        column.nullable = false;
+                        column.result_metadata.character_max_length = Some(length);
+                        column
+                    })
+                    .collect(),
+            )
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "information_schema.{other} is not available"
@@ -3350,6 +4390,14 @@ async fn information_schema(
     include_catalog_rows: bool,
 ) -> Result<(Schema, Vec<Vec<Value>>)> {
     let schema = information_schema_schema(view)?;
+    // Whose rows differ by who asks: a materialized view is refreshed by the
+    // server, which sees all of them, and others read what it stored.
+    if db.in_upkeep() && matches!(view, "routines" | "parameters" | "column_statistics") {
+        return Err(Error::Unsupported(format!(
+            "information_schema.{} in a materialized view",
+            view.to_ascii_uppercase()
+        )));
+    }
     let names = catalog::list_tables(db).await?;
     let database = db.database();
     match view {
@@ -3410,12 +4458,12 @@ async fn information_schema(
                         Value::Text("information_schema".into()),
                         Value::Text(view.to_ascii_uppercase()),
                         Value::Text("SYSTEM VIEW".into()),
-                        Value::Text("MEMORY".into()),
+                        Value::Null,
                         Value::Int(0),
                         Value::Int(0),
                         Value::Int(0),
                         Value::Text(String::new()),
-                        Value::Text("utf8mb4_0900_ai_ci".into()),
+                        Value::Null,
                         Value::Null,
                         Value::Text(String::new()),
                     ]
@@ -3430,46 +4478,28 @@ async fn information_schema(
                 let declarations = catalog::load_declarations(db, &tname).await?;
                 for (i, c) in def.schema.columns.iter().enumerate() {
                     let declaration = column_declaration(declarations.as_ref(), c, i);
-                    let meta = def.meta(i);
-                    // A JSON column has neither collation nor character set
-                    // in MySQL.
-                    let is_text = c.ty == ColumnType::Text;
-                    let collation = match (is_text, c.collation) {
-                        (true, elyra_core::Collation::Bin) => Value::Text("utf8mb4_bin".into()),
-                        (true, _) => Value::Text("utf8mb4_0900_ai_ci".into()),
-                        (false, _) => Value::Null,
-                    };
-                    let charset = if is_text {
-                        Value::Text("utf8mb4".into())
-                    } else {
-                        Value::Null
-                    };
-                    rows.push(vec![
-                        Value::Text(database.clone()),
-                        Value::Text(tname.clone()),
-                        Value::Text(c.name.clone()),
-                        Value::Int(i as i64 + 1),
-                        match &meta.default {
-                            Some(d) => Value::Text(d.clone()),
-                            None => Value::Null,
-                        },
-                        Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                        Value::Text(declaration.data_type.clone()),
-                        optional_u64_value(declaration.character_maximum_length),
-                        optional_u64_value(declaration.numeric_precision),
-                        optional_u64_value(declaration.numeric_scale),
-                        Value::Text(declaration.column_type.clone()),
-                        Value::Text(column_key(&def, i).into()),
-                        Value::Text(column_extra(&meta).into()),
-                        collation,
-                        Value::Text(String::new()),
-                        match &meta.generated {
-                            Some(g) => Value::Text(g.clone()),
-                            None => Value::Text(String::new()),
-                        },
-                        charset,
-                        Value::Text(COLUMN_PRIVILEGES.into()),
-                    ]);
+                    let described = showtable::describe(&def, i, &declaration);
+                    rows.push(
+                        InformationSchemaColumn {
+                            schema: database.clone(),
+                            table: tname.clone(),
+                            name: c.name.clone(),
+                            ordinal: i + 1,
+                            default: described.default,
+                            nullable: c.nullable,
+                            declaration: &declaration,
+                            character: described.collation,
+                            key: column_key(&def, i),
+                            extra: described.extra,
+                            comment: described.comment,
+                            generation_expression: def
+                                .meta(i)
+                                .generated
+                                .map(|sql| catalog_expression(&sql))
+                                .unwrap_or_default(),
+                        }
+                        .into_row(),
+                    );
                 }
             }
             // A view's columns, as MySQL lists them: no key, nothing extra. A
@@ -3482,84 +4512,67 @@ async fn information_schema(
                     continue;
                 };
                 for (i, c) in columns.into_iter().enumerate() {
-                    let is_text = matches!(
-                        c.declaration.data_type.as_str(),
-                        "char"
-                            | "varchar"
-                            | "tinytext"
-                            | "text"
-                            | "mediumtext"
-                            | "longtext"
-                            | "enum"
-                            | "set"
-                            | "json"
+                    let is_text = is_character_declaration(&c.declaration);
+                    rows.push(
+                        InformationSchemaColumn {
+                            schema: database.clone(),
+                            table: view.clone(),
+                            name: c.name,
+                            ordinal: i + 1,
+                            default: c.default,
+                            nullable: c.nullable,
+                            declaration: &c.declaration,
+                            character: is_text.then_some(c.collation),
+                            key: "",
+                            extra: c.extra,
+                            comment: String::new(),
+                            generation_expression: String::new(),
+                        }
+                        .into_row(),
                     );
-                    let (collation, charset) = match (is_text, c.collation) {
-                        (false, _) => (Value::Null, Value::Null),
-                        (true, elyra_core::Collation::Bin) => (
-                            Value::Text("utf8mb4_bin".into()),
-                            Value::Text("utf8mb4".into()),
-                        ),
-                        (true, _) => (
-                            Value::Text("utf8mb4_0900_ai_ci".into()),
-                            Value::Text("utf8mb4".into()),
-                        ),
-                    };
-                    rows.push(vec![
-                        Value::Text(database.clone()),
-                        Value::Text(view.clone()),
-                        Value::Text(c.name),
-                        Value::Int(i as i64 + 1),
-                        c.default.map(Value::Text).unwrap_or(Value::Null),
-                        Value::Text(if c.nullable { "YES" } else { "NO" }.into()),
-                        Value::Text(c.declaration.data_type),
-                        optional_u64_value(c.declaration.character_maximum_length),
-                        optional_u64_value(c.declaration.numeric_precision),
-                        optional_u64_value(c.declaration.numeric_scale),
-                        Value::Text(c.declaration.column_type),
-                        Value::Text(String::new()),
-                        Value::Text(String::new()),
-                        collation,
-                        Value::Text(String::new()),
-                        Value::Text(String::new()),
-                        charset,
-                        Value::Text(COLUMN_PRIVILEGES.into()),
-                    ]);
                 }
             }
             if include_catalog_rows {
+                let octets = schema
+                    .columns
+                    .iter()
+                    .position(|column| column.name == "CHARACTER_OCTET_LENGTH");
                 for view in INFORMATION_SCHEMA_VIEWS {
                     let virtual_schema = information_schema_schema(view)?;
                     for (ordinal, column) in virtual_schema.columns.iter().enumerate() {
-                        let ty = column.ty.display_name();
                         let is_text = matches!(column.ty, ColumnType::Text | ColumnType::Json);
-                        let collation = match (is_text, column.collation) {
-                            (true, elyra_core::Collation::Bin) => Value::Text("utf8mb4_bin".into()),
-                            (true, _) => Value::Text("utf8mb4_0900_ai_ci".into()),
-                            (false, _) => Value::Null,
+                        let declared = match column.result_metadata.character_max_length {
+                            // Of `VARCHAR(n)` MySQL gives a third here: its
+                            // `n` is bytes, and utf8mb3 has three of them.
+                            Some(n) => declaration(
+                                "varchar",
+                                format!("varchar({n})"),
+                                Some(u64::from(n / 3)),
+                                None,
+                                None,
+                            ),
+                            None => declaration_from_storage_type(&column.ty),
                         };
-                        let charset = if is_text {
-                            Value::Text("utf8mb4".into())
-                        } else {
-                            Value::Null
-                        };
-                        rows.push(vec![
-                            Value::Text("information_schema".into()),
-                            Value::Text(view.to_ascii_uppercase()),
-                            Value::Text(column.name.clone()),
-                            Value::Int(ordinal as i64 + 1),
-                            Value::Null,
-                            Value::Text(if column.nullable { "YES" } else { "NO" }.into()),
-                            Value::Text(ty.clone()),
-                            Value::Text(ty),
-                            Value::Text(String::new()),
-                            Value::Text(String::new()),
-                            collation,
-                            Value::Text(String::new()),
-                            Value::Text(String::new()),
-                            charset,
-                            Value::Text(COLUMN_PRIVILEGES.into()),
-                        ]);
+                        let mut row = InformationSchemaColumn {
+                            schema: "information_schema".into(),
+                            table: view.to_ascii_uppercase(),
+                            name: column.name.clone(),
+                            ordinal: ordinal + 1,
+                            default: privilege_view(view).then(String::new),
+                            nullable: column.nullable,
+                            declaration: &declared,
+                            character: is_text.then_some(column.collation),
+                            key: "",
+                            extra: String::new(),
+                            comment: String::new(),
+                            generation_expression: String::new(),
+                        }
+                        .into_row();
+                        let length = column.result_metadata.character_max_length;
+                        if let (Some(octets), Some(n)) = (octets, length) {
+                            row[octets] = Value::Int(n.into());
+                        }
+                        rows.push(row);
                     }
                 }
             }
@@ -3569,34 +4582,22 @@ async fn information_schema(
             let mut rows = Vec::new();
             for tname in names {
                 let def = catalog::load(db, &tname).await?;
-                let mut push =
-                    |non_unique: i64, iname: &str, seq: usize, ci: usize, itype: &str| {
-                        let c = &def.schema.columns[ci];
-                        rows.push(vec![
-                            Value::Text(database.clone()),
-                            Value::Text(tname.clone()),
-                            Value::Int(non_unique),
-                            Value::Text(iname.to_string()),
-                            Value::Int(seq as i64 + 1),
-                            Value::Text(c.name.clone()),
-                            Value::Text("A".into()),
-                            Value::Null,
-                            Value::Null,
-                            Value::Text(if c.nullable { "YES" } else { "" }.into()),
-                            Value::Text(itype.to_string()),
-                        ]);
-                    };
-                for (seq, &ci) in def.pk_cols.iter().enumerate() {
-                    push(0, "PRIMARY", seq, ci, "BTREE");
-                }
-                for idx in &def.indexes {
-                    let nu = if idx.unique { 0 } else { 1 };
-                    let itype = if idx.vector { "HNSW" } else { "BTREE" };
-                    let iname = idx.name.clone();
-                    for (seq, &ci) in idx.cols.iter().enumerate() {
-                        push(nu, &iname, seq, ci, itype);
-                    }
-                }
+                rows.extend(index_parts(&def).into_iter().map(|part| {
+                    vec![
+                        Value::Text(database.clone()),
+                        Value::Text(tname.clone()),
+                        Value::Int(i64::from(!part.unique)),
+                        Value::Text(part.index.to_string()),
+                        Value::Int(part.seq),
+                        Value::Text(part.column.name.clone()),
+                        part.collation
+                            .map_or(Value::Null, |c| Value::Text(c.into())),
+                        Value::Null,
+                        part.length.map_or(Value::Null, |n| Value::Int(n.into())),
+                        Value::Text(if part.column.nullable { "YES" } else { "" }.into()),
+                        Value::Text(part.kind.into()),
+                    ]
+                }));
             }
             Ok((schema, rows))
         }
@@ -3730,19 +4731,25 @@ async fn information_schema(
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(name),
-                        Value::Text(expression.to_string()),
+                        Value::Text(catalog_expression(expression)),
                     ]
                 }));
             }
             Ok((schema, rows))
         }
         "column_statistics" => {
+            let viewer = CatalogViewer::of(db).await?;
             let mut rows = Vec::new();
             for tname in names {
                 let Some(stats) = catalog::load_stats(db, &tname).await? else {
                     continue;
                 };
+                let readable = viewer.reads(db, &tname).await?;
                 for c in &stats.columns {
+                    // These are values of the table.
+                    if !readable.allows(&c.name) {
+                        continue;
+                    }
                     // The bucket boundaries, and the number of buckets
                     // asked for under MySQL's name for it: mysqldump reads
                     // that to write `ANALYZE TABLE ... UPDATE HISTOGRAM ...
@@ -3783,24 +4790,7 @@ async fn information_schema(
                 let Some(spec) = catalog::load_partspec(db, &tname).await? else {
                     continue;
                 };
-                let mut partitions: Vec<(String, Value)> = Vec::new();
-                if spec.parts.is_empty() && spec.method == "HASH" {
-                    partitions.extend((0..spec.hash_count).map(|i| (format!("p{i}"), Value::Null)));
-                }
-                for p in &spec.parts {
-                    let desc = if let Some(v) = p.less_than {
-                        v.to_string()
-                    } else if !p.list_values.is_empty() {
-                        p.list_values
-                            .iter()
-                            .map(|v| v.to_string())
-                            .collect::<Vec<_>>()
-                            .join(",")
-                    } else {
-                        "MAXVALUE".to_string()
-                    };
-                    partitions.push((p.name.clone(), Value::Text(desc)));
-                }
+                let (method, expression, partitions) = crate::partdef::described(&spec);
                 for (position, (name, description)) in partitions.into_iter().enumerate() {
                     let mut row = vec![
                         Value::Text("def".into()),
@@ -3810,9 +4800,9 @@ async fn information_schema(
                         Value::Null,
                         Value::Int(position as i64 + 1),
                         Value::Null,
-                        Value::Text(spec.method.clone()),
+                        Value::Text(method.clone()),
                         Value::Null,
-                        Value::Text(quoted_name(&spec.column)),
+                        Value::Text(expression.clone()),
                         Value::Null,
                         description,
                     ];
@@ -3827,67 +4817,80 @@ async fn information_schema(
             }
             Ok((schema, rows))
         }
-        "mysql.user" => {
-            let prefix = elyra_core::users::USER_PREFIX.to_vec();
-            // Always include the built-in admin account (configured via
-            // --user/--password, not stored in the catalog) so the user list is
-            // never empty.
-            let y = Value::Text("Y".into());
-            let mut rows = vec![vec![
-                Value::Text("%".into()),
-                Value::Text("root".into()),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                y.clone(),
-                Value::Text("mysql_native_password".into()),
-                Value::Text(String::new()),
-                Value::Text("N".into()),
-                Value::Text("N".into()),
-            ]];
+        "mysql.user" => Ok((schema, crate::grantees::user_rows(db).await?)),
+        view if privilege_view(view) => {
+            Ok((schema, crate::grantees::privilege_rows(db, view).await?))
+        }
+        "mysql.db" => {
+            // No per-database grant table; report an empty, shaped result.
+            Ok((schema, Vec::new()))
+        }
+        // Who holds which role (role_edges: the role FROM, the grantee TO)
+        // and which of them are default roles, with hosts, as MySQL's
+        // tables give them. A membership in a role since dropped is none.
+        "mysql.role_edges" | "mysql.default_roles" => {
+            let edges = view == "mysql.role_edges";
+            let prefix: &[u8] = if edges {
+                b"sys::rolemember::"
+            } else {
+                b"sys::defaultrole::"
+            };
+            let mut rows = Vec::new();
             let mut after: Option<Vec<u8>> = None;
             loop {
-                let batch = db.scan_batch(prefix.clone(), after.clone(), 512).await?;
-                if batch.is_empty() {
-                    break;
-                }
-                for (k, v) in &batch {
-                    let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
-                    let tier = elyra_core::users::decode_user(v)
-                        .map(|u| u.privilege)
-                        .unwrap_or(elyra_core::Privilege::Read);
-                    let y = |on: bool| Value::Text(if on { "Y" } else { "N" }.into());
-                    let write = tier >= elyra_core::Privilege::Write;
-                    let admin = tier >= elyra_core::Privilege::Admin;
-                    rows.push(vec![
-                        Value::Text("%".into()),
-                        Value::Text(name),
-                        y(true),
-                        y(write),
-                        y(write),
-                        y(write),
-                        y(admin),
-                        y(admin),
-                        y(admin),
-                        Value::Text("mysql_native_password".into()),
-                        Value::Text(String::new()),
-                        y(false),
-                        y(false),
-                    ]);
+                let batch = db.scan_batch(prefix.to_vec(), after.clone(), 512).await?;
+                for (k, _) in &batch {
+                    let rest = String::from_utf8_lossy(&k[prefix.len()..]).into_owned();
+                    let Some((user, role)) = rest.split_once("::") else {
+                        continue;
+                    };
+                    let role_host = match db.get(elyra_core::users::role_flag_key(role)).await? {
+                        Some(v) => elyra_core::users::decode_role_host(&v),
+                        None => continue,
+                    };
+                    if db.get(elyra_core::users::user_key(role)).await?.is_none()
+                        || db.get(elyra_core::users::user_key(user)).await?.is_none()
+                    {
+                        continue;
+                    }
+                    let user_host = crate::users::stored_host(db, user).await?;
+                    // Shown by name: `user` and `role` are ids.
+                    let (user, role) = (
+                        elyra_core::users::id_name(user),
+                        elyra_core::users::id_name(role),
+                    );
+                    rows.push(if edges {
+                        vec![
+                            Value::Text(role_host),
+                            Value::Text(role.to_string()),
+                            Value::Text(user_host),
+                            Value::Text(user.to_string()),
+                            Value::Text("N".into()),
+                        ]
+                    } else {
+                        vec![
+                            Value::Text(user_host),
+                            Value::Text(user.to_string()),
+                            Value::Text(role_host),
+                            Value::Text(role.to_string()),
+                        ]
+                    });
                 }
                 after = batch.last().map(|(k, _)| k.clone());
                 if batch.len() < 512 {
                     break;
                 }
             }
+            // In the order of MySQL's primary key, its columns in order.
+            rows.sort_by(|a, b| {
+                let text = |row: &[Value]| -> Vec<String> {
+                    row.iter()
+                        .map(|v| v.to_wire_string().unwrap_or_default())
+                        .collect()
+                };
+                text(a).cmp(&text(b))
+            });
             Ok((schema, rows))
-        }
-        "mysql.db" => {
-            // No per-database grant table; report an empty, shaped result.
-            Ok((schema, Vec::new()))
         }
         "engines" => {
             let rows = vec![vec![
@@ -3901,26 +4904,26 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "triggers" => {
-            let rows = all_triggers(db)
-                .await?
-                .into_iter()
+            let triggers = all_triggers(db).await?;
+            let rows = triggers
+                .iter()
                 .map(|t| {
                     vec![
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(t.name.clone()),
-                        Value::Text(trigger_event(&t).into()),
+                        Value::Text(trigger_event(t).into()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(t.table.clone()),
-                        Value::Text("1".into()),
+                        Value::Int(catalog::action_order(&triggers, t) as i64),
                         Value::Null,
-                        Value::Text(t.body.clone()),
+                        Value::Text(crate::casttype::shown(t.body.clone())),
                         Value::Text("ROW".into()),
-                        Value::Text(trigger_timing(&t).into()),
-                        Value::Null,
-                        Value::Text(ROUTINE_SQL_MODE.into()),
-                        Value::Text(crate::sessfn::DEFINER.into()),
+                        Value::Text(trigger_timing(t).into()),
+                        trigger_created(t),
+                        Value::Text(t.sql_mode().into()),
+                        Value::Text(trigger_definer(t).into()),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
@@ -3930,34 +4933,117 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "routines" => {
-            let rows = all_procedures(db)
-                .await?
-                .into_iter()
-                .map(|p| {
+            use elyra_core::users::RoutineKind;
+            let functions = visible_routines(db, RoutineKind::Function).await?;
+            let procedures = visible_routines(db, RoutineKind::Procedure).await?;
+            let listed = (functions.into_iter().map(|p| (RoutineKind::Function, p)))
+                .chain(procedures.into_iter().map(|p| (RoutineKind::Procedure, p)));
+            let rows = listed
+                .map(|(kind, (p, body_too))| {
+                    let function = match kind {
+                        RoutineKind::Function => crate::storedfn::named(&p.name),
+                        RoutineKind::Procedure => None,
+                    };
                     let created = p.created.map(Value::DateTime).unwrap_or(Value::Null);
-                    vec![
+                    let modified = p.modified.map(Value::DateTime).unwrap_or(Value::Null);
+                    let about = RoutineAttributes::of(&p);
+                    let definer = p.definer().to_string();
+                    let mut row = vec![
                         Value::Text(p.name.clone()),
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(p.name),
-                        Value::Text("PROCEDURE".into()),
-                        Value::Text(String::new()),
+                        Value::Text(kind.name().into()),
+                    ];
+                    let types = function.as_ref().and_then(|function| function.types());
+                    let returns = types.map(|(returns, _)| returns);
+                    row.extend(type_columns(returns));
+                    row.extend([
                         Value::Text("SQL".into()),
+                        about
+                            .body
+                            .filter(|_| body_too)
+                            .map(crate::casttype::shown)
+                            .map_or(Value::Null, Value::Text),
                         Value::Null,
-                        Value::Text("CONTAINS SQL".into()),
-                        Value::Text("DEFINER".into()),
-                        created.clone(),
+                        Value::Text("SQL".into()),
+                        Value::Text("SQL".into()),
+                        Value::Text(if about.deterministic { "YES" } else { "NO" }.into()),
+                        Value::Text(about.data_access.into()),
+                        Value::Null,
+                        Value::Text(about.security.into()),
                         created,
-                        Value::Text(ROUTINE_SQL_MODE.into()),
-                        Value::Text(String::new()),
-                        Value::Text(crate::sessfn::DEFINER.into()),
+                        modified,
+                        Value::Text(p.sql_mode),
+                        Value::Text(about.comment),
+                        Value::Text(definer),
                         Value::Text("utf8mb4".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
                         Value::Text("utf8mb4_0900_ai_ci".into()),
-                        Value::Text(String::new()),
-                    ]
+                    ]);
+                    row
                 })
                 .collect();
+            Ok((schema, rows))
+        }
+        "parameters" => {
+            let mut rows = Vec::new();
+            let mut add = |routine: &str,
+                           kind: &str,
+                           position: usize,
+                           parameter: Option<(&str, &str)>,
+                           declared: Option<&Declared>| {
+                let text = |text: &str| Value::Text(text.to_string());
+                let mut row = vec![
+                    text("def"),
+                    text(&database),
+                    text(routine),
+                    Value::Text(position.to_string()),
+                    parameter.map_or(Value::Null, |(mode, _)| text(mode)),
+                    parameter.map_or(Value::Null, |(_, name)| text(name)),
+                ];
+                row.extend(type_columns(declared));
+                row.push(text(kind));
+                rows.push(row);
+            };
+            use elyra_core::users::RoutineKind;
+            for (listed, _) in visible_routines(db, RoutineKind::Function).await? {
+                let Some(f) = crate::storedfn::named(&listed.name) else {
+                    continue;
+                };
+                let Some((returns, params)) = f.types() else {
+                    continue;
+                };
+                add(&f.source.name, "FUNCTION", 0, None, Some(returns));
+                for (i, (name, declared)) in params.iter().enumerate() {
+                    let parameter = Some(("IN", name.as_str()));
+                    add(&f.source.name, "FUNCTION", i + 1, parameter, Some(declared));
+                }
+            }
+            for (p, _) in visible_routines(db, RoutineKind::Procedure).await? {
+                let params = crate::proc::Parameter::stored(&p.definition);
+                for (i, parameter) in params.into_iter().enumerate() {
+                    let mode = match parameter.mode {
+                        crate::proc::ParamMode::In => "IN",
+                        crate::proc::ParamMode::Out => "OUT",
+                        crate::proc::ParamMode::Inout => "INOUT",
+                    };
+                    let typed = crate::proc::Typed {
+                        text: parameter.text,
+                        ty: parameter.ty,
+                    };
+                    let declared = db
+                        .engine()
+                        .and_then(|e| crate::storedfn::declared(e, db, typed).ok());
+                    add(
+                        &p.name,
+                        "PROCEDURE",
+                        i + 1,
+                        Some((mode, &parameter.name)),
+                        declared.as_ref(),
+                    );
+                }
+            }
             Ok((schema, rows))
         }
         "views" => {
@@ -3971,7 +5057,7 @@ async fn information_schema(
                 }
                 for (k, v) in &batch {
                     let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
-                    let def = String::from_utf8_lossy(v).to_string();
+                    let def = crate::casttype::shown(String::from_utf8_lossy(v).to_string());
                     let security = view_security(db, &name).await?;
                     rows.push(vec![
                         Value::Text("def".into()),
@@ -4074,7 +5160,8 @@ async fn run_virtual_select(
         )?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -4086,8 +5173,252 @@ async fn run_virtual_select(
         sort_full_rows(&mut rows, &schema, &resolved, &db.cancel_token())?;
     }
     apply_offset_limit(&mut rows, offset, limit);
-    let (osch, out) = project_exprs(&select.projection, &schema, &rows, None)?;
+    let (osch, out) = project_exprs(
+        &select.projection,
+        &schema,
+        &rows,
+        None,
+        &mut db.cancel_check(),
+    )?;
     Ok(QueryResult::Rows(RowStream::literal(osch, out)))
+}
+
+/// The declarations of the columns `CREATE TABLE ... AS SELECT` makes of
+/// `query` without a column list, with the type each one parses as (for its
+/// integer width), or `None` to leave the table without declarations, as
+/// such a table had before.
+///
+/// A column the query takes as it is from a stored table keeps that
+/// column's declaration -- `varchar(5)`, `longtext`, `point` -- as in MySQL,
+/// its limit with it. It was `text`. Any other column (an expression, a
+/// column of a view, a derived table or a set operation) is declared by its
+/// storage type, as it was shown before: a `text` there holds any length. A
+/// DATETIME whose fractional digits are not known leaves the table without
+/// declarations, as a `datetime` would round them away.
+async fn selected_declarations(
+    db: &Session,
+    vindex: &VectorRegistry,
+    query: &SqlQuery,
+    schema: &Schema,
+) -> Result<Option<(Vec<catalog::ColumnDeclaration>, Vec<Option<DataType>>)>> {
+    let mut sources = None;
+    if let Some(select) = plain_select(query) {
+        if reads_only_stored_tables(db, select).await? {
+            sources = Box::pin(view_column_sources(db, vindex, select, 0))
+                .await
+                .ok()
+                .flatten()
+                .filter(|sources| sources.len() == schema.columns.len());
+        }
+        // Only a column taken as it is: an expression's type is the view
+        // typing's estimate, and a length it put on a value could cut it.
+        if let (Some(sources), Some(plain)) = (
+            sources.as_mut(),
+            plain_columns(select, schema.columns.len()),
+        ) {
+            for (source, plain) in sources.iter_mut().zip(plain) {
+                if !plain {
+                    *source = None;
+                }
+            }
+        } else {
+            sources = None;
+        }
+    }
+    // A stored function's result has the type the function declares.
+    let calls = plain_select(query)
+        .map(|select| select.projection.as_slice())
+        .filter(|items| items.len() == schema.columns.len());
+    let called = |i: usize| {
+        use sqlparser::ast::SelectItem;
+        let (SelectItem::UnnamedExpr(Expr::Function(f))
+        | SelectItem::ExprWithAlias {
+            expr: Expr::Function(f),
+            ..
+        }) = calls?.get(i)?
+        else {
+            return None;
+        };
+        let declaration = crate::storedfn::return_declaration(f)?;
+        let data_type = parse_declared_type(&declaration.column_type)?;
+        // An ENUM's or SET's member is text.
+        let length = declaration.character_maximum_length;
+        Some(match data_type {
+            DataType::Enum(..) | DataType::Set(..) => {
+                let text = format!("varchar({})", length?);
+                let data_type = parse_declared_type(&text)?;
+                (
+                    self::declaration("varchar", text, length, None, None),
+                    data_type,
+                )
+            }
+            data_type => (declaration, data_type),
+        })
+    };
+    let is_ifnull = |i: usize| {
+        use sqlparser::ast::SelectItem;
+        matches!(
+            calls.and_then(|items| items.get(i)),
+            Some(SelectItem::UnnamedExpr(Expr::Function(f))
+                | SelectItem::ExprWithAlias { expr: Expr::Function(f), .. })
+                if f.name.to_string().eq_ignore_ascii_case("ifnull")
+        )
+    };
+    let mut declarations = Vec::with_capacity(schema.columns.len());
+    let mut data_types = Vec::with_capacity(schema.columns.len());
+    for (i, column) in schema.columns.iter().enumerate() {
+        // A DATETIME whose digits are not known -- of a table from before
+        // declarations were stored -- would be declared `datetime` and lose
+        // its fraction: `05.678` read back as `06`.
+        if column.ty == ColumnType::DateTime && column.result_metadata.fractional_digits.is_none() {
+            return Ok(None);
+        }
+        let source = sources
+            .as_ref()
+            .and_then(|sources| sources[i].as_ref())
+            .and_then(|source| {
+                let data_type = parse_declared_type(&source.declaration.column_type)?;
+                // Only a declaration of the column's own storage: one that
+                // is not (a BOOL is stored as one, declared `tinyint(1)`)
+                // falls back to its storage type.
+                (map_type(&data_type).ok()? == column.ty)
+                    .then(|| (source.declaration.clone(), data_type))
+            })
+            .or_else(|| called(i).filter(|(_, ty)| map_type(ty).is_ok_and(|ty| ty == column.ty)))
+            .or_else(|| {
+                let about = &column.result_metadata;
+                let data_type = match (about.bit, about.bit_item) {
+                    (Some(width), _) => DataType::Bit(Some(width.into())),
+                    // MySQL makes `IFNULL(b, c)` a BIT, and an integer of
+                    // any other expression.
+                    (None, Some(item)) if is_ifnull(i) => DataType::Bit(Some(item.width().into())),
+                    (None, Some(item)) if item.width() < 10 => DataType::UnsignedInt(None),
+                    _ => return None,
+                };
+                Some((declaration_from_data_type(&data_type).ok()?, data_type))
+            });
+        match source {
+            Some((declaration, data_type)) => {
+                declarations.push(declaration);
+                data_types.push(Some(data_type));
+            }
+            None => {
+                let mut declaration = declaration_from_storage_type(&column.ty);
+                match (&column.ty, column.result_metadata.fractional_digits) {
+                    (ColumnType::DateTime, Some(digits @ 1..)) => {
+                        declaration.column_type = format!("datetime({digits})");
+                    }
+                    // `t + INTERVAL '1 1:1:1.5' DAY_MICROSECOND` is a TIME(6).
+                    (ColumnType::Time, Some(digits @ 1..)) => {
+                        declaration.column_type = format!("time({digits})");
+                    }
+                    _ => {}
+                }
+                // An interval's text is a `varchar(29)`, as MySQL declares
+                // it: `CREATE TABLE t AS SELECT v + INTERVAL 1 DAY ...`.
+                if column.ty == ColumnType::Text && column.result_metadata.interval_text.is_some() {
+                    let width = predicate::INTERVAL_TEXT_WIDTH;
+                    declaration = self::declaration(
+                        "varchar",
+                        format!("varchar({width})"),
+                        Some(u64::from(width)),
+                        None,
+                        None,
+                    );
+                }
+                declarations.push(declaration);
+                data_types.push(None);
+            }
+        }
+    }
+    Ok(Some((declarations, data_types)))
+}
+
+/// The one `SELECT` a query is, without a `WITH`, a set operation or
+/// `VALUES`.
+fn plain_select(query: &SqlQuery) -> Option<&Select> {
+    if query.with.is_some() {
+        return None;
+    }
+    match query.body.as_ref() {
+        SetExpr::Select(select) => Some(select),
+        SetExpr::Query(query) => plain_select(query),
+        _ => None,
+    }
+}
+
+/// Whether every relation `select` reads is a stored table: not a view, a
+/// derived table or an `information_schema` view, whose columns can be
+/// expressions.
+async fn reads_only_stored_tables(db: &Session, select: &Select) -> Result<bool> {
+    for table in &select.from {
+        for factor in
+            std::iter::once(&table.relation).chain(table.joins.iter().map(|j| &j.relation))
+        {
+            let TableFactor::Table { name, .. } = factor else {
+                return Ok(false);
+            };
+            let Ok(stored) = stored_table_ident(db, name) else {
+                return Ok(false);
+            };
+            if information_schema_view(factor).is_some()
+                || catalog::load_view(db, &stored).await?.is_some()
+                || !catalog::exists(db, &stored).await?
+            {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// For each of the `width` columns of `select`, whether it is a column
+/// taken as it is (named, or through `*`) rather than an expression. `None`
+/// when the columns a `*` stands for cannot be counted: beside another `*`
+/// and an expression.
+fn plain_columns(select: &Select, width: usize) -> Option<Vec<bool>> {
+    use sqlparser::ast::SelectItem;
+    let wildcard = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    let wildcards = select
+        .projection
+        .iter()
+        .filter(|item| wildcard(item))
+        .count();
+    if wildcards == select.projection.len() {
+        return Some(vec![true; width]);
+    }
+    let expanded = match wildcards {
+        0 => 0,
+        1 => width.checked_sub(select.projection.len() - 1)?,
+        _ => return None,
+    };
+    let mut plain = Vec::with_capacity(width);
+    for item in &select.projection {
+        match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => plain.push(
+                matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_)),
+            ),
+            _ => plain.extend(std::iter::repeat_n(true, expanded)),
+        }
+    }
+    (plain.len() == width).then_some(plain)
+}
+
+/// A column type as a declaration writes it (`varchar(5)`, `enum('a')`,
+/// `int unsigned`), parsed back; `None` when it does not parse.
+fn parse_declared_type(column_type: &str) -> Option<DataType> {
+    let dialect = crate::dialect::MySqlDialect {};
+    let rewritten = crate::numtype::rewrite_type(column_type);
+    let mut parser = sqlparser::parser::Parser::new(&dialect)
+        .try_with_sql(rewritten.as_deref().unwrap_or(column_type))
+        .ok()?;
+    let data_type = parser.parse_data_type().ok()?;
+    (parser.peek_token().token == sqlparser::tokenizer::Token::EOF).then_some(data_type)
 }
 
 /// CREATE TABLE ... AS SELECT: build a rowid table from the query's output
@@ -4099,19 +5430,89 @@ async fn create_table_as(
     ct: &CreateTable,
     q: &SqlQuery,
 ) -> Result<QueryResult> {
+    // Before the query runs, and nothing of a declaration is dropped.
+    let dropped = !ct.constraints.is_empty()
+        || ct.columns.iter().flat_map(|c| &c.options).any(|option| {
+            matches!(
+                option.option,
+                ColumnOption::Unique { .. }
+                    | ColumnOption::Check(_)
+                    | ColumnOption::ForeignKey { .. }
+                    | ColumnOption::Generated { .. }
+                    | ColumnOption::DialectSpecific(_)
+            )
+        });
+    if dropped {
+        return Err(Error::Unsupported(
+            "a key, a constraint, AUTO_INCREMENT or a generated column in CREATE TABLE ... \
+             SELECT; add it with ALTER TABLE"
+                .into(),
+        ));
+    }
+    let mut col_meta = Vec::new();
+    let mut extras = catalog::TableExtras::default();
+    let mut required = Vec::new();
+    for column in &ct.columns {
+        let name = &column.name.value;
+        let mut options: Vec<ColumnOption> =
+            column.options.iter().map(|o| o.option.clone()).collect();
+        crate::convert::check_number_column(name, &column.data_type)?;
+        check_int_default(name, &column.data_type, &options)?;
+        check_literal_defaults(
+            name,
+            &column.data_type,
+            &mut options,
+            column
+                .collation
+                .as_ref()
+                .map(map_collation)
+                .or_else(|| {
+                    ct.collation
+                        .as_deref()
+                        .map(elyra_core::Collation::from_name)
+                })
+                .unwrap_or_default(),
+            db.strict_sql_mode(),
+        )?;
+        check_temporal_default(name, &column.data_type, &options, db.strict_sql_mode())?;
+        let (nullable, meta) = options_to_meta(&options);
+        required.push(!nullable);
+        col_meta.push(meta);
+        extras.set_column(name, column_extras(name, &column.data_type, &options)?);
+    }
     // The new columns are named as MySQL names the query's: a string literal
     // by its value.
     let mut q = q.clone();
+    validate_query_columns(db, &q).await?;
     crate::sessfn::keeping_column_names(&mut q, |_| {});
-    let (qschema, rows) = run_subquery_schema(db, vindex, &q).await?;
-    let declarations = (!ct.columns.is_empty())
-        .then(|| {
-            ct.columns
-                .iter()
-                .map(|column| declaration_from_data_type(&column.data_type))
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?;
+    // The query's rows are written, so strict mode makes a conversion's
+    // warning an error, as in MySQL.
+    let (qschema, rows) = {
+        let _strict = diag::strict_write(db.strict_sql_mode());
+        run_subquery_schema(db, vindex, &q).await?
+    };
+    // The declared types: the column list's, or else those of the columns
+    // the query takes as they are (see `selected_declarations`).
+    let (declarations, data_types): (Option<Vec<_>>, Vec<Option<DataType>>) =
+        if ct.columns.is_empty() {
+            match Box::pin(selected_declarations(db, vindex, &q, &qschema)).await? {
+                Some((declarations, data_types)) => (Some(declarations), data_types),
+                None => (None, Vec::new()),
+            }
+        } else {
+            (
+                Some(
+                    ct.columns
+                        .iter()
+                        .map(|column| declaration_from_data_type(&column.data_type))
+                        .collect::<Result<Vec<_>>>()?,
+                ),
+                ct.columns
+                    .iter()
+                    .map(|column| Some(column.data_type.clone()))
+                    .collect(),
+            )
+        };
     let columns: Vec<ColumnDef> = if ct.columns.is_empty() {
         qschema
             .columns
@@ -4120,7 +5521,10 @@ async fn create_table_as(
                 name: column_name(c).to_owned(),
                 ty: c.ty.clone(),
                 nullable: true,
-                collation: elyra_core::Collation::Ci,
+                collation: match c.ty {
+                    ColumnType::Text => c.collation,
+                    _ => elyra_core::Collation::default(),
+                },
                 qualifier: Vec::new(),
                 result_metadata: Default::default(),
             })
@@ -4128,20 +5532,39 @@ async fn create_table_as(
     } else {
         let mut v = Vec::with_capacity(ct.columns.len());
         for c in &ct.columns {
+            let options: Vec<ColumnOption> = c.options.iter().map(|o| o.option.clone()).collect();
+            let ty = map_type(&c.data_type)?;
             v.push(ColumnDef {
                 name: c.name.value.clone(),
-                ty: map_type(&c.data_type)?,
-                nullable: true,
-                collation: elyra_core::Collation::Ci,
+                collation: column_collation(
+                    c.collation.as_ref().map(map_collation),
+                    &options,
+                    &ty,
+                    ct.collation
+                        .as_deref()
+                        .map(elyra_core::Collation::from_name)
+                        .unwrap_or_default(),
+                ),
+                ty,
+                nullable: !required[v.len()],
                 qualifier: Vec::new(),
                 result_metadata: Default::default(),
             });
         }
         v
     };
-    if columns.len() != qschema.columns.len() {
-        return Err(Error::Query(
-            "CREATE TABLE AS: column count does not match the query".into(),
+    // MySQL has the declared columns beside the query's, but for those of one
+    // name. A query's column was stored in the declared one at its place.
+    let same = columns.len() == qschema.columns.len()
+        && columns
+            .iter()
+            .zip(&qschema.columns)
+            .all(|(declared, selected)| {
+                predicate::identifier_eq(&declared.name, column_name(selected))
+            });
+    if !same {
+        return Err(Error::Unsupported(
+            "CREATE TABLE (columns) SELECT whose columns are not the query's, in its order".into(),
         ));
     }
 
@@ -4150,39 +5573,129 @@ async fn create_table_as(
         schema: Schema::new(columns),
         pk_cols: Vec::new(),
         indexes: Vec::new(),
-        col_meta: Vec::new(),
+        col_meta,
         checks: Vec::new(),
         foreign_keys: Vec::new(),
         storage_generation: 0,
+        extras: Box::new(extras),
     };
-    let mut puts = vec![(catalog_key(name), def.encode()?)];
+    // Declared integer widths: recorded, so later writes are held to them, and
+    // held to here. A `TINYINT` declared here used to take 1000, which the
+    // binary protocol cannot send: the connection was dropped mid-result.
+    // The rows of a query without a column list are held to the declarations
+    // the table copies from their columns only from now on: a stored value
+    // over them (a 300-byte TINYTEXT, a TINYINT of 1000, which an earlier
+    // release stored) is copied as it is, as it was before.
+    let check_rows = !ct.columns.is_empty();
+    let widths: Option<Vec<Option<(i128, i128)>>> = check_rows.then(|| {
+        data_types
+            .iter()
+            .zip(&def.schema.columns)
+            .map(|(data_type, col)| {
+                data_type
+                    .as_ref()
+                    .and_then(declared_int_bits)
+                    .map(|bits| int_bounds(bits, matches!(col.ty, ColumnType::UInt)))
+            })
+            .collect()
+    });
+    let declared = declarations
+        .clone()
+        .map(|columns| catalog::ColumnDeclarations { columns });
+    fkdef::check_as_parent(db, &fkdef::Defined::new(def.clone(), declared)).await?;
+    let (mut puts, deletes) = def.stored()?;
     if let Some(declarations) = declarations.as_ref() {
+        let bits = catalog::ColumnWidths {
+            bits: data_types
+                .iter()
+                .map(|data_type| data_type.as_ref().and_then(declared_int_bits))
+                .collect(),
+        };
+        puts.push((
+            catalog::colwidth_key(name),
+            bincode::serialize(&bits).map_err(|e| Error::Storage(e.to_string()))?,
+        ));
         puts.push((
             catalog::coldecl_key(name),
-            bincode::serialize(&catalog::ColumnDeclarations {
+            catalog::ColumnDeclarations {
                 columns: declarations.clone(),
-            })
-            .map_err(|e| Error::Storage(e.to_string()))?,
+            }
+            .encode()?,
         ));
     }
+    // The columns as the column list declares them.
+    let mut held = def.schema.columns.clone();
+    if let Some(declarations) = declarations.as_ref().filter(|_| check_rows) {
+        for (column, declaration) in held.iter_mut().zip(declarations) {
+            declaration.describe(column, true);
+        }
+    }
+    let strict = db.strict_sql_mode();
     let mut rowid = 0u64;
     for row in &rows {
         rowid += 1;
         let mut r = vec![Value::Null; def.schema.columns.len()];
-        for (i, col) in def.schema.columns.iter().enumerate() {
+        let row_number = usize::try_from(rowid).unwrap_or(usize::MAX);
+        for (i, col) in held.iter().enumerate() {
             if let Some(v) = row.get(i) {
-                r[i] = coerce_into(v.clone(), col)?;
+                if check_rows && is_fitted_number(col) {
+                    r[i] = assigned_value(strict, v.clone(), col, row_number)?;
+                    continue;
+                }
+                r[i] = coerce_into(v.clone(), col).map_err(|e| match e {
+                    Error::OutOfRange(_) => Error::OutOfRange(format!(
+                        "Out of range value for column '{}' at row {row_number}",
+                        col.name
+                    )),
+                    other => other,
+                })?;
+            }
+            let bounds = widths.as_ref().and_then(|w| w.get(i).copied().flatten());
+            let n = match &r[i] {
+                Value::Int(v) => Some(i128::from(*v)),
+                Value::UInt(v) => Some(i128::from(*v)),
+                _ => None,
+            };
+            if let (Some((lo, hi)), Some(n)) = (bounds, n) {
+                if n < lo || n > hi {
+                    return Err(Error::OutOfRange(format!(
+                        "Out of range value for column '{}' at row {row_number}",
+                        col.name
+                    )));
+                }
+            }
+        }
+        if let Some(declarations) = declarations.as_ref().filter(|_| check_rows) {
+            for ((value, declaration), column) in
+                r.iter_mut().zip(declarations).zip(&def.schema.columns)
+            {
+                if let Some(limit) = declared_string_limit(declaration) {
+                    fit_declared_string_noting(
+                        limit,
+                        value,
+                        !db.strict_sql_mode(),
+                        &column.name,
+                        row_number,
+                    );
+                }
+                if let Some(width) = binary_width(declaration) {
+                    pad_binary(value, width);
+                }
             }
         }
         if db.strict_sql_mode() {
-            if let Some(declarations) = declarations.as_ref() {
+            if let Some(declarations) = declarations.as_ref().filter(|_| check_rows) {
                 for (i, declaration) in declarations.iter().enumerate() {
                     let (Some(value), Some(column)) = (r.get(i), def.schema.columns.get(i)) else {
                         continue;
                     };
-                    let row_number = usize::try_from(rowid).unwrap_or(usize::MAX);
                     check_declared_character_length(declaration, value, &column.name, row_number)?;
                 }
+            }
+        }
+        for (value, column) in r.iter().zip(&def.schema.columns) {
+            if value.is_null() && !column.nullable {
+                return Err(Error::NotNull(column.name.clone()));
             }
         }
         let enc = bincode::serialize(&r).map_err(|e| Error::Storage(e.to_string()))?;
@@ -4192,8 +5705,9 @@ async fn create_table_as(
         puts.push((rowid_key(name), rowid.to_le_bytes().to_vec()));
     }
     let affected = rows.len() as u64;
-    db.commit_write(puts, table_trigger_keys(db, name).await?)
-        .await?;
+    let mut deletes = deletes;
+    deletes.extend(table_trigger_keys(db, name).await?);
+    db.commit_write(puts, deletes).await?;
     Ok(QueryResult::AffectedInfo {
         affected_rows: affected,
         info: records_info(affected, 0),
@@ -4203,6 +5717,7 @@ async fn create_table_as(
 /// TRUNCATE TABLE: remove all rows and index entries, reset counters.
 pub async fn truncate(db: &Session, name: &str) -> Result<QueryResult> {
     let def = catalog::load(db, name).await?;
+    refuse_referenced(db, &[name.to_string()], true).await?;
     let storage_name = def.storage_name();
     let mut deletes = vec![rowid_key(name), autoinc_key(name)];
     for prefix in [
@@ -4243,47 +5758,7 @@ pub async fn alter_table(
             return alter_add_primary_key_shadow(db, name, columns).await;
         }
     }
-    // ALTER helpers persist catalog, row, and index changes independently. Keep
-    // the whole statement behind a private checkpoint so a later operation
-    // cannot expose changes made by an earlier one.
-    let implicit_transaction = !db.in_txn();
-    if implicit_transaction {
-        db.begin()?;
-    }
-    // ALTER helpers that rewrite a table scan a snapshot before staging new
-    // keys. Validate those scanned ranges at commit so a concurrent write
-    // cannot survive in an obsolete row/key layout.
-    db.require_serializable_validation()?;
-    // An implicit ALTER owns its whole transaction, so an error can discard it
-    // directly. Checkpoint logging would clone every rewritten key solely to
-    // support a partial rollback that can never be needed. Explicit user
-    // transactions still need a checkpoint to preserve earlier statements.
-    let checkpoint = if implicit_transaction {
-        None
-    } else {
-        Some(db.transaction_checkpoint()?)
-    };
-
-    match alter_table_inner(db, name, ops).await {
-        Ok(result) => {
-            if let Some(checkpoint) = checkpoint {
-                db.release_transaction_checkpoint(checkpoint)?;
-            }
-            if implicit_transaction {
-                db.commit().await?;
-            }
-            Ok(result)
-        }
-        Err(error) => {
-            if let Some(checkpoint) = checkpoint {
-                db.rollback_transaction_checkpoint(checkpoint)?;
-            }
-            if implicit_transaction {
-                db.rollback();
-            }
-            Err(error)
-        }
-    }
+    Box::pin(rename::Change::Alter(name, ops).apply(db)).await
 }
 
 fn rewrite_batch_rows() -> usize {
@@ -4363,35 +5838,17 @@ async fn alter_add_primary_key_shadow(
         let old_definition = definition.clone();
 
         if definition.has_pk() {
-            return Err(Error::Query("multiple primary keys are not allowed".into()));
+            return Err(Error::MultiplePrimaryKey);
         }
         if columns.is_empty() {
             return Err(Error::Query(
                 "ALTER TABLE ADD PRIMARY KEY requires at least one column".into(),
             ));
         }
-        let mut primary_columns = Vec::with_capacity(columns.len());
-        for column in columns {
-            let index = definition
-                .schema
-                .columns
-                .iter()
-                .position(|candidate| predicate::identifier_eq(&candidate.name, &column.value))
-                .ok_or_else(|| {
-                    Error::Catalog(
-                        CatalogError::UnknownColumn,
-                        format!("unknown column: {column}"),
-                    )
-                })?;
-            if primary_columns.contains(&index) {
-                return Err(Error::Query(format!(
-                    "duplicate column '{}' in primary key",
-                    column.value
-                )));
-            }
-            primary_columns.push(index);
-        }
+        let primary_columns = primary_key_columns(&mut definition, columns)?;
+        let before = definition.clone();
         definition.pk_cols = primary_columns;
+        refuse_json_keys(Some(&before), &definition)?;
         for &column in &definition.pk_cols {
             definition.schema.columns[column].nullable = false;
         }
@@ -4467,19 +5924,17 @@ async fn alter_add_primary_key_shadow(
         }
 
         let marker = generation_gc_key(&table, old_generation);
-        db.commit_write(
-            vec![
-                (catalog_key(&table), definition.encode()?),
-                (
-                    catalog::generation_key(&table),
-                    new_generation.to_le_bytes().to_vec(),
-                ),
-                (marker, generation_gc_value(&table, old_generation)?),
-                bump_wcount(db, &table).await?,
-            ],
-            vec![rowid_key(&table)],
-        )
-        .await?;
+        let (mut puts, mut deletes) = definition.stored()?;
+        deletes.push(rowid_key(&table));
+        puts.extend(vec![
+            (
+                catalog::generation_key(&table),
+                new_generation.to_le_bytes().to_vec(),
+            ),
+            (marker, generation_gc_value(&table, old_generation)?),
+            bump_wcount(db, &table).await?,
+        ]);
+        db.commit_write(puts, deletes).await?;
         db.commit().await?;
         Ok((old_generation, new_generation))
     }
@@ -4538,54 +5993,52 @@ async fn alter_table_inner(
     }
 
     let mut def = catalog::load(db, &tname).await?;
-    let mut persist_catalog = true;
+    let before = def.clone();
+    let defined = fkdef::Defined::load(db, &tname).await?;
+    let plan = altercols::plan(&def, ops)?;
+    let mut ops: Vec<&AlterTableOperation> = ops.iter().collect();
+    ops.sort_by_key(|op| altercols::phase(op));
+    let (ops, table_renames): (Vec<_>, Vec<_>) = ops
+        .into_iter()
+        .partition(|op| !matches!(op, AlterTableOperation::RenameTable { .. }));
+    let dropped_first = ops
+        .iter()
+        .take_while(|op| altercols::phase(op) == 0)
+        .count();
+    let mut regenerate = false;
 
-    for op in ops {
+    for (at, op) in ops.iter().enumerate() {
+        if at == dropped_first {
+            altercols::prepare_columns(db, &mut def, &plan).await?;
+        }
+        // Some of these read the table's definition from the catalog.
+        save_definition(db, &def).await?;
         match op {
             AlterTableOperation::AddColumn { column_def, .. } => {
-                alter_add_column(db, &mut def, column_def).await?
+                alter_add_column(db, &mut def, column_def).await?;
+                let options = column_def.options.iter().map(|option| &option.option);
+                if inline_unique(options.clone()) {
+                    add_inline_unique(db, name, &tname, &mut def, &column_def.name.value).await?;
+                }
+                add_inline_checks(db, &mut def, options).await?;
             }
-            AlterTableOperation::DropColumn { column_name, .. } => {
-                alter_drop_column(db, &mut def, &column_name.value).await?
-            }
-            AlterTableOperation::RenameColumn {
-                old_column_name,
-                new_column_name,
-            } => {
-                let i = def
-                    .schema
-                    .columns
-                    .iter()
-                    .position(|c| predicate::identifier_eq(&c.name, &old_column_name.value))
-                    .ok_or_else(|| {
-                        Error::Catalog(
-                            CatalogError::UnknownColumn,
-                            format!("unknown column: {old_column_name}"),
-                        )
-                    })?;
-                def.schema.columns[i].name = new_column_name.value.clone();
-            }
-            AlterTableOperation::RenameTable { table_name } => {
-                let new = stored_table_ident(db, table_name)?;
-                alter_rename_table(db, &mut def, &new).await?;
-                persist_catalog = false;
+            // Both done for all of the statement's columns at once.
+            AlterTableOperation::DropColumn { .. } | AlterTableOperation::RenameColumn { .. } => {}
+            AlterTableOperation::DropConstraint { name, .. } => {
+                altercols::drop_constraint(db, &mut def, &name.value).await?;
             }
             AlterTableOperation::ChangeColumn {
-                old_name,
                 new_name,
                 data_type,
                 options,
                 ..
             } => {
-                alter_change_column(
-                    db,
-                    &mut def,
-                    &old_name.value,
-                    Some(&new_name.value),
-                    data_type,
-                    options,
-                )
-                .await?;
+                regenerate = true;
+                alter_change_column(db, &mut def, &new_name.value, data_type, options).await?;
+                if inline_unique(options.iter()) {
+                    add_inline_unique(db, name, &tname, &mut def, &new_name.value).await?;
+                }
+                add_inline_checks(db, &mut def, options.iter()).await?;
             }
             AlterTableOperation::ModifyColumn {
                 col_name,
@@ -4593,11 +6046,17 @@ async fn alter_table_inner(
                 options,
                 ..
             } => {
-                alter_change_column(db, &mut def, &col_name.value, None, data_type, options)
-                    .await?;
+                regenerate = true;
+                alter_change_column(db, &mut def, &col_name.value, data_type, options).await?;
+                if inline_unique(options.iter()) {
+                    add_inline_unique(db, name, &tname, &mut def, &col_name.value).await?;
+                }
+                add_inline_checks(db, &mut def, options.iter()).await?;
             }
             AlterTableOperation::AlterColumn { column_name, op } => {
-                alter_column_op(db, &mut def, &column_name.value, op).await?;
+                regenerate |= matches!(op, AlterColumnOperation::SetDataType { .. });
+                let column = plan.current_name(&column_name.value);
+                alter_column_op(db, &mut def, column, op).await?;
             }
             // ADD INDEX / KEY / UNIQUE: build the equivalent index (with backfill)
             // via the CREATE INDEX path, then refresh the working definition.
@@ -4615,7 +6074,9 @@ async fn alter_table_inner(
                     ..
                 } = tc
                 {
+                    fkdef::check_lengths(fname.as_ref(), cols, referred_columns)?;
                     let ref_table = stored_table_ident(db, foreign_table)?;
+                    refuse_temp_foreign_key(&tname, &ref_table)?;
                     let mut fk_cols = Vec::new();
                     for ident in cols {
                         let i = def
@@ -4623,19 +6084,22 @@ async fn alter_table_inner(
                             .columns
                             .iter()
                             .position(|c| predicate::identifier_eq(&c.name, &ident.value))
-                            .ok_or_else(|| {
-                                Error::Catalog(
-                                    CatalogError::UnknownColumn,
-                                    format!("unknown foreign key column: {}", ident.value),
-                                )
-                            })?;
+                            .ok_or_else(|| fkdef::unknown_key_column(&ident.value))?;
                         fk_cols.push(i);
                     }
                     if !def.indexes.iter().any(|ix| fk_index_serves(ix, &fk_cols))
                         && def.pk_cols != fk_cols
                     {
+                        // Named after the key, or as an index without a name.
+                        let index = match fname {
+                            Some(key) => key.clone(),
+                            None => Ident::new(implicit_index_name(
+                                &def.schema.columns[fk_cols[0]].name,
+                                |n| index_name_taken(&def, n),
+                            )),
+                        };
                         let ci = CreateIndex {
-                            name: None,
+                            name: Some(ObjectName(vec![index])),
                             table_name: name.clone(),
                             using: None,
                             columns: cols
@@ -4657,12 +6121,24 @@ async fn alter_table_inner(
                         };
                         create_index(db, ci).await?;
                         def = catalog::load(db, &tname).await?;
+                        if let Some(index) = def.indexes.last().map(|index| index.name.clone()) {
+                            let implied = catalog::IndexExtra {
+                                implied: true,
+                                ..Default::default()
+                            };
+                            def.extras.set_index(&index, implied);
+                        }
                     }
+                    let key_name = fname.as_ref().map(|n| n.value.clone()).unwrap_or_else(|| {
+                        next_generated_name(
+                            client_table_name_of(&tname),
+                            "_ibfk_",
+                            def.foreign_keys.iter().map(|key| &key.name),
+                        )
+                    });
+                    refuse_taken_key_name(&def.foreign_keys, &key_name)?;
                     def.foreign_keys.push(ForeignKey {
-                        name: fname
-                            .as_ref()
-                            .map(|n| n.value.clone())
-                            .unwrap_or_else(|| format!("fk_{tname}_{}", def.foreign_keys.len())),
+                        name: key_name,
                         columns: fk_cols,
                         ref_table,
                         ref_columns: referred_columns.iter().map(|i| i.value.clone()).collect(),
@@ -4689,18 +6165,7 @@ async fn alter_table_inner(
                     expr,
                 } = tc
                 {
-                    let parsed = parse_scalar_expr(&expr.to_string())?;
-                    let ordinal = declared_checks(&def).len();
-                    let display = check_name
-                        .as_ref()
-                        .map(|n| n.value.clone())
-                        .unwrap_or_else(|| check_constraint_name(&def.name, ordinal));
-                    for (_, row) in collect_matches(db, &def, None, None).await? {
-                        if check_fails(&predicate::eval_row(&parsed, &def.schema, &row)?) {
-                            return Err(Error::CheckViolated(display));
-                        }
-                    }
-                    def.checks.push(expr.to_string());
+                    alter_add_check(db, &mut def, check_name.as_ref(), expr).await?;
                     continue;
                 }
                 let (idx_name, columns, unique) = match tc {
@@ -4725,6 +6190,18 @@ async fn alter_table_inner(
                         )))
                     }
                 };
+                // Unnamed, it is named as MySQL names it (see
+                // `implicit_index_name`), not `<table>_<cols>_idx`.
+                let idx_name = idx_name.or_else(|| {
+                    let first = columns
+                        .first()
+                        .and_then(|c| crate::indexddl::KeyPart::read(&c.value))?;
+                    Some({
+                        Ident::new(implicit_index_name(first.column, |n| {
+                            index_name_taken(&def, n)
+                        }))
+                    })
+                });
                 let ci = CreateIndex {
                     name: idx_name.map(|i| ObjectName(vec![i])),
                     table_name: name.clone(),
@@ -4750,25 +6227,234 @@ async fn alter_table_inner(
                 def = catalog::load(db, &tname).await?;
             }
             other => {
+                if matches!(other, AlterTableOperation::DropPrimaryKey) {
+                    fkdef::check_primary_key_drop(db, &def).await?;
+                }
                 return Err(Error::Unsupported(format!(
                     "ALTER operation not supported: {other}"
-                )))
+                )));
             }
         }
     }
 
-    if persist_catalog {
-        db.commit_write(vec![(catalog_key(&def.name), def.encode()?)], vec![])
-            .await?;
+    // `MODIFY`/`CHANGE` to JSON, or `ADD COLUMN j JSON UNIQUE`, keys a JSON
+    // column too; the whole statement rolls back on the error.
+    refuse_json_keys(Some(&before), &def)?;
+    save_definition(db, &def).await?;
+    altercols::settle(db, &mut def, &plan.order, regenerate).await?;
+    let changed = fkdef::Defined::load(db, &tname).await?;
+    fkdef::check_altered(db, &defined, &changed, |column| plan.earlier_name(column)).await?;
+    for op in table_renames {
+        let AlterTableOperation::RenameTable { table_name } = op else {
+            continue;
+        };
+        let new = object_ident(db, table_name)?;
+        if crate::session::is_temp_table_name(&new) {
+            return Err(Error::WrongTableName(new));
+        }
+        if crate::session::is_temp_table_name(&tname) {
+            // A temporary table keeps its stored name; only the name this
+            // session knows it by changes.
+            let old = object_ident(db, name)?;
+            if new != old && db.temp_table(&new).is_some() {
+                return Err(Error::Catalog(
+                    CatalogError::Exists,
+                    format!("table already exists: {new}"),
+                ));
+            }
+            db.forget_temp_table(&old);
+            db.register_temp_table(&new, &tname);
+            continue;
+        }
+        alter_rename_table(db, &mut def, &new).await?;
     }
     Ok(QueryResult::Affected(0))
+}
+
+/// Store `def` as it stands, for what reads it from the catalog next.
+async fn save_definition(db: &Session, def: &TableDef) -> Result<()> {
+    let (puts, deletes) = def.stored()?;
+    db.commit_write(puts, deletes).await
+}
+
+/// The positions in `columns` of the key parts `names`, and what they were
+/// declared with that is kept beside the index (see `indexddl::KeyPart`).
+fn key_columns<'a>(
+    columns: &[ColumnDef],
+    names: impl Iterator<Item = &'a str>,
+) -> Result<(Vec<usize>, catalog::IndexExtra)> {
+    let mut cols = Vec::new();
+    let mut extra = catalog::IndexExtra::default();
+    for name in names {
+        if let Some((comment, invisible)) = crate::indexddl::index_options(name) {
+            extra.comment = comment;
+            extra.invisible = invisible;
+            continue;
+        }
+        let part = crate::indexddl::KeyPart::read(name).ok_or_else(|| {
+            Error::Unsupported("a functional key part, an index over an expression".into())
+        })?;
+        let col = columns
+            .iter()
+            .position(|c| predicate::identifier_eq(&c.name, part.column))
+            .ok_or_else(|| {
+                Error::Raised(
+                    1072,
+                    format!("Key column '{}' doesn't exist in table", part.column),
+                )
+            })?;
+        if part.length.is_some() && !matches!(columns[col].ty, ColumnType::Text | ColumnType::Bytes)
+        {
+            return Err(Error::Raised(
+                1089,
+                "Incorrect prefix key; the used key part isn't a string, the used length is longer than the key part, or the storage engine doesn't support unique prefix keys".into(),
+            ));
+        }
+        cols.push(col);
+        extra.parts.push((part.length, part.desc));
+    }
+    if extra.parts.iter().all(|part| *part == (None, false)) {
+        extra.parts.clear();
+    }
+    Ok((cols, extra))
+}
+
+/// The columns of an added primary key, whose details go to `def`'s extras.
+fn primary_key_columns(def: &mut TableDef, names: &[Ident]) -> Result<Vec<usize>> {
+    let (cols, extra) = key_columns(&def.schema.columns, names.iter().map(|c| c.value.as_str()))?;
+    for (i, col) in cols.iter().enumerate() {
+        if cols[..i].contains(col) {
+            return Err(Error::Query(format!(
+                "duplicate column '{}' in primary key",
+                def.schema.columns[*col].name
+            )));
+        }
+    }
+    def.extras.set_index("PRIMARY", extra);
+    Ok(cols)
+}
+
+/// The name MySQL gives a key declared without one: its first column's,
+/// or `col_2`, `col_3`, ... when that is taken.
+fn implicit_index_name(column: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut name = column.to_string();
+    let mut suffix = 2;
+    while taken(&name) {
+        name = format!("{column}_{suffix}");
+        suffix += 1;
+    }
+    name
+}
+
+fn index_name_taken(def: &TableDef, name: &str) -> bool {
+    name.eq_ignore_ascii_case("PRIMARY")
+        || def
+            .indexes
+            .iter()
+            .any(|index| index.name.eq_ignore_ascii_case(name))
+}
+
+/// Whether a column definition says `UNIQUE` (not `PRIMARY KEY`).
+fn inline_unique<'a>(mut options: impl Iterator<Item = &'a ColumnOption>) -> bool {
+    options.any(|option| {
+        matches!(
+            option,
+            ColumnOption::Unique {
+                is_primary: false,
+                ..
+            }
+        )
+    })
+}
+
+/// The unique index an `ALTER TABLE ... ADD|MODIFY|CHANGE COLUMN c ... UNIQUE`
+/// declares, built as `ADD UNIQUE` builds one: over the existing rows, which
+/// must not repeat a value (1062). MySQL names it after the column, `c_2`,
+/// `c_3`, ... when that name is taken. The UNIQUE used to be dropped without
+/// a word, and the column took duplicates.
+async fn add_inline_unique(
+    db: &Session,
+    table: &ObjectName,
+    tname: &str,
+    def: &mut TableDef,
+    column: &str,
+) -> Result<()> {
+    // `create_index` reads the catalog: give it the column as altered so far.
+    db.commit_write(vec![(catalog_key(&def.name), def.encode()?)], vec![])
+        .await?;
+    let index_name = implicit_index_name(column, |name| index_name_taken(def, name));
+    let ci = CreateIndex {
+        name: Some(ObjectName(vec![Ident::new(index_name)])),
+        table_name: table.clone(),
+        using: None,
+        columns: vec![sqlparser::ast::OrderByExpr {
+            expr: Expr::Identifier(Ident::new(column)),
+            asc: None,
+            nulls_first: None,
+            with_fill: None,
+        }],
+        unique: true,
+        concurrently: false,
+        if_not_exists: false,
+        include: Vec::new(),
+        nulls_distinct: None,
+        with: Vec::new(),
+        predicate: None,
+    };
+    create_index(db, ci).await?;
+    *def = catalog::load(db, tname).await?;
+    Ok(())
+}
+
+/// `ALTER TABLE ... ADD CONSTRAINT name CHECK (expr)`: every row there is must
+/// pass it.
+async fn alter_add_check(
+    db: &Session,
+    def: &mut TableDef,
+    name: Option<&Ident>,
+    expr: &Expr,
+) -> Result<()> {
+    let parsed = parse_scalar_expr(&stored_expr(expr))?;
+    let mut checked = def.clone();
+    declare_check(
+        &mut checked,
+        name.map(|n| n.value.as_str()),
+        stored_expr(expr),
+    )?;
+    let display = declared_checks(&checked)
+        .pop()
+        .map(|(name, _)| name)
+        .unwrap_or_default();
+    for (_, row) in collect_matches(db, def, None, None).await? {
+        if check_fails(&predicate::eval_row(&parsed, &def.schema, &row)?) {
+            return Err(Error::CheckViolated(display));
+        }
+    }
+    *def = checked;
+    Ok(())
+}
+
+/// The `CHECK`s an `ALTER TABLE ... ADD|MODIFY|CHANGE COLUMN` has with the
+/// column, added as `ADD CHECK` adds one. They used to be dropped without a
+/// word.
+async fn add_inline_checks(
+    db: &Session,
+    def: &mut TableDef,
+    options: impl Iterator<Item = &ColumnOption>,
+) -> Result<()> {
+    for option in options {
+        if let ColumnOption::Check(expr) = option {
+            alter_add_check(db, def, None, expr).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Add a clustered primary key to a rowid table, re-keying every stored row and
 /// rebuilding secondary-index entries against the new clustered keys.
 async fn alter_add_primary_key(db: &Session, def: &mut TableDef, columns: &[Ident]) -> Result<()> {
     if def.has_pk() {
-        return Err(Error::Query("multiple primary keys are not allowed".into()));
+        return Err(Error::MultiplePrimaryKey);
     }
     if columns.is_empty() {
         return Err(Error::Query(
@@ -4776,36 +6462,14 @@ async fn alter_add_primary_key(db: &Session, def: &mut TableDef, columns: &[Iden
         ));
     }
 
-    let mut pk_cols = Vec::with_capacity(columns.len());
-    for column in columns {
-        let index = def
-            .schema
-            .columns
-            .iter()
-            .position(|candidate| predicate::identifier_eq(&candidate.name, &column.value))
-            .ok_or_else(|| {
-                Error::Catalog(
-                    CatalogError::UnknownColumn,
-                    format!("unknown column: {column}"),
-                )
-            })?;
-        if pk_cols.contains(&index) {
-            return Err(Error::Query(format!(
-                "duplicate column '{}' in primary key",
-                column.value
-            )));
-        }
-        pk_cols.push(index);
-    }
-
     let old_def = def.clone();
+    let pk_cols = primary_key_columns(def, columns)?;
     def.pk_cols = pk_cols;
     for &column in &def.pk_cols {
         def.schema.columns[column].nullable = false;
     }
 
-    let mut puts = vec![(catalog_key(&def.name), def.encode()?)];
-    let mut deletes = Vec::new();
+    let (mut puts, mut deletes) = def.stored()?;
     let mut clustered_keys = std::collections::HashSet::new();
     let pk_collations = def.pk_collations();
     let clustered_prefix = def.data_prefix();
@@ -4817,7 +6481,9 @@ async fn alter_add_primary_key(db: &Session, def: &mut TableDef, columns: &[Iden
     let prefix = old_def.data_prefix();
     let mut cursor = None;
     loop {
-        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let batch = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if batch.is_empty() {
             break;
         }
@@ -4900,11 +6566,11 @@ fn options_to_meta(options: &[ColumnOption]) -> (bool, ColMeta) {
             ColumnOption::Unique {
                 is_primary: true, ..
             } => nullable = false,
-            ColumnOption::Default(e) => meta.default = Some(e.to_string()),
+            ColumnOption::Default(e) => meta.default = Some(stored_expr(e)),
             ColumnOption::Generated {
                 generation_expr: Some(e),
                 ..
-            } => meta.generated = Some(e.to_string()),
+            } => meta.generated = Some(stored_expr(e)),
             ColumnOption::DialectSpecific(tokens)
                 if tokens
                     .iter()
@@ -4918,6 +6584,35 @@ fn options_to_meta(options: &[ColumnOption]) -> (bool, ColMeta) {
     (nullable, meta)
 }
 
+/// What a column's options say that is kept in [`catalog::TableExtras`].
+fn column_extras(
+    column: &str,
+    data_type: &DataType,
+    options: &[ColumnOption],
+) -> Result<catalog::ColumnExtra> {
+    let mut extra = catalog::ColumnExtra::default();
+    for option in options {
+        match option {
+            ColumnOption::Comment(comment) => extra.comment = comment.clone(),
+            ColumnOption::OnUpdate(expr) => {
+                extra.on_update = Some(onupdate::clause(column, data_type, expr)?)
+            }
+            ColumnOption::Generated {
+                generation_expr: Some(_),
+                generation_expr_mode,
+                ..
+            } => {
+                extra.stored = Some(matches!(
+                    generation_expr_mode,
+                    Some(sqlparser::ast::GeneratedExpressionMode::Stored)
+                ))
+            }
+            _ => {}
+        }
+    }
+    Ok(extra)
+}
+
 fn option_collation(option: &ColumnOption) -> Option<elyra_core::Collation> {
     match option {
         // sqlparser 0.53's CHANGE/MODIFY path retains CHARACTER SET but not
@@ -4928,11 +6623,12 @@ fn option_collation(option: &ColumnOption) -> Option<elyra_core::Collation> {
 }
 
 /// `MODIFY COLUMN` / `CHANGE COLUMN`: retype, rename, and reset options.
+///
+/// The column goes by its new name already (see [`altercols::rename_columns`]).
 async fn alter_change_column(
     db: &Session,
     def: &mut TableDef,
-    old: &str,
-    new_name: Option<&str>,
+    column_name: &str,
     data_type: &DataType,
     options: &[ColumnOption],
 ) -> Result<()> {
@@ -4941,16 +6637,17 @@ async fn alter_change_column(
         .schema
         .columns
         .iter()
-        .position(|c| predicate::identifier_eq(&c.name, old))
+        .position(|c| predicate::identifier_eq(&c.name, column_name))
         .ok_or_else(|| {
             Error::Catalog(
                 CatalogError::UnknownColumn,
-                format!("unknown column: {old}"),
+                format!("unknown column: {column_name}"),
             )
         })?;
 
+    crate::convert::check_number_column(column_name, data_type)?;
     let new_ty = map_type(data_type)?;
-    let declared_type = declaration_from_data_type(data_type)?;
+    let declared_type = altered_declaration(db, &def.name, data_type).await?;
     let old_ty = def.schema.columns[i].ty.clone();
     let old_collation = def.schema.columns[i].collation;
     // A text column redefined without a collation takes the table's, as in
@@ -4973,8 +6670,23 @@ async fn alter_change_column(
             "cannot change the collation of a primary key column".into(),
         ));
     }
-    let (nullable, meta) = options_to_meta(options);
-    let column_name = new_name.unwrap_or(&def.schema.columns[i].name).to_string();
+    let mut checked = options.to_vec();
+    check_literal_defaults(
+        column_name,
+        data_type,
+        &mut checked,
+        new_collation,
+        db.strict_sql_mode(),
+    )?;
+    let (mut nullable, meta) = options_to_meta(&checked);
+    if def.pk_cols.contains(&i) {
+        refuse_nullable_key(options)?;
+        nullable = false;
+    }
+    let extra = column_extras(column_name, data_type, options)?;
+    let column_name = def.schema.columns[i].name.clone();
+    check_int_default(&column_name, data_type, options)?;
+    check_temporal_default(&column_name, data_type, options, db.strict_sql_mode())?;
     validate_column_change(
         db,
         def,
@@ -4988,9 +6700,7 @@ async fn alter_change_column(
         },
     )
     .await?;
-    if let Some(nn) = new_name {
-        def.schema.columns[i].name = nn.to_string();
-    }
+    def.extras.set_column(&column_name, extra);
     // An ENUM / SET column's membership is a CHECK: replace the column's old
     // one (if it had one) with the new type's, so `MODIFY e ENUM('a','b')`
     // enforces it like `CREATE TABLE` does -- it used to enforce nothing.
@@ -5003,8 +6713,8 @@ async fn alter_change_column(
     def.schema.columns[i].nullable = nullable;
     def.schema.columns[i].ty = new_ty.clone();
     def.col_meta[i] = meta;
-    if new_ty != old_ty {
-        recoerce_column(db, def, i).await?;
+    if new_ty != old_ty || needs_refit(&def.schema.columns[i], &declared_type) {
+        recoerce_column(db, def, i, &declared_type).await?;
     }
     if new_collation != old_collation {
         def.schema.columns[i].collation = new_collation;
@@ -5108,6 +6818,10 @@ pub async fn convert_table_collation(
         for index in &mut def.indexes {
             index.col_collations = index.cols.iter().map(|&c| schema_collations[c]).collect();
         }
+        let before = fkdef::Defined::load(db, table).await?;
+        let declared = catalog::load_declarations(db, table).await?;
+        let after = fkdef::Defined::new(def.clone(), declared);
+        fkdef::check_altered(db, &before, &after, str::to_string).await?;
         rebuild_indexes_for_columns(db, &def, &changed).await?;
     }
     set_table_collation(db, table, collation).await
@@ -5134,7 +6848,16 @@ async fn alter_column_op(
         })?;
     match op {
         AlterColumnOperation::SetDefault { value } => {
-            def.col_meta[i].default = Some(value.to_string())
+            let bits = catalog::load_widths(db, &def.name)
+                .await?
+                .and_then(|widths| widths.bits.get(i).copied().flatten());
+            if let Some(bits) = bits {
+                let unsigned = matches!(def.schema.columns[i].ty, ColumnType::UInt);
+                check_int_default_expr(&def.schema.columns[i].name, bits, unsigned, value)?;
+            }
+            let mut value = value.clone();
+            check_literal_default(&def.schema.columns[i], &mut value, db.strict_sql_mode())?;
+            def.col_meta[i].default = Some(stored_expr(&value))
         }
         AlterColumnOperation::DropDefault => def.col_meta[i].default = None,
         AlterColumnOperation::SetNotNull => {
@@ -5153,8 +6876,9 @@ async fn alter_column_op(
         }
         AlterColumnOperation::DropNotNull => def.schema.columns[i].nullable = true,
         AlterColumnOperation::SetDataType { data_type, .. } => {
+            crate::convert::check_number_column(&def.schema.columns[i].name, data_type)?;
             let new_ty = map_type(data_type)?;
-            let declared_type = declaration_from_data_type(data_type)?;
+            let declared_type = altered_declaration(db, &def.name, data_type).await?;
             let old_ty = def.schema.columns[i].ty.clone();
             if def.pk_cols.contains(&i) && new_ty != old_ty {
                 return Err(Error::Unsupported(
@@ -5177,8 +6901,8 @@ async fn alter_column_op(
             )
             .await?;
             def.schema.columns[i].ty = new_ty.clone();
-            if new_ty != old_ty {
-                recoerce_column(db, def, i).await?;
+            if new_ty != old_ty || needs_refit(&def.schema.columns[i], &declared_type) {
+                recoerce_column(db, def, i, &declared_type).await?;
             }
             adjust_widths(db, &def.name, i, WidthOp::Set(declared_int_bits(data_type))).await?;
             adjust_declarations(db, &def.name, i, DeclarationOp::Set(declared_type)).await?;
@@ -5220,14 +6944,15 @@ async fn validate_column_change(
     column: usize,
     change: &ColumnChange<'_>,
 ) -> Result<()> {
-    if !db.strict_sql_mode() {
+    let strict = db.strict_sql_mode();
+    if !strict {
         return Ok(());
     }
-    let width = declared_int_bits(change.data_type)
-        .map(|bits| int_bounds(bits, matches!(change.ty, ColumnType::UInt)));
     let member = member_check(change.name, change.data_type)
         .map(|check| parse_scalar_expr(&check))
         .transpose()?;
+    let mut changed = ColumnDef::new(change.name, change.ty.clone(), true);
+    change.declaration.describe(&mut changed, true);
     let member_schema = Schema::new(vec![ColumnDef::new(change.name, change.ty.clone(), true)]);
     // MySQL truncates a string kept in the same type (`VARCHAR(10)` to
     // `VARCHAR(3)`) with 1265, and refuses one converted from another type
@@ -5255,6 +6980,14 @@ async fn validate_column_change(
             }
             continue;
         }
+        // `recoerce_column` refuses the first it cannot hold.
+        if is_number(change.ty) {
+            continue;
+        }
+        let value = match &changed.result_metadata.members {
+            Some(_) => assign::to_column(value, &changed, || Source::COMPUTED),
+            None => value,
+        };
         let coerced = match coerce(value.clone(), change.ty, change.name) {
             Ok(coerced) => coerced,
             Err(Error::Type(_) | Error::IncorrectValue(_)) if temporal.is_some() => {
@@ -5273,19 +7006,6 @@ async fn validate_column_change(
             }
             Err(other) => return Err(other),
         };
-        if let Some((lo, hi)) = width {
-            let n = match &coerced {
-                Value::Int(v) => Some(i128::from(*v)),
-                Value::UInt(v) => Some(i128::from(*v)),
-                _ => None,
-            };
-            if n.is_some_and(|n| n < lo || n > hi) {
-                return Err(Error::OutOfRange(format!(
-                    "Out of range value for column '{}' at row {row_number}",
-                    change.name
-                )));
-            }
-        }
         match check_declared_character_length(change.declaration, &coerced, change.name, row_number)
         {
             Err(Error::DataTooLong(_)) if same_string_type => {
@@ -5306,23 +7026,159 @@ async fn validate_column_change(
     Ok(())
 }
 
-/// Re-coerce column `i` of every row to its (new) type, maintaining indexes.
-async fn recoerce_column(db: &Session, def: &TableDef, i: usize) -> Result<()> {
+/// Whether a column changed to `declared` needs its values refitted even
+/// when its storage type stays: a `BINARY(n)` is padded, and a string with a
+/// declared length cut to it, and a number held to a new `UNSIGNED` or the
+/// range of a FLOAT. A new `(M,D)` alone changes how a FLOAT or DOUBLE is
+/// sent and leaves the values unchecked, as in MySQL. `column` still has what
+/// it was declared with.
+fn needs_refit(column: &ColumnDef, declared: &catalog::ColumnDeclaration) -> bool {
+    let kind = |number: Option<elyra_core::DeclaredNumber>| {
+        number.map_or((false, false), |n| (n.unsigned, n.single))
+    };
+    binary_width(declared).is_some()
+        || declared_string_limit(declared).is_some()
+        || kind(column.result_metadata.number) != kind(crate::numtype::declared_number(declared))
+        || declared.data_type == "bit"
+        || {
+            let mut changed = column.clone();
+            declared.describe(&mut changed, true);
+            crate::vartype::integer_bits(&changed) < crate::vartype::integer_bits(column)
+                || changed.result_metadata.year != column.result_metadata.year
+                || (changed.result_metadata.members.is_some()
+                    && changed.result_metadata.members != column.result_metadata.members)
+        }
+}
+
+/// The number `text` is when its column becomes a BIT.
+fn bit_from_text(text: &str, strict: bool) -> Result<Value> {
+    let number = crate::convert::integer_text(text);
+    if number.truncated {
+        let message = format!("Truncated incorrect INTEGER value: '{text}'");
+        if strict {
+            return Err(Error::Raised(1292, message));
+        }
+        diag::warning(1292, || message);
+    }
+    Ok(Value::UInt(number.bits))
+}
+
+/// Re-coerce column `i` of every row to its (new) type, maintaining indexes;
+/// fit a string to its declared length as an INSERT would (outside strict
+/// mode `MODIFY t TINYTEXT` keeps a TEXT's first 255 bytes, as MySQL does;
+/// in strict mode [`validate_column_change`] has refused it); and pad it when
+/// it is now a `BINARY(n)`: `MODIFY b BINARY(5)` pads a `BINARY(3)`'s
+/// `X'780000'` to `X'7800000000'`, as MySQL does. A padded or cut
+/// primary-key column moves its row to the new key.
+async fn recoerce_column(
+    db: &Session,
+    def: &TableDef,
+    i: usize,
+    declared: &catalog::ColumnDeclaration,
+) -> Result<()> {
+    let pad = binary_width(declared);
+    let limit = declared_string_limit(declared);
+    let cut = !db.strict_sql_mode();
     let all = collect_matches(db, def, None, None).await?;
-    let col = &def.schema.columns[i];
+    let mut col = def.schema.columns[i].clone();
+    let copied = Source::column(Some(&col));
+    declared.describe(&mut col, true);
+    let col = &col;
+    let in_pk = def.has_pk() && def.pk_cols.contains(&i);
+    let mut keys: std::collections::HashSet<Vec<u8>> =
+        all.iter().map(|(key, _)| key.clone()).collect();
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
-    for (key, old_row) in all {
-        let coerced = coerce(old_row[i].clone(), &col.ty, &col.name)?;
+    // A unique index on the column must still hold: two values cut or
+    // padded to one are 1062, as MySQL refuses the ALTER. Every row's
+    // entries are claimed, changed or not, before anything is written.
+    let unique = def
+        .indexes
+        .iter()
+        .any(|index| index.unique && !index.vector && index.cols.contains(&i));
+    let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
+    for (row_index, (key, old_row)) in all.into_iter().enumerate() {
+        let mut coerced = match is_fitted_number(col) {
+            true => {
+                // Text is read as a number here, and as its bytes where it
+                // is written to a BIT.
+                let old = match (&old_row[i], col.result_metadata.bit) {
+                    (Value::Text(text), Some(_)) => bit_from_text(text, !cut)?,
+                    (old, _) if col.result_metadata.year => {
+                        assign::to_column(old.clone(), col, || copied)
+                    }
+                    (old, _) => old.clone(),
+                };
+                assigned_value(!cut, old, col, row_index + 1)?
+            }
+            false => {
+                let old = assign::to_column(old_row[i].clone(), col, || copied);
+                match old {
+                    Value::Bytes(bytes) if col.ty == ColumnType::Text => {
+                        crate::vartype::text_of_bytes(bytes, col, !cut, row_index + 1)?
+                    }
+                    old => coerce(old, &col.ty, &col.name)?,
+                }
+            }
+        };
+        if let (Some(members), Value::Text(text)) = (col.result_metadata.members, &coerced) {
+            if members.find(text, col.collation).is_none() {
+                // MySQL has no warning for a 0 that becomes an ENUM.
+                let zero =
+                    !matches!(old_row[i], Value::Text(_)) && old_row[i].as_f64() == Some(0.0);
+                if !zero {
+                    diag::warning(1265, || {
+                        format!(
+                            "Data truncated for column '{}' at row {}",
+                            col.name,
+                            row_index + 1
+                        )
+                    });
+                }
+                coerced = Value::Text(assign::cut_to_members(text, members, col.collation));
+            }
+        }
+        if let Some(limit) = limit {
+            fit_declared_string_noting(limit, &mut coerced, cut, &col.name, row_index + 1);
+        }
+        if let Some(width) = pad {
+            pad_binary(&mut coerced, width);
+        }
+        if unique {
+            let mut row = old_row.clone();
+            row[i] = coerced.clone();
+            for probe in index::unique_probe_keys(def, &row)? {
+                if !claimed.insert(probe.clone()) {
+                    return Err(duplicate_entry(def, &row, &probe));
+                }
+            }
+        }
         if coerced == old_row[i] {
             continue;
         }
         let mut new_row = old_row.clone();
         new_row[i] = coerced;
         deletes.extend(index::entry_keys_for_row(def, &old_row, &key)?);
-        let entries = index::entries_for_row(def, &new_row, &key)?;
+        let new_key = if in_pk {
+            let pk_vals: Vec<Value> = def.pk_cols.iter().map(|&c| new_row[c].clone()).collect();
+            data_key(
+                &def.storage_name(),
+                &keyenc::encode_key_coll(&pk_vals, &def.pk_collations())?,
+            )
+        } else {
+            key.clone()
+        };
+        if new_key != key {
+            // Two keys that differed only in what padding makes equal.
+            if !keys.insert(new_key.clone()) {
+                return Err(duplicate_entry(def, &new_row, &new_key));
+            }
+            keys.remove(&key);
+            deletes.push(key);
+        }
+        let entries = index::entries_for_row(def, &new_row, &new_key)?;
         let enc = bincode::serialize(&new_row).map_err(|e| Error::Storage(e.to_string()))?;
-        puts.push((key, enc));
+        puts.push((new_key, enc));
         puts.extend(entries);
     }
     if !puts.is_empty() {
@@ -5372,6 +7228,23 @@ enum WidthOp {
     Set(Option<u8>),
 }
 
+/// The declaration ALTER gives a column of `table` declared `data_type`. A
+/// table without stored declarations (from before they were stored, or
+/// `CREATE TABLE ... SELECT` before this release) keeps none, so its TEXT
+/// never gets the 65,535-byte limit: its rows are not cut or refused for it
+/// either (see [`adjust_declarations`]).
+async fn altered_declaration(
+    db: &Session,
+    table: &str,
+    data_type: &DataType,
+) -> Result<catalog::ColumnDeclaration> {
+    let mut declaration = declaration_from_data_type(data_type)?;
+    if declaration.data_type == "text" && catalog::load_declarations(db, table).await?.is_none() {
+        declaration.unlimited_text = true;
+    }
+    Ok(declaration)
+}
+
 /// Keep declared-type metadata positional with schema columns. As with integer
 /// widths, a missing sidecar identifies a catalog written before this feature;
 /// do not create one during ALTER because that would fabricate declarations the
@@ -5403,10 +7276,7 @@ async fn adjust_declarations(
         }
     }
     db.commit_write(
-        vec![(
-            catalog::coldecl_key(table),
-            bincode::serialize(&declarations).map_err(|e| Error::Storage(e.to_string()))?,
-        )],
+        vec![(catalog::coldecl_key(table), declarations.encode()?)],
         vec![],
     )
     .await
@@ -5440,14 +7310,33 @@ async fn alter_add_column(
             format!("Duplicate column name '{}'", col.name.value),
         ));
     }
+    crate::convert::check_number_column(&col.name.value, &col.data_type)?;
     let ty = map_type(&col.data_type)?;
-    let declared_type = declaration_from_data_type(&col.data_type)?;
-    let options = col
+    let declared_type = altered_declaration(db, &def.name, &col.data_type).await?;
+    let mut options = col
         .options
         .iter()
         .map(|option| option.option.clone())
         .collect::<Vec<_>>();
+    check_int_default(&col.name.value, &col.data_type, &options)?;
+    check_literal_defaults(
+        &col.name.value,
+        &col.data_type,
+        &mut options,
+        match &col.collation {
+            Some(named) => map_collation(named),
+            None => catalog::load_table_collation(db, &def.name).await?,
+        },
+        db.strict_sql_mode(),
+    )?;
     let (nullable, meta) = options_to_meta(&options);
+    let extra = column_extras(&col.name.value, &col.data_type, &options)?;
+    check_temporal_default(
+        &col.name.value,
+        &col.data_type,
+        &options,
+        db.strict_sql_mode(),
+    )?;
     let is_primary = options.iter().any(|option| {
         matches!(
             option,
@@ -5457,8 +7346,16 @@ async fn alter_add_column(
             }
         )
     });
+    // `ADD COLUMN j JSON UNIQUE` (or PRIMARY KEY) keys a JSON column: 3152.
+    if matches!(ty, ColumnType::Json)
+        && options
+            .iter()
+            .any(|option| matches!(option, ColumnOption::Unique { .. }))
+    {
+        return Err(Error::JsonKey(col.name.value.clone()));
+    }
     if is_primary && def.has_pk() {
-        return Err(Error::Query("multiple primary keys are not allowed".into()));
+        return Err(Error::MultiplePrimaryKey);
     }
     if meta.auto_increment && !is_primary {
         return Err(Error::Unsupported(
@@ -5471,7 +7368,17 @@ async fn alter_add_column(
             ColumnOption::Default(expression) => Some(expression),
             _ => None,
         })
-        .map(|expression| coerce(eval_expr(expression)?, &ty, &col.name.value))
+        .map(|expression| {
+            let value = eval_expr(expression)?;
+            let column = declared_column(&col.name.value, &col.data_type)?;
+            let value = assign::to_column(value, &column, || {
+                Source::of(expression, &Schema::new(Vec::new()))
+            });
+            match is_fitted_number(&column) {
+                true => diag::quiet(|| assigned_value(db.strict_sql_mode(), value, &column, 1)),
+                false => coerce(value, &ty, &col.name.value),
+            }
+        })
         .transpose()?;
     if !nullable && explicit_default.as_ref().is_some_and(Value::is_null) && !meta.auto_increment {
         return Err(Error::Query(format!(
@@ -5495,6 +7402,10 @@ async fn alter_add_column(
     if db.strict_sql_mode() {
         check_declared_character_length(&declared_type, &default, &col.name.value, 1)?;
     }
+    let mut default = default;
+    if let Some(width) = binary_width(&declared_type) {
+        pad_binary(&mut default, width);
+    }
     ensure_col_meta(def);
     let new_column = def.schema.columns.len();
     let collation = column_collation(
@@ -5515,14 +7426,25 @@ async fn alter_add_column(
         result_metadata: Default::default(),
     });
     def.col_meta.push(meta.clone());
+    def.extras.set_column(&col.name.value, extra);
     if is_primary {
         def.pk_cols = vec![new_column];
     }
 
+    // The rows there are have the value of a generated column too.
+    let generated = meta
+        .generated
+        .as_deref()
+        .map(parse_scalar_expr)
+        .transpose()?;
+    let mut described = def.schema.columns[new_column].clone();
+    declared_type.describe(&mut described, true);
     let mut puts = vec![(catalog_key(&def.name), def.encode()?)];
     let mut deletes = Vec::new();
     let mut auto_increment = 0i64;
-    for (old_key, mut row) in rows {
+    let mut check = db.cancel_check();
+    for (row_index, (old_key, mut row)) in rows.into_iter().enumerate() {
+        check.tick()?;
         if is_primary {
             deletes.extend(index::entry_keys_for_row(&old_def, &row, &old_key)?);
         }
@@ -5533,6 +7455,10 @@ async fn alter_add_column(
             default.clone()
         };
         row.push(value);
+        if let Some(expression) = &generated {
+            let value = predicate::eval_row(expression, &def.schema, &row)?;
+            row[new_column] = coerce_assigned(db, value, &described, false, row_index + 1)?;
+        }
         let new_key = if is_primary {
             let primary_values = def
                 .pk_cols
@@ -5599,6 +7525,10 @@ fn mysql_implicit_alter_value(ty: &ColumnType) -> Option<Value> {
     }
 }
 
+/// Drop column `name`: its values go from every row, and it from the indexes
+/// that have it. An index left without columns goes; the others are rebuilt
+/// over what they have left, as in MySQL -- which a UNIQUE one must still be
+/// unique over (1062). They used to be dropped whole.
 async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Result<()> {
     let idx = def
         .schema
@@ -5611,64 +7541,57 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
                 format!("unknown column: {name}"),
             )
         })?;
-    if def.pk_cols.contains(&idx) {
-        return Err(Error::Unsupported(
-            "cannot drop a primary key column".into(),
-        ));
-    }
     if let Some(foreign_key) = def
         .foreign_keys
         .iter()
         .find(|foreign_key| foreign_key.columns.contains(&idx))
     {
-        return Err(Error::Unsupported(format!(
-            "cannot drop column `{name}`: needed in foreign key constraint `{}`",
-            foreign_key.name
-        )));
+        return Err(Error::Raised(
+            1828,
+            format!(
+                "Cannot drop column '{name}': needed in a foreign key constraint '{}'",
+                foreign_key.name
+            ),
+        ));
+    }
+    for child in catalog::list_tables(db).await? {
+        for foreign_key in &catalog::load(db, &child).await?.foreign_keys {
+            if foreign_key.ref_table.eq_ignore_ascii_case(&def.name)
+                && foreign_key
+                    .ref_columns
+                    .iter()
+                    .any(|column| predicate::identifier_eq(column, name))
+            {
+                return Err(Error::Raised(
+                    1829,
+                    format!(
+                        "Cannot drop column '{name}': needed in a foreign key constraint '{}' of table '{child}'",
+                        foreign_key.name
+                    ),
+                ));
+            }
+        }
     }
 
-    let dropped_indexes = def
+    if def.pk_cols.contains(&idx) {
+        return Err(Error::Unsupported(
+            "cannot drop a primary key column".into(),
+        ));
+    }
+    let had_column = def
         .indexes
         .iter()
         .filter(|index| index.cols.contains(&idx))
-        .cloned()
+        .map(|index| index.name.clone())
         .collect::<Vec<_>>();
-    let dropped_index_names = dropped_indexes
-        .iter()
-        .map(|index| index.name.as_str())
-        .collect::<Vec<_>>();
-    let deletes = collect_index_entry_keys(db, &def.name, &dropped_index_names).await?;
+    let names = had_column.iter().map(String::as_str).collect::<Vec<_>>();
+    let deletes = collect_index_entry_keys(db, &def.name, &names).await?;
+    db.commit_write(Vec::new(), deletes).await?;
     if idx < def.col_meta.len() {
         def.col_meta.remove(idx);
     }
-
-    // Rewrite rows without the dropped position.
-    let prefix = def.data_prefix();
-    let mut cursor: Option<Vec<u8>> = None;
-    let mut puts = Vec::new();
-    loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
-        if chunk.is_empty() {
-            break;
-        }
-        let last = chunk.len() < 4096;
-        cursor = chunk.last().map(|(k, _)| k.clone());
-        for (k, v) in chunk {
-            let mut row: Vec<Value> = rowdec::decode_row(&v)?;
-            if idx < row.len() {
-                row.remove(idx);
-            }
-            puts.push((
-                k,
-                bincode::serialize(&row).map_err(|e| Error::Storage(e.to_string()))?,
-            ));
-        }
-        if last {
-            break;
-        }
-    }
+    def.extras.set_column(name, catalog::ColumnExtra::default());
     def.schema.columns.remove(idx);
-    def.indexes.retain(|index| !index.cols.contains(&idx));
     // Shift key/index column positions above the removed one.
     let shift = |c: &mut usize| {
         if *c > idx {
@@ -5676,33 +7599,87 @@ async fn alter_drop_column(db: &Session, def: &mut TableDef, name: &str) -> Resu
         }
     };
     def.pk_cols.iter_mut().for_each(shift);
-    for i in &mut def.indexes {
-        i.cols.iter_mut().for_each(shift);
+    for index in &mut def.indexes {
+        if let Some(at) = index.cols.iter().position(|&c| c == idx) {
+            index.cols.remove(at);
+            if at < index.col_collations.len() {
+                index.col_collations.remove(at);
+            }
+            let mut extra = def.extras.index(&index.name).cloned().unwrap_or_default();
+            if at < extra.parts.len() {
+                extra.parts.remove(at);
+            }
+            if index.cols.is_empty() {
+                extra = Default::default();
+            }
+            def.extras.set_index(&index.name, extra);
+            index.indexes_nulls = index.cols.len() == 1 && !index.vector && !index.fulltext;
+        }
+        index.cols.iter_mut().for_each(shift);
     }
+    def.indexes.retain(|index| !index.cols.is_empty());
     for foreign_key in &mut def.foreign_keys {
         foreign_key.columns.iter_mut().for_each(shift);
     }
-    puts.push(bump_wcount(db, &def.name).await?);
-    db.commit_write(puts, deletes).await?;
+    let rebuilt = TableDef {
+        indexes: def
+            .indexes
+            .iter()
+            .filter(|index| had_column.contains(&index.name))
+            .cloned()
+            .collect(),
+        ..def.clone()
+    };
+
+    // Rewrite rows without the dropped position.
+    let mut claimed: std::collections::HashSet<Vec<u8>> = Default::default();
+    let prefix = def.data_prefix();
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
+        let last = chunk.len() < 4096;
+        cursor = chunk.last().map(|(k, _)| k.clone());
+        let mut puts = Vec::with_capacity(chunk.len());
+        for (k, v) in chunk {
+            let mut row: Vec<Value> = rowdec::decode_row(&v)?;
+            if idx < row.len() {
+                row.remove(idx);
+            }
+            if !rebuilt.indexes.is_empty() {
+                for probe in index::unique_probe_keys(&rebuilt, &row)? {
+                    if !claimed.insert(probe.clone()) {
+                        return Err(duplicate_entry(&rebuilt, &row, &probe));
+                    }
+                }
+                puts.extend(index::entries_for_row(&rebuilt, &row, &k)?);
+            }
+            puts.push((
+                k,
+                bincode::serialize(&row).map_err(|e| Error::Storage(e.to_string()))?,
+            ));
+        }
+        db.commit_write(puts, Vec::new()).await?;
+        if last {
+            break;
+        }
+    }
+    let wcount = bump_wcount(db, &def.name).await?;
+    db.commit_write(vec![wcount], Vec::new()).await?;
     adjust_widths(db, &def.name, idx, WidthOp::Remove).await?;
     adjust_declarations(db, &def.name, idx, DeclarationOp::Remove).await?;
-    Ok(())
-}
-
-pub async fn rename_table(db: &Session, old: &str, new: &str) -> Result<QueryResult> {
-    let mut def = catalog::load(db, old).await?;
-    alter_rename_table(db, &mut def, new).await?;
-    Ok(QueryResult::Affected(0))
+    save_definition(db, def).await
 }
 
 async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Result<()> {
-    if catalog::exists(db, new).await? {
-        return Err(Error::Catalog(
-            CatalogError::Exists,
-            format!("table already exists: {new}"),
+    rename::refuse_taken_name(db, new).await?;
+    let old = def.name.clone();
+    if db.get(catalog::matview_key(&old)).await?.is_some() {
+        return Err(Error::Unsupported(
+            "renaming a materialized view; drop it and create it under its new name".into(),
         ));
     }
-    let old = def.name.clone();
     let old_generation = def.storage_generation;
     let old_prefix = catalog::data_prefix_generation(&old, old_generation);
     let target_generation = db
@@ -5718,6 +7695,15 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
         if foreign_key.ref_table.eq_ignore_ascii_case(&old) {
             foreign_key.ref_table = new.to_string();
         }
+        // A generated name follows the table's, as in MySQL.
+        if let Some(n) = generated_number(&old, "_ibfk_", &foreign_key.name) {
+            foreign_key.name = format!("{new}_ibfk_{n}");
+        }
+    }
+    for (_, name) in &mut def.extras.check_names {
+        if let Some(n) = generated_number(&old, "_chk_", name) {
+            *name = format!("{new}_chk_{n}");
+        }
     }
 
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -5727,7 +7713,7 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
     let mut cursor: Option<Vec<u8>> = None;
     loop {
         let chunk = db
-            .scan_batch(old_prefix.clone(), cursor.clone(), 4096)
+            .statement_batch(old_prefix.clone(), cursor.clone(), 4096)
             .await?;
         if chunk.is_empty() {
             break;
@@ -5758,7 +7744,7 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
         let mut cursor: Option<Vec<u8>> = None;
         loop {
             let chunk = db
-                .scan_batch(old_index_prefix.clone(), cursor.clone(), 4096)
+                .statement_batch(old_index_prefix.clone(), cursor.clone(), 4096)
                 .await?;
             if chunk.is_empty() {
                 break;
@@ -5785,7 +7771,9 @@ async fn alter_rename_table(db: &Session, def: &mut TableDef, new: &str) -> Resu
             old_generation.to_le_bytes().to_vec(),
         ));
     }
-    puts.push((catalog_key(new), def.encode()?));
+    let (definition, _) = def.stored()?;
+    puts.extend(definition);
+    deletes.push(catalog::tblextra_key(&old));
     if target_generation != 0 {
         puts.push((
             catalog::generation_key(new),
@@ -5903,7 +7891,9 @@ pub async fn create_fulltext_index(
     let prefix = def.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -5930,6 +7920,41 @@ pub async fn create_fulltext_index(
     Ok(QueryResult::Affected(0))
 }
 
+/// The keys of `def` that cover a JSON column, by name (`PRIMARY` for the
+/// primary key), each with its first JSON column.
+fn json_keys(def: &TableDef) -> Vec<(String, String)> {
+    let json_col = |cols: &[usize]| {
+        cols.iter()
+            .map(|&i| &def.schema.columns[i])
+            .find(|c| matches!(c.ty, ColumnType::Json))
+            .map(|c| c.name.clone())
+    };
+    let primary = json_col(&def.pk_cols).map(|col| ("PRIMARY".to_string(), col));
+    let secondary = def
+        .indexes
+        .iter()
+        .filter(|index| !index.vector && !index.fulltext)
+        .filter_map(|index| json_col(&index.cols).map(|col| (index.name.to_lowercase(), col)));
+    primary.into_iter().chain(secondary).collect()
+}
+
+/// Refuse a key on a JSON column, as MySQL does (3152). A key `before`
+/// already had on JSON -- built by an older ElyraSQL -- is left alone, so a
+/// table that has one can still be altered (and the key dropped); the planner
+/// does not read it (`TableDef::has_json_col`).
+fn refuse_json_keys(before: Option<&TableDef>, after: &TableDef) -> Result<()> {
+    let legacy: std::collections::HashSet<String> = before
+        .map(|def| json_keys(def).into_iter().map(|(key, _)| key).collect())
+        .unwrap_or_default();
+    match json_keys(after)
+        .into_iter()
+        .find(|(key, _)| !legacy.contains(key))
+    {
+        Some((_, column)) => Err(Error::JsonKey(column)),
+        None => Ok(()),
+    }
+}
+
 pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> {
     let table = stored_table_ident(db, &ci.table_name)?;
     let mut def = catalog::load(db, &table).await?;
@@ -5939,29 +7964,25 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
             "CREATE INDEX requires at least one column".into(),
         ));
     }
-    let mut cols = Vec::with_capacity(ci.columns.len());
-    let mut col_names = Vec::new();
-    for oc in &ci.columns {
-        let col_name = ident_name(&oc.expr)
-            .ok_or_else(|| Error::Unsupported("index column must be a plain column".into()))?;
-        let col = def
-            .schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, col_name))
-            .ok_or_else(|| {
-                Error::Catalog(
-                    CatalogError::UnknownColumn,
-                    format!("unknown column: {col_name}"),
-                )
-            })?;
-        cols.push(col);
-        col_names.push(col_name.to_string());
-    }
+    let names = ci
+        .columns
+        .iter()
+        .map(|part| {
+            ident_name(&part.expr)
+                .ok_or_else(|| Error::Unsupported("index column must be a plain column".into()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let (cols, extra) = key_columns(&def.schema.columns, names.into_iter())?;
 
     let name = match &ci.name {
         Some(n) => n.0.last().map(|i| i.value.clone()).unwrap_or_default(),
-        None => format!("{table}_{}_idx", col_names.join("_")),
+        None => {
+            let names: Vec<&str> = cols
+                .iter()
+                .map(|&c| def.schema.columns[c].name.as_str())
+                .collect();
+            format!("{table}_{}_idx", names.join("_"))
+        }
     };
     if def
         .indexes
@@ -5985,6 +8006,8 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
     // Single-column B-tree indexes maintain NULL-keyed entries so ordered
     // `ORDER BY <col> LIMIT` walks are complete without a NULL scan.
     let indexes_nulls = cols.len() == 1 && !is_vector;
+    let before = def.clone();
+    def.extras.set_index(&name, extra);
     def.indexes.push(IndexDef {
         name,
         cols,
@@ -5994,6 +8017,36 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
         col_collations,
         indexes_nulls,
     });
+    refuse_json_keys(Some(&before), &def)?;
+
+    // What a foreign key was given when no index served it goes when one does.
+    let served = def.indexes.last().map(|index| index.cols.clone());
+    let superseded: Vec<String> = def
+        .indexes
+        .iter()
+        .filter(|index| {
+            def.extras
+                .index(&index.name)
+                .is_some_and(|extra| extra.implied)
+        })
+        .filter(|index| {
+            !is_vector
+                && served
+                    .as_ref()
+                    .is_some_and(|cols| cols.starts_with(&index.cols))
+        })
+        .map(|index| index.name.clone())
+        .collect();
+    let mut gone = Vec::new();
+    if !superseded.is_empty() {
+        let names: Vec<&str> = superseded.iter().map(String::as_str).collect();
+        gone = collect_index_entry_keys(db, &table, &names).await?;
+        def.indexes
+            .retain(|index| !superseded.contains(&index.name));
+        for name in &superseded {
+            def.extras.set_index(name, Default::default());
+        }
+    }
 
     // Persist the new catalog and backfill index entries for existing rows. A
     // UNIQUE index over rows that already repeat a value is refused, as in
@@ -6005,11 +8058,14 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
         ..def.clone()
     });
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
-    let mut puts: Vec<(Vec<u8>, Vec<u8>)> = vec![(catalog_key(&table), def.encode()?)];
+    let (mut puts, mut deletes) = def.stored()?;
+    deletes.extend(gone);
     let prefix = def.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -6030,7 +8086,7 @@ pub async fn create_index(db: &Session, ci: CreateIndex) -> Result<QueryResult> 
             break;
         }
     }
-    db.commit_write(puts, vec![]).await?;
+    db.commit_write(puts, deletes).await?;
     Ok(QueryResult::Affected(0))
 }
 
@@ -6063,16 +8119,20 @@ pub async fn rename_index(
             )
         })?;
     def.indexes[position].name = new_name.to_string();
+    let extra = def.extras.index(old_name).cloned().unwrap_or_default();
+    def.extras.set_index(old_name, Default::default());
+    def.extras.set_index(new_name, extra);
     let renamed = def.indexes[position].clone();
 
-    let deletes = collect_index_entry_keys(db, table, &[old_name]).await?;
+    let mut deletes = collect_index_entry_keys(db, table, &[old_name]).await?;
 
     let indexed_def = TableDef {
         indexes: vec![renamed],
         ..def.clone()
     };
     let rows = collect_matches(db, &def, None, None).await?;
-    let mut puts = vec![(catalog_key(table), def.encode()?)];
+    let (mut puts, stale) = def.stored()?;
+    deletes.extend(stale);
     for (key, row) in rows {
         puts.extend(index::entries_for_row(&indexed_def, &row, &key)?);
     }
@@ -6080,22 +8140,44 @@ pub async fn rename_index(
     Ok(QueryResult::Affected(0))
 }
 
-/// Remove a secondary index definition and all of its persisted entries.
+/// Remove a secondary index definition and all of its persisted entries. One
+/// that a foreign key needs is 1553.
 pub async fn drop_index(db: &Session, table: &str, name: &str) -> Result<QueryResult> {
+    remove_index(db, table, name, true).await
+}
+
+/// [`drop_index`], where `alone` is false in an `ALTER TABLE` of more parts:
+/// it may add another index the foreign key can use.
+async fn remove_index(db: &Session, table: &str, name: &str, alone: bool) -> Result<QueryResult> {
     let mut def = catalog::load(db, table).await?;
     let position = def
         .indexes
         .iter()
         .position(|index| index.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| {
-            Error::Catalog(CatalogError::UnknownIndex, format!("unknown index: {name}"))
+            Error::Raised(
+                1091,
+                format!("Can't DROP '{name}'; check that column/key exists"),
+            )
         })?;
+    let before = def.clone();
     let removed = def.indexes.remove(position);
-
-    let deletes = collect_index_entry_keys(db, table, &[removed.name.as_str()]).await?;
-
-    db.commit_write(vec![(catalog_key(table), def.encode()?)], deletes)
+    def.extras.set_index(&removed.name, Default::default());
+    if alone {
+        let declared = catalog::load_declarations(db, table).await?;
+        fkdef::check_altered(
+            db,
+            &fkdef::Defined::new(before, declared.clone()),
+            &fkdef::Defined::new(def.clone(), declared),
+            str::to_string,
+        )
         .await?;
+    }
+
+    let mut deletes = collect_index_entry_keys(db, table, &[removed.name.as_str()]).await?;
+    let (puts, stale) = def.stored()?;
+    deletes.extend(stale);
+    db.commit_write(puts, deletes).await?;
     Ok(QueryResult::Affected(0))
 }
 
@@ -6113,7 +8195,9 @@ async fn collect_index_entry_keys(
         ] {
             let mut cursor = None;
             loop {
-                let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+                let batch = db
+                    .statement_batch(prefix.clone(), cursor.clone(), 4096)
+                    .await?;
                 if batch.is_empty() {
                     break;
                 }
@@ -6137,9 +8221,9 @@ pub async fn drop_foreign_key(db: &Session, table: &str, name: &str) -> Result<Q
         .iter()
         .position(|foreign_key| foreign_key.name.eq_ignore_ascii_case(name))
         .ok_or_else(|| {
-            Error::Catalog(
-                CatalogError::Missing,
-                format!("unknown foreign key: {name}"),
+            Error::Raised(
+                1091,
+                format!("Can't DROP '{name}'; check that column/key exists"),
             )
         })?;
     def.foreign_keys.remove(position);
@@ -6148,39 +8232,300 @@ pub async fn drop_foreign_key(db: &Session, table: &str, name: &str) -> Result<Q
     Ok(QueryResult::Affected(0))
 }
 
+/// The columns an `INSERT` gives values, in the order it gives them. One
+/// named twice is MySQL's 1110.
+fn insert_target(ins: &Insert, def: &TableDef) -> Result<Vec<usize>> {
+    // `INSERT INTO t () VALUES ()` and `INSERT INTO t VALUES ()` write a row
+    // of defaults, as in MySQL: an empty first value list names no column. It
+    // was read as a value for every column, and refused for having none.
+    let first_row_empty = ins.source.as_ref().is_some_and(|source| {
+        matches!(source.body.as_ref(), SetExpr::Values(values)
+            if values.rows.first().is_none_or(|row| row.is_empty()))
+    });
+    if ins.columns.is_empty() && first_row_empty {
+        return Ok(Vec::new());
+    }
+    if ins.columns.is_empty() {
+        return Ok((0..def.schema.columns.len()).collect());
+    }
+    let mut named = Vec::with_capacity(ins.columns.len());
+    for c in &ins.columns {
+        let at = def
+            .schema
+            .columns
+            .iter()
+            .position(|col| predicate::identifier_eq(&col.name, &c.value))
+            .ok_or_else(|| {
+                Error::Catalog(
+                    CatalogError::UnknownColumn,
+                    format!("unknown column: {}", c.value),
+                )
+            })?;
+        named.push(at);
+    }
+    let mut seen = vec![false; def.schema.columns.len()];
+    for &at in &named {
+        if std::mem::replace(&mut seen[at], true) {
+            return Err(Error::Raised(
+                1110,
+                format!("Column '{}' specified twice", def.schema.columns[at].name),
+            ));
+        }
+    }
+    Ok(named)
+}
+
+/// MySQL's 1136 for a row of values, by its number, that is not one for each
+/// column.
+fn check_value_count(values: usize, columns: usize, row: usize) -> Result<()> {
+    if values == columns {
+        return Ok(());
+    }
+    Err(Error::Raised(
+        1136,
+        format!("Column count doesn't match value count at row {row}"),
+    ))
+}
+
+/// 3105 for a query's column written to a generated column, which is
+/// computed. `INSERT ... SELECT` wrote what it was computed to, and said
+/// nothing.
+fn check_generated_targets(target: &[usize], def: &TableDef) -> Result<()> {
+    if !def.has_col_meta() {
+        return Ok(());
+    }
+    match target.iter().find(|&&at| def.meta(at).generated.is_some()) {
+        Some(&at) => Err(Error::GeneratedColumnValue(
+            def.schema.columns[at].name.clone(),
+            def.name.clone(),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// What MySQL refuses of an `INSERT` when it is prepared: a value list or a
+/// query with another number of columns than it writes (1136), a column named
+/// twice (1110) or not there (1054), a query's column for a generated one
+/// (3105). Only what is known without running it: a query whose columns are
+/// not is left to `EXECUTE`, as is a table that is not there.
+pub(crate) async fn check_insert_columns(db: &Session, ins: &Insert) -> Result<()> {
+    let Ok(name) = stored_table_ident(db, &ins.table_name) else {
+        return Ok(());
+    };
+    let Ok(def) = catalog::load(db, &name).await else {
+        return Ok(());
+    };
+    let Some(source) = &ins.source else {
+        return Ok(());
+    };
+    let target = insert_target(ins, &def)?;
+    if let Some(rows) = source_rows(source)? {
+        for (at, row) in rows.iter().enumerate() {
+            check_value_count(row.len(), target.len(), at + 1)?;
+        }
+        return Ok(());
+    }
+    let normalized = qualifiers_normalized(source, &db.database())?;
+    let Ok(schema) = Box::pin(static_query_schema(db, &normalized, None)).await else {
+        return Ok(());
+    };
+    check_value_count(schema.unqualified_indices().count(), target.len(), 1)?;
+    check_generated_targets(&target, &def)
+}
+
+/// What the word `DEFAULT` in a list of values stands for in the column at
+/// `at`: its default; NULL where the row is to be given its value, as in an
+/// `AUTO_INCREMENT` column or a generated one; and 1364 where there is none.
+fn written_default(db: &Session, def: &TableDef, at: usize) -> Result<Expr> {
+    let column = &def.schema.columns[at];
+    let null = Expr::Value(sqlparser::ast::Value::Null);
+    if def.has_col_meta() {
+        let meta = def.meta(at);
+        if let Some(default) = &meta.default {
+            let mut default = parse_scalar_expr(default)?;
+            crate::sessfn::rewrite_identity(
+                &mut default,
+                &db.identity(),
+                db.definer().as_deref(),
+                &db.current_role(),
+            );
+            return Ok(default);
+        }
+        if meta.auto_increment || meta.generated.is_some() {
+            return Ok(null);
+        }
+    }
+    if column.nullable {
+        return Ok(null);
+    }
+    Err(Error::NoDefault(column.name.clone()))
+}
+
+/// The row a value of an INSERT's list reads when it names a column, as
+/// MySQL has it: the `values` before it in their columns, and in the others
+/// their defaults, or what stands for none.
+fn row_so_far(
+    db: &Session,
+    def: &TableDef,
+    target: &[usize],
+    values: &[Value],
+    ignore: bool,
+) -> Result<Vec<Value>> {
+    let mut row = Vec::with_capacity(def.schema.columns.len());
+    for (at, column) in def.schema.columns.iter().enumerate() {
+        let assigned = target.iter().zip(values).find(|(slot, _)| **slot == at);
+        row.push(match assigned {
+            Some((_, value)) => coerce_assigned(db, value.clone(), column, ignore, 1)?,
+            None => match written_default(db, def, at) {
+                Ok(default) => coerce(eval_expr(&default)?, &column.ty, &column.name)?,
+                Err(_) => implicit_column_value(&column.ty).unwrap_or(Value::Null),
+            },
+        });
+    }
+    Ok(row)
+}
+
+/// The condition the rows written to `PARTITION (...)` are held to.
+async fn written_partitions(
+    db: &Session,
+    name: &str,
+    ins: &Insert,
+    named: &[Expr],
+) -> Result<Expr> {
+    let (columns, condition) = crate::partsel::written(db, name, named).await?;
+    if let Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(sets)) = &ins.on {
+        let moves = |a: &Assignment| {
+            matches!(&a.target, AssignmentTarget::ColumnName(name)
+                if name.0.last().is_some_and(|c| columns
+                    .iter()
+                    .any(|column| column.eq_ignore_ascii_case(&c.value))))
+        };
+        if sets.iter().any(moves) {
+            return Err(Error::Unsupported(
+                "INSERT INTO t PARTITION (...) that updates the partitioning column".into(),
+            ));
+        }
+    }
+    Ok(condition)
+}
+
+/// The rows of an INSERT's list of values, evaluated.
+async fn listed_rows(
+    db: &Session,
+    vindex: &VectorRegistry,
+    ins: &Insert,
+    def: &TableDef,
+    target: &[usize],
+    expr_rows: &[Vec<Expr>],
+) -> Result<Vec<Vec<Value>>> {
+    let lenient = ins.ignore || !db.strict_sql_mode();
+    let mut out = Vec::with_capacity(expr_rows.len());
+    let mut defaults: Vec<Option<Expr>> = vec![None; target.len()];
+    for exprs in expr_rows {
+        let mut row = Vec::with_capacity(exprs.len());
+        for (at, expr) in exprs.iter().enumerate() {
+            if is_default_keyword(expr) && at < target.len() {
+                if defaults[at].is_none() {
+                    defaults[at] = match written_default(db, def, target[at]) {
+                        Ok(default) => Some(default),
+                        Err(error) => {
+                            // Outside strict mode the implicit default, which
+                            // a BEFORE trigger finds in the row.
+                            let missing = Missing::of(def, target[at], lenient);
+                            let Some(value) = missing.value else {
+                                return Err(error);
+                            };
+                            if missing.warns {
+                                once_for_column(1364, def, target[at]);
+                            }
+                            row.push(value);
+                            continue;
+                        }
+                    };
+                }
+                let value = match &defaults[at] {
+                    Some(default) => {
+                        let column = &def.schema.columns[target[at]];
+                        let source = || Source::of(default, &def.schema);
+                        assign::to_column(eval_expr(default)?, column, source)
+                    }
+                    None => Value::Null,
+                };
+                row.push(value);
+                continue;
+            }
+            let resolved;
+            let written = expr;
+            let expr = if expr_has_subquery(expr) {
+                resolved = resolve_subqueries(db, vindex, expr.clone()).await?;
+                &resolved
+            } else {
+                expr
+            };
+            let value = match eval_expr(expr) {
+                // It names a column: of the row as far as it is made.
+                Err(error) if error.mysql_code() == 1054 => {
+                    let made = row_so_far(db, def, target, &row, ins.ignore)?;
+                    predicate::eval_row(expr, &def.schema, &made)
+                }
+                value => value,
+            }?;
+            row.push(match target.get(at) {
+                Some(&slot) => {
+                    let source = || Source::of(written, &def.schema);
+                    assign::to_column(value, &def.schema.columns[slot], source)
+                }
+                None => value,
+            });
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
+/// The `rows` of `query`, whose result is `schema`, as `columns` store them
+/// (see [`crate::assign`]).
+async fn adapt_selected(
+    db: &Session,
+    query: &SqlQuery,
+    schema: &Schema,
+    columns: &[&ColumnDef],
+    rows: &mut [Vec<Value>],
+) -> Result<()> {
+    let targets: Vec<assign::Target> = columns.iter().map(|c| assign::Target::of(c)).collect();
+    let matters = |(target, selected): (&assign::Target, &ColumnDef)| match target {
+        assign::Target::LongText => selected.result_metadata.bit.is_some(),
+        assign::Target::Other => false,
+        assign::Target::Member(..) => true,
+        _ => !matches!(
+            selected.ty,
+            ColumnType::Int | ColumnType::UInt | ColumnType::Decimal(..) | ColumnType::Float
+        ),
+    };
+    if !targets.iter().zip(&schema.columns).any(matters) {
+        return Ok(());
+    }
+    let expanded = expand_views(db, query).await?;
+    let sources = assign::of_query(expanded.as_ref().unwrap_or(query), schema);
+    for row in rows {
+        for ((value, target), source) in row.iter_mut().zip(&targets).zip(&sources) {
+            *value = assign::adapt(std::mem::replace(value, Value::Null), *target, || *source);
+        }
+    }
+    Ok(())
+}
+
 pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Result<QueryResult> {
+    // In strict mode, without IGNORE, MySQL makes some warnings errors.
+    let _strict = diag::strict_write(db.strict_sql_mode() && !ins.ignore);
+    // Taken, so that an INSERT of the table's triggers is not one of the file's.
+    let loaded = LOADED.try_with(|first_row| first_row.take()).ok().flatten();
     let name = stored_table_ident(db, &ins.table_name)?;
+    // Read before the definition: see `Session::hold_definition`.
+    let seen = elyra_storage::schema_generation();
     let def = catalog::load(db, &name).await?;
 
-    // Resolve target column order.
-    // `INSERT INTO t () VALUES ()` and `INSERT INTO t VALUES ()` write a row
-    // of defaults, as in MySQL: an empty value list names no column. It was
-    // read as a value for every column, and refused for having none.
-    let only_empty_rows = ins.source.as_ref().is_some_and(|source| {
-        matches!(source.body.as_ref(), SetExpr::Values(values)
-            if values.rows.iter().all(|row| row.is_empty()))
-    });
-    let target: Vec<usize> = if ins.columns.is_empty() && only_empty_rows {
-        Vec::new()
-    } else if ins.columns.is_empty() {
-        (0..def.schema.columns.len()).collect()
-    } else {
-        ins.columns
-            .iter()
-            .map(|c| {
-                def.schema
-                    .columns
-                    .iter()
-                    .position(|col| predicate::identifier_eq(&col.name, &c.value))
-                    .ok_or_else(|| {
-                        Error::Catalog(
-                            CatalogError::UnknownColumn,
-                            format!("unknown column: {}", c.value),
-                        )
-                    })
-            })
-            .collect::<Result<_>>()?
-    };
+    let target = insert_target(&ins, &def)?;
 
     let source = ins
         .source
@@ -6190,31 +8535,164 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // here) or from `INSERT ... SELECT` (executed through the query engine).
     let mut from_select = false;
     let rows: Vec<Vec<Value>> = match source_rows(source)? {
-        Some(expr_rows) => {
-            let mut out = Vec::with_capacity(expr_rows.len());
-            for exprs in expr_rows {
-                let mut row = Vec::with_capacity(exprs.len());
-                for expr in exprs {
-                    if expr_has_subquery(expr) {
-                        let resolved = resolve_subqueries(db, vindex, expr.clone()).await?;
-                        row.push(eval_expr(&resolved)?);
-                    } else {
-                        row.push(eval_expr(expr)?);
-                    }
-                }
-                out.push(row);
-            }
-            out
-        }
+        Some(rows) => Box::pin(listed_rows(db, vindex, &ins, &def, &target, rows)).await?,
         None => {
             from_select = true;
-            run_subquery(db, vindex, source).await?
+            validate_query_columns(db, source).await?;
+            // Counted whether or not the query has rows.
+            let (source_schema, mut rows) =
+                run_subquery_capped(db, vindex, source, usize::MAX).await?;
+            let width = source_schema.columns.len();
+            check_value_count(width, target.len(), 1)?;
+            check_generated_targets(&target, &def)?;
+            let columns: Vec<&ColumnDef> =
+                target.iter().map(|&at| &def.schema.columns[at]).collect();
+            adapt_selected(db, source, &source_schema, &columns, &mut rows).await?;
+            rows
         }
     };
     // MySQL's OK info ("Records: 3  Duplicates: 1  Warnings: 0") comes with
     // an INSERT of several rows or from a SELECT; one row's VALUES has none.
-    let records = rows.len() as u64;
-    let with_info = from_select || records > 1;
+    let with_info = from_select || rows.len() > 1;
+
+    // A row whose triggers run SQL is written, its triggers run around it,
+    // before the next one is looked at: the trigger of one row sees the rows
+    // before it, and what their triggers wrote, as in MySQL.
+    let trigs = catalog::load_triggers(db, &name).await?;
+    let mut events = vec![catalog::TrigEvent::Insert];
+    if ins.on.is_some() {
+        events.push(catalog::TrigEvent::Update);
+    }
+    if ins.replace_into {
+        events.push(catalog::TrigEvent::Delete);
+    }
+    let partitions = match &ins.partitioned {
+        Some(named) => Some(Box::pin(written_partitions(db, &name, &ins, named)).await?),
+        None => None,
+    };
+    let lenient = ins.ignore || !db.strict_sql_mode();
+    let insert = InsertInto {
+        nulls: match loaded {
+            Some(_) if lenient => Nulls::Loaded,
+            None if ins.ignore || (lenient && with_info) => Nulls::Once,
+            _ => Nulls::Refused,
+        },
+        loaded: loaded.is_some(),
+        partitions: partitions.as_ref(),
+        ins: &ins,
+        name: &name,
+        def: &def,
+        target: &target,
+        from_select,
+        trigs: &trigs,
+        row_by_row: !rows.is_empty() && trigger::row_by_row(db, &trigs, &events)?,
+        seen,
+    };
+    let mut done = Inserted::default();
+    let first_row = loaded.unwrap_or(0);
+    if insert.row_by_row {
+        let cancel = db.cancel_token();
+        for (index, row) in rows.into_iter().enumerate() {
+            cancel.check()?;
+            let one = Box::pin(insert_rows(db, &insert, vec![row], first_row + index)).await?;
+            done.add(one);
+        }
+    } else {
+        done = Box::pin(insert_rows(db, &insert, rows, first_row)).await?;
+    }
+    match done.assigned_insert_id {
+        Some(id) => db.assign_last_insert_id(id),
+        None => db.set_last_insert_id(done.first_generated_id),
+    }
+    Ok(QueryResult::Insert {
+        affected_rows: done.affected,
+        // `LAST_INSERT_ID(expr)` in the assignments sets it, and is the id
+        // the OK reports; or else the first id generated, or the last value
+        // stored in the AUTO_INCREMENT column.
+        last_insert_id: match done.assigned_insert_id {
+            Some(id) => id as u64,
+            None if done.first_generated_id != 0 => done.first_generated_id as u64,
+            None => done.last_stored_id.unwrap_or(0),
+        },
+        info: if with_info {
+            records_info(done.records, done.duplicates)
+        } else {
+            String::new()
+        },
+    })
+}
+
+/// An INSERT or REPLACE, its rows evaluated.
+struct InsertInto<'a> {
+    ins: &'a Insert,
+    /// What becomes of the NULLs its rows have for NOT NULL columns.
+    nulls: Nulls,
+    /// It writes rows of a `LOAD DATA` file.
+    loaded: bool,
+    /// What `PARTITION (...)` holds the rows to.
+    partitions: Option<&'a Expr>,
+    name: &'a str,
+    def: &'a TableDef,
+    target: &'a [usize],
+    from_select: bool,
+    trigs: &'a [catalog::TriggerDef],
+    /// Its triggers run as each row is written (see [`trigger::row_by_row`]).
+    row_by_row: bool,
+    /// The schema generation before `def` was loaded.
+    seen: u64,
+}
+
+/// What an INSERT did.
+#[derive(Default)]
+struct Inserted {
+    affected: u64,
+    /// MySQL's "Records" and "Duplicates".
+    records: u64,
+    duplicates: u64,
+    /// The first id AUTO_INCREMENT gave a row that was inserted, or 0.
+    first_generated_id: i64,
+    /// The value the last `LAST_INSERT_ID(expr)` of the assignments took.
+    assigned_insert_id: Option<i64>,
+    /// The last value stored in the AUTO_INCREMENT column.
+    last_stored_id: Option<u64>,
+}
+
+impl Inserted {
+    /// Count the rows of `next`, written after these.
+    fn add(&mut self, next: Inserted) {
+        self.affected += next.affected;
+        self.records += next.records;
+        self.duplicates += next.duplicates;
+        if self.first_generated_id == 0 {
+            self.first_generated_id = next.first_generated_id;
+        }
+        self.assigned_insert_id = next.assigned_insert_id.or(self.assigned_insert_id);
+        self.last_stored_id = next.last_stored_id.or(self.last_stored_id);
+    }
+}
+
+/// Write `rows` of an INSERT; the first is row number `first_row`, from 0, of
+/// the statement.
+async fn insert_rows(
+    db: &Session,
+    insert: &InsertInto<'_>,
+    rows: Vec<Vec<Value>>,
+    first_row: usize,
+) -> Result<Inserted> {
+    let InsertInto {
+        ins,
+        nulls,
+        loaded,
+        partitions,
+        name,
+        def,
+        target,
+        from_select,
+        trigs,
+        row_by_row,
+        seen,
+    } = *insert;
+    let mut records = rows.len() as u64;
 
     // Upsert mode: REPLACE INTO, INSERT IGNORE, ON DUPLICATE KEY UPDATE.
     let replace = ins.replace_into;
@@ -6222,6 +8700,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let dup_sets: Vec<(usize, Expr)> = match &ins.on {
         Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(assigns)) => {
             let mut v = Vec::with_capacity(assigns.len());
+            let columns = target;
             let target = ins
                 .table_alias
                 .as_ref()
@@ -6233,7 +8712,16 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             let qualifier = canonical_relation_qualifier(db, Some(&ins.table_name), &target);
             let validation_schema = qualify_relation_schema(def.schema.clone(), &qualifier);
             let ctes = std::collections::HashMap::new();
+            let row_alias = insert_row_alias(ins, &def.schema, columns, &target.value)?;
             for a in assigns {
+                let value = match &row_alias {
+                    Some(alias) => alias.as_values(&a.value, &def.schema)?,
+                    None => a.value.clone(),
+                };
+                let a = &Assignment {
+                    target: a.target.clone(),
+                    value,
+                };
                 validate_expression_column_references(
                     db,
                     &a.value,
@@ -6258,6 +8746,19 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                     .iter()
                     .position(|c| predicate::identifier_eq(&c.name, &col))
                     .ok_or_else(|| Error::UnknownColumn(col.clone()))?;
+                // A generated column is computed, never assigned: MySQL 3105,
+                // though `g = DEFAULT` is allowed and changes nothing.
+                if def.has_col_meta() && def.meta(idx).generated.is_some() {
+                    if matches!(&a.value, Expr::Identifier(i)
+                        if i.quote_style.is_none() && i.value.eq_ignore_ascii_case("default"))
+                    {
+                        continue;
+                    }
+                    return Err(Error::GeneratedColumnValue(
+                        def.schema.columns[idx].name.clone(),
+                        def.name.clone(),
+                    ));
+                }
                 v.push((idx, a.value.clone()));
             }
             v
@@ -6269,7 +8770,10 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         }
         None => Vec::new(),
     };
-    let on_dup = !dup_sets.is_empty();
+    let on_dup = matches!(
+        ins.on,
+        Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(_))
+    );
     let has_pk = def.has_pk();
     let pk_colls = def.pk_collations();
     let clustered_prefix = def.data_prefix();
@@ -6278,14 +8782,14 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     let rowids = if has_pk {
         None
     } else {
-        Some(crate::idalloc::counter(db, rowid_key(&name)).await?)
+        Some(crate::idalloc::counter(db, rowid_key(name)).await?)
     };
 
     // Column defaults, AUTO_INCREMENT, and (stored) generated columns.
     let ncols = def.schema.columns.len();
     let has_meta = def.has_col_meta();
     let mut provided = vec![false; ncols];
-    for &s in &target {
+    for &s in target {
         provided[s] = true;
     }
     let mut default_exprs: Vec<Option<Expr>> = vec![None; ncols];
@@ -6298,7 +8802,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 // A default is evaluated for the row being inserted, as whoever
                 // inserts it: `DEFAULT (CURRENT_USER())` records them.
                 let mut e = parse_scalar_expr(d)?;
-                crate::sessfn::rewrite_identity(&mut e, &db.identity(), db.definer());
+                crate::sessfn::rewrite_identity(
+                    &mut e,
+                    &db.identity(),
+                    db.definer().as_deref(),
+                    &db.current_role(),
+                );
                 default_exprs[i] = Some(e);
             }
             if let Some(g) = &m.generated {
@@ -6310,7 +8819,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         }
     }
     let autoinc = if auto_col.is_some() {
-        Some(crate::idalloc::counter(db, autoinc_key(&name)).await?)
+        Some(crate::idalloc::counter(db, autoinc_key(name)).await?)
     } else {
         None
     };
@@ -6333,17 +8842,36 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // PK rows coalesce by clustered key so within-statement duplicates merge;
     // rowid rows are always fresh inserts.
     let mut batch: Vec<(Vec<u8>, Vec<Value>)> = Vec::new();
+    // The stored row each of `batch` updates (`ON DUPLICATE KEY UPDATE`).
+    let mut batch_originals: Vec<Option<Vec<Value>>> = Vec::new();
     let mut pos_of: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
 
-    let apply_dup = |old: &[Value], insert: &[Value]| -> Result<Vec<Value>> {
+    // The value the last `LAST_INSERT_ID(expr)` of the assignments took.
+    let assigned_insert_id = std::sync::Mutex::new(None::<i64>);
+    // MySQL refuses a NULL the assignments of an INSERT ... SELECT give.
+    let dup_nulls = match nulls {
+        Nulls::Once if ignore || !from_select => Nulls::Once,
+        _ => Nulls::Refused,
+    };
+    let dup_nulls_at_once = match on_dup {
+        true => dup_nulls.at_assignment(db, def).await?,
+        false => Nulls::Refused,
+    };
+    let apply_dup = |old: &[Value], insert: &[Value], row_number: usize| {
         let mut merged = old.to_vec();
+        let mut filled = Vec::new();
         for (idx, expr) in &dup_sets {
             let bound = bind_values(expr, insert, &def.schema);
+            if let Some(id) = last_insert_id_arg(&bound, &def.schema, &merged)? {
+                *assigned_insert_id.lock().expect("not poisoned") = Some(id);
+            }
             let v = predicate::eval_row(&bound, &def.schema, &merged)?;
             let col = &def.schema.columns[*idx];
-            merged[*idx] = coerce_to_column(v, col, db.strict_sql_mode())?;
+            let v = assign::to_column(v, col, || Source::of(expr, &def.schema));
+            merged[*idx] = coerce_assigned_over(db, v, &merged[*idx], col, ignore, row_number)?;
+            dup_nulls_at_once.fill(def, *idx, &mut merged, row_number, &mut filled);
         }
-        Ok(merged)
+        Ok((merged, filled))
     };
 
     // Pass 1: build every row (coerce, defaults, AUTO_INCREMENT, generated,
@@ -6354,36 +8882,52 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // value was generated it reports the last explicit nonzero value stored in
     // the AUTO_INCREMENT column.
     let mut first_generated_id: i64 = 0;
-    let checks = parse_checks(&def)?;
-    let leniency = if ignore {
-        Some(Leniency::load(db, &def).await?)
-    } else {
-        None
-    };
-    let trigs = catalog::load_triggers(db, &name).await?;
-    let before_ins: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Insert)
-        .cloned()
+    // Every id AUTO_INCREMENT gave a row, for an upsert to tell which of its
+    // new rows took one.
+    let mut generated_ids = std::collections::HashSet::new();
+    let checks = parse_checks(def)?;
+    // `BINARY(n)` values are padded before keys are built from them, so
+    // `'a'` and `X'610000'` are one key, as they are one value.
+    let binary_widths = binary_widths(db, def).await?;
+    let leniency = Leniency::load(db, def, ignore).await?;
+    let before_ins = trigger::of(trigs, true, catalog::TrigEvent::Insert)?;
+    let after_ins = trigger::of(trigs, false, catalog::TrigEvent::Insert)?;
+    let row_schema = trigger_schema(trigs, def);
+    // The columns nothing gives a value.
+    let missing: Vec<Missing> = (0..ncols)
+        .filter(|&i| {
+            !provided[i]
+                && !def.schema.columns[i].nullable
+                && default_exprs[i].is_none()
+                && generated_exprs[i].is_none()
+                && auto_col != Some(i)
+        })
+        .map(|i| Missing::of(def, i, loaded || ignore || !db.strict_sql_mode()))
         .collect();
-    let after_ins: Vec<catalog::TriggerDef> = trigs
-        .iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Insert)
-        .cloned()
-        .collect();
-    for (row_index, vals) in rows.into_iter().enumerate() {
-        if vals.len() != target.len() {
-            return Err(Error::Query(format!(
-                "column count mismatch: {} values for {} columns",
-                vals.len(),
-                target.len()
-            )));
+    let fill_missing = |row: &mut Vec<Value>, filled: &mut Vec<usize>| {
+        for column in &missing {
+            if let (true, Some(value)) = (row[column.at].is_null(), &column.value) {
+                row[column.at] = value.clone();
+                filled.push(column.at);
+                // LOAD DATA has said so of the row, with 1261.
+                if column.warns && !loaded {
+                    once_for_column(1364, def, column.at);
+                }
+            }
         }
+    };
+    let mut check = db.cancel_check();
+    for (row_index, vals) in rows.into_iter().enumerate() {
+        check.tick()?;
+        let row_index = first_row + row_index;
+        check_value_count(vals.len(), target.len(), row_index + 1)?;
 
         let mut row = vec![Value::Null; def.schema.columns.len()];
+        // The AUTO_INCREMENT column when the row is to have its next id.
+        let mut takes_id = None;
         for (slot, v) in target.iter().zip(vals) {
             let col = &def.schema.columns[*slot];
-            row[*slot] = coerce_assigned(db, v, col, ignore)?;
+            row[*slot] = coerce_assigned(db, v, col, ignore, row_index + 1)?;
         }
 
         if has_meta {
@@ -6391,7 +8935,9 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 if !provided[i] && generated_exprs[i].is_none() {
                     if let Some(de) = &default_exprs[i] {
                         let col = &def.schema.columns[i];
-                        row[i] = coerce_into(eval_expr(de)?, col)?;
+                        let value =
+                            assign::to_column(eval_expr(de)?, col, || Source::of(de, &def.schema));
+                        row[i] = coerce_default(db, value, col, ignore, row_index + 1)?;
                     }
                 }
             }
@@ -6399,45 +8945,129 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 let is_zero = matches!(row[ai], Value::Int(0)) || matches!(row[ai], Value::UInt(0));
                 let need =
                     !provided[ai] || row[ai].is_null() || (is_zero && !db.no_auto_value_on_zero());
-                let col = &def.schema.columns[ai];
-                let counter = autoinc
-                    .as_ref()
-                    .expect("an AUTO_INCREMENT column has a counter");
                 if need {
-                    let id = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                    // Coerce to the column type so a UInt (BIGINT UNSIGNED) PK
-                    // stores/looks up with the same key encoding as the value.
-                    row[ai] = coerce(Value::Int(id), &col.ty, &col.name)?;
-                    if first_generated_id == 0 {
-                        first_generated_id = id;
-                    }
-                } else {
-                    let explicit_id = match &row[ai] {
-                        Value::Int(n) => u64::try_from(*n).ok(),
-                        Value::UInt(u) => Some(*u),
-                        _ => None,
-                    };
-                    if let Some(explicit_id) = explicit_id {
-                        if let Ok(n) = i64::try_from(explicit_id) {
-                            counter.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
-                        }
-                    }
+                    takes_id = Some(ai);
                 }
             }
+        }
+        // The row takes its id once its BEFORE triggers have run, and only if
+        // they gave it none: to them `NEW.id` is 0, as in MySQL.
+        let give_id = |row: &mut Vec<Value>,
+                       takes_id: Option<usize>,
+                       generated_ids: &mut std::collections::HashSet<i64>,
+                       first_generated_id: &mut i64|
+         -> Result<()> {
+            let (Some(ai), Some(counter)) = (auto_col, &autoinc) else {
+                return Ok(());
+            };
+            if takes_id.is_some() {
+                let col = &def.schema.columns[ai];
+                let id = counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                // Coerce to the column type so a UInt (BIGINT UNSIGNED) PK
+                // stores/looks up with the same key encoding as the value.
+                row[ai] = coerce(Value::Int(id), &col.ty, &col.name)?;
+                generated_ids.insert(id);
+                if *first_generated_id == 0 {
+                    *first_generated_id = id;
+                }
+            } else {
+                let explicit_id = match &row[ai] {
+                    Value::Int(n) => u64::try_from(*n).ok(),
+                    Value::UInt(u) => Some(*u),
+                    _ => None,
+                };
+                if let Some(Ok(n)) = explicit_id.map(i64::try_from) {
+                    counter.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            Ok(())
+        };
+        let generate = |row: &mut Vec<Value>| -> Result<()> {
             for i in 0..ncols {
                 if let Some(ge) = &generated_exprs[i] {
                     let col = &def.schema.columns[i];
-                    row[i] = coerce_into(predicate::eval_row(ge, &def.schema, &row)?, col)?;
+                    let v = predicate::eval_row(ge, &def.schema, row)?;
+                    let v = assign::to_column(v, col, || Source::of(ge, &def.schema));
+                    row[i] = match is_fitted_number(col) {
+                        true => coerce_assigned(db, v, col, ignore, row_index + 1)?,
+                        false => coerce_into(v, col)?,
+                    };
+                }
+            }
+            Ok(())
+        };
+        // The columns that got their implicit default.
+        let mut filled = Vec::new();
+        let fill = |row: &mut Vec<Value>, filled: &mut Vec<usize>| {
+            if nulls != Nulls::Refused {
+                for &slot in target {
+                    nulls.fill(def, slot, row, row_index + 1, filled);
+                }
+            }
+            fill_missing(row, filled);
+        };
+        if before_ins.is_empty() {
+            give_id(
+                &mut row,
+                takes_id,
+                &mut generated_ids,
+                &mut first_generated_id,
+            )?;
+            fill(&mut row, &mut filled);
+        } else if let Some(ai) = takes_id {
+            let col = &def.schema.columns[ai];
+            row[ai] = coerce(Value::Int(0), &col.ty, &col.name)?;
+        }
+        if loaded {
+            // The triggers see these in a file's row, where an INSERT's has NULL.
+            fill_missing(&mut row, &mut filled);
+        }
+        generate(&mut row)?;
+
+        if !before_ins.is_empty() {
+            let new = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut row),
+                old: None,
+                number: row_index + 1,
+            };
+            let mut nulled = Box::pin(trigger::before(db, &before_ins, new)).await?;
+            nulled.retain(|at| auto_col != Some(*at));
+            match refuse_nulled(def, &nulled) {
+                Err(error) if ignore => {
+                    ignored(&error);
+                    records = records.saturating_sub(1);
+                    continue;
+                }
+                other => other?,
+            }
+            if let Some(ai) = auto_col {
+                let zero = matches!(row[ai], Value::Int(0) | Value::UInt(0));
+                let none = row[ai].is_null()
+                    || (zero && (takes_id.is_some() || !db.no_auto_value_on_zero()));
+                takes_id = none.then_some(ai);
+            }
+            give_id(
+                &mut row,
+                takes_id,
+                &mut generated_ids,
+                &mut first_generated_id,
+            )?;
+            fill(&mut row, &mut filled);
+            // What the triggers set, the generated columns are computed from.
+            generate(&mut row)?;
+        }
+        if nulls != Nulls::Refused && has_meta {
+            for (i, generated) in generated_exprs.iter().enumerate() {
+                if generated.is_some() {
+                    nulls.fill(def, i, &mut row, row_index + 1, &mut filled);
                 }
             }
         }
-
-        for t in &before_ins {
-            apply_before_trigger(db, t, &def.schema, &mut row, None)?;
-        }
         if let Some(leniency) = &leniency {
-            leniency.fix(&def, &mut row);
+            leniency.fix(def, &mut row, row_index + 1, target, None);
         }
+        pad_binary_row(&mut row, &binary_widths);
 
         for (i, col) in def.schema.columns.iter().enumerate() {
             if !col.nullable && row[i].is_null() {
@@ -6446,13 +9076,44 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
                 if !provided[i] && default_exprs[i].is_none() && generated_exprs[i].is_none() {
                     return Err(Error::NoDefault(col.name.clone()));
                 }
+                if loaded {
+                    return Err(Error::Raised(1263, null_in_file(col, row_index + 1)));
+                }
                 return Err(Error::NotNull(col.name.clone()));
             }
         }
         // INSERT IGNORE leaves out a row that breaks a CHECK constraint.
-        match check_row(&checks, &def, &mut row, None, row_index + 1, ignore) {
-            Err(Error::CheckViolated(_)) if ignore => continue,
+        let lenient = ignore || !db.strict_sql_mode();
+        match check_row(
+            &checks,
+            def,
+            &mut row,
+            None,
+            &filled,
+            row_index + 1,
+            lenient,
+        ) {
+            Err(error @ Error::CheckViolated(_)) if ignore => {
+                ignored(&error);
+                // MySQL counts it in neither Records nor Duplicates.
+                records = records.saturating_sub(1);
+                continue;
+            }
             other => other?,
+        }
+
+        if let Some(condition) = partitions {
+            if !predicate::truthy(&predicate::eval_row(condition, &def.schema, &row)?) {
+                let error = Error::Raised(
+                    1748,
+                    "Found a row not matching the given partition set".into(),
+                );
+                if ignore {
+                    ignored(&error);
+                    continue;
+                }
+                return Err(error);
+            }
         }
 
         let key = if has_pk {
@@ -6473,44 +9134,72 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         built.push((key, row));
     }
 
-    if on_dup && index::has_unique(&def) {
-        remap_unique_upsert_conflicts(db, &def, &mut built).await?;
-    }
     // INSERT IGNORE leaves out a row whose foreign key has no parent, before
     // keys are claimed: a row that is not written holds no unique value.
     if ignore && db.foreign_key_checks() && !def.foreign_keys.is_empty() {
-        let violations = fk_violations(db, &def, &built).await?;
+        let violations = fk_violations(db, def, &built).await?;
         built = built
             .into_iter()
             .zip(violations)
-            .filter_map(|(row, violation)| violation.is_none().then_some(row))
+            .filter_map(|(row, violation)| match violation {
+                // Left out with MySQL's warning 1452; it went silently.
+                Some(fk) => {
+                    ignored(&Error::ForeignKey(foreign_key_text(
+                        db,
+                        def,
+                        &def.foreign_keys[fk],
+                    )));
+                    None
+                }
+                None => Some(row),
+            })
             .collect();
     }
+    // Fast path (below): a plain INSERT or INSERT IGNORE into a PK table,
+    // outside a transaction or as the first write of an INSERT IGNORE's own
+    // statement transaction, with no triggers.
+    let fast = !replace
+        && !on_dup
+        && has_pk
+        && (!db.in_txn() || (ignore && trigs.is_empty() && db.in_empty_statement_txn()));
     // INSERT IGNORE skips a row that collides on any unique key, not only the
-    // primary key: checking the primary key alone wrote the duplicate.
-    if ignore && !on_dup && index::has_unique(&def) {
-        built = skip_unique_conflicts(db, &def, built).await?;
+    // primary key: checking the primary key alone wrote the duplicate. The
+    // fast path finds a collision as it writes, and checks only then.
+    if ignore && !on_dup && !fast && index::has_unique(def) {
+        built = skip_unique_conflicts(db, def, built).await?;
     }
     // REPLACE deletes every row the new row collides with, as a DELETE would,
     // then writes it; it is resolved here, row by row, instead of in pass 2.
     let mut replaced = None;
+    let mut replaced_rows: Vec<Vec<Value>> = Vec::new();
     if replace {
-        let children = referencing_children(db, &name).await?;
+        let children = referencing_children(db, name).await?;
         let has_delete_triggers = trigs.iter().any(|t| t.event == catalog::TrigEvent::Delete);
         let plan = replace_conflicts(
             db,
-            &def,
+            def,
             std::mem::take(&mut built),
             children.is_empty() && !has_delete_triggers,
         )
         .await?;
+        // Each row it deletes fires the DELETE triggers, as in MySQL.
+        before_delete(
+            db,
+            trigs,
+            &def.schema,
+            plan.removed.iter().map(|(_, row)| row),
+        )
+        .await?;
+        if has_delete_triggers {
+            replaced_rows = plan.removed.iter().map(|(_, row)| row.clone()).collect();
+        }
         let mut cascade_puts = Vec::new();
-        let mut wcounts = vec![name.clone()];
+        let mut wcounts = vec![name.to_string()];
         if db.foreign_key_checks() && !plan.removed.is_empty() {
             let scheduled = plan.removed.iter().map(|(k, _)| k.clone()).collect();
             cascade_parent_delete(
                 db,
-                &def,
+                def,
                 &plan.removed,
                 &mut cascade_puts,
                 &mut deletes,
@@ -6520,25 +9209,43 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             .await?;
         }
         for (key, row) in &plan.removed {
-            deletes.extend(index::entry_keys_for_row(&def, row, key)?);
+            deletes.extend(index::entry_keys_for_row(def, row, key)?);
             deletes.push(key.clone());
         }
-        for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(&name)) {
+        for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(name)) {
             cascade_puts.push(bump_wcount(db, t).await?);
         }
         batch = plan.rows;
         affected = plan.affected;
+        // AFTER DELETE runs with the row gone and the new one not there yet.
+        if row_by_row && !replaced_rows.is_empty() {
+            db.commit_write(
+                std::mem::take(&mut cascade_puts),
+                std::mem::take(&mut deletes),
+            )
+            .await?;
+            let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
+            for row in std::mem::take(&mut replaced_rows) {
+                trigger::queue_after(db, &after_del, &row_schema, None, Some(&row))?;
+            }
+            trigger::run_queued(db).await?;
+        }
         replaced = Some(cascade_puts);
     }
 
-    // Fast path: a plain INSERT (no IGNORE/REPLACE/ON DUPLICATE) into a PK
-    // table outside a transaction detects duplicates inside the write
-    // transaction itself (redb returns the previous value), avoiding any
-    // existence read. This is the bulk-load hot path.
-    if !replace && !on_dup && !ignore && has_pk && !db.in_txn() {
-        check_widths_batch(db, &def, &built).await?;
+    // Fast path: a plain INSERT (no REPLACE/ON DUPLICATE) into a PK table
+    // outside a transaction detects duplicates inside the write transaction
+    // itself (redb returns the previous value), avoiding any existence read.
+    // This is the bulk-load hot path. An INSERT IGNORE takes it too -- `LOAD
+    // DATA LOCAL` is one -- as the only write of its statement transaction:
+    // the write is atomic and refuses a taken key, so committing it by itself
+    // is committing the transaction. When a row collides, nothing is written
+    // and the rows go the way below, in the transaction, which leaves the
+    // colliding ones out.
+    if fast {
+        check_widths_batch(db, def, &built, &[]).await?;
         if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
-            check_fk_batch(db, &def, &built).await?;
+            check_fk_batch(db, def, &built).await?;
         }
         let mut new_puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(built.len());
         let mut aux_puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -6547,17 +9254,17 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             // Non-unique index entries may coexist (aux); the data key and any
             // unique index entries must be new, so a duplicate PK or unique
             // value is caught inside the write transaction.
-            let (nonuniq, uniq) = index::partition_entries_for_row(&def, row, key)?;
+            let (nonuniq, uniq) = index::partition_entries_for_row(def, row, key)?;
             aux_puts.extend(nonuniq);
             new_puts.push((key.clone(), enc));
             new_puts.extend(uniq);
         }
-        aux_puts.push(bump_wcount(db, &name).await?);
+        aux_puts.push(bump_wcount(db, name).await?);
         // Persist the advanced AUTO_INCREMENT counter (otherwise a later insert
         // would reuse ids).
         if let Some(counter) = &autoinc {
             let high = counter.load(std::sync::atomic::Ordering::SeqCst);
-            aux_puts.push((autoinc_key(&name), high.to_le_bytes().to_vec()));
+            aux_puts.push((autoinc_key(name), high.to_le_bytes().to_vec()));
         }
         // redb's B-tree writer benefits materially from monotonic key order.
         // These sets have order-independent semantics: every `new` key must be
@@ -6565,49 +9272,92 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
         new_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         aux_puts.sort_unstable_by(|left, right| left.0.cmp(&right.0));
         let affected = built.len() as u64;
-        let info = if with_info {
-            records_info(records, 0)
-        } else {
-            String::new()
-        };
+        let held = db.hold_definition(def, seen).await?;
         // Storage refuses a duplicate key without knowing whose it is; find
         // the row and key so the error names them, as MySQL's does.
-        if let Err(error) = db
+        let committed = match db
             .raw_db()
             .commit_insert(new_puts, aux_puts, Vec::new())
             .await
         {
-            return Err(match error {
-                Error::Duplicate(DuplicateError::Entry, _) => {
-                    insert_duplicate(db, &def, &built).await?.unwrap_or(error)
+            Ok(()) => true,
+            Err(Error::Duplicate(DuplicateError::Entry, _)) if ignore => false,
+            Err(error) => {
+                return Err(match error {
+                    Error::Duplicate(DuplicateError::Entry, _) => {
+                        insert_duplicate(db, def, &built).await?.unwrap_or(error)
+                    }
+                    other => other,
+                })
+            }
+        };
+        drop(held);
+        if committed {
+            if !after_ins.is_empty() {
+                for (_, row) in &built {
+                    trigger::queue_after(db, &after_ins, &row_schema, Some(row), None)?;
                 }
-                other => other,
+            }
+            return Ok(Inserted {
+                affected,
+                records,
+                // The rows IGNORE left out before the write are its
+                // duplicates, as the slow path counts them (MySQL's info).
+                duplicates: records.saturating_sub(affected),
+                first_generated_id,
+                assigned_insert_id: None,
+                last_stored_id: built.iter().rev().find_map(|(_, row)| stored_auto_id(row)),
             });
         }
-        if !after_ins.is_empty() {
-            for (_, row) in &built {
-                queue_after(db, &after_ins, &def.schema, Some(row), None)?;
-            }
+        // A collision: the rows go the way below, the colliding ones left out.
+        if ignore && index::has_unique(def) {
+            built = skip_unique_conflicts(db, def, built).await?;
         }
-        db.set_last_insert_id(first_generated_id);
-        return Ok(QueryResult::Insert {
-            affected_rows: affected,
-            last_insert_id: if first_generated_id != 0 {
-                first_generated_id as u64
-            } else {
-                built
-                    .iter()
-                    .rev()
-                    .find_map(|(_, row)| stored_auto_id(row))
-                    .unwrap_or(0)
-            },
-            info,
-        });
+    }
+
+    // ON DUPLICATE KEY UPDATE runs row by row, each colliding row updated as
+    // an UPDATE would update it (see `resolve_upserts`).
+    let mut upsert = None;
+    if on_dup {
+        let on_dup_update =
+            onupdate::OnUpdate::of(def, |at| dup_sets.iter().any(|(set, _)| *set == at))?;
+        let plan = resolve_upserts(
+            db,
+            def,
+            std::mem::take(&mut built),
+            &apply_dup,
+            dup_nulls,
+            &on_dup_update,
+            ignore,
+            trigs,
+            first_row,
+        )
+        .await?;
+        deletes.extend(plan.deletes);
+        batch = plan.rows;
+        batch_originals = plan.originals;
+        affected = plan.affected;
+        new_rows = plan.new_rows;
+        dup_changed = plan.dup_changed;
+        dup_unchanged = plan.dup_unchanged;
+        // LAST_INSERT_ID() is the first id given to a row that was inserted:
+        // a row that updated another one gave its id up, as in MySQL.
+        first_generated_id = plan
+            .after
+            .iter()
+            .find_map(|row| match row {
+                UpsertAfter::Inserted(row) => stored_auto_id(row)
+                    .and_then(|id| i64::try_from(id).ok())
+                    .filter(|id| generated_ids.contains(id)),
+                UpsertAfter::Updated(..) => None,
+            })
+            .unwrap_or(0);
+        upsert = Some((plan.parent_changes, plan.after));
     }
 
     // One batched existence read for the whole statement (PK tables) instead of
     // a read per row — the bulk-insert hot path.
-    let clustered_conflicts = !replace && (has_pk || (on_dup && index::has_unique(&def)));
+    let clustered_conflicts = !replace && has_pk;
     let existing: Vec<Option<Vec<u8>>> = if clustered_conflicts {
         let keys: Vec<Vec<u8>> = built.iter().map(|(k, _)| k.clone()).collect();
         db.multi_get(keys).await?
@@ -6629,48 +9379,28 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
             if replace {
                 let previous = std::mem::replace(&mut batch[pos].1, row);
                 affected += replaced_row_count(&previous, &batch[pos].1);
-            } else if on_dup {
-                let previous = batch[pos].1.clone();
-                batch[pos].1 = apply_dup(&previous, &row)?;
-                if previous == batch[pos].1 {
-                    dup_unchanged += 1;
-                } else {
-                    dup_changed += 1;
-                }
-                affected += updated_row_count(&previous, &batch[pos].1);
             } else if !ignore {
-                return Err(duplicate_entry(&def, &row, &key));
+                return Err(duplicate_entry(def, &row, &key));
+            } else {
+                ignored(&duplicate_entry(def, &row, &key));
             }
             continue;
         }
 
         // Coalesce with an existing row in storage.
         if let Some(old_enc) = existing.get(i).and_then(|o| o.as_ref()) {
-            if !replace && !on_dup {
+            if !replace {
                 if ignore {
+                    ignored(&duplicate_entry(def, &row, &key));
                     continue;
                 }
-                return Err(duplicate_entry(&def, &row, &key));
+                return Err(duplicate_entry(def, &row, &key));
             }
             let old_row: Vec<Value> = rowdec::decode_row(old_enc)?;
-            deletes.extend(index::entry_keys_for_row(&def, &old_row, &key)?);
-            let new_row = if replace {
-                row
-            } else {
-                apply_dup(&old_row, &row)?
-            };
-            affected += if replace {
-                replaced_row_count(&old_row, &new_row)
-            } else {
-                if old_row == new_row {
-                    dup_unchanged += 1;
-                } else {
-                    dup_changed += 1;
-                }
-                updated_row_count(&old_row, &new_row)
-            };
+            deletes.extend(index::entry_keys_for_row(def, &old_row, &key)?);
+            affected += replaced_row_count(&old_row, &row);
             pos_of.insert(key.clone(), batch.len());
-            batch.push((key, new_row));
+            batch.push((key, row));
         } else {
             pos_of.insert(key.clone(), batch.len());
             batch.push((key, row));
@@ -6699,12 +9429,12 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     };
     // Enforce unique secondary indexes for plain INSERT on the slow path
     // (transactions, rowid tables) where writer-side detection is not used.
-    if !replace && !on_dup && !ignore && index::has_unique(&def) {
-        check_unique_batch(db, &def, &batch).await?;
+    if !replace && !on_dup && !ignore && index::has_unique(def) {
+        check_unique_batch(db, def, &batch).await?;
     }
-    check_widths_batch(db, &def, &batch).await?;
+    check_widths_batch(db, def, &batch, &batch_originals).await?;
     if db.foreign_key_checks() && !def.foreign_keys.is_empty() {
-        check_fk_batch(db, &def, &batch).await?;
+        check_fk_batch(db, def, &batch).await?;
     }
 
     // Materialise the batch into data + index puts.
@@ -6713,7 +9443,7 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     for (key, row) in &batch {
         let encoded = bincode::serialize(row).map_err(|e| Error::Storage(e.to_string()))?;
         puts.push((key.clone(), encoded));
-        puts.extend(index::entries_for_row(&def, row, key)?);
+        puts.extend(index::entries_for_row(def, row, key)?);
     }
 
     // Persist the advanced rowid / auto-increment counters in the same commit.
@@ -6721,37 +9451,85 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // took; storage keeps the stored value from moving backwards.
     if let Some(counter) = &rowids {
         let high = counter.load(std::sync::atomic::Ordering::SeqCst) as u64;
-        puts.push((rowid_key(&name), high.to_le_bytes().to_vec()));
+        puts.push((rowid_key(name), high.to_le_bytes().to_vec()));
     }
     if let Some(counter) = &autoinc {
         let high = counter.load(std::sync::atomic::Ordering::SeqCst);
-        puts.push((autoinc_key(&name), high.to_le_bytes().to_vec()));
+        puts.push((autoinc_key(name), high.to_le_bytes().to_vec()));
     }
-    puts.push(bump_wcount(db, &name).await?);
+    puts.push(bump_wcount(db, name).await?);
+    // A key an update changed applies its ON UPDATE actions to the rows
+    // that reference it, as an UPDATE does.
+    let upsert_after = match upsert {
+        Some((parent_changes, after)) => {
+            if db.foreign_key_checks() && !parent_changes.is_empty() {
+                let mut wcounts = Vec::new();
+                cascade_parent_update(
+                    db,
+                    def,
+                    &parent_changes,
+                    &mut puts,
+                    &mut deletes,
+                    &mut wcounts,
+                )
+                .await?;
+                wcounts.sort();
+                wcounts.dedup();
+                for t in wcounts.iter().filter(|t| !t.eq_ignore_ascii_case(name)) {
+                    puts.push(bump_wcount(db, t).await?);
+                }
+            }
+            Some(after)
+        }
+        None => None,
+    };
 
+    // A transaction looks at its COMMIT.
+    let held = match db.in_txn() {
+        true => None,
+        false => Some(db.hold_definition(def, seen).await?),
+    };
     db.commit_write(puts, deletes).await?;
-    db.set_last_insert_id(first_generated_id);
-    if !after_ins.is_empty() {
-        for (_, row) in &batch {
-            queue_after(db, &after_ins, &def.schema, Some(row), None)?;
+    drop(held);
+    if !replaced_rows.is_empty() {
+        let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
+        for row in &replaced_rows {
+            trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
         }
     }
-    Ok(QueryResult::Insert {
-        affected_rows: affected,
-        last_insert_id: if first_generated_id != 0 {
-            first_generated_id as u64
-        } else {
-            batch
-                .iter()
-                .rev()
-                .find_map(|(_, row)| stored_auto_id(row))
-                .unwrap_or(0)
-        },
-        info: if with_info {
-            records_info(records, duplicates)
-        } else {
-            String::new()
-        },
+    match upsert_after {
+        // Each new row fires AFTER INSERT and each updated row, changed or
+        // not, AFTER UPDATE, in the statement's order.
+        Some(after) => {
+            let after_upd = trigger::of(trigs, false, catalog::TrigEvent::Update)?;
+            for row in &after {
+                match row {
+                    UpsertAfter::Inserted(new) => {
+                        trigger::queue_after(db, &after_ins, &row_schema, Some(new), None)?
+                    }
+                    UpsertAfter::Updated(old, new) => {
+                        trigger::queue_after(db, &after_upd, &row_schema, Some(new), Some(old))?
+                    }
+                }
+            }
+        }
+        None if !after_ins.is_empty() => {
+            for (_, row) in &batch {
+                trigger::queue_after(db, &after_ins, &row_schema, Some(row), None)?;
+            }
+        }
+        None => {}
+    }
+    if row_by_row {
+        trigger::run_queued(db).await?;
+    }
+    Ok(Inserted {
+        affected,
+        records,
+        duplicates,
+        first_generated_id,
+        assigned_insert_id: assigned_insert_id.into_inner().expect("not poisoned"),
+        last_stored_id: batch.iter().rev().find_map(|(_, row)| stored_auto_id(row)),
     })
 }
 
@@ -6784,60 +9562,437 @@ fn replaced_row_count(old_row: &[Value], new_row: &[Value]) -> u64 {
     }
 }
 
-/// Point rows that collide with a unique secondary index at the owning
-/// clustered row. The normal duplicate-update pass can then merge them exactly
-/// like primary-key conflicts. The ownership map also covers collisions among
-/// rows in the same statement.
-async fn remap_unique_upsert_conflicts(
-    db: &Session,
-    def: &TableDef,
-    rows: &mut [(Vec<u8>, Vec<Value>)],
-) -> Result<()> {
-    let probes = rows
-        .iter()
-        .map(|(_, row)| index::unique_probe_keys(def, row))
-        .collect::<Result<Vec<_>>>()?;
-    let flat = probes.iter().flatten().cloned().collect::<Vec<Vec<u8>>>();
-    let stored = db.multi_get(flat.clone()).await?;
-    let mut owners = std::collections::HashMap::<Vec<u8>, Vec<u8>>::new();
-    for (probe, owner) in flat.into_iter().zip(stored) {
-        if let Some(owner) = owner {
-            owners.insert(probe, owner);
-        }
-    }
-
-    let clustered = if def.has_pk() {
-        db.multi_get(rows.iter().map(|(key, _)| key.clone()).collect())
-            .await?
-    } else {
-        vec![None; rows.len()]
-    };
-
-    for (((key, _), row_probes), stored_row) in rows.iter_mut().zip(probes).zip(clustered) {
-        let mut conflict = stored_row.map(|_| key.clone());
-        for probe in &row_probes {
-            let Some(owner) = owners.get(probe) else {
-                continue;
-            };
-            match &conflict {
-                Some(existing) if existing != owner => {
-                    return Err(Error::Duplicate(
-                        DuplicateError::Entry,
-                        "upsert conflicts with more than one unique row".into(),
-                    ));
+/// The value of the last `LAST_INSERT_ID(expr)` in `expr`, evaluated for
+/// `row`: the setter form, which `ON DUPLICATE KEY UPDATE id =
+/// LAST_INSERT_ID(id)` uses to report the id of the row it updated.
+fn last_insert_id_arg(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Option<i64>> {
+    let mut args = Vec::new();
+    let _ = sqlparser::ast::visit_expressions(expr, |e| {
+        if let Expr::Function(f) = e {
+            if f.name.0.len() == 1 && f.name.0[0].value.eq_ignore_ascii_case("last_insert_id") {
+                if let sqlparser::ast::FunctionArguments::List(list) = &f.args {
+                    if let [sqlparser::ast::FunctionArg::Unnamed(
+                        sqlparser::ast::FunctionArgExpr::Expr(arg),
+                    )] = list.args.as_slice()
+                    {
+                        args.push(arg.clone());
+                    }
                 }
-                None => conflict = Some(owner.clone()),
-                Some(_) => {}
             }
         }
-        if let Some(owner) = conflict {
-            *key = owner;
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    let Some(arg) = args.last() else {
+        return Ok(None);
+    };
+    Ok(match predicate::eval_row(arg, schema, row)? {
+        Value::Int(i) => Some(i),
+        Value::UInt(u) => Some(u as i64),
+        Value::Null => None,
+        other => other.as_mysql_f64().map(|x| x.round() as i64),
+    })
+}
+
+/// What an `INSERT ... ON DUPLICATE KEY UPDATE` writes and reports.
+struct UpsertPlan {
+    /// The rows to write, new and updated, in the order the statement first
+    /// wrote them.
+    rows: Vec<(Vec<u8>, Vec<Value>)>,
+    /// Parallel to `rows`: the stored row each one updates, or `None` for a
+    /// new one. Only what the statement changed is checked against its
+    /// column (see [`check_widths_batch`]).
+    originals: Vec<Option<Vec<Value>>>,
+    /// The keys and index entries of the stored rows it updated.
+    deletes: Vec<Vec<u8>>,
+    /// Each stored row it updated, as it was and as it is written, for the
+    /// ON UPDATE actions of the foreign keys that reference it.
+    parent_changes: Vec<(Vec<Value>, Vec<Value>)>,
+    /// The AFTER triggers each row fires, in order.
+    after: Vec<UpsertAfter>,
+    affected: u64,
+    new_rows: u64,
+    dup_changed: u64,
+    dup_unchanged: u64,
+}
+
+/// An upsert's assignments: the row it collided with and the row it tried to
+/// insert, by its number in the statement, to the updated row.
+///
+/// With it come the columns whose NULL became their implicit default.
+type ApplyDup<'a> =
+    dyn Fn(&[Value], &[Value], usize) -> Result<(Vec<Value>, Vec<usize>)> + Sync + 'a;
+
+/// The AFTER triggers one row of an upsert fires.
+enum UpsertAfter {
+    /// A new row: AFTER INSERT.
+    Inserted(Vec<Value>),
+    /// A row that collided, as it was and as it is: AFTER UPDATE.
+    Updated(Vec<Value>, Vec<Value>),
+}
+
+/// The rows an upsert reads and writes as it goes: each key's current row,
+/// the statement's writes laid over storage.
+struct UpsertState {
+    /// Data key to its row now; `None` for a key no row holds.
+    rows: std::collections::HashMap<Vec<u8>, Option<Vec<Value>>>,
+    /// Unique index probe to the data key of the row holding it.
+    owners: std::collections::HashMap<Vec<u8>, Option<Vec<u8>>>,
+    /// Keys the statement wrote or vacated, with the stored row (by index in
+    /// `originals`) that a key now holds, if it is one.
+    touched: std::collections::HashMap<Vec<u8>, Option<usize>>,
+    /// Stored rows the statement updated, as they were: key and row.
+    originals: Vec<(Vec<u8>, Vec<Value>)>,
+    /// Keys written, in the order they were first written.
+    order: Vec<Vec<u8>>,
+    /// The keys in `order`.
+    written: std::collections::HashSet<Vec<u8>>,
+}
+
+impl UpsertState {
+    /// Read the rows of `keys` the state does not know yet.
+    async fn load_rows(&mut self, db: &Session, keys: &[Vec<u8>]) -> Result<()> {
+        let mut missing: Vec<Vec<u8>> = keys
+            .iter()
+            .filter(|k| !self.rows.contains_key(*k))
+            .cloned()
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
         }
-        for probe in row_probes {
-            owners.entry(probe).or_insert_with(|| key.clone());
+        let found = db.multi_get(missing.clone()).await?;
+        for (key, enc) in missing.into_iter().zip(found) {
+            let row = enc.map(|enc| rowdec::decode_row(&enc)).transpose()?;
+            self.rows.insert(key, row);
+        }
+        Ok(())
+    }
+
+    /// Read the owners of `probes` the state does not know yet, and their rows.
+    async fn load_owners(&mut self, db: &Session, probes: &[Vec<u8>]) -> Result<()> {
+        let mut missing: Vec<Vec<u8>> = probes
+            .iter()
+            .filter(|p| !self.owners.contains_key(*p))
+            .cloned()
+            .collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let mut keys = Vec::new();
+        let found = db.multi_get(missing.clone()).await?;
+        for (probe, owner) in missing.into_iter().zip(found) {
+            if let Some(owner) = &owner {
+                keys.push(owner.clone());
+            }
+            self.owners.insert(probe, owner);
+        }
+        self.load_rows(db, &keys).await
+    }
+
+    fn row(&self, key: &[u8]) -> Option<&Vec<Value>> {
+        self.rows.get(key).and_then(Option::as_ref)
+    }
+
+    /// Whether a row holds `probe` (a data key, or a unique index probe).
+    fn held(&self, def: &TableDef, probe: &[u8]) -> bool {
+        if key_is_data(def, probe) {
+            return self.row(probe).is_some();
+        }
+        self.owners
+            .get(probe)
+            .and_then(Option::as_ref)
+            .is_some_and(|owner| self.row(owner).is_some())
+    }
+
+    fn note_written(&mut self, key: &[u8]) {
+        if self.written.insert(key.to_vec()) {
+            self.order.push(key.to_vec());
         }
     }
-    Ok(())
+}
+
+/// Whether `key` is one of the table's data keys rather than an index entry.
+fn key_is_data(def: &TableDef, key: &[u8]) -> bool {
+    matches!(index::key_owner(def, key), Some(None))
+}
+
+/// The keys a row holds: its data key when the table has a primary key, then
+/// its unique index entries, in the order MySQL checks them.
+fn upsert_probes(def: &TableDef, key: &[u8], row: &[Value]) -> Result<Vec<Vec<u8>>> {
+    let mut out = Vec::new();
+    if def.has_pk() {
+        out.push(key.to_vec());
+    }
+    out.extend(index::unique_probe_keys(def, row)?);
+    Ok(out)
+}
+
+/// Resolve an `INSERT ... ON DUPLICATE KEY UPDATE` the way MySQL runs it: row
+/// by row, in order, against the rows as they stand at that moment, the
+/// statement's earlier rows included.
+///
+/// A row that collides with no row, on its primary key or any unique key, is
+/// inserted. Otherwise the first row it collides with -- on the primary key,
+/// then the unique keys in order -- is updated as an UPDATE updates it: the
+/// assignments, then its generated columns, BEFORE UPDATE triggers, NOT NULL,
+/// CHECK constraints, and its new primary and unique keys, which no other row
+/// may hold (1062). A new primary key moves the row. With `ignore`, a row
+/// whose update breaks a CHECK or a key is left as it was.
+///
+/// Before, the updated row was written back under its old key whatever its
+/// new primary key, so `WHERE id = <new id>` did not find it; its unique keys
+/// were not checked, its generated columns not recomputed, and it fired
+/// AFTER INSERT rather than the UPDATE triggers.
+#[allow(clippy::too_many_arguments)]
+async fn resolve_upserts(
+    db: &Session,
+    def: &TableDef,
+    built: Vec<(Vec<u8>, Vec<Value>)>,
+    apply_dup: &ApplyDup<'_>,
+    nulls: Nulls,
+    on_update: &onupdate::OnUpdate,
+    ignore: bool,
+    trigs: &[catalog::TriggerDef],
+    first_row: usize,
+) -> Result<UpsertPlan> {
+    let generated: Vec<(usize, Expr)> = if def.has_col_meta() {
+        let mut v = Vec::new();
+        for i in 0..def.schema.columns.len() {
+            if let Some(g) = def.meta(i).generated {
+                v.push((i, parse_scalar_expr(&g)?));
+            }
+        }
+        v
+    } else {
+        Vec::new()
+    };
+    let checks = parse_checks(def)?;
+    // `BINARY(n)` values are padded before keys are built from them, so
+    // `'a'` and `X'610000'` are one key, as they are one value.
+    let binary_widths = binary_widths(db, def).await?;
+    let leniency = Leniency::load(db, def, ignore).await?;
+    let before_upd = trigger::of(trigs, true, catalog::TrigEvent::Update)?;
+
+    let mut state = UpsertState {
+        rows: Default::default(),
+        owners: Default::default(),
+        touched: Default::default(),
+        originals: Vec::new(),
+        order: Vec::new(),
+        written: Default::default(),
+    };
+    // Read up front what the rows as given collide with.
+    let mut keys = Vec::new();
+    let mut probes = Vec::new();
+    for (key, row) in &built {
+        if def.has_pk() {
+            keys.push(key.clone());
+        }
+        probes.extend(index::unique_probe_keys(def, row)?);
+    }
+    state.load_rows(db, &keys).await?;
+    state.load_owners(db, &probes).await?;
+
+    let mut plan = UpsertPlan {
+        rows: Vec::new(),
+        originals: Vec::new(),
+        deletes: Vec::new(),
+        parent_changes: Vec::new(),
+        after: Vec::new(),
+        affected: 0,
+        new_rows: 0,
+        dup_changed: 0,
+        dup_unchanged: 0,
+    };
+    for (row_index, (key, row)) in built.into_iter().enumerate() {
+        let row_index = first_row + row_index;
+        let probes = upsert_probes(def, &key, &row)?;
+        state
+            .load_owners(db, &probes[usize::from(def.has_pk())..])
+            .await?;
+        state
+            .load_rows(db, &probes[..usize::from(def.has_pk())])
+            .await?;
+        let target = probes.iter().find_map(|probe| {
+            if key_is_data(def, probe) {
+                state.row(probe).map(|_| probe.clone())
+            } else {
+                state
+                    .owners
+                    .get(probe)
+                    .cloned()
+                    .flatten()
+                    .filter(|owner| state.row(owner).is_some())
+            }
+        });
+        let Some(target) = target else {
+            for probe in &probes {
+                if !key_is_data(def, probe) {
+                    state.owners.insert(probe.clone(), Some(key.clone()));
+                }
+            }
+            state.rows.insert(key.clone(), Some(row.clone()));
+            state.touched.insert(key.clone(), None);
+            state.note_written(&key);
+            plan.after.push(UpsertAfter::Inserted(row));
+            plan.affected += 1;
+            plan.new_rows += 1;
+            continue;
+        };
+
+        let old = state
+            .row(&target)
+            .cloned()
+            .expect("a collision is with a row that exists");
+        let (mut new, mut filled) = apply_dup(&old, &row, row_index + 1)?;
+        let generate = |row: &mut Vec<Value>| -> Result<()> {
+            for (i, ge) in &generated {
+                let v = predicate::eval_row(ge, &def.schema, row)?;
+                let col = &def.schema.columns[*i];
+                let v = assign::to_column(v, col, || Source::of(ge, &def.schema));
+                row[*i] = coerce_assigned_over(db, v, &old[*i], col, ignore, row_index + 1)?;
+            }
+            Ok(())
+        };
+        generate(&mut new)?;
+        pad_binary_row(&mut new, &binary_widths);
+        // Before the triggers: what only they change stamps nothing.
+        if on_update.stamp(&old, &mut new) {
+            generate(&mut new)?;
+        }
+        if !before_upd.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut new),
+                old: Some(&old),
+                number: row_index + 1,
+            };
+            let nulled = Box::pin(trigger::before(db, &before_upd, row)).await?;
+            match refuse_nulled(def, &nulled) {
+                Err(error) if ignore => {
+                    ignored(&error);
+                    continue;
+                }
+                other => other?,
+            }
+            nulls.fill_all(def, &mut new, row_index + 1, &mut filled);
+            generate(&mut new)?;
+        }
+        nulls.fill_all(def, &mut new, row_index + 1, &mut filled);
+        if let Some(leniency) = &leniency {
+            leniency.fix(def, &mut new, row_index + 1, &[], Some(&old));
+        }
+        pad_binary_row(&mut new, &binary_widths);
+        for (i, col) in def.schema.columns.iter().enumerate() {
+            if !col.nullable && new[i].is_null() {
+                return Err(Error::NotNull(col.name.clone()));
+            }
+        }
+        let lenient = ignore || !db.strict_sql_mode();
+        match check_row(
+            &checks,
+            def,
+            &mut new,
+            Some(&old),
+            &filled,
+            row_index + 1,
+            lenient,
+        ) {
+            Err(error @ Error::CheckViolated(_)) if ignore => {
+                ignored(&error);
+                continue;
+            }
+            other => other?,
+        }
+        let new_key = if def.has_pk() {
+            let encoded = keyenc::encode_columns_coll(&new, &def.pk_cols, &def.pk_collations())?;
+            let mut k = def.data_prefix();
+            k.extend_from_slice(&encoded);
+            k
+        } else {
+            target.clone()
+        };
+
+        // The keys the new row takes must be free.
+        let old_probes = upsert_probes(def, &target, &old)?;
+        let new_probes = upsert_probes(def, &new_key, &new)?;
+        let taken: Vec<&Vec<u8>> = new_probes
+            .iter()
+            .filter(|p| !old_probes.contains(p))
+            .collect();
+        let (taken_keys, taken_probes): (Vec<Vec<u8>>, Vec<Vec<u8>>) = taken
+            .iter()
+            .map(|p| (*p).clone())
+            .partition(|p| key_is_data(def, p));
+        state.load_rows(db, &taken_keys).await?;
+        state.load_owners(db, &taken_probes).await?;
+        if let Some(probe) = taken.iter().find(|p| state.held(def, p)) {
+            if ignore {
+                ignored(&duplicate_entry(def, &new, probe));
+                continue;
+            }
+            return Err(duplicate_entry(def, &new, probe));
+        }
+
+        // Write it: the stored row it was is deleted once, at the end.
+        let origin = match state.touched.get(&target) {
+            Some(origin) => *origin,
+            None => {
+                state.originals.push((target.clone(), old.clone()));
+                Some(state.originals.len() - 1)
+            }
+        };
+        for probe in &old_probes {
+            if !key_is_data(def, probe) && !new_probes.contains(probe) {
+                state.owners.insert(probe.clone(), None);
+            }
+        }
+        for probe in &new_probes {
+            if !key_is_data(def, probe) {
+                state.owners.insert(probe.clone(), Some(new_key.clone()));
+            }
+        }
+        if new_key != target {
+            state.rows.insert(target.clone(), None);
+            state.touched.insert(target.clone(), None);
+        }
+        state.rows.insert(new_key.clone(), Some(new.clone()));
+        state.touched.insert(new_key.clone(), origin);
+        state.note_written(&new_key);
+
+        if old == new {
+            plan.dup_unchanged += 1;
+        } else {
+            plan.dup_changed += 1;
+        }
+        plan.affected += updated_row_count(&old, &new);
+        plan.after.push(UpsertAfter::Updated(old, new));
+    }
+
+    for (key, row) in &state.originals {
+        plan.deletes
+            .extend(index::entry_keys_for_row(def, row, key)?);
+        plan.deletes.push(key.clone());
+    }
+    for key in std::mem::take(&mut state.order) {
+        let Some(row) = state.row(&key).cloned() else {
+            continue;
+        };
+        let mut stored = None;
+        if let Some(Some(origin)) = state.touched.get(&key) {
+            let (_, original) = &state.originals[*origin];
+            if *original != row {
+                plan.parent_changes.push((original.clone(), row.clone()));
+            }
+            stored = Some(original.clone());
+        }
+        plan.rows.push((key, row));
+        plan.originals.push(stored);
+    }
+    Ok(plan)
 }
 
 /// The rows of an `INSERT IGNORE` that are written: a row is skipped when its
@@ -6869,12 +10024,15 @@ async fn skip_unique_conflicts(
     let mut claimed = std::collections::HashSet::new();
     let mut kept = Vec::with_capacity(built.len());
     for (((key, row), row_probes), stored) in built.into_iter().zip(probes).zip(stored) {
-        let collides = stored.is_some()
-            || (def.has_pk() && keys.contains(&key))
-            || row_probes
+        let collision = if stored.is_some() || (def.has_pk() && keys.contains(&key)) {
+            Some(&key)
+        } else {
+            row_probes
                 .iter()
-                .any(|p| taken.contains(p) || claimed.contains(p));
-        if collides {
+                .find(|p| taken.contains(*p) || claimed.contains(*p))
+        };
+        if let Some(probe) = collision {
+            ignored(&duplicate_entry(def, &row, probe));
             continue;
         }
         if def.has_pk() {
@@ -7001,6 +10159,142 @@ async fn replace_conflicts(
     })
 }
 
+/// MySQL 8.0.19's row alias, `INSERT ... VALUES (...) AS new [(c1, ...)]`:
+/// the name the incoming row has in `ON DUPLICATE KEY UPDATE`, and the names
+/// of its columns -- the inserted columns, under the given names or their
+/// own. It replaces `VALUES(col)`, deprecated since 8.0.20,
+/// and is what Laravel writes for every upsert on MySQL; it was ignored, and
+/// `new.col` an unknown column.
+struct RowAlias {
+    alias: String,
+    /// (name in the update, the table's column it stands for).
+    columns: Vec<(String, String)>,
+    /// Column aliases were given: they are names in the update by
+    /// themselves too (`AS new(m, n) ... UPDATE c = m + n`).
+    bare: bool,
+}
+
+impl RowAlias {
+    /// `expr` with each reference to the incoming row as `VALUES(col)`.
+    /// As in MySQL, `alias.col` must name one of the row's columns (1054),
+    /// and a bare name that is both a column of the row and of the table is
+    /// ambiguous (1052).
+    fn as_values(&self, expr: &Expr, table: &Schema) -> Result<Expr> {
+        let error = std::cell::RefCell::new(None);
+        let values = |name: &str| -> Option<Expr> {
+            self.columns
+                .iter()
+                .find(|(alias, _)| predicate::identifier_eq(alias, name))
+                .map(|(_, column)| {
+                    crate::sessfn::call_expr(
+                        "values",
+                        vec![Expr::Identifier(sqlparser::ast::Ident::new(column))],
+                    )
+                })
+        };
+        let mapped = map_expr(expr, &|e| match e {
+            Expr::CompoundIdentifier(parts)
+                if parts.len() == 2 && predicate::identifier_eq(&parts[0].value, &self.alias) =>
+            {
+                let found = values(&parts[1].value);
+                if found.is_none() {
+                    error
+                        .borrow_mut()
+                        .get_or_insert(Error::UnknownColumn(format!(
+                            "{}.{}",
+                            parts[0].value, parts[1].value
+                        )));
+                }
+                found
+            }
+            // A bare name is the row's when it names one of the row's
+            // columns: by itself with column aliases, ambiguous (1052) when
+            // the table has a column of that name too, as in MySQL. Without
+            // column aliases a row column always has the table's name, so it
+            // is ambiguous; a column the row does not have is the table's.
+            // It was ambiguous for every table column, and an alias that
+            // shadowed one was taken as the row's.
+            Expr::Identifier(name) => {
+                let in_row = self
+                    .columns
+                    .iter()
+                    .any(|(alias, _)| predicate::identifier_eq(alias, &name.value));
+                let in_table = table
+                    .columns
+                    .iter()
+                    .any(|c| predicate::identifier_eq(&c.name, &name.value));
+                if in_row && (in_table || !self.bare) {
+                    error
+                        .borrow_mut()
+                        .get_or_insert(Error::AmbiguousColumn(name.value.clone()));
+                    None
+                } else if in_row {
+                    values(&name.value)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        });
+        match error.into_inner() {
+            Some(e) => Err(e),
+            None => Ok(mapped),
+        }
+    }
+}
+
+/// The row alias of `ins`, if it has one; `target` is the schema index of
+/// each inserted column, and `table` the name or alias of the table.
+fn insert_row_alias(
+    ins: &Insert,
+    schema: &Schema,
+    target: &[usize],
+    table: &str,
+) -> Result<Option<RowAlias>> {
+    let Some(aliases) = &ins.insert_alias else {
+        return Ok(None);
+    };
+    let alias = aliases
+        .row_alias
+        .0
+        .last()
+        .map(|i| i.value.clone())
+        .unwrap_or_default();
+    if predicate::identifier_eq(&alias, table) {
+        return Err(Error::NotUniqueTable(alias));
+    }
+    // The parser gives an empty list for `AS alias` with no column names.
+    let names = aliases.col_aliases.as_deref().filter(|n| !n.is_empty());
+    let columns = match names {
+        Some(names) => {
+            if names.len() != target.len() {
+                return Err(Error::ColumnNameCount);
+            }
+            names
+                .iter()
+                .zip(target)
+                .map(|(name, &i)| (name.value.clone(), schema.columns[i].name.clone()))
+                .collect()
+        }
+        // The row has the inserted columns only, as in MySQL: after
+        // `(id, v) VALUES (...) AS new`, `new.w` is an unknown column.
+        None => target
+            .iter()
+            .map(|&i| {
+                (
+                    schema.columns[i].name.clone(),
+                    schema.columns[i].name.clone(),
+                )
+            })
+            .collect(),
+    };
+    Ok(Some(RowAlias {
+        alias,
+        columns,
+        bare: names.is_some(),
+    }))
+}
+
 /// Replace `VALUES(col)` references (MySQL ON DUPLICATE KEY UPDATE) with the
 /// value that would have been inserted.
 fn bind_values(expr: &Expr, insert_row: &[Value], schema: &Schema) -> Expr {
@@ -7018,7 +10312,7 @@ fn bind_values(expr: &Expr, insert_row: &[Value], schema: &Schema) -> Expr {
                         .iter()
                         .position(|c| predicate::identifier_eq(&c.name, col))
                     {
-                        return Some(value_to_expr(&insert_row[i]));
+                        return Some(column_value_to_expr(&insert_row[i], &schema.columns[i]));
                     }
                 }
             }
@@ -7041,18 +10335,80 @@ fn map_ref_action(a: &Option<sqlparser::ast::ReferentialAction>) -> RefAction {
 /// `USER()`, `CURRENT_USER()` and `CONNECTION_ID()` answer for the connection
 /// (or, inside a procedure, its definer).
 pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
+    eval_scalar_collated(sess, sql).map(|(value, _)| value)
+}
+
+/// [`eval_scalar_as`], and the collation of a string that has another than the
+/// default.
+pub(crate) fn eval_scalar_collated(sess: &Session, sql: &str) -> Result<(Value, Option<String>)> {
     let mut e = parse_scalar_expr(sql)?;
-    crate::sessfn::rewrite_identity(&mut e, &sess.identity(), sess.definer());
-    predicate::eval_row(&e, &Schema::new(vec![]), &[])
+    let collation = crate::collationfn::other_name(&e);
+    crate::hexlit::resolve_scalar(&mut e)?;
+    crate::sessfn::rewrite_identity(
+        &mut e,
+        &sess.identity(),
+        sess.definer().as_deref(),
+        &sess.current_role(),
+    );
+    crate::sessfn::rewrite_scalar(&mut e, sess);
+    let value = crate::sleep::answering(|| predicate::eval_row(&e, &Schema::new(vec![]), &[]))?;
+    Ok((value, collation))
 }
 
 /// Replace bare identifiers that name a procedure variable with the variable's
 /// SQL literal, leaving string literals and qualified names untouched.
-pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String, Value>) -> String {
+#[cfg(test)]
+fn substitute_vars(sql: &str, env: &std::collections::HashMap<String, Value>) -> String {
+    substitute_vars_with(sql, env, |_, v| typed_sql_literal(v))
+}
+
+/// Replace bare identifiers that name a procedure variable with the variable's
+/// SQL literal, leaving string literals and qualified names untouched. A value
+/// is written as its variable's type in `types` is (see [`VarType::literal`]).
+pub(crate) fn substitute_typed_vars(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+    types: &std::collections::HashMap<String, VarType>,
+) -> String {
+    substitute_vars_with(sql, env, |name, v| {
+        types
+            .get(name)
+            .and_then(|ty| ty.literal(v, value_sql_literal))
+            .unwrap_or_else(|| typed_sql_literal(v))
+    })
+}
+
+/// [`substitute_typed_vars`] for a statement that runs from its text: the
+/// values are marked as pasted ([`pasted_sql_literal`]). A variable declared
+/// with fractional digits is put in with that many: a `DATETIME(3)` parameter
+/// is a DATETIME(3) to the statement, as in MySQL.
+pub(crate) fn substitute_vars_pasted(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+    types: &std::collections::HashMap<String, VarType>,
+) -> String {
+    let dates = predicate::stores_values(sql);
+    substitute_vars_with(sql, env, |name, v| {
+        let ty = types.get(name);
+        typed_literal_digits(v, ty.and_then(VarType::fractional_digits))
+            .map(|literal| predicate::field_literal(v, None, dates, literal))
+            .or_else(|| ty?.literal(v, pasted_sql_literal))
+            .unwrap_or_else(|| pasted_sql_literal(v))
+    })
+}
+
+fn substitute_vars_with(
+    sql: &str,
+    env: &std::collections::HashMap<String, Value>,
+    literal: impl Fn(&str, &Value) -> String,
+) -> String {
     if env.is_empty() {
         return sql.to_string();
     }
     let sql = name_bare_projected_vars(sql, env);
+    // A variable as a `LIMIT` operand is read as MySQL reads it there.
+    let limit_names = crate::sqllex::limit_operand_names(&sql);
+    let byte_at: Vec<usize> = sql.char_indices().map(|(at, _)| at).collect();
     let cs: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -7068,7 +10424,10 @@ pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String,
                 i += 1;
             }
             let word: String = cs[start..i].iter().collect();
-            let prev_dot = start > 0 && cs[start - 1] == '.';
+            // `.name` is qualified, and `@name` / `@@name` a user or system
+            // variable: a parameter named `sql_mode` turned `@@sql_mode`
+            // into `@@5`.
+            let prev_dot = start > 0 && matches!(cs[start - 1], '.' | '@');
             let next_dot = i < cs.len() && cs[i] == '.';
             let lw = word.to_ascii_lowercase();
             // A name after AS is an alias, never a reference: `SELECT x AS x`
@@ -7081,7 +10440,12 @@ pub(crate) fn substitute_vars(sql: &str, env: &std::collections::HashMap<String,
                     !(c.is_ascii_alphanumeric() || c == b'_')
                 });
             if !prev_dot && !next_dot && !after_as && env.contains_key(&lw) {
-                out.push_str(&value_sql_literal(&env[&lw]));
+                match limit_operand_value(&env[&lw]) {
+                    Some(count) if limit_names.contains(&byte_at[start]) => {
+                        out.push_str(&count.to_string())
+                    }
+                    _ => out.push_str(&literal(&lw, &env[&lw])),
+                }
             } else {
                 out.push_str(&word);
             }
@@ -7191,11 +10555,48 @@ pub(crate) fn contains_uvar_reference(sql: &str) -> bool {
     false
 }
 
-pub(crate) fn substitute_uvars(
-    sql: &str,
-    vars: &std::collections::HashMap<String, Value>,
-) -> String {
+pub(crate) fn substitute_uvars(sql: &str, vars: &UserVars) -> String {
+    substitute_uvars_with(sql, vars, value_sql_literal)
+}
+
+/// [`substitute_uvars`] for a statement's text before its parse: the values
+/// are marked as pasted ([`pasted_sql_literal`]).
+pub(crate) fn substitute_uvars_pasted(sql: &str, vars: &UserVars) -> String {
+    substitute_uvars_with(sql, vars, pasted_sql_literal)
+}
+
+/// `sql` with each user variable it reads as the call that reads it.
+pub(crate) fn name_uvars(sql: &str) -> String {
+    let none = UserVars::default();
+    let read = |name: &str, _: &str, _: bool| none.read(name);
+    substitute_uvars_as(sql, &read)
+}
+
+fn substitute_uvars_with(sql: &str, vars: &UserVars, literal: fn(&Value) -> String) -> String {
+    let names_collations = ["collation", "charset", "coercibility"]
+        .iter()
+        .any(|name| crate::contains_ci(sql, name));
+    // Assigned to another, a DOUBLE is told from a DECIMAL.
+    let assigns = sql.contains(":=");
+    let literal = |v: &Value| match v {
+        Value::Float(f) if assigns && f.is_finite() => format!(" {f:e}"),
+        v => literal(v),
+    };
+    let read = |name: &str, before: &str, assigned: bool| match assigned {
+        true => vars.read(name),
+        false => vars.literal(name, literal, UserVars::asked(before, names_collations)),
+    };
+    substitute_uvars_as(sql, &read)
+}
+
+/// `sql` with `read(name, the text before it, whether the statement assigns
+/// it)` for each user variable it reads.
+fn substitute_uvars_as(sql: &str, read: &dyn Fn(&str, &str, bool) -> String) -> String {
     let cs: Vec<char> = sql.chars().collect();
+    let assigned = match sql.contains(":=") {
+        true => crate::uservar::assigned(&cs),
+        false => Default::default(),
+    };
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
     while i < cs.len() {
@@ -7212,14 +10613,18 @@ pub(crate) fn substitute_uvars(
                 continue;
             }
             let start = i + 1;
-            let mut j = start;
-            while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                j += 1;
-            }
+            let j = crate::uservar::name_end(&cs, start);
             if j > start {
-                let name = cs[start..j].iter().collect::<String>().to_ascii_lowercase();
-                let v = vars.get(&name).cloned().unwrap_or(Value::Null);
-                out.push_str(&value_sql_literal(&v));
+                let name = cs[start..j].iter().collect::<String>();
+                if !assigned.is_empty() && crate::uservar::assigns_at(&cs, j) {
+                    // The parser reads `@name := ...`.
+                    out.push('@');
+                    out.push_str(&name);
+                } else {
+                    let assigned = !assigned.is_empty() && assigned.contains(&name.to_lowercase());
+                    let text = read(&name, &out, assigned);
+                    out.push_str(&text);
+                }
                 i = j;
                 continue;
             }
@@ -7235,6 +10640,20 @@ pub(crate) fn substitute_uvars(
 /// session context, so resolving them before parsing keeps all expression paths
 /// (literal SELECTs, filters, projections, and SET right-hand sides) consistent.
 pub(crate) fn substitute_system_vars(sql: &str, resolve: impl Fn(&str) -> Value) -> String {
+    substitute_system_vars_with(sql, resolve, value_sql_literal)
+}
+
+/// [`substitute_system_vars`] for a statement's text before its parse: the
+/// values are marked as pasted ([`pasted_sql_literal`]).
+pub(crate) fn substitute_system_vars_pasted(sql: &str, resolve: impl Fn(&str) -> Value) -> String {
+    substitute_system_vars_with(sql, resolve, pasted_sql_literal)
+}
+
+fn substitute_system_vars_with(
+    sql: &str,
+    resolve: impl Fn(&str) -> Value,
+    literal: fn(&Value) -> String,
+) -> String {
     let cs: Vec<char> = sql.chars().collect();
     let mut out = String::with_capacity(sql.len());
     let mut i = 0;
@@ -7254,7 +10673,7 @@ pub(crate) fn substitute_system_vars(sql: &str, resolve: impl Fn(&str) -> Value)
             }
             if end > start {
                 let name = cs[start..end].iter().collect::<String>();
-                out.push_str(&value_sql_literal(&resolve(&name)));
+                out.push_str(&literal(&resolve(&name)));
                 i = end;
                 continue;
             }
@@ -7303,6 +10722,64 @@ pub(crate) fn value_sql_literal(v: &Value) -> String {
     }
 }
 
+/// A typed value `v` -- a procedure's variable, a trigger's `NEW.col` -- as
+/// a SQL literal (see [`value_sql_literal`]) of its type: a DATE, DATETIME or
+/// TIME as `DATE '…'`, `TIMESTAMP '…'` or `TIME '…'`. Quoted as text, a
+/// `DATE` variable was text: `d + INTERVAL 1 DAY` was the text MySQL makes
+/// of an interval over a VARCHAR, and `d + 0` was 2024.
+pub(crate) fn typed_sql_literal(v: &Value) -> String {
+    typed_literal(v).unwrap_or_else(|| value_sql_literal(v))
+}
+
+/// [`typed_sql_literal`] of a date or time; `None` for any other value, and
+/// for a date with a zero month or day, which no `DATE '…'` reads.
+fn typed_literal(v: &Value) -> Option<String> {
+    typed_literal_digits(v, None)
+}
+
+/// [`typed_literal`] with a DATETIME's or TIME's fraction written to
+/// `digits` places when given (`'10:00:00.123'` for 3), so the literal is
+/// typed with them; else as the value writes it.
+fn typed_literal_digits(v: &Value, digits: Option<u8>) -> Option<String> {
+    let keyword = match v {
+        Value::Date(_) => "DATE",
+        Value::DateTime(_) => "TIMESTAMP",
+        Value::Time(_) => "TIME",
+        _ => return None,
+    };
+    let mut text = v.to_wire_string()?;
+    if let (Some(digits), Value::DateTime(_) | Value::Time(_)) = (digits, v) {
+        let whole = text.find('.').unwrap_or(text.len());
+        let fraction: String = text[whole..].chars().skip(1).collect();
+        text.truncate(whole);
+        if digits > 0 {
+            let fraction: String = fraction
+                .chars()
+                .chain(std::iter::repeat('0'))
+                .take(usize::from(digits))
+                .collect();
+            text.push('.');
+            text.push_str(&fraction);
+        }
+    }
+    if !matches!(v, Value::Time(_))
+        && (text.get(5..7) == Some("00") || text.get(8..10) == Some("00"))
+    {
+        return None;
+    }
+    Some(format!("{keyword} '{text}'"))
+}
+
+/// [`value_sql_literal`], marked as a value put into the text
+/// ([`crate::params::mark_pasted`]): for a statement that is parsed next.
+pub(crate) fn pasted_sql_literal(v: &Value) -> String {
+    let literal = value_sql_literal(v);
+    match crate::params::mark_pasted(&literal) {
+        std::borrow::Cow::Owned(marked) => marked,
+        std::borrow::Cow::Borrowed(_) => literal,
+    }
+}
+
 fn value_sql_literal_bare(v: &Value) -> String {
     match v {
         Value::Null => "NULL".into(),
@@ -7321,10 +10798,15 @@ fn value_sql_literal_bare(v: &Value) -> String {
             format!("'{}'", s.replace('\\', "\\\\").replace('\'', "''"))
         }
         Value::Bytes(b) => format!(
-            "x'{}'",
+            // A value, not a literal that could be a number (see `hexlit`).
+            "_binary x'{}'",
             b.iter().map(|x| format!("{x:02x}")).collect::<String>()
         ),
-        Value::Vector(_) => "NULL".into(),
+        // A vector as its text, which a VECTOR column reads back; it was NULL.
+        Value::Vector(_) => match v.to_wire_string() {
+            Some(s) => format!("'{}'", s.replace('\'', "''")),
+            None => "NULL".into(),
+        },
         // Numbers stay numbers: a DECIMAL (`SUM` of integers, `1.5`) or BIGINT
         // UNSIGNED in a user variable reads back as one, as in MySQL. Quoted,
         // they came back as text.
@@ -7337,7 +10819,7 @@ fn value_sql_literal_bare(v: &Value) -> String {
 }
 
 /// Strip an optional `BEGIN ... END` wrapper from a trigger body.
-fn strip_begin_end(body: &str) -> String {
+pub(crate) fn strip_begin_end(body: &str) -> String {
     let t = body.trim().trim_end_matches(';').trim();
     let low = t.to_ascii_lowercase();
     if low.starts_with("begin") && low.ends_with("end") {
@@ -7348,151 +10830,104 @@ fn strip_begin_end(body: &str) -> String {
 }
 
 /// Replace `NEW.col` / `OLD.col` references with SQL literals of the row values,
-/// leaving string literals untouched.
-fn substitute_newold(
+/// leaving string literals, comments and quoted names untouched.
+pub(crate) fn substitute_newold(
     body: &str,
     schema: &Schema,
     new: Option<&[Value]>,
     old: Option<&[Value]>,
 ) -> Result<String> {
-    let lookup = |is_new: bool, col: &str| -> Result<String> {
-        let row = if is_new { new } else { old };
-        let row = row.ok_or_else(|| {
+    use crate::SpanTok;
+    let tokens = crate::spanned_tokens(body);
+    let dates = predicate::stores_values(body);
+    let mut out = String::with_capacity(body.len());
+    let mut copied = 0;
+    for (i, window) in tokens.windows(3).enumerate() {
+        let [(SpanTok::Word, row), (SpanTok::Punct(b'.'), _), (SpanTok::Word | SpanTok::Quoted, name)] =
+            window
+        else {
+            continue;
+        };
+        let is_new = body[row.clone()].eq_ignore_ascii_case("new");
+        let qualified = i > 0 && matches!(tokens[i - 1], (SpanTok::Punct(b'.' | b'@'), _));
+        if qualified || !(is_new || body[row.clone()].eq_ignore_ascii_case("old")) {
+            continue;
+        }
+        let col = body[name.clone()].trim_matches('`').replace("``", "`");
+        let row_name = if is_new { "NEW" } else { "OLD" };
+        let values = if is_new { new } else { old }.ok_or_else(|| {
             Error::Query(format!(
-                "trigger references {}.{} which is not available for this event",
-                if is_new { "NEW" } else { "OLD" },
-                col
+                "trigger references {row_name}.{col} which is not available for this event"
             ))
         })?;
-        let i = schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, col))
-            .ok_or_else(|| Error::Query(format!("trigger references unknown column: {col}")))?;
-        Ok(value_sql_literal(row.get(i).unwrap_or(&Value::Null)))
-    };
-    let cs: Vec<char> = body.chars().collect();
-    let mut out = String::with_capacity(body.len());
-    let mut i = 0;
-    while i < cs.len() {
-        let c = cs[i];
-        if c == '\'' {
-            out.push(c);
-            i += 1;
-            while i < cs.len() {
-                out.push(cs[i]);
-                if cs[i] == '\'' {
-                    if i + 1 < cs.len() && cs[i + 1] == '\'' {
-                        out.push(cs[i + 1]);
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            continue;
-        }
-        if c.is_ascii_alphabetic() || c == '_' {
-            let start = i;
-            while i < cs.len() && (cs[i].is_ascii_alphanumeric() || cs[i] == '_') {
-                i += 1;
-            }
-            let word: String = cs[start..i].iter().collect();
-            let is_new = word.eq_ignore_ascii_case("new");
-            let is_old = word.eq_ignore_ascii_case("old");
-            if (is_new || is_old) && i < cs.len() && cs[i] == '.' {
-                let cstart = i + 1;
-                let mut j = cstart;
-                while j < cs.len() && (cs[j].is_ascii_alphanumeric() || cs[j] == '_') {
-                    j += 1;
-                }
-                let col: String = cs[cstart..j].iter().collect();
-                out.push_str(&lookup(is_new, &col)?);
-                i = j;
-            } else {
-                out.push_str(&word);
-            }
-            continue;
-        }
-        out.push(c);
-        i += 1;
+        let at = trigger_column(schema, &col, row_name)?;
+        out.push_str(&body[copied..row.start]);
+        let value = values.get(at).unwrap_or(&Value::Null);
+        let column = &schema.columns[at];
+        let literal = predicate::field_literal(
+            value,
+            column.result_metadata.bit,
+            dates,
+            typed_sql_literal(value),
+        );
+        out.push_str(&predicate::read_literal(value, column.collation, literal));
+        copied = name.end;
     }
+    out.push_str(&body[copied..]);
     Ok(out)
 }
 
-/// Apply a BEFORE trigger (supports `SET NEW.col = expr` statements) to `row`.
-///
-/// The body is split on top-level `;` and each `SET` on top-level `,`, so a
-/// separator inside a string or a call is text, not syntax. The assignments of
-/// `SET NEW.a = x, NEW.b = y` run in order, each seeing the ones before it, as
-/// in MySQL. Only the first used to be applied and the rest dropped without an
-/// error; and a `;` inside a string literal broke every statement that fired
-/// the trigger.
-fn apply_before_trigger(
+/// The column `name` of a trigger's `row`, `NEW` or `OLD`; MySQL's 1054 when
+/// the table has none.
+pub(crate) fn trigger_column(schema: &Schema, name: &str, row: &str) -> Result<usize> {
+    schema
+        .columns
+        .iter()
+        .position(|c| predicate::identifier_eq(&c.name, name))
+        .ok_or_else(|| Error::Raised(1054, format!("Unknown column '{name}' in '{row}'")))
+}
+
+/// `SET NEW.column = expr` in a BEFORE trigger that has only such statements.
+/// Each sees the ones before it, as in MySQL.
+pub(crate) fn assign_new_column(
     db: &Session,
-    t: &catalog::TriggerDef,
     schema: &Schema,
     row: &mut [Value],
     old: Option<&[Value]>,
-) -> Result<()> {
-    let empty = Schema::new(vec![]);
-    for stmt in crate::sqllex::split_top_level(&strip_begin_end(&t.body), ';') {
-        let s = stmt.trim();
-        if s.is_empty() {
-            continue;
-        }
-        if !crate::sqllex::keyword_at(s, 0, "set") {
-            return Err(Error::Unsupported(
-                "BEFORE triggers support only SET NEW.col = expr".into(),
-            ));
-        }
-        for assignment in crate::sqllex::split_top_level(&s[3..], ',') {
-            let eq = crate::sqllex::find_top_level(&assignment, |_, c| c.byte == b'=')
-                .ok_or_else(|| Error::Parse("malformed SET in trigger".into()))?;
-            // `NEW.col := expr` is the same assignment.
-            let lhs = assignment[..eq].trim().trim_end_matches(':').trim();
-            let col = lhs
-                .to_ascii_lowercase()
-                .strip_prefix("new.")
-                .map(|_| lhs[4..].trim_matches('`').to_string())
-                .ok_or_else(|| {
-                    Error::Unsupported("BEFORE trigger SET target must be NEW.col".into())
-                })?;
-            let ci = schema
-                .columns
-                .iter()
-                .position(|c| predicate::identifier_eq(&c.name, &col))
-                .ok_or_else(|| Error::Query(format!("unknown column in trigger: {col}")))?;
-            let sub = substitute_newold(assignment[eq + 1..].trim(), schema, Some(row), old)?;
-            let mut expr = parse_scalar_expr(&sub)?;
-            // A trigger runs as its definer.
-            crate::sessfn::rewrite_identity(
-                &mut expr,
-                &db.identity(),
-                Some(crate::sessfn::DEFINER),
-            );
-            let val = predicate::eval_row(&expr, &empty, &[])?;
-            row[ci] = coerce_into(val, &schema.columns[ci])?;
-        }
-    }
-    Ok(())
+    column: &str,
+    expr: &str,
+    row_number: usize,
+) -> Result<usize> {
+    let expr = substitute_newold(expr, schema, Some(row), old)?;
+    let value = if expr.contains('@') {
+        let no_locals = std::collections::HashMap::new();
+        eval_scalar_as(
+            db,
+            &crate::subst_proc(&expr, &no_locals, &Default::default(), db),
+        )?
+    } else {
+        eval_scalar_as(db, &expr)?
+    };
+    let at = trigger_column(schema, column, "NEW")?;
+    let value = assign::to_column(value, &schema.columns[at], || Source::of_text(&expr));
+    set_new_column(db, schema, row, column, value, row_number)
 }
 
-/// Queue AFTER-trigger bodies (rendered to concrete SQL) for a set of rows.
-fn queue_after(
+/// Store `value` in a trigger's `NEW.column`. Strict as the trigger's mode
+/// is: `SET NEW.i = 'abc'` is 0 in a trigger created outside strict mode, as
+/// in MySQL, whatever the statement's mode; in strict mode 1292 names the
+/// row. The answer is the column's place.
+pub(crate) fn set_new_column(
     db: &Session,
-    trigs: &[catalog::TriggerDef],
     schema: &Schema,
-    new: Option<&[Value]>,
-    old: Option<&[Value]>,
-) -> Result<()> {
-    for t in trigs {
-        let sql = substitute_newold(&strip_begin_end(&t.body), schema, new, old)?;
-        db.queue_trigger(sql);
-    }
-    Ok(())
+    row: &mut [Value],
+    column: &str,
+    value: Value,
+    row_number: usize,
+) -> Result<usize> {
+    let at = trigger_column(schema, column, "NEW")?;
+    row[at] = coerce_assigned(db, value, &schema.columns[at], false, row_number)?;
+    Ok(at)
 }
 
 /// One CHECK of a table, parsed once for a whole statement.
@@ -7532,31 +10967,29 @@ fn parse_checks(def: &TableDef) -> Result<Vec<RowCheck>> {
 /// Whether a CHECK's value fails it: only FALSE (or a zero) does; NULL /
 /// UNKNOWN passes.
 fn check_fails(value: &Value) -> bool {
-    match value {
-        Value::Bool(b) => !b,
-        Value::Int(i) => *i == 0,
-        Value::Float(f) => *f == 0.0,
-        _ => false,
-    }
+    !value.is_null() && !predicate::truthy(value)
 }
 
 /// A CHECK is satisfied unless it evaluates to FALSE (NULL/UNKNOWN passes).
 ///
 /// `old` is the row an UPDATE replaces: MySQL validates an `ENUM` / `SET`
 /// value as it is assigned, so a column the statement leaves alone is not
-/// re-validated. `lenient` is an `IGNORE` statement, which stores `''` for a
-/// non-member instead of failing.
+/// re-validated. `lenient` is an `IGNORE` statement or one outside strict
+/// mode, which stores `''` for a non-member, with warning 1265, instead of
+/// failing. The columns `filled` have their implicit default, for an `ENUM`
+/// given NULL the `''` no list of members has.
 fn check_row(
     checks: &[RowCheck],
     def: &TableDef,
     row: &mut [Value],
     old: Option<&[Value]>,
+    filled: &[usize],
     row_number: usize,
     lenient: bool,
 ) -> Result<()> {
     for c in checks {
         if let CheckRule::Member(i) = c.rule {
-            if old.is_some_and(|old| old.get(i) == row.get(i)) {
+            if filled.contains(&i) || old.is_some_and(|old| old.get(i) == row.get(i)) {
                 continue;
             }
         }
@@ -7564,7 +10997,22 @@ fn check_row(
             continue;
         }
         match &c.rule {
-            CheckRule::Member(i) if lenient => row[*i] = Value::Text(String::new()),
+            CheckRule::Member(i) if lenient => {
+                let column = &def.schema.columns[*i];
+                let left = match (&row[*i], column.result_metadata.members) {
+                    (Value::Text(text), Some(members)) => {
+                        assign::cut_to_members(text, members, column.collation)
+                    }
+                    _ => String::new(),
+                };
+                row[*i] = Value::Text(left);
+                diag::warning(1265, || {
+                    format!(
+                        "Data truncated for column '{}' at row {row_number}",
+                        def.schema.columns[*i].name
+                    )
+                });
+            }
             CheckRule::Member(i) => {
                 return Err(Error::DataTruncated(
                     def.schema.columns[*i].name.clone(),
@@ -7628,19 +11076,34 @@ fn fk_probe_key(parent: &TableDef, ref_cols: &[String], vals: &[Value]) -> Resul
 /// Storage is 64-bit for every integer type, so this is the only thing standing
 /// between `TINYINT` and a value MySQL would reject with 1264. Tables written
 /// before widths were recorded have no entry and keep the old behaviour.
+///
+/// `originals` is parallel to `batch` (shorter for rows that are new): the
+/// stored row an UPDATE or upsert changes. A value it left as it was is not
+/// checked: a row stored before its column's limit was enforced (a long
+/// `TINYTEXT` before 1.13.34) is not refused for a write to another column.
 async fn check_widths_batch(
     db: &Session,
     def: &TableDef,
     batch: &[(Vec<u8>, Vec<Value>)],
+    originals: &[Option<Vec<Value>>],
 ) -> Result<()> {
+    let kept = |row: usize, i: usize, value: &Value| {
+        originals
+            .get(row)
+            .and_then(Option::as_ref)
+            .is_some_and(|original| original.get(i) == Some(value))
+    };
     if let Some(widths) = catalog::load_widths(db, &def.name).await? {
-        for (_, row) in batch {
+        for (row_index, (_, row)) in batch.iter().enumerate() {
             for (i, bits) in widths.bits.iter().enumerate() {
                 let (Some(bits), Some(value), Some(column)) =
                     (*bits, row.get(i), def.schema.columns.get(i))
                 else {
                     continue;
                 };
+                if kept(row_index, i, value) {
+                    continue;
+                }
                 let unsigned = matches!(column.ty, ColumnType::UInt);
                 let n: i128 = match value {
                     Value::Int(v) => *v as i128,
@@ -7672,15 +11135,18 @@ async fn check_widths_batch(
             let (Some(value), Some(column)) = (row.get(i), def.schema.columns.get(i)) else {
                 continue;
             };
+            if kept(row_number, i, value) {
+                continue;
+            }
             check_declared_character_length(declaration, value, &column.name, row_number + 1)?;
         }
     }
     Ok(())
 }
 
-/// A foreign key as MySQL names it in errors 1451 and 1452: `` `child`,
+/// A foreign key as MySQL names it in errors 1451 and 1452: `` `db`.`child`,
 /// CONSTRAINT `fk` FOREIGN KEY (`col`) REFERENCES `parent` (`id`) ``.
-fn foreign_key_text(child: &TableDef, fk: &ForeignKey) -> String {
+fn foreign_key_text(db: &Session, child: &TableDef, fk: &ForeignKey) -> String {
     let columns = fk
         .columns
         .iter()
@@ -7695,7 +11161,8 @@ fn foreign_key_text(child: &TableDef, fk: &ForeignKey) -> String {
         .collect::<Vec<_>>()
         .join(", ");
     format!(
-        "{}, CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {} ({ref_columns})",
+        "{}.{}, CONSTRAINT {} FOREIGN KEY ({columns}) REFERENCES {} ({ref_columns})",
+        quoted_name(&db.database()),
         quoted_name(&child.name),
         quoted_name(&fk.name),
         quoted_name(&fk.ref_table)
@@ -7716,6 +11183,7 @@ async fn check_fk_batch(
         .next()
     {
         Some(fk) => Err(Error::ForeignKey(foreign_key_text(
+            db,
             def,
             &def.foreign_keys[fk],
         ))),
@@ -7741,8 +11209,16 @@ async fn fk_violations(
         let parent_is_self = predicate::identifier_eq(&fk.ref_table, &def.name);
         let parent = if parent_is_self {
             def.clone()
-        } else {
+        } else if catalog::exists(db, &fk.ref_table).await? {
             catalog::load(db, &fk.ref_table).await?
+        } else {
+            // Dropped under `foreign_key_checks = 0`: no row has a parent.
+            for (row_index, (_, row)) in batch.iter().enumerate() {
+                if out[row_index].is_none() && !fk.columns.iter().any(|&i| row[i].is_null()) {
+                    out[row_index] = Some(fk_index);
+                }
+            }
+            continue;
         };
         let parent_key_cols = if parent_is_self {
             referenced_column_indexes(&parent, &fk.ref_columns)
@@ -7866,61 +11342,7 @@ fn collect_grouping_calls<'a>(expr: &'a Expr, out: &mut Vec<Vec<&'a Expr>>) {
 
 /// Direct sub-expressions of `e`, for a borrowing walk.
 fn push_children<'a>(e: &'a Expr, stack: &mut Vec<&'a Expr>) {
-    match e {
-        Expr::BinaryOp { left, right, .. } => {
-            stack.push(left);
-            stack.push(right);
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Nested(expr)
-        | Expr::IsNull(expr)
-        | Expr::IsNotNull(expr)
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => stack.push(expr),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            stack.push(expr);
-            stack.push(low);
-            stack.push(high);
-        }
-        Expr::InList { expr, list, .. } => {
-            stack.push(expr);
-            stack.extend(list.iter());
-        }
-        Expr::Like { expr, pattern, .. } => {
-            stack.push(expr);
-            stack.push(pattern);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                stack.push(o);
-            }
-            stack.extend(conditions.iter());
-            stack.extend(results.iter());
-            if let Some(el) = else_result {
-                stack.push(el);
-            }
-        }
-        Expr::Function(func) => {
-            if let sqlparser::ast::FunctionArguments::List(list) = &func.args {
-                for arg in &list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(a),
-                    ) = arg
-                    {
-                        stack.push(a);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
+    stack.extend(crate::operands::of(e).into_iter().flatten());
 }
 
 /// Whether a SELECT (projection, HAVING) or its ORDER BY mentions `GROUPING()`.
@@ -7950,9 +11372,16 @@ fn mentions_grouping(select: &Select, order_exprs: &[(Expr, bool)]) -> bool {
 /// away at this level, i.e. its position in the GROUP BY list is `>= k`. This is
 /// what lets a client tell a subtotal row from a group whose key is genuinely
 /// NULL -- the two are indistinguishable by the row's values alone.
-fn grouping_value(args: &[&Expr], k: usize, group_texts: &[String]) -> Result<i64> {
+fn grouping_value(
+    args: &[&Expr],
+    k: usize,
+    // The groups as written, and as `same` reads them.
+    (group_texts, groups_read): (&[String], &[String]),
+    same: &dyn Fn(&Expr) -> String,
+) -> Result<i64> {
     if args.is_empty() {
-        return Err(Error::Query(
+        return Err(Error::Raised(
+            1210,
             "Incorrect arguments to GROUPING function".into(),
         ));
     }
@@ -7963,16 +11392,31 @@ fn grouping_value(args: &[&Expr], k: usize, group_texts: &[String]) -> Result<i6
     }
     let mut value: i64 = 0;
     for (i, arg) in args.iter().enumerate() {
+        if matches!(arg, Expr::Value(_)) {
+            return Err(Error::Raised(
+                1210,
+                "Incorrect arguments to GROUPING function".into(),
+            ));
+        }
+        // The item an alias stood for (`selectref::resolve`) is in
+        // parentheses.
+        let mut arg = *arg;
+        while let Expr::Nested(inner) = arg {
+            arg = inner;
+        }
         let text = arg.to_string();
-        let Some(pos) = group_texts.iter().position(|g| *g == text) else {
-            return Err(if matches!(arg, Expr::Value(_)) {
-                Error::Query("Incorrect arguments to GROUPING function".into())
-            } else {
-                Error::Query(format!(
+        let written = group_texts.iter().position(|g| *g == text);
+        let Some(pos) = written.or_else(|| {
+            let read = same(arg);
+            groups_read.iter().position(|g| *g == read)
+        }) else {
+            return Err(Error::Raised(
+                3602,
+                format!(
                     "Argument #{} of GROUPING function is not in GROUP BY",
                     i + 1
-                ))
-            });
+                ),
+            ));
         };
         if pos >= k {
             value |= 1 << (args.len() - 1 - i);
@@ -7986,8 +11430,9 @@ fn grouping_value(args: &[&Expr], k: usize, group_texts: &[String]) -> Result<i6
 /// grand total (0 columns) -- and concatenating. At level k the dropped group
 /// columns (positions >= k) are projected as NULL, matching MySQL's rollup
 /// super-aggregate rows. Re-aggregating from the base rows at each level keeps
-/// AVG/MIN/MAX correct (they can't be derived from finer groups). ORDER BY and
-/// OFFSET/LIMIT apply to the combined result.
+/// AVG/MIN/MAX correct (they can't be derived from finer groups). The result is
+/// sorted by the groups, each subtotal after its own; ORDER BY and OFFSET/LIMIT
+/// apply to that.
 #[allow(clippy::too_many_arguments)]
 async fn execute_rollup(
     db: &Session,
@@ -7999,16 +11444,158 @@ async fn execute_rollup(
     limit: Option<usize>,
 ) -> Result<QueryResult> {
     use sqlparser::ast::{GroupByExpr, Ident, SelectItem};
+    // The groups as the select list writes its columns, which they are
+    // compared with: `group_by` has its qualifiers normalized, and over a
+    // derived table `query` has not (the grand total of `SELECT x.a ... GROUP
+    // BY x.a` kept a value).
+    let group_by = match query.body.as_ref() {
+        SetExpr::Select(select) => match &select.group_by {
+            GroupByExpr::Expressions(written, _) if written.len() == group_by.len() => written,
+            _ => group_by,
+        },
+        _ => group_by,
+    };
+    // `ORDER BY` too, but for a subquery, whose value `order_exprs` has.
+    let order_written: Vec<(Expr, bool)> = match &query.order_by {
+        Some(order_by) if order_by.exprs.len() == order_exprs.len() => order_by
+            .exprs
+            .iter()
+            .zip(order_exprs)
+            .map(|(written, bound)| match expr_has_subquery(&written.expr) {
+                true => bound.clone(),
+                false => (written.expr.clone(), bound.1),
+            })
+            .collect(),
+        _ => order_exprs.to_vec(),
+    };
+    let order_exprs = &order_written[..];
+    let grouping_order = order_exprs;
     let n = group_by.len();
     let group_texts: Vec<String> = group_by.iter().map(|e| e.to_string()).collect();
 
-    // Validate every GROUPING() call once, up front, against the GROUP BY list:
-    // an argument that is not a group column is an error at any level, and the
-    // per-level rewrite below cannot report one.
     let base_select = match query.body.as_ref() {
         SetExpr::Select(s) => s.as_ref(),
         _ => return Err(Error::Unsupported("ROLLUP requires a SELECT".into())),
     };
+    // The final sort runs over the concatenated levels, after the per-level
+    // queries are gone. An ORDER BY expression that names a projection item is
+    // resolved to its position; anything else -- `COUNT(*)` when only `region`
+    // is selected, `GROUPING(region)` -- is carried as a hidden projection column
+    // that every level computes (and rewrites) like any other, then dropped.
+    let (mut order_exprs, unmatched) =
+        order_by_output_position(order_exprs, &base_select.projection, None);
+    let mut hidden_items: Vec<SelectItem> = Vec::new();
+    for i in unmatched {
+        let name = format!("__rollup_order_{}", hidden_items.len());
+        hidden_items.push(SelectItem::ExprWithAlias {
+            expr: order_exprs[i].0.clone(),
+            alias: Ident::new(name.clone()),
+        });
+        order_exprs[i].0 = Expr::Identifier(Ident::new(name));
+    }
+    // What each row is grouped by, to sort by, before the count below, which
+    // is the last.
+    let group_keys = hidden_items.len();
+    for (at, group) in group_by.iter().enumerate() {
+        hidden_items.push(SelectItem::ExprWithAlias {
+            expr: group.clone(),
+            alias: Ident::new(format!("__rollup_group_{at}")),
+        });
+    }
+    // The rows of each group. Without an aggregate the grand total, grouped by
+    // nothing, was every row of the table: this makes it the one group it is.
+    // And one of no rows is none, as in MySQL, not a total of nothing.
+    hidden_items.push(SelectItem::ExprWithAlias {
+        expr: groups::count_star(),
+        alias: Ident::new("__rollup_rows"),
+    });
+    let hidden = hidden_items.len();
+
+    // `GROUP BY one` where `one` is a select-list alias, not a column of the
+    // FROM: the item is the group, and is NULL where it is rolled away. It
+    // read NULL there only because the grand total used to keep no row.
+    let mut from_columns: Option<Schema> = Some(Schema::new(Vec::new()));
+    for table in &base_select.from {
+        let ctes = std::collections::HashMap::new();
+        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+            Ok(schema) => {
+                if let Some(all) = &mut from_columns {
+                    *all = combined_join_schema(all, &schema);
+                }
+            }
+            Err(_) => from_columns = None,
+        }
+    }
+    let alias_groups: Vec<Option<String>> = group_by
+        .iter()
+        .map(|g| match g {
+            Expr::Identifier(id) => {
+                let is_column = match &from_columns {
+                    Some(schema) => schema
+                        .columns
+                        .iter()
+                        .any(|c| predicate::identifier_eq(column_name(c), &id.value)),
+                    None => true,
+                };
+                let is_alias = base_select.projection.iter().any(|item| {
+                    matches!(item, SelectItem::ExprWithAlias { alias, .. }
+                        if predicate::identifier_eq(&alias.value, &id.value))
+                });
+                (is_alias && !is_column).then(|| id.value.clone())
+            }
+            _ => None,
+        })
+        .collect();
+
+    // An expression with each column of the FROM by its position, so that one
+    // spelled two ways (`SELECT g, t.g, g + 1 ... GROUP BY t.g`) is one.
+    let same = |e: &Expr| -> String {
+        let Some(schema) = &from_columns else {
+            return e.to_string();
+        };
+        map_expr(e, &|e| {
+            let parts = match e {
+                Expr::Identifier(id) => std::slice::from_ref(id),
+                Expr::CompoundIdentifier(parts) => &parts[..],
+                _ => return None,
+            };
+            let at = predicate::resolve_index_parts(parts, schema).ok()?;
+            Some(Expr::Identifier(Ident::new(format!("\0column{at}"))))
+        })
+        .to_string()
+    };
+    // What each group is: for the alias of an item, the item, and for the
+    // position of a constant one, the constant.
+    let groups_read: Vec<String> = group_by
+        .iter()
+        .zip(&alias_groups)
+        .enumerate()
+        .map(|(at, (group, alias))| {
+            let item = alias.as_ref().and_then(|name| {
+                base_select.projection.iter().find_map(|item| match item {
+                    SelectItem::ExprWithAlias { expr, alias }
+                        if predicate::identifier_eq(&alias.value, name) =>
+                    {
+                        Some(expr)
+                    }
+                    _ => None,
+                })
+            });
+            if let Some(item) = item {
+                if let SelectItem::ExprWithAlias { expr, .. } = &mut hidden_items[group_keys + at] {
+                    *expr = item.clone();
+                }
+            }
+            match crate::selectref::constant_of_position(group) {
+                Some(number) => same(&number),
+                None => same(item.unwrap_or(group)),
+            }
+        })
+        .collect();
+
+    // Validate every GROUPING() call once, up front, against the GROUP BY list:
+    // an argument that is not a group column is an error at any level, and the
+    // per-level rewrite below cannot report one.
     {
         let mut calls = Vec::new();
         for item in &base_select.projection {
@@ -8019,34 +11606,17 @@ async fn execute_rollup(
         if let Some(h) = &base_select.having {
             collect_grouping_calls(h, &mut calls);
         }
-        for (e, _) in order_exprs {
+        for (e, _) in grouping_order {
             collect_grouping_calls(e, &mut calls);
         }
         for args in &calls {
-            grouping_value(args, n, &group_texts)?;
+            grouping_value(args, n, (&group_texts, &groups_read), &same)?;
         }
     }
 
-    // The final sort runs over the concatenated levels, after the per-level
-    // queries are gone. An ORDER BY expression that names a projection item is
-    // resolved to its position; anything else -- `COUNT(*)` when only `region`
-    // is selected, `GROUPING(region)` -- is carried as a hidden projection column
-    // that every level computes (and rewrites) like any other, then dropped.
-    let (mut order_exprs, unmatched) =
-        order_by_output_position(order_exprs, &base_select.projection);
-    let mut hidden_items: Vec<SelectItem> = Vec::new();
-    for i in unmatched {
-        let name = format!("__rollup_order_{}", hidden_items.len());
-        hidden_items.push(SelectItem::ExprWithAlias {
-            expr: order_exprs[i].0.clone(),
-            alias: Ident::new(name.clone()),
-        });
-        order_exprs[i].0 = Expr::Identifier(Ident::new(name));
-    }
-    let hidden = hidden_items.len();
-
     let mut out_schema: Option<Schema> = None;
-    let mut all_rows: Vec<Vec<Value>> = Vec::new();
+    // Each row with how many of the groups it has.
+    let mut all_rows: Vec<(usize, Vec<Value>)> = Vec::new();
 
     // Full detail (k = n) down to the grand total (k = 0).
     for k in (0..=n).rev() {
@@ -8082,18 +11652,66 @@ async fn execute_rollup(
             //    not only as a bare projection item, so `CONCAT(region, '!')`
             //    reads NULL on the subtotal row exactly as MySQL's does;
             //  * `GROUPING(...)` becomes the integer its bits spell at this level.
-            let dropped: Vec<String> = group_texts[k..].to_vec();
-            let texts = group_texts.clone();
-            rewrite_projection_and_having(s, &move |e: &Expr| {
+            // One grouped by twice (`GROUP BY g, g`) stays while either does.
+            let dropped: Vec<&String> = groups_read[k..]
+                .iter()
+                .filter(|group| !groups_read[..k].contains(group))
+                .collect();
+            let rolled_away = |e: &Expr| dropped.contains(&&same(e));
+            // A rolled-away column item keeps its name, for `HAVING` to read
+            // it by (`SELECT t.a ... GROUP BY t.a WITH ROLLUP HAVING a = 1`).
+            for item in &mut s.projection {
+                if let SelectItem::UnnamedExpr(e) = item {
+                    let name = match e {
+                        Expr::Identifier(ident) => Some(ident.clone()),
+                        Expr::CompoundIdentifier(parts) => parts.last().cloned(),
+                        _ => None,
+                    };
+                    if let Some(name) = name.filter(|_| rolled_away(e)) {
+                        *item = SelectItem::ExprWithAlias {
+                            alias: name,
+                            expr: e.clone(),
+                        };
+                    }
+                }
+            }
+            for (at, alias_group) in alias_groups.iter().enumerate().skip(k) {
+                let Some(alias_group) = alias_group else {
+                    continue;
+                };
+                if !dropped.contains(&&groups_read[at]) {
+                    continue;
+                }
+                for item in &mut s.projection {
+                    if let SelectItem::ExprWithAlias { expr, alias } = item {
+                        if predicate::identifier_eq(&alias.value, alias_group) {
+                            *expr = Expr::Value(sqlparser::ast::Value::Null);
+                        }
+                    }
+                }
+            }
+            rewrite_projection_and_having(s, &|e: &Expr| {
+                // An aggregate reads the rows, where the column has its values
+                // (`SELECT g, MIN(g) ... GROUP BY g WITH ROLLUP`).
+                if aggregate::is_aggregate_call(e) {
+                    return Some(e.clone());
+                }
                 if let Some(args) = grouping_call_args(e) {
                     // Validated above; a failure here would be a logic error.
-                    let v = grouping_value(&args, k, &texts).unwrap_or(0);
+                    let v =
+                        grouping_value(&args, k, (&group_texts, &groups_read), &same).unwrap_or(0);
                     return Some(Expr::Value(sqlparser::ast::Value::Number(
                         v.to_string(),
                         false,
                     )));
                 }
-                if dropped.iter().any(|d| *d == e.to_string()) {
+                // A group that stays is whole, whatever it has in it (`SELECT
+                // a + b ... GROUP BY a + b, b WITH ROLLUP`).
+                let read = same(e);
+                if groups_read[..k].contains(&read) {
+                    return Some(e.clone());
+                }
+                if dropped.contains(&&read) {
                     return Some(Expr::Value(sqlparser::ast::Value::Null));
                 }
                 None
@@ -8109,12 +11727,41 @@ async fn execute_rollup(
                 if batch.is_empty() {
                     break;
                 }
-                all_rows.extend(batch);
+                all_rows.extend(batch.into_iter().filter_map(|row| {
+                    let any = k > 0 || !matches!(row.last(), Some(Value::Int(0) | Value::UInt(0)));
+                    any.then_some((k, row))
+                }));
             }
         }
     }
 
     let mut schema = out_schema.unwrap_or_else(|| Schema::new(Vec::new()));
+    // As MySQL has them: by the groups, each subtotal after its own. `ORDER BY`
+    // keeps that where it does not decide.
+    let first_key = schema.columns.len().saturating_sub(hidden) + group_keys;
+    let sorted_by: Vec<(elyra_core::Collation, predicate::KeyForm)> = schema
+        .columns
+        .iter()
+        .skip(first_key)
+        .take(n)
+        .map(|column| (column.collation, predicate::KeyForm::of_column(column)))
+        .collect();
+    for (_, row) in &mut all_rows {
+        for (at, (_, form)) in sorted_by.iter().enumerate() {
+            let key = &mut row[first_key + at];
+            *key = form.apply(std::mem::replace(key, Value::Null));
+        }
+    }
+    all_rows.sort_by(|(of_a, a), (of_b, b)| {
+        for (at, (collation, _)) in sorted_by.iter().enumerate().take(*of_a.min(of_b)) {
+            let order = a[first_key + at].total_cmp_coll(&b[first_key + at], *collation);
+            if order.is_ne() {
+                return order;
+            }
+        }
+        of_b.cmp(of_a)
+    });
+    let mut all_rows: Vec<Vec<Value>> = all_rows.into_iter().map(|(_, row)| row).collect();
     order_output_rows(&mut all_rows, &schema, &order_exprs)?;
     truncate_hidden_columns(&mut schema, &mut all_rows, hidden);
     apply_offset_limit(&mut all_rows, offset, limit);
@@ -8198,7 +11845,7 @@ async fn aggregation_strategy(
         || select
             .from
             .first()
-            .is_some_and(|f| matches!(f.relation, sqlparser::ast::TableFactor::Derived { .. }));
+            .is_some_and(|f| computed_factor(&f.relation));
     if is_join {
         return Ok(Some("Aggregate: materialised over join".into()));
     }
@@ -8264,16 +11911,41 @@ pub async fn select(
     vindex: &VectorRegistry,
     query: &SqlQuery,
 ) -> Result<QueryResult> {
+    let run = || {
+        QUERY_NESTING.scope(
+            std::cell::Cell::new(0),
+            select_with_stack(db, vindex, query),
+        )
+    };
     if QUERY_NESTING.try_with(|_| ()).is_ok() {
-        select_with_stack(db, vindex, query).await
-    } else {
-        QUERY_NESTING
-            .scope(
-                std::cell::Cell::new(0),
-                select_with_stack(db, vindex, query),
-            )
-            .await
+        return select_with_stack(db, vindex, query).await;
     }
+    if db.in_txn() {
+        return run().await;
+    }
+    // Outside a transaction the tables' definitions and their rows are read
+    // one after the other. If a definition changed meanwhile, the query may
+    // have read rows by one they were not stored by, and is run again from
+    // one snapshot. (Rows it streams come from a snapshot already taken.)
+    let conditions = diag::current().map(|area| (area.snapshot(), area));
+    let variables = diag::assigned_vars();
+    let storage = db.raw_db();
+    let definitions = storage.definition_generation();
+    let result = run().await;
+    if definitions.is_some() && storage.definition_generation() == definitions {
+        return result;
+    }
+    if let Some((before, area)) = conditions {
+        area.restore(before);
+    }
+    if let Some(variables) = variables {
+        diag::with_user_vars(|vars| *vars = variables)?;
+    }
+    let _once = diag::once_scope();
+    db.begin_statement()?;
+    let result = Box::pin(run()).await;
+    db.rollback();
+    result
 }
 
 async fn select_with_stack(
@@ -8286,12 +11958,117 @@ async fn select_with_stack(
 
     let _nesting = QueryNestingGuard::enter()?;
     let mut future = Box::pin(select_inner(db, vindex, query));
-    std::future::poll_fn(move |context| {
+    let mut result = std::future::poll_fn(move |context| {
         stacker::maybe_grow(RED_ZONE, STACK_SIZE, || {
             std::future::Future::poll(future.as_mut(), context)
         })
     })
-    .await
+    .await?;
+    if let (QueryResult::Rows(stream), SetExpr::Select(select)) = (&mut result, query.body.as_ref())
+    {
+        outer_joined_columns_are_nullable(select, &mut stream.schema);
+    }
+    Ok(result)
+}
+
+/// Mark nullable the result columns an outer join can leave without a row:
+/// those of the right side of a LEFT JOIN, the left of a RIGHT JOIN and both
+/// sides of a FULL JOIN, as MySQL describes them. They kept their table's
+/// NOT NULL, and a binary-protocol client was sent a NULL in a column it was
+/// told could hold none -- which closed the connection.
+fn outer_joined_columns_are_nullable(select: &Select, schema: &mut Schema) {
+    let mut outer: Vec<String> = Vec::new();
+    for from in &select.from {
+        let mut before = factor_names(&from.relation);
+        for join in &from.joins {
+            let names = factor_names(&join.relation);
+            match &join.join_operator {
+                JoinOperator::LeftOuter(_) => outer.extend(names.iter().cloned()),
+                JoinOperator::RightOuter(_) => outer.extend(before.iter().cloned()),
+                JoinOperator::FullOuter(_) => {
+                    outer.extend(before.iter().cloned());
+                    outer.extend(names.iter().cloned());
+                }
+                _ => {}
+            }
+            before.extend(names);
+        }
+    }
+    if outer.is_empty() {
+        return;
+    }
+    for i in 0..schema.columns.len() {
+        let joined = schema
+            .table_of(i)
+            .is_some_and(|table| outer.iter().any(|o| o.eq_ignore_ascii_case(table)));
+        if joined {
+            schema.columns[i].nullable = true;
+        }
+    }
+}
+
+/// The names the relations of `factor` are known by: its alias, or a table's
+/// own name; every relation of a parenthesised join.
+fn factor_names(factor: &TableFactor) -> Vec<String> {
+    match factor {
+        TableFactor::Table { name, alias, .. } => alias
+            .as_ref()
+            .map(|a| a.name.value.clone())
+            .or_else(|| name.0.last().map(|i| i.value.clone()))
+            .into_iter()
+            .collect(),
+        TableFactor::Derived { alias, .. }
+        | TableFactor::TableFunction { alias, .. }
+        | TableFactor::Function { alias, .. }
+        | TableFactor::UNNEST { alias, .. }
+        | TableFactor::JsonTable { alias, .. } => {
+            alias.iter().map(|a| a.name.value.clone()).collect()
+        }
+        TableFactor::NestedJoin {
+            table_with_joins,
+            alias,
+        } => match alias {
+            Some(a) => vec![a.name.value.clone()],
+            None => std::iter::once(&table_with_joins.relation)
+                .chain(table_with_joins.joins.iter().map(|j| &j.relation))
+                .flat_map(factor_names)
+                .collect(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// `query`, whose body is `inner` in parentheses. The ORDER BY and LIMIT
+/// written after them apply to what `inner`'s own leave; they were dropped.
+async fn select_in_parentheses(
+    db: &Session,
+    vindex: &VectorRegistry,
+    query: &SqlQuery,
+    inner: &SqlQuery,
+) -> Result<QueryResult> {
+    let bare = query.order_by.is_none() && query.limit.is_none() && query.offset.is_none();
+    let locks = !query.locks.is_empty() && inner.locks.is_empty();
+    if bare && !locks {
+        return Box::pin(select(db, vindex, inner)).await;
+    }
+    let mut merged = Box::new(inner.clone());
+    if locks {
+        merged.locks = query.locks.clone();
+    }
+    if bare {
+        return Box::pin(select(db, vindex, &merged)).await;
+    }
+    if merged.limit.is_none() && merged.offset.is_none() {
+        if query.order_by.is_some() {
+            merged.order_by = query.order_by.clone();
+        }
+        merged.limit = query.limit.clone();
+        merged.offset = query.offset.clone();
+        return Box::pin(select(db, vindex, &merged)).await;
+    }
+    let (schema, mut rows) = Box::pin(run_subquery_capped(db, vindex, &merged, usize::MAX)).await?;
+    finish_rows(query, &schema, &mut rows)?;
+    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
 async fn select_inner(
@@ -8309,6 +12086,16 @@ async fn select_inner(
         }
         let expanded = expand_ctes(query)?;
         return Box::pin(select(db, vindex, &expanded)).await;
+    }
+
+    let initial = match diag::assigns() {
+        true => serial::read_initial_values(db, vindex, query).await?,
+        false => None,
+    };
+    let query = initial.as_ref().unwrap_or(query);
+
+    if let Some(bound) = Box::pin(bind_group_positions(db, query)).await? {
+        return Box::pin(select(db, vindex, &bound)).await;
     }
 
     // Validate database-backed qualifiers before view expansion turns a view
@@ -8344,9 +12131,9 @@ async fn select_inner(
     if matches!(query.body.as_ref(), SetExpr::SetOperation { .. }) {
         return Box::pin(execute_set_query(db, vindex, query)).await;
     }
-    // A parenthesised subquery as the whole body.
+    // A parenthesised query as the whole body.
     if let SetExpr::Query(inner) = query.body.as_ref() {
-        return Box::pin(select(db, vindex, inner)).await;
+        return Box::pin(select_in_parentheses(db, vindex, query, inner)).await;
     }
 
     // SELECT DISTINCT: applied after projection and before OFFSET/LIMIT. Run the
@@ -8379,23 +12166,9 @@ async fn select_inner(
             let QueryResult::Rows(mut stream) = res else {
                 return Ok(res);
             };
-            // A select-list expression whose function gives its result a
-            // collation (`DISTINCT doc->>'$.s'` is `utf8mb4_bin`) de-duplicates
-            // under it; the projection paths leave computed columns at the
-            // default.
-            if s.projection.len() == stream.schema.columns.len() {
-                for (item, column) in s.projection.iter().zip(&mut stream.schema.columns) {
-                    if let sqlparser::ast::SelectItem::UnnamedExpr(e)
-                    | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } = item
-                    {
-                        if let Some(c) = predicate::explicit_collation(e)
-                            .or_else(|| predicate::derived_collation(e))
-                        {
-                            column.collation = c;
-                        }
-                    }
-                }
-            }
+            // An interval's text de-duplicated is a VARCHAR(29), as MySQL's
+            // temporary table makes it, no longer a STRING.
+            stored_interval_texts(&mut stream.schema);
             return Ok(QueryResult::Rows(
                 distinct_rows(stream, d_offset, d_limit, distinct_max(), db.cancel_token()).await?,
             ));
@@ -8407,7 +12180,10 @@ async fn select_inner(
     // select-list columns. Neither shape reaches the paths below, which only
     // apply HAVING to grouped output.
     if let SetExpr::Select(s) = query.body.as_ref() {
-        if let Some(result) =
+        let serial = s.having.is_some() && serial::applies(query, s);
+        if serial {
+            // Read below, a row at a time.
+        } else if let Some(result) =
             Box::pin(ungrouped_having(db, vindex, query_before_binding, s)).await?
         {
             return Ok(result);
@@ -8469,6 +12245,20 @@ async fn select_inner(
         Some(e) => Some(eval_usize(e)?),
         None => None,
     };
+    // A subquery to group by: over a derived table that has it computed.
+    if let Some(rewritten) = Box::pin(groups::over_group_subqueries(db, query, select)).await? {
+        return Box::pin(self::select(db, vindex, &rewritten)).await;
+    }
+    // Window functions over groups, subqueries that read the group, and
+    // the names MySQL's GROUP BY and HAVING read their own way: after the
+    // grouping, one row a group.
+    if let Some(result) = Box::pin(groups::over_groups(
+        db, vindex, query, select, offset, limit,
+    ))
+    .await?
+    {
+        return Ok(result);
+    }
     // Resolve uncorrelated WHERE subqueries into literals / value lists
     // (IN / scalar / EXISTS). A subquery that references an outer column fails
     // to resolve standalone; that marks the filter as correlated, handled
@@ -8488,7 +12278,7 @@ async fn select_inner(
         sqlparser::ast::GroupByExpr::Expressions(_, mods)
             if mods.iter().any(|m| matches!(m, sqlparser::ast::GroupByWithModifier::Rollup))
     );
-    let order_exprs: Vec<(Expr, bool)> = match &query.order_by {
+    let mut order_exprs: Vec<(Expr, bool)> = match &query.order_by {
         Some(ob) => ob
             .exprs
             .iter()
@@ -8496,6 +12286,26 @@ async fn select_inner(
             .collect(),
         None => Vec::new(),
     };
+    // An uncorrelated subquery there is one value for every row: the paths
+    // below evaluate only one that reads the row.
+    // One row needs no order.
+    if select.from.is_empty() {
+        order_exprs.clear();
+    }
+    for (expr, _) in &mut order_exprs {
+        if !expr_has_subquery(expr) {
+            continue;
+        }
+        match resolve_subqueries(db, vindex, expr.clone()).await {
+            // A number would be read as a position.
+            Ok(Expr::Value(sqlparser::ast::Value::Number(text, _))) => {
+                *expr = Expr::Value(sqlparser::ast::Value::SingleQuotedString(text));
+            }
+            Ok(resolved) => *expr = resolved,
+            Err(error) if error.mysql_code() == 1054 => {}
+            Err(error) => return Err(error),
+        }
+    }
 
     // GROUPING() only means something on a rollup row. Anywhere else it is
     // MySQL's 1111, not "unknown function" -- a client keys on the code.
@@ -8518,13 +12328,37 @@ async fn select_inner(
         .await;
     }
 
+    if serial::applies(query, select) {
+        return serial::run(db, vindex, query, select, &order_exprs, offset, limit).await;
+    }
+    // One group, whose rows assign variables in turn.
+    if diag::assigns()
+        && !select.from.is_empty()
+        && (select.projection.iter().any(crate::uservar::uses)
+            || select.selection.iter().any(crate::uservar::uses))
+    {
+        let (schema, rows) = serial::grouped_rows(db, vindex, query, select).await?;
+        return finish_materialized_select(
+            select,
+            None,
+            schema,
+            rows,
+            &group_by,
+            &order_exprs,
+            offset,
+            limit,
+            &db.cancel_token(),
+            db.group_concat_max_len(),
+        );
+    }
+
     // Multi-table / JOIN queries, and any query over a derived table
     // (FROM (SELECT ...)), take the materialised path.
     let is_join = select.from.len() > 1
         || select
             .from
             .iter()
-            .any(|t| !t.joins.is_empty() || matches!(t.relation, TableFactor::Derived { .. }));
+            .any(|t| !t.joins.is_empty() || computed_factor(&t.relation));
     if is_join {
         // A subquery that references one of the join's tables is correlated;
         // evaluate it per joined row.
@@ -8654,11 +12488,46 @@ async fn select_inner(
             }
             None => true,
         };
+        // A row not returned assigns nothing.
+        let pass = pass && !(diag::assigns() && (limit == Some(0) || offset > 0));
+        // An aggregate without FROM (`SELECT AVG(5)`, a subquery's
+        // `(SELECT SUM(t.b))` with the outer row put in) is over one row, and
+        // so is a group HAVING asks of.
+        if (!group_by.is_empty() && select.having.is_some())
+            || aggregate::projection_has_aggregate(&select.projection)
+        {
+            let mut projection = Vec::with_capacity(select.projection.len());
+            for item in &select.projection {
+                projection.push(resolve_item(db, vindex, item).await?);
+            }
+            // HAVING's aggregates the select list does not have, computed
+            // as hidden columns and dropped after it.
+            let shown = projection.len();
+            projection.extend(having_hidden_items(&projection, select.having.as_ref()));
+            let rows = if pass { vec![Vec::new()] } else { Vec::new() };
+            let (mut schema, mut rows) = aggregate::run(
+                &empty,
+                &projection,
+                &group_by,
+                rows,
+                db.group_concat_max_len(),
+            )?;
+            rows = apply_having(select.having.as_ref(), &projection, &schema, rows)?;
+            if projection.len() > shown {
+                schema = Schema::new(schema.columns[..shown].to_vec());
+                for row in &mut rows {
+                    row.truncate(shown);
+                }
+            }
+            apply_offset_limit(&mut rows, offset, limit);
+            return Ok(QueryResult::Rows(RowStream::literal(schema, rows)));
+        }
         let mut cols = Vec::with_capacity(select.projection.len());
         let mut vals = Vec::with_capacity(select.projection.len());
         for (ci, item) in select.projection.iter().enumerate() {
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
+                SelectItem::Wildcard(_) => return Err(crate::eval::no_tables()),
                 other => {
                     return Err(Error::Unsupported(format!(
                         "projection item not supported without FROM: {other}"
@@ -8666,7 +12535,10 @@ async fn select_inner(
                 }
             };
             let e = resolve_subqueries(db, vindex, expr.clone()).await?;
-            let v = predicate::eval_row(&e, &empty, &empty_row)?;
+            let v = match pass {
+                false if diag::assigns() => Value::Null,
+                _ => crate::uservar::eval_whole(&e, &empty, &empty_row)?,
+            };
             let name = match item {
                 SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
                 SelectItem::UnnamedExpr(e) => ident_name(e)
@@ -8674,9 +12546,13 @@ async fn select_inner(
                     .unwrap_or_else(|| e.to_string()),
                 _ => format!("col{ci}"),
             };
-            cols.push(ColumnDef {
+            let mut column = ColumnDef {
                 name,
                 ty: match &v {
+                    // `'2024-01-31' + INTERVAL 1 DAY` is text.
+                    _ if predicate::is_interval_text(&e, &|_| None) => ColumnType::Text,
+                    // `NULL = 1` is a NULL BIGINT.
+                    Value::Null if crate::aggregate::is_predicate(&e) => ColumnType::Int,
                     Value::Null => {
                         predicate::time_arith_type(&e, &|_| None).unwrap_or(ColumnType::Text)
                     }
@@ -8685,9 +12561,13 @@ async fn select_inner(
                 nullable: true,
                 collation: elyra_core::Collation::Ci,
                 qualifier: Vec::new(),
-                result_metadata: expression_metadata(&e),
-            });
-            vals.push(v);
+                result_metadata: expression_metadata(&e, &|_| None),
+            };
+            collationfn::describe(&mut column, &e, &empty);
+            let mut values = [vec![v]];
+            crate::hybrid::settle(&mut column, &e, &e, &|_| None, &mut values, 0);
+            cols.push(column);
+            vals.append(&mut values[0]);
         }
         let mut rows = if pass { vec![vals] } else { Vec::new() };
         apply_offset_limit(&mut rows, offset, limit);
@@ -8788,7 +12668,30 @@ async fn select_inner(
 
     // Otherwise resolve uncorrelated WHERE subqueries into literals.
     let filter = match raw_filter {
-        Some(f) => Some(resolve_subqueries(db, vindex, f).await?),
+        Some(f) => match resolve_subqueries(db, vindex, f.clone()).await {
+            Ok(resolved) => Some(resolved),
+            // A bare name that is not the subquery's own: a column of this
+            // table, read for each row.
+            Err(error)
+                if bare_unknown_column(&error, &f)
+                    .is_some_and(|name| predicate::resolve_index(name, &def.schema).is_ok()) =>
+            {
+                return correlated_select(
+                    db,
+                    vindex,
+                    select,
+                    &def,
+                    &outer,
+                    &f,
+                    &group_by,
+                    &order_exprs,
+                    offset,
+                    limit,
+                )
+                .await;
+            }
+            Err(error) => return Err(error),
+        },
         None => None,
     };
 
@@ -8805,6 +12708,13 @@ async fn select_inner(
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
             _ => unreachable!(),
         };
+        if projection_has_window(&select.projection)
+            || order_exprs.iter().any(|(e, _)| expr_has_window(e))
+        {
+            return Err(Error::Unsupported(
+                "HYBRID beside a window function; compute the ranking in a derived table".into(),
+            ));
+        }
         let (tcol, tq, vcol, vexpr) = hybrid_call(e).unwrap();
         return hybrid_select(
             db,
@@ -8837,7 +12747,34 @@ async fn select_inner(
     let select = if projection_has_subquery(&select.projection) {
         let mut s = select.clone();
         for item in &mut s.projection {
-            *item = resolve_item(db, vindex, item).await?;
+            match resolve_item(db, vindex, item).await {
+                Ok(resolved) => *item = resolved,
+                // A bare name that is not the subquery's own: a column of
+                // this table, read for each row.
+                Err(error)
+                    if group_by.is_empty()
+                        && !aggregate::projection_has_aggregate(&select.projection)
+                        && !projection_has_window(&select.projection)
+                        && bare_outer_column(&error, item, &def.schema) =>
+                {
+                    let filter =
+                        filter.unwrap_or(Expr::Value(sqlparser::ast::Value::Boolean(true)));
+                    return correlated_select(
+                        db,
+                        vindex,
+                        select,
+                        &def,
+                        &outer,
+                        &filter,
+                        &group_by,
+                        &order_exprs,
+                        offset,
+                        limit,
+                    )
+                    .await;
+                }
+                Err(error) => return Err(error),
+            }
         }
         resolved_select = s;
         &resolved_select
@@ -8845,8 +12782,11 @@ async fn select_inner(
         select
     };
 
-    // Window functions in the projection take a dedicated materialised path.
-    if projection_has_window(&select.projection) {
+    // Window functions in the projection or `ORDER BY` take a dedicated
+    // materialised path.
+    if projection_has_window(&select.projection)
+        || order_exprs.iter().any(|(e, _)| expr_has_window(e))
+    {
         return window_select(
             db,
             &def,
@@ -8886,7 +12826,10 @@ async fn select_inner(
         // least two aggregates, on the assumption that the streaming path was as
         // fast for one accumulator; measured, a single SUM/MIN/COUNT/AVG over
         // 20M rows is 2.1x faster here (574 -> 271 ms), and COUNT(*) 2.4x.
-        let columnar = if filter.is_none() && !db.in_txn() {
+        // It keeps no row of the table: an item that reads one (`SELECT a,
+        // COUNT(*)` without ONLY_FULL_GROUP_BY, `ANY_VALUE(a)`) takes the
+        // general path, which keeps the first, as MySQL does.
+        let columnar = if filter.is_none() && !db.in_txn() && !plan.reads_sample() {
             plan.scalar_agg_plan(&def.schema)
         } else {
             None
@@ -8961,7 +12904,8 @@ async fn select_inner(
         // `proj` is the projection plus the hidden HAVING/ORDER BY columns, so
         // every ORDER BY expression is either positional here or genuinely
         // unresolvable; the by-name fallback in `order_output_rows` reports it.
-        let (order_positions, _) = order_by_output_position(&order_exprs, proj);
+        let (order_positions, _) =
+            order_by_output_position(&order_exprs, proj, Some(schema.columns.len()));
         order_output_rows(&mut out_rows, &schema, &order_positions)?;
         truncate_hidden_columns(&mut schema, &mut out_rows, hidden);
         apply_offset_limit(&mut out_rows, offset, limit);
@@ -9000,6 +12944,7 @@ async fn select_inner(
                         &def.schema,
                         &rows,
                         single_relation_alias(select).as_deref(),
+                        &mut db.cancel_check(),
                     )?;
                     return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
                 }
@@ -9023,9 +12968,11 @@ async fn select_inner(
                     // as `need` matches are collected (no batch copies).
                     let sch = def.schema.clone();
                     let f = filter.clone();
+                    let mut check = db.cancel_check();
                     rows = db
                         .raw_db()
                         .scan_fold_until(prefix, rows, move |rows, _k, v| {
+                            check.tick()?;
                             let row: Vec<Value> = rowdec::decode_row(v)?;
                             let keep = match &f {
                                 Some(e) => predicate::matches(e, &sch, &row)?,
@@ -9041,7 +12988,9 @@ async fn select_inner(
                     // In a transaction: use the overlay-aware batch scan.
                     let mut cursor: Option<Vec<u8>> = None;
                     'scan: loop {
-                        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                        let batch = db
+                            .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                            .await?;
                         if batch.is_empty() {
                             break;
                         }
@@ -9070,6 +13019,7 @@ async fn select_inner(
                     &def.schema,
                     &rows,
                     single_relation_alias(select).as_deref(),
+                    &mut db.cancel_check(),
                 )?;
                 return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
             }
@@ -9128,6 +13078,7 @@ async fn select_inner(
                         &def.schema,
                         &rows,
                         single_relation_alias(select).as_deref(),
+                        &mut db.cancel_check(),
                     )?;
                     return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
                 }
@@ -9317,6 +13268,7 @@ async fn select_inner(
                             &def.schema,
                             &rows,
                             single_relation_alias(select).as_deref(),
+                            &mut db.cancel_check(),
                         )?;
                         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
                     }
@@ -9339,8 +13291,9 @@ async fn select_inner(
             let asc: Vec<bool> = resolved.iter().map(|(_, a)| *a).collect();
             let colls: Vec<elyra_core::Collation> = resolved
                 .iter()
-                .map(|(e, _)| expr_collation(e, &def.schema))
+                .map(|(e, _)| collationfn::of(e, &def.schema))
                 .collect();
+            let forms = predicate::key_forms(resolved.iter().map(|(e, _)| e), &def.schema);
             let mut sorter =
                 crate::sort::Sorter::new(asc, colls, offset, limit, crate::sort::sort_max_rows());
             // Late materialisation: with a small LIMIT nearly every scanned row
@@ -9353,7 +13306,9 @@ async fn select_inner(
             let mut probe_buf: Vec<Value> = Vec::with_capacity(ncols);
             let mut keys: Vec<Value> = Vec::with_capacity(resolved.len());
             loop {
-                let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                let batch = db
+                    .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                    .await?;
                 if batch.is_empty() {
                     break;
                 }
@@ -9378,8 +13333,9 @@ async fn select_inner(
                         }
                     }
                     keys.clear();
-                    for (e, _) in &resolved {
-                        keys.push(predicate::eval_row(e, &def.schema, &probe_buf)?);
+                    for (at, (e, _)) in resolved.iter().enumerate() {
+                        let v = predicate::eval_row(e, &def.schema, &probe_buf)?;
+                        keys.push(predicate::sort_key(forms.as_deref(), at, v));
                     }
                     if !sorter.admits(&keys) {
                         continue;
@@ -9402,6 +13358,7 @@ async fn select_inner(
                 &def.schema,
                 &rows,
                 single_relation_alias(select).as_deref(),
+                &mut db.cancel_check(),
             )?;
             return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
         }
@@ -9416,25 +13373,24 @@ async fn select_inner(
             &def.schema,
             &rows,
             single_relation_alias(select).as_deref(),
+            &mut db.cancel_check(),
         )?;
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
     }
 
     // Build projection.
     use sqlparser::ast::SelectItem;
-    let (projection, out_cols): (Vec<usize>, Vec<ColumnDef>) = if select
-        .projection
-        .iter()
-        .any(|p| matches!(p, SelectItem::Wildcard(_)))
-    {
-        (
-            (0..def.schema.columns.len()).collect(),
-            def.schema.columns.clone(),
-        )
-    } else {
+    let (projection, out_cols): (Vec<usize>, Vec<ColumnDef>) = {
         let mut idxs = Vec::new();
         let mut cols = Vec::new();
         for item in &select.projection {
+            // Every column, in its place among the items: `SELECT *, a` was
+            // read as `*` alone, and lost `a`.
+            if matches!(item, SelectItem::Wildcard(_)) {
+                idxs.extend(0..def.schema.columns.len());
+                cols.extend(def.schema.columns.iter().cloned());
+                continue;
+            }
             let (ident, alias) = match item {
                 SelectItem::UnnamedExpr(sqlparser::ast::Expr::Identifier(id)) => (&id.value, None),
                 SelectItem::ExprWithAlias {
@@ -9522,6 +13478,7 @@ async fn select_inner(
             offset,
             limit,
         },
+        db.cancel_token(),
     )?))
 }
 
@@ -9607,7 +13564,8 @@ fn finish_materialized_select(
             aggregate::run(&schema, &projection, group_by, rows, group_concat_max_len)?;
         let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
         // By position: two output columns can share a name (`x.id`, `y.id`).
-        let (order_positions, _) = order_by_output_position(order_exprs, &projection);
+        let (order_positions, _) =
+            order_by_output_position(order_exprs, &projection, Some(osch.columns.len()));
         order_output_rows(&mut orows, &osch, &order_positions)?;
         truncate_hidden_columns(&mut osch, &mut orows, hidden);
         apply_offset_limit(&mut orows, offset, limit);
@@ -9620,7 +13578,7 @@ fn finish_materialized_select(
         sort_full_rows(&mut rows, &schema, &resolved, cancel)?;
     }
     apply_offset_limit(&mut rows, offset, limit);
-    let (osch, out) = project_exprs(&select.projection, &schema, &rows, None)?;
+    let (osch, out) = project_exprs(&select.projection, &schema, &rows, None, &mut check)?;
     Ok(QueryResult::Rows(RowStream::literal(osch, out)))
 }
 
@@ -9695,7 +13653,9 @@ async fn streaming_nlj_select(
     let mut cursor: Option<Vec<u8>> = None;
     let mut out: Vec<Vec<Value>> = Vec::new();
     'outer: loop {
-        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let batch = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if batch.is_empty() {
             break;
         }
@@ -9707,7 +13667,11 @@ async fn streaming_nlj_select(
             let matches = if key.is_null() {
                 Vec::new()
             } else {
-                lookup_rows_by_eq(db, &pdef, pcol, &key).await?
+                match join_key(&key, &pdef.schema.columns[pcol].ty) {
+                    IndexKey::Key(key) => lookup_rows_by_eq(db, &pdef, pcol, &key).await?,
+                    IndexKey::NoRow => Vec::new(),
+                    IndexKey::Compare => return Ok(None),
+                }
             };
             let matched = !matches.is_empty();
             for m in matches {
@@ -9737,7 +13701,13 @@ async fn streaming_nlj_select(
     }
 
     apply_offset_limit(&mut out, offset, Some(limit));
-    let (osch, rows) = project_exprs(&select.projection, &schema, &out, None)?;
+    let (osch, rows) = project_exprs(
+        &select.projection,
+        &schema,
+        &out,
+        None,
+        &mut db.cancel_check(),
+    )?;
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, rows))))
 }
 
@@ -10030,9 +14000,13 @@ async fn build_join_chain(
         // it answers instead of being refused by the materialising row cap.
         let (keys, cond) = match &on {
             None => (None, None),
-            Some(on) => match equi_keys(on, &left_schema, &pschema) {
+            // A key is only hashed when its two sides key alike (see
+            // `hash_key_pairs_compatible`); `int_col = varchar_col` or
+            // `text_col = json_col` stays in the `ON` and is compared per pair,
+            // with SQL's coercions, instead of hashing to keys that never meet.
+            Some(on) => match hashable_equi_keys(on, &left_schema, &pschema) {
                 Some((lkey, rkey)) => {
-                    let coll = join_key_collation(&lkey, &left_schema, &rkey, &pschema);
+                    let coll = collationfn::join(&lkey, &left_schema, &rkey, &pschema);
                     (Some((lkey, rkey, coll)), None)
                 }
                 None => {
@@ -10040,12 +14014,13 @@ async fn build_join_chain(
                     split_and(on, &mut parts);
                     let hashable = parts
                         .iter()
-                        .position(|p| equi_keys(p, &left_schema, &pschema).is_some());
+                        .position(|p| hashable_equi_keys(p, &left_schema, &pschema).is_some());
                     match hashable {
                         Some(i) => {
-                            let (lkey, rkey) = equi_keys(&parts[i], &left_schema, &pschema)
-                                .expect("position() just matched");
-                            let coll = join_key_collation(&lkey, &left_schema, &rkey, &pschema);
+                            let (lkey, rkey) =
+                                hashable_equi_keys(&parts[i], &left_schema, &pschema)
+                                    .expect("position() just matched");
+                            let coll = collationfn::join(&lkey, &left_schema, &rkey, &pschema);
                             parts.remove(i);
                             let residual = parts.into_iter().reduce(|a, b| Expr::BinaryOp {
                                 left: Box::new(a),
@@ -10206,7 +14181,9 @@ async fn build_join_chain(
                 let rcol = expr_col_index(&rkey, &pschema);
                 let mut kbuf: Vec<u8> = Vec::new();
                 loop {
-                    let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                    let batch = db
+                        .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                        .await?;
                     if batch.is_empty() {
                         break;
                     }
@@ -10260,7 +14237,9 @@ async fn build_join_chain(
                 // decline and let the materialising path apply its budget instead.
                 let cap = join_max_rows();
                 loop {
-                    let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+                    let batch = db
+                        .statement_batch(prefix.clone(), cursor.clone(), 8192)
+                        .await?;
                     if batch.is_empty() {
                         break;
                     }
@@ -10312,7 +14291,7 @@ async fn build_join_chain(
 /// setup where no query timeout is set. Falls back to calling `f` directly on a
 /// current-thread runtime (used by unit tests), where `block_in_place` is not
 /// permitted.
-fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
+pub(crate) fn cpu_bound<T>(f: impl FnOnce() -> T) -> T {
     use tokio::runtime::{Handle, RuntimeFlavor};
     match Handle::try_current().map(|h| h.runtime_flavor()) {
         Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(f),
@@ -10556,10 +14535,19 @@ async fn streaming_join_aggregate(
     // The grouped output holds only the projection; an ORDER BY key outside it
     // (`ORDER BY x.id` beside a projected `y.id`) needs join_select's hidden
     // columns.
-    let (order_positions, unmatched) = order_by_output_position(order_exprs, &select.projection);
+    let (order_positions, unmatched) =
+        order_by_output_position(order_exprs, &select.projection, None);
     if !unmatched.is_empty() {
         return Ok(None);
     }
+    // HAVING's aggregates the select list does not have (`HAVING MAX(t2.b) >
+    // 3`), computed as hidden columns after it and dropped after HAVING.
+    let mut projection = select.projection.clone();
+    projection.extend(having_hidden_items(
+        &select.projection,
+        select.having.as_ref(),
+    ));
+    let hidden = projection.len() - select.projection.len();
     // A two-table RIGHT join is streamed by rewriting it to `B LEFT JOIN A` and
     // reordering the output columns back to (A, B) below.
     let swapped = rewrite_right_join(&select.from[0]);
@@ -10578,22 +14566,14 @@ async fn streaming_join_aggregate(
         if !pruned {
             return None;
         }
-        let plan = aggregate::build_plan(combined, &select.projection, group_by).ok()?;
+        let plan = aggregate::build_plan(combined, &projection, group_by).ok()?;
         let direct: Vec<usize> = plan
             .group_cols()
             .iter()
             .copied()
             .chain(plan.agg_input_cols())
             .collect();
-        join_needed_mask(
-            combined,
-            filter,
-            &select.projection,
-            group_by,
-            None,
-            &[],
-            &direct,
-        )
+        join_needed_mask(combined, filter, &projection, group_by, None, &[], &direct)
     };
     // Build the (left-deep) join chain: each partner into a hash table, driving
     // streamed. Handles two or more tables.
@@ -10621,7 +14601,7 @@ async fn streaming_join_aggregate(
     // Build the aggregation plan; if it isn't a plain aggregate/group plan we can
     // stream, fall back to join_select (which is the authoritative path and will
     // reproduce any real error).
-    let mut plan = match aggregate::build_plan(&schema, &select.projection, group_by) {
+    let mut plan = match aggregate::build_plan(&schema, &projection, group_by) {
         Ok(p) => p,
         Err(_) => return Ok(None),
     };
@@ -10698,8 +14678,9 @@ async fn streaming_join_aggregate(
 
     // Finalise, then HAVING / ORDER BY / OFFSET-LIMIT over the (small) grouped
     // output -- exactly as join_select's aggregation branch does.
-    let (osch, orows) = sa.finalize()?;
-    let mut orows = apply_having(select.having.as_ref(), &select.projection, &osch, orows)?;
+    let (mut osch, orows) = sa.finalize()?;
+    let mut orows = apply_having(select.having.as_ref(), &projection, &osch, orows)?;
+    truncate_hidden_columns(&mut osch, &mut orows, hidden);
     order_output_rows(&mut orows, &osch, &order_positions)?;
     apply_offset_limit(&mut orows, offset, limit);
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, orows))))
@@ -10792,7 +14773,7 @@ async fn streaming_join_order(
     }
     let order_colls: Vec<elyra_core::Collation> = resolved
         .iter()
-        .map(|(e, _)| expr_collation(e, &schema))
+        .map(|(e, _)| collationfn::of(e, &schema))
         .collect();
     let asc: Vec<bool> = resolved.iter().map(|(_, a)| *a).collect();
 
@@ -10818,6 +14799,7 @@ async fn streaming_join_order(
     let prefix = ddef.data_prefix();
     let mut cursor: Option<Vec<u8>> = None;
     let mut keybuf: Vec<Value> = Vec::with_capacity(resolved.len());
+    let forms = predicate::key_forms(resolved.iter().map(|(e, _)| e), &schema);
     let selective = chain_is_selective(&steps);
     let mut bufs: Vec<ChainBuf> = (0..steps.len()).map(|_| ChainBuf::default()).collect();
     let mut permbuf: Vec<Value> = Vec::new();
@@ -10856,8 +14838,9 @@ async fn streaming_join_order(
                         // admission test first: under `LIMIT k` almost every joined
                         // row loses it, and a losing row should not be copied at all.
                         keybuf.clear();
-                        for (e, _) in &resolved {
-                            keybuf.push(predicate::eval_row(e, &schema, combined)?);
+                        for (at, (e, _)) in resolved.iter().enumerate() {
+                            let v = predicate::eval_row(e, &schema, combined)?;
+                            keybuf.push(predicate::sort_key(forms.as_deref(), at, v));
                         }
                         if sorter.admits(&keybuf) {
                             sorter.push(std::mem::take(&mut keybuf), combined.to_vec())?;
@@ -10873,7 +14856,13 @@ async fn streaming_join_order(
     }
 
     let sorted = sorter.finish()?;
-    let (osch, out) = project_exprs(&select.projection, &schema, &sorted, None)?;
+    let (osch, out) = project_exprs(
+        &select.projection,
+        &schema,
+        &sorted,
+        None,
+        &mut db.cancel_check(),
+    )?;
     Ok(Some(QueryResult::Rows(RowStream::literal(osch, out))))
 }
 
@@ -10892,9 +14881,9 @@ fn join_qualifier_bindings(db: &Session, from: &[TableWithJoins]) -> Vec<(Vec<St
             return;
         };
         let explicit_alias = match relation {
-            TableFactor::Table { alias, .. } | TableFactor::Derived { alias, .. } => {
-                alias.is_some()
-            }
+            TableFactor::Table { alias, .. }
+            | TableFactor::Derived { alias, .. }
+            | TableFactor::JsonTable { alias, .. } => alias.is_some(),
             _ => false,
         };
         bindings.push((object_name_parts(&qualifier), explicit_alias));
@@ -10974,10 +14963,12 @@ fn relation_qualifier(factor: &TableFactor, selected_database: &str) -> Option<R
         }
         // MySQL accepts a two-part prefix for a derived/CTE column reference.
         // Qualified wildcards are validated separately and remain alias-only.
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| RelationQualifier {
-            canonical: vec![Ident::new(selected_database), alias.name.clone()],
-            policy: RelationQualifierPolicy::QueryScoped,
-        }),
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => {
+            alias.as_ref().map(|alias| RelationQualifier {
+                canonical: vec![Ident::new(selected_database), alias.name.clone()],
+                policy: RelationQualifierPolicy::QueryScoped,
+            })
+        }
         _ => None,
     }
 }
@@ -11016,6 +15007,15 @@ impl QualifierNormalizer<'_> {
                 .collect::<Vec<_>>();
             match matches.as_slice() {
                 [relation] => return Some(relation.canonical.clone()),
+                // The SELECTs of a `UNION` share a scope, and each can read
+                // the same table: that is one name, not an ambiguous one.
+                [first, rest @ ..]
+                    if rest
+                        .iter()
+                        .all(|relation| relation.canonical == first.canonical) =>
+                {
+                    return Some(first.canonical.clone());
+                }
                 [_, _, ..] if prefix.len() == 1 => {
                     let selected = matches
                         .iter()
@@ -11203,7 +15203,7 @@ fn factor_qualifier_object(db: &Session, relation: &TableFactor) -> Option<Objec
                 .or_else(|| name.0.last().cloned())?;
             Some(canonical_relation_qualifier(db, Some(name), &relation_name))
         }
-        TableFactor::Derived { alias, .. } => alias
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => alias
             .as_ref()
             .map(|alias| canonical_relation_qualifier(db, None, &alias.name)),
         _ => None,
@@ -11216,6 +15216,9 @@ pub(crate) fn wildcard_matches_relation(
     relation: &TableFactor,
 ) -> bool {
     if let TableFactor::Derived {
+        alias: Some(alias), ..
+    }
+    | TableFactor::JsonTable {
         alias: Some(alias), ..
     } = relation
     {
@@ -11575,6 +15578,13 @@ fn bind_qualified_wildcards(db: &Session, query: &SqlQuery) -> Result<Option<Sql
     Ok(Some(bound))
 }
 
+/// The columns of a set operation, `VALUES ROW(...), ...` among them, without
+/// running it.
+pub(crate) async fn describe_set_query(db: &Session, query: &SqlQuery) -> Result<Schema> {
+    let normalized = qualifiers_normalized(query, &db.database())?;
+    Box::pin(static_query_schema(db, &normalized, None)).await
+}
+
 pub(crate) async fn describe_relation_schema(
     db: &Session,
     relation: &TableFactor,
@@ -11638,7 +15648,9 @@ fn bind_row(db: &Session, expr: &Expr, schema: &Schema, row: &[Value]) -> Result
     let bound = bind_outer_references(db, expr, &[], &|e| {
         if let Expr::CompoundIdentifier(parts) = e {
             match row_binding_index(parts, schema) {
-                Ok(Some(index)) => return Some(value_to_expr(&row[index])),
+                Ok(Some(index)) => {
+                    return Some(column_value_to_expr(&row[index], &schema.columns[index]))
+                }
                 Err(ambiguous) => {
                     *error.borrow_mut() = Some(ambiguous);
                     return Some(e.clone());
@@ -11652,6 +15664,98 @@ fn bind_row(db: &Session, expr: &Expr, schema: &Schema, row: &[Value]) -> Result
         Some(error) => Err(error),
         None => Ok(bound),
     }
+}
+
+/// `expr` with `bind` applied to its subqueries only: the outer row is bound
+/// into them, and the expression's own column references stay columns, read
+/// from the row with their types. Binding those too made a DATE or DECIMAL
+/// column beside a correlated subquery a string literal, typed as text.
+fn bind_in_subqueries(expr: &Expr, bind: &dyn Fn(&Expr) -> Result<Expr>) -> Result<Expr> {
+    let error = std::cell::RefCell::new(None);
+    let bound = map_expr(expr, &|e| match e {
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => match bind(e) {
+            Ok(bound) => Some(bound),
+            Err(e) => {
+                error.borrow_mut().get_or_insert(e);
+                None
+            }
+        },
+        _ => None,
+    });
+    match error.into_inner() {
+        Some(error) => Err(error),
+        None => Ok(bound),
+    }
+}
+
+/// Of the forms an expression with subqueries takes, one for each row, one that
+/// tells how its values compare: a subquery's value has the collation of its
+/// column, which a NULL does not show.
+#[derive(Default)]
+struct Compared(Option<(Expr, elyra_core::Collation)>);
+
+impl Compared {
+    fn see(&mut self, resolved: Expr, schema: &Schema) {
+        use elyra_core::Collation;
+        if matches!(self.0, Some((_, Collation::Bin))) {
+            return;
+        }
+        let collation = collationfn::of(&resolved, schema);
+        if self.0.is_none() || collation == Collation::Bin {
+            self.0 = Some((resolved, collation));
+        }
+    }
+
+    /// That form of `expr`, itself where there were no rows.
+    fn form<'e>(&'e self, expr: &'e Expr) -> &'e Expr {
+        self.0.as_ref().map_or(expr, |(resolved, _)| resolved)
+    }
+}
+
+/// The result column for a projected expression evaluated per row over
+/// `schema`: a column reference keeps its source column's type, nullability, collation and
+/// metadata; any other expression is typed by its first non-NULL value, or,
+/// all NULL, by what it computes, carries its own metadata and compares as
+/// `compared` does.
+fn per_row_column<'v>(
+    name: String,
+    expr: &Expr,
+    compared: &Expr,
+    source: Option<&ColumnDef>,
+    mut values: impl Iterator<Item = &'v Value>,
+    column_of: &dyn Fn(&Expr) -> Option<ColumnDef>,
+    schema: &Schema,
+) -> ColumnDef {
+    if let Some(source) = source {
+        return ColumnDef {
+            name,
+            qualifier: Vec::new(),
+            ..source.clone()
+        };
+    }
+    // `v + INTERVAL 1 DAY` over a VARCHAR is text, its dates sent as such.
+    let ty = if predicate::is_interval_text(expr, column_of) {
+        ColumnType::Text
+    } else {
+        values
+            .find(|v| !v.is_null())
+            .map(infer_val)
+            .or_else(|| predicate::time_arith_type(expr, column_of))
+            .unwrap_or(ColumnType::Text)
+    };
+    let mut column = ColumnDef {
+        name,
+        ty,
+        nullable: true,
+        collation: elyra_core::Collation::Ci,
+        qualifier: Vec::new(),
+        result_metadata: elyra_core::ResultColumnMetadata {
+            fractional_digits: predicate::fractional_digits_with(expr, column_of),
+            ..expression_metadata(expr, column_of)
+        },
+    };
+    collationfn::describe(&mut column, compared, schema);
+    column
 }
 
 /// Execute a join whose WHERE or SELECT list has a correlated subquery: build
@@ -11691,19 +15795,22 @@ async fn join_correlated_select(
     }
 
     if aggregating {
-        let (out_schema, out_rows) = aggregate::run(
-            &schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut out_schema, out_rows) = aggregate::run(
+            &schema,
+            &projection,
             &group_by,
             kept,
             db.group_concat_max_len(),
         )?;
-        let mut out_rows = apply_having(
-            select.having.as_ref(),
-            &select.projection,
-            &out_schema,
-            out_rows,
-        )?;
+        let mut out_rows =
+            apply_having(select.having.as_ref(), &projection, &out_schema, out_rows)?;
+        truncate_hidden_columns(&mut out_schema, &mut out_rows, hidden);
         let output_order =
             resolve_output_order_expressions(&order_exprs, &select.projection, &out_schema);
         order_output_rows(&mut out_rows, &out_schema, &output_order)?;
@@ -11727,7 +15834,13 @@ async fn join_correlated_select(
 
     // Plain projection when no SELECT-list subqueries.
     if !projection_has_subquery(&select.projection) {
-        let (osch, out) = project_exprs(&select.projection, &schema, &kept, None)?;
+        let (osch, out) = project_exprs(
+            &select.projection,
+            &schema,
+            &kept,
+            None,
+            &mut db.cancel_check(),
+        )?;
         return Ok(QueryResult::Rows(RowStream::literal(osch, out)));
     }
 
@@ -11820,29 +15933,44 @@ async fn join_correlated_select(
     }
 
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(kept.len());
+    let mut compared: Vec<Compared> = projection.iter().map(|_| Compared::default()).collect();
     for row in &kept {
         let mut vals = Vec::with_capacity(projection.len());
-        for item in &projection {
+        for (item, compared) in projection.iter().zip(&mut compared) {
             match item {
                 Projection::Column(index) => vals.push(row[*index].clone()),
                 Projection::Expr(expr) => {
-                    let bound = bind_row(db, expr, &schema, row)?;
+                    let bound = bind_in_subqueries(expr, &|e| bind_row(db, e, &schema, row))?;
                     let resolved =
                         resolve_subqueries_with_outer(db, vindex, bound, &schema, row).await?;
                     vals.push(predicate::eval_row(&resolved, &schema, row)?);
+                    compared.see(resolved, &schema);
                 }
             }
         }
         out_rows.push(vals);
     }
 
+    let column_of = |e: &Expr| expr_col_index(e, &schema).map(|i| schema.columns[i].clone());
     for index in inferred {
-        outcols[index].ty = out_rows
-            .iter()
-            .map(|row| &row[index])
-            .find(|v| !v.is_null())
-            .map(infer_val)
-            .unwrap_or(ColumnType::Text);
+        let Projection::Expr(expr) = projection[index] else {
+            continue;
+        };
+        let name = std::mem::take(&mut outcols[index].name);
+        outcols[index] = per_row_column(
+            name,
+            expr,
+            compared[index].form(expr),
+            column_of(expr).as_ref(),
+            out_rows.iter().map(|row| &row[index]),
+            &column_of,
+            &schema,
+        );
+        if column_of(expr).is_none() {
+            let form = compared[index].form(expr);
+            let column = &mut outcols[index];
+            crate::hybrid::settle(column, expr, form, &column_of, &mut out_rows, index);
+        }
     }
     Ok(QueryResult::Rows(RowStream::literal(
         Schema::with_tables(outcols, outtables),
@@ -11926,19 +16054,35 @@ async fn load_relation(
         ..
     } = tf
     {
-        let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| {
-            Error::Query("a derived table (FROM (SELECT ...)) needs an alias".into())
-        })?;
-        let (schema, rows) = run_subquery_schema(db, vindex, subquery).await?;
+        let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
+        let (mut schema, rows) = run_subquery_schema(db, vindex, subquery).await?;
+        if !merged_by_mysql(subquery) {
+            stored_interval_texts(&mut schema);
+        }
         let schema = apply_col_aliases(schema, &alias_column_names(alias))?;
         let cols = qualify_columns(&schema, &qualifier);
         return Ok((cols, rows));
     }
 
     if matches!(tf, TableFactor::Derived { .. }) {
-        return Err(Error::Query(
-            "a derived table (FROM (SELECT ...)) needs an alias".into(),
-        ));
+        return Err(no_derived_alias());
+    }
+
+    // One whose document reads the tables before it is `lateral_join`'s.
+    if let TableFactor::JsonTable { .. } = tf {
+        let (doc, table) = json_table(tf)?;
+        let doc = json_table_doc(doc, &Schema::default(), &[])?;
+        let mut budget = JoinBudget::new();
+        let mut check = db.cancel_check();
+        let mut rows = Vec::new();
+        table.rows(&doc, &mut |row| {
+            check.tick()?;
+            budget.sample(&row);
+            rows.push(row);
+            budget.account(rows.len())
+        })?;
+        let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
+        return Ok((qualify_columns(&table.schema, &qualifier), rows));
     }
 
     // A join in parentheses that `nestjoin::flatten` could not take apart --
@@ -11968,6 +16112,18 @@ async fn load_relation(
         .iter()
         .find(|c| refs_in_schema(c, &rel_schema) && is_accelerable(&def, c).unwrap_or(false));
 
+    if carries_row_key(tf) {
+        let mut cols = cols;
+        let key = row_key_column(&cols);
+        cols.push(key);
+        let rows = collect_matches(db, &def, accel, None).await?;
+        let rows = rows.into_iter().map(|(key, mut row)| {
+            row.push(Value::Bytes(key));
+            row
+        });
+        return Ok((cols, rows.collect()));
+    }
+
     let rows = match accel {
         Some(c) => collect_matches(db, &def, Some(c), None)
             .await?
@@ -11983,11 +16139,265 @@ fn qualify_columns(schema: &Schema, qualifier: &ObjectName) -> Vec<ColumnDef> {
     qualify_relation_schema(schema.clone(), qualifier).columns
 }
 
+/// Whether the rows of `tf` are computed: no stored table's.
+fn computed_factor(tf: &TableFactor) -> bool {
+    matches!(
+        tf,
+        TableFactor::Derived { .. } | TableFactor::JsonTable { .. }
+    )
+}
+
+/// The document of the `JSON_TABLE` `tf`, and what it makes of one.
+fn json_table(tf: &TableFactor) -> Result<(&Expr, crate::jsontable::Table)> {
+    let TableFactor::JsonTable {
+        json_expr,
+        json_path,
+        columns,
+        alias,
+    } = tf
+    else {
+        return Err(Error::Unsupported("not a JSON_TABLE".into()));
+    };
+    let alias = alias
+        .as_ref()
+        .ok_or_else(|| Error::Raised(3667, "Every table function must have an alias".into()))?;
+    if !alias.columns.is_empty() {
+        return Err(Error::Parse(
+            "the alias of a JSON_TABLE takes no list of columns".into(),
+        ));
+    }
+    if expr_has_subquery(json_expr) {
+        return Err(Error::Raised(
+            1210,
+            "Incorrect arguments to JSON_TABLE".into(),
+        ));
+    }
+    let table = crate::jsontable::Table::new(json_path, columns, &alias.name.value)?;
+    Ok((json_expr, table))
+}
+
+/// The document for one row of the tables before the `JSON_TABLE`.
+fn json_table_doc(doc: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
+    predicate::eval_row(doc, schema, row)
+}
+
+/// Whether `tf` is a `JSON_TABLE` whose document reads other tables' columns.
+fn is_lateral(tf: &TableFactor) -> bool {
+    let TableFactor::JsonTable { json_expr, .. } = tf else {
+        return false;
+    };
+    let reads = std::cell::Cell::new(false);
+    let _ = map_expr(json_expr, &|e| {
+        if matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_)) {
+            reads.set(true);
+        }
+        None
+    });
+    reads.get()
+}
+
+/// `rows` joined with the `JSON_TABLE` `tf`, whose document is read from each
+/// of them.
+fn lateral_join(
+    db: &Session,
+    schema: &Schema,
+    rows: Vec<Vec<Value>>,
+    tf: &TableFactor,
+    operator: &JoinOperator,
+) -> Result<(Schema, Vec<Vec<Value>>)> {
+    let (kind, on) = join_kind(operator)?;
+    let (doc, table) = json_table(tf)?;
+    let qualifier = factor_qualifier_object(db, tf).ok_or_else(no_derived_alias)?;
+    let partner = Schema::new(qualify_columns(&table.schema, &qualifier));
+    let joined = combined_join_schema(schema, &partner);
+    if let Some(on) = &on {
+        validate_join_on_refs(on, &joined)?;
+    }
+    if rows.is_empty() {
+        // What does not resolve is refused all the same.
+        validate_join_on_refs(doc, schema)?;
+    }
+    let using = resolve_using_keys(operator, schema, &partner)?;
+    let on = match &using {
+        Some(keys) => using_key_pairs(keys, schema, &partner)
+            .into_iter()
+            .map(|(left, right)| Expr::BinaryOp {
+                left: Box::new(left),
+                op: sqlparser::ast::BinaryOperator::Eq,
+                right: Box::new(right),
+            })
+            .reduce(|left, right| Expr::BinaryOp {
+                left: Box::new(left),
+                op: sqlparser::ast::BinaryOperator::And,
+                right: Box::new(right),
+            }),
+        None => on,
+    };
+    let mut budget = JoinBudget::new();
+    let mut check = db.cancel_check();
+    let mut out: Vec<Vec<Value>> = Vec::new();
+    for left in rows {
+        let doc = json_table_doc(doc, schema, &left)?;
+        let before = out.len();
+        table.rows(&doc, &mut |right| {
+            check.tick()?;
+            let mut row = Vec::with_capacity(left.len() + right.len());
+            row.extend_from_slice(&left);
+            row.extend(right);
+            if let Some(on) = &on {
+                if !predicate::matches(on, &joined, &row)? {
+                    return Ok(());
+                }
+            }
+            budget.sample(&row);
+            out.push(row);
+            budget.account(out.len())
+        })?;
+        if kind == JoinKind::Left && out.len() == before {
+            let mut row = left;
+            row.resize(joined.columns.len(), Value::Null);
+            out.push(row);
+        }
+    }
+    Ok(match using {
+        Some(keys) => coalesce_using_join(schema, &partner, joined, out, kind, &keys),
+        None => (joined, out),
+    })
+}
+
 /// Driving-side row count at or below which we prefer an index nested-loop
 /// join (probe the partner per row) over materialising the whole partner.
 const NLJ_MAX_DRIVING: usize = 2048;
 
-/// Fetch partner rows where `col == value` via PK/point or secondary index.
+/// What `value` is as a key of an indexed column.
+enum IndexKey {
+    /// The one key of the rows equal to it.
+    Key(Value),
+    /// No row of the column can be equal to it: 1.5 for an INT.
+    NoRow,
+    /// Keys do not tell: `'01' = 1` and `'1' = 1` are two keys of a text
+    /// column. The rows are compared instead.
+    Compare,
+}
+
+/// `value`, which a join compares with a column of type `ty`, as a key of it.
+/// A key's bytes are its type's: the BIGINT UNSIGNED 1 (a `ROW_NUMBER()`), the
+/// text `'1'` or a DATE beside a DATETIME found no row by an index, and the
+/// join answered with none.
+fn join_key(value: &Value, ty: &ColumnType) -> IndexKey {
+    // Up to here a DOUBLE holds every integer.
+    const EXACT: f64 = 9_007_199_254_740_992.0;
+    const DAY: i64 = 86_400_000_000;
+    let key = |found: Option<Value>| found.map_or(IndexKey::NoRow, IndexKey::Key);
+    let numeric = matches!(
+        ty,
+        ColumnType::Int | ColumnType::UInt | ColumnType::Decimal(..) | ColumnType::Float
+    );
+    let double;
+    let value = match value {
+        // A number is compared with text as the DOUBLE it starts with. The
+        // digits of an id are kept: '9007199254740993' is that BIGINT.
+        Value::Text(text) if numeric => {
+            double = if let Ok(n) = text.parse::<i64>() {
+                Value::Int(n)
+            } else if let Ok(n) = text.parse::<u64>() {
+                Value::UInt(n)
+            } else {
+                match value.as_mysql_f64() {
+                    Some(n) => Value::Float(n),
+                    None => return IndexKey::Compare,
+                }
+            };
+            &double
+        }
+        value => value,
+    };
+    let (units, scale) = match (value, ty) {
+        (Value::Int(n), _) if numeric => (i128::from(*n), 0),
+        (Value::UInt(n), _) if numeric => (i128::from(*n), 0),
+        (Value::Decimal(units, scale), _) if numeric => (*units, *scale),
+        (Value::Float(_), ColumnType::Float) => return IndexKey::Key(value.clone()),
+        (Value::Float(n), ColumnType::Int | ColumnType::UInt) if n.abs() < EXACT => {
+            if n.fract() != 0.0 {
+                return IndexKey::NoRow;
+            }
+            (*n as i128, 0)
+        }
+        // The only DECIMAL that can be this DOUBLE.
+        (Value::Float(n), ColumnType::Decimal(_, scale)) => {
+            let by = 10f64.powi(i32::from(*scale));
+            let units = (n * by).round();
+            if units.abs() >= EXACT {
+                return IndexKey::Compare;
+            }
+            let same = units / by == *n;
+            return key(same.then_some(Value::Decimal(units as i128, *scale)));
+        }
+        (Value::Text(_), ColumnType::Text)
+        | (Value::Bytes(_), ColumnType::Bytes)
+        | (Value::Json(_), ColumnType::Json)
+        | (Value::Bool(_), ColumnType::Bool)
+        | (Value::Date(_), ColumnType::Date)
+        | (Value::DateTime(_), ColumnType::DateTime)
+        | (Value::Time(_), ColumnType::Time) => return IndexKey::Key(value.clone()),
+        (Value::Date(day), ColumnType::DateTime) => {
+            return key(i64::from(*day).checked_mul(DAY).map(Value::DateTime))
+        }
+        (Value::DateTime(at), ColumnType::Date) => {
+            let day = i32::try_from(at.div_euclid(DAY)).ok();
+            return key(day.filter(|_| at.rem_euclid(DAY) == 0).map(Value::Date));
+        }
+        _ => return IndexKey::Compare,
+    };
+    // Exactly, or not at all: 1.5 is no INT.
+    let at_scale = |to: u8| {
+        if to >= scale {
+            10i128
+                .checked_pow(u32::from(to - scale))?
+                .checked_mul(units)
+        } else {
+            let by = 10i128.checked_pow(u32::from(scale - to))?;
+            (units % by == 0).then_some(units / by)
+        }
+    };
+    key(match ty {
+        ColumnType::Int => at_scale(0)
+            .and_then(|n| i64::try_from(n).ok())
+            .map(Value::Int),
+        ColumnType::UInt => at_scale(0)
+            .and_then(|n| u64::try_from(n).ok())
+            .map(Value::UInt),
+        ColumnType::Decimal(_, to) => at_scale(*to).map(|units| Value::Decimal(units, *to)),
+        _ => value.as_mysql_f64().map(Value::Float),
+    })
+}
+
+/// The key of each of `rows` for a lookup in a column of type `ty`, `None`
+/// for a row that joins none. `None` when some row has no key: the join then
+/// compares the rows.
+fn join_keys(
+    driving_key: &Expr,
+    schema: &Schema,
+    rows: &[Vec<Value>],
+    ty: &ColumnType,
+) -> Result<Option<Vec<Option<Value>>>> {
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in rows {
+        let value = predicate::eval_row(driving_key, schema, row)?;
+        keys.push(match value {
+            Value::Null => None,
+            value => match join_key(&value, ty) {
+                IndexKey::Key(key) => Some(key),
+                IndexKey::NoRow => None,
+                IndexKey::Compare => return Ok(None),
+            },
+        });
+    }
+    Ok(Some(keys))
+}
+
+/// Fetch partner rows where `col == value` via PK/point or secondary index;
+/// `value` is a key of the column (see [`join_key`]).
 async fn lookup_rows_by_eq(
     db: &Session,
     def: &TableDef,
@@ -12069,13 +16479,19 @@ fn equi_nlj(on: &Expr, driving: &Schema, partner: &Schema) -> Option<(Expr, usiz
             _ => None,
         }
     };
+    // An index holds text by its column's collation, and finds nothing else
+    // than a comparison under that one would.
+    let usable = |key: &Expr, column: &Expr, index: usize| {
+        let ColumnDef { ty, collation, .. } = &partner.columns[index];
+        *ty != ColumnType::Text || collationfn::join(key, driving, column, partner) == *collation
+    };
     if refs_in_schema(left, driving) {
-        if let Some(index) = plain_index(right, partner) {
+        if let Some(index) = plain_index(right, partner).filter(|at| usable(left, right, *at)) {
             return Some(((**left).clone(), index));
         }
     }
     if refs_in_schema(right, driving) {
-        if let Some(index) = plain_index(left, partner) {
+        if let Some(index) = plain_index(left, partner).filter(|at| usable(right, left, *at)) {
             return Some(((**right).clone(), index));
         }
     }
@@ -12106,10 +16522,10 @@ struct CompositeRangeQuery<'a> {
     hi: Option<(Value, bool)>,
 }
 
-type RangeBound = Option<(Value, bool)>;
-type ColumnBounds = (RangeBound, RangeBound);
-type EqualityConstraints = std::collections::HashMap<usize, Value>;
-type RangeConstraints = std::collections::HashMap<usize, ColumnBounds>;
+pub(crate) type RangeBound = Option<(Value, bool)>;
+pub(crate) type ColumnBounds = (RangeBound, RangeBound);
+pub(crate) type EqualityConstraints = std::collections::HashMap<usize, Value>;
+pub(crate) type RangeConstraints = std::collections::HashMap<usize, ColumnBounds>;
 
 fn merge_lower_bound(
     current: &mut Option<(Value, bool)>,
@@ -12147,7 +16563,7 @@ fn merge_upper_bound(
     }
 }
 
-fn predicate_constraints(
+pub(crate) fn predicate_constraints(
     def: &TableDef,
     filter: Option<&Expr>,
 ) -> Result<(EqualityConstraints, RangeConstraints)> {
@@ -12190,7 +16606,7 @@ fn composite_range_bounds<'a>(
 ) -> Result<Option<CompositeRangeQuery<'a>>> {
     let (equalities, ranges) = predicate_constraints(def, filter)?;
     for index in &def.indexes {
-        if index.vector || index.fulltext || index.cols.len() < 2 {
+        if index.vector || index.fulltext || index.cols.len() < 2 || def.has_json_col(&index.cols) {
             continue;
         }
         let prefix_len = index
@@ -12355,21 +16771,24 @@ fn as_range(
             .iter()
             .position(|c| predicate::identifier_eq(&c.name, n))
     };
-    let coerce_col = |col: usize, v: &Value| {
+    let coerce_col = |col: usize, constant: &Expr, v: &Value| {
         let c = &def.schema.columns[col];
+        if not_a_member_key(c, v) || predicate::other_order(constant, c) {
+            return None;
+        }
         coerce(v.clone(), &c.ty, &c.name).ok()
     };
     if let Some(col) = ident_name(left).and_then(col_of) {
-        if let Ok(v) = eval_expr(right) {
-            if let Some(cv) = coerce_col(col, &v) {
+        if let Ok(v) = plan_constant(right) {
+            if let Some(cv) = coerce_col(col, right, &v) {
                 let op = adjust_bound_op(op, &v, &cv);
                 return Ok(Some((col, op, cv)));
             }
         }
     }
     if let Some(col) = ident_name(right).and_then(col_of) {
-        if let Ok(v) = eval_expr(left) {
-            if let Some(cv) = coerce_col(col, &v) {
+        if let Ok(v) = plan_constant(left) {
+            if let Some(cv) = coerce_col(col, left, &v) {
                 let flipped = match op {
                     Gt => Lt,
                     GtEq => LtEq,
@@ -12383,6 +16802,23 @@ fn as_range(
         }
     }
     Ok(None)
+}
+
+/// Whether `v` is no key of the ENUM or SET column `col`: a number, which
+/// MySQL compares with the member's index (`WHERE e = 1`), not its text.
+fn not_a_member_key(col: &ColumnDef, v: &Value) -> bool {
+    col.result_metadata.members.is_some() && !matches!(v, Value::Text(_) | Value::Null)
+}
+
+/// A constant the planner reads ahead of the rows, to look keys up: read
+/// quietly, as MySQL raises nothing there (`WHERE a = '1x' + 0` over rows
+/// whose `a` is NULL warns of nothing); the filter raises the conditions as
+/// it reads the rows. An error for one that is another value for each row.
+fn plan_constant(e: &Expr) -> Result<Value> {
+    if !matches!(e, Expr::Value(_)) && predicate::is_volatile(e) {
+        return Err(Error::Unsupported("a key that changes by the row".into()));
+    }
+    diag::quiet(|| eval_expr(e))
 }
 
 fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value)>> {
@@ -12404,12 +16840,12 @@ fn as_between(def: &TableDef, expr: &Expr) -> Result<Option<(usize, Value, Value
     let Some(col) = ident_name(e).and_then(col_of) else {
         return Ok(None);
     };
-    if predicate::explicit_collation(low).is_some() || predicate::explicit_collation(high).is_some()
-    {
+    let c = &def.schema.columns[col];
+    if predicate::other_order(low, c) || predicate::other_order(high, c) {
         return Ok(None);
     }
-    let c = &def.schema.columns[col];
-    match (eval_expr(low), eval_expr(high)) {
+    match (plan_constant(low), plan_constant(high)) {
+        (Ok(lo), Ok(hi)) if not_a_member_key(c, &lo) || not_a_member_key(c, &hi) => Ok(None),
         (Ok(lo), Ok(hi)) => match (
             coerce(lo.clone(), &c.ty, &c.name),
             coerce(hi.clone(), &c.ty, &c.name),
@@ -12690,29 +17126,36 @@ async fn build_from(
     };
 
     for (ti, twj) in ordered {
-        let base_conjuncts = if pushdown_safe[ti][0] { conjuncts } else { &[] };
-        let (bc, mut br) = load_relation(db, vindex, &twj.relation, base_conjuncts).await?;
-        br = apply_pushdown(br, &bc, base_conjuncts)?;
-        let base_schema = Schema::new(bc);
-        if first {
-            cur_schema = base_schema;
-            cur_rows = br;
-            first = false;
+        if !first && is_lateral(&twj.relation) {
+            let rows = std::mem::take(&mut cur_rows);
+            let join = &JoinOperator::CrossJoin;
+            (cur_schema, cur_rows) =
+                cpu_bound(|| lateral_join(db, &cur_schema, rows, &twj.relation, join))?;
         } else {
-            let cancel = db.cancel_token();
-            let (c, r) = cpu_bound(|| {
-                combine(
-                    &cur_schema,
-                    &cur_rows,
-                    &base_schema,
-                    &br,
-                    JoinKind::Inner,
-                    None,
-                    &cancel,
-                )
-            })?;
-            cur_schema = c;
-            cur_rows = r;
+            let base_conjuncts = if pushdown_safe[ti][0] { conjuncts } else { &[] };
+            let (bc, mut br) = load_relation(db, vindex, &twj.relation, base_conjuncts).await?;
+            br = apply_pushdown(br, &bc, base_conjuncts)?;
+            let base_schema = Schema::new(bc);
+            if first {
+                cur_schema = base_schema;
+                cur_rows = br;
+                first = false;
+            } else {
+                let cancel = db.cancel_token();
+                let (c, r) = cpu_bound(|| {
+                    combine(
+                        &cur_schema,
+                        &cur_rows,
+                        &base_schema,
+                        &br,
+                        JoinKind::Inner,
+                        None,
+                        &cancel,
+                    )
+                })?;
+                cur_schema = c;
+                cur_rows = r;
+            }
         }
         for (ji, join) in twj.joins.iter().enumerate() {
             // Index nested-loop join: when the driving side is small and the
@@ -12722,6 +17165,20 @@ async fn build_from(
             let (kind, on) = join_kind(&join.join_operator)?;
             let left_outer = kind == JoinKind::Left;
 
+            // A JSON_TABLE that reads the row joined so far. The right side of a
+            // RIGHT or FULL join does not see it.
+            if is_lateral(&join.relation) && matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                if on.as_ref().is_some_and(expr_has_subquery) {
+                    return Err(Error::Unsupported(
+                        "a subquery in the ON of a JSON_TABLE that reads another table".into(),
+                    ));
+                }
+                let rows = std::mem::take(&mut cur_rows);
+                (cur_schema, cur_rows) = cpu_bound(|| {
+                    lateral_join(db, &cur_schema, rows, &join.relation, &join.join_operator)
+                })?;
+                continue;
+            }
             // An ON whose subquery reads the joined row (an uncorrelated one was
             // resolved to literals before planning) is evaluated per joined row.
             if let Some(on) = on.as_ref().filter(|on| expr_has_subquery(on)) {
@@ -12763,18 +17220,24 @@ async fn build_from(
             } else {
                 None
             };
+            let nlj = match nlj {
+                Some((driving_key, pcol, pdef, pcols)) => {
+                    let ty = &pdef.schema.columns[pcol].ty;
+                    join_keys(&driving_key, &driving_schema, &cur_rows, ty)?
+                        .map(|keys| (keys, pcol, pdef, pcols))
+                }
+                None => None,
+            };
 
-            if let Some((driving_key, pcol, pdef, pcols)) = nlj {
+            if let Some((keys, pcol, pdef, pcols)) = nlj {
                 let plen = pcols.len();
                 let mut out = Vec::new();
                 let mut check = db.cancel_check();
-                for l in &cur_rows {
+                for (l, key) in cur_rows.iter().zip(&keys) {
                     check.tick()?;
-                    let v = predicate::eval_row(&driving_key, &driving_schema, l)?;
-                    let matches = if v.is_null() {
-                        Vec::new()
-                    } else {
-                        lookup_rows_by_eq(db, &pdef, pcol, &v).await?
+                    let matches = match key {
+                        Some(key) => lookup_rows_by_eq(db, &pdef, pcol, key).await?,
+                        None => Vec::new(),
                     };
                     let mut matched = false;
                     for m in matches {
@@ -12936,146 +17399,6 @@ fn simple_pred(e: &Expr) -> Option<(String, catalog::SelOp, String)> {
     None
 }
 
-/// Parse a `PARTITION BY ...` clause (the text after `PARTITION BY`).
-pub fn parse_partition_clause(clause: &str) -> Result<catalog::PartitionSpec> {
-    let c = clause.trim();
-    let lower = c.to_ascii_lowercase();
-    let method = c
-        .split(|ch: char| ch.is_whitespace() || ch == '(')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    if !matches!(method.as_str(), "RANGE" | "LIST" | "HASH") {
-        return Err(Error::Unsupported(format!(
-            "unsupported partition method: {method}"
-        )));
-    }
-    // Column inside the first (...).
-    let open = c
-        .find('(')
-        .ok_or_else(|| Error::Parse("PARTITION BY requires a column".into()))?;
-    let close = c[open..]
-        .find(')')
-        .ok_or_else(|| Error::Parse("PARTITION BY requires a column".into()))?
-        + open;
-    let column = c[open + 1..close]
-        .trim()
-        .trim_matches(['`', '"'])
-        .to_string();
-
-    let mut parts = Vec::new();
-    let mut hash_count = 0u32;
-    if method == "HASH" {
-        if let Some(p) = lower.find("partitions") {
-            hash_count = c[p + "partitions".len()..]
-                .split_whitespace()
-                .next()
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(0);
-        }
-    } else {
-        // Parse the `(PARTITION name VALUES ...)` list after the column group,
-        // in any case, and with whatever follows each bound: SHOW CREATE TABLE
-        // in MySQL, and so every dump, writes `... LESS THAN (10) ENGINE =
-        // InnoDB`. That suffix used to hide the bound, which made the
-        // partition MAXVALUE.
-        let rest = &c[close + 1..];
-        let starts: Vec<usize> = rest
-            .to_ascii_lowercase()
-            .match_indices("partition")
-            .map(|(i, _)| i)
-            .filter(|&i| crate::sqllex::keyword_at(rest, i, "partition"))
-            .collect();
-        for (n, &start) in starts.iter().enumerate() {
-            let end = starts.get(n + 1).copied().unwrap_or(rest.len());
-            let seg = rest[start + "partition".len()..end].trim();
-            let name = seg
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches('`')
-                .to_string();
-            if name.is_empty() {
-                continue;
-            }
-            let seg_low = seg.to_ascii_lowercase();
-            // The contents of the parenthesised group `after` opens with.
-            let group = |after: &str| -> Option<String> {
-                let after = after.trim_start();
-                let end = crate::sqllex::matching_paren_end(after, 0)?;
-                Some(after[1..end - 1].trim().to_string())
-            };
-            let mut less_than = None;
-            let mut list_values = Vec::new();
-            if let Some(lt) = seg_low.find("less than") {
-                if let Some(inner) = group(&seg[lt + "less than".len()..]) {
-                    if !inner.eq_ignore_ascii_case("maxvalue") {
-                        less_than = inner.parse::<i64>().ok();
-                    }
-                }
-            } else if let Some(iv) = seg_low.find(" in ") {
-                if let Some(inner) = group(&seg[iv + " in ".len()..]) {
-                    list_values = inner
-                        .split(',')
-                        .filter_map(|v| v.trim().parse::<i64>().ok())
-                        .collect();
-                }
-            }
-            parts.push(catalog::PartitionDef {
-                name,
-                less_than,
-                list_values,
-            });
-        }
-    }
-    Ok(catalog::PartitionSpec {
-        method,
-        column,
-        parts,
-        hash_count,
-    })
-}
-
-/// The `WHERE` predicate selecting a partition's rows (for DROP/TRUNCATE
-/// PARTITION). Returns `None` for HASH (not contiguous).
-pub fn partition_where(spec: &catalog::PartitionSpec, name: &str) -> Option<String> {
-    let col = &spec.column;
-    let idx = spec
-        .parts
-        .iter()
-        .position(|p| p.name.eq_ignore_ascii_case(name))?;
-    let p = &spec.parts[idx];
-    match spec.method.as_str() {
-        "RANGE" => {
-            let lower = if idx > 0 {
-                spec.parts[idx - 1].less_than
-            } else {
-                None
-            };
-            let mut conds = Vec::new();
-            if let Some(lo) = lower {
-                conds.push(format!("`{col}` >= {lo}"));
-            }
-            if let Some(hi) = p.less_than {
-                conds.push(format!("`{col}` < {hi}"));
-            }
-            Some(if conds.is_empty() {
-                "1=1".to_string()
-            } else {
-                conds.join(" AND ")
-            })
-        }
-        "LIST" => {
-            if p.list_values.is_empty() {
-                return None;
-            }
-            let vals: Vec<String> = p.list_values.iter().map(|v| v.to_string()).collect();
-            Some(format!("`{col}` IN ({})", vals.join(", ")))
-        }
-        _ => None,
-    }
-}
-
 /// Encode `(matdep_key, value)` capturing each base table's current write count,
 /// so staleness can be detected later.
 pub async fn matview_deps_put(db: &Session, name: &str, query: &str) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -13105,252 +17428,6 @@ pub async fn matview_is_stale(db: &Session, name: &str) -> Result<bool> {
     Ok(false)
 }
 
-/// A parsed `LOAD DATA INFILE` statement.
-pub struct LoadSpec {
-    pub path: String,
-    pub table: String,
-    pub cols: Vec<String>,
-    pub field_term: String,
-    pub enclosed: Option<char>,
-    pub line_term: String,
-    pub ignore: usize,
-}
-
-/// Parse `LOAD DATA [LOCAL] INFILE '<path>' INTO TABLE <t> [FIELDS TERMINATED BY
-/// 'x' [[OPTIONALLY] ENCLOSED BY 'y']] [LINES TERMINATED BY 'z'] [IGNORE n LINES]
-/// [(col, ...)]`.
-pub fn parse_load_data(sql: &str) -> Result<LoadSpec> {
-    let lower = sql.to_ascii_lowercase();
-    // Extract the single-quoted string starting at byte position `from`.
-    let quoted = |from: usize| -> Option<String> {
-        let rest = &sql[from..];
-        let start = rest.find('\'')?;
-        let after = &rest[start + 1..];
-        // Support simple backslash escapes for terminators like '\t'.
-        let mut out = String::new();
-        let mut chars = after.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '\'' => return Some(out),
-                '\\' => match chars.next() {
-                    Some('t') => out.push('\t'),
-                    Some('n') => out.push('\n'),
-                    Some('r') => out.push('\r'),
-                    Some('0') => out.push('\0'),
-                    Some(o) => out.push(o),
-                    None => break,
-                },
-                _ => out.push(c),
-            }
-        }
-        Some(out)
-    };
-    let infile = lower
-        .find("infile")
-        .ok_or_else(|| Error::Parse("LOAD DATA requires INFILE '<path>'".into()))?;
-    let path = quoted(infile).ok_or_else(|| Error::Parse("LOAD DATA: missing file path".into()))?;
-    let into = lower
-        .find("into table")
-        .ok_or_else(|| Error::Parse("LOAD DATA requires INTO TABLE <table>".into()))?;
-    let after_into = sql[into + "into table".len()..].trim_start();
-    let table = after_into
-        .split(|c: char| c.is_whitespace() || c == '(')
-        .next()
-        .unwrap_or("")
-        .to_string();
-    if table.is_empty() {
-        return Err(Error::Parse("LOAD DATA: empty table name".into()));
-    }
-    let field_term = lower
-        .find("fields terminated by")
-        .or_else(|| lower.find("columns terminated by"))
-        .and_then(|p| quoted(p + "fields terminated by".len()))
-        .unwrap_or_else(|| "\t".to_string());
-    let enclosed = lower
-        .find("enclosed by")
-        .and_then(|p| quoted(p + "enclosed by".len()))
-        .and_then(|s| s.chars().next());
-    let line_term = lower
-        .find("lines terminated by")
-        .and_then(|p| quoted(p + "lines terminated by".len()))
-        .unwrap_or_else(|| "\n".to_string());
-    let ignore = lower.find("ignore").and_then(|p| {
-        sql[p + "ignore".len()..]
-            .split_whitespace()
-            .next()
-            .and_then(|n| n.parse::<usize>().ok())
-    });
-    // Optional explicit column list: the last `(...)` group.
-    let cols = if let (Some(open), Some(close)) = (sql.rfind('('), sql.rfind(')')) {
-        if open < close && open > into {
-            sql[open + 1..close]
-                .split(',')
-                .map(|c| c.trim().trim_matches(['`', '"']).to_string())
-                .filter(|c| !c.is_empty())
-                .collect()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-    Ok(LoadSpec {
-        path,
-        table,
-        cols,
-        field_term,
-        enclosed,
-        line_term,
-        ignore: ignore.unwrap_or(0),
-    })
-}
-
-/// The rows of a load file, `batch` lines at a time, as the `VALUES` tuples of
-/// an `INSERT`: each field a string literal -- coerced to its column's type on
-/// insert, exactly as a quoted value in SQL is -- and `\N` a `NULL`.
-///
-/// `LOAD DATA` used to write these tuples out as SQL text and hand it back to
-/// the parser, which spent more time tokenising the file than the insert spent
-/// storing it. The tuples now go to the insert as syntax directly.
-pub fn load_batches<'a>(
-    spec: &'a LoadSpec,
-    content: &'a str,
-    batch: usize,
-) -> impl Iterator<Item = Vec<Vec<Expr>>> + 'a {
-    let batch = batch.max(1);
-    let mut lines = content
-        .split(spec.line_term.as_str())
-        .skip(spec.ignore)
-        .filter(|l| !l.is_empty())
-        .peekable();
-    std::iter::from_fn(move || {
-        lines.peek()?;
-        let rows: Vec<Vec<Expr>> = lines
-            .by_ref()
-            .take(batch)
-            .map(|line| {
-                line.split(spec.field_term.as_str())
-                    .map(|f| {
-                        let f = match spec.enclosed {
-                            Some(q) => f.trim_matches(q),
-                            None => f,
-                        };
-                        Expr::Value(if f == "\\N" {
-                            sqlparser::ast::Value::Null
-                        } else {
-                            sqlparser::ast::Value::SingleQuotedString(f.to_string())
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
-        Some(rows)
-    })
-}
-
-/// The `INSERT` for one batch of [`load_batches`]: the statement a client would
-/// send (`INSERT INTO t (cols) VALUES ...`), built without printing the rows.
-pub fn load_insert(spec: &LoadSpec, rows: Vec<Vec<Expr>>) -> Result<sqlparser::ast::Statement> {
-    let sql = format!(
-        "INSERT INTO `{}`{} VALUES (NULL)",
-        spec.table,
-        load_column_list(spec)
-    );
-    let mut stmts = crate::opprec::parse_sql(&crate::dialect::MySqlDialect {}, &sql)
-        .map_err(|e| Error::Parse(format!("LOAD DATA: {e}")))?;
-    match (stmts.pop(), stmts.is_empty()) {
-        (Some(sqlparser::ast::Statement::Insert(mut ins)), true) => {
-            match ins.source.as_mut().map(|q| q.body.as_mut()) {
-                Some(SetExpr::Values(values)) => values.rows = rows,
-                _ => return Err(Error::Query("LOAD DATA: unexpected INSERT shape".into())),
-            }
-            Ok(sqlparser::ast::Statement::Insert(ins))
-        }
-        _ => Err(Error::Query("LOAD DATA: unexpected INSERT shape".into())),
-    }
-}
-
-fn load_column_list(spec: &LoadSpec) -> String {
-    if spec.cols.is_empty() {
-        String::new()
-    } else {
-        format!(
-            " ({})",
-            spec.cols
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )
-    }
-}
-
-#[cfg(test)]
-mod load_data_tests {
-    use super::{load_batches, load_insert, LoadSpec};
-    use crate::dialect::MySqlDialect;
-    use sqlparser::parser::Parser;
-
-    fn spec() -> LoadSpec {
-        LoadSpec {
-            path: String::new(),
-            table: "items".into(),
-            cols: vec!["id".into(), "label".into()],
-            field_term: "\t".into(),
-            enclosed: None,
-            line_term: "\n".into(),
-            ignore: 0,
-        }
-    }
-
-    #[test]
-    fn load_batches_honor_bulk_boundaries_and_zero_batch() {
-        let content = "1\tone\n2\ttwo\n3\tthree\n";
-        let sizes: Vec<usize> = load_batches(&spec(), content, 2).map(|b| b.len()).collect();
-        assert_eq!(sizes, [2, 1]);
-        let sizes: Vec<usize> = load_batches(&spec(), content, 0).map(|b| b.len()).collect();
-        assert_eq!(sizes, [1, 1, 1]);
-        assert_eq!(load_batches(&spec(), "", 10).count(), 0);
-    }
-
-    /// The statement built directly is the one the parser produced from the SQL
-    /// text `LOAD DATA` used to generate (quotes doubled, backslashes escaped,
-    /// `\N` as NULL), field for field -- so the insert sees the same values.
-    #[test]
-    fn built_insert_equals_the_parsed_text_it_replaces() {
-        let mut sp = spec();
-        sp.enclosed = Some('"');
-        sp.ignore = 1;
-        let content = "header\n1\t\"it's\"\n2\t\\N\n3\ta\\b\\\\c\n4\t\n5\t''\n";
-        let mut tuples = Vec::new();
-        for line in content.split('\n').skip(1).filter(|l| !l.is_empty()) {
-            let fields: Vec<String> = line
-                .split('\t')
-                .map(|f| {
-                    let f = f.trim_matches('"');
-                    if f == "\\N" {
-                        "NULL".to_string()
-                    } else {
-                        format!("'{}'", f.replace('\\', "\\\\").replace('\'', "''"))
-                    }
-                })
-                .collect();
-            tuples.push(format!("({})", fields.join(", ")));
-        }
-        let text = format!(
-            "INSERT INTO `items` (`id`, `label`) VALUES {}",
-            tuples.join(", ")
-        );
-        let want = Parser::parse_sql(&MySqlDialect {}, &text)
-            .unwrap()
-            .remove(0);
-        let mut batches = load_batches(&sp, content, 100);
-        let got = load_insert(&sp, batches.next().unwrap()).unwrap();
-        assert!(batches.next().is_none());
-        assert_eq!(got, want);
-    }
-}
-
 /// Execute an all-INNER join chain over base tables in a cost-based order.
 /// Loads each table (with predicate pushdown), then greedily joins starting from
 /// the smallest, always extending along an available equi-join predicate.
@@ -13366,6 +17443,9 @@ async fn stored_base_table_name(db: &Session, factor: &TableFactor) -> Result<Op
     let TableFactor::Table { name, .. } = factor else {
         return Ok(None);
     };
+    if carries_row_key(factor) {
+        return Ok(None);
+    }
     let table = match stored_table_ident(db, name) {
         Ok(table) => table,
         Err(Error::Catalog(..) | Error::UnknownDatabase(_)) => return Ok(None),
@@ -13453,9 +17533,26 @@ pub(crate) async fn guaranteed_indexed_join_access(
         (false, true) => (right_schema, left_schema, right_def.name.clone(), left_def),
         _ => return Ok(None),
     };
-    let Some((_, partner_col)) = equi_nlj(&on, &driver_schema, &partner_schema) else {
+    let Some((driving_key, partner_col)) = equi_nlj(&on, &driver_schema, &partner_schema) else {
         return Ok(None);
     };
+    // Whether another type's values have keys depends on the values.
+    let driver_column = match &driving_key {
+        Expr::Identifier(name) => {
+            predicate::resolve_index_parts(std::slice::from_ref(name), &driver_schema).ok()
+        }
+        Expr::CompoundIdentifier(parts) => {
+            predicate::resolve_index_parts(parts, &driver_schema).ok()
+        }
+        _ => None,
+    };
+    let same_type = driver_column.is_some_and(|at| {
+        std::mem::discriminant(&driver_schema.columns[at].ty)
+            == std::mem::discriminant(&partner_schema.columns[partner_col].ty)
+    });
+    if !same_type {
+        return Ok(None);
+    }
     if partner_def.pk_cols == [partner_col] {
         return Ok(Some(GuaranteedIndexedJoinAccess {
             driver_table,
@@ -13592,19 +17689,22 @@ async fn build_inner_join_reordered(
         // pushdowns, and the full WHERE is still evaluated after the join.
         if cur_rows.len() <= NLJ_MAX_DRIVING {
             if let Some((driving_key, partner_col)) = equi_nlj(&pred, &left_schema, &right_schema) {
-                if candidate.def.pk_cols == [partner_col]
-                    || index::index_on(&candidate.def, partner_col).is_some()
-                {
+                let indexed = candidate.def.pk_cols == [partner_col]
+                    || index::index_on(&candidate.def, partner_col).is_some();
+                let keys = if indexed {
+                    let ty = &candidate.def.schema.columns[partner_col].ty;
+                    join_keys(&driving_key, &left_schema, &cur_rows, ty)?
+                } else {
+                    None
+                };
+                if let Some(keys) = keys {
                     let mut out = Vec::new();
                     let mut check = db.cancel_check();
-                    for left in &cur_rows {
+                    for (left, key) in cur_rows.iter().zip(&keys) {
                         check.tick()?;
-                        let key = predicate::eval_row(&driving_key, &left_schema, left)?;
-                        if key.is_null() {
-                            continue;
-                        }
+                        let Some(key) = key else { continue };
                         let matches =
-                            lookup_rows_by_eq(db, &candidate.def, partner_col, &key).await?;
+                            lookup_rows_by_eq(db, &candidate.def, partner_col, key).await?;
                         for partner in apply_pushdown(matches, &candidate.cols, conjuncts)? {
                             let mut combined = Vec::with_capacity(left.len() + partner.len());
                             combined.extend_from_slice(left);
@@ -13829,17 +17929,14 @@ fn find_logical_column(schema: &Schema, name: &str, side: &str) -> Result<usize>
         .collect();
     match matches.as_slice() {
         [index] => Ok(*index),
-        [] => Err(Error::Catalog(
-            CatalogError::UnknownColumn,
-            format!("unknown column '{name}' in {side} relation of USING/NATURAL join"),
-        )),
+        [] => Err(Error::UnknownColumnIn(name.to_string(), "from clause")),
         _ => Err(Error::Query(format!(
             "ambiguous column '{name}' in {side} relation of USING/NATURAL join"
         ))),
     }
 }
 
-fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
+pub(crate) fn join_constraint(operator: &JoinOperator) -> Option<&JoinConstraint> {
     match operator {
         JoinOperator::Inner(constraint)
         | JoinOperator::LeftOuter(constraint)
@@ -14139,7 +18236,7 @@ fn combine(
                 // The merge join compares keys under the default collation,
                 // so skip it for a `_bin` join key (fall through to the
                 // collation-aware hash join below).
-                let bin_key = join_key_collation(lkey, lschema, rkey, rschema).is_bin();
+                let bin_key = collationfn::join(lkey, lschema, rkey, rschema).is_bin();
                 if !bin_key
                     && kind == JoinKind::Inner
                     && lrows.len() >= MERGE_MIN
@@ -14316,9 +18413,9 @@ fn resolved_key_pairs_match(
     for (left, right) in keys {
         let left_value = predicate::eval_row(left, left_schema, left_row)?;
         let right_value = predicate::eval_row(right, right_schema, right_row)?;
-        let collation = join_key_collation(left, left_schema, right, right_schema);
+        let collation = collationfn::join(left, left_schema, right, right_schema);
         if !left_value
-            .compare_coll(&right_value, collation)
+            .compare_sql(&right_value, collation)
             .is_some_and(std::cmp::Ordering::is_eq)
         {
             return Ok(false);
@@ -14371,7 +18468,7 @@ fn hash_join(
     let outer = !matches!(kind, JoinKind::Inner);
     let collations = keys
         .iter()
-        .map(|(left, right)| join_key_collation(left, lschema, right, rschema))
+        .map(|(left, right)| collationfn::join(left, lschema, right, rschema))
         .collect::<Vec<_>>();
     let left_keys = keys.iter().map(|(left, _)| left).collect::<Vec<_>>();
     let right_keys = keys.iter().map(|(_, right)| right).collect::<Vec<_>>();
@@ -14586,22 +18683,6 @@ fn key_bytes_coll(v: &Value, coll: elyra_core::Collation) -> Option<Vec<u8>> {
     }
 }
 
-/// The comparison collation for an equi-join on two key expressions: binary if
-/// either side is a `_bin` column (matching MySQL's coercibility rule), else the
-/// default case-insensitive collation.
-fn join_key_collation(
-    lkey: &Expr,
-    lschema: &Schema,
-    rkey: &Expr,
-    rschema: &Schema,
-) -> elyra_core::Collation {
-    if expr_collation(lkey, lschema).is_bin() || expr_collation(rkey, rschema).is_bin() {
-        elyra_core::Collation::Bin
-    } else {
-        elyra_core::Collation::Ci
-    }
-}
-
 /// If `on` is `A = B` with one operand referencing only the left relation and
 /// the other only the right, return `(left_key_expr, right_key_expr)`.
 fn equi_keys(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<(Expr, Expr)> {
@@ -14620,6 +18701,13 @@ fn equi_keys(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<(Expr, Exp
     } else {
         None
     }
+}
+
+/// [`equi_keys`], kept only when the pair can be hashed without losing an
+/// equality ([`hash_key_pairs_compatible`]).
+fn hashable_equi_keys(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<(Expr, Expr)> {
+    equi_keys(on, lschema, rschema)
+        .filter(|pair| hash_key_pairs_compatible(std::slice::from_ref(pair), lschema, rschema))
 }
 
 /// A pre-solved comparison between a column in the left schema and a column in
@@ -14644,6 +18732,20 @@ enum ComparisonOp {
     GtEq,
 }
 
+impl ComparisonOp {
+    /// The operator with its operands swapped: `a < b` is `b > a`.
+    fn mirrored(self) -> ComparisonOp {
+        match self {
+            ComparisonOp::Eq => ComparisonOp::Eq,
+            ComparisonOp::NotEq => ComparisonOp::NotEq,
+            ComparisonOp::Lt => ComparisonOp::Gt,
+            ComparisonOp::LtEq => ComparisonOp::GtEq,
+            ComparisonOp::Gt => ComparisonOp::Lt,
+            ComparisonOp::GtEq => ComparisonOp::LtEq,
+        }
+    }
+}
+
 impl CrossComparison {
     #[inline]
     fn matches_row(&self, lrow: &[Value], rrow: &[Value]) -> bool {
@@ -14655,7 +18757,9 @@ impl CrossComparison {
         } else {
             elyra_core::Collation::Ci
         };
-        let ordering = lrow[self.left_col].compare_coll(&rrow[self.right_col], coll);
+        // `compare_sql`, as the predicate evaluator compares: a SQL value
+        // against JSON compares as JSON (`'x'` equals `"x"`, `'1'` is not `1`).
+        let ordering = lrow[self.left_col].compare_sql(&rrow[self.right_col], coll);
         match self.op {
             ComparisonOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
             ComparisonOp::NotEq => ordering.is_some_and(|o| o != std::cmp::Ordering::Equal),
@@ -14685,20 +18789,19 @@ fn cross_comparison(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<Cro
         B::GtEq => ComparisonOp::GtEq,
         _ => return None,
     };
-    let (left_col, right_col) = if refs_in_schema(left, lschema) && refs_in_schema(right, rschema) {
-        (
-            expr_col_index(left, lschema)?,
-            expr_col_index(right, rschema)?,
-        )
+    // `matches_row` compares the left relation's value with the right's, so
+    // a condition written the other way round (`d.x > t.a` with `t` on the
+    // left) swaps its operands and mirrors its operator: `t.a < d.x`.
+    let (lexpr, rexpr, op) = if refs_in_schema(left, lschema) && refs_in_schema(right, rschema) {
+        (left, right, op)
     } else if refs_in_schema(right, lschema) && refs_in_schema(left, rschema) {
-        (
-            expr_col_index(right, lschema)?,
-            expr_col_index(left, rschema)?,
-        )
+        (right, left, op.mirrored())
     } else {
         return None;
     };
-    let bin = expr_collation(left, lschema).is_bin() || expr_collation(right, rschema).is_bin();
+    let left_col = expr_col_index(lexpr, lschema)?;
+    let right_col = expr_col_index(rexpr, rschema)?;
+    let bin = collationfn::join(lexpr, lschema, rexpr, rschema).is_bin();
     Some(CrossComparison {
         left_col,
         right_col,
@@ -14774,7 +18877,7 @@ impl SimpleConjunct {
         } else {
             elyra_core::Collation::Ci
         };
-        let ordering = row[self.left].compare_coll(&row[self.right], coll);
+        let ordering = row[self.left].compare_sql(&row[self.right], coll);
         match self.op {
             ComparisonOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
             ComparisonOp::NotEq => ordering.is_some_and(|o| o != std::cmp::Ordering::Equal),
@@ -14803,7 +18906,7 @@ fn simple_conjunct(expr: &Expr, schema: &Schema) -> Option<SimpleConjunct> {
     };
     let li = expr_col_index(left, schema)?;
     let ri = expr_col_index(right, schema)?;
-    let bin = expr_collation(left, schema).is_bin() || expr_collation(right, schema).is_bin();
+    let bin = collationfn::cmp_collation(left, right, schema).is_bin();
     Some(SimpleConjunct {
         left: li,
         right: ri,
@@ -14886,14 +18989,36 @@ fn hash_key_types_compatible(left: &ColumnType, right: &ColumnType) -> bool {
         | (Date, Date)
         | (DateTime, DateTime)
         | (Time, Time)
-        | (Text | Json, Text | Json) => true,
+        | (Text, Text)
+        // JSON keys on its parsed value; a SQL string compares to JSON as a JSON
+        // string, case-sensitively, so `Text` and `Json` never share keys.
+        | (Json, Json) => true,
         (Decimal(_, left_scale), Decimal(_, right_scale)) => left_scale == right_scale,
         _ => false,
     }
 }
 
-/// Split an expression on top-level `AND` into conjuncts.
+/// Split an expression on top-level `AND` into conjuncts, those in
+/// parentheses among them: `(a = 1 AND b = 2)` finds the index `a = 1 AND b =
+/// 2` does.
 fn split_and(expr: &Expr, out: &mut Vec<Expr>) {
+    let and = |expr: &Expr| {
+        matches!(
+            expr,
+            Expr::BinaryOp {
+                op: sqlparser::ast::BinaryOperator::And,
+                ..
+            }
+        )
+    };
+    let mut expr = expr;
+    let written = expr;
+    while let Expr::Nested(inner) = expr {
+        expr = inner;
+    }
+    if !and(expr) {
+        expr = written;
+    }
     if let Expr::BinaryOp {
         left,
         op: sqlparser::ast::BinaryOperator::And,
@@ -15012,9 +19137,12 @@ fn eq_col_literal(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
     // column and has no value without a row. It is no key lookup then; the
     // scan's filter evaluates it per row. Propagating the error refused every
     // such comparison with 1054.
-    let Ok(original) = eval_expr(lit_expr) else {
+    let Ok(original) = plan_constant(lit_expr) else {
         return Ok(None);
     };
+    if not_a_member_key(col, &original) || predicate::other_order(lit_expr, col) {
+        return Ok(None);
+    }
     match coerce(original.clone(), &col.ty, &col.name) {
         // A literal the column cannot hold exactly (`k = 1024.5` on an INT key)
         // matches nothing; seeking the rounded key would match the wrong row, so
@@ -15039,9 +19167,15 @@ fn literal_value(e: &Expr) -> Option<Value> {
     if predicate::explicit_collation(e).is_some() {
         return None;
     }
+    // Nor is one that is another value for each row.
+    if !matches!(e, Expr::Value(_)) && predicate::is_volatile(e) {
+        return None;
+    }
     static EMPTY: std::sync::OnceLock<Schema> = std::sync::OnceLock::new();
     let schema = EMPTY.get_or_init(|| Schema::new(Vec::new()));
-    predicate::eval_row(e, schema, &[]).ok()
+    // Read ahead of the rows, to plan: quietly, as MySQL raises nothing
+    // there; the rows raise the warnings when the filter reads them.
+    diag::quiet(|| predicate::eval_row(e, schema, &[])).ok()
 }
 
 /// `col IN (literal, ...)` on a PK or indexed column, as (column index, values).
@@ -15094,11 +19228,17 @@ fn in_list_lookup(def: &TableDef, filter: Option<&Expr>) -> Result<Option<(usize
         let mut vals = Vec::with_capacity(list.len());
         let mut usable = true;
         for item in list.iter() {
-            match literal_value(item) {
+            match literal_value(item).filter(|_| !predicate::other_order(item, coldef)) {
                 // A NULL never matches, and only affects the three-valued outcome
                 // of a non-match, which the residual filter re-applies -- so it can
                 // be skipped for lookup purposes.
                 Some(v) if v.is_null() => {}
+                // An ENUM or SET is compared with a number by its index,
+                // not by the text its key holds.
+                Some(v) if not_a_member_key(coldef, &v) => {
+                    usable = false;
+                    break;
+                }
                 Some(v) => match coerce(v.clone(), &coldef.ty, &coldef.name) {
                     // As for `=`: a rounded key would match a row the literal does
                     // not, so an inexact member sends the whole list to a scan.
@@ -15133,7 +19273,8 @@ fn key_eq_values(
     key_cols: &[usize],
 ) -> Result<Option<Vec<Value>>> {
     use std::collections::HashMap;
-    if key_cols.is_empty() {
+    // No key lookup on a JSON column: see `TableDef::has_json_col`.
+    if key_cols.is_empty() || def.has_json_col(key_cols) {
         return Ok(None);
     }
     let Some(f) = filter else { return Ok(None) };
@@ -15161,7 +19302,7 @@ fn key_eq_values(
 /// clustered scan order already satisfies the ORDER BY, so no sort is needed.
 /// Resolve an ORDER BY expression that is a plain (optionally qualified) column
 /// reference to its column index, or `None` for anything else.
-fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
+pub(crate) fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
     let name = match e {
         Expr::Identifier(id) => &id.value,
         Expr::CompoundIdentifier(parts) => &parts.last()?.value,
@@ -15171,6 +19312,8 @@ fn order_col_index(def: &TableDef, e: &Expr) -> Option<usize> {
         .columns
         .iter()
         .position(|c| predicate::identifier_eq(&c.name, name))
+        // An index holds an ENUM's or SET's text, which is not its order.
+        .filter(|&at| def.schema.columns[at].result_metadata.members.is_none())
 }
 
 fn order_is_pk_asc_prefix(def: &TableDef, order: &[(Expr, bool)]) -> bool {
@@ -15249,7 +19392,9 @@ fn secondary_order_plan(def: &TableDef, order: &[(Expr, bool)]) -> Option<Second
         ocols.push(order_col_index(def, e)?);
     }
     for idx in &def.indexes {
-        if idx.vector || idx.fulltext {
+        // An older index on JSON is ordered by the document's text, not by
+        // JSON order (`TableDef::has_json_col`).
+        if idx.vector || idx.fulltext || def.has_json_col(&idx.cols) {
             continue;
         }
         // The walk visits rows ordered by the index columns, then (for a
@@ -15417,7 +19562,7 @@ where
     F: FnOnce() -> Result<T> + Send + 'static,
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(work)
+    diag::spawn_blocking(work)
         .await
         .map_err(|error| Error::Storage(format!("DISTINCT {context} worker failed: {error}")))?
 }
@@ -15879,12 +20024,13 @@ mod distinct_spill_tests {
     #[tokio::test]
     async fn distinct_observes_preexisting_cancellation() {
         let cancel = std::sync::Arc::new(elyra_core::cancel::QueryCancel::new());
-        cancel.cancel();
+        cancel.begin();
+        cancel.kill_query();
         let error = match distinct_rows(text_stream(&["a", "b"]), 0, None, 1, cancel).await {
             Ok(_) => panic!("cancelled DISTINCT unexpectedly succeeded"),
             Err(error) => error,
         };
-        assert!(error.to_string().contains("query cancelled"));
+        assert_eq!(error.mysql_code(), 1317);
     }
 }
 
@@ -16098,7 +20244,7 @@ impl Drop for JoinBudget {
 /// Examine budget for a filtered ordered walk before falling back to the sorter.
 /// `ELYRASQL_ORDER_SCAN_BUDGET` overrides the default of `max(need * 256, 50k)`.
 /// Read per qualifying query (not per row), so it stays tunable at runtime.
-fn ordered_scan_budget(need: usize) -> usize {
+pub(crate) fn ordered_scan_budget(need: usize) -> usize {
     match std::env::var("ELYRASQL_ORDER_SCAN_BUDGET")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
@@ -16468,32 +20614,53 @@ async fn collect_matches_inner(
         }
     }
 
+    Ok(Some(
+        scan_matches(db, def, filter, |out| {
+            Ok(limit.is_some_and(|limit| out.len() >= limit))
+        })
+        .await?,
+    ))
+}
+
+/// A stored row with its key.
+pub(crate) type KeyedRow = (Vec<u8>, Vec<Value>);
+
+/// The rows of a table that `filter` passes, read in primary key order.
+/// `done` sees what there is after each of them, may drop some, and ends the
+/// scan when it is true.
+async fn scan_matches(
+    db: &Session,
+    def: &TableDef,
+    filter: Option<&Expr>,
+    mut done: impl FnMut(&mut Vec<KeyedRow>) -> Result<bool>,
+) -> Result<Vec<KeyedRow>> {
+    let mut out = Vec::new();
     let prefix = def.data_prefix();
-    let compiled = compile();
+    let compiled = filter.map(|f| CExpr::compile(f, &def.schema));
     let mut cursor: Option<Vec<u8>> = None;
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
-        if chunk.is_empty() {
-            break;
-        }
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         let last = chunk.len() < 4096;
         cursor = chunk.last().map(|(k, _)| k.clone());
         for (k, v) in chunk {
             let row: Vec<Value> = rowdec::decode_row(&v)?;
-            if passes(&compiled, &row)? {
+            let passes = match &compiled {
+                Some(c) => c.matches(&def.schema, &row)?,
+                None => true,
+            };
+            if passes {
                 out.push((k, row));
-                if let Some(l) = limit {
-                    if out.len() >= l {
-                        return Ok(Some(out));
-                    }
+                if done(&mut out)? {
+                    return Ok(out);
                 }
             }
         }
         if last {
-            break;
+            return Ok(out);
         }
     }
-    Ok(Some(out))
 }
 
 fn table_of(db: &Session, twj: &TableWithJoins) -> Result<String> {
@@ -16519,6 +20686,9 @@ async fn mutation_matches(
     let Some(f) = selection else {
         return collect_matches(db, def, None, limit).await;
     };
+    if limit == Some(0) {
+        return Ok(Vec::new());
+    }
     if filter_correlated(f, qualifier) {
         let all = collect_matches(db, def, None, None).await?;
         let mut out = Vec::new();
@@ -16542,6 +20712,131 @@ async fn mutation_matches(
     }
 }
 
+/// Whether [`collect_matches`] looks the rows `filter` passes up by a list or a
+/// range of another column than `order`. Rows equal by the order are then
+/// taken in that column's order, as they always were.
+fn finds_by_another(def: &TableDef, filter: Option<&Expr>, order: &Expr) -> Result<bool> {
+    if in_list_lookup(def, filter)?.is_some() {
+        return Ok(true);
+    }
+    let column = order_col_index(def, order);
+    if let Some(range) = composite_range_bounds(def, filter)? {
+        return Ok(range.index.cols.get(range.prefix.len()).copied() != column);
+    }
+    let (_, ranges) = predicate_constraints(def, filter)?;
+    if column.is_some_and(|column| ranges.contains_key(&column)) {
+        return Ok(false);
+    }
+    Ok(range_bounds(def, filter)?.is_some())
+}
+
+/// The rows an `UPDATE` or `DELETE ... ORDER BY ... LIMIT` takes, in the order
+/// it takes them.
+async fn ordered_mutation_matches(
+    db: &Session,
+    vindex: &VectorRegistry,
+    def: &TableDef,
+    qualifier: &[String],
+    selection: Option<&Expr>,
+    order_by: &[OrderByExpr],
+    limit: Option<usize>,
+) -> Result<Vec<KeyedRow>> {
+    // There is no select list for a position to be one of.
+    for order in order_by {
+        if let Some((text, _)) = crate::selectref::position_literal(&order.expr) {
+            return Err(Error::UnknownColumnIn(text.to_string(), "order clause"));
+        }
+    }
+    if order_by.is_empty() || limit == Some(0) {
+        return mutation_matches(db, vindex, def, qualifier, selection, limit).await;
+    }
+    let order = order_by
+        .iter()
+        .map(|expr| (expr.expr.clone(), expr.asc.unwrap_or(true)))
+        .collect::<Vec<_>>();
+    let sort = |rows: &mut Vec<KeyedRow>| {
+        sort_mutation_matches(rows, &def.schema, &order, &db.cancel_token())
+    };
+
+    if order.iter().any(|(expr, _)| expr_has_subquery(expr)) {
+        let matches = mutation_matches(db, vindex, def, qualifier, selection, None).await?;
+        // Each row carries its key through the sort, after its columns.
+        let mut rows = matches
+            .into_iter()
+            .map(|(key, mut row)| {
+                row.push(Value::Bytes(key));
+                row
+            })
+            .collect::<Vec<_>>();
+        sort_rows_with_subqueries(db, vindex, &mut rows, &def.schema, &order, |expr, row| {
+            Ok(bind_outer(db, expr, qualifier, &def.schema, row))
+        })
+        .await?;
+        rows.truncate(limit.unwrap_or(usize::MAX));
+        return Ok(rows
+            .into_iter()
+            .map(|mut row| match row.pop() {
+                Some(Value::Bytes(key)) => (key, row),
+                _ => unreachable!("the row's key is its last value"),
+            })
+            .collect());
+    }
+
+    let correlated = selection.is_some_and(|f| filter_correlated(f, qualifier));
+    let Some(limit) = limit.filter(|_| !correlated) else {
+        let mut rows = mutation_matches(db, vindex, def, qualifier, selection, None).await?;
+        sort(&mut rows)?;
+        rows.truncate(limit.unwrap_or(usize::MAX));
+        return Ok(rows);
+    };
+    let filter = match selection {
+        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
+        None => None,
+    };
+    // An index that has the rows in the order wanted is read up to the limit,
+    // unless the filter looks its rows up with another. The few rows an index
+    // finds are sorted. A table that has to be read keeps no more than the
+    // first rows of the order.
+    let mut walk = if selective_filter(def, filter.as_ref())? {
+        None
+    } else {
+        crate::orderwalk::plan(def, &order, filter.as_ref())?
+    };
+    if walk.as_ref().is_some_and(|walk| walk.bounded)
+        && !finds_by_another(def, filter.as_ref(), &order[0].0)?
+    {
+        if let Some(walk) = walk.take() {
+            if let Some(rows) = walk.rows(db, def, filter.as_ref(), limit).await? {
+                return Ok(rows);
+            }
+        }
+    }
+    if accelerable(def, filter.as_ref())? {
+        if let Some(mut rows) = collect_matches_narrow(db, def, filter.as_ref()).await? {
+            sort(&mut rows)?;
+            rows.truncate(limit);
+            return Ok(rows);
+        }
+    }
+    if let Some(walk) = walk {
+        if let Some(rows) = walk.rows(db, def, filter.as_ref(), limit).await? {
+            return Ok(rows);
+        }
+    }
+    let most = limit.saturating_mul(2).saturating_add(4096);
+    let mut rows = scan_matches(db, def, filter.as_ref(), |rows| {
+        if rows.len() >= most {
+            sort(rows)?;
+            rows.truncate(limit);
+        }
+        Ok(false)
+    })
+    .await?;
+    sort(&mut rows)?;
+    rows.truncate(limit);
+    Ok(rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn update(
     db: &Session,
@@ -16553,6 +20848,8 @@ pub async fn update(
     limit: Option<usize>,
     ignore: bool,
 ) -> Result<QueryResult> {
+    // In strict mode, without IGNORE, MySQL makes some warnings errors.
+    let _strict = diag::strict_write(db.strict_sql_mode() && !ignore);
     let hidden = hidden_source_qualifiers(std::slice::from_ref(table));
     let visible = validate_unique_relation_qualifiers(db, std::slice::from_ref(table))?;
     if let Some(selection) = selection {
@@ -16572,9 +20869,15 @@ pub async fn update(
         }
     }
     if !table.joins.is_empty() {
-        if !order_by.is_empty() || limit.is_some() {
-            return Err(Error::Unsupported(
-                "ORDER BY / LIMIT is supported only for single-table UPDATE".into(),
+        let clause = match (order_by.is_empty(), limit) {
+            (false, _) => Some("ORDER BY"),
+            (true, Some(_)) => Some("LIMIT"),
+            (true, None) => None,
+        };
+        if let Some(clause) = clause {
+            return Err(Error::Raised(
+                1221,
+                format!("Incorrect usage of UPDATE and {clause}"),
             ));
         }
         return multi_update(db, vindex, table, assignments, selection, ignore).await;
@@ -16650,56 +20953,52 @@ pub async fn update(
         sets.push((idx, &a.value));
     }
 
-    let mut matches = mutation_matches(db, vindex, &def, &qualifier, selection, None).await?;
-    if !order_by.is_empty() {
-        let order = order_by
-            .iter()
-            .map(|expr| (expr.expr.clone(), expr.asc.unwrap_or(true)))
-            .collect::<Vec<_>>();
-        sort_mutation_matches(&mut matches, &def.schema, &order, &db.cancel_token())?;
-    }
-    if let Some(limit) = limit {
-        matches.truncate(limit);
-    }
+    let matches =
+        ordered_mutation_matches(db, vindex, &def, &qualifier, selection, order_by, limit).await?;
     let quals = [qualifier.clone()];
     let mut values = Vec::with_capacity(sets.len());
     for (idx, expr) in &sets {
         values.push((*idx, prepare_row_expr(db, vindex, expr, &quals).await?));
     }
+    let nulls = Nulls::of_update(db, ignore).at_assignment(db, &def).await?;
     let mut changes = Vec::with_capacity(matches.len());
-    for (old_key, old_row) in matches {
+    let mut check = db.cancel_check();
+    for (row_index, (old_key, old_row)) in matches.into_iter().enumerate() {
+        check.tick()?;
         let mut new_row = old_row.clone();
-        for (idx, value) in &values {
-            // Assignment RHS may reference existing column values.
+        let mut filled = Vec::new();
+        for ((idx, value), (_, written)) in values.iter().zip(&sets) {
+            // Left to right, as in MySQL: a value reads the columns the
+            // assignments before it have set. It read the row as it was, so
+            // `SET a = a + 1, b = a` gave `b` the old `a`.
             let expr = match value {
                 RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
                 RowExpr::PerRow(expr) => {
-                    let bound = bind_outer(db, expr, &qualifier, &def.schema, &old_row);
+                    let bound = bind_outer(db, expr, &qualifier, &def.schema, &new_row);
                     std::borrow::Cow::Owned(
-                        resolve_subqueries_with_outer(db, vindex, bound, &def.schema, &old_row)
+                        resolve_subqueries_with_outer(db, vindex, bound, &def.schema, &new_row)
                             .await?,
                     )
                 }
             };
-            let v = predicate::eval_row(&expr, &def.schema, &old_row)?;
+            let v = predicate::eval_row(&expr, &def.schema, &new_row)?;
             let col = &def.schema.columns[*idx];
-            new_row[*idx] = coerce_assigned(db, v, col, ignore)?;
+            let v = assign::to_column(v, col, || Source::of(written, &def.schema));
+            new_row[*idx] =
+                coerce_assigned_over(db, v, &new_row[*idx], col, ignore, row_index + 1)?;
+            nulls.fill(&def, *idx, &mut new_row, row_index + 1, &mut filled);
         }
         changes.push(RowUpdate {
             old_key,
             old_row,
             new_row,
+            filled,
         });
     }
     let mut writes = UpdateWrites::default();
-    stage_row_updates(db, &def, changes, ignore, &mut writes).await?;
-    for t in std::mem::take(&mut writes.wcounts) {
-        writes.puts.push(bump_wcount(db, &t).await?);
-    }
-    db.commit_write(writes.puts, writes.deletes).await?;
-    for (triggers, schema, old_row, new_row) in &writes.after {
-        queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
-    }
+    let on_update = onupdate::OnUpdate::of(&def, |at| sets.iter().any(|(set, _)| *set == at))?;
+    Box::pin(writes.update_rows(db, &def, changes, &on_update, ignore)).await?;
+    writes.write(db).await?;
     Ok(update_result(db, writes.matched, writes.affected))
 }
 
@@ -16961,8 +21260,159 @@ async fn join_on_row_subqueries(
 /// Coerce an assigned value to its column. An `IGNORE` statement converts the
 /// way MySQL's non-strict mode does (an invalid date becomes the zero date,
 /// and so on) instead of failing.
-fn coerce_assigned(db: &Session, v: Value, col: &ColumnDef, ignore: bool) -> Result<Value> {
-    coerce_to_column(v, col, db.strict_sql_mode() && !ignore)
+fn coerce_assigned(
+    db: &Session,
+    v: Value,
+    col: &ColumnDef,
+    ignore: bool,
+    row_number: usize,
+) -> Result<Value> {
+    assigned_value(db.strict_sql_mode() && !ignore, v, col, row_number)
+}
+
+/// `v` stored in `col`, in strict mode or not (see [`coerce_assigned`]).
+pub(crate) fn assigned_value(
+    strict: bool,
+    v: Value,
+    col: &ColumnDef,
+    row_number: usize,
+) -> Result<Value> {
+    if crate::vartype::is_integer_of(&v, col) {
+        return Ok(v);
+    }
+    if is_fitted_number(col) {
+        return crate::vartype::store_number(v, col, strict, row_number);
+    }
+    let v = match v {
+        Value::Bytes(bytes) if col.ty == ColumnType::Text => {
+            return crate::vartype::text_of_bytes(bytes, col, strict, row_number);
+        }
+        v => v,
+    };
+    if strict {
+        // MySQL's 1292 names the row: `Incorrect date value: '0000-00-00'
+        // for column 'd' at row 1`.
+        return coerce_to_column(v, col, true).map_err(|error| match error {
+            Error::IncorrectValue(text) if text.ends_with('\'') => {
+                Error::IncorrectValue(format!("{text} at row {row_number}"))
+            }
+            other => other,
+        });
+    }
+    // What strict mode refuses is stored as MySQL stores it without, with
+    // the error as a warning: `'abc'` in an INT is 0 with 1366.
+    match coerce_to_column(v.clone(), col, true) {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            match error.mysql_code() {
+                // A date or time MySQL cannot read is cut to its zero value
+                // without strict mode: "Data truncated", not the 1292 strict
+                // mode refuses it with.
+                1292 if matches!(
+                    col.ty,
+                    ColumnType::Date | ColumnType::DateTime | ColumnType::Time
+                ) =>
+                {
+                    let code = temporal_warning_code(&v, &col.ty);
+                    diag::warning(code, || {
+                        if code == 1264 {
+                            format!(
+                                "Out of range value for column '{}' at row {row_number}",
+                                col.name
+                            )
+                        } else {
+                            format!(
+                                "Data truncated for column '{}' at row {row_number}",
+                                col.name
+                            )
+                        }
+                    })
+                }
+                1366 if matches!(col.ty, ColumnType::Int | ColumnType::UInt) => {
+                    if let Value::Text(text) = &v {
+                        integer_text_warning(col, text, row_number);
+                    }
+                }
+                code @ (1264 | 1265 | 1292 | 1366) => {
+                    diag::warning(code, || column_condition_text(&error, row_number))
+                }
+                _ => {}
+            }
+            coerce_to_column(v, col, false)
+        }
+    }
+}
+
+/// A column of numbers, whose values [`crate::vartype::store_number`] fits to
+/// it.
+fn is_fitted_number(column: &ColumnDef) -> bool {
+    is_number(&column.ty)
+}
+
+fn is_number(ty: &ColumnType) -> bool {
+    matches!(
+        ty,
+        ColumnType::Bool
+            | ColumnType::Int
+            | ColumnType::UInt
+            | ColumnType::Float
+            | ColumnType::Decimal(..)
+    )
+}
+
+/// [`coerce_assigned`] for a value that takes the place of `old`. A number
+/// out of its column's range, stored before the range was enforced, is kept
+/// when the statement leaves it as it was: `SET a = a`, or a generated
+/// column computed again.
+fn coerce_assigned_over(
+    db: &Session,
+    v: Value,
+    old: &Value,
+    col: &ColumnDef,
+    ignore: bool,
+    row_number: usize,
+) -> Result<Value> {
+    if is_fitted_number(col)
+        && !crate::vartype::number_in_range(old, col)
+        && coerce(v.clone(), &col.ty, &col.name).is_ok_and(|v| v == *old)
+    {
+        return Ok(old.clone());
+    }
+    coerce_assigned(db, v, col, ignore, row_number)
+}
+
+/// The warning MySQL raises for a string stored in an integer column outside
+/// strict mode: 1265 when it starts with a number (`'12x'`), 1366 when it has
+/// none (`'abc'`).
+fn integer_text_warning(col: &ColumnDef, text: &str, row_number: usize) {
+    let trimmed = text.trim_start();
+    let unsigned = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
+    let unsigned = unsigned.strip_prefix('.').unwrap_or(unsigned);
+    let name = &col.name;
+    match unsigned.starts_with(|c: char| c.is_ascii_digit()) {
+        true => diag::warning(1265, || {
+            format!("Data truncated for column '{name}' at row {row_number}")
+        }),
+        false => diag::warning(1366, || {
+            format!("Incorrect integer value: '{text}' for column '{name}' at row {row_number}")
+        }),
+    }
+}
+
+/// The text of a condition a value raised for a column, as MySQL words it:
+/// `Incorrect integer value: 'abc' for column 'a' at row 2`.
+fn column_condition_text(error: &Error, row_number: usize) -> String {
+    let mut text = match error {
+        Error::Type(text) | Error::OutOfRange(text) => text.clone(),
+        Error::DataTruncated(column, _) => {
+            format!("Data truncated for column '{column}' at row {row_number}")
+        }
+        other => crate::client_table_names(&other.to_string()).into_owned(),
+    };
+    if !text.contains(" at row ") {
+        text.push_str(&format!(" at row {row_number}"));
+    }
+    text
 }
 
 /// One row an UPDATE changes, with its assignments applied.
@@ -16970,6 +21420,8 @@ struct RowUpdate {
     old_key: Vec<u8>,
     old_row: Vec<Value>,
     new_row: Vec<Value>,
+    /// The columns whose NULL became their implicit default.
+    filled: Vec<usize>,
 }
 
 /// One row an UPDATE has validated, with the storage key it moves to.
@@ -17000,9 +21452,62 @@ struct UpdateWrites {
     after: Vec<AfterUpdate>,
 }
 
+impl UpdateWrites {
+    /// Write what is staged, and queue the AFTER triggers of its rows.
+    async fn write(&mut self, db: &Session) -> Result<()> {
+        let mut wcounts = std::mem::take(&mut self.wcounts);
+        wcounts.sort_by_key(|name| name.to_ascii_lowercase());
+        wcounts.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
+        for t in wcounts {
+            self.puts.push(bump_wcount(db, &t).await?);
+        }
+        db.commit_write(
+            std::mem::take(&mut self.puts),
+            std::mem::take(&mut self.deletes),
+        )
+        .await?;
+        for (triggers, schema, old_row, new_row) in self.after.drain(..) {
+            trigger::queue_after(db, &triggers, &schema, Some(&new_row), Some(&old_row))?;
+        }
+        Ok(())
+    }
+
+    /// Stage the updates of one table, or -- when its triggers run SQL --
+    /// write each and run its triggers before the next one is staged, as
+    /// MySQL does: a row's trigger sees the rows changed before it.
+    async fn update_rows(
+        &mut self,
+        db: &Session,
+        def: &TableDef,
+        changes: Vec<RowUpdate>,
+        on_update: &onupdate::OnUpdate,
+        ignore: bool,
+    ) -> Result<()> {
+        let trigs = catalog::load_triggers(db, &def.name).await?;
+        if !trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Update])? {
+            return stage_row_updates(db, def, changes, on_update, ignore, self, 0).await;
+        }
+        // What the statement has staged for its other tables first.
+        self.write(db).await?;
+        let cancel = db.cancel_token();
+        for (index, change) in changes.into_iter().enumerate() {
+            cancel.check()?;
+            stage_row_updates(db, def, vec![change], on_update, ignore, self, index).await?;
+            self.write(db).await?;
+            trigger::run_queued(db).await?;
+        }
+        Ok(())
+    }
+}
+
 /// AFTER UPDATE triggers to queue for one changed row: the triggers, the
 /// table's schema, the old row and the new row.
-type AfterUpdate = (Vec<catalog::TriggerDef>, Schema, Vec<Value>, Vec<Value>);
+type AfterUpdate = (
+    trigger::RowTriggers,
+    std::sync::Arc<Schema>,
+    Vec<Value>,
+    Vec<Value>,
+);
 
 /// Validate the updates of one table and add them to `writes`, as MySQL
 /// applies them: row by row, in order. Each row has its generated columns
@@ -17016,12 +21521,16 @@ type AfterUpdate = (Vec<catalog::TriggerDef>, Schema, Vec<Value>, Vec<Value>);
 /// warning: a value its column cannot hold is replaced by the nearest one it
 /// can (see `Leniency`), and a row that breaks a CHECK, a key or a foreign key
 /// is left as it was while the others are written.
+///
+/// The first of `changes` is row number `first_row`, from 0, of the statement.
 async fn stage_row_updates(
     db: &Session,
     def: &TableDef,
     changes: Vec<RowUpdate>,
+    on_update: &onupdate::OnUpdate,
     ignore: bool,
     writes: &mut UpdateWrites,
+    first_row: usize,
 ) -> Result<()> {
     writes.matched += changes.len() as u64;
     // Stored generated columns are recomputed after each update.
@@ -17037,41 +21546,64 @@ async fn stage_row_updates(
         Vec::new()
     };
     let checks = parse_checks(def)?;
-    let leniency = if ignore {
-        Some(Leniency::load(db, def).await?)
-    } else {
-        None
-    };
+    // `BINARY(n)` values are padded before keys are built from them, so
+    // `'a'` and `X'610000'` are one key, as they are one value.
+    let binary_widths = binary_widths(db, def).await?;
+    let leniency = Leniency::load(db, def, ignore).await?;
+    let nulls = Nulls::of_update(db, ignore);
     let utrigs = catalog::load_triggers(db, &def.name).await?;
-    let before_upd: Vec<catalog::TriggerDef> = utrigs
-        .iter()
-        .filter(|t| t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
-    let after_upd: Vec<catalog::TriggerDef> = utrigs
-        .iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Update)
-        .cloned()
-        .collect();
+    let before_upd = trigger::of(&utrigs, true, catalog::TrigEvent::Update)?;
+    let after_upd = trigger::of(&utrigs, false, catalog::TrigEvent::Update)?;
 
     let mut staged: Vec<StagedUpdate> = Vec::with_capacity(changes.len());
+    let mut check = db.cancel_check();
     for (row_index, change) in changes.into_iter().enumerate() {
+        check.tick()?;
         let RowUpdate {
             old_key,
             old_row,
             mut new_row,
+            mut filled,
         } = change;
-        for (i, ge) in &generated {
-            let v = predicate::eval_row(ge, &def.schema, &new_row)?;
-            let col = &def.schema.columns[*i];
-            new_row[*i] = coerce_assigned(db, v, col, ignore)?;
+        let row_index = first_row + row_index;
+        let generate = |row: &mut Vec<Value>| -> Result<()> {
+            for (i, ge) in &generated {
+                let v = predicate::eval_row(ge, &def.schema, row)?;
+                let col = &def.schema.columns[*i];
+                let v = assign::to_column(v, col, || Source::of(ge, &def.schema));
+                row[*i] = coerce_assigned_over(db, v, &old_row[*i], col, ignore, row_index + 1)?;
+            }
+            Ok(())
+        };
+        generate(&mut new_row)?;
+        pad_binary_row(&mut new_row, &binary_widths);
+        // Before the triggers: what only they change stamps nothing.
+        if on_update.stamp(&old_row, &mut new_row) {
+            generate(&mut new_row)?;
         }
-        for t in &before_upd {
-            apply_before_trigger(db, t, &def.schema, &mut new_row, Some(&old_row))?;
+        if !before_upd.is_empty() {
+            let row = trigger::Row {
+                schema: &def.schema,
+                new: Some(&mut new_row),
+                old: Some(&old_row),
+                number: row_index + 1,
+            };
+            let nulled = Box::pin(trigger::before(db, &before_upd, row)).await?;
+            match refuse_nulled(def, &nulled) {
+                Err(error) if ignore => {
+                    ignored(&error);
+                    continue;
+                }
+                other => other?,
+            }
+            nulls.fill_all(def, &mut new_row, row_index + 1, &mut filled);
+            generate(&mut new_row)?;
         }
+        nulls.fill_all(def, &mut new_row, row_index + 1, &mut filled);
         if let Some(leniency) = &leniency {
-            leniency.fix(def, &mut new_row);
+            leniency.fix(def, &mut new_row, row_index + 1, &[], Some(&old_row));
         }
+        pad_binary_row(&mut new_row, &binary_widths);
         for (i, col) in def.schema.columns.iter().enumerate() {
             if !col.nullable && new_row[i].is_null() {
                 return Err(Error::NotNull(col.name.clone()));
@@ -17082,10 +21614,14 @@ async fn stage_row_updates(
             def,
             &mut new_row,
             Some(&old_row),
+            &filled,
             row_index + 1,
-            ignore,
+            ignore || !db.strict_sql_mode(),
         ) {
-            Err(Error::CheckViolated(_)) if ignore => continue,
+            Err(error @ Error::CheckViolated(_)) if ignore => {
+                ignored(&error);
+                continue;
+            }
             other => other?,
         }
 
@@ -17154,7 +21690,9 @@ async fn stage_row_updates(
         .iter()
         .map(|row| (row.new_key.clone(), row.new_row.clone()))
         .collect();
-    check_widths_batch(db, def, &batch).await?;
+    let originals: Vec<Option<Vec<Value>>> =
+        staged.iter().map(|row| Some(row.old_row.clone())).collect();
+    check_widths_batch(db, def, &batch, &originals).await?;
     if check_fk && !ignore {
         check_fk_batch(db, def, &batch).await?;
     }
@@ -17195,10 +21733,11 @@ async fn stage_row_updates(
         .await?;
     }
     if !after_upd.is_empty() {
+        let schema = std::sync::Arc::new(def.schema.clone());
         for (old_row, new_row) in fk_parent_changes {
             writes
                 .after
-                .push((after_upd.clone(), def.schema.clone(), old_row, new_row));
+                .push((after_upd.clone(), schema.clone(), old_row, new_row));
         }
     }
     Ok(())
@@ -17274,6 +21813,7 @@ async fn unique_in_row_order(
             .find(|p| claimed.contains(*p) || (stored.contains(*p) && !released.contains(*p)));
         if let Some(probe) = collision {
             if skip {
+                ignored(&duplicate_entry(def, &row.new_row, probe));
                 written.push(false);
                 continue;
             }
@@ -17286,35 +21826,234 @@ async fn unique_in_row_order(
     Ok(written)
 }
 
-/// The value an `IGNORE` statement stores when its column cannot hold the one
-/// given: MySQL downgrades the error to a warning and stores the implicit
-/// default for NULL in a NOT NULL column, the nearest bound for an integer out
-/// of its declared range, and the leading characters of a string longer than
-/// its declared length.
-struct Leniency {
-    widths: Option<catalog::ColumnWidths>,
-    declarations: Option<catalog::ColumnDeclarations>,
+tokio::task_local! {
+    /// The place in its file of the first row of the `LOAD DATA` batch the
+    /// INSERT about to run writes. The INSERT takes it.
+    pub(crate) static LOADED: std::cell::Cell<Option<usize>>;
 }
 
-impl Leniency {
-    async fn load(db: &Session, def: &TableDef) -> Result<Self> {
-        Ok(Self {
-            widths: catalog::load_widths(db, &def.name).await?,
-            declarations: catalog::load_declarations(db, &def.name).await?,
+/// What a statement does with a NULL for a NOT NULL column.
+///
+/// In strict mode it is an error. Outside it, and with `IGNORE`, MySQL stores
+/// the column's implicit default and warns, except in an `INSERT ... VALUES`
+/// of one row, where the error stays.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Nulls {
+    Refused,
+    /// An INSERT or REPLACE warns of a column once, whatever its rows.
+    Once,
+    /// An UPDATE warns of each row.
+    EachRow,
+    /// `LOAD DATA` does too, with a warning of its own that has the row.
+    Loaded,
+}
+
+impl Nulls {
+    fn of_update(db: &Session, ignore: bool) -> Self {
+        match ignore || !db.strict_sql_mode() {
+            true => Nulls::EachRow,
+            false => Nulls::Refused,
+        }
+    }
+
+    /// What an assignment of a change to a row of `def` does with a NULL: the
+    /// assignments after it read the default. BEFORE UPDATE triggers find the
+    /// NULL in the row, so with them it is filled in when they are done.
+    async fn at_assignment(self, db: &Session, def: &TableDef) -> Result<Self> {
+        if self == Nulls::Refused {
+            return Ok(self);
+        }
+        let triggers = catalog::load_triggers(db, &def.name).await?;
+        let before = trigger::of(&triggers, true, catalog::TrigEvent::Update)?;
+        Ok(match before.is_empty() {
+            true => self,
+            false => Nulls::Refused,
         })
     }
 
-    fn fix(&self, def: &TableDef, row: &mut [Value]) {
-        for (i, col) in def.schema.columns.iter().enumerate() {
+    /// Give column `at` of `row` its implicit default if it has a NULL it may
+    /// not have, and note it in `filled`.
+    fn fill(
+        self,
+        def: &TableDef,
+        at: usize,
+        row: &mut [Value],
+        row_number: usize,
+        filled: &mut Vec<usize>,
+    ) {
+        let column = &def.schema.columns[at];
+        if self == Nulls::Refused || column.nullable || !row[at].is_null() {
+            return;
+        }
+        let Some(implicit) = implicit_column_value(&column.ty) else {
+            return;
+        };
+        row[at] = implicit;
+        filled.push(at);
+        match self {
+            Nulls::Refused => {}
+            Nulls::Once => once_for_column(1048, def, at),
+            Nulls::EachRow => {
+                diag::warning(1048, || Error::NotNull(column.name.clone()).to_string())
+            }
+            Nulls::Loaded => diag::warning(1263, || null_in_file(column, row_number)),
+        }
+    }
+
+    fn fill_all(
+        self,
+        def: &TableDef,
+        row: &mut [Value],
+        row_number: usize,
+        filled: &mut Vec<usize>,
+    ) {
+        if self != Nulls::Refused {
+            for at in 0..row.len() {
+                self.fill(def, at, row, row_number, filled);
+            }
+        }
+    }
+}
+
+fn null_in_file(column: &ColumnDef, row_number: usize) -> String {
+    format!(
+        "Column set to default value; NULL supplied to NOT NULL column '{}' at row {row_number}",
+        column.name
+    )
+}
+
+/// Raise warning 1048 or 1364 for a column, the first time the statement does.
+fn once_for_column(code: u16, def: &TableDef, at: usize) {
+    use std::hash::{Hash, Hasher};
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    ("column", code, &def.name, at).hash(&mut key);
+    if diag::once(key.finish()) {
+        let name = def.schema.columns[at].name.clone();
+        diag::warning(code, || {
+            match code {
+                1364 => Error::NoDefault(name),
+                _ => Error::NotNull(name),
+            }
+            .to_string()
+        });
+    }
+}
+
+/// The error of a BEFORE trigger that set a NOT NULL column of `nulled` to
+/// NULL. (With `IGNORE` the row is left out. MySQL then loses the rows after it
+/// too, without a word; ElyraSQL does not.)
+fn refuse_nulled(def: &TableDef, nulled: &[usize]) -> Result<()> {
+    let columns = &def.schema.columns;
+    match nulled.iter().find(|&&at| !columns[at].nullable) {
+        Some(&at) => Err(Error::NotNull(columns[at].name.clone())),
+        None => Ok(()),
+    }
+}
+
+/// A NOT NULL column without a default that an INSERT gives no value.
+struct Missing {
+    at: usize,
+    /// What it gets, if not error 1364.
+    value: Option<Value>,
+    warns: bool,
+}
+
+impl Missing {
+    /// An `ENUM`'s first member is as good as a default. Another column gets
+    /// its implicit default only from a `lenient` statement.
+    fn of(def: &TableDef, at: usize, lenient: bool) -> Self {
+        let column = &def.schema.columns[at];
+        let member = def
+            .checks
+            .iter()
+            .find(|check| is_member_check_of(&column.name, check))
+            .and_then(|check| parse_scalar_expr(check).ok())
+            .and_then(|check| match check {
+                Expr::InList { list, .. } => eval_expr(list.first()?).ok(),
+                _ => None,
+            });
+        let warns = member.is_none();
+        let implicit = || lenient.then(|| implicit_column_value(&column.ty)).flatten();
+        Missing {
+            at,
+            value: member.or_else(implicit),
+            warns,
+        }
+    }
+}
+
+/// The value a write stores when its column cannot hold the one given.
+///
+/// An `IGNORE` statement downgrades the error to a warning, as MySQL does,
+/// and stores the nearest bound for an integer out of its declared range.
+/// ([`Nulls`] has the NULLs of a NOT NULL column.) Every statement
+/// fits its strings to their declared length with [`fit_declared_string`]:
+/// an `IGNORE` one, and any outside strict mode, store the leading part of a
+/// string too long (MySQL's warning 1265); in strict mode only trailing
+/// spaces are cut, and anything else is left for the length check to refuse.
+struct Leniency {
+    /// Cut every string too long, not only trailing spaces.
+    cut: bool,
+    widths: Option<catalog::ColumnWidths>,
+    strings: Vec<(usize, StringLimit)>,
+}
+
+impl Leniency {
+    /// The leniency of a write to `def`, or `None` when it has nothing to
+    /// do: in strict mode, not `IGNORE`, and no column has a declared string
+    /// limit.
+    async fn load(db: &Session, def: &TableDef, ignore: bool) -> Result<Option<Self>> {
+        let strings = catalog::load_declarations(db, &def.name)
+            .await?
+            .map(|declarations| string_limits(&declarations))
+            .unwrap_or_default();
+        let cut = ignore || !db.strict_sql_mode();
+        if !cut && strings.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            cut,
+            // Outside strict mode too an integer out of its declared range is
+            // stored as its nearest bound, with warning 1264.
+            widths: if cut {
+                catalog::load_widths(db, &def.name).await?
+            } else {
+                None
+            },
+            strings,
+        }))
+    }
+
+    /// Fit row `row_number` of the statement to `def`, raising a condition
+    /// for each column it changes. MySQL raises them in the order the
+    /// statement names its columns (`order`, an INSERT's column list), then
+    /// the table's. `old` is the stored row an UPDATE or upsert changes: a
+    /// value it left as it was is not touched, so a row stored before its
+    /// column's limit was enforced is not cut by a write to another column.
+    fn fix(
+        &self,
+        def: &TableDef,
+        row: &mut [Value],
+        row_number: usize,
+        order: &[usize],
+        old: Option<&[Value]>,
+    ) {
+        let kept = |i: usize, value: &Value| old.is_some_and(|old| old.get(i) == Some(value));
+        let rest = (0..def.schema.columns.len()).filter(|i| !order.contains(i));
+        for i in order.iter().copied().chain(rest) {
+            let Some(col) = def.schema.columns.get(i) else {
+                continue;
+            };
             let Some(value) = row.get_mut(i) else {
                 continue;
             };
-            if value.is_null() {
-                if !col.nullable {
-                    if let Some(implicit) = implicit_column_value(&col.ty) {
-                        *value = implicit;
-                    }
-                }
+            if kept(i, value) {
+                continue;
+            }
+            if let Some((_, limit)) = self.strings.iter().find(|(at, _)| *at == i) {
+                fit_declared_string_noting(*limit, value, self.cut, &col.name, row_number);
+            }
+            if !self.cut {
                 continue;
             }
             let bits = self
@@ -17337,25 +22076,25 @@ impl Leniency {
                         } else {
                             Value::Int(clamped as i64)
                         };
-                    }
-                }
-            }
-            let declaration = self
-                .declarations
-                .as_ref()
-                .and_then(|declarations| declarations.columns.get(i));
-            if let (Some(declaration), Value::Text(text)) = (declaration, &mut *value) {
-                if matches!(declaration.data_type.as_str(), "char" | "varchar") {
-                    let maximum = declaration
-                        .character_maximum_length
-                        .and_then(|maximum| usize::try_from(maximum).ok());
-                    if let Some((cut, _)) = maximum.and_then(|m| text.char_indices().nth(m)) {
-                        text.truncate(cut);
+                        diag::warning(1264, || {
+                            format!(
+                                "Out of range value for column '{}' at row {row_number}",
+                                col.name
+                            )
+                        });
                     }
                 }
             }
         }
     }
+}
+
+/// An error `IGNORE` made a warning: the row it was raised for is left out
+/// (or as it was), and the statement goes on, as in MySQL.
+fn ignored(error: &Error) {
+    diag::warning(error.mysql_code(), || {
+        crate::client_table_names(&error.to_string()).into_owned()
+    });
 }
 
 /// The implicit default MySQL stores for NULL in a NOT NULL column when the
@@ -17365,6 +22104,7 @@ fn implicit_column_value(ty: &ColumnType) -> Option<Value> {
     match ty {
         ColumnType::Date => Some(Value::Text("0000-00-00".into())),
         ColumnType::DateTime => Some(Value::Text("0000-00-00 00:00:00".into())),
+        ColumnType::Json => Some(Value::Json("null".into())),
         other => mysql_implicit_alter_value(other),
     }
 }
@@ -17375,6 +22115,9 @@ pub async fn delete(
     del: &Delete,
     limit_override: Option<usize>,
 ) -> Result<QueryResult> {
+    // In strict mode a conversion's warning is an error here too, as in
+    // MySQL: `DELETE FROM t WHERE s = 7` fails on an `s` of `'x'`.
+    let _strict = diag::strict_write(db.strict_sql_mode());
     let relations = match &del.from {
         FromTable::WithFromKeyword(v) | FromTable::WithoutKeyword(v) => v,
     };
@@ -17396,6 +22139,25 @@ pub async fn delete(
         || !relations[0].joins.is_empty()
         || !del.tables.is_empty()
     {
+        // MySQL's grammar has neither here. LIMIT was dropped, and every row
+        // the join found was deleted.
+        let mut rest = Vec::new();
+        if !del.order_by.is_empty() {
+            let order: Vec<String> = del.order_by.iter().map(ToString::to_string).collect();
+            rest.push(format!("ORDER BY {}", order.join(", ")));
+        }
+        if let Some(limit) = &del.limit {
+            rest.push(format!("LIMIT {limit}"));
+        } else if let Some(limit) = limit_override {
+            rest.push(format!("LIMIT {limit}"));
+        }
+        if !rest.is_empty() {
+            return Err(Error::Parse(format!(
+                "You have an error in your SQL syntax; check the manual that corresponds to your \
+                 MySQL server version for the right syntax to use near '{}'",
+                rest.join(" ")
+            )));
+        }
         return multi_delete(db, vindex, del, relations).await;
     }
     let name = table_of(db, &relations[0])?;
@@ -17435,19 +22197,70 @@ pub async fn delete(
         .transpose()?
         .or(limit_override);
 
-    let matches =
-        mutation_matches(db, vindex, &def, &qualifier, del.selection.as_ref(), limit).await?;
-    let affected = matches.len() as u64;
+    let matches = ordered_mutation_matches(
+        db,
+        vindex,
+        &def,
+        &qualifier,
+        del.selection.as_ref(),
+        &del.order_by,
+        limit,
+    )
+    .await?;
+    let trigs = catalog::load_triggers(db, &name).await?;
+    if !trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Delete])? {
+        let affected = matches.len() as u64;
+        Box::pin(delete_rows(db, &def, &name, &trigs, matches)).await?;
+        return Ok(QueryResult::Affected(affected));
+    }
+    let affected = Box::pin(delete_row_by_row(db, &def, &name, &trigs, matches)).await?;
+    Ok(QueryResult::Affected(affected))
+}
+
+/// Delete `rows` of a table whose triggers run SQL: each is deleted, its
+/// triggers run around it, before the next one, as in MySQL. How many; a row
+/// a cascade from an earlier one deleted is not there to delete.
+async fn delete_row_by_row(
+    db: &Session,
+    def: &TableDef,
+    name: &str,
+    trigs: &[catalog::TriggerDef],
+    rows: Vec<(Vec<u8>, Vec<Value>)>,
+) -> Result<u64> {
+    let cancel = db.cancel_token();
+    let mut affected = 0;
+    for (index, (key, row)) in rows.into_iter().enumerate() {
+        cancel.check()?;
+        if index > 0 && db.get(key.clone()).await?.is_none() {
+            continue;
+        }
+        affected += 1;
+        delete_rows(db, def, name, trigs, vec![(key, row)]).await?;
+        trigger::run_queued(db).await?;
+    }
+    Ok(affected)
+}
+
+/// Delete the stored rows `matches` of a table, with what references them,
+/// and queue their AFTER DELETE triggers.
+async fn delete_rows(
+    db: &Session,
+    def: &TableDef,
+    name: &str,
+    trigs: &[catalog::TriggerDef],
+    matches: Vec<(Vec<u8>, Vec<Value>)>,
+) -> Result<()> {
+    before_delete(db, trigs, &def.schema, matches.iter().map(|(_, row)| row)).await?;
 
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
-    let mut wcounts: Vec<String> = vec![name.clone()];
+    let mut wcounts: Vec<String> = vec![name.to_string()];
 
     // Foreign keys referencing this table: RESTRICT / CASCADE / SET NULL.
     if db.foreign_key_checks() {
         cascade_parent_delete(
             db,
-            &def,
+            def,
             &matches,
             &mut puts,
             &mut deletes,
@@ -17457,27 +22270,60 @@ pub async fn delete(
         .await?;
     }
 
-    let after_del: Vec<catalog::TriggerDef> = catalog::load_triggers(db, &name)
-        .await?
-        .into_iter()
-        .filter(|t| !t.before && t.event == catalog::TrigEvent::Delete)
-        .collect();
+    let after_del = trigger::of(trigs, false, catalog::TrigEvent::Delete)?;
     let mut deleted_rows: Vec<Vec<Value>> = Vec::new();
+    let mut check = db.cancel_check();
     for (key, row) in matches {
-        if !after_del.is_empty() {
-            deleted_rows.push(row.clone());
-        }
-        deletes.extend(index::entry_keys_for_row(&def, &row, &key)?);
+        check.tick()?;
+        deletes.extend(index::entry_keys_for_row(def, &row, &key)?);
         deletes.push(key);
+        if !after_del.is_empty() {
+            deleted_rows.push(row);
+        }
     }
     for t in wcounts {
         puts.push(bump_wcount(db, &t).await?);
     }
     db.commit_write(puts, deletes).await?;
+    let row_schema = trigger_schema(trigs, def);
     for row in &deleted_rows {
-        queue_after(db, &after_del, &def.schema, None, Some(row))?;
+        trigger::queue_after(db, &after_del, &row_schema, None, Some(row))?;
     }
-    Ok(QueryResult::Affected(affected))
+    Ok(())
+}
+
+/// Run a table's BEFORE DELETE triggers for `rows`, which the statement is
+/// about to delete.
+async fn before_delete(
+    db: &Session,
+    trigs: &[catalog::TriggerDef],
+    schema: &Schema,
+    rows: impl Iterator<Item = &Vec<Value>>,
+) -> Result<()> {
+    let before = trigger::of(trigs, true, catalog::TrigEvent::Delete)?;
+    if before.is_empty() {
+        return Ok(());
+    }
+    for (index, old) in rows.enumerate() {
+        let row = trigger::Row {
+            schema,
+            new: None,
+            old: Some(old),
+            number: index + 1,
+        };
+        Box::pin(trigger::before(db, &before, row)).await?;
+    }
+    Ok(())
+}
+
+/// The schema of `def`'s rows for its triggers to share; an empty one, not
+/// copied, for a table without any.
+fn trigger_schema(trigs: &[catalog::TriggerDef], def: &TableDef) -> std::sync::Arc<Schema> {
+    std::sync::Arc::new(if trigs.is_empty() {
+        Schema::new(Vec::new())
+    } else {
+        def.schema.clone()
+    })
 }
 
 /// Tables that declare a foreign key referencing `parent`, **including `parent`
@@ -17485,7 +22331,7 @@ pub async fn delete(
 /// `ON DELETE CASCADE` never fired, so deleting the root of a hierarchy left the
 /// children behind pointing at a row that no longer existed.
 async fn referencing_children(db: &Session, parent: &str) -> Result<Vec<TableDef>> {
-    // Every UPDATE and DELETE asks this. Answering it loads every table's
+    // Every UPDATE and DELETE asks this. Answering it reads every table's
     // definition, so the answer is cached per parent, tagged like the
     // definitions themselves (see `catalog::cache_tag`).
     type Children = std::collections::HashMap<(u64, String), (catalog::CacheTag, Vec<TableDef>)>;
@@ -17501,15 +22347,8 @@ async fn referencing_children(db: &Session, parent: &str) -> Result<Vec<TableDef
         }
     }
     let mut out = Vec::new();
-    for t in catalog::list_tables(db).await? {
-        let def = catalog::load(db, &t).await?;
-        if def
-            .foreign_keys
-            .iter()
-            .any(|fk| fk.ref_table.eq_ignore_ascii_case(parent))
-        {
-            out.push(def);
-        }
+    for t in catalog::tables_referencing(db, parent).await? {
+        out.push(catalog::load(db, &t).await?);
     }
     if db.schema_cache_ok() {
         let mut cache = cache.write().unwrap();
@@ -17541,6 +22380,18 @@ async fn cascade_parent_delete(
     let mut removed: std::collections::HashSet<Vec<u8>> = scheduled_deletes
         .map(|keys| keys.iter().cloned().collect())
         .unwrap_or_default();
+    // A row that references one of its own table does not keep it when it was
+    // deleted before it: `DELETE FROM tree ORDER BY id DESC`.
+    let own = parent
+        .foreign_keys
+        .iter()
+        .any(|fk| fk.ref_table.eq_ignore_ascii_case(&parent.name));
+    let mut order: std::collections::HashMap<Vec<u8>, usize> = match own {
+        true => (matches.iter().enumerate())
+            .map(|(at, (key, _))| (key.clone(), at))
+            .collect(),
+        false => Default::default(),
+    };
     let mut frontier: CascadeLevel = vec![(parent.clone(), matches.to_vec())];
     for _ in 0..MAX_CASCADE_DEPTH {
         let mut next: CascadeLevel = Vec::new();
@@ -17553,10 +22404,13 @@ async fn cascade_parent_delete(
                 deletes,
                 wcounts,
                 &mut removed,
+                &order,
                 &mut next,
             )
             .await?;
         }
+        // Positions among the rows of the first level only.
+        order.clear();
         if next.is_empty() {
             return Ok(());
         }
@@ -17582,6 +22436,7 @@ async fn cascade_one_level(
     deletes: &mut Vec<Vec<u8>>,
     wcounts: &mut Vec<String>,
     removed: &mut std::collections::HashSet<Vec<u8>>,
+    order: &std::collections::HashMap<Vec<u8>, usize>,
     next: &mut CascadeLevel,
 ) -> Result<()> {
     let children = referencing_children(db, &parent.name).await?;
@@ -17597,7 +22452,7 @@ async fn cascade_one_level(
             .cloned()
             .collect::<Vec<_>>()
         {
-            for (_, prow) in matches {
+            for (at, (_, prow)) in matches.iter().enumerate() {
                 let refvals: Vec<Value> = fk
                     .ref_columns
                     .iter()
@@ -17654,10 +22509,13 @@ async fn cascade_one_level(
                         // A row that is itself being deleted cannot block the
                         // delete: that is what makes `DELETE FROM t` work on a
                         // self-referencing table.
-                        if child_rows.iter().all(|(key, _)| removed.contains(key)) {
+                        let gone = |key: &Vec<u8>| {
+                            removed.contains(key) || order.get(key).is_some_and(|child| *child < at)
+                        };
+                        if child_rows.iter().all(|(key, _)| gone(key)) {
                             continue;
                         }
-                        return Err(Error::ReferencedRow(foreign_key_text(child, fk)));
+                        return Err(Error::ReferencedRow(foreign_key_text(db, child, fk)));
                     }
                 }
             }
@@ -17739,7 +22597,7 @@ async fn cascade_parent_update(
                         touched = true;
                     }
                     _ => {
-                        return Err(Error::ReferencedRow(foreign_key_text(child, fk)));
+                        return Err(Error::ReferencedRow(foreign_key_text(db, child, fk)));
                     }
                 }
             }
@@ -17805,6 +22663,191 @@ struct TargetInfo {
     name: String,
     def: TableDef,
     col_idx: Vec<usize>,
+    /// Where the joined row has the row's storage key, for a table without a
+    /// primary key to make it from.
+    key_idx: Option<usize>,
+    /// Its place in the FROM: the targets are written in that order.
+    place: usize,
+}
+
+impl TargetInfo {
+    /// The storage key of the target's row in `joined`; `None` when an outer
+    /// join found no row of it.
+    fn row_key(&self, joined: &[Value]) -> Result<Option<Vec<u8>>> {
+        if let Some(at) = self.key_idx {
+            return Ok(match &joined[at] {
+                Value::Bytes(key) => Some(key.clone()),
+                _ => None,
+            });
+        }
+        if !self.def.has_pk() {
+            return Err(Error::Query(format!(
+                "the rows of {} came without their keys",
+                self.name
+            )));
+        }
+        let key: Vec<Value> = self
+            .def
+            .pk_cols
+            .iter()
+            .map(|&i| joined[self.col_idx[i]].clone())
+            .collect();
+        if key.iter().any(Value::is_null) {
+            return Ok(None);
+        }
+        Ok(Some(data_key(
+            &self.def.storage_name(),
+            &keyenc::encode_key_coll(&key, &self.def.pk_collations())?,
+        )))
+    }
+}
+
+const ROW_KEY: &str = "__elyra_row_key";
+
+/// The column that holds the storage keys of the rows whose columns are
+/// `cols`. Its name has the table's, or a NATURAL JOIN would join two tables
+/// on their keys.
+fn row_key_column(cols: &[ColumnDef]) -> ColumnDef {
+    let qualifier = cols.first().map_or(Vec::new(), |c| c.qualifier.clone());
+    let table = qualifier.join(".");
+    ColumnDef {
+        name: format!("{table}.{ROW_KEY} {table}"),
+        ty: ColumnType::Bytes,
+        nullable: true,
+        collation: elyra_core::Collation::Bin,
+        qualifier,
+        result_metadata: Default::default(),
+    }
+}
+
+/// The FROM of a multi-table UPDATE or DELETE as it is run: its views
+/// expanded, and the tables without a primary key that it may write marked to
+/// give the storage keys of their rows (see [`carries_row_key`]). `writes`
+/// tells of a table and the name it goes by whether it may be one: the others
+/// are still found by their indexes.
+async fn mutation_from(
+    db: &Session,
+    vindex: &VectorRegistry,
+    from: &[TableWithJoins],
+    writes: &(dyn Fn(&TableDef, &str) -> bool + Sync),
+) -> Result<Vec<TableWithJoins>> {
+    fn factors<'a>(from: &'a mut [TableWithJoins], out: &mut Vec<&'a mut TableFactor>) {
+        for table in from {
+            let joined = table.joins.iter_mut().map(|join| &mut join.relation);
+            for relation in std::iter::once(&mut table.relation).chain(joined) {
+                match relation {
+                    TableFactor::NestedJoin {
+                        table_with_joins,
+                        alias: None,
+                    } => factors(std::slice::from_mut(&mut **table_with_joins), out),
+                    other => out.push(other),
+                }
+            }
+        }
+    }
+    let mut from = match resolve_join_on_subqueries(db, vindex, from).await? {
+        Some(resolved) => resolved,
+        None => from.to_vec(),
+    };
+    let mut relations = Vec::new();
+    factors(&mut from, &mut relations);
+    for relation in relations {
+        Box::pin(expand_view_factor(db, relation)).await?;
+        if !stored_table_factor(relation) {
+            continue;
+        }
+        if let TableFactor::Table {
+            name,
+            alias,
+            with_ordinality,
+            ..
+        } = relation
+        {
+            let def = catalog::load(db, &stored_table_ident(db, name)?).await?;
+            let called = match alias {
+                Some(alias) => Some(&alias.name),
+                None => name.0.last(),
+            };
+            *with_ordinality =
+                !def.has_pk() && called.is_some_and(|name| writes(&def, &name.value));
+        }
+    }
+    Ok(from)
+}
+
+/// 1288 where `named`, what an UPDATE or DELETE is to write, is a derived
+/// table or a view.
+fn refuse_derived_target(
+    targets: &std::collections::HashMap<Vec<String>, TargetInfo>,
+    schema: &Schema,
+    named: &[String],
+    operation: &str,
+) -> Result<()> {
+    let derived = schema.columns.iter().find(|c| {
+        !c.qualifier.is_empty()
+            && !targets.contains_key(&c.qualifier)
+            && qualifier_component_suffix(&c.qualifier, named)
+    });
+    match derived {
+        Some(_) => Err(not_updatable(named, operation)),
+        None => Ok(()),
+    }
+}
+
+pub(crate) fn not_updatable(named: &[String], operation: &str) -> Error {
+    let table = named.last().map_or("", String::as_str);
+    Error::Raised(
+        1288,
+        format!("The target table {table} of the {operation} is not updatable"),
+    )
+}
+
+/// The table and the column that `name`, assigned in a multi-table UPDATE,
+/// is of.
+fn assigned_column(
+    targets: &std::collections::HashMap<Vec<String>, TargetInfo>,
+    schema: &Schema,
+    name: &ObjectName,
+) -> Result<(Vec<String>, usize)> {
+    let unknown = || Error::UnknownColumn(object_name_text(name));
+    let (column, table) = name.0.split_last().ok_or_else(unknown)?;
+    let position = |info: &TargetInfo| {
+        info.def
+            .schema
+            .columns
+            .iter()
+            .position(|c| predicate::identifier_eq(&c.name, &column.value))
+    };
+    if !table.is_empty() {
+        let named: Vec<String> = table.iter().map(|part| part.value.clone()).collect();
+        refuse_derived_target(targets, schema, &named, "UPDATE")?;
+        let table = resolve_target_qualifier(targets, &named, "UPDATE").map_err(|e| match e {
+            Error::UnknownTable(_) => unknown(),
+            e => e,
+        })?;
+        let at = position(&targets[&table]).ok_or_else(unknown)?;
+        return Ok((table, at));
+    }
+    // Of whichever table has it, and one only.
+    let mut found: Vec<(Vec<String>, usize)> = targets
+        .iter()
+        .filter_map(|(table, info)| Some((table.clone(), position(info)?)))
+        .collect();
+    let derived = schema.columns.iter().find(|c| {
+        !targets.contains_key(&c.qualifier)
+            && predicate::identifier_eq(column_name(c), &column.value)
+    });
+    if found.len() + usize::from(derived.is_some()) > 1 {
+        return Err(Error::Raised(
+            1052,
+            format!("Column '{}' in field list is ambiguous", column.value),
+        ));
+    }
+    match (found.pop(), derived) {
+        (Some(found), _) => Ok(found),
+        (None, Some(column)) => Err(not_updatable(&column.qualifier, "UPDATE")),
+        (None, None) => Err(unknown()),
+    }
 }
 
 fn resolve_target_qualifier(
@@ -17847,7 +22890,7 @@ async fn collect_targets(
     for_each_relation(from, &mut |relation| factors.push(relation));
     let mut map: std::collections::HashMap<Vec<String>, TargetInfo> =
         std::collections::HashMap::new();
-    for tf in factors {
+    for (place, tf) in factors.into_iter().enumerate() {
         if let TableFactor::Table { name, .. } = tf {
             let tname = stored_table_ident(db, name)?;
             let qualifier = factor_qualifier_object(db, tf).ok_or_else(|| {
@@ -17867,6 +22910,10 @@ async fn collect_targets(
                 ));
             }
             let def = catalog::load(db, &tname).await?;
+            let key_idx = schema.columns.iter().position(|column| {
+                qualifier_components_equal(&column.qualifier, &qualifier)
+                    && column_name(column).starts_with(ROW_KEY)
+            });
             let mut col_idx = Vec::with_capacity(def.schema.columns.len());
             for c in &def.schema.columns {
                 let i = schema
@@ -17891,6 +22938,8 @@ async fn collect_targets(
                     name: tname,
                     def,
                     col_idx,
+                    key_idx,
+                    place,
                 },
             );
         }
@@ -17911,161 +22960,171 @@ async fn multi_update(
     selection: Option<&Expr>,
     ignore: bool,
 ) -> Result<QueryResult> {
-    let resolved_from = resolve_join_on_subqueries(db, vindex, std::slice::from_ref(table)).await?;
-    let from = resolved_from
-        .as_deref()
-        .unwrap_or(std::slice::from_ref(table));
-    let (schema, rows) = build_from(db, vindex, from, &[]).await?;
+    let writes = |def: &TableDef, called: &str| {
+        assignments.iter().any(|a| match &a.target {
+            AssignmentTarget::ColumnName(ObjectName(name)) => match name.as_slice() {
+                [.., table, _] => table.value.eq_ignore_ascii_case(called),
+                [column] => {
+                    let mut columns = def.schema.columns.iter();
+                    columns.any(|c| predicate::identifier_eq(&c.name, &column.value))
+                }
+                [] => false,
+            },
+            AssignmentTarget::Tuple(_) => false,
+        })
+    };
+    let from = mutation_from(db, vindex, std::slice::from_ref(table), &writes).await?;
+    let (schema, rows) = build_from(db, vindex, &from, &[]).await?;
     let filter = match selection {
         Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
         None => None,
     };
-    let targets = collect_targets(db, from, &schema).await?;
-    let primary = factor_qualifier_object(db, &table.relation).map(|qualifier| {
-        qualifier
-            .0
-            .iter()
-            .map(|part| part.value.clone())
-            .collect::<Vec<_>>()
-    });
+    let targets = collect_targets(db, &from, &schema).await?;
 
-    struct SetOp {
+    /// The assignments to one table of the FROM, and its rows.
+    struct Target<'a> {
         qual: Vec<String>,
-        col: usize,
-        value: RowExpr,
+        info: &'a TargetInfo,
+        sets: Vec<(usize, RowExpr, Source)>,
+        nulls: Nulls,
+        seen: std::collections::HashSet<Vec<u8>>,
+        changes: Vec<RowUpdate>,
     }
-    let quals = join_qualifiers(db, from);
-    let mut sets: Vec<SetOp> = Vec::new();
+    let quals = join_qualifiers(db, &from);
+    let mut written: Vec<Target> = Vec::new();
     for a in assignments {
-        let n = match &a.target {
-            AssignmentTarget::ColumnName(n) => n,
+        let name = match &a.target {
+            AssignmentTarget::ColumnName(name) => name,
             AssignmentTarget::Tuple(_) => {
                 return Err(Error::Unsupported(
                     "tuple assignment is not supported".into(),
                 ))
             }
         };
-        let (requested, colname) = if n.0.len() >= 2 {
-            (
-                n.0[..n.0.len() - 1]
-                    .iter()
-                    .map(|part| part.value.clone())
-                    .collect::<Vec<_>>(),
-                n.0.last().unwrap().value.clone(),
-            )
-        } else {
-            (
-                primary.clone().ok_or_else(|| {
-                    Error::Query("cannot resolve target table for assignment".into())
-                })?,
-                n.0.last().unwrap().value.clone(),
-            )
-        };
-        let qual = resolve_target_qualifier(&targets, &requested, "UPDATE")?;
-        let info = &targets[&qual];
-        if !info.def.has_pk() {
-            return Err(Error::Unsupported(
-                "multi-table UPDATE requires a primary key on the target table".into(),
-            ));
+        let (qual, column) = assigned_column(&targets, &schema, name)?;
+        let value = prepare_row_expr(db, vindex, &a.value, &quals).await?;
+        let source = assign::of_joined(&a.value, &schema, &from);
+        match written.iter_mut().find(|target| target.qual == qual) {
+            Some(target) => target.sets.push((column, value, source)),
+            None => written.push(Target {
+                info: &targets[&qual],
+                nulls: Nulls::of_update(db, ignore)
+                    .at_assignment(db, &targets[&qual].def)
+                    .await?,
+                qual,
+                sets: vec![(column, value, source)],
+                seen: Default::default(),
+                changes: Vec::new(),
+            }),
         }
-        let col = info
-            .def
-            .schema
-            .columns
-            .iter()
-            .position(|c| predicate::identifier_eq(&c.name, &colname))
-            .ok_or_else(|| Error::UnknownColumn(colname.clone()))?;
-        sets.push(SetOp {
-            qual,
-            col,
-            value: prepare_row_expr(db, vindex, &a.value, &quals).await?,
-        });
     }
+    written.sort_by_key(|target| target.info.place);
 
-    // Per target table, in the order the join first reaches it: its rows, in
-    // the order the join reaches them, with their assignments applied. A base
-    // row hit by several joined rows is updated once (first match).
-    struct TargetRows {
-        qual: Vec<String>,
-        seen: std::collections::HashSet<Vec<u8>>,
-        changes: Vec<RowUpdate>,
-    }
-    let mut per_target: Vec<TargetRows> = Vec::new();
+    // Each target's rows, in the order the join reaches them, with their
+    // assignments applied. A row joined with several others is updated once,
+    // from the first; a row an outer join has none of is none to update. The
+    // values are read from the joined row as it was found.
+    let mut check = db.cancel_check();
     for joined in rows {
+        check.tick()?;
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
-        for (qual, info) in &targets {
-            if !sets.iter().any(|s| &s.qual == qual) {
+        for target in &mut written {
+            let info = target.info;
+            let Some(key) = info.row_key(&joined)? else {
                 continue;
-            }
-            let base = extract_base_row(&joined, &info.col_idx);
-            let pk_vals: Vec<Value> = info.def.pk_cols.iter().map(|&i| base[i].clone()).collect();
-            let pk_key = data_key(
-                &info.def.storage_name(),
-                &keyenc::encode_key_coll(&pk_vals, &info.def.pk_collations())?,
-            );
-            let slot = match per_target.iter().position(|t| &t.qual == qual) {
-                Some(slot) => slot,
-                None => {
-                    per_target.push(TargetRows {
-                        qual: qual.clone(),
-                        seen: Default::default(),
-                        changes: Vec::new(),
-                    });
-                    per_target.len() - 1
-                }
             };
-            let target = &mut per_target[slot];
-            if !target.seen.insert(pk_key.clone()) {
+            if !target.seen.insert(key.clone()) {
                 continue;
             }
+            let row_number = target.changes.len() + 1;
+            let base = extract_base_row(&joined, &info.col_idx);
             let mut new_base = base.clone();
-            for s in &sets {
-                if &s.qual == qual {
-                    let expr = match &s.value {
-                        RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
-                        RowExpr::PerRow(expr) => {
-                            let bound = bind_row(db, expr, &schema, &joined)?;
-                            std::borrow::Cow::Owned(
-                                resolve_subqueries_with_outer(db, vindex, bound, &schema, &joined)
-                                    .await?,
-                            )
-                        }
-                    };
-                    let v = predicate::eval_row(&expr, &schema, &joined)?;
-                    let col = &info.def.schema.columns[s.col];
-                    new_base[s.col] = coerce_assigned(db, v, col, ignore)?;
-                }
+            let mut filled = Vec::new();
+            for (column, value, source) in &target.sets {
+                let expr = match value {
+                    RowExpr::Fixed(expr) => std::borrow::Cow::Borrowed(expr),
+                    RowExpr::PerRow(expr) => {
+                        let bound = bind_row(db, expr, &schema, &joined)?;
+                        std::borrow::Cow::Owned(
+                            resolve_subqueries_with_outer(db, vindex, bound, &schema, &joined)
+                                .await?,
+                        )
+                    }
+                };
+                let v = predicate::eval_row(&expr, &schema, &joined)?;
+                let col = &info.def.schema.columns[*column];
+                let v = assign::to_column(v, col, || *source);
+                new_base[*column] =
+                    coerce_assigned_over(db, v, &base[*column], col, ignore, row_number)?;
+                let nulls = target.nulls;
+                nulls.fill(&info.def, *column, &mut new_base, row_number, &mut filled);
             }
             target.changes.push(RowUpdate {
-                old_key: pk_key,
+                old_key: key,
                 old_row: base,
                 new_row: new_base,
+                filled,
             });
         }
+    }
+
+    // One table under two names: a row changed under both takes the
+    // assignments of the first and then those of the second. Written apart,
+    // the second put the first's columns back.
+    let (mut matched_again, mut changed_again) = (0, 0);
+    let mut at = 1;
+    while at < written.len() {
+        let first = (0..at).find(|&n| written[n].info.name == written[at].info.name);
+        let Some(first) = first else {
+            at += 1;
+            continue;
+        };
+        let later = written.remove(at);
+        let earlier = &mut written[first];
+        let places: std::collections::HashMap<Vec<u8>, usize> = earlier
+            .changes
+            .iter()
+            .enumerate()
+            .map(|(place, change)| (change.old_key.clone(), place))
+            .collect();
+        for change in later.changes {
+            let Some(&place) = places.get(&change.old_key) else {
+                earlier.changes.push(change);
+                continue;
+            };
+            matched_again += 1;
+            changed_again += u64::from(change.new_row != change.old_row);
+            for (column, ..) in &later.sets {
+                let into = &mut earlier.changes[place];
+                into.new_row[*column] = change.new_row[*column].clone();
+                into.filled.retain(|filled| filled != column);
+                if change.filled.contains(column) {
+                    into.filled.push(*column);
+                }
+            }
+        }
+        // Columns either name sets are set, for ON UPDATE CURRENT_TIMESTAMP.
+        earlier.sets.extend(later.sets);
     }
 
     // Each table's rows go through the same validation as a single-table
     // UPDATE -- keys, foreign keys and their ON UPDATE actions, CHECK
     // constraints, triggers -- and the whole statement commits at once.
     let mut writes = UpdateWrites::default();
-    for target in per_target {
-        let info = &targets[&target.qual];
-        stage_row_updates(db, &info.def, target.changes, ignore, &mut writes).await?;
+    for target in written {
+        let info = target.info;
+        let on_update = onupdate::OnUpdate::of(&info.def, |at| {
+            target.sets.iter().any(|(column, ..)| *column == at)
+        })?;
+        Box::pin(writes.update_rows(db, &info.def, target.changes, &on_update, ignore)).await?;
     }
-    let mut wcounts = std::mem::take(&mut writes.wcounts);
-    wcounts.sort_by_key(|name| name.to_ascii_lowercase());
-    wcounts.dedup_by(|left, right| left.eq_ignore_ascii_case(right));
-    for t in wcounts {
-        writes.puts.push(bump_wcount(db, &t).await?);
-    }
-    db.commit_write(writes.puts, writes.deletes).await?;
-    for (triggers, schema, old_row, new_row) in &writes.after {
-        queue_after(db, triggers, schema, Some(new_row), Some(old_row))?;
-    }
+    writes.write(db).await?;
+    writes.matched += matched_again;
+    writes.affected += changed_again;
     Ok(update_result(db, writes.matched, writes.affected))
 }
 
@@ -18077,15 +23136,6 @@ async fn multi_delete(
     relations: &[TableWithJoins],
 ) -> Result<QueryResult> {
     let source_relations = del.using.as_deref().unwrap_or(relations);
-    let resolved_sources = resolve_join_on_subqueries(db, vindex, source_relations).await?;
-    let source_relations = resolved_sources.as_deref().unwrap_or(source_relations);
-    let (schema, rows) = build_from(db, vindex, source_relations, &[]).await?;
-    let filter = match &del.selection {
-        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
-        None => None,
-    };
-    let targets = collect_targets(db, source_relations, &schema).await?;
-
     let requested_quals: Vec<Vec<String>> = if del.tables.is_empty() {
         let target_relations = if del.using.is_some() {
             relations
@@ -18106,68 +23156,107 @@ async fn multi_delete(
             .map(|table| table.0.iter().map(|part| part.value.clone()).collect())
             .collect()
     };
+    let writes = |_: &TableDef, called: &str| {
+        let mut names = requested_quals.iter().filter_map(|name| name.last());
+        names.any(|name| name.eq_ignore_ascii_case(called))
+    };
+    let source_relations = &mutation_from(db, vindex, source_relations, &writes).await?;
+    let (schema, rows) = build_from(db, vindex, source_relations, &[]).await?;
+    let filter = match &del.selection {
+        Some(f) => Some(resolve_subqueries(db, vindex, f.clone()).await?),
+        None => None,
+    };
+    let targets = collect_targets(db, source_relations, &schema).await?;
+
     let mut del_quals = requested_quals
         .iter()
-        .map(|qualifier| resolve_target_qualifier(&targets, qualifier, "DELETE"))
+        .map(|qualifier| {
+            refuse_derived_target(&targets, &schema, qualifier, "DELETE")?;
+            resolve_target_qualifier(&targets, qualifier, "DELETE").map_err(|error| match error {
+                Error::UnknownTable(_) => no_delete_target(qualifier),
+                error => error,
+            })
+        })
         .collect::<Result<Vec<_>>>()?;
-    del_quals.sort();
+    del_quals.sort_by_key(|q| targets[q].place);
     del_quals.dedup();
-    for q in &del_quals {
-        let info = targets
-            .get(q)
-            .ok_or_else(|| Error::UnknownTable(q.join(".")))?;
-        if !info.def.has_pk() {
-            return Err(Error::Unsupported(
-                "multi-table DELETE requires a primary key on the target table".into(),
-            ));
-        }
-    }
 
-    let mut per_table: std::collections::HashMap<
-        Vec<String>,
-        std::collections::HashMap<Vec<u8>, Vec<Value>>,
-    > = std::collections::HashMap::new();
+    // Each target's rows, in the order the join first reaches them.
+    #[derive(Default)]
+    struct TargetRows {
+        seen: std::collections::HashSet<Vec<u8>>,
+        rows: Vec<(Vec<u8>, Vec<Value>)>,
+    }
+    let mut per_table: std::collections::HashMap<Vec<String>, TargetRows> =
+        std::collections::HashMap::new();
     for joined in rows {
         if let Some(f) = &filter {
-            if !predicate::matches(f, &schema, &joined)? {
+            if !predicate::matches(f, &schema, &joined).map_err(ambiguous_in("where clause"))? {
                 continue;
             }
         }
         for q in &del_quals {
             let info = &targets[q];
-            let base = extract_base_row(&joined, &info.col_idx);
-            let pk_vals: Vec<Value> = info.def.pk_cols.iter().map(|&i| base[i].clone()).collect();
-            let pk_key = data_key(
-                &info.def.storage_name(),
-                &keyenc::encode_key_coll(&pk_vals, &info.def.pk_collations())?,
-            );
-            per_table.entry(q.clone()).or_default().insert(pk_key, base);
+            let Some(key) = info.row_key(&joined)? else {
+                continue;
+            };
+            let target = per_table.entry(q.clone()).or_default();
+            if target.seen.insert(key.clone()) {
+                let base = extract_base_row(&joined, &info.col_idx);
+                target.rows.push((key, base));
+            }
         }
     }
 
     let scheduled_deletes = per_table
         .values()
-        .flat_map(|rows| rows.keys().cloned())
+        .flat_map(|target| target.seen.iter().cloned())
         .collect::<std::collections::HashSet<_>>();
-    let affected = scheduled_deletes.len() as u64;
+    let mut affected = scheduled_deletes.len() as u64;
     let mut processed_deletes = std::collections::HashSet::new();
     let mut puts: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
     let mut deletes: Vec<Vec<u8>> = Vec::new();
     let mut wcounts: Vec<String> = Vec::new();
-    let mut after_work: Vec<(Vec<catalog::TriggerDef>, Schema, Vec<Vec<Value>>)> = Vec::new();
+    let mut after_work: Vec<(
+        trigger::RowTriggers,
+        std::sync::Arc<Schema>,
+        Vec<Vec<Value>>,
+    )> = Vec::new();
     for q in &del_quals {
-        let Some(rowsmap) = per_table.get(q) else {
+        let Some(target) = per_table.remove(q) else {
             continue;
         };
         let info = &targets[q];
-        let matches = rowsmap
-            .iter()
-            .filter(|&(key, _)| processed_deletes.insert(key.clone()))
-            .map(|(key, row)| (key.clone(), row.clone()))
+        let matches = target
+            .rows
+            .into_iter()
+            .filter(|(key, _)| processed_deletes.insert(key.clone()))
             .collect::<Vec<_>>();
         if matches.is_empty() {
             continue;
         }
+        let trigs = catalog::load_triggers(db, &info.name).await?;
+        if trigger::row_by_row(db, &trigs, &[catalog::TrigEvent::Delete])? {
+            // What was deleted of the tables before is written first.
+            for table in std::mem::take(&mut wcounts) {
+                puts.push(bump_wcount(db, &table).await?);
+            }
+            db.commit_write(std::mem::take(&mut puts), std::mem::take(&mut deletes))
+                .await?;
+            affected -= matches.len() as u64;
+            affected += Box::pin(delete_row_by_row(
+                db, &info.def, &info.name, &trigs, matches,
+            ))
+            .await?;
+            continue;
+        }
+        before_delete(
+            db,
+            &trigs,
+            &info.def.schema,
+            matches.iter().map(|(_, row)| row),
+        )
+        .await?;
         if db.foreign_key_checks() {
             cascade_parent_delete(
                 db,
@@ -18181,11 +23270,7 @@ async fn multi_delete(
             .await?;
         }
 
-        let after_del = catalog::load_triggers(db, &info.name)
-            .await?
-            .into_iter()
-            .filter(|trigger| !trigger.before && trigger.event == catalog::TrigEvent::Delete)
-            .collect::<Vec<_>>();
+        let after_del = trigger::of(&trigs, false, catalog::TrigEvent::Delete)?;
         let mut deleted_rows = Vec::new();
         for (pk_key, base) in matches {
             if !after_del.is_empty() {
@@ -18196,7 +23281,8 @@ async fn multi_delete(
         }
         wcounts.push(info.name.clone());
         if !after_del.is_empty() {
-            after_work.push((after_del, info.def.schema.clone(), deleted_rows));
+            let schema = std::sync::Arc::new(info.def.schema.clone());
+            after_work.push((after_del, schema, deleted_rows));
         }
     }
     wcounts.sort_by_key(|name| name.to_ascii_lowercase());
@@ -18207,7 +23293,7 @@ async fn multi_delete(
     db.commit_write(puts, deletes).await?;
     for (triggers, schema, rows) in after_work {
         for row in rows {
-            queue_after(db, &triggers, &schema, None, Some(&row))?;
+            trigger::queue_after(db, &triggers, &schema, None, Some(&row))?;
         }
     }
     Ok(QueryResult::Affected(affected))
@@ -18218,6 +23304,27 @@ fn ident_name(e: &Expr) -> Option<&str> {
         Expr::Identifier(id) => Some(&id.value),
         Expr::CompoundIdentifier(parts) => parts.last().map(|i| i.value.as_str()),
         _ => None,
+    }
+}
+
+/// A routine's integer variable as a `LIMIT` operand, as MySQL reads it:
+/// NULL is 0, a negative number the unsigned one of the same bits (`LIMIT n`
+/// with `n = -1` is every row). `None`: the value as it is.
+///
+/// `CREATE` refuses a variable of another type there, but a routine that a
+/// version before that check stored has one, and it ran as long as the value
+/// was a whole number: `'2'` of a VARCHAR, 2.00 and 2e0 are 2 for it.
+fn limit_operand_value(value: &Value) -> Option<u64> {
+    match value {
+        Value::Null => Some(0),
+        Value::Int(i) if *i < 0 => Some(*i as u64),
+        Value::Int(_) | Value::UInt(_) => None,
+        other => {
+            let text = other.to_wire_string()?;
+            let number: f64 = text.trim_end_matches('\0').trim().parse().ok()?;
+            let whole = number.fract() == 0.0 && number.abs() < 9e15;
+            whole.then_some(number as i64 as u64)
+        }
     }
 }
 
@@ -18308,6 +23415,232 @@ fn projected_order_expr(
     }
 }
 
+/// The select-list positions the statement's own pass (`selectref`) could
+/// not read, because they are at or after a `*` whose columns it does not
+/// know -- and those of a view stored before positions were read: `GROUP BY
+/// n` made the `n`th output column, counting a `*` as its columns, as MySQL
+/// does. `ORDER BY n` past them is 1054 (the sort itself reads the position,
+/// see [`projection_item_at`]). `None` when there is nothing to do.
+async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<SqlQuery>> {
+    use sqlparser::ast::{GroupByExpr, SelectItem};
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Ok(None);
+    };
+    let is_position = |expr: &Expr| {
+        matches!(expr, Expr::Value(sqlparser::ast::Value::Number(..)))
+            && crate::selectref::position_literal(expr).is_some()
+    };
+    let grouped = matches!(&select.group_by, GroupByExpr::Expressions(exprs, _)
+        if exprs.iter().any(is_position));
+    let star = select.projection.iter().any(|item| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    });
+    let ordered = star
+        && query
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| order_by.exprs.iter().any(|order| is_position(&order.expr)));
+    if !grouped && !ordered {
+        return Ok(None);
+    }
+    let source = if star {
+        let mut source = Schema::new(Vec::new());
+        // No CTEs: `select_inner` has made each a derived table by now (and
+        // a recursive one a relation of the session's), which this reads.
+        let ctes = std::collections::HashMap::new();
+        for table in &select.from {
+            let schema =
+                match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+                    Ok(schema) => schema,
+                    // A relation this cannot read without running the query
+                    // (a table function): refused rather than grouped by a
+                    // constant.
+                    Err(Error::Unsupported(_)) if grouped => {
+                        return Err(Error::Unsupported(
+                            "GROUP BY a position at or after a * over this FROM".into(),
+                        ))
+                    }
+                    Err(Error::Unsupported(_)) => return Ok(None),
+                    // A table that does not exist, a column that does not:
+                    // the error the query has.
+                    Err(error) => return Err(error),
+                };
+            source = combined_join_schema(&source, &schema);
+        }
+        source
+    } else {
+        Schema::new(Vec::new())
+    };
+    let position = |expr: &Expr| {
+        crate::selectref::position_literal(expr).map(|(text, value)| {
+            (
+                text.to_string(),
+                usize::try_from(value).unwrap_or(usize::MAX),
+            )
+        })
+    };
+    if ordered {
+        for order in query.order_by.iter().flat_map(|order_by| &order_by.exprs) {
+            if let (true, Some((text, n))) = (is_position(&order.expr), position(&order.expr)) {
+                if n == 0 || projection_item_at(&select.projection, &source, n).is_none() {
+                    return Err(Error::UnknownColumnIn(text, "order clause"));
+                }
+            }
+        }
+    }
+    if !grouped {
+        return Ok(None);
+    }
+    let mut bound = query.clone();
+    let SetExpr::Select(bound_select) = bound.body.as_mut() else {
+        return Ok(None);
+    };
+    let projection = bound_select.projection.clone();
+    let rollup = matches!(&bound_select.group_by, GroupByExpr::Expressions(_, modifiers) if !modifiers.is_empty());
+    if let GroupByExpr::Expressions(exprs, _) = &mut bound_select.group_by {
+        for expr in exprs.iter_mut().filter(|expr| is_position(expr)) {
+            let Some((text, n)) = position(expr) else {
+                continue;
+            };
+            let item = (n > 0)
+                .then(|| projection_item_at(&projection, &source, n))
+                .flatten()
+                .ok_or_else(|| Error::UnknownColumnIn(text.clone(), "group statement"))?;
+            if crate::selectref::has_aggregate_or_window(&item) {
+                let name = projection
+                    .iter()
+                    .find_map(|candidate| match candidate {
+                        SelectItem::ExprWithAlias { expr, alias } if *expr == item => {
+                            Some(alias.value.clone())
+                        }
+                        SelectItem::UnnamedExpr(expr) if *expr == item => {
+                            Some(crate::selectref::written_name(expr))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| item.to_string());
+                return Err(Error::CantGroupOn(name));
+            }
+            *expr = match crate::selectref::position_literal(&item) {
+                // A constant item, which a number would make a position again.
+                Some((text, _)) => {
+                    let text =
+                        Expr::Value(sqlparser::ast::Value::SingleQuotedString(text.to_string()));
+                    match rollup {
+                        // See `selectref::constant_of_position`.
+                        true => Expr::Nested(Box::new(text)),
+                        false => text,
+                    }
+                }
+                None => item,
+            };
+        }
+    }
+    Ok(Some(bound))
+}
+
+/// The expression of the `n`th (one-based) output column of `projection`
+/// over `schema`, counting a `*` as the columns it stands for. `SELECT *
+/// ... ORDER BY 2` read the second item of the list, which was not there,
+/// and sorted by the constant 2: not at all.
+/// `projection` with each `*` made the columns of `schema` it stands for,
+/// each named as its column: what the select list is once the tables are
+/// known.
+fn expand_projection_stars(
+    projection: &[sqlparser::ast::SelectItem],
+    schema: &Schema,
+) -> Vec<sqlparser::ast::SelectItem> {
+    use sqlparser::ast::{Ident, SelectItem};
+    let column_item = |index: usize| {
+        let column = &schema.columns[index];
+        let name = column_name(column);
+        let mut parts: Vec<Ident> = column.qualifier.iter().cloned().map(Ident::new).collect();
+        parts.push(Ident::new(name));
+        let expr = match parts.len() {
+            1 => Expr::Identifier(parts.remove(0)),
+            _ => Expr::CompoundIdentifier(parts),
+        };
+        SelectItem::ExprWithAlias {
+            expr,
+            alias: Ident::new(name),
+        }
+    };
+    let mut out = Vec::with_capacity(projection.len());
+    for item in projection {
+        let columns: Vec<usize> = match item {
+            SelectItem::Wildcard(_) => unqualified_wildcard_indices(schema),
+            SelectItem::QualifiedWildcard(object, _) => {
+                let unqualified_schema = schema
+                    .columns
+                    .iter()
+                    .all(|column| column.qualifier.is_empty());
+                (0..schema.columns.len())
+                    .filter(|&index| {
+                        wildcard_column_name(&schema.columns[index], object, unqualified_schema)
+                            .is_some()
+                    })
+                    .collect()
+            }
+            other => {
+                out.push(other.clone());
+                continue;
+            }
+        };
+        out.extend(columns.into_iter().map(column_item));
+    }
+    out
+}
+
+fn projection_item_at(
+    projection: &[sqlparser::ast::SelectItem],
+    schema: &Schema,
+    n: usize,
+) -> Option<Expr> {
+    use sqlparser::ast::{Ident, SelectItem};
+    let column_expr = |index: usize| {
+        let column = &schema.columns[index];
+        let mut parts: Vec<Ident> = column.qualifier.iter().cloned().map(Ident::new).collect();
+        parts.push(Ident::new(column_name(column)));
+        match parts.len() {
+            1 => Expr::Identifier(parts.remove(0)),
+            _ => Expr::CompoundIdentifier(parts),
+        }
+    };
+    let mut seen = 0usize;
+    for item in projection {
+        let columns: Vec<usize> = match item {
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                seen += 1;
+                if seen == n {
+                    return Some(expr.clone());
+                }
+                continue;
+            }
+            SelectItem::Wildcard(_) => unqualified_wildcard_indices(schema),
+            SelectItem::QualifiedWildcard(object, _) => {
+                let unqualified_schema = schema
+                    .columns
+                    .iter()
+                    .all(|column| column.qualifier.is_empty());
+                (0..schema.columns.len())
+                    .filter(|&index| {
+                        wildcard_column_name(&schema.columns[index], object, unqualified_schema)
+                            .is_some()
+                    })
+                    .collect()
+            }
+        };
+        if seen + columns.len() >= n {
+            return Some(column_expr(columns[n - seen - 1]));
+        }
+        seen += columns.len();
+    }
+    None
+}
+
 fn resolve_order_aliases(
     order: &[(Expr, bool)],
     projection: &[sqlparser::ast::SelectItem],
@@ -18319,10 +23652,8 @@ fn resolve_order_aliases(
         .map(|(e, asc)| {
             // Positional ORDER BY -> the Nth projected expression.
             if let Some(n) = order_ordinal(e) {
-                if let Some(SelectItem::UnnamedExpr(expr))
-                | Some(SelectItem::ExprWithAlias { expr, .. }) = projection.get(n - 1)
-                {
-                    return (expr.clone(), *asc);
+                if let Some(expr) = projection_item_at(projection, schema, n) {
+                    return (expr, *asc);
                 }
             }
             if let Some(name) = ident_name(e) {
@@ -18382,8 +23713,11 @@ fn resolve_output_order_expressions(
                     _ => return None,
                 };
                 (projected_expr == order_expr)
-                    .then(|| output_schema.columns.get(index))
+                    .then(|| {
+                        item_output_position(projection, index, Some(output_schema.columns.len()))
+                    })
                     .flatten()
+                    .and_then(|at| output_schema.columns.get(at))
                     .map(|column| column.name.clone())
             });
             match output_name {
@@ -18404,6 +23738,21 @@ fn projection_is_simple(projection: &[sqlparser::ast::SelectItem]) -> bool {
     })
 }
 
+/// A column of the result: one of the source's, or an expression over them.
+enum Proj<'a> {
+    Col(usize),
+    Expr(&'a Expr),
+}
+
+impl Proj<'_> {
+    fn value(&self, schema: &Schema, row: &[Value]) -> Result<Value> {
+        match self {
+            Proj::Col(i) => Ok(row[*i].clone()),
+            Proj::Expr(e) => predicate::eval_row(e, schema, row),
+        }
+    }
+}
+
 /// Project (possibly expression) columns over materialised rows. Supports
 /// `*`, bare columns, and scalar expressions like `VEC_DISTANCE(...)`.
 fn project_exprs(
@@ -18415,20 +23764,31 @@ fn project_exprs(
     // own bare column names. `None` for join/derived schemas, which carry their
     // own "alias.col" qualifiers.
     default_table: Option<&str>,
+    check: &mut elyra_core::cancel::CancelCheck,
 ) -> Result<(Schema, Vec<Vec<Value>>)> {
+    let (names, projs) = projected_columns(projection, schema, default_table)?;
+    let mut out_rows = Vec::with_capacity(rows.len());
+    for row in rows {
+        check.tick()?;
+        out_rows.push(
+            projs
+                .iter()
+                .map(|p| p.value(schema, row))
+                .collect::<Result<_>>()?,
+        );
+    }
+    let schema = describe_projection(&names, &projs, schema, &mut out_rows, default_table);
+    Ok((schema, out_rows))
+}
+
+/// The names of the result's columns, and what each is.
+fn projected_columns<'a>(
+    projection: &'a [sqlparser::ast::SelectItem],
+    schema: &Schema,
+    default_table: Option<&str>,
+) -> Result<(Vec<String>, Vec<Proj<'a>>)> {
     use sqlparser::ast::SelectItem;
 
-    enum Proj<'a> {
-        Col(usize),
-        Expr(&'a Expr),
-    }
-    let direct_column = |expr: &Expr| match expr {
-        Expr::Identifier(identifier) => {
-            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
-        }
-        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
-        _ => None,
-    };
     let mut names: Vec<String> = Vec::new();
     let mut projs: Vec<Proj> = Vec::new();
 
@@ -18471,9 +23831,7 @@ fn project_exprs(
                     }
                 }
                 if !matched {
-                    return Err(Error::Unsupported(format!(
-                        "unknown table qualifier in `{qualifier}.*`"
-                    )));
+                    return Err(Error::BadTable(qualifier));
                 }
             }
             SelectItem::UnnamedExpr(e) => {
@@ -18490,24 +23848,29 @@ fn project_exprs(
             }
         }
     }
+    Ok((names, projs))
+}
 
-    let mut out_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut o = Vec::with_capacity(projs.len());
-        for p in &projs {
-            o.push(match p {
-                Proj::Col(i) => row[*i].clone(),
-                Proj::Expr(e) => predicate::eval_row(e, schema, row)?,
-            });
+/// The result's schema, by the source's columns and the values computed.
+fn describe_projection(
+    names: &[String],
+    projs: &[Proj],
+    schema: &Schema,
+    out_rows: &mut [Vec<Value>],
+    default_table: Option<&str>,
+) -> Schema {
+    let direct_column = |expr: &Expr| match expr {
+        Expr::Identifier(identifier) => {
+            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
         }
-        out_rows.push(o);
-    }
-
+        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
+        _ => None,
+    };
     // Infer output column types: from the source column when the projection is
     // a column reference (join-aware), else from the first non-NULL value.
     let mut cols = Vec::with_capacity(projs.len());
     let mut tables: Vec<String> = Vec::with_capacity(projs.len());
-    for (ci, (name, p)) in names.iter().zip(&projs).enumerate() {
+    for (ci, (name, p)) in names.iter().zip(projs).enumerate() {
         // Carry a direct source column's type, nullability, collation, and
         // result metadata through projection. Computed expressions default to
         // Text/Ci and have no source attributes.
@@ -18524,21 +23887,29 @@ fn project_exprs(
                     schema.columns[idx].collation,
                 ),
                 None => (
-                    out_rows
-                        .iter()
-                        .map(|r| &r[ci])
-                        .find(|v| !v.is_null())
-                        .map(infer_val)
-                        .or_else(|| {
-                            predicate::time_arith_type(e, &|arg| {
-                                direct_column(arg).map(|i| schema.columns[i].ty.clone())
-                            })
+                    // `v + INTERVAL 1 DAY` over a VARCHAR is text.
+                    (predicate::is_interval_text(e, &|arg| {
+                        direct_column(arg).map(|i| schema.columns[i].clone())
+                    }))
+                    .then_some(ColumnType::Text)
+                    .or_else(|| {
+                        out_rows
+                            .iter()
+                            .map(|r| &r[ci])
+                            .find(|v| !v.is_null())
+                            .map(infer_val)
+                    })
+                    .or_else(|| {
+                        predicate::time_arith_type(e, &|arg| {
+                            direct_column(arg).map(|i| schema.columns[i].clone())
                         })
-                        .unwrap_or(ColumnType::Text),
+                    })
+                    // A predicate over no rows, or only NULLs, is a BIGINT.
+                    .or_else(|| crate::aggregate::is_predicate(e).then_some(ColumnType::Int))
+                    .unwrap_or(ColumnType::Text),
                     true,
-                    // `x COLLATE utf8mb4_bin AS k` keeps its collation, so
-                    // `DISTINCT` and `ORDER BY k` compare it that way.
-                    predicate::explicit_collation(e).unwrap_or(elyra_core::Collation::Ci),
+                    // Described below.
+                    elyra_core::Collation::Ci,
                 ),
             },
         };
@@ -18565,16 +23936,27 @@ fn project_exprs(
                 (None, Proj::Expr(e)) => elyra_core::ResultColumnMetadata {
                     // `ADDTIME(t, '00:00:00.5')` over a TIME(3) has 3 digits.
                     fractional_digits: predicate::fractional_digits_with(e, &|arg| {
-                        direct_column(arg).map(|i| predicate::column_precision(&schema.columns[i]))
+                        direct_column(arg).map(|i| schema.columns[i].clone())
                     }),
-                    ..expression_metadata(e)
+                    ..expression_metadata(e, &|arg| {
+                        direct_column(arg).map(|i| schema.columns[i].clone())
+                    })
                 },
                 (None, Proj::Col(_)) => Default::default(),
             },
         });
+        if let (None, Proj::Expr(e)) = (source_column, p) {
+            let column_of = |arg: &Expr| direct_column(arg).map(|i| schema.columns[i].clone());
+            if let Some(column) = cols.last_mut() {
+                // `DISTINCT` and `ORDER BY k` of the column, and a query over
+                // it, compare it as the expression compares.
+                collationfn::describe(column, e, schema);
+                crate::hybrid::settle(column, e, e, &column_of, out_rows, ci);
+            }
+        }
     }
 
-    Ok((Schema::with_tables(cols, tables), out_rows))
+    Schema::with_tables(cols, tables)
 }
 
 /// The alias (or table name) of the single relation a select reads, if it reads
@@ -18589,26 +23971,38 @@ fn single_relation_alias(select: &sqlparser::ast::Select) -> Option<String> {
             .as_ref()
             .map(|alias| alias.name.value.clone())
             .or_else(|| name.0.last().map(|name| name.value.clone())),
-        TableFactor::Derived { alias, .. } => alias.as_ref().map(|alias| alias.name.value.clone()),
+        TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } => {
+            alias.as_ref().map(|alias| alias.name.value.clone())
+        }
         _ => None,
     }
 }
 
 /// Result metadata an expression carries by itself: the fractional-second
 /// digits of `CAST(x AS DATETIME(n))` / `TIME(n)`, which is also what a
-/// `TIMESTAMP '… .25'` literal becomes, and of `ADDTIME()` over constants.
-fn expression_metadata(expr: &Expr) -> elyra_core::ResultColumnMetadata {
-    elyra_core::ResultColumnMetadata {
-        fractional_digits: predicate::cast_fractional_digits(expr),
-        year: predicate::is_year_expr(expr),
-        hybrid: predicate::is_hybrid_expr(expr),
-        ..Default::default()
-    }
+/// `TIMESTAMP '… .25'` literal becomes, and of `ADDTIME()` over constants;
+/// and an interval's mark as text (see [`predicate::with_interval_text`]).
+fn expression_metadata(
+    expr: &Expr,
+    column: predicate::ColumnOf<'_>,
+) -> elyra_core::ResultColumnMetadata {
+    predicate::with_interval_text(
+        expr,
+        column,
+        elyra_core::ResultColumnMetadata {
+            fractional_digits: predicate::cast_fractional_digits(expr),
+            year: predicate::is_year_expr(expr),
+            hybrid: predicate::is_hybrid_expr(expr),
+            ..Default::default()
+        },
+    )
 }
 
 fn infer_val(v: &Value) -> ColumnType {
     match v {
-        Value::Bool(_) => ColumnType::Bool,
+        // A comparison, `NOT x` or `TRUE` is a BIGINT in MySQL; only a BOOL
+        // column itself (and `MIN`/`MAX` of one) is sent as a TINYINT.
+        Value::Bool(_) => ColumnType::Int,
         Value::Int(_) => ColumnType::Int,
         Value::UInt(_) => ColumnType::UInt,
         Value::Float(_) => ColumnType::Float,
@@ -18702,9 +24096,36 @@ fn aggregate_projection_with_hidden(
 ///
 /// Returns the rewritten list and the indices of entries that are neither
 /// positional nor matched, so a caller can append those as hidden columns.
+/// The output column of the select-list item `index`. A `*` before it stands
+/// for any number of columns: the item is then counted from the end of the
+/// output, `width` columns wide (`SELECT t.*, COUNT(*) AS n, <hidden t.id>`),
+/// and is not known where `width` is not, or where a `*` follows it too.
+fn item_output_position(
+    projection: &[sqlparser::ast::SelectItem],
+    index: usize,
+    width: Option<usize>,
+) -> Option<usize> {
+    use sqlparser::ast::SelectItem;
+    let star = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    if !projection[..index].iter().any(star) {
+        return Some(index);
+    }
+    if projection[index..].iter().any(star) {
+        return None;
+    }
+    width?.checked_sub(projection.len() - index)
+}
+
 fn order_by_output_position(
     order: &[(Expr, bool)],
     projection: &[sqlparser::ast::SelectItem],
+    // The output's width, when it is known: see [`item_output_position`].
+    width: Option<usize>,
 ) -> (Vec<(Expr, bool)>, Vec<usize>) {
     use sqlparser::ast::SelectItem;
     let mut unmatched = Vec::new();
@@ -18718,13 +24139,16 @@ fn order_by_output_position(
             let bare = matches!(e, Expr::Identifier(_))
                 .then(|| ident_name(e))
                 .flatten();
-            let position = projection.iter().position(|item| match item {
-                SelectItem::UnnamedExpr(expr) => expr == e,
-                SelectItem::ExprWithAlias { expr, alias } => {
-                    expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
-                }
-                _ => false,
-            });
+            let position = projection
+                .iter()
+                .position(|item| match item {
+                    SelectItem::UnnamedExpr(expr) => expr == e,
+                    SelectItem::ExprWithAlias { expr, alias } => {
+                        expr == e || bare.is_some_and(|n| predicate::identifier_eq(&alias.value, n))
+                    }
+                    _ => false,
+                })
+                .and_then(|index| item_output_position(projection, index, width));
             match position {
                 Some(pos) => (
                     Expr::Value(sqlparser::ast::Value::Number((pos + 1).to_string(), false)),
@@ -18813,61 +24237,20 @@ fn collect_agg_exprs(e: &Expr, out: &mut Vec<Expr>) {
                     | "json_objectagg"
             ) {
                 out.push(e.clone());
-            } else if let sqlparser::ast::FunctionArguments::List(list) = &f.args {
+            } else {
                 // `HAVING ABS(SUM(x)) > 2`: the aggregate sits inside an
                 // ordinary function call and still has to be computed.
-                for arg in &list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(a),
-                    ) = arg
-                    {
-                        collect_agg_exprs(a, out);
-                    }
+                for operand in crate::operands::of(e).into_iter().flatten() {
+                    collect_agg_exprs(operand, out);
                 }
             }
         }
-        Expr::BinaryOp { left, right, .. } => {
-            collect_agg_exprs(left, out);
-            collect_agg_exprs(right, out);
-        }
-        Expr::Nested(x)
-        | Expr::Collate { expr: x, .. }
-        | Expr::UnaryOp { expr: x, .. }
-        | Expr::IsNull(x)
-        | Expr::IsNotNull(x)
-        | Expr::Cast { expr: x, .. }
-        | Expr::InSubquery { expr: x, .. } => collect_agg_exprs(x, out),
-        Expr::Between {
-            expr, low, high, ..
-        } => {
-            collect_agg_exprs(expr, out);
-            collect_agg_exprs(low, out);
-            collect_agg_exprs(high, out);
-        }
-        Expr::InList { expr, list, .. } => {
-            collect_agg_exprs(expr, out);
-            for item in list {
-                collect_agg_exprs(item, out);
+        Expr::InSubquery { expr, .. } => collect_agg_exprs(expr, out),
+        _ => {
+            for operand in crate::operands::of(e).into_iter().flatten() {
+                collect_agg_exprs(operand, out);
             }
         }
-        Expr::Like { expr, pattern, .. } => {
-            collect_agg_exprs(expr, out);
-            collect_agg_exprs(pattern, out);
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            for x in operand.iter().chain(else_result.iter()) {
-                collect_agg_exprs(x, out);
-            }
-            for x in conditions.iter().chain(results) {
-                collect_agg_exprs(x, out);
-            }
-        }
-        _ => {}
     }
 }
 
@@ -18895,8 +24278,27 @@ async fn ungrouped_having(
     if !matches!(&outer.group_by, GroupByExpr::Expressions(exprs, _) if exprs.is_empty())
         || aggregate::projection_has_aggregate(&outer.projection)
         || projection_has_window(&outer.projection)
+        || query
+            .order_by
+            .as_ref()
+            .is_some_and(|order_by| order_by.exprs.iter().any(|o| expr_has_window(&o.expr)))
     {
         return Ok(None);
+    }
+    // An aggregate of this query inside a subquery of HAVING (`HAVING
+    // (SELECT COUNT(*) FROM u WHERE u.x < SUM(t.b)) > 0`) makes the query
+    // one group too: the path over the groups reads it.
+    if groups::has_aggregate_in_subquery(having) {
+        let offset = match &query.offset {
+            Some(o) => eval_usize(&o.value)?,
+            None => 0,
+        };
+        let limit = query.limit.as_ref().map(eval_usize).transpose()?;
+        if let Some(result) =
+            Box::pin(groups::over_groups(db, vindex, query, outer, offset, limit)).await?
+        {
+            return Ok(Some(result));
+        }
     }
     let mut inner = query.clone();
     let SetExpr::Select(inner_select) = inner.body.as_mut() else {
@@ -18951,7 +24353,16 @@ async fn ungrouped_having(
         return Ok(None);
     };
     let schema = stream.schema.clone();
-    let having = resolve_subqueries(db, vindex, having.clone()).await?;
+    // An item put in where HAVING names it (`selectref::resolve`): its
+    // column, which has it computed for the row.
+    let items = having_items(&outer.projection, &schema);
+    let having = map_expr(having, &|e| {
+        let Expr::Nested(inner) = e else { return None };
+        let written = inner.to_string();
+        let at = items.as_ref()?.iter().position(|item| *item == written)?;
+        Some(Expr::Identifier(Ident::new(format!("__elyra_having_{at}"))))
+    });
+    let having = resolve_subqueries(db, vindex, having).await?;
     let filter = having_over_output(&having, &schema, &outer.projection)?;
     let positional = Schema::new(
         schema
@@ -18990,6 +24401,24 @@ async fn ungrouped_having(
     Ok(Some(QueryResult::Rows(RowStream::literal(schema, out))))
 }
 
+/// The select list's expression for each result column, as written, when it
+/// has one for each.
+fn having_items(projection: &[sqlparser::ast::SelectItem], schema: &Schema) -> Option<Vec<String>> {
+    use sqlparser::ast::SelectItem;
+    if projection.len() != schema.columns.len() {
+        return None;
+    }
+    projection
+        .iter()
+        .map(|item| match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                Some(e.to_string())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Rewrite a HAVING clause of a non-aggregate query so every column reference
 /// names a result column by position (`__elyra_having_<i>`). MySQL resolves
 /// such references against the select list only: a source column that is not
@@ -18999,22 +24428,20 @@ fn having_over_output(
     schema: &Schema,
     projection: &[sqlparser::ast::SelectItem],
 ) -> Result<Expr> {
-    use sqlparser::ast::{Ident, SelectItem};
-    // Item expression per result column, when the select list maps 1:1.
-    let items: Option<Vec<String>> = (projection.len() == schema.columns.len())
-        .then(|| {
-            projection
-                .iter()
-                .map(|item| match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        Some(e.to_string())
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .flatten();
+    use sqlparser::ast::Ident;
+    let items = having_items(projection, schema);
     let resolve = |parts: &[Ident]| -> Result<Expr> {
+        // A qualified name an item is as written, aliased or not (`SELECT
+        // t.c AS x ... HAVING t.c > 1`).
+        if parts.len() > 1 {
+            let written = Expr::CompoundIdentifier(parts.to_vec()).to_string();
+            let item = items
+                .as_ref()
+                .and_then(|items| items.iter().position(|item| *item == written));
+            if let Some(at) = item {
+                return Ok(Expr::Identifier(Ident::new(format!("__elyra_having_{at}"))));
+            }
+        }
         let last = parts.last().map(|p| p.value.as_str()).unwrap_or_default();
         let qualifier = parts.len().checked_sub(2).map(|i| parts[i].value.as_str());
         let hits: Vec<usize> = schema
@@ -19044,6 +24471,15 @@ fn having_over_output(
             .collect::<Vec<_>>()
             .join(".");
         let Some(&first) = hits.first() else {
+            // The column an item has behind an alias.
+            let written = Expr::Identifier(parts[0].clone()).to_string();
+            let item = items
+                .as_ref()
+                .filter(|_| parts.len() == 1)
+                .and_then(|items| items.iter().position(|item| *item == written));
+            if let Some(at) = item {
+                return Ok(Expr::Identifier(Ident::new(format!("__elyra_having_{at}"))));
+            }
             return Err(Error::UnknownColumn(format!(
                 "'{dotted}' in 'having clause'"
             )));
@@ -19062,6 +24498,10 @@ fn having_over_output(
     let failure = std::cell::RefCell::new(None);
     let rewritten = map_expr(having, &|e| {
         let resolved = match e {
+            // Already a column (see `ungrouped_having`).
+            Expr::Identifier(id) if id.value.starts_with("__elyra_having_") => {
+                return Some(e.clone())
+            }
             Expr::Identifier(id) if id.quote_style != Some('"') => {
                 resolve(std::slice::from_ref(id))
             }
@@ -19091,25 +24531,70 @@ fn apply_having(
     use sqlparser::ast::SelectItem;
     let Some(h) = having else { return Ok(rows) };
 
-    // Map each SELECT-list expression's text to its output column name.
-    let mut map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for (item, col) in projection.iter().zip(&schema.columns) {
-        let expr = match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-            _ => continue,
-        };
-        map.insert(expr.to_string(), col.name.clone());
+    // Each SELECT-list expression's output column, by position. A `*` stands
+    // for any number of columns, so the items before the first one are
+    // counted from the start and those after the last from the end. They were
+    // paired one to one, so after a `*` an expression was matched with the
+    // wrong column (`SELECT *, COUNT(*) ... HAVING COUNT(*) > 1` tested a
+    // column of the table).
+    let expr_of = |item: &SelectItem| match item {
+        SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e.clone()),
+        _ => None,
+    };
+    let width = schema.columns.len();
+    let mut positions: Vec<(usize, Expr)> = Vec::new();
+    for (i, item) in projection.iter().enumerate() {
+        match expr_of(item) {
+            Some(e) if i < width => positions.push((i, e)),
+            _ => break,
+        }
+    }
+    let from_start = positions.len();
+    if from_start < projection.len() {
+        for (k, item) in projection.iter().rev().enumerate() {
+            let (Some(e), Some(at)) = (expr_of(item), width.checked_sub(k + 1)) else {
+                break;
+            };
+            if at < from_start {
+                break;
+            }
+            positions.push((at, e));
+        }
     }
 
-    // Rewrite HAVING so aggregate/column expressions reference output columns.
+    // HAVING reads those expressions as their output columns, under names
+    // of their own. It used to read them by output name, which two columns
+    // can share (`t1.a`, `t2.a`): ambiguous, or the wrong one.
+    let name_of = |at: usize| format!("\u{1}having{at}");
+    let mut map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for (at, e) in &positions {
+        map.entry(e.to_string()).or_insert(*at);
+    }
     let rewritten = map_expr(h, &|e| {
         map.get(&e.to_string())
-            .map(|n| Expr::Identifier(sqlparser::ast::Ident::new(n.clone())))
+            .map(|at| Expr::Identifier(sqlparser::ast::Ident::new(name_of(*at))))
     });
+    let mut used: Vec<usize> = map.values().copied().collect();
+    used.sort_unstable();
+    let mut columns = schema.columns.clone();
+    for &at in &used {
+        let mut column = schema.columns[at].clone();
+        column.name = name_of(at);
+        column.qualifier = Vec::new();
+        columns.push(column);
+    }
+    let extended = Schema::new(columns);
 
     let mut out = Vec::with_capacity(rows.len());
+    let mut probe: Vec<Value> = Vec::new();
     for row in rows {
-        if predicate::matches(&rewritten, schema, &row)? {
+        probe.clear();
+        probe.extend_from_slice(&row);
+        probe.extend(
+            used.iter()
+                .map(|&at| row.get(at).cloned().unwrap_or(Value::Null)),
+        );
+        if predicate::matches(&rewritten, &extended, &probe)? {
             out.push(row);
         }
     }
@@ -19324,7 +24809,7 @@ impl CteExpansionCost {
     }
 }
 
-fn validate_unique_cte_names(with: &With) -> Result<()> {
+pub(crate) fn validate_unique_cte_names(with: &With) -> Result<()> {
     for (index, cte) in with.cte_tables.iter().enumerate() {
         if with.cte_tables[..index].iter().any(|prior| {
             prior
@@ -19333,10 +24818,7 @@ fn validate_unique_cte_names(with: &With) -> Result<()> {
                 .value
                 .eq_ignore_ascii_case(&cte.alias.name.value)
         }) {
-            return Err(Error::Query(format!(
-                "duplicate CTE name: {}",
-                cte.alias.name.value
-            )));
+            return Err(Error::NotUniqueTable(cte.alias.name.value.clone()));
         }
     }
     Ok(())
@@ -19467,9 +24949,11 @@ impl VisitorMut for InlineCteExpander {
         if alias.columns.is_empty() {
             alias.columns.clone_from(&body.columns);
         }
+        let mut query = body.query.as_ref().clone();
+        predicate::separate_random(&mut query);
         *table_factor = TableFactor::Derived {
             lateral: false,
-            subquery: Box::new(body.query.as_ref().clone()),
+            subquery: Box::new(query),
             alias: Some(alias),
         };
         ControlFlow::Continue(())
@@ -19488,29 +24972,7 @@ fn projection_has_window(projection: &[sqlparser::ast::SelectItem]) -> bool {
 }
 
 fn expr_has_window(e: &Expr) -> bool {
-    let found = std::cell::Cell::new(false);
-    let _ = map_expr(e, &|x| {
-        if let Expr::Function(f) = x {
-            if f.over.is_some() {
-                found.set(true);
-            }
-        }
-        None
-    });
-    found.get()
-}
-
-fn collect_window_exprs(e: &Expr, out: &mut Vec<Expr>) {
-    let acc = std::cell::RefCell::new(Vec::new());
-    let _ = map_expr(e, &|x| {
-        if let Expr::Function(f) = x {
-            if f.over.is_some() {
-                acc.borrow_mut().push(x.clone());
-            }
-        }
-        None
-    });
-    out.extend(acc.into_inner());
+    crate::windowspec::has_window(e)
 }
 
 /// Execute a query with window functions in its projection. Materialises the
@@ -19526,406 +24988,70 @@ async fn window_select(
     offset: usize,
     limit: Option<usize>,
 ) -> Result<QueryResult> {
-    use sqlparser::ast::SelectItem;
-    // Resolve any named windows (`WINDOW w AS (...)` + `OVER w`) into inline
-    // window specs, so the rest of the pipeline only sees WindowSpecs.
-    let resolved = resolve_named_windows(select)?;
-    let select = &resolved;
+    // Named windows (`WINDOW w AS (...)`, `OVER w`) become specifications.
+    let mut order_exprs = order_exprs.to_vec();
+    let resolved = crate::windowspec::inline_named_windows(
+        select,
+        order_exprs.iter_mut().map(|(expr, _)| expr),
+    )?;
     let rows = scan_rows(db, def, filter).await?;
-    let schema = &def.schema;
-
-    // Precompute each window function's value per row.
-    let mut win_exprs: Vec<Expr> = Vec::new();
-    for item in &select.projection {
-        if let SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } = item {
-            collect_window_exprs(e, &mut win_exprs);
-        }
-    }
-    let mut win_values: Vec<(Expr, Vec<Value>)> = Vec::new();
-    for we in &win_exprs {
-        let vals = compute_window(&rows, schema, we)?;
-        win_values.push((we.clone(), vals));
-    }
-
-    // Classify each projection item once, instead of rebuilding its expression for
-    // every row.
-    //
-    // The original code called `map_expr` per row per item, which cloned the whole
-    // expression tree, searched the window list by *deep* `Expr` equality, and
-    // allocated a literal node from the value -- then re-interpreted the result. For
-    // the ordinary shapes (`SELECT id, ROW_NUMBER() OVER (...) FROM t`) none of that
-    // is needed: the item either *is* a window expression, whose value is already
-    // computed per row, or contains none at all.
-    enum Out<'a> {
-        /// A source column expanded from `*` or `relation.*`.
-        Column(usize),
-        /// The item is exactly window expression `k`: take the precomputed value.
-        Window(usize),
-        /// The item contains no window function: evaluate it against the row.
-        Plain(&'a Expr),
-        /// A window function nested inside a larger expression (e.g. `rn + 1`):
-        /// substitute and evaluate, as before.
-        Mixed(&'a Expr),
-    }
-    struct PlannedOut<'a> {
-        name: String,
-        source_column: Option<usize>,
-        evaluator: Out<'a>,
-    }
-    let direct_column = |expr: &Expr| match expr {
-        Expr::Identifier(identifier) => {
-            predicate::resolve_index_parts(std::slice::from_ref(identifier), schema).ok()
-        }
-        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
-        _ => None,
-    };
-    let mut plan: Vec<PlannedOut<'_>> = Vec::with_capacity(select.projection.len());
-    for item in &select.projection {
-        match item {
-            SelectItem::Wildcard(_) => {
-                plan.extend(
-                    schema
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .map(|(index, column)| PlannedOut {
-                            name: column_name(column).to_owned(),
-                            source_column: Some(index),
-                            evaluator: Out::Column(index),
-                        }),
-                );
-                continue;
-            }
-            SelectItem::QualifiedWildcard(object, _) => {
-                let relation_matches = select.from.len() == 1 && select.from[0].joins.is_empty();
-                if !relation_matches {
-                    return Err(Error::Unsupported(format!(
-                        "qualified wildcard {object}.* matched no relation"
-                    )));
-                }
-                plan.extend(
-                    schema
-                        .columns
-                        .iter()
-                        .enumerate()
-                        .map(|(index, column)| PlannedOut {
-                            name: column_name(column).to_owned(),
-                            source_column: Some(index),
-                            evaluator: Out::Column(index),
-                        }),
-                );
-                continue;
-            }
-            SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. } => {}
-        }
-        let expr = match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => unreachable!(),
-        };
-        let evaluator = if let Some(k) = win_values.iter().position(|(we, _)| we == expr) {
-            Out::Window(k)
-        } else {
-            let mut nested = Vec::new();
-            collect_window_exprs(expr, &mut nested);
-            if nested.is_empty() {
-                Out::Plain(expr)
-            } else {
-                Out::Mixed(expr)
-            }
-        };
-        let name = match item {
-            SelectItem::ExprWithAlias { alias, .. } => alias.value.clone(),
-            SelectItem::UnnamedExpr(expr) => ident_name(expr)
-                .map(str::to_owned)
-                .unwrap_or_else(|| expr.to_string()),
-            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(_, _) => unreachable!(),
-        };
-        plan.push(PlannedOut {
-            name,
-            source_column: direct_column(expr),
-            evaluator,
-        });
-    }
-
-    let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(rows.len());
-    for (i, row) in rows.iter().enumerate() {
-        let mut vals = Vec::with_capacity(plan.len());
-        for planned in &plan {
-            vals.push(match &planned.evaluator {
-                Out::Column(index) => row[*index].clone(),
-                Out::Window(k) => win_values[*k].1[i].clone(),
-                Out::Plain(e) => predicate::eval_row(e, schema, row)?,
-                Out::Mixed(e) => {
-                    let subst = |x: &Expr| -> Option<Expr> {
-                        win_values
-                            .iter()
-                            .find(|(we, _)| we == x)
-                            .map(|(_, vs)| value_to_expr(&vs[i]))
-                    };
-                    predicate::eval_row(&map_expr(e, &subst), schema, row)?
-                }
-            });
-        }
-        out_rows.push(vals);
-    }
-
-    // Output schema (names + inferred types).
-    let mut cols = Vec::with_capacity(plan.len());
-    // Result metadata: a column that came straight from a relation keeps that
-    // relation's name; a window value or an expression has no source table.
-    let mut tables: Vec<String> = Vec::with_capacity(plan.len());
-    let default_table = single_relation_alias(select);
-    for (column_index, planned) in plan.iter().enumerate() {
-        let source = planned
-            .source_column
-            .and_then(|index| schema.columns.get(index));
-        tables.push(
-            source
-                .and_then(column_table)
-                .or(default_table.as_deref())
-                .unwrap_or_default()
-                .to_owned(),
-        );
-        let ty = source.map(|column| column.ty.clone()).unwrap_or_else(|| {
-            out_rows
-                .iter()
-                .map(|row| &row[column_index])
-                .find(|value| !value.is_null())
-                .map(infer_val)
-                .unwrap_or(ColumnType::Text)
-        });
-        cols.push(ColumnDef {
-            name: planned.name.clone(),
-            ty,
-            nullable: source.is_none_or(|column| column.nullable),
-            collation: source.map_or_else(
-                || match &planned.evaluator {
-                    Out::Plain(e) | Out::Mixed(e) => {
-                        predicate::explicit_collation(e).unwrap_or(elyra_core::Collation::Ci)
-                    }
-                    _ => elyra_core::Collation::Ci,
-                },
-                |column| column.collation,
-            ),
-            qualifier: Vec::new(),
-            result_metadata: source.map_or_else(Default::default, |column| column.result_metadata),
-        });
-    }
-    let out_schema = Schema::with_tables(cols, tables);
-
-    // ORDER BY may reference an output column *or* a base-table column that is not
-    // projected -- MySQL allows both, and rejecting the latter made queries like
-    // `SELECT amt, RANK() OVER (...) FROM t ORDER BY id` fail here while succeeding
-    // without the window function. Sort a permutation so a key can be taken from
-    // either side: the base rows and the output rows are still index-aligned.
-    if !order_exprs.is_empty() {
-        let mut perm: Vec<usize> = (0..out_rows.len()).collect();
-        let mut keys: Vec<Vec<Value>> = Vec::with_capacity(out_rows.len());
-        for (i, orow) in out_rows.iter().enumerate() {
-            let mut k = Vec::with_capacity(order_exprs.len());
-            for (e, _) in order_exprs {
-                // Prefer the output column (so an alias or a projected expression
-                // wins, as elsewhere), then fall back to the base row.
-                let v = match predicate::eval_row(e, &out_schema, orow) {
-                    Ok(v) => v,
-                    Err(_) => predicate::eval_row(e, schema, &rows[i])?,
-                };
-                k.push(v);
-            }
-            keys.push(k);
-        }
-        perm.sort_by(|&a, &b| cmp_order_keys(&keys[a], &keys[b], order_exprs));
-        let mut sorted = Vec::with_capacity(out_rows.len());
-        for i in perm {
-            sorted.push(std::mem::take(&mut out_rows[i]));
-        }
-        out_rows = sorted;
-    }
-    apply_offset_limit(&mut out_rows, offset, limit);
-    Ok(QueryResult::Rows(RowStream::literal(out_schema, out_rows)))
-}
-
-/// Replace `OVER w` / `OVER (w ...)` named-window references in a SELECT's
-/// projection with inline window specs from its `WINDOW` clause.
-fn resolve_named_windows(select: &Select) -> Result<Select> {
-    if select.named_window.is_empty() {
-        return Ok(select.clone());
-    }
-    // Build name -> definition, following NamedWindow chains (bounded).
-    let mut defs: WindowDefs = std::collections::HashMap::new();
-    for nw in &select.named_window {
-        defs.insert(nw.0.value.to_ascii_lowercase(), nw.1.clone());
-    }
-    use sqlparser::ast::SelectItem;
-    let mut out = select.clone();
-    for item in out.projection.iter_mut() {
-        match item {
-            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                resolve_over_in_expr(e, &defs)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(out)
-}
-
-type WindowDefs = std::collections::HashMap<String, sqlparser::ast::NamedWindowExpr>;
-
-/// Resolve a named window to a concrete spec, following NamedWindow chains.
-fn resolve_window_spec(
-    name: &str,
-    defs: &WindowDefs,
-    depth: u32,
-) -> Result<sqlparser::ast::WindowSpec> {
-    use sqlparser::ast::NamedWindowExpr;
-    if depth > 16 {
-        return Err(Error::Query("named window reference cycle".into()));
-    }
-    match defs.get(&name.to_ascii_lowercase()) {
-        Some(NamedWindowExpr::WindowSpec(s)) => Ok(s.clone()),
-        Some(NamedWindowExpr::NamedWindow(other)) => {
-            resolve_window_spec(&other.value, defs, depth + 1)
-        }
-        None => Err(Error::Query(format!("undefined window: {name}"))),
-    }
-}
-
-/// Rewrite window-function `.over` references (named windows) to inline specs.
-fn resolve_over_in_expr(e: &mut Expr, defs: &WindowDefs) -> Result<()> {
-    use sqlparser::ast::WindowType;
-    match e {
-        Expr::Function(f) => {
-            match &f.over {
-                Some(WindowType::NamedWindow(name)) => {
-                    let spec = resolve_window_spec(&name.value, defs, 0)?;
-                    f.over = Some(WindowType::WindowSpec(spec));
-                }
-                Some(WindowType::WindowSpec(s)) if s.window_name.is_some() => {
-                    // `OVER (w ...)`: inherit the base window, add local clauses.
-                    let base =
-                        resolve_window_spec(&s.window_name.as_ref().unwrap().value, defs, 0)?;
-                    let merged = sqlparser::ast::WindowSpec {
-                        window_name: None,
-                        partition_by: base.partition_by,
-                        order_by: if s.order_by.is_empty() {
-                            base.order_by
-                        } else {
-                            s.order_by.clone()
-                        },
-                        window_frame: s.window_frame.clone().or(base.window_frame),
-                    };
-                    f.over = Some(WindowType::WindowSpec(merged));
-                }
-                _ => {}
-            }
-            Ok(())
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            resolve_over_in_expr(left, defs)?;
-            resolve_over_in_expr(right, defs)
-        }
-        Expr::UnaryOp { expr, .. }
-        | Expr::Nested(expr)
-        | Expr::Collate { expr, .. }
-        | Expr::Cast { expr, .. } => resolve_over_in_expr(expr, defs),
-        _ => Ok(()),
-    }
-}
-
-/// Compute a window function's value for every input row (indexed by original
-/// position). Supports ROW_NUMBER/RANK/DENSE_RANK, SUM/COUNT/AVG/MIN/MAX (as
-/// running aggregates when ordered, else over the whole partition), and
-/// LAG/LEAD.
-fn compute_window(rows: &[Vec<Value>], schema: &Schema, func: &Expr) -> Result<Vec<Value>> {
-    let Expr::Function(f) = func else {
-        return Err(Error::Unsupported("expected a window function".into()));
-    };
-    let name = f
-        .name
-        .0
-        .last()
-        .map(|i| i.value.to_ascii_lowercase())
-        .unwrap_or_default();
-    validate_window_function_arity(&name, function_argument_count(f)?)?;
-    let spec = match &f.over {
-        Some(sqlparser::ast::WindowType::WindowSpec(s)) => s,
-        _ => return Err(Error::Unsupported("named windows are not supported".into())),
-    };
-    let args = fn_arg_exprs(f);
-
-    // Partition rows (preserving first-seen order), then sort each partition.
-    //
-    // Keys are raw collation-key bytes. They used to be built as a `String` by
-    // mapping each byte through `as char`, which re-encodes every byte >= 0x80 as a
-    // multi-byte UTF-8 sequence, and the key was cloned once per row for the map
-    // lookup.
-    let mut partitions: Vec<Vec<usize>> = Vec::new();
-    if spec.partition_by.is_empty() {
-        // No PARTITION BY: one partition over every row, so skip the hashing
-        // entirely -- this is the shape `OVER (ORDER BY ...)` takes.
-        partitions.push((0..rows.len()).collect());
-    } else {
-        let mut index: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
-        let mut key = Vec::new();
-        for (i, row) in rows.iter().enumerate() {
-            key.clear();
-            for p in &spec.partition_by {
-                key.extend_from_slice(&predicate::eval_row(p, schema, row)?.collation_key());
-                key.push(1);
-            }
-            match index.get(key.as_slice()) {
-                // Existing partition: no allocation on the hot path.
-                Some(&slot) => partitions[slot].push(i),
-                None => {
-                    index.insert(key.clone(), partitions.len());
-                    partitions.push(vec![i]);
-                }
-            }
-        }
-    }
-
-    let order: Vec<(Expr, bool)> = spec
-        .order_by
-        .iter()
-        .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
-        .collect();
-    let ordered = !order.is_empty();
-
-    let mut result = vec![Value::Null; rows.len()];
-    for mut idxs in partitions {
-        if ordered {
-            let key_of = |i: usize| -> Result<Vec<Value>> {
-                order
-                    .iter()
-                    .map(|(e, _)| predicate::eval_row(e, schema, &rows[i]))
-                    .collect()
-            };
-            let mut keyed: Vec<(Vec<Value>, usize)> = idxs
-                .iter()
-                .map(|&i| Ok((key_of(i)?, i)))
-                .collect::<Result<_>>()?;
-            keyed.sort_by(|a, b| cmp_order_keys(&a.0, &b.0, &order));
-            idxs = keyed.iter().map(|(_, i)| *i).collect();
-        }
-
-        compute_partition(
-            &name,
-            &args,
+    let default_table = single_relation_alias(&resolved);
+    cpu_bound(|| {
+        windows::window_rows(
+            &db.cancel_token(),
+            &resolved,
             rows,
-            schema,
-            &idxs,
-            ordered,
-            &order,
-            spec.window_frame.as_ref(),
-            &mut result,
-        )?;
-    }
-    Ok(result)
+            &def.schema,
+            default_table,
+            &order_exprs,
+            offset,
+            limit,
+        )
+    })
 }
 
-fn cmp_order_keys(a: &[Value], b: &[Value], order: &[(Expr, bool)]) -> std::cmp::Ordering {
+/// Whether `expr` is a call of an aggregate over the group (not over a
+/// window: `SUM(n) OVER ()` is a window function) or of `GROUPING`.
+fn is_group_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(function) if function.over.is_none() => {
+            aggregate::is_aggregate_call(expr)
+                || function
+                    .name
+                    .0
+                    .last()
+                    .is_some_and(|name| name.value.eq_ignore_ascii_case("grouping"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `expr` is itself a subquery.
+fn is_subquery_node(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. }
+    ) || reads_subqueries(expr)
+}
+
+/// Whether `expr` is a comparison with subqueries' rows (see
+/// [`crate::rowcmp`]), which reads them itself.
+fn reads_subqueries(expr: &Expr) -> bool {
+    matches!(expr, Expr::Function(f) if crate::rowcmp::reads_subqueries(f))
+}
+
+/// Order two rows' keys, each key under its expression's collation: a
+/// `_bin` column's `'A'` before `'a'`. They were compared case-insensitively,
+/// so the window path's ORDER BY and `OVER (ORDER BY ...)` ignored `_bin`.
+fn cmp_order_keys(
+    a: &[Value],
+    b: &[Value],
+    order: &[(Expr, bool)],
+    collations: &[elyra_core::Collation],
+) -> std::cmp::Ordering {
     for (i, (_, asc)) in order.iter().enumerate() {
-        let o = a[i].total_cmp(&b[i]);
+        let coll = collations.get(i).copied().unwrap_or_default();
+        let o = a[i].total_cmp_coll(&b[i], coll);
         let o = if *asc { o } else { o.reverse() };
         if o != std::cmp::Ordering::Equal {
             return o;
@@ -19934,1092 +25060,8 @@ fn cmp_order_keys(a: &[Value], b: &[Value], order: &[(Expr, bool)]) -> std::cmp:
     std::cmp::Ordering::Equal
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_partition(
-    name: &str,
-    args: &[&Expr],
-    rows: &[Vec<Value>],
-    schema: &Schema,
-    idxs: &[usize],
-    ordered: bool,
-    order: &[(Expr, bool)],
-    frame: Option<&sqlparser::ast::WindowFrame>,
-    result: &mut [Value],
-) -> Result<()> {
-    let order_key = |i: usize| -> Result<Vec<Value>> {
-        order
-            .iter()
-            .map(|(e, _)| predicate::eval_row(e, schema, &rows[i]))
-            .collect()
-    };
-    let arg_val = |i: usize| -> Result<Value> {
-        match args.first() {
-            Some(e) => predicate::eval_row(e, schema, &rows[i]),
-            None => Ok(Value::Null),
-        }
-    };
-
-    match name {
-        "row_number" => {
-            for (pos, &i) in idxs.iter().enumerate() {
-                result[i] = Value::Int(pos as i64 + 1);
-            }
-        }
-        "rank" | "dense_rank" => {
-            let dense = name == "dense_rank";
-            let mut rank = 0i64;
-            let mut prev: Option<Vec<Value>> = None;
-            for (pos, &i) in idxs.iter().enumerate() {
-                let key = order_key(i)?;
-                if prev.as_ref() != Some(&key) {
-                    rank = if dense { rank + 1 } else { pos as i64 + 1 };
-                    prev = Some(key);
-                }
-                result[i] = Value::Int(rank);
-            }
-        }
-        "lag" | "lead" => {
-            let off = args
-                .get(1)
-                .and_then(|e| predicate::eval_row(e, schema, &rows[idxs[0]]).ok())
-                .and_then(|v| v.as_mysql_f64())
-                .unwrap_or(1.0) as isize;
-            let default = match args.get(2) {
-                Some(e) => predicate::eval_row(e, schema, &rows[idxs[0]])?,
-                None => Value::Null,
-            };
-            for (pos, &i) in idxs.iter().enumerate() {
-                let target = if name == "lag" {
-                    pos as isize - off
-                } else {
-                    pos as isize + off
-                };
-                result[i] = if target >= 0 && (target as usize) < idxs.len() {
-                    arg_val(idxs[target as usize])?
-                } else {
-                    default.clone()
-                };
-            }
-        }
-        "sum" | "count" | "avg" | "min" | "max" | "json_arrayagg" => {
-            let count_star = name == "count" && args.is_empty();
-            let arg0 = args.first().copied();
-            let n = idxs.len();
-            let aggregate = WindowAggregate::new(name, count_star, arg0, rows, schema, idxs)?;
-
-            match frame_mode(frame, ordered)? {
-                FrameMode::Rows => {
-                    let f = frame.expect("rows frame present");
-                    for (p, &i) in idxs.iter().enumerate() {
-                        let (lo, hi) = rows_bounds(f, p, n, schema, rows, idxs)?;
-                        result[i] = aggregate.evaluate(lo, hi, idxs, rows, schema)?;
-                    }
-                }
-                FrameMode::Whole => {
-                    let agg = aggregate.evaluate(0, n.saturating_sub(1), idxs, rows, schema)?;
-                    for &i in idxs {
-                        result[i] = agg.clone();
-                    }
-                }
-                FrameMode::PeerRunning => {
-                    let mut p = 0;
-                    while p < n {
-                        let key = order_key(idxs[p])?;
-                        let mut q = p;
-                        while q < n && order_key(idxs[q])? == key {
-                            q += 1;
-                        }
-                        let agg = aggregate.evaluate(0, q - 1, idxs, rows, schema)?;
-                        for &i in &idxs[p..q] {
-                            result[i] = agg.clone();
-                        }
-                        p = q;
-                    }
-                }
-                FrameMode::Range => {
-                    let f = frame.expect("range frame present");
-                    if order.len() != 1 {
-                        return Err(Error::Unsupported(
-                            "RANGE offset frames require exactly one numeric ORDER BY expression"
-                                .into(),
-                        ));
-                    }
-                    let keys: Vec<Value> = idxs
-                        .iter()
-                        .map(|&i| predicate::eval_row(&order[0].0, schema, &rows[i]))
-                        .collect::<Result<_>>()?;
-                    let numeric_keys = keys
-                        .iter()
-                        .map(|key| {
-                            if key.is_null() {
-                                Ok(None)
-                            } else {
-                                RangeNumeric::from_value(key).map(Some)
-                            }
-                        })
-                        .collect::<Result<Vec<_>>>()?;
-                    let (peer_lows, peer_highs) = peer_bounds(&keys);
-                    let start_offset = frame_offset_value(&f.start_bound, schema, rows, idxs)?;
-                    let end_offset = f
-                        .end_bound
-                        .as_ref()
-                        .map(|bound| frame_offset_value(bound, schema, rows, idxs))
-                        .transpose()?
-                        .flatten();
-                    let bounds = WindowRangeBounds {
-                        frame: f,
-                        keys: &keys,
-                        numeric_keys: &numeric_keys,
-                        peer_lows: &peer_lows,
-                        peer_highs: &peer_highs,
-                        ascending: order[0].1,
-                        start_offset: start_offset.as_ref(),
-                        end_offset: end_offset.as_ref(),
-                    };
-                    for (p, &i) in idxs.iter().enumerate() {
-                        let (lo, hi) = window_range_bounds(&bounds, p)?;
-                        result[i] = aggregate.evaluate(lo, hi, idxs, rows, schema)?;
-                    }
-                }
-                FrameMode::Groups => {
-                    let f = frame.expect("groups frame present");
-                    let keys: Vec<Vec<Value>> =
-                        idxs.iter().map(|&i| order_key(i)).collect::<Result<_>>()?;
-                    let (group_starts, row_groups) = peer_groups(&keys);
-                    for (p, &i) in idxs.iter().enumerate() {
-                        let (lo, hi) =
-                            groups_bounds(f, row_groups[p], &group_starts, n, schema, rows, idxs)?;
-                        result[i] = aggregate.evaluate(lo, hi, idxs, rows, schema)?;
-                    }
-                }
-            }
-        }
-        "ntile" => {
-            let buckets = args
-                .first()
-                .and_then(|e| predicate::eval_row(e, schema, &rows[idxs[0]]).ok())
-                .and_then(|v| v.as_mysql_f64())
-                .unwrap_or(1.0)
-                .max(1.0) as usize;
-            let n = idxs.len();
-            // Distribute n rows into `buckets` groups; the first (n % buckets)
-            // groups get one extra row (MySQL semantics).
-            //
-            // Computed per row (O(rows)), never per bucket: `buckets` comes from
-            // the query, so iterating it would let `NTILE(1e12)` spin a CPU core
-            // regardless of table size. Buckets beyond the row count are simply
-            // empty, which is also what MySQL reports.
-            let base = n / buckets; // rows in a "small" bucket
-            let rem = n % buckets; // number of "large" buckets (base + 1 rows)
-            let big = rem * (base + 1); // rows covered by the large buckets
-            for (i, &row) in idxs.iter().enumerate() {
-                let bucket = if i < big {
-                    i / (base + 1)
-                } else {
-                    // `base == 0` implies `big == n`, so this branch is only
-                    // reached with a non-zero divisor; `checked_div` keeps that
-                    // panic-free without relying on the reasoning.
-                    (i - big).checked_div(base).map_or(i, |q| rem + q)
-                };
-                result[row] = Value::Int(bucket as i64 + 1);
-            }
-        }
-        "first_value" => {
-            // Frame starts at the partition start by default, so this is the
-            // first ordered row's value.
-            let v = if idxs.is_empty() {
-                Value::Null
-            } else {
-                arg_val(idxs[0])?
-            };
-            for &i in idxs {
-                result[i] = v.clone();
-            }
-        }
-        "last_value" => {
-            // Whole-partition last value (the common intent); explicit frames are
-            // not applied to LAST_VALUE here.
-            let v = match idxs.last() {
-                Some(&last) => arg_val(last)?,
-                None => Value::Null,
-            };
-            for &i in idxs {
-                result[i] = v.clone();
-            }
-        }
-        "nth_value" => {
-            let nth = args
-                .get(1)
-                .and_then(|e| predicate::eval_row(e, schema, &rows[idxs[0]]).ok())
-                .and_then(|v| v.as_mysql_f64())
-                .unwrap_or(1.0) as usize;
-            let v = if nth >= 1 && nth <= idxs.len() {
-                arg_val(idxs[nth - 1])?
-            } else {
-                Value::Null
-            };
-            for &i in idxs {
-                result[i] = v.clone();
-            }
-        }
-        other => {
-            return Err(Error::Unsupported(format!(
-                "window function not supported: {other}"
-            )))
-        }
-    }
-    Ok(())
-}
-
-enum FrameMode {
-    Rows,
-    Whole,
-    PeerRunning,
-    Range,
-    Groups,
-}
-
-/// Decide how to evaluate a framed aggregate. Explicit `ROWS` frames use
-/// physical offsets; `RANGE` supports whole-partition and running (peer) forms;
-/// the default frame is running when ordered, else whole partition.
-fn frame_mode(frame: Option<&sqlparser::ast::WindowFrame>, ordered: bool) -> Result<FrameMode> {
-    use sqlparser::ast::{WindowFrameBound as B, WindowFrameUnits as U};
-    let Some(f) = frame else {
-        return Ok(if ordered {
-            FrameMode::PeerRunning
-        } else {
-            FrameMode::Whole
-        });
-    };
-    match f.units {
-        U::Rows => Ok(FrameMode::Rows),
-        U::Range | U::Groups => {
-            let whole = matches!(f.start_bound, B::Preceding(None))
-                && matches!(f.end_bound, Some(B::Following(None)));
-            let running = matches!(f.start_bound, B::Preceding(None))
-                && matches!(f.end_bound, None | Some(B::CurrentRow));
-            if whole {
-                Ok(FrameMode::Whole)
-            } else if running && ordered {
-                Ok(FrameMode::PeerRunning)
-            } else if running {
-                Ok(FrameMode::Whole)
-            } else if matches!(f.units, U::Range) {
-                if ordered {
-                    Ok(FrameMode::Range)
-                } else {
-                    Err(Error::Unsupported(
-                        "RANGE offset frames require exactly one numeric ORDER BY expression"
-                            .into(),
-                    ))
-                }
-            } else {
-                Ok(FrameMode::Groups)
-            }
-        }
-    }
-}
-
-fn frame_offset_value(
-    bound: &sqlparser::ast::WindowFrameBound,
-    schema: &Schema,
-    rows: &[Vec<Value>],
-    idxs: &[usize],
-) -> Result<Option<Value>> {
-    use sqlparser::ast::WindowFrameBound as B;
-    use sqlparser::ast::{Visit, Visitor};
-    use std::ops::ControlFlow;
-
-    struct NonConstantFinder;
-    impl Visitor for NonConstantFinder {
-        type Break = ();
-
-        fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
-            if matches!(
-                expr,
-                Expr::Identifier(_)
-                    | Expr::CompoundIdentifier(_)
-                    | Expr::Function(_)
-                    | Expr::Subquery(_)
-                    | Expr::Exists { .. }
-            ) {
-                ControlFlow::Break(())
-            } else {
-                ControlFlow::Continue(())
-            }
-        }
-    }
-
-    let expr = match bound {
-        B::Preceding(Some(expr)) | B::Following(Some(expr)) => expr,
-        _ => return Ok(None),
-    };
-    if expr.visit(&mut NonConstantFinder).is_break() {
-        return Err(Error::Query(
-            "window frame offsets must be constant expressions".into(),
-        ));
-    }
-    let value = predicate::eval_row(expr, schema, &rows[idxs[0]])?;
-    Ok(Some(value))
-}
-
-#[derive(Clone, Copy)]
-struct FixedNumeric {
-    raw: i128,
-    scale: u8,
-}
-
-#[derive(Clone, Copy)]
-enum RangeNumeric {
-    Fixed(FixedNumeric),
-    Float(f64),
-}
-
-impl RangeNumeric {
-    fn from_value(value: &Value) -> Result<Self> {
-        match value {
-            Value::Int(value) => Ok(Self::Fixed(FixedNumeric {
-                raw: i128::from(*value),
-                scale: 0,
-            })),
-            Value::UInt(value) => Ok(Self::Fixed(FixedNumeric {
-                raw: i128::from(*value),
-                scale: 0,
-            })),
-            Value::Decimal(raw, scale) => Ok(Self::Fixed(FixedNumeric {
-                raw: *raw,
-                scale: *scale,
-            })),
-            Value::Float(value) if value.is_finite() => Ok(Self::Float(*value)),
-            _ => Err(Error::Unsupported(
-                "RANGE offset frames require numeric ORDER BY values and offsets; temporal offsets are not supported"
-                    .into(),
-            )),
-        }
-    }
-
-    fn non_negative(self) -> bool {
-        match self {
-            Self::Fixed(value) => value.raw >= 0,
-            Self::Float(value) => value >= 0.0,
-        }
-    }
-
-    fn shifted(self, offset: Self, add: bool) -> Result<Self> {
-        match (self, offset) {
-            (Self::Fixed(left), Self::Fixed(right)) => {
-                let scale = left.scale.max(right.scale);
-                let left = scale_fixed(left, scale)?;
-                let right = scale_fixed(right, scale)?;
-                let raw = if add {
-                    left.checked_add(right)
-                } else {
-                    left.checked_sub(right)
-                }
-                .ok_or_else(|| Error::Unsupported("RANGE numeric boundary overflow".into()))?;
-                Ok(Self::Fixed(FixedNumeric { raw, scale }))
-            }
-            (Self::Float(left), Self::Float(right)) => Ok(Self::Float(if add {
-                left + right
-            } else {
-                left - right
-            })),
-            (Self::Float(left), Self::Fixed(right)) => {
-                let divisor = 10f64.powi(i32::from(right.scale));
-                Ok(Self::Float(if add {
-                    left + right.raw as f64 / divisor
-                } else {
-                    left - right.raw as f64 / divisor
-                }))
-            }
-            (Self::Fixed(_), Self::Float(_)) => Err(Error::Unsupported(
-                "floating RANGE offsets are not supported for exact integer or DECIMAL ordering keys"
-                    .into(),
-            )),
-        }
-    }
-
-    fn compare(self, other: Self) -> Result<std::cmp::Ordering> {
-        match (self, other) {
-            (Self::Fixed(left), Self::Fixed(right)) => {
-                let scale = left.scale.max(right.scale);
-                Ok(scale_fixed(left, scale)?.cmp(&scale_fixed(right, scale)?))
-            }
-            (Self::Float(left), Self::Float(right)) => Ok(left.total_cmp(&right)),
-            (Self::Float(left), Self::Fixed(right)) => {
-                Ok(left.total_cmp(&(right.raw as f64 / 10f64.powi(i32::from(right.scale)))))
-            }
-            (Self::Fixed(_), Self::Float(_)) => Err(Error::Unsupported(
-                "mixed floating and exact RANGE ordering values are not supported".into(),
-            )),
-        }
-    }
-}
-
-fn scale_fixed(value: FixedNumeric, scale: u8) -> Result<i128> {
-    let factor = 10_i128
-        .checked_pow(u32::from(scale - value.scale))
-        .ok_or_else(|| Error::Unsupported("RANGE decimal scale overflow".into()))?;
-    value
-        .raw
-        .checked_mul(factor)
-        .ok_or_else(|| Error::Unsupported("RANGE decimal value overflow".into()))
-}
-
-#[derive(Clone, Copy)]
-struct WindowRangeBounds<'a> {
-    frame: &'a sqlparser::ast::WindowFrame,
-    keys: &'a [Value],
-    numeric_keys: &'a [Option<RangeNumeric>],
-    peer_lows: &'a [usize],
-    peer_highs: &'a [usize],
-    ascending: bool,
-    start_offset: Option<&'a Value>,
-    end_offset: Option<&'a Value>,
-}
-
-fn window_range_bounds(bounds: &WindowRangeBounds<'_>, p: usize) -> Result<(usize, usize)> {
-    use sqlparser::ast::WindowFrameBound as B;
-    let WindowRangeBounds {
-        frame,
-        keys,
-        numeric_keys,
-        peer_lows,
-        peer_highs,
-        ascending,
-        start_offset,
-        end_offset,
-    } = *bounds;
-    for offset in [start_offset, end_offset].into_iter().flatten() {
-        if !RangeNumeric::from_value(offset)?.non_negative() {
-            return Err(Error::Query(
-                "window frame offsets must be non-negative numeric constants".into(),
-            ));
-        }
-    }
-    let current = &keys[p];
-    if current.is_null() {
-        let (peer_lo, peer_hi) = (peer_lows[p], peer_highs[p]);
-        let null_boundary = |bound: &B, start: bool| match bound {
-            B::Preceding(None) => 0,
-            B::Following(None) => keys.len().saturating_sub(1),
-            B::CurrentRow | B::Preceding(Some(_)) | B::Following(Some(_)) => {
-                if start {
-                    peer_lo
-                } else {
-                    peer_hi
-                }
-            }
-        };
-        return Ok((
-            null_boundary(&frame.start_bound, true),
-            null_boundary(frame.end_bound.as_ref().unwrap_or(&B::CurrentRow), false),
-        ));
-    }
-    let current = RangeNumeric::from_value(current)?;
-    let boundary = |bound: &B, offset: Option<&Value>, start: bool| -> Result<usize> {
-        match bound {
-            B::Preceding(None) => Ok(0),
-            B::Following(None) => Ok(keys.len().saturating_sub(1)),
-            B::CurrentRow => Ok(if start { peer_lows[p] } else { peer_highs[p] }),
-            B::Preceding(Some(_)) | B::Following(Some(_)) => {
-                let offset = RangeNumeric::from_value(
-                    offset.ok_or_else(|| Error::Query("window frame offset is missing".into()))?,
-                )?;
-                let add = matches!(bound, B::Following(_)) == ascending;
-                let target = current.shifted(offset, add)?;
-                if start {
-                    range_lower_bound(numeric_keys, target, ascending)
-                } else {
-                    range_upper_bound(numeric_keys, target, ascending)
-                }
-            }
-        }
-    };
-    let lo = boundary(&frame.start_bound, start_offset, true)?;
-    let hi = boundary(
-        frame.end_bound.as_ref().unwrap_or(&B::CurrentRow),
-        end_offset,
-        false,
-    )?;
-    if hi == usize::MAX {
-        return Ok((1, 0));
-    }
-    Ok((lo, hi))
-}
-
-fn peer_bounds<T: PartialEq>(keys: &[T]) -> (Vec<usize>, Vec<usize>) {
-    let mut lows = vec![0; keys.len()];
-    let mut highs = vec![0; keys.len()];
-    let mut start = 0;
-    while start < keys.len() {
-        let mut end = start + 1;
-        while end < keys.len() && keys[end] == keys[start] {
-            end += 1;
-        }
-        for position in start..end {
-            lows[position] = start;
-            highs[position] = end - 1;
-        }
-        start = end;
-    }
-    (lows, highs)
-}
-
-fn range_lower_bound(
-    keys: &[Option<RangeNumeric>],
-    target: RangeNumeric,
-    ascending: bool,
-) -> Result<usize> {
-    let mut lo = 0;
-    let mut hi = keys.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let before = match keys[mid] {
-            None => ascending,
-            Some(value) => {
-                let ordering = value.compare(target)?;
-                if ascending {
-                    ordering.is_lt()
-                } else {
-                    ordering.is_gt()
-                }
-            }
-        };
-        if before {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    Ok(lo)
-}
-
-fn range_upper_bound(
-    keys: &[Option<RangeNumeric>],
-    target: RangeNumeric,
-    ascending: bool,
-) -> Result<usize> {
-    let mut lo = 0;
-    let mut hi = keys.len();
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let after = match keys[mid] {
-            None => !ascending,
-            Some(value) => {
-                let ordering = value.compare(target)?;
-                if ascending {
-                    ordering.is_gt()
-                } else {
-                    ordering.is_lt()
-                }
-            }
-        };
-        if after {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    Ok(lo.checked_sub(1).unwrap_or(usize::MAX))
-}
-
-fn peer_groups<T: PartialEq>(keys: &[T]) -> (Vec<usize>, Vec<usize>) {
-    let mut starts = Vec::new();
-    let mut row_groups = Vec::with_capacity(keys.len());
-    for (p, key) in keys.iter().enumerate() {
-        if p == 0 || key != &keys[p - 1] {
-            starts.push(p);
-        }
-        row_groups.push(starts.len() - 1);
-    }
-    (starts, row_groups)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn groups_bounds(
-    frame: &sqlparser::ast::WindowFrame,
-    group: usize,
-    starts: &[usize],
-    row_count: usize,
-    schema: &Schema,
-    rows: &[Vec<Value>],
-    idxs: &[usize],
-) -> Result<(usize, usize)> {
-    use sqlparser::ast::WindowFrameBound as B;
-    let group_count = starts.len();
-    let boundary_group = |bound: &B| -> Result<isize> {
-        let offset = match frame_offset_value(bound, schema, rows, idxs)? {
-            None => Some(0),
-            Some(Value::Int(value)) => isize::try_from(value).ok().filter(|v| *v >= 0),
-            Some(Value::UInt(value)) => isize::try_from(value).ok(),
-            Some(Value::Decimal(raw, scale)) => {
-                let divisor = 10_i128.checked_pow(u32::from(scale));
-                divisor
-                    .filter(|divisor| raw >= 0 && raw % divisor == 0)
-                    .and_then(|divisor| isize::try_from(raw / divisor).ok())
-            }
-            Some(_) => None,
-        }
-        .ok_or_else(|| {
-            Error::Query("GROUPS frame offsets must be exact non-negative integers".into())
-        })?;
-        Ok(match bound {
-            B::Preceding(None) => 0,
-            B::Following(None) => group_count as isize - 1,
-            B::CurrentRow => group as isize,
-            B::Preceding(Some(_)) => (group as isize).checked_sub(offset).unwrap_or(isize::MIN),
-            B::Following(Some(_)) => (group as isize).checked_add(offset).unwrap_or(isize::MAX),
-        })
-    };
-    let lo_group = boundary_group(&frame.start_bound)?.max(0) as usize;
-    let hi_group = boundary_group(frame.end_bound.as_ref().unwrap_or(&B::CurrentRow))?
-        .min(group_count as isize - 1);
-    if hi_group < 0 || lo_group as isize > hi_group || lo_group >= group_count {
-        return Ok((1, 0));
-    }
-    let hi_group = hi_group as usize;
-    let hi = starts.get(hi_group + 1).copied().unwrap_or(row_count) - 1;
-    Ok((starts[lo_group], hi))
-}
-
-/// Physical `[lo, hi]` bounds (inclusive, clamped) for a `ROWS` frame at sorted
-/// position `p`. Returns `lo > hi` for an empty frame.
-fn rows_bounds(
-    frame: &sqlparser::ast::WindowFrame,
-    p: usize,
-    n: usize,
-    schema: &Schema,
-    rows: &[Vec<Value>],
-    idxs: &[usize],
-) -> Result<(usize, usize)> {
-    use sqlparser::ast::WindowFrameBound as B;
-    let off = |b: &B| -> Result<isize> {
-        Ok(match b {
-            B::CurrentRow => p as isize,
-            B::Preceding(None) => 0,
-            B::Preceding(Some(e)) => p as isize - const_isize(e, schema, rows, idxs)?,
-            B::Following(None) => n as isize - 1,
-            B::Following(Some(e)) => p as isize + const_isize(e, schema, rows, idxs)?,
-        })
-    };
-    let lo = off(&frame.start_bound)?.max(0) as usize;
-    let hi_raw = match frame.end_bound.as_ref() {
-        Some(b) => off(b)?,
-        None => p as isize,
-    };
-    let hi = hi_raw.min(n as isize - 1);
-    if hi < 0 || lo as isize > hi {
-        return Ok((1, 0)); // empty
-    }
-    Ok((lo, hi as usize))
-}
-
-fn const_isize(e: &Expr, schema: &Schema, rows: &[Vec<Value>], idxs: &[usize]) -> Result<isize> {
-    let v = predicate::eval_row(e, schema, &rows[idxs[0]])?;
-    Ok(v.as_mysql_f64().unwrap_or(0.0) as isize)
-}
-
-struct WindowAggregate<'a> {
-    name: &'a str,
-    count_star: bool,
-    arg: Option<&'a Expr>,
-    values: Vec<Value>,
-    non_null_count: Vec<usize>,
-    numeric_count: Vec<usize>,
-    non_integer_count: Vec<usize>,
-    integer_sums: Vec<i128>,
-    /// Common scale when every non-NULL value is exact (DECIMAL or integer),
-    /// and `None` as soon as one is not. `Some(0)` means plain integers, which
-    /// the integer prefix already handles.
-    exact_scale: Option<u8>,
-    /// Prefix sums of the unscaled units at `exact_scale`.
-    exact_sums: Vec<i128>,
-    numeric_sums: NumericRangeSums,
-}
-
-struct NumericRangeSums {
-    leaf_count: usize,
-    tree: Vec<f64>,
-}
-
-impl NumericRangeSums {
-    fn new(values: &[Value]) -> Self {
-        let leaf_count = values.len().next_power_of_two().max(1);
-        let mut tree = vec![0.0; leaf_count * 2];
-        for (index, value) in values.iter().enumerate() {
-            tree[leaf_count + index] = value.as_mysql_f64().unwrap_or(0.0);
-        }
-        for index in (1..leaf_count).rev() {
-            tree[index] = tree[index * 2] + tree[index * 2 + 1];
-        }
-        Self { leaf_count, tree }
-    }
-
-    fn sum(&self, mut start: usize, mut end: usize) -> f64 {
-        start += self.leaf_count;
-        end += self.leaf_count;
-        let mut left_sum = 0.0;
-        let mut right_sum = 0.0;
-        while start < end {
-            if start % 2 == 1 {
-                left_sum += self.tree[start];
-                start += 1;
-            }
-            if end % 2 == 1 {
-                end -= 1;
-                right_sum += self.tree[end];
-            }
-            start /= 2;
-            end /= 2;
-        }
-        left_sum + right_sum
-    }
-}
-
 fn window_aggregate_is_incremental(name: &str) -> bool {
     matches!(name, "sum" | "count" | "avg")
-}
-
-impl<'a> WindowAggregate<'a> {
-    fn new(
-        name: &'a str,
-        count_star: bool,
-        arg: Option<&'a Expr>,
-        rows: &[Vec<Value>],
-        schema: &Schema,
-        idxs: &[usize],
-    ) -> Result<Self> {
-        // A predicate's TRUE/FALSE is the integer 1/0, as in MySQL, so
-        // `SUM(status = 'paid') OVER ()` stays an exact integer sum.
-        let values = match arg {
-            Some(expr) => idxs
-                .iter()
-                .map(|&index| {
-                    predicate::eval_row(expr, schema, &rows[index]).map(|v| match v {
-                        Value::Bool(b) => Value::Int(i64::from(b)),
-                        other => other,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?,
-            None => vec![Value::Null; idxs.len()],
-        };
-        let mut non_null_count = Vec::with_capacity(values.len() + 1);
-        let mut numeric_count = Vec::with_capacity(values.len() + 1);
-        let mut non_integer_count = Vec::with_capacity(values.len() + 1);
-        let mut integer_sums: Vec<i128> = Vec::with_capacity(values.len() + 1);
-        // A DECIMAL window sum must stay exact: accumulating through f64 made
-        // SUM(p) OVER () over 10.05 + 20.10 + 0.15 - 5.25 answer
-        // 25.050000000000004 instead of 25.05.
-        let exact_scale = values.iter().try_fold(0u8, |widest, value| match value {
-            Value::Decimal(_, scale) => Some(widest.max(*scale)),
-            Value::Int(_) | Value::Null => Some(widest),
-            _ => None,
-        });
-        let mut exact_sums: Vec<i128> = Vec::with_capacity(values.len() + 1);
-        exact_sums.push(0);
-        non_null_count.push(0);
-        numeric_count.push(0);
-        non_integer_count.push(0);
-        integer_sums.push(0);
-        for value in &values {
-            non_null_count.push(
-                non_null_count.last().copied().unwrap_or_default() + usize::from(!value.is_null()),
-            );
-            numeric_count.push(
-                numeric_count.last().copied().unwrap_or_default()
-                    + usize::from(value.as_mysql_f64().is_some()),
-            );
-            non_integer_count.push(
-                non_integer_count.last().copied().unwrap_or_default()
-                    + usize::from(!matches!(value, Value::Int(_) | Value::Null)),
-            );
-            let integer = match value {
-                Value::Int(value) => i128::from(*value),
-                _ => 0,
-            };
-            if let Some(scale) = exact_scale {
-                let units = match value {
-                    Value::Decimal(units, s) => 10i128
-                        .checked_pow(u32::from(scale - *s))
-                        .and_then(|f| units.checked_mul(f)),
-                    Value::Int(i) => 10i128
-                        .checked_pow(u32::from(scale))
-                        .and_then(|f| i128::from(*i).checked_mul(f)),
-                    _ => Some(0),
-                };
-                let running = exact_sums.last().copied().unwrap_or_default();
-                exact_sums.push(
-                    units
-                        .and_then(|u| running.checked_add(u))
-                        .ok_or_else(|| Error::OutOfRange("window DECIMAL sum overflowed".into()))?,
-                );
-            }
-            integer_sums.push(
-                integer_sums
-                    .last()
-                    .copied()
-                    .unwrap_or_default()
-                    .checked_add(integer)
-                    .ok_or_else(|| Error::Query("window integer sum overflowed".into()))?,
-            );
-        }
-        let numeric_sums = NumericRangeSums::new(&values);
-        Ok(Self {
-            name,
-            count_star,
-            arg,
-            values,
-            non_null_count,
-            numeric_count,
-            non_integer_count,
-            integer_sums,
-            exact_scale,
-            exact_sums,
-            numeric_sums,
-        })
-    }
-
-    fn evaluate(
-        &self,
-        lo: usize,
-        hi: usize,
-        idxs: &[usize],
-        rows: &[Vec<Value>],
-        schema: &Schema,
-    ) -> Result<Value> {
-        if lo > hi || lo >= self.values.len() {
-            return Ok(if self.name == "count" {
-                Value::Int(0)
-            } else {
-                Value::Null
-            });
-        }
-        let end = hi.min(self.values.len() - 1) + 1;
-        let len = end - lo;
-        if self.count_star {
-            return Ok(Value::Int(len as i64));
-        }
-        if !window_aggregate_is_incremental(self.name) {
-            return window_agg(self.name, false, &idxs[lo..end], self.arg, rows, schema);
-        }
-        match self.name {
-            "count" => Ok(Value::Int(
-                (self.non_null_count[end] - self.non_null_count[lo]) as i64,
-            )),
-            "sum" | "avg" => {
-                let count = self.numeric_count[end] - self.numeric_count[lo];
-                if count == 0 {
-                    return Ok(Value::Null);
-                }
-                // Exact DECIMAL frame: keep it exact, and give AVG the
-                // division rule's scale, as the non-window aggregate does.
-                if let Some(scale) = self.exact_scale.filter(|s| *s > 0) {
-                    let units = self.exact_sums[end] - self.exact_sums[lo];
-                    return Ok(if self.name == "avg" {
-                        let scaled = 10i128
-                            .checked_pow(u32::from(elyra_core::DIV_SCALE_INCREMENT))
-                            .and_then(|f| units.checked_mul(f))
-                            .and_then(|n| elyra_core::div_round_half_away(n, count as i128))
-                            .ok_or_else(|| {
-                                Error::OutOfRange("window DECIMAL average overflowed".into())
-                            })?;
-                        Value::Decimal(
-                            scaled,
-                            scale.saturating_add(elyra_core::DIV_SCALE_INCREMENT),
-                        )
-                    } else {
-                        Value::Decimal(units, scale)
-                    });
-                }
-                if self.non_integer_count[end] != self.non_integer_count[lo] {
-                    let sum = self.numeric_sums.sum(lo, end);
-                    return Ok(if self.name == "avg" {
-                        Value::Float(sum / count as f64)
-                    } else {
-                        Value::Float(sum)
-                    });
-                }
-                let integer_sum = self.integer_sums[end] - self.integer_sums[lo];
-                if self.name == "avg" {
-                    // Exact, at scale `div_precision_increment`, as the
-                    // non-window AVG over integers: 5.0000, not 5.
-                    Ok(elyra_olap::exact_avg(integer_sum, 0, count as i64)
-                        .unwrap_or(Value::Float(integer_sum as f64 / count as f64)))
-                } else {
-                    // DECIMAL at scale 0, matching the non-window SUM: MySQL
-                    // widens an integer sum rather than risking the column's
-                    // range, so it never needs to fit in an i64.
-                    Ok(Value::Decimal(integer_sum, 0))
-                }
-            }
-            _ => unreachable!("incremental window aggregate helper and dispatcher diverged"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod window_incremental_tests {
-    use super::*;
-
-    fn fixture() -> (Schema, Vec<Vec<Value>>, Expr, Vec<usize>) {
-        let schema = Schema::new(vec![ColumnDef::new("v", ColumnType::Int, true)]);
-        let rows = vec![
-            vec![Value::Int(2)],
-            vec![Value::Null],
-            vec![Value::Int(5)],
-            vec![Value::Int(-1)],
-        ];
-        let expression = Expr::Identifier(Ident::new("v"));
-        (schema, rows, expression, vec![0, 1, 2, 3])
-    }
-
-    #[test]
-    fn prefix_aggregates_preserve_null_and_empty_frame_semantics() {
-        let (schema, rows, expression, idxs) = fixture();
-        let sum =
-            WindowAggregate::new("sum", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-        let count =
-            WindowAggregate::new("count", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-        let avg =
-            WindowAggregate::new("avg", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-
-        // DECIMAL at scale 0, not BIGINT: MySQL widens an integer SUM because
-        // the total can exceed the column's own range.
-        assert_eq!(
-            sum.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(4, 0)
-        );
-        assert_eq!(
-            count.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
-            Value::Int(2)
-        );
-        // Exact at scale 4, as MySQL's AVG over integers: 2.0000.
-        assert_eq!(
-            avg.evaluate(1, 3, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(20000, 4)
-        );
-        assert_eq!(
-            sum.evaluate(2, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Null
-        );
-        assert_eq!(
-            count.evaluate(2, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Int(0)
-        );
-    }
-
-    #[test]
-    fn integer_prefix_subtraction_is_exact_above_f64_precision() {
-        let schema = Schema::new(vec![ColumnDef::new("v", ColumnType::Int, false)]);
-        let rows = vec![vec![Value::Int(9_007_199_254_740_992)], vec![Value::Int(1)]];
-        let expression = Expr::Identifier(Ident::new("v"));
-        let idxs = vec![0, 1];
-        let sum =
-            WindowAggregate::new("sum", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-
-        // The point of the test is the exactness of the prefix subtraction past
-        // 2^53, where an f64 accumulator loses the 1. The result is now reported
-        // as DECIMAL, but it must still be exactly 1.
-        assert_eq!(
-            sum.evaluate(1, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(1, 0)
-        );
-        // And the whole frame still sums exactly, which is what an f64 could
-        // not do: 9007199254740992 + 1 is not representable there.
-        assert_eq!(
-            sum.evaluate(0, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Decimal(9_007_199_254_740_993, 0)
-        );
-    }
-
-    #[test]
-    fn floating_range_sum_avoids_prefix_cancellation() {
-        let schema = Schema::new(vec![ColumnDef::new("v", ColumnType::Float, false)]);
-        let rows = vec![
-            vec![Value::Float(9_007_199_254_740_992.0)],
-            vec![Value::Float(1.0)],
-        ];
-        let expression = Expr::Identifier(Ident::new("v"));
-        let idxs = vec![0, 1];
-        let sum =
-            WindowAggregate::new("sum", false, Some(&expression), &rows, &schema, &idxs).unwrap();
-
-        assert_eq!(
-            sum.evaluate(1, 1, &idxs, &rows, &schema).unwrap(),
-            Value::Float(1.0)
-        );
-    }
-}
-
-/// Aggregate `name` over the given member rows (evaluating `arg` per row).
-fn window_agg(
-    name: &str,
-    count_star: bool,
-    members: &[usize],
-    arg: Option<&Expr>,
-    rows: &[Vec<Value>],
-    schema: &Schema,
-) -> Result<Value> {
-    if count_star {
-        return Ok(Value::Int(members.len() as i64));
-    }
-    let vals: Vec<Value> = match arg {
-        Some(e) => members
-            .iter()
-            .map(|&i| predicate::eval_row(e, schema, &rows[i]))
-            .collect::<Result<_>>()?,
-        None => Vec::new(),
-    };
-    Ok(agg_over(name, &vals, members.len()))
-}
-
-fn agg_over(name: &str, vals: &[Value], count_star: usize) -> Value {
-    match name {
-        "count" => Value::Int(vals.iter().filter(|v| !v.is_null()).count() as i64),
-        "sum" | "avg" => {
-            let nums: Vec<f64> = vals.iter().filter_map(Value::as_mysql_f64).collect();
-            if nums.is_empty() {
-                return Value::Null;
-            }
-            let sum: f64 = nums.iter().sum();
-            if name == "avg" {
-                Value::Float(sum / nums.len() as f64)
-            } else if vals
-                .iter()
-                .all(|v| matches!(v, Value::Int(_) | Value::Null))
-            {
-                Value::Int(sum as i64)
-            } else {
-                Value::Float(sum)
-            }
-        }
-        "min" => vals
-            .iter()
-            .filter(|v| !v.is_null())
-            .min_by(|a, b| a.total_cmp(b))
-            .cloned()
-            .unwrap_or(Value::Null),
-        "max" => vals
-            .iter()
-            .filter(|v| !v.is_null())
-            .max_by(|a, b| a.total_cmp(b))
-            .cloned()
-            .unwrap_or(Value::Null),
-        // NULLs included, as the aggregate keeps them; no rows is NULL.
-        "json_arrayagg" if !vals.is_empty() => Value::Json(
-            elyra_core::json::Json::Arr(
-                vals.iter()
-                    .map(elyra_core::json::Json::from_value)
-                    .collect(),
-            )
-            .to_json_string(),
-        ),
-        _ => {
-            let _ = count_star;
-            Value::Null
-        }
-    }
 }
 
 fn virtual_relation_name(name: &ObjectName) -> Option<String> {
@@ -21036,7 +25078,11 @@ fn virtual_relation_name(name: &ObjectName) -> Option<String> {
 }
 
 fn virtual_relation_supported(name: &str) -> bool {
-    INFORMATION_SCHEMA_VIEWS.contains(&name) || matches!(name, "mysql.user" | "mysql.db")
+    INFORMATION_SCHEMA_VIEWS.contains(&name)
+        || matches!(
+            name,
+            "mysql.user" | "mysql.db" | "mysql.role_edges" | "mysql.default_roles"
+        )
 }
 
 fn collect_expr_subqueries(expr: &Expr) -> Vec<SqlQuery> {
@@ -21299,6 +25345,12 @@ async fn validated_query_relations(
             }
 
             let table = stored_table_ident(db, &relation)?;
+            if forbidden_view.is_some() && crate::session::is_temp_table_name(&table) {
+                // A view outlives the session; its temporary tables do not.
+                return Err(Error::ViewTempTable(
+                    crate::session::temp_table_client_name(&table).to_string(),
+                ));
+            }
             if forbidden_view.is_some_and(|target| table == target) {
                 return Err(Error::Query(format!(
                     "view {table} cannot reference itself"
@@ -21405,6 +25457,11 @@ fn immediate_column_references(expr: &Expr) -> Vec<Expr> {
     struct Collector {
         query_depth: usize,
         references: Vec<Expr>,
+        // The unit of `TIMESTAMPADD(unit, ...)` / `TIMESTAMPDIFF(unit, ...)`
+        // and the type of `GET_FORMAT(DATE, ...)`, a word, not a column:
+        // `TIMESTAMPADD(SECOND, 1, dt)` over a table was 1054 `unknown
+        // column: SECOND`.
+        units: Vec<*const Expr>,
     }
 
     impl Visitor for Collector {
@@ -21421,8 +25478,23 @@ fn immediate_column_references(expr: &Expr) -> Vec<Expr> {
         }
 
         fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<Self::Break> {
+            if let Expr::Function(f) = expr {
+                let name = f.name.0.last().map(|part| part.value.as_str());
+                if name.is_some_and(|name| {
+                    name.eq_ignore_ascii_case("timestampadd")
+                        || name.eq_ignore_ascii_case("timestampdiff")
+                        || name.eq_ignore_ascii_case("get_format")
+                }) {
+                    if let Ok([unit @ Expr::Identifier(_), ..]) =
+                        predicate::function_arg_exprs(f).as_deref()
+                    {
+                        self.units.push(*unit as *const Expr);
+                    }
+                }
+            }
             if self.query_depth == 0
                 && matches!(expr, Expr::Identifier(_) | Expr::CompoundIdentifier(_))
+                && !self.units.contains(&(expr as *const Expr))
             {
                 self.references.push(expr.clone());
             }
@@ -21511,39 +25583,34 @@ fn aggregate_function(name: &str) -> bool {
     )
 }
 
-fn window_function(name: &str) -> bool {
+/// The functions that are nothing without `OVER`: a syntax error in MySQL.
+fn window_only_function(name: &str) -> bool {
     matches!(
         name,
         "row_number"
             | "rank"
             | "dense_rank"
+            | "percent_rank"
+            | "cume_dist"
+            | "ntile"
             | "lag"
             | "lead"
-            | "sum"
-            | "count"
-            | "avg"
-            | "min"
-            | "max"
-            | "ntile"
             | "first_value"
             | "last_value"
             | "nth_value"
-            | "json_arrayagg"
     )
 }
 
 fn validate_window_function_arity(name: &str, arity: usize) -> Result<()> {
     let valid = match name {
-        "row_number" | "rank" | "dense_rank" => arity == 0,
+        "row_number" | "rank" | "dense_rank" | "percent_rank" | "cume_dist" => arity == 0,
         "lag" | "lead" => (1..=3).contains(&arity),
+        "nth_value" | "json_objectagg" => arity == 2,
         "sum" | "count" | "avg" | "min" | "max" | "ntile" | "first_value" | "last_value"
-        | "json_arrayagg" => arity == 1,
-        "nth_value" => arity == 2,
-        _ => {
-            return Err(Error::Unsupported(format!(
-                "unknown window function: {name}"
-            )))
-        }
+        | "json_arrayagg" | "bit_and" | "bit_or" | "bit_xor" | "std" | "stddev" | "stddev_pop"
+        | "stddev_samp" | "variance" | "var_pop" | "var_samp" => arity == 1,
+        // `UPPER(s) OVER ()`: no OVER in MySQL's grammar.
+        _ => return Err(Error::Parse(format!("near 'OVER': {name} takes no window"))),
     };
     if valid {
         Ok(())
@@ -21598,31 +25665,45 @@ const AGGREGATE_FUNCTIONS: FunctionContext = FunctionContext {
     clause: "aggregate expression",
 };
 
+/// Whether `name` is a function of ElyraSQL's own, which hides a stored one
+/// of the name.
+pub(crate) fn is_function_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    predicate::scalar_function_supported(&name)
+        || aggregate_function(&name)
+        || window_only_function(&name)
+        || matches!(name.as_str(), "grouping" | "any_value" | "hybrid")
+}
+
 fn validate_function(function: &sqlparser::ast::Function, context: FunctionContext) -> Result<()> {
+    if crate::rowcmp::is_internal(function) || crate::uservar::call(function).is_some() {
+        return Ok(());
+    }
+    if let Some(checked) = crate::storedfn::check_call(function) {
+        return checked;
+    }
     let name = function_name(function);
     let arity = function_argument_count(function)?;
 
     if function.over.is_some() {
         if !context.windows {
-            return Err(Error::Query(format!(
-                "window function {name} is not allowed in {}",
-                context.clause
-            )));
+            return Err(crate::windowspec::misplaced(&name));
         }
-        if !window_function(&name) {
-            return Err(Error::Unsupported(format!(
-                "unknown window function: {name}"
-            )));
-        }
+        crate::windowspec::check_call(function)?;
         return validate_window_function_arity(&name, arity);
+    }
+    if window_only_function(&name) {
+        return Err(Error::Parse(format!("near '{function}': no OVER clause")));
     }
     if aggregate_function(&name) {
         if !context.aggregates {
-            return Err(Error::Query(format!(
+            // MySQL's 1111, `Invalid use of group function`.
+            return Err(Error::InvalidGroupFunction(format!(
                 "aggregate function {name} is not allowed in {}",
                 context.clause
             )));
         }
+        aggregate::check_arguments(function)?;
         return aggregate::validate_function_arity(&name, arity);
     }
     // GROUPING() is rollup syntax, not a scalar function: `execute_rollup`
@@ -21644,6 +25725,13 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         }
         return Ok(());
     }
+    // ANY_VALUE(x) is x: see `fullgroup::strip_any_value`.
+    if name == "any_value" {
+        if arity != 1 {
+            return Err(Error::ParamCount("ANY_VALUE".into()));
+        }
+        return Ok(());
+    }
     if name == "hybrid" {
         if !context.hybrid {
             return Err(Error::Query(format!(
@@ -21657,22 +25745,32 @@ fn validate_function(function: &sqlparser::ast::Function, context: FunctionConte
         return Ok(());
     }
     if predicate::scalar_function_supported(&name) {
+        if matches!(name.as_str(), "timestampadd" | "timestampdiff") {
+            if let Some(unit) = predicate::function_arg_exprs(function)?.first() {
+                predicate::timestamp_unit(unit)?;
+            }
+        }
         return predicate::validate_scalar_function_arity(&name, arity);
     }
-    Err(Error::Unsupported(format!("unknown function: {name}")))
+    Err(crate::unknownfn::error(&function.name))
 }
 
-struct FunctionValidator {
+struct FunctionValidator<'a> {
     context: FunctionContext,
     query_depth: usize,
     expression_depth: usize,
     aggregate_depth: usize,
     window_depth: usize,
     error: Option<Error>,
+    /// Whether an aggregate is an outer query's -- its columns are all an
+    /// outer query's -- which MySQL computes there: it is allowed where
+    /// this query takes no aggregate (`(SELECT ... FROM u WHERE u.x <
+    /// SUM(t.b))`).
+    outer_aggregate: &'a dyn Fn(&Expr) -> bool,
 }
 
-impl FunctionValidator {
-    fn new(context: FunctionContext) -> Self {
+impl<'a> FunctionValidator<'a> {
+    fn new(context: FunctionContext, outer_aggregate: &'a dyn Fn(&Expr) -> bool) -> Self {
         Self {
             context,
             query_depth: 0,
@@ -21680,11 +25778,12 @@ impl FunctionValidator {
             aggregate_depth: 0,
             window_depth: 0,
             error: None,
+            outer_aggregate,
         }
     }
 }
 
-impl sqlparser::ast::Visitor for FunctionValidator {
+impl sqlparser::ast::Visitor for FunctionValidator<'_> {
     type Break = ();
 
     fn pre_visit_query(&mut self, _query: &SqlQuery) -> std::ops::ControlFlow<Self::Break> {
@@ -21710,13 +25809,29 @@ impl sqlparser::ast::Visitor for FunctionValidator {
         let name = function_name(function);
         let aggregate = function.over.is_none() && aggregate_function(&name);
         let window = function.over.is_some();
-        if (aggregate || window) && (self.aggregate_depth != 0 || self.window_depth != 0) {
-            self.error = Some(Error::Query(
-                "aggregate and window functions cannot be nested".into(),
+        // An aggregate inside a window function's arguments or its window
+        // is the group's (`SUM(COUNT(*)) OVER ()`, `RANK() OVER (ORDER BY
+        // SUM(n))`), as in MySQL: the window runs over the groups.
+        if aggregate && self.aggregate_depth != 0 {
+            // MySQL 1111.
+            self.error = Some(Error::InvalidGroupFunction(
+                "an aggregate inside an aggregate".into(),
             ));
             return std::ops::ControlFlow::Break(());
         }
-        if let Err(error) = validate_function(function, context) {
+        if window && (self.aggregate_depth != 0 || self.window_depth != 0) {
+            self.error = Some(crate::windowspec::misplaced(&name));
+            return std::ops::ControlFlow::Break(());
+        }
+        let checked = if aggregate && !context.aggregates && (self.outer_aggregate)(expression) {
+            aggregate::validate_function_arity(
+                &name,
+                function_argument_count(function).unwrap_or(0),
+            )
+        } else {
+            validate_function(function, context)
+        };
+        if let Err(error) = checked {
             self.error = Some(error);
             return std::ops::ControlFlow::Break(());
         }
@@ -21739,10 +25854,14 @@ impl sqlparser::ast::Visitor for FunctionValidator {
     }
 }
 
-fn validate_expression_functions(expression: &Expr, context: FunctionContext) -> Result<()> {
+fn validate_expression_functions(
+    expression: &Expr,
+    context: FunctionContext,
+    outer_aggregate: &dyn Fn(&Expr) -> bool,
+) -> Result<()> {
     use sqlparser::ast::Visit;
 
-    let mut validator = FunctionValidator::new(context);
+    let mut validator = FunctionValidator::new(context, outer_aggregate);
     let _ = expression.visit(&mut validator);
     match validator.error {
         Some(error) => Err(error),
@@ -21758,8 +25877,38 @@ async fn validate_expression_columns(
     ctes: &std::collections::HashMap<String, Schema>,
     functions: FunctionContext,
 ) -> Result<()> {
-    validate_expression_functions(expression, functions)?;
-    validate_expression_column_references(db, expression, local, outer, ctes).await
+    // An aggregate whose columns are all an outer query's, where the outer
+    // query takes aggregates (its select list, HAVING, ORDER BY): MySQL
+    // aggregates it there. In its WHERE or ON it is this query's, which is
+    // 1111 where this query takes none.
+    let outer_takes = OUTER_TAKES_AGGREGATES
+        .try_with(|takes| *takes)
+        .unwrap_or(true);
+    let outer_aggregate = |aggregate: &Expr| {
+        let Some(outer) = outer.filter(|_| outer_takes) else {
+            return false;
+        };
+        // One that names no column (`COUNT(*)`) is too, where this query
+        // takes none.
+        let references = immediate_column_references(aggregate);
+        references.iter().all(|reference| {
+            matches!(column_reference_resolves(reference, local), Ok(false))
+                && matches!(column_reference_resolves(reference, outer), Ok(true))
+        })
+    };
+    validate_expression_functions(expression, functions, &outer_aggregate)?;
+    OUTER_TAKES_AGGREGATES
+        .scope(
+            functions.aggregates,
+            validate_expression_column_references(db, expression, local, outer, ctes),
+        )
+        .await
+}
+
+tokio::task_local! {
+    /// Whether the query a subquery being validated stands in takes
+    /// aggregates where the subquery is (see `validate_expression_columns`).
+    static OUTER_TAKES_AGGREGATES: bool;
 }
 
 async fn validate_expression_column_references(
@@ -21847,9 +25996,7 @@ async fn static_factor_schema(
             subquery, alias, ..
         } => {
             let schema = Box::pin(static_query_schema_scoped(db, subquery, outer, ctes)).await?;
-            let alias = alias.as_ref().ok_or_else(|| {
-                Error::Query("a derived table (FROM (SELECT ...)) needs an alias".into())
-            })?;
+            let alias = alias.as_ref().ok_or_else(no_derived_alias)?;
             let alias_columns = alias
                 .columns
                 .iter()
@@ -21861,6 +26008,10 @@ async fn static_factor_schema(
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => static_table_with_joins_schema(db, table_with_joins, outer, ctes).await,
+        TableFactor::JsonTable { .. } => {
+            let (_, table) = json_table(factor)?;
+            qualify_static_schema(db, table.schema, factor)
+        }
         _ => Err(Error::Unsupported(
             "only plain and derived table references can be validated".into(),
         )),
@@ -21889,7 +26040,8 @@ async fn static_table_with_joins_schema(
                 ctes,
                 ROW_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("on clause"))?;
         }
         schema = match using_keys {
             Some(keys) => {
@@ -21907,23 +26059,60 @@ async fn static_select_schema(
     outer: Option<&Schema>,
     ctes: &std::collections::HashMap<String, Schema>,
 ) -> Result<(Schema, Schema)> {
+    // Before any name is read: a relation named twice would make one of its
+    // columns ambiguous, and MySQL refuses the name itself.
+    if select.from.len() > 1 || select.from.iter().any(|table| !table.joins.is_empty()) {
+        validate_unique_relation_qualifiers(db, &select.from)?;
+    }
     let mut source = Schema::new(Vec::new());
     for table in &select.from {
         let schema = Box::pin(static_table_with_joins_schema(db, table, outer, ctes)).await?;
         source = combined_join_schema(&source, &schema);
     }
 
-    if let Some(selection) = &select.selection {
+    // A window reads the FROM's columns, not the select list's names, and one
+    // of the `WINDOW` clause is read whether used or not.
+    let mut windows: Vec<(&Expr, &'static str)> = Vec::new();
+    for sqlparser::ast::NamedWindowDefinition(_, window) in &select.named_window {
+        if let sqlparser::ast::NamedWindowExpr::WindowSpec(spec) = window {
+            windows.extend(spec.partition_by.iter().map(|e| (e, "window partition by")));
+            windows.extend(spec.order_by.iter().map(|o| (&o.expr, "window order by")));
+        }
+    }
+    // Those written in place too.
+    let mut stack: Vec<&Expr> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            sqlparser::ast::SelectItem::UnnamedExpr(e)
+            | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+            _ => None,
+        })
+        .collect();
+    while let Some(e) = stack.pop() {
+        if let Expr::Function(f) = e {
+            if let Some(sqlparser::ast::WindowType::WindowSpec(spec)) = &f.over {
+                windows.extend(spec.partition_by.iter().map(|e| (e, "window partition by")));
+                windows.extend(spec.order_by.iter().map(|o| (&o.expr, "window order by")));
+            }
+        }
+        push_children(e, &mut stack);
+    }
+    for (expression, clause) in windows {
         Box::pin(validate_expression_columns(
             db,
-            selection,
+            expression,
             &source,
             outer,
             ctes,
-            ROW_FUNCTIONS,
+            AGGREGATE_FUNCTIONS,
         ))
-        .await?;
+        .await
+        .map_err(ambiguous_in(clause))?;
     }
+
+    // The select list first, then WHERE, as MySQL reads them: a name two
+    // relations have is 1052 for the first clause that has it.
     for item in &select.projection {
         if let sqlparser::ast::SelectItem::UnnamedExpr(expression)
         | sqlparser::ast::SelectItem::ExprWithAlias {
@@ -21938,12 +26127,31 @@ async fn static_select_schema(
                 ctes,
                 PROJECTION_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("field list"))?;
         }
     }
+    if let Some(selection) = &select.selection {
+        Box::pin(validate_expression_columns(
+            db,
+            selection,
+            &source,
+            outer,
+            ctes,
+            ROW_FUNCTIONS,
+        ))
+        .await
+        .map_err(ambiguous_in("where clause"))?;
+    }
     let default_table = single_relation_alias(select);
-    let output = project_exprs(&select.projection, &source, &[], default_table.as_deref())
-        .map(|(schema, _)| schema)?;
+    let output = project_exprs(
+        &select.projection,
+        &source,
+        &[],
+        default_table.as_deref(),
+        &mut db.cancel_check(),
+    )
+    .map(|(schema, _)| schema)?;
     let visible = projected_expression_schema(&source, &output);
     if let sqlparser::ast::GroupByExpr::Expressions(expressions, _) = &select.group_by {
         for expression in expressions {
@@ -21955,7 +26163,8 @@ async fn static_select_schema(
                 ctes,
                 ROW_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("group statement"))?;
         }
     }
     if let Some(having) = &select.having {
@@ -21969,7 +26178,17 @@ async fn static_select_schema(
                 .map(|item| match item {
                     sqlparser::ast::SelectItem::UnnamedExpr(e)
                     | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => {
-                        Some(e.to_string())
+                        // A column by its place: `g` and `t.g` are one.
+                        let column = match e {
+                            Expr::Identifier(ident) => Some(std::slice::from_ref(ident)),
+                            Expr::CompoundIdentifier(parts) => Some(&parts[..]),
+                            _ => None,
+                        }
+                        .and_then(|parts| predicate::resolve_index_parts(parts, &source).ok());
+                        Some(match column {
+                            Some(at) => format!("\0column{at}"),
+                            None => e.to_string(),
+                        })
                     }
                     _ => None,
                 })
@@ -21996,9 +26215,59 @@ async fn static_select_schema(
             ctes,
             AGGREGATE_FUNCTIONS,
         ))
-        .await?;
+        .await
+        .map_err(ambiguous_in("having clause"))?;
     }
     Ok((output, visible))
+}
+
+/// A name two columns in scope have, read in `clause`: MySQL's 1052, which
+/// says where, as does its 1054 for a name none has. The resolver reports
+/// them without the clause.
+fn ambiguous_in(clause: &'static str) -> impl Fn(Error) -> Error {
+    move |error| match &error {
+        Error::Query(message) => match message.strip_prefix("ambiguous column: ") {
+            Some(name) => Error::AmbiguousColumnIn(name.to_string(), clause),
+            None => error,
+        },
+        Error::UnknownColumn(name) => Error::UnknownColumnIn(name.clone(), clause),
+        Error::Catalog(CatalogError::UnknownColumn, message) => {
+            match message.strip_prefix("unknown column: ") {
+                Some(name) => Error::UnknownColumnIn(name.to_string(), clause),
+                None => error,
+            }
+        }
+        _ => error,
+    }
+}
+
+/// Without a FROM no table has a name: `SELECT 1 ORDER BY x.y` is MySQL's
+/// 1109, not 1054.
+fn unknown_table_of(error: Error, without_from: bool) -> Error {
+    match &error {
+        Error::UnknownColumnIn(name, clause) if without_from => match name.rsplit_once('.') {
+            Some((table, _)) => Error::Raised(1109, format!("Unknown table '{table}' in {clause}")),
+            None => error,
+        },
+        _ => error,
+    }
+}
+
+/// The position of the first `ORDER BY` item with an aggregate where `query`
+/// has none elsewhere and no group: MySQL's 3029.
+fn order_by_new_aggregate(query: &SqlQuery, select: &Select) -> Option<usize> {
+    let order_by = query.order_by.as_ref()?;
+    let aggregates = aggregate::contains_aggregate;
+    let at = order_by.exprs.iter().position(|o| aggregates(&o.expr))?;
+    let grouped = !matches!(&select.group_by, sqlparser::ast::GroupByExpr::Expressions(by, _) if by.is_empty())
+        || aggregate::projection_has_aggregate(&select.projection)
+        // A subquery may have an aggregate of this query.
+        || projection_has_subquery(&select.projection)
+        || select
+            .having
+            .as_ref()
+            .is_some_and(|having| aggregates(having) || expr_has_subquery(having));
+    (!grouped).then_some(at + 1)
 }
 
 async fn static_set_schema(
@@ -22013,14 +26282,16 @@ async fn static_set_schema(
             .map(|(output, _)| output),
         SetExpr::Query(query) => Box::pin(static_query_schema_scoped(db, query, outer, ctes)).await,
         SetExpr::SetOperation { left, right, .. } => {
-            let left = Box::pin(static_set_schema(db, left, outer, ctes)).await?;
-            let right = Box::pin(static_set_schema(db, right, outer, ctes)).await?;
-            if left.columns.len() != right.columns.len() {
-                return Err(Error::Query(
-                    "set-operation arms have different column counts".into(),
-                ));
+            let left_schema = Box::pin(static_set_schema(db, left, outer, ctes)).await?;
+            let right_schema = Box::pin(static_set_schema(db, right, outer, ctes)).await?;
+            if left_schema.columns.len() != right_schema.columns.len() {
+                return Err(Error::IntoColumnCount);
             }
-            Ok(left)
+            // The types every arm aggregates to, as the result has them.
+            Ok(crate::uniontype::set_operation_schema(&[
+                (&left_schema, crate::uniontype::null_literal_columns(left)),
+                (&right_schema, crate::uniontype::null_literal_columns(right)),
+            ]))
         }
         SetExpr::Values(_) | SetExpr::Table(_) => Err(Error::Unsupported(
             "query form is not supported by execution".into(),
@@ -22131,8 +26402,19 @@ async fn static_query_schema_scoped_inner(
         }
     }
 
+    let mut without_from = false;
     let (schema, order_schema) = match query.body.as_ref() {
-        SetExpr::Select(select) => static_select_schema(db, select, outer, &ctes).await?,
+        SetExpr::Select(select) => {
+            without_from = select.from.is_empty();
+            let schemas = static_select_schema(db, select, outer, &ctes)
+                .await
+                .map_err(|error| unknown_table_of(error, without_from))?;
+            // In a subquery it may be the outer query's.
+            if let (None, Some(at)) = (outer, order_by_new_aggregate(query, select)) {
+                return Err(Error::AggregateOrderNonAggregated(at));
+            }
+            schemas
+        }
         _ => {
             let schema = Box::pin(static_set_schema(db, &query.body, outer, &ctes)).await?;
             (schema.clone(), schema)
@@ -22148,7 +26430,9 @@ async fn static_query_schema_scoped_inner(
                 &ctes,
                 ORDER_FUNCTIONS,
             ))
-            .await?;
+            .await
+            .map_err(ambiguous_in("order clause"))
+            .map_err(|error| unknown_table_of(error, without_from))?;
         }
     }
     if let Some(limit) = &query.limit {
@@ -22176,9 +26460,899 @@ async fn static_query_schema_scoped_inner(
     Ok(schema)
 }
 
+/// The columns of the FROM of each SELECT of `stmt` that `want` asks for,
+/// by [`crate::selectref::from_key`]: what `selectref` reads to tell a
+/// table's column from a select-list name in `GROUP BY` and `ORDER BY`. A
+/// FROM whose columns cannot be known before the query runs (or that fails)
+/// is left out; `selectref` then keeps to what it can tell without it.
+pub(crate) async fn select_sources(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+    want: fn(&Select, Option<&sqlparser::ast::OrderBy>) -> bool,
+) -> crate::selectref::Sources {
+    let mut found = Froms {
+        want,
+        sources: crate::selectref::Sources::new(),
+        schemas: None,
+    };
+    let ctes = std::collections::HashMap::new();
+    for query in child_queries(stmt) {
+        Box::pin(query_sources(db, &query, &ctes, &mut found)).await;
+    }
+    found.sources
+}
+
+/// The columns and their types of the FROM of every SELECT of `stmt`, by
+/// [`crate::selectref::from_key`], as [`select_sources`] finds them.
+pub(crate) async fn select_schemas(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+) -> std::collections::HashMap<String, Option<Schema>> {
+    let mut found = Froms {
+        want: |select, _| !select.from.is_empty(),
+        sources: crate::selectref::Sources::new(),
+        schemas: Some(std::collections::HashMap::new()),
+    };
+    let ctes = std::collections::HashMap::new();
+    for query in child_queries(stmt) {
+        Box::pin(query_sources(db, &query, &ctes, &mut found)).await;
+    }
+    found.schemas.unwrap_or_default()
+}
+
+/// The columns an INSERT, UPDATE or DELETE writes and reads outside its
+/// queries, and those of a table to be created; `None` for another statement
+/// or where they are not known.
+pub(crate) async fn statement_schema(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+) -> Option<Schema> {
+    use sqlparser::ast::{FromTable, Statement};
+    let ctes = std::collections::HashMap::new();
+    let tables: Vec<&TableWithJoins> = match stmt {
+        Statement::Insert(insert) => {
+            let name = stored_table_ident(db, &insert.table_name).ok()?;
+            return Some(catalog::load(db, &name).await.ok()?.schema.clone());
+        }
+        Statement::CreateTable(create) => {
+            let column = |c: &sqlparser::ast::ColumnDef| {
+                map_type(&c.data_type).map(|ty| ColumnDef::new(c.name.value.clone(), ty, true))
+            };
+            let columns: Result<Vec<_>> = create.columns.iter().map(column).collect();
+            return columns.ok().map(Schema::new);
+        }
+        // What a CHECK or a generated column of it may name.
+        Statement::AlterTable {
+            name, operations, ..
+        } => {
+            use sqlparser::ast::AlterTableOperation as Alter;
+            let name = stored_table_ident(db, name).ok()?;
+            let mut schema = catalog::load(db, &name).await.ok()?.schema.clone();
+            for operation in operations {
+                let (name, data_type) = match operation {
+                    Alter::AddColumn { column_def, .. } => {
+                        (&column_def.name, &column_def.data_type)
+                    }
+                    Alter::ModifyColumn {
+                        col_name,
+                        data_type,
+                        ..
+                    } => (col_name, data_type),
+                    Alter::ChangeColumn {
+                        new_name,
+                        data_type,
+                        ..
+                    } => (new_name, data_type),
+                    _ => continue,
+                };
+                let column = ColumnDef::new(name.value.clone(), map_type(data_type).ok()?, true);
+                schema
+                    .columns
+                    .retain(|c| !predicate::identifier_eq(&c.name, &column.name));
+                schema.columns.push(column);
+            }
+            return Some(schema);
+        }
+        Statement::Update { table, from, .. } => std::iter::once(table).chain(from).collect(),
+        Statement::Delete(delete) => {
+            let (FromTable::WithFromKeyword(from) | FromTable::WithoutKeyword(from)) = &delete.from;
+            match &delete.using {
+                Some(using) => using.iter().collect(),
+                None => from.iter().collect(),
+            }
+        }
+        _ => return None,
+    };
+    let mut schema = Schema::new(Vec::new());
+    for table in tables {
+        let joined = Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await;
+        schema = combined_join_schema(&schema, &joined.ok()?);
+    }
+    Some(schema)
+}
+
+/// What [`query_sources`] collects of the SELECTs `want` asks for: their
+/// columns' names, or with `schemas` the columns themselves.
+struct Froms {
+    want: fn(&Select, Option<&sqlparser::ast::OrderBy>) -> bool,
+    sources: crate::selectref::Sources,
+    schemas: Option<std::collections::HashMap<String, Option<Schema>>>,
+}
+
+/// The queries directly inside `node`, not those inside them.
+fn child_queries<T: sqlparser::ast::Visit>(node: &T) -> Vec<SqlQuery> {
+    struct Children {
+        depth: usize,
+        found: Vec<SqlQuery>,
+    }
+    impl sqlparser::ast::Visitor for Children {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+            self.depth += 1;
+            if self.depth == 1 {
+                self.found.push(query.clone());
+            }
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _query: &SqlQuery) -> ControlFlow<()> {
+            self.depth -= 1;
+            ControlFlow::Continue(())
+        }
+    }
+    let mut children = Children {
+        depth: 0,
+        found: Vec::new(),
+    };
+    let _ = node.visit(&mut children);
+    children.found
+}
+
+async fn query_sources(
+    db: &Session,
+    query: &SqlQuery,
+    inherited: &std::collections::HashMap<String, Schema>,
+    found: &mut Froms,
+) {
+    let mut ctes = inherited.clone();
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            Box::pin(query_sources(db, &cte.query, &ctes, found)).await;
+            let name = cte.alias.name.value.clone();
+            if with.recursive && query_refs_table(&cte.query, &name) {
+                continue;
+            }
+            let alias_columns = cte
+                .alias
+                .columns
+                .iter()
+                .map(|column| column.name.value.clone())
+                .collect::<Vec<_>>();
+            if let Ok(schema) =
+                Box::pin(static_query_schema_scoped(db, &cte.query, None, &ctes)).await
+            {
+                if let Ok(schema) = apply_col_aliases(schema, &alias_columns) {
+                    ctes.insert(name.to_ascii_lowercase(), schema);
+                }
+            }
+        }
+    }
+    fn branches<'a>(
+        body: &'a SetExpr,
+        selects: &mut Vec<&'a Select>,
+        nested: &mut Vec<&'a SqlQuery>,
+    ) {
+        match body {
+            SetExpr::Select(select) => selects.push(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                branches(left, selects, nested);
+                branches(right, selects, nested);
+            }
+            SetExpr::Query(query) => nested.push(query),
+            _ => {}
+        }
+    }
+    let mut selects = Vec::new();
+    let mut nested = Vec::new();
+    branches(&query.body, &mut selects, &mut nested);
+    for inner in nested {
+        Box::pin(query_sources(db, inner, &ctes, found)).await;
+    }
+    if let Some(order_by) = &query.order_by {
+        for order in &order_by.exprs {
+            for child in child_queries(&order.expr) {
+                Box::pin(query_sources(db, &child, &ctes, found)).await;
+            }
+        }
+    }
+    // The query's ORDER BY is the SELECT's when the query is one.
+    let order_by = match query.body.as_ref() {
+        SetExpr::Select(_) => query.order_by.as_ref(),
+        _ => None,
+    };
+    for select in selects {
+        if (found.want)(select, order_by) {
+            let mut source = Schema::new(Vec::new());
+            let mut known = true;
+            for table in &select.from {
+                match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+                    Ok(schema) => source = combined_join_schema(&source, &schema),
+                    Err(_) => {
+                        known = false;
+                        break;
+                    }
+                }
+            }
+            // Two FROMs written alike in different scopes (a CTE's name
+            // shadowed) are known only when they agree.
+            if let Some(schemas) = &mut found.schemas {
+                let schema = known.then_some(source);
+                schemas
+                    .entry(crate::selectref::from_key(select))
+                    .and_modify(|first| {
+                        if *first != schema {
+                            *first = None;
+                        }
+                    })
+                    .or_insert(schema);
+                for child in child_queries(select) {
+                    Box::pin(query_sources(db, &child, &ctes, found)).await;
+                }
+                continue;
+            }
+            // Read only for `HAVING`'s warning (see `selectref::Source`).
+            let tables = match known && select.having.is_some() {
+                true => Some(Box::pin(stored_tables_only(db, select, &ctes)).await),
+                false => None,
+            };
+            let columns = known.then(|| crate::selectref::Source {
+                // The columns a bare name can be: not the two a `USING` or
+                // `NATURAL` join made one of.
+                columns: source
+                    .unqualified_indices()
+                    .map(|at| &source.columns[at])
+                    .map(|column| (column.qualifier.clone(), column_name(column).to_owned()))
+                    .collect(),
+                tables,
+            });
+            match found.sources.entry(crate::selectref::from_key(select)) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(columns);
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    let both = entry.get().clone().zip(columns);
+                    entry.insert(both.and_then(|(first, second)| first.with(second)));
+                }
+            }
+        }
+        for child in child_queries(select) {
+            Box::pin(query_sources(db, &child, &ctes, found)).await;
+        }
+    }
+}
+
+/// Whether every relation of the FROM of `select` is a stored table: not a
+/// view, a CTE (of `ctes`), a derived table or an `INFORMATION_SCHEMA` one.
+async fn stored_tables_only(
+    db: &Session,
+    select: &Select,
+    ctes: &std::collections::HashMap<String, Schema>,
+) -> bool {
+    let mut factors: Vec<&TableFactor> = Vec::new();
+    for from in &select.from {
+        factors.push(&from.relation);
+        factors.extend(from.joins.iter().map(|join| &join.relation));
+    }
+    for factor in factors {
+        let TableFactor::Table { name, .. } = factor else {
+            return false;
+        };
+        if let [relation] = name.0.as_slice() {
+            if ctes.contains_key(&relation.value.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        if information_schema_view(factor).is_some() {
+            return false;
+        }
+        if local_relation(db, factor).is_some() {
+            continue;
+        }
+        let Ok(table) = stored_table_ident(db, name) else {
+            return false;
+        };
+        if !matches!(catalog::load_view(db, &table).await, Ok(None)) {
+            return false;
+        }
+    }
+    true
+}
+
 pub(crate) async fn validate_query_columns(db: &Session, query: &SqlQuery) -> Result<()> {
+    let normalized = qualifiers_normalized(query, &db.database()).map_err(|error| {
+        let Error::Catalog(CatalogError::UnknownColumn, message) = &error else {
+            return error;
+        };
+        match message
+            .strip_prefix("unknown column: ")
+            .and_then(|name| Some((name, clause_naming(query, name)?)))
+        {
+            Some((name, clause)) => {
+                let without_from = matches!(query.body.as_ref(), SetExpr::Select(select) if select.from.is_empty());
+                unknown_table_of(Error::UnknownColumnIn(name.to_string(), clause), without_from)
+            }
+            None => error,
+        }
+    })?;
+    match static_query_schema(db, &normalized, None).await {
+        Ok(_) => Ok(()),
+        // `t.nope`, as the query wrote it, not with the database it is read in.
+        Err(Error::UnknownColumnIn(name, clause)) => {
+            let prefix = format!("{}.", db.database());
+            let name = match name.strip_prefix(&prefix) {
+                Some(short) if short.contains('.') && !names_database(query, &prefix) => {
+                    short.to_string()
+                }
+                _ => name,
+            };
+            Err(Error::UnknownColumnIn(name, clause))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The clause of the innermost query in `query` that names the qualified
+/// column `name`, as MySQL's 1054 calls it.
+fn clause_naming(query: &SqlQuery, name: &str) -> Option<&'static str> {
+    use sqlparser::ast::{GroupByExpr, Visit, Visitor};
+    fn names<T: Visit>(node: &T, name: &str) -> bool {
+        sqlparser::ast::visit_expressions(node, |e| match e {
+            Expr::CompoundIdentifier(parts) if predicate::dotted(parts) == name => {
+                std::ops::ControlFlow::Break(())
+            }
+            _ => std::ops::ControlFlow::Continue(()),
+        })
+        .is_break()
+    }
+    fn in_body(body: &SetExpr, name: &str) -> Option<&'static str> {
+        match body {
+            SetExpr::Select(select) => {
+                if names(&select.projection, name) {
+                    Some("field list")
+                } else if names(&select.from, name) {
+                    Some("on clause")
+                } else if names(&select.selection, name) {
+                    Some("where clause")
+                } else if matches!(&select.group_by, GroupByExpr::Expressions(by, _) if names(by, name))
+                {
+                    Some("group statement")
+                } else if names(&select.having, name) {
+                    Some("having clause")
+                } else {
+                    None
+                }
+            }
+            SetExpr::SetOperation { left, right, .. } => {
+                in_body(left, name).or_else(|| in_body(right, name))
+            }
+            _ => None,
+        }
+    }
+    struct Find<'a>(&'a str);
+    impl Visitor for Find<'_> {
+        type Break = &'static str;
+        fn post_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<&'static str> {
+            let clause = in_body(&query.body, self.0)
+                .or_else(|| names(&query.order_by, self.0).then_some("order clause"));
+            match clause {
+                Some(clause) => ControlFlow::Break(clause),
+                None => ControlFlow::Continue(()),
+            }
+        }
+    }
+    match query.visit(&mut Find(name)) {
+        ControlFlow::Break(clause) => Some(clause),
+        ControlFlow::Continue(()) => None,
+    }
+}
+
+/// Whether `query` writes a column with its database, `prefix`.
+fn names_database(query: &SqlQuery, prefix: &str) -> bool {
+    sqlparser::ast::visit_expressions(query, |e| match e {
+        Expr::CompoundIdentifier(parts)
+            if parts.len() == 3
+                && prefix
+                    .strip_suffix('.')
+                    .is_some_and(|name| parts[0].value.eq_ignore_ascii_case(name)) =>
+        {
+            std::ops::ControlFlow::Break(())
+        }
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break()
+}
+
+/// The names `stmt` uses -- tables, columns, functions -- without running it:
+/// what MySQL checks when it prepares a statement. The errors are those the
+/// statement's execution gives. A part this does not read passes.
+///
+/// `order_by` is an UPDATE's, which the parser does not keep in it.
+pub(crate) async fn check_statement_names(
+    db: &Session,
+    stmt: &sqlparser::ast::Statement,
+    order_by: &[OrderByExpr],
+) -> Result<()> {
+    use sqlparser::ast::Statement;
+    match stmt {
+        Statement::Query(q) => check_query_names(db, q).await,
+        Statement::CreateView { query: q, .. } => {
+            let mut q = q.clone();
+            crate::sessfn::call_current_user(&mut *q);
+            check_query_names(db, &q).await
+        }
+        Statement::CreateTable(create) => {
+            if let Some(like) = &create.like {
+                let like = stored_table_ident(db, like)?;
+                return catalog::load(db, &like).await.map(|_| ());
+            }
+            match &create.query {
+                Some(q) => check_query_names(db, q).await,
+                None => Ok(()),
+            }
+        }
+        Statement::Explain { statement, .. } => {
+            Box::pin(check_statement_names(db, statement, order_by)).await
+        }
+        Statement::Insert(insert) => check_insert_names(db, insert).await,
+        Statement::Update {
+            table,
+            assignments,
+            from: None,
+            selection,
+            ..
+        } => {
+            let none = std::collections::HashMap::new();
+            let schema = target_schema(db, std::slice::from_ref(table)).await?;
+            for assignment in assignments {
+                check_assignment(db, assignment, &schema, &schema).await?;
+            }
+            if let Some(selection) = selection {
+                validate_expression_columns(db, selection, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("where clause"))?;
+            }
+            for order in order_by {
+                validate_expression_columns(db, &order.expr, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("order clause"))?;
+            }
+            Ok(())
+        }
+        Statement::Delete(delete) => {
+            let none = std::collections::HashMap::new();
+            let (sqlparser::ast::FromTable::WithFromKeyword(from)
+            | sqlparser::ast::FromTable::WithoutKeyword(from)) = &delete.from;
+            // `DELETE FROM a USING a JOIN b`: the tables read are `USING`'s.
+            let read = delete.using.as_ref().unwrap_or(from);
+            let schema = target_schema(db, read).await?;
+            let relations: Option<Vec<ObjectName>> = read
+                .iter()
+                .flat_map(|t| {
+                    std::iter::once(&t.relation).chain(t.joins.iter().map(|j| &j.relation))
+                })
+                .map(|factor| factor_qualifier_object(db, factor))
+                .collect();
+            let parts = |name: &ObjectName| -> Vec<String> {
+                name.0.iter().map(|part| part.value.clone()).collect()
+            };
+            if let Some(relations) = relations {
+                for table in &delete.tables {
+                    let table = parts(table);
+                    if !relations
+                        .iter()
+                        .any(|relation| qualifier_component_suffix(&parts(relation), &table))
+                    {
+                        return Err(no_delete_target(&table));
+                    }
+                }
+            }
+            if let Some(selection) = &delete.selection {
+                validate_expression_columns(db, selection, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("where clause"))?;
+            }
+            for order in &delete.order_by {
+                validate_expression_columns(db, &order.expr, &schema, None, &none, ROW_FUNCTIONS)
+                    .await
+                    .map_err(ambiguous_in("order clause"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn check_query_names(db: &Session, query: &SqlQuery) -> Result<()> {
+    // `ai_embed('text')` is the vector by the time names are checked.
+    let embeds = sqlparser::ast::visit_expressions(query, |e| match e {
+        Expr::Function(f) if function_name(f) == "ai_embed" => std::ops::ControlFlow::Break(()),
+        _ => std::ops::ControlFlow::Continue(()),
+    })
+    .is_break();
+    if embeds {
+        return Ok(());
+    }
+    Box::pin(validate_query_columns(db, query)).await
+}
+
+/// `DELETE zz FROM t JOIN u ...`, where `zz` is neither.
+fn no_delete_target(table: &[String]) -> Error {
+    Error::Raised(
+        1109,
+        format!("Unknown table '{}' in MULTI DELETE", table.join(".")),
+    )
+}
+
+/// The columns of the tables an UPDATE or DELETE names, by their aliases.
+async fn target_schema(db: &Session, tables: &[TableWithJoins]) -> Result<Schema> {
+    let none = std::collections::HashMap::new();
+    let mut schema = Schema::new(Vec::new());
+    for table in tables {
+        let joined = Box::pin(static_table_with_joins_schema(db, table, None, &none)).await?;
+        schema = combined_join_schema(&schema, &joined);
+    }
+    Ok(schema)
+}
+
+/// `column = value` of an UPDATE or an upsert: a column of `targets`, and a
+/// value over `source`.
+async fn check_assignment(
+    db: &Session,
+    assignment: &sqlparser::ast::Assignment,
+    targets: &Schema,
+    source: &Schema,
+) -> Result<()> {
+    let sqlparser::ast::AssignmentTarget::ColumnName(name) = &assignment.target else {
+        return Ok(());
+    };
+    let target = match name.0.as_slice() {
+        [column] => Expr::Identifier(column.clone()),
+        parts => Expr::CompoundIdentifier(parts.to_vec()),
+    };
+    let none = std::collections::HashMap::new();
+    for (expression, schema) in [(&target, targets), (&assignment.value, source)] {
+        // `SET c = DEFAULT`.
+        if std::ptr::eq(expression, &assignment.value) && is_default_keyword(expression) {
+            continue;
+        }
+        Box::pin(validate_expression_columns(
+            db,
+            expression,
+            schema,
+            None,
+            &none,
+            ROW_FUNCTIONS,
+        ))
+        .await
+        .map_err(ambiguous_in("field list"))?;
+    }
+    Ok(())
+}
+
+/// The names of an INSERT or REPLACE: its table, its column list, how many
+/// values each row has, and what they and an `ON DUPLICATE KEY UPDATE` read.
+async fn check_insert_names(db: &Session, insert: &sqlparser::ast::Insert) -> Result<()> {
+    let table = stored_table_ident(db, &insert.table_name)?;
+    if catalog::load_view(db, &table).await?.is_some() {
+        return Ok(());
+    }
+    let def = catalog::load(db, &table).await?;
+    // The table's columns, as `t.c` and `c` name them.
+    let relation = vec![insert
+        .table_name
+        .0
+        .last()
+        .map_or_else(String::new, |name| name.value.clone())];
+    let mut schema = def.schema.clone();
+    for column in &mut schema.columns {
+        column.name = format!("{}.{}", relation[0], column.name);
+        column.qualifier = relation.clone();
+    }
+    for column in &insert.columns {
+        if !def
+            .schema
+            .columns
+            .iter()
+            .any(|c| predicate::identifier_eq(&c.name, &column.value))
+        {
+            return Err(Error::UnknownColumnIn(column.value.clone(), "field list"));
+        }
+    }
+    let width = if insert.columns.is_empty() {
+        schema.columns.len()
+    } else {
+        insert.columns.len()
+    };
+    let count = |given: usize, row: usize| {
+        if given == width {
+            return Ok(());
+        }
+        Err(Error::Raised(
+            1136,
+            format!("Column count doesn't match value count at row {row}"),
+        ))
+    };
+    let none = std::collections::HashMap::new();
+    let mut from_values = false;
+    if let Some(source) = insert.source.as_deref() {
+        match source.body.as_ref() {
+            SetExpr::Values(values) => {
+                from_values = true;
+                for (row, values) in values.rows.iter().enumerate() {
+                    // `VALUES ()` is every column's default.
+                    if !(values.is_empty() && insert.columns.is_empty()) {
+                        count(values.len(), row + 1)?;
+                    }
+                }
+                for value in values.rows.iter().flatten() {
+                    // Literals and parameters, nearly always.
+                    if matches!(value, Expr::Value(_)) || is_default_keyword(value) {
+                        continue;
+                    }
+                    Box::pin(validate_expression_columns(
+                        db,
+                        value,
+                        &schema,
+                        None,
+                        &none,
+                        ROW_FUNCTIONS,
+                    ))
+                    .await
+                    .map_err(ambiguous_in("field list"))?;
+                }
+            }
+            _ => {
+                let normalized = qualifiers_normalized(source, &db.database())?;
+                let selected = static_query_schema(db, &normalized, None).await?;
+                count(selected.columns.len(), 1)?;
+            }
+        }
+    }
+    // Over a query or a row alias, an update reads more than the table: only
+    // the columns it sets are checked.
+    if let Some(sqlparser::ast::OnInsert::DuplicateKeyUpdate(assignments)) = &insert.on {
+        let plain = from_values && insert.insert_alias.is_none();
+        for assignment in assignments {
+            let mut assignment = assignment.clone();
+            if plain {
+                // `VALUES(c)` is the value for `c`.
+                let _ = sqlparser::ast::visit_expressions_mut(&mut assignment.value, |e| {
+                    let column = match &*e {
+                        Expr::Function(f) if function_name(f) == "values" => {
+                            predicate::function_arg_exprs(f)
+                                .ok()
+                                .filter(|args| args.len() == 1)
+                                .map(|args| args[0].clone())
+                        }
+                        _ => None,
+                    };
+                    if let Some(column) = column {
+                        *e = column;
+                    }
+                    std::ops::ControlFlow::<()>::Continue(())
+                });
+            }
+            if !plain {
+                assignment.value = Expr::Value(sqlparser::ast::Value::Null);
+            }
+            check_assignment(db, &assignment, &schema, &schema).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The bare word `DEFAULT`, which the parser reads as a name.
+fn is_default_keyword(e: &Expr) -> bool {
+    matches!(e, Expr::Identifier(name)
+        if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("default"))
+}
+
+/// Give the columns of a view's query the names of the view's column list:
+/// the first SELECT's items, which name a `UNION`'s columns too, as aliases;
+/// one with a `*` as a derived table's columns. 1353 where the list has
+/// another number of names, 1060 where it has one twice.
+/// `query`, a view's, with the columns a `*` stands for in its place, as
+/// MySQL stores a view: a column its tables get, lose or move later does not
+/// change the view's. It is left as it is where they cannot be named.
+async fn wildcards_named(db: &Session, query: SqlQuery) -> Result<SqlQuery> {
+    use sqlparser::ast::{JoinConstraint, JoinOperator, SelectItem};
+    fn selects<'a>(body: &'a mut SetExpr, out: &mut Vec<&'a mut Select>) {
+        match body {
+            SetExpr::Select(select) => out.push(select),
+            SetExpr::SetOperation { left, right, .. } => {
+                selects(left, out);
+                selects(right, out);
+            }
+            SetExpr::Query(query) => selects(&mut query.body, out),
+            _ => {}
+        }
+    }
+    let wild = |item: &SelectItem| {
+        matches!(
+            item,
+            SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)
+        )
+    };
+    async fn columns(db: &Session, query: &SqlQuery) -> Result<Vec<ColumnDef>> {
+        let query = qualifiers_normalized(query, &db.database())?;
+        let schema = Box::pin(static_query_schema(db, &query, None)).await?;
+        let shown = schema.unqualified_indices();
+        Ok(shown.map(|i| schema.columns[i].clone()).collect())
+    }
+    async fn from_columns(
+        db: &Session,
+        query: &SqlQuery,
+        item: &SelectItem,
+    ) -> Result<Vec<ColumnDef>> {
+        let query = qualifiers_normalized(query, &db.database())?;
+        let mut source = Schema::new(Vec::new());
+        if let SetExpr::Select(select) = query.body.as_ref() {
+            for table in &select.from {
+                let ctes = std::collections::HashMap::new();
+                let joined = Box::pin(static_table_with_joins_schema(db, table, None, &ctes));
+                let depth = std::cell::Cell::new(0);
+                let joined = QUERY_NESTING.scope(depth, joined).await;
+                let joined = joined?;
+                source = combined_join_schema(&source, &joined);
+            }
+        }
+        let of = match item {
+            SelectItem::QualifiedWildcard(name, _) => name.0.last(),
+            _ => None,
+        };
+        let shown: Vec<usize> = match of {
+            None => source.unqualified_indices().collect(),
+            Some(_) => (0..source.columns.len()).collect(),
+        };
+        Ok(shown
+            .into_iter()
+            .map(|i| source.columns[i].clone())
+            .filter(|column| {
+                of.is_none_or(|of| {
+                    let table = column.qualifier.last();
+                    table.is_some_and(|table| predicate::identifier_eq(table, &of.value))
+                })
+            })
+            .collect())
+    }
+    let mut named = query.clone();
+    let mut found = Vec::new();
+    selects(&mut named.body, &mut found);
+    let mut changed = false;
+    for select in found {
+        // The shared column of a RIGHT JOIN ... USING is the right table's.
+        let right_shared = select.from.iter().flat_map(|from| &from.joins).any(|join| {
+            matches!(
+                &join.join_operator,
+                JoinOperator::RightOuter(JoinConstraint::Using(_) | JoinConstraint::Natural)
+            )
+        });
+        if right_shared || !select.projection.iter().any(wild) {
+            continue;
+        }
+        let mut items = Vec::new();
+        for item in &select.projection {
+            if !wild(item) {
+                items.push(item.clone());
+                continue;
+            }
+            let mut only = parse_query("SELECT 1")?;
+            only.with = query.with.clone();
+            if let SetExpr::Select(body) = only.body.as_mut() {
+                body.projection = vec![item.clone()];
+                body.from = select.from.clone();
+            }
+            // The FROM's own columns know their tables; one that reads a
+            // common table expression is typed as a query.
+            let columns = match query.with.is_none() {
+                true => from_columns(db, &only, item).await,
+                false => columns(db, &only).await,
+            };
+            let Ok(columns) = columns else {
+                return Ok(query);
+            };
+            let quoted = |name: &str| Ident::with_quote('`', name.replace('`', "``"));
+            for column in columns {
+                items.push(SelectItem::UnnamedExpr(match column.qualifier.last() {
+                    Some(table) => {
+                        Expr::CompoundIdentifier(vec![quoted(table), quoted(column_name(&column))])
+                    }
+                    None => Expr::Identifier(quoted(column_name(&column))),
+                }));
+            }
+        }
+        select.projection = items;
+        changed = true;
+    }
+    if !changed {
+        return Ok(query);
+    }
+    // As it is read back, with the names' quotes; and only where it is the
+    // same query still.
+    let Ok(named) = parse_query(&named.to_string()) else {
+        return Ok(query);
+    };
+    let names = |columns: Vec<ColumnDef>| -> Vec<String> {
+        columns.into_iter().map(|column| column.name).collect()
+    };
+    let before = columns(db, &query).await.map(names);
+    let after = columns(db, &named).await.map(names);
+    Ok(match (before, after) {
+        (Ok(before), Ok(after)) if before == after => named,
+        _ => query,
+    })
+}
+
+async fn name_view_columns(
+    db: &Session,
+    query: &mut SqlQuery,
+    columns: &[sqlparser::ast::ViewColumnDef],
+) -> Result<()> {
+    use sqlparser::ast::SelectItem;
     let normalized = qualifiers_normalized(query, &db.database())?;
-    static_query_schema(db, &normalized, None).await.map(|_| ())
+    let schema = Box::pin(static_query_schema(db, &normalized, None)).await?;
+    if schema.unqualified_indices().count() != columns.len() {
+        return Err(Error::ColumnNameCount);
+    }
+    for (at, column) in columns.iter().enumerate() {
+        let twice = columns[..at]
+            .iter()
+            .any(|other| predicate::identifier_eq(&other.name.value, &column.name.value));
+        if twice {
+            return Err(Error::Duplicate(
+                DuplicateError::ColumnName,
+                format!("Duplicate column name '{}'", column.name.value),
+            ));
+        }
+    }
+    fn first_select(body: &mut SetExpr) -> Option<&mut Select> {
+        match body {
+            SetExpr::Select(select) => Some(select),
+            SetExpr::SetOperation { left, .. } => first_select(left),
+            SetExpr::Query(query) => first_select(&mut query.body),
+            _ => None,
+        }
+    }
+    let items = first_select(&mut query.body)
+        .map(|select| &mut select.projection)
+        .filter(|items| {
+            items.len() == columns.len()
+                && items.iter().all(|item| {
+                    matches!(
+                        item,
+                        SelectItem::UnnamedExpr(_) | SelectItem::ExprWithAlias { .. }
+                    )
+                })
+        });
+    if let Some(items) = items {
+        for (item, column) in items.iter_mut().zip(columns) {
+            if let SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } = &*item {
+                *item = SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: column.name.clone(),
+                };
+            }
+        }
+        return Ok(());
+    }
+    let names = columns
+        .iter()
+        .map(|column| Ident::with_quote('`', column.name.value.replace('`', "``")).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    *query = parse_query(&format!(
+        "SELECT * FROM ({query}) AS `__elyra_view` ({names})"
+    ))?;
+    Ok(())
 }
 
 /// `CREATE VIEW name [(cols)] AS SELECT ...` — store the view's SELECT text.
@@ -22189,7 +27363,10 @@ pub async fn create_view(
     query: &SqlQuery,
     or_replace: bool,
 ) -> Result<QueryResult> {
-    let name = stored_table_ident(db, name)?;
+    let name = object_ident(db, name)?;
+    if crate::session::is_temp_table_name(&name) {
+        return Err(Error::WrongTableName(name));
+    }
     if catalog::exists(db, &name).await? {
         return Err(Error::Catalog(
             CatalogError::Exists,
@@ -22202,44 +27379,21 @@ pub async fn create_view(
             format!("view already exists: {name}"),
         ));
     }
-    validated_query_relations(db, query, Some(&name)).await?;
-    validate_query_columns(db, query).await?;
+    let mut q = query.clone();
+    crate::sessfn::keeping_column_names(&mut q, crate::sessfn::call_current_user);
+    validated_query_relations(db, &q, Some(&name)).await?;
+    validate_query_columns(db, &q).await?;
+    q = Box::pin(wildcards_named(db, q)).await?;
 
     // Apply an explicit column list by aliasing the projection.
-    let mut q = query.clone();
     if !columns.is_empty() {
-        if let SetExpr::Select(select) = q.body.as_mut() {
-            use sqlparser::ast::SelectItem;
-            if select.projection.len() != columns.len() {
-                return Err(Error::Query(
-                    "view column count does not match the query".into(),
-                ));
-            }
-            for (item, col) in select.projection.iter_mut().zip(columns.iter()) {
-                let expr = match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        e.clone()
-                    }
-                    _ => {
-                        return Err(Error::Unsupported(
-                            "view column list requires explicit projection expressions".into(),
-                        ))
-                    }
-                };
-                *item = SelectItem::ExprWithAlias {
-                    expr,
-                    alias: col.name.clone(),
-                };
-            }
-        }
+        name_view_columns(db, &mut q, columns).await?;
     }
 
     // Who the view runs as: the `DEFINER` clause, or whoever creates it.
     let clauses = db.take_view_clauses().unwrap_or_default();
     let security = crate::definer::ViewSecurity {
-        definer: clauses
-            .definer
-            .unwrap_or_else(|| format!("{}@%", db.identity().user)),
+        definer: clauses.definer.unwrap_or_else(|| db.current_account()),
         invoker: clauses.invoker,
     };
     db.commit_write(
@@ -22358,7 +27512,16 @@ async fn view_factor(db: &Session, tf: &TableFactor) -> Result<bool> {
 /// `CONCAT`; this reads one stored before as MySQL would have stored it,
 /// taking `||` in the session's mode, which is all that is known of the mode
 /// it was created in.
-fn parse_view_query(db: &Session, sql: &str) -> Result<SqlQuery> {
+pub(crate) fn parse_view_query(db: &Session, sql: &str) -> Result<SqlQuery> {
+    let mut query = parse_view_query_as_written(db, sql)?;
+    // `ANY_VALUE(x)` is `x` (see `fullgroup`), checked where the view is used.
+    crate::fullgroup::strip_any_value(&mut query);
+    Ok(query)
+}
+
+/// [`parse_view_query`] with its `ANY_VALUE()` calls kept, for the
+/// `ONLY_FULL_GROUP_BY` check.
+pub(crate) fn parse_view_query_as_written(db: &Session, sql: &str) -> Result<SqlQuery> {
     let mut query = parse_query(sql)?;
     crate::sessfn::keeping_column_names(&mut query, |query| {
         crate::rewrite_pipes(query, db.pipes_as_concat())
@@ -22370,32 +27533,149 @@ async fn expand_view_factor(db: &Session, tf: &mut TableFactor) -> Result<()> {
     if information_schema_view(tf).is_some() || names_local_relation(tf) {
         return Ok(());
     }
-    if let TableFactor::Table { name, alias, .. } = tf {
+    if let TableFactor::Table { name, .. } = tf {
         let table = stored_table_ident(db, name)?;
         if let Some(sql) = catalog::load_view(db, &table).await? {
-            let mut vq = parse_view_query(db, &sql)?;
-            // `CURRENT_USER()` in a view is its definer's account, or, `SQL
-            // SECURITY INVOKER`, the invoker's; `USER()` is the connection's.
-            let security = view_security(db, &table).await?;
-            let definer = if security.invoker {
-                db.definer().map(str::to_string)
-            } else {
-                Some(security.definer)
-            };
-            crate::sessfn::keeping_column_names(&mut vq, |vq| {
-                crate::sessfn::rewrite_identity(vq, &db.identity(), definer.as_deref())
-            });
-            let al = alias.clone().unwrap_or_else(|| sqlparser::ast::TableAlias {
-                name: sqlparser::ast::Ident::new(table),
-                columns: Vec::new(),
-            });
-            *tf = TableFactor::Derived {
-                lateral: false,
-                subquery: Box::new(vq),
-                alias: Some(al),
-            };
+            let query = expanded_view(db, &table, &sql, None, 0).await?;
+            derive_view(tf, table, query);
         }
     }
+    Ok(())
+}
+
+/// Replace `tf`, which names the view `table`, by its query.
+fn derive_view(tf: &mut TableFactor, table: String, query: SqlQuery) {
+    let TableFactor::Table { alias, .. } = tf else {
+        return;
+    };
+    let alias = alias.take().unwrap_or_else(|| sqlparser::ast::TableAlias {
+        name: sqlparser::ast::Ident::new(table),
+        columns: Vec::new(),
+    });
+    *tf = TableFactor::Derived {
+        lateral: false,
+        subquery: Box::new(query),
+        alias: Some(alias),
+    };
+}
+
+/// The query of the view `table`, whose stored text is `sql`, as whom it runs
+/// as reads it. `outer` is whom the view around it runs as, `depth` views
+/// down: an INVOKER view in it is read by that account.
+async fn expanded_view(
+    db: &Session,
+    table: &str,
+    sql: &str,
+    outer: Option<&str>,
+    depth: usize,
+) -> Result<SqlQuery> {
+    let mut vq = parse_view_query(db, sql)?;
+    // `CURRENT_USER()` in a view is its definer's account, or, `SQL
+    // SECURITY INVOKER`, the invoker's; `USER()` is the connection's.
+    let recorded = recorded_view_security(db, table).await?;
+    let runs_as = match &recorded {
+        Some(security) if security.invoker => outer.map(str::to_string),
+        Some(security) => Some(security.definer.clone()),
+        // One from before definers were recorded: its functions are called
+        // by whoever reads it, as they were.
+        None => None,
+    };
+    let definer = match (&recorded, &runs_as) {
+        (None, _) => Some(crate::definer::ViewSecurity::legacy().definer),
+        (_, Some(definer)) if crate::contains_ci(sql, "current_user") => {
+            Some(crate::users::matched_definer(db, definer.clone()).await?)
+        }
+        (_, Some(definer)) => Some(definer.clone()),
+        (_, None) => db.definer().map(|account| account.to_string()),
+    };
+    crate::sessfn::keeping_column_names(&mut vq, |vq| {
+        crate::sessfn::rewrite_identity(vq, &db.identity(), definer.as_deref(), &db.current_role());
+        if let Some(definer) = &runs_as {
+            crate::storedfn::tag_calls(vq, definer);
+        }
+    });
+    if let Some(definer) = &runs_as {
+        expand_invoker_views(db, &mut vq, definer, depth).await?;
+    }
+    Ok(vq)
+}
+
+/// Expand the INVOKER views `query` reads, that of a view that runs as
+/// `definer`, now: when the query runs, whom they are read by is no longer
+/// known.
+async fn expand_invoker_views(
+    db: &Session,
+    query: &mut SqlQuery,
+    definer: &str,
+    depth: usize,
+) -> Result<()> {
+    use sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
+    use std::ops::ControlFlow;
+    const MAX_DEPTH: usize = 32;
+    #[derive(Default)]
+    struct Names {
+        tables: Vec<sqlparser::ast::ObjectName>,
+        /// `WITH name`: no view, whatever views there are.
+        local: Vec<String>,
+    }
+    impl Visitor for Names {
+        type Break = ();
+        fn pre_visit_query(&mut self, query: &SqlQuery) -> ControlFlow<()> {
+            for cte in query.with.iter().flat_map(|with| &with.cte_tables) {
+                self.local.push(cte.alias.name.value.to_lowercase());
+            }
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_relation(&mut self, name: &sqlparser::ast::ObjectName) -> ControlFlow<()> {
+            self.tables.push(name.clone());
+            ControlFlow::Continue(())
+        }
+    }
+    let mut names = Names::default();
+    let _ = Visit::visit(&*query, &mut names);
+    let mut views = std::collections::HashMap::new();
+    for name in names.tables {
+        let local = name.0.len() == 1 && names.local.contains(&name.0[0].value.to_lowercase());
+        let Ok(table) = stored_table_ident(db, &name) else {
+            continue;
+        };
+        if local || views.contains_key(&name.to_string()) {
+            continue;
+        }
+        let Some(sql) = catalog::load_view(db, &table).await? else {
+            continue;
+        };
+        if !recorded_view_security(db, &table)
+            .await?
+            .is_some_and(|security| security.invoker)
+        {
+            continue;
+        }
+        if depth >= MAX_DEPTH {
+            return Err(Error::Query(format!(
+                "view {table} nests more than {MAX_DEPTH} views deep"
+            )));
+        }
+        let expanded = Box::pin(expanded_view(db, &table, &sql, Some(definer), depth + 1)).await?;
+        views.insert(name.to_string(), (table, expanded));
+    }
+    if views.is_empty() {
+        return Ok(());
+    }
+    struct Expand(std::collections::HashMap<String, (String, SqlQuery)>);
+    impl VisitorMut for Expand {
+        type Break = ();
+        // Once its own parts are done: what is put in is done already.
+        fn post_visit_table_factor(&mut self, tf: &mut TableFactor) -> ControlFlow<()> {
+            if let TableFactor::Table { name, .. } = &*tf {
+                if let Some((table, query)) = self.0.get(&name.to_string()).cloned() {
+                    derive_view(tf, table, query);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let _ = VisitMut::visit(query, &mut Expand(views));
     Ok(())
 }
 
@@ -22420,18 +27700,53 @@ pub(crate) fn parse_query(sql: &str) -> Result<SqlQuery> {
     let kept = crate::sqllex::keep_like_escapes(sql);
     let sql = kept.as_deref().unwrap_or(sql);
     let dialect = crate::dialect::MySqlDialect {};
-    let stmts = crate::opprec::parse_sql(&dialect, sql).map_err(|e| Error::Parse(e.to_string()))?;
+    let mut stmts = match crate::opprec::parse_sql(&dialect, sql) {
+        Ok(stmts) => stmts,
+        // `WITH ROLLUP`, as in `Engine::parse_frontend`.
+        Err(e) if crate::contains_ci(sql, "rollup") => {
+            crate::opprec::parse_sql(&crate::dialect::GenericDialect {}, sql)
+                .map_err(|_| Error::Parse(e.to_string()))?
+        }
+        Err(e) => return Err(Error::Parse(e.to_string())),
+    };
+    crate::rowcmp::lower(&mut stmts)?;
     match stmts.into_iter().next() {
         Some(sqlparser::ast::Statement::Query(mut q)) => {
             crate::nestjoin::flatten(&mut q);
+            predicate::separate_random(&mut q);
             Ok(*q)
         }
         _ => Err(Error::Query("view definition is not a query".into())),
     }
 }
 
+/// `expr` as the text a definition stores, which [`parse_scalar_expr`] reads
+/// as the same expression: with the backslashes of its strings doubled, which
+/// the parser's own text leaves as they are. `DEFAULT 'a\\\\b'` came back as
+/// `ab`.
+pub(crate) fn stored_expr(expr: &Expr) -> String {
+    let mut expr = expr.clone();
+    let _ = sqlparser::ast::visit_expressions_mut(&mut expr, |e| {
+        if let Expr::Value(
+            sqlparser::ast::Value::SingleQuotedString(text)
+            | sqlparser::ast::Value::DoubleQuotedString(text),
+        )
+        | Expr::IntroducedString {
+            value:
+                sqlparser::ast::Value::SingleQuotedString(text)
+                | sqlparser::ast::Value::DoubleQuotedString(text),
+            ..
+        } = e
+        {
+            *text = text.replace('\\', "\\\\");
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    expr.to_string()
+}
+
 /// Parse a scalar expression (for stored defaults / generated columns).
-fn parse_scalar_expr(sql: &str) -> Result<Expr> {
+pub(crate) fn parse_scalar_expr(sql: &str) -> Result<Expr> {
     use sqlparser::ast::SelectItem;
     let q = parse_query(&format!("SELECT {sql}"))?;
     if let SetExpr::Select(sel) = q.body.as_ref() {
@@ -22593,7 +27908,41 @@ async fn execute_recursive_cte(
     Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
+/// Bytes a recursive CTE may hold in memory (`ELYRASQL_CTE_MAX_BYTES`,
+/// default 1 GiB, at least 1 MiB). Its rows are held until the statement
+/// ends, and a recursive term that multiplies them -- a cross join with two
+/// rows doubles them each iteration -- reaches any memory well within
+/// `@@cte_max_recursion_depth`: the process was killed instead.
+fn cte_max_bytes() -> usize {
+    #[cfg(test)]
+    if let Some(bytes) = CTE_MAX_BYTES_FOR_TEST.with(|bytes| bytes.get()) {
+        return bytes;
+    }
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<usize> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        std::env::var("ELYRASQL_CTE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&n| n >= 1 << 20)
+            .unwrap_or(1 << 30)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own `cte_max_bytes`, for this thread.
+    pub(crate) static CTE_MAX_BYTES_FOR_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// Fixpoint materialisation of a recursive CTE into an owned temporary table.
+///
+/// A `LIMIT` / `OFFSET` on the CTE's body applies to all its rows, once, and
+/// ends the recursion as soon as that many exist (MySQL 8.0.19 and later); an
+/// `ORDER BY` on it is 1235, as in MySQL. They used to be copied into the
+/// anchor and the recursive term, so `LIMIT 5 OFFSET 1` skipped the anchor's
+/// one row and returned none, and a `LIMIT` without a `WHERE` never ended.
 async fn materialize_recursive(
     db: &Session,
     vindex: &VectorRegistry,
@@ -22602,7 +27951,20 @@ async fn materialize_recursive(
     alias_cols: &[String],
     created: &mut Vec<String>,
 ) -> Result<String> {
-    const MAX_ITERS: usize = 1000;
+    if body.order_by.is_some() {
+        return Err(Error::Unsupported(
+            "ORDER BY over UNION in recursive Common Table Expression".into(),
+        ));
+    }
+    let max_depth = db.cte_max_recursion_depth();
+    let limit = body.limit.as_ref().map(eval_usize).transpose()?;
+    let offset = match &body.offset {
+        Some(offset) => eval_usize(&offset.value)?,
+        None => 0,
+    };
+    // How many rows the CTE needs; it generates no more.
+    let wanted = limit.map(|limit| offset.saturating_add(limit));
+    let max_bytes = cte_max_bytes();
     let (distinct, anchor_q, rec_q) = split_recursive(body, cname)?;
 
     let (schema, anchor_rows) = run_subquery_schema(db, vindex, &anchor_q).await?;
@@ -22616,12 +27978,40 @@ async fn materialize_recursive(
     let temp = new_working_relation(db, cname, &schema);
     created.push(temp.clone());
 
-    let row_key = |r: &[Value]| -> Vec<u8> { Value::row_collation_key(r) };
+    // Distinct under each column's collation (see `execute_set_query`).
+    let collations: Vec<elyra_core::Collation> =
+        schema.columns.iter().map(|c| c.collation).collect();
+    let row_key = |r: &[Value]| -> Vec<u8> { Value::row_collation_key_coll(r, &collations) };
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut all_rows: Vec<Vec<Value>> = Vec::new();
     let mut frontier: Vec<Vec<Value>> = Vec::new();
+    let mut held_bytes = 0usize;
+    // Keep `row` if it is new (UNION DISTINCT), counting what it holds.
+    let mut keep = |row: &[Value], seen: &mut std::collections::HashSet<Vec<u8>>| -> Result<bool> {
+        let mut bytes = estimated_row_bytes(row);
+        if distinct {
+            let key = row_key(row);
+            bytes += key.len() + 32;
+            if !seen.insert(key) {
+                return Ok(false);
+            }
+        }
+        held_bytes = held_bytes.saturating_add(bytes);
+        if held_bytes > max_bytes {
+            return Err(Error::Query(format!(
+                "recursive CTE '{cname}' would hold more than {} MiB \
+                 (ELYRASQL_CTE_MAX_BYTES); bound the recursion with a WHERE \
+                 or LIMIT, or raise the limit",
+                max_bytes >> 20
+            )));
+        }
+        Ok(true)
+    };
     for r in anchor_rows {
-        if !distinct || seen.insert(row_key(&r)) {
+        if wanted.is_some_and(|wanted| all_rows.len() >= wanted) {
+            break;
+        }
+        if keep(&r, &mut seen)? {
             all_rows.push(r.clone());
             frontier.push(r);
         }
@@ -22638,21 +28028,23 @@ async fn materialize_recursive(
         )));
     }
 
-    let mut iters = 0;
-    while !frontier.is_empty() {
+    let mut iters = 0usize;
+    while !frontier.is_empty() && !wanted.is_some_and(|wanted| all_rows.len() >= wanted) {
         iters += 1;
-        if iters > MAX_ITERS {
-            return Err(Error::Query(format!(
-                "recursive CTE '{cname}' exceeded {MAX_ITERS} iterations"
-            )));
+        if iters > max_depth {
+            return Err(Error::CteRecursionDepth(iters));
         }
+        db.check_stopped()?;
         // The recursive term sees only the previous iteration's rows.
         set_working_rows(db, &temp, &schema, &frontier)?;
 
         let new_rows = run_subquery(db, vindex, &rec_q).await?;
         let mut fresh: Vec<Vec<Value>> = Vec::new();
         for r in new_rows {
-            if !distinct || seen.insert(row_key(&r)) {
+            if wanted.is_some_and(|wanted| all_rows.len() + fresh.len() >= wanted) {
+                break;
+            }
+            if keep(&r, &mut seen)? {
                 fresh.push(r);
             }
         }
@@ -22663,8 +28055,9 @@ async fn materialize_recursive(
         frontier = fresh;
     }
 
-    // Final contents: the full accumulated set.
-    set_working_rows(db, &temp, &schema, &all_rows)?;
+    // Final contents: the accumulated rows, past the OFFSET.
+    let from = offset.min(all_rows.len());
+    set_working_rows(db, &temp, &schema, &all_rows[from..])?;
     Ok(temp)
 }
 
@@ -22732,20 +28125,48 @@ fn split_recursive(body: &SqlQuery, cname: &str) -> Result<(bool, SqlQuery, SqlQ
         SetQuantifier::All | SetQuantifier::AllByName
     );
 
+    // The body's ORDER BY / LIMIT / OFFSET are the whole CTE's, applied once
+    // by `materialize_recursive`, not each part's.
     let wrap = |b: &SetExpr| -> SqlQuery {
         let mut q = body.clone();
         q.body = Box::new(b.clone());
         q.with = None;
+        q.order_by = None;
+        q.limit = None;
+        q.offset = None;
+        q.fetch = None;
+        q.limit_by = Vec::new();
         q
     };
     let left_rec = setexpr_refs_table(left, cname);
     let right_rec = setexpr_refs_table(right, cname);
+    if (left_rec && body_has_window(left)) || (right_rec && body_has_window(right)) {
+        return Err(Error::Raised(
+            3575,
+            format!(
+                "Recursive Common Table Expression '{cname}' can contain neither aggregation nor \
+                 window functions in recursive query block"
+            ),
+        ));
+    }
     match (left_rec, right_rec) {
         (false, true) => Ok((distinct, wrap(left), wrap(right))),
         (true, false) => Ok((distinct, wrap(right), wrap(left))),
         _ => Err(Error::Unsupported(
             "recursive CTE must have exactly one self-referencing branch".into(),
         )),
+    }
+}
+
+/// Whether a SELECT of `body`, other than a parenthesized one, computes a
+/// window function.
+fn body_has_window(body: &SetExpr) -> bool {
+    match body {
+        SetExpr::Select(select) => projection_has_window(&select.projection),
+        SetExpr::SetOperation { left, right, .. } => {
+            body_has_window(left) || body_has_window(right)
+        }
+        _ => false,
     }
 }
 
@@ -23367,11 +28788,7 @@ fn apply_col_aliases(mut schema: Schema, alias_cols: &[String]) -> Result<Schema
         return Ok(schema);
     }
     if alias_cols.len() != schema.columns.len() {
-        return Err(Error::Query(format!(
-            "column alias count {} does not match query column count {}",
-            alias_cols.len(),
-            schema.columns.len()
-        )));
+        return Err(Error::ColumnNameCount);
     }
     for (column, alias) in schema.columns.iter_mut().zip(alias_cols) {
         column.name.clone_from(alias);
@@ -23517,7 +28934,9 @@ async fn correlated_select(
     // general per-row subquery path below.
     let decorrelated = prepare_correlated_exists(db, corr_filter, def, outer).await?;
 
+    let mut check = db.cancel_check();
     for row in all {
+        check.tick()?;
         let matches = if let Some(plan) = &decorrelated {
             plan.matches(&def.schema, &row)?
         } else {
@@ -23532,14 +28951,21 @@ async fn correlated_select(
     }
 
     if !group_by.is_empty() || aggregate::projection_has_aggregate(&select.projection) {
-        let (schema, out) = aggregate::run(
-            &def.schema,
+        let mut projection = select.projection.clone();
+        projection.extend(having_hidden_items(
             &select.projection,
+            select.having.as_ref(),
+        ));
+        let hidden = projection.len() - select.projection.len();
+        let (mut schema, out) = aggregate::run(
+            &def.schema,
+            &projection,
             group_by,
             matched,
             db.group_concat_max_len(),
         )?;
-        let mut out = apply_having(select.having.as_ref(), &select.projection, &schema, out)?;
+        let mut out = apply_having(select.having.as_ref(), &projection, &schema, out)?;
+        truncate_hidden_columns(&mut schema, &mut out, hidden);
         order_output_rows(&mut out, &schema, order_exprs)?;
         apply_offset_limit(&mut out, offset, limit);
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
@@ -23566,6 +28992,7 @@ async fn correlated_select(
             &def.schema,
             &matched,
             single_relation_alias(select).as_deref(),
+            &mut db.cancel_check(),
         )?;
         return Ok(QueryResult::Rows(RowStream::literal(schema, out)));
     }
@@ -23573,9 +29000,14 @@ async fn correlated_select(
     // Correlated SELECT-list subqueries: resolve the projection per row.
     use sqlparser::ast::SelectItem;
     let mut out_rows: Vec<Vec<Value>> = Vec::with_capacity(matched.len());
+    let mut compared: Vec<Compared> = select
+        .projection
+        .iter()
+        .map(|_| Compared::default())
+        .collect();
     for row in &matched {
         let mut vals = Vec::with_capacity(select.projection.len());
-        for item in &select.projection {
+        for (item, compared) in select.projection.iter().zip(&mut compared) {
             let expr = match item {
                 SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => e,
                 // `*` / `table.*`: expand to all base columns of the (single) table.
@@ -23586,17 +29018,19 @@ async fn correlated_select(
                     continue;
                 }
             };
-            let bound = bind_outer(db, expr, outer, &def.schema, row);
+            let bound =
+                bind_in_subqueries(expr, &|e| Ok(bind_outer(db, e, outer, &def.schema, row)))?;
             let resolved =
                 resolve_subqueries_with_outer(db, vindex, bound, &def.schema, row).await?;
             vals.push(predicate::eval_row(&resolved, &def.schema, row)?);
+            compared.see(resolved, &def.schema);
         }
         out_rows.push(vals);
     }
 
     // Output schema: names from the projection, types from the first row.
     let mut cols = Vec::new();
-    for item in &select.projection {
+    for (item, compared) in select.projection.iter().zip(&compared) {
         match item {
             // Wildcards expand to the base table's columns, in order.
             SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..) => {
@@ -23620,19 +29054,37 @@ async fn correlated_select(
                     _ => format!("col{}", cols.len()),
                 };
                 let ci = cols.len();
-                let ty = out_rows
-                    .first()
-                    .and_then(|r| r.get(ci))
-                    .map(infer_val)
-                    .unwrap_or(ColumnType::Text);
-                cols.push(ColumnDef {
+                let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item
+                else {
+                    unreachable!()
+                };
+                let column_of = |e: &Expr| {
+                    let index = match e {
+                        Expr::Identifier(i) => {
+                            predicate::resolve_index_parts(std::slice::from_ref(i), &def.schema)
+                        }
+                        Expr::CompoundIdentifier(parts) => {
+                            predicate::resolve_index_parts(parts, &def.schema)
+                        }
+                        _ => return None,
+                    };
+                    index.ok().map(|i| def.schema.columns[i].clone())
+                };
+                let source = column_of(expr);
+                let mut column = per_row_column(
                     name,
-                    ty,
-                    nullable: true,
-                    collation: elyra_core::Collation::Ci,
-                    qualifier: Vec::new(),
-                    result_metadata: Default::default(),
-                });
+                    expr,
+                    compared.form(expr),
+                    source.as_ref(),
+                    out_rows.iter().filter_map(|r| r.get(ci)),
+                    &column_of,
+                    &def.schema,
+                );
+                if source.is_none() {
+                    let form = compared.form(expr);
+                    crate::hybrid::settle(&mut column, expr, form, &column_of, &mut out_rows, ci);
+                }
+                cols.push(column);
             }
         }
     }
@@ -23942,7 +29394,7 @@ fn bind_outer(db: &Session, expr: &Expr, outer: &[String], schema: &Schema, row:
                     .columns
                     .iter()
                     .position(|c| predicate::identifier_eq(&c.name, col))
-                    .map(|i| value_to_expr(&row[i]))
+                    .map(|i| column_value_to_expr(&row[i], &schema.columns[i]))
             } else {
                 None
             }
@@ -24049,6 +29501,7 @@ async fn resolve_subqueries_with_outer(
     outer_schema: &Schema,
     outer_row: &[Value],
 ) -> Result<Expr> {
+    db.check_stopped()?;
     let mut bound = expr;
     let mut rebound = Vec::new();
     loop {
@@ -24069,7 +29522,7 @@ async fn resolve_subqueries_with_outer(
                     Err(Error::Catalog(..)) => return Err(error),
                     Err(error) => return Err(error),
                 };
-                let value = value_to_expr(&outer_row[index]);
+                let value = column_value_to_expr(&outer_row[index], &outer_schema.columns[index]);
                 bound = map_expr(&bound, &|candidate| match candidate {
                     Expr::Identifier(identifier)
                         if predicate::identifier_eq(&identifier.value, &column) =>
@@ -24082,6 +29535,17 @@ async fn resolve_subqueries_with_outer(
             }
         }
     }
+}
+
+/// Whether `error` is for a bare name in a subquery of `item` that `schema`,
+/// the query's own table, has a column by.
+fn bare_outer_column(error: &Error, item: &sqlparser::ast::SelectItem, schema: &Schema) -> bool {
+    use sqlparser::ast::SelectItem;
+    let (SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. }) = item else {
+        return false;
+    };
+    bare_unknown_column(error, expr)
+        .is_some_and(|name| predicate::resolve_index(name, schema).is_ok())
 }
 
 fn bare_unknown_column<'a>(error: &'a Error, expr: &Expr) -> Option<&'a str> {
@@ -24114,17 +29578,25 @@ async fn sort_rows_with_subqueries(
 ) -> Result<()> {
     let mut check = db.cancel_check();
     let mut keyed = Vec::with_capacity(rows.len());
+    let forms = predicate::key_forms(order.iter().map(|(e, _)| e), schema);
+    let mut compared: Vec<Compared> = order.iter().map(|_| Compared::default()).collect();
     for (position, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
-        for (expr, _) in order {
+        for (at, (expr, _)) in order.iter().enumerate() {
             let bound = bind(expr, row)?;
             let resolved = resolve_subqueries_with_outer(db, vindex, bound, schema, row).await?;
-            keys.push(predicate::eval_row(&resolved, schema, row)?);
+            let v = predicate::eval_row(&resolved, schema, row)?;
+            keys.push(predicate::sort_key(forms.as_deref(), at, v));
+            compared[at].see(resolved, schema);
         }
         keyed.push((keys, position));
     }
-    let collations = order_key_collations(order, schema);
+    let collations: Vec<_> = order
+        .iter()
+        .zip(&compared)
+        .map(|((expr, _), compared)| collationfn::of(compared.form(expr), schema))
+        .collect();
     sort_keyed_coll(&mut keyed, order, &collations);
     reorder(rows, &keyed);
     Ok(())
@@ -24136,21 +29608,28 @@ async fn run_subquery(
     vindex: &VectorRegistry,
     q: &SqlQuery,
 ) -> Result<Vec<Vec<Value>>> {
-    run_subquery_capped(db, vindex, q, usize::MAX).await
+    Ok(run_subquery_capped(db, vindex, q, usize::MAX).await?.1)
 }
 
-/// The value of a scalar subquery: its one row's first column, or NULL when it
-/// returns none. More than one row is MySQL's 1242; taking the first instead
+/// The value of a scalar subquery: its one row's column, or NULL when it
+/// returns none. More than one column is MySQL's 1241 (see [`subquery_row`]).
+async fn scalar_subquery(db: &Session, vindex: &VectorRegistry, q: &SqlQuery) -> Result<Expr> {
+    let mut row = subquery_row(db, vindex, q).await?;
+    match row.pop() {
+        Some(value) if row.is_empty() => Ok(value),
+        Some(_) => Err(Error::OperandColumns(1)),
+        None => Ok(value_to_expr(&Value::Null)),
+    }
+}
+
+/// The row of a subquery: its one row, or a row of NULLs when it returns
+/// none. More than one row is MySQL's 1242; taking the first instead
 /// returned, or deleted, rows MySQL refuses to choose between. At most two rows
 /// are read.
-async fn scalar_subquery_value(
-    db: &Session,
-    vindex: &VectorRegistry,
-    q: &SqlQuery,
-) -> Result<Value> {
+async fn subquery_row(db: &Session, vindex: &VectorRegistry, q: &SqlQuery) -> Result<Vec<Expr>> {
     // Boxed to break the select -> resolve -> run -> select async cycle.
     let QueryResult::Rows(mut stream) = Box::pin(select(db, vindex, q)).await? else {
-        return Ok(Value::Null);
+        return Ok(Vec::new());
     };
     let mut rows = stream.next_batch(2).await?;
     while rows.len() < 2 {
@@ -24163,21 +29642,278 @@ async fn scalar_subquery_value(
     if rows.len() > 1 {
         return Err(Error::SubqueryRows);
     }
-    Ok(rows
+    // `(SELECT v + INTERVAL 1 DAY ...) + 0` is 2024 in MySQL: the text.
+    interval_text_rows(&stream.schema, &mut rows);
+    let row = rows
         .into_iter()
         .next()
-        .and_then(|row| row.into_iter().next())
-        .unwrap_or(Value::Null))
+        .unwrap_or_else(|| vec![Value::Null; stream.schema.columns.len()]);
+    Ok(row_to_exprs(&row, &stream.schema))
+}
+
+/// The values of a subquery's `row`, each as its column compares.
+fn row_to_exprs(row: &[Value], schema: &Schema) -> Vec<Expr> {
+    row.iter()
+        .zip(&schema.columns)
+        .map(|(value, column)| {
+            let mut column = std::borrow::Cow::Borrowed(column);
+            // A BIT column's value is no column any more.
+            if let Some(width) = column.result_metadata.bit_width() {
+                let about = &mut column.to_mut().result_metadata;
+                about.bit = None;
+                about.bit_item = Some(elyra_core::BitItem::Bytes(width));
+            }
+            column_value_to_expr(value, &column)
+        })
+        .collect()
+}
+
+/// A comparison of a row with a subquery's (see [`crate::rowcmp`]), with the
+/// subqueries read: the comparison of the rows' columns.
+async fn resolve_row_comparison(
+    db: &Session,
+    vindex: &VectorRegistry,
+    func: &sqlparser::ast::Function,
+    op: &sqlparser::ast::BinaryOperator,
+    left_columns: usize,
+) -> Result<Expr> {
+    let args: Vec<Expr> = fn_arg_exprs(func).into_iter().cloned().collect();
+    let (left, right) = args.split_at(left_columns.min(args.len()));
+    let mut sides = Vec::with_capacity(2);
+    for side in [left, right] {
+        sides.push(match side {
+            [Expr::Subquery(q)] => subquery_row(db, vindex, q).await?,
+            columns => {
+                let mut resolved = Vec::with_capacity(columns.len());
+                for column in columns {
+                    resolved.push(resolve_subqueries(db, vindex, column.clone()).await?);
+                }
+                resolved
+            }
+        });
+    }
+    let right = sides.pop().unwrap_or_default();
+    let left = sides.pop().unwrap_or_default();
+    crate::rowcmp::with_row(op, left, right)
+}
+
+/// `(SELECT a, b ...) IN (...)` (see [`crate::rowcmp`]), with its subqueries
+/// read: the row in a list of rows.
+async fn resolve_row_membership(
+    db: &Session,
+    vindex: &VectorRegistry,
+    func: &sqlparser::ast::Function,
+) -> Result<Expr> {
+    let args = fn_arg_exprs(func);
+    let Some((Expr::Subquery(left), candidates)) = args.split_first() else {
+        return Err(Error::Query("a row's IN without the row".into()));
+    };
+    let left = subquery_row(db, vindex, left).await?;
+    let width = left.len();
+    let list = match candidates {
+        [Expr::Subquery(q)] => {
+            let (schema, rows) = run_subquery_capped(db, vindex, q, in_subquery_max()).await?;
+            if schema.columns.len() != width {
+                return Err(Error::OperandColumns(width));
+            }
+            rows.iter().map(|row| row_to_exprs(row, &schema)).collect()
+        }
+        _ => {
+            let mut list = Vec::with_capacity(candidates.len());
+            for candidate in candidates {
+                let row = match candidate {
+                    Expr::Subquery(q) => subquery_row(db, vindex, q).await?,
+                    Expr::Tuple(columns) => {
+                        let mut row = Vec::with_capacity(columns.len());
+                        for column in columns {
+                            row.push(resolve_subqueries(db, vindex, column.clone()).await?);
+                        }
+                        row
+                    }
+                    other => vec![resolve_subqueries(db, vindex, (*other).clone()).await?],
+                };
+                if row.len() != width {
+                    return Err(Error::OperandColumns(width));
+                }
+                list.push(row);
+            }
+            list
+        }
+    };
+    Ok(Expr::InList {
+        expr: Box::new(Expr::Tuple(left)),
+        list: list.into_iter().map(Expr::Tuple).collect(),
+        negated: false,
+    })
+}
+
+/// `x op ANY (SELECT ...)`, or `ALL` (see [`crate::rowcmp`]), with the
+/// subquery read: `x` and the subquery's values, those that can decide.
+async fn resolve_quantified(
+    db: &Session,
+    vindex: &VectorRegistry,
+    mut func: sqlparser::ast::Function,
+    op: &sqlparser::ast::BinaryOperator,
+    all: bool,
+) -> Result<Expr> {
+    use sqlparser::ast::{FunctionArg, FunctionArgExpr, FunctionArguments};
+    let args: Vec<Expr> = fn_arg_exprs(&func).into_iter().cloned().collect();
+    let [left, Expr::Subquery(q)] = args.as_slice() else {
+        return Ok(Expr::Function(func));
+    };
+    let mut resolved = vec![resolve_subqueries(db, vindex, left.clone()).await?];
+    let (schema, rows) = run_subquery_capped(db, vindex, q, in_subquery_max()).await?;
+    let [column] = schema.columns.as_slice() else {
+        return Err(Error::OperandColumns(1));
+    };
+    let values = rows.into_iter().filter_map(|row| row.into_iter().next());
+    let values = deciding_values(op, all, values.collect(), column.collation);
+    resolved.extend(values.iter().map(|v| column_value_to_expr(v, column)));
+    if let FunctionArguments::List(list) = &mut func.args {
+        list.args = resolved
+            .into_iter()
+            .map(|e| FunctionArg::Unnamed(FunctionArgExpr::Expr(e)))
+            .collect();
+    }
+    Ok(Expr::Function(func))
+}
+
+/// Those of `values` that decide a comparison with `ANY` or `ALL` of them,
+/// which is evaluated for each row. Of numbers, or dates and times of one
+/// type, that is the least or the greatest -- both for `= ALL` and `<> ANY` --
+/// and a NULL if there is one: whatever is compared with them keeps their
+/// order. Strings do not, read as numbers, so all are kept: the ones likely to
+/// decide first.
+fn deciding_values(
+    op: &sqlparser::ast::BinaryOperator,
+    all: bool,
+    values: Vec<Value>,
+    collation: elyra_core::Collation,
+) -> Vec<Value> {
+    use sqlparser::ast::BinaryOperator::{Gt, GtEq, Lt, LtEq};
+    use std::cmp::Ordering;
+
+    let count = values.len();
+    let mut values: Vec<Value> = values.into_iter().filter(|v| !v.is_null()).collect();
+    let null = (values.len() < count).then_some(Value::Null);
+    let kind = |v: &Value| match v {
+        Value::Int(_) | Value::UInt(_) | Value::Decimal(..) => Some(0),
+        Value::Date(_) => Some(1),
+        Value::DateTime(_) => Some(2),
+        Value::Time(_) => Some(3),
+        _ => None,
+    };
+    let first = values.first().and_then(kind);
+    let ordered = first.is_some() && values.iter().all(|v| kind(v) == first);
+    let least_first = matches!((op, all), (Gt | GtEq, false) | (Lt | LtEq, true));
+    let ordering = matches!(op, Gt | GtEq | Lt | LtEq);
+    let texts = values.iter().all(|v| matches!(v, Value::Text(_)));
+    if ordered || texts {
+        values.sort_by(|a, b| {
+            let order = a.compare_sql(b, collation).unwrap_or(Ordering::Equal);
+            if least_first {
+                order
+            } else {
+                order.reverse()
+            }
+        });
+    }
+    if ordered {
+        let last = values.pop();
+        values.truncate(1);
+        if !ordering || values.is_empty() {
+            values.extend(last);
+        }
+    } else if texts {
+        values.dedup();
+    }
+    values.extend(null);
+    values
+}
+
+/// The values of `rows` in each column of `schema` that is an interval's
+/// text (see [`elyra_core::IntervalText`]) made that text, as MySQL writes
+/// them to a temporary table: a derived table's, a set operation's branch's
+/// or a subquery's rows. An interval keeps its dates while it is computed,
+/// so that a number made of it is MySQL's (`+ 0` is `20240201`); a row
+/// passed on is compared, hashed, grouped and de-duplicated by its values,
+/// and the date 2024-02-01 and the text '2024-02-01' were two values: `v +
+/// INTERVAL 1 DAY ... UNION SELECT '2024-02-01'` was two rows, a join on the
+/// text found none.
+pub(crate) fn interval_text_rows(schema: &Schema, rows: &mut [Vec<Value>]) {
+    let columns: Vec<usize> = schema
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.ty == ColumnType::Text && c.result_metadata.interval_text.is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if columns.is_empty() {
+        return;
+    }
+    for row in rows {
+        for &i in &columns {
+            if let Some(value) = row.get_mut(i) {
+                interval_text_value(value);
+            }
+        }
+    }
+}
+
+/// Whether MySQL merges the derived table `q` into the query that selects
+/// from it, rather than writing its rows to a temporary table: it has no
+/// `LIMIT`, aggregate, `HAVING` or set operation (`DISTINCT`, `GROUP BY` and
+/// windows mark their columns themselves), and reads a table: one without
+/// `FROM` is a row of constants MySQL writes out. Of one it merges, an
+/// interval's text is still the interval (see [`elyra_core::IntervalText`]).
+pub(crate) fn merged_by_mysql(q: &SqlQuery) -> bool {
+    let SetExpr::Select(select) = q.body.as_ref() else {
+        return false;
+    };
+    !select.from.is_empty()
+        && q.limit.is_none()
+        && q.offset.is_none()
+        && q.fetch.is_none()
+        && select.having.is_none()
+        && !select.projection.iter().any(|item| match item {
+            sqlparser::ast::SelectItem::UnnamedExpr(e)
+            | sqlparser::ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                crate::aggregate::contains_aggregate(e)
+            }
+            _ => false,
+        })
+}
+
+/// The columns of `schema` that are an interval's text, as the text MySQL
+/// writes to a temporary table (see [`elyra_core::IntervalText::Stored`]).
+fn stored_interval_texts(schema: &mut Schema) {
+    for column in &mut schema.columns {
+        // An integer there.
+        column.result_metadata.bit_item = None;
+        if column.result_metadata.interval_text.is_some() {
+            column.result_metadata = predicate::stored_interval_text(column.result_metadata);
+        }
+    }
+}
+
+/// `value`, of an interval's text, as that text (see [`interval_text_rows`]).
+fn interval_text_value(value: &mut Value) {
+    if matches!(value, Value::Date(_) | Value::DateTime(_) | Value::Time(_)) {
+        if let Some(text) = value.to_wire_string() {
+            *value = Value::Text(text);
+        }
+    }
 }
 
 /// Like [`run_subquery`] but errors fail-safe if the result exceeds `cap` rows,
-/// so an `IN (SELECT ...)` over an enormous set cannot exhaust memory.
+/// so an `IN (SELECT ...)` over an enormous set cannot exhaust memory. Also
+/// says how many columns the subquery has.
 async fn run_subquery_capped(
     db: &Session,
     vindex: &VectorRegistry,
     q: &SqlQuery,
     cap: usize,
-) -> Result<Vec<Vec<Value>>> {
+) -> Result<(Schema, Vec<Vec<Value>>)> {
     // Boxed to break the select -> resolve -> run -> select async cycle.
     match Box::pin(select(db, vindex, q)).await? {
         QueryResult::Rows(mut stream) => {
@@ -24190,16 +29926,17 @@ async fn run_subquery_capped(
                 rows.extend(batch);
                 if rows.len() > cap {
                     return Err(Error::Query(format!(
-                        "subquery returned more than {cap} rows for IN (...); use a JOIN or \
+                        "subquery returned more than {cap} rows for IN, ANY or ALL; use a JOIN or \
                          EXISTS, or raise ELYRASQL_IN_SUBQUERY_MAX"
                     )));
                 }
             }
-            Ok(rows)
+            interval_text_rows(&stream.schema, &mut rows);
+            Ok((stream.schema.clone(), rows))
         }
         QueryResult::Affected(_)
         | QueryResult::Insert { .. }
-        | QueryResult::AffectedInfo { .. } => Ok(Vec::new()),
+        | QueryResult::AffectedInfo { .. } => Ok((Schema::new(Vec::new()), Vec::new())),
     }
 }
 
@@ -24247,6 +29984,29 @@ fn flatten_union_chain<'a>(
     }
     branches.reverse();
     branches
+}
+
+/// `query`'s ORDER BY, OFFSET and LIMIT over `rows`, the result of its body.
+fn finish_rows(query: &SqlQuery, schema: &Schema, rows: &mut Vec<Vec<Value>>) -> Result<()> {
+    let order: Vec<(Expr, bool)> = match &query.order_by {
+        Some(ob) => ob
+            .exprs
+            .iter()
+            .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
+            .collect(),
+        None => Vec::new(),
+    };
+    order_output_rows(rows, schema, &order)?;
+    let offset = match &query.offset {
+        Some(o) => eval_usize(&o.value)?,
+        None => 0,
+    };
+    let limit = match &query.limit {
+        Some(e) => Some(eval_usize(e)?),
+        None => None,
+    };
+    apply_offset_limit(rows, offset, limit);
+    Ok(())
 }
 
 async fn execute_set_query(
@@ -24297,7 +30057,15 @@ async fn execute_set_query(
         set_quantifier,
         SetQuantifier::All | SetQuantifier::AllByName
     );
-    let key = |r: &[Value]| -> Vec<u8> { Value::row_collation_key(r) };
+    // Rows are the same under each result column's collation: a `_bin`
+    // column's 'a' and 'A' are two rows. They were always compared
+    // case-insensitively, and one was dropped.
+    let collations = |schema: &Schema| -> Vec<elyra_core::Collation> {
+        schema.columns.iter().map(|c| c.collation).collect()
+    };
+    let key_in = |colls: &[elyra_core::Collation], r: &[Value]| -> Vec<u8> {
+        Value::row_collation_key_coll(r, colls)
+    };
 
     let mut out: Vec<Vec<Value>> = Vec::new();
     let schema;
@@ -24310,28 +30078,26 @@ async fn execute_set_query(
     // Neither is a real limit on the work -- the branches are independent.
     if matches!(op, SetOperator::Union) {
         let branches = flatten_union_chain(query.body.as_ref(), set_quantifier);
-        let (first_schema, first_rows) =
-            run_subquery_schema(db, vindex, &branch_query(branches[0])).await?;
-        schema = first_schema;
+        let mut results = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            results.push(run_subquery_schema(db, vindex, &branch_query(branch)).await?);
+        }
+        schema = set_operation_result(&branches, &mut results)?;
 
         if all {
-            out = first_rows;
-            for branch in &branches[1..] {
-                out.extend(run_subquery(db, vindex, &branch_query(branch)).await?);
+            for (_, rows) in results {
+                out.extend(rows);
             }
         } else {
-            // One dedup across every branch. Equivalent to the nested pairwise
-            // form: set union is associative, and every branch here shares the
-            // same quantifier.
+            // One dedup across every branch, of values already converted to
+            // the result's types: `1 UNION '1'` is one row. Equivalent to the
+            // nested pairwise form: set union is associative, and every branch
+            // here shares the same quantifier.
+            let colls = collations(&schema);
             let mut seen = std::collections::HashSet::new();
-            for r in first_rows {
-                if seen.insert(key(&r)) {
-                    out.push(r);
-                }
-            }
-            for branch in &branches[1..] {
-                for r in run_subquery(db, vindex, &branch_query(branch)).await? {
-                    if seen.insert(key(&r)) {
+            for (_, rows) in results {
+                for r in rows {
+                    if seen.insert(key_in(&colls, &r)) {
                         out.push(r);
                     }
                 }
@@ -24341,10 +30107,15 @@ async fn execute_set_query(
         // INTERSECT and EXCEPT stay pairwise and recursive. Neither is
         // associative the way UNION is -- `A EXCEPT B EXCEPT C` is not a
         // three-way operation -- so flattening them would change results.
-        let (pair_schema, mut left_rows) =
-            run_subquery_schema(db, vindex, &branch_query(left)).await?;
-        let right_rows = run_subquery(db, vindex, &branch_query(right)).await?;
-        schema = pair_schema;
+        let mut results = vec![
+            run_subquery_schema(db, vindex, &branch_query(left)).await?,
+            run_subquery_schema(db, vindex, &branch_query(right)).await?,
+        ];
+        schema = set_operation_result(&[left.as_ref(), right.as_ref()], &mut results)?;
+        let right_rows = results.pop().map(|(_, rows)| rows).unwrap_or_default();
+        let mut left_rows = results.pop().map(|(_, rows)| rows).unwrap_or_default();
+        let colls = collations(&schema);
+        let key = |r: &[Value]| key_in(&colls, r);
         match op {
             SetOperator::Union => unreachable!("handled above"),
             SetOperator::Intersect => {
@@ -24373,25 +30144,43 @@ async fn execute_set_query(
     }
 
     // Outer ORDER BY / LIMIT / OFFSET over the combined result.
-    let order_exprs: Vec<(Expr, bool)> = match &query.order_by {
-        Some(ob) => ob
-            .exprs
-            .iter()
-            .map(|o| (o.expr.clone(), o.asc.unwrap_or(true)))
-            .collect(),
-        None => Vec::new(),
-    };
-    order_output_rows(&mut out, &schema, &order_exprs)?;
-    let offset = match &query.offset {
-        Some(o) => eval_usize(&o.value)?,
-        None => 0,
-    };
-    let limit = match &query.limit {
-        Some(e) => Some(eval_usize(e)?),
-        None => None,
-    };
-    apply_offset_limit(&mut out, offset, limit);
+    finish_rows(query, &schema, &mut out)?;
+    // Any branch can put a NULL in a column NOT NULL in every branch's
+    // description; such a column is nullable, as MySQL describes it.
+    let mut schema = schema;
+    for (i, column) in schema.columns.iter_mut().enumerate() {
+        if !column.nullable && out.iter().any(|row| row.get(i).is_some_and(Value::is_null)) {
+            column.nullable = true;
+        }
+    }
     Ok(QueryResult::Rows(RowStream::literal(schema, out)))
+}
+
+/// The columns of a set operation over `branches`, whose results are
+/// `results`, with every branch's values converted to their types, as MySQL
+/// aggregates them. Branches selecting different numbers of columns are
+/// MySQL's 1222.
+fn set_operation_result(
+    branches: &[&SetExpr],
+    results: &mut [(Schema, Vec<Vec<Value>>)],
+) -> Result<Schema> {
+    let width = results[0].0.columns.len();
+    if results
+        .iter()
+        .any(|(schema, _)| schema.columns.len() != width)
+    {
+        return Err(Error::IntoColumnCount);
+    }
+    let described: Vec<(&Schema, Vec<bool>)> = results
+        .iter()
+        .zip(branches)
+        .map(|((schema, _), branch)| (schema, crate::uniontype::null_literal_columns(branch)))
+        .collect();
+    let schema = crate::uniontype::set_operation_schema(&described);
+    for (branch_schema, rows) in results.iter_mut() {
+        crate::uniontype::convert_rows(rows, branch_schema, &schema);
+    }
+    Ok(schema)
 }
 
 /// Execute a subquery and return both its schema and rows (for derived tables).
@@ -24457,9 +30246,10 @@ fn derived_query_layer(query: &SqlQuery) -> Option<DerivedQueryLayer<'_>> {
             order_by
                 .exprs
                 .iter()
-                .any(|order| expr_has_subquery(&order.expr))
+                .any(|order| expr_has_subquery(&order.expr) || expr_has_window(&order.expr))
         })
         || select.from.len() != 1
+        || reads_names_its_own_way(select, group_by)
     {
         return None;
     }
@@ -24484,6 +30274,59 @@ fn derived_query_layer(query: &SqlQuery) -> Option<DerivedQueryLayer<'_>> {
         input_alias: alias,
         group_by,
     })
+}
+
+/// Whether `GROUP BY` or `HAVING` of `select` (over a derived table) has a
+/// bare name the select list also gives an item, or a `HAVING` name of a
+/// grouped column: MySQL's rules for those (see `groups::over_groups`) are
+/// the full `select`'s, which a derived layer does not apply.
+fn reads_names_its_own_way(select: &Select, group_by: &[Expr]) -> bool {
+    use sqlparser::ast::SelectItem;
+    let aliases: Vec<&str> = select
+        .projection
+        .iter()
+        .filter_map(|item| match item {
+            SelectItem::ExprWithAlias { alias, .. } => Some(alias.value.as_str()),
+            _ => None,
+        })
+        .collect();
+    let bare = |expr: &Expr| match expr {
+        Expr::Identifier(ident) => Some(ident.value.clone()),
+        Expr::Nested(inner) => match inner.as_ref() {
+            Expr::Identifier(ident) => Some(ident.value.clone()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let aliased = |name: &str| {
+        aliases
+            .iter()
+            .any(|alias| predicate::identifier_eq(alias, name))
+    };
+    if group_by
+        .iter()
+        .any(|expr| bare(expr).is_some_and(|name| aliased(&name)))
+    {
+        return true;
+    }
+    let Some(having) = &select.having else {
+        return false;
+    };
+    let grouped = |name: &str| {
+        group_by.iter().any(|expr| match expr {
+            Expr::Identifier(ident) => predicate::identifier_eq(&ident.value, name),
+            Expr::CompoundIdentifier(parts) => parts
+                .last()
+                .is_some_and(|last| predicate::identifier_eq(&last.value, name)),
+            _ => false,
+        })
+    };
+    immediate_column_references(having)
+        .iter()
+        .any(|reference| match reference {
+            Expr::Identifier(ident) => grouped(&ident.value),
+            _ => false,
+        })
 }
 
 /// Evaluate a linear chain of simple derived tables from the inside out. Doing
@@ -24561,6 +30404,7 @@ async fn materialize_query_result(result: QueryResult) -> Result<(Schema, Vec<Ve
                 }
                 rows.extend(batch);
             }
+            interval_text_rows(&schema, &mut rows);
             Ok((schema, rows))
         }
         QueryResult::Affected(_)
@@ -24569,21 +30413,60 @@ async fn materialize_query_result(result: QueryResult) -> Result<(Schema, Vec<Ve
     }
 }
 
+/// The value `v` of `column` as an expression that compares as the column
+/// does.
+fn column_value_to_expr(v: &Value, column: &ColumnDef) -> Expr {
+    predicate::read_from(value_to_expr(v), column)
+}
+
 fn value_to_expr(v: &Value) -> Expr {
-    use sqlparser::ast::Value as V;
+    use sqlparser::ast::{DataType, TimezoneInfo, Value as V};
+    // A DECIMAL, DATE, DATETIME or TIME stays one: a DECIMAL as the exact
+    // number it is, a date or time as the CAST a literal of it becomes, with
+    // its fractional digits. As a string, a correlated subquery's SUM() or
+    // MAX(date) -- and arithmetic over it -- was text or a DOUBLE.
+    let temporal = |data_type: fn(Option<u64>) -> DataType| {
+        let text = v.to_wire_string().unwrap_or_default();
+        let digits = text
+            .rsplit_once('.')
+            .map(|(_, fraction)| fraction.len() as u64)
+            .filter(|&digits| digits > 0);
+        Expr::Cast {
+            kind: sqlparser::ast::CastKind::Cast,
+            expr: Box::new(Expr::Value(V::SingleQuotedString(text))),
+            data_type: data_type(digits),
+            format: None,
+        }
+    };
     let lit = match v {
         Value::Null => V::Null,
         Value::Bool(b) => V::Boolean(*b),
         Value::Int(i) => V::Number(i.to_string(), false),
         Value::UInt(u) => V::Number(u.to_string(), false),
         Value::Float(f) => V::Number(f.to_string(), false),
-        Value::Decimal(..) | Value::Date(_) | Value::DateTime(_) | Value::Time(_) => {
-            V::SingleQuotedString(v.to_wire_string().unwrap_or_default())
+        Value::Decimal(..) => V::Number(v.to_wire_string().unwrap_or_default(), false),
+        Value::Date(_) => return temporal(|_| DataType::Date),
+        Value::DateTime(_) => return temporal(DataType::Datetime),
+        Value::Time(_) => return temporal(|digits| DataType::Time(digits, TimezoneInfo::None)),
+        Value::Text(s) => V::SingleQuotedString(s.clone()),
+        // JSON stays JSON: as a bare string, a correlated `m2.s = m1.j`
+        // compared the document's text, so `'1'` matched the number `1` and
+        // `'x'` missed the string `"x"`.
+        Value::Json(s) => {
+            return Expr::Cast {
+                kind: sqlparser::ast::CastKind::Cast,
+                expr: Box::new(Expr::Value(V::SingleQuotedString(s.clone()))),
+                data_type: DataType::JSON,
+                format: None,
+            }
         }
-        Value::Text(s) | Value::Json(s) => V::SingleQuotedString(s.clone()),
-        Value::Bytes(_) | Value::Vector(_) => {
-            V::SingleQuotedString(v.to_wire_string().unwrap_or_default())
+        // Bytes stay bytes, as a hex literal. As text they went through a
+        // lossy UTF-8 conversion: a VARBINARY's `FF` in `new.v` or `VALUES(v)`
+        // came back as `EF BF BD`.
+        Value::Bytes(bytes) => {
+            V::HexStringLiteral(bytes.iter().map(|b| format!("{b:02X}")).collect::<String>())
         }
+        Value::Vector(_) => V::SingleQuotedString(v.to_wire_string().unwrap_or_default()),
     };
     Expr::Value(lit)
 }
@@ -24599,19 +30482,41 @@ fn resolve_subqueries<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Expr>> + Send + 'a>> {
     Box::pin(async move {
         Ok(match expr {
-            Expr::Subquery(q) => value_to_expr(&scalar_subquery_value(db, vindex, &q).await?),
+            Expr::Subquery(q) => scalar_subquery(db, vindex, &q).await?,
             Expr::InSubquery {
                 expr,
                 subquery,
                 negated,
             } => {
                 let inner = resolve_subqueries(db, vindex, *expr).await?;
-                let rows = run_subquery_capped(db, vindex, &subquery, in_subquery_max()).await?;
-                let list = rows
-                    .iter()
-                    .filter_map(|r| r.first())
-                    .map(value_to_expr)
-                    .collect();
+                let (schema, rows) =
+                    run_subquery_capped(db, vindex, &subquery, in_subquery_max()).await?;
+                // What the text of a `*` did not say (see `rowcmp`).
+                let wanted = match &inner {
+                    Expr::Tuple(columns) => columns.len(),
+                    _ => 1,
+                };
+                if schema.columns.len() != wanted {
+                    return Err(Error::OperandColumns(wanted));
+                }
+                let list = if matches!(inner, Expr::Tuple(_)) {
+                    // `(a, b) IN (SELECT x, y ...)` compares whole rows. Kept
+                    // to its first column, a row was never a tuple and never
+                    // matched: `(1, 9) IN (SELECT 1, 9)` was 0.
+                    rows.iter()
+                        .map(|r| Expr::Tuple(row_to_exprs(r, &schema)))
+                        .collect()
+                } else {
+                    // One collation compares the whole list, so one value says
+                    // the column's.
+                    let values = || rows.iter().filter_map(|r| r.first());
+                    let mut list: Vec<Expr> = values().map(value_to_expr).collect();
+                    let text = values().position(|v| matches!(v, Value::Text(_) | Value::Bytes(_)));
+                    if let (Some(at), Some(column)) = (text, schema.columns.first()) {
+                        list[at] = predicate::read_from(list[at].clone(), column);
+                    }
+                    list
+                };
                 Expr::InList {
                     expr: Box::new(inner),
                     list,
@@ -24622,235 +30527,57 @@ fn resolve_subqueries<'a>(
                 let rows = run_subquery(db, vindex, &subquery).await?;
                 Expr::Value(sqlparser::ast::Value::Boolean(rows.is_empty() == negated))
             }
-            Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-                left: Box::new(resolve_subqueries(db, vindex, *left).await?),
-                op,
-                right: Box::new(resolve_subqueries(db, vindex, *right).await?),
-            },
-            Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-                op,
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-            },
-            Expr::Nested(e) => Expr::Nested(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-            Expr::Collate { expr, collation } => Expr::Collate {
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-                collation,
-            },
-            Expr::Between {
-                expr,
-                negated,
-                low,
-                high,
-            } => Expr::Between {
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-                negated,
-                low: Box::new(resolve_subqueries(db, vindex, *low).await?),
-                high: Box::new(resolve_subqueries(db, vindex, *high).await?),
-            },
-            /*
-             * The arms below are the ones `map_expr` grew for the same reason and
-             * this walker did not.
-             *
-             * A subquery left standing here is not a missing optimisation: the row
-             * evaluator has no notion of a query, so it reaches the catch-all and
-             * the statement is refused. `SELECT (SELECT 1) + 1` answered 2 because
-             * `BinaryOp` is above; `SELECT ABS((SELECT -1))` and
-             * `SELECT CASE WHEN 1 IN (SELECT 1) THEN 1 ELSE 0 END` -- both plain
-             * MySQL -- were refused because a function's arguments and a CASE arm
-             * fell through to `other => other`.
-             *
-             * `expr_has_subquery` is asked of `map_expr`, so the router was already
-             * sending these here before this walker could answer them.
-             */
-            Expr::Function(mut func) => {
-                if let sqlparser::ast::FunctionArguments::List(list) = &mut func.args {
-                    for arg in &mut list.args {
-                        if let sqlparser::ast::FunctionArg::Unnamed(
-                            sqlparser::ast::FunctionArgExpr::Expr(e),
-                        ) = arg
-                        {
-                            *e = resolve_subqueries(db, vindex, e.clone()).await?;
-                        }
-                    }
+            Expr::Function(func) => {
+                if let Some((op, left)) = crate::rowcmp::subquery_comparison(&func) {
+                    return resolve_row_comparison(db, vindex, &func, &op, left).await;
                 }
-                Expr::Function(func)
+                if crate::rowcmp::is_row_membership(&func) {
+                    return resolve_row_membership(db, vindex, &func).await;
+                }
+                if let Some((op, all)) = crate::rowcmp::quantified(&func) {
+                    return resolve_quantified(db, vindex, func, &op, all).await;
+                }
+                resolve_operands(db, vindex, Expr::Function(func)).await?
             }
-            Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-            } => {
-                let mut resolved_conditions = Vec::with_capacity(conditions.len());
-                for condition in conditions {
-                    resolved_conditions.push(resolve_subqueries(db, vindex, condition).await?);
-                }
-                let mut resolved_results = Vec::with_capacity(results.len());
-                for result in results {
-                    resolved_results.push(resolve_subqueries(db, vindex, result).await?);
-                }
-                let operand = match operand {
-                    Some(e) => Some(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-                    None => None,
-                };
-                let else_result = match else_result {
-                    Some(e) => Some(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-                    None => None,
-                };
-                Expr::Case {
-                    operand,
-                    conditions: resolved_conditions,
-                    results: resolved_results,
-                    else_result,
-                }
-            }
-            Expr::Cast {
-                kind,
-                expr,
-                data_type,
-                format,
-            } => Expr::Cast {
-                kind,
-                expr: Box::new(resolve_subqueries(db, vindex, *expr).await?),
-                data_type,
-                format,
-            },
-            Expr::InList {
-                expr,
-                list,
-                negated,
-            } => {
-                let inner = resolve_subqueries(db, vindex, *expr).await?;
-                let mut resolved = Vec::with_capacity(list.len());
-                for item in list {
-                    resolved.push(resolve_subqueries(db, vindex, item).await?);
-                }
-                Expr::InList {
-                    expr: Box::new(inner),
-                    list: resolved,
-                    negated,
-                }
-            }
-            Expr::IsNull(e) => Expr::IsNull(Box::new(resolve_subqueries(db, vindex, *e).await?)),
-            Expr::IsNotNull(e) => {
-                Expr::IsNotNull(Box::new(resolve_subqueries(db, vindex, *e).await?))
-            }
-            other => other,
+            other => resolve_operands(db, vindex, other).await?,
         })
     })
+}
+
+/// [`resolve_subqueries`] for each operand of `expr`.
+async fn resolve_operands(db: &Session, vindex: &VectorRegistry, mut expr: Expr) -> Result<Expr> {
+    for operand in crate::operands::of_mut(&mut expr).into_iter().flatten() {
+        let taken = std::mem::replace(operand, Expr::Value(sqlparser::ast::Value::Null));
+        *operand = resolve_subqueries(db, vindex, taken).await?;
+    }
+    Ok(expr)
 }
 
 /// Rewrite every expression in `expr`, including those nested inside
 /// subqueries, by applying `f` (which may replace a node). Used to bind outer
 /// column references for correlated subqueries.
 fn map_expr(expr: &Expr, f: &dyn Fn(&Expr) -> Option<Expr>) -> Expr {
+    let mut expr = expr.clone();
+    map_expr_mut(&mut expr, f);
+    expr
+}
+
+fn map_expr_mut(expr: &mut Expr, f: &dyn Fn(&Expr) -> Option<Expr>) {
     if let Some(r) = f(expr) {
-        return r;
+        *expr = r;
+        return;
     }
     match expr {
-        Expr::BinaryOp { left, op, right } => Expr::BinaryOp {
-            left: Box::new(map_expr(left, f)),
-            op: op.clone(),
-            right: Box::new(map_expr(right, f)),
-        },
-        Expr::UnaryOp { op, expr } => Expr::UnaryOp {
-            op: *op,
-            expr: Box::new(map_expr(expr, f)),
-        },
-        Expr::Nested(e) => Expr::Nested(Box::new(map_expr(e, f))),
-        Expr::IsNull(e) => Expr::IsNull(Box::new(map_expr(e, f))),
-        Expr::IsNotNull(e) => Expr::IsNotNull(Box::new(map_expr(e, f))),
-        Expr::Between {
-            expr,
-            negated,
-            low,
-            high,
-        } => Expr::Between {
-            expr: Box::new(map_expr(expr, f)),
-            negated: *negated,
-            low: Box::new(map_expr(low, f)),
-            high: Box::new(map_expr(high, f)),
-        },
-        Expr::InList {
-            expr,
-            list,
-            negated,
-        } => Expr::InList {
-            expr: Box::new(map_expr(expr, f)),
-            list: list.iter().map(|e| map_expr(e, f)).collect(),
-            negated: *negated,
-        },
-        Expr::Subquery(q) => Expr::Subquery(Box::new(rewrite_query(q, f))),
-        Expr::InSubquery {
-            expr,
-            subquery,
-            negated,
-        } => Expr::InSubquery {
-            expr: Box::new(map_expr(expr, f)),
-            subquery: Box::new(rewrite_query(subquery, f)),
-            negated: *negated,
-        },
-        Expr::Exists { subquery, negated } => Expr::Exists {
-            subquery: Box::new(rewrite_query(subquery, f)),
-            negated: *negated,
-        },
-        Expr::Function(func) => {
-            let mut func = func.clone();
-            if let sqlparser::ast::FunctionArguments::List(list) = &mut func.args {
-                for arg in &mut list.args {
-                    if let sqlparser::ast::FunctionArg::Unnamed(
-                        sqlparser::ast::FunctionArgExpr::Expr(e),
-                    ) = arg
-                    {
-                        *e = map_expr(e, f);
-                    }
-                }
-            }
-            Expr::Function(func)
+        Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => **q = rewrite_query(q, f),
+        Expr::InSubquery { expr, subquery, .. } => {
+            map_expr_mut(expr, f);
+            **subquery = rewrite_query(subquery, f);
         }
-        // `CASE WHEN GROUPING(x) THEN 'Total' ELSE x END` is the other common
-        // pivot spelling next to `IF(...)`; without this arm a rewrite silently
-        // skipped everything inside a CASE.
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => Expr::Case {
-            operand: operand.as_ref().map(|e| Box::new(map_expr(e, f))),
-            conditions: conditions.iter().map(|e| map_expr(e, f)).collect(),
-            results: results.iter().map(|e| map_expr(e, f)).collect(),
-            else_result: else_result.as_ref().map(|e| Box::new(map_expr(e, f))),
-        },
-        Expr::Cast {
-            kind,
-            expr,
-            data_type,
-            format,
-        } => Expr::Cast {
-            kind: kind.clone(),
-            expr: Box::new(map_expr(expr, f)),
-            data_type: data_type.clone(),
-            format: format.clone(),
-        },
-        Expr::Like {
-            negated,
-            expr,
-            pattern,
-            escape_char,
-            any,
-        } => Expr::Like {
-            negated: *negated,
-            expr: Box::new(map_expr(expr, f)),
-            pattern: Box::new(map_expr(pattern, f)),
-            escape_char: escape_char.clone(),
-            any: *any,
-        },
-        Expr::Collate { expr, collation } => Expr::Collate {
-            expr: Box::new(map_expr(expr, f)),
-            collation: collation.clone(),
-        },
-        other => other.clone(),
+        other => {
+            for operand in crate::operands::of_mut(other).into_iter().flatten() {
+                map_expr_mut(operand, f);
+            }
+        }
     }
 }
 
@@ -24919,6 +30646,7 @@ fn rewrite_table_factor(table: &mut TableFactor, f: &dyn Fn(&Expr) -> Option<Exp
         TableFactor::Derived { subquery, .. } => {
             **subquery = rewrite_query(subquery, f);
         }
+        TableFactor::JsonTable { json_expr, .. } => *json_expr = map_expr(json_expr, f),
         TableFactor::NestedJoin {
             table_with_joins, ..
         } => {
@@ -25111,7 +30839,9 @@ async fn hybrid_select(
         let prefix = def.data_prefix();
         let mut cursor: Option<Vec<u8>> = None;
         loop {
-            let batch = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+            let batch = db
+                .statement_batch(prefix.clone(), cursor.clone(), 4096)
+                .await?;
             if batch.is_empty() {
                 break;
             }
@@ -25321,7 +31051,7 @@ async fn olap_aggregate(
                     // Each worker observes the deadline itself: aborting only the
                     // awaiting task would leave these threads burning a core each.
                     let mut check = db.cancel_check();
-                    handles.push(tokio::task::spawn_blocking(move || -> Result<u64> {
+                    handles.push(diag::spawn_blocking(move || -> Result<u64> {
                         // May start after the deadline (the pool queues workers):
                         // check before touching any data.
                         check.tick_now()?;
@@ -25551,7 +31281,7 @@ async fn scan_columnar_scalar(
                 let snap = snap.clone();
                 let specs = specs.to_vec();
                 let mut check = db.cancel_check();
-                handles.push(tokio::task::spawn_blocking(move || -> Result<_> {
+                handles.push(diag::spawn_blocking(move || -> Result<_> {
                     check.tick_now()?;
                     let mut st = ColAgg::new(&specs, ncols);
                     snap.scan_range_each(&start, &end, |_k, v| {
@@ -25829,7 +31559,7 @@ async fn scan_columnar_group(
                 let needed = needed.clone();
                 let cf = cfilter.clone();
                 let mut check = db.cancel_check();
-                handles.push(tokio::task::spawn_blocking(move || -> Result<_> {
+                handles.push(diag::spawn_blocking(move || -> Result<_> {
                     check.tick_now()?;
                     let mut st = ColGroup::new(group_col, &specs, ncols, needed, cf);
                     snap.scan_range_each(&start, &end, |_k, v| {
@@ -25983,6 +31713,7 @@ async fn build_cached_table(
         bytes: usize,
         over: bool,
     }
+    let mut check = db.cancel_check();
     let acc = raw
         .scan_fold_until(
             prefix,
@@ -25992,6 +31723,7 @@ async fn build_cached_table(
                 over: false,
             },
             move |a, _k, v| {
+                check.tick()?;
                 a.bytes += v.len();
                 if a.bytes > budget {
                     a.over = true;
@@ -26200,7 +31932,7 @@ async fn scan_aggregate_fast(
                 );
                 let mut agg0 = plan.new_aggregator();
                 let mut check = db.cancel_check();
-                handles.push(tokio::task::spawn_blocking(move || -> Result<_> {
+                handles.push(diag::spawn_blocking(move || -> Result<_> {
                     check.tick_now()?;
                     snap.scan_range_each(&start, &end, |k, v| {
                         check.tick()?;
@@ -26530,8 +32262,12 @@ async fn pinned_scan_batch(
     limit: usize,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
     match snap {
-        None => db.scan_batch(prefix.to_vec(), cursor.clone(), limit).await,
+        None => {
+            db.statement_batch(prefix.to_vec(), cursor.clone(), limit)
+                .await
+        }
         Some(s) => {
+            db.check_stopped()?;
             let start = match cursor {
                 Some(a) => {
                     let mut k = a.clone();
@@ -26542,7 +32278,7 @@ async fn pinned_scan_batch(
             };
             let end = prefix_successor(prefix);
             let s = s.clone();
-            tokio::task::spawn_blocking(move || s.scan_range(&start, Some(&end), limit))
+            diag::spawn_blocking(move || s.scan_range(&start, Some(&end), limit))
                 .await
                 .map_err(|e| Error::Analytics(format!("scan task failed: {e}")))?
         }
@@ -26621,7 +32357,7 @@ fn is_col_eq_literal(e: &Expr, schema: &Schema, out: &mut Vec<usize>) -> bool {
             .iter()
             .position(|c| predicate::identifier_eq(&c.name, &name))
     };
-    let lit = |x: &Expr| matches!(x, Expr::Value(_));
+    let lit = |x: &Expr| matches!(predicate::read_value(x).unwrap_or(x), Expr::Value(_));
     if let (Some(ci), true) = (ident(left), lit(right)) {
         out.push(ci);
         return true;
@@ -26734,9 +32470,11 @@ async fn index_count_composite_range(
     else {
         return Ok(Some(0));
     };
+    let mut check = db.cancel_check();
     let count = db
         .raw_db()
-        .scan_range_fold(start, end, 0u64, |count, _, _| {
+        .scan_range_fold(start, end, 0u64, move |count, _, _| {
+            check.tick()?;
             *count += 1;
             Ok(())
         })
@@ -26957,6 +32695,17 @@ fn agg_needed_mask(schema: &Schema, filter: Option<&Expr>, plan: &AggPlan) -> Op
     // them as NULL and silently produce wrong aggregates.
     refs.extend(plan.agg_input_cols());
     refs.extend(plan.sample_input_cols());
+    // Columns a computed item reads from the group's sample row (`a + b`
+    // where `GROUP BY id` determines `b`): decoded as NULL, the item was
+    // NULL. Its aggregate results (`__agg_i`) follow the input columns.
+    let (computed, eval_schema) = plan.computed_exprs();
+    for e in computed {
+        let mut read = Vec::new();
+        if !collect_col_refs(e, eval_schema, &mut read) {
+            return None;
+        }
+        refs.extend(read.into_iter().filter(|&i| i < schema.columns.len()));
+    }
     let mut mask = vec![false; schema.columns.len()];
     for i in refs {
         if i < mask.len() {
@@ -26978,7 +32727,13 @@ async fn parallel_aggregate(
     // twice. COUNT(DISTINCT) is safe because merging unions the distinct set and
     // the result is that union.s size, so it keeps its parallelism.
 
-    let workers = if plan.has_unmergeable_distinct() {
+    // Nor is one that calls a stored function: the function runs in the
+    // session, which does one thing at a time.
+    let calls = filter
+        .iter()
+        .chain(plan.arg_exprs())
+        .any(crate::storedfn::calls);
+    let workers = if calls || plan.has_unmergeable_distinct() {
         1
     } else {
         std::thread::available_parallelism()
@@ -26999,9 +32754,8 @@ async fn parallel_aggregate(
 
     loop {
         let batch = db.scan_batch(prefix.clone(), cursor.clone(), BATCH).await?;
-        if batch.is_empty() {
-            break;
-        }
+        // An empty batch ends the scan too: the workers of the batches before
+        // it may not have been waited for yet.
         let last = batch.len() < BATCH;
         cursor = batch.last().map(|(k, _)| k.clone());
         let blobs: Vec<Vec<u8>> = batch.into_iter().map(|(_, v)| v).collect();
@@ -27012,36 +32766,32 @@ async fn parallel_aggregate(
         let arg_exprs = plan.arg_exprs().to_vec();
         let needed = needed.clone();
         let mut check = db.cancel_check();
-        handles.push(tokio::task::spawn_blocking(
-            move || -> Result<GroupAggregator> {
-                check.tick_now()?;
-                for b in &blobs {
-                    check.tick()?;
-                    let row: Vec<Value> = match &needed {
-                        Some(mask) => rowdec::decode_projected(b, ncols, mask)?,
-                        None => {
-                            bincode::deserialize(b).map_err(|e| Error::Storage(e.to_string()))?
+        handles.push(diag::spawn_blocking(move || -> Result<GroupAggregator> {
+            check.tick_now()?;
+            for b in &blobs {
+                check.tick()?;
+                let row: Vec<Value> = match &needed {
+                    Some(mask) => rowdec::decode_projected(b, ncols, mask)?,
+                    None => bincode::deserialize(b).map_err(|e| Error::Storage(e.to_string()))?,
+                };
+                let keep = match &f {
+                    Some(e) => predicate::matches(e, &sch, &row)?,
+                    None => true,
+                };
+                if keep {
+                    if arg_exprs.is_empty() {
+                        worker.feed(&row);
+                    } else {
+                        let mut r = row.clone();
+                        for e in &arg_exprs {
+                            r.push(predicate::eval_row(e, &sch, &row)?);
                         }
-                    };
-                    let keep = match &f {
-                        Some(e) => predicate::matches(e, &sch, &row)?,
-                        None => true,
-                    };
-                    if keep {
-                        if arg_exprs.is_empty() {
-                            worker.feed(&row);
-                        } else {
-                            let mut r = row.clone();
-                            for e in &arg_exprs {
-                                r.push(predicate::eval_row(e, &sch, &row)?);
-                            }
-                            worker.feed(&r);
-                        }
+                        worker.feed(&r);
                     }
                 }
-                Ok(worker)
-            },
-        ));
+            }
+            Ok(worker)
+        }));
 
         if handles.len() >= workers || last {
             for h in handles.drain(..) {
@@ -27108,34 +32858,12 @@ fn apply_offset_limit(rows: &mut Vec<Vec<Value>>, offset: usize, limit: Option<u
 }
 
 /// Sort full table rows by ORDER BY expressions evaluated against the row.
-/// Resolve the text collation to use for each ORDER BY key: if the key is a
-/// direct reference to a `_bin` column, sort case-sensitively; otherwise the
-/// default case-insensitive collation.
+/// The collation each ORDER BY key sorts under.
 fn order_key_collations(order: &[(Expr, bool)], schema: &Schema) -> Vec<elyra_core::Collation> {
     order
         .iter()
-        .map(|(e, _)| expr_collation(e, schema))
+        .map(|(e, _)| collationfn::of(e, schema))
         .collect()
-}
-
-/// The collation of a direct column-reference expression, else the default.
-fn expr_collation(e: &Expr, schema: &Schema) -> elyra_core::Collation {
-    if let Some(explicit) = predicate::explicit_collation(e) {
-        return explicit;
-    }
-    let index = match e {
-        Expr::Identifier(id) => predicate::resolve_index(&id.value, schema).ok(),
-        Expr::CompoundIdentifier(parts) => predicate::resolve_index_parts(parts, schema).ok(),
-        Expr::Nested(inner) => return expr_collation(inner, schema),
-        Expr::Collate { .. } => {
-            return predicate::explicit_collation(e).unwrap_or(elyra_core::Collation::Ci)
-        }
-        _ => None,
-    };
-    index
-        .map(|index| schema.columns[index].collation)
-        .or_else(|| predicate::derived_collation(e))
-        .unwrap_or(elyra_core::Collation::Ci)
 }
 
 fn sort_full_rows(
@@ -27148,11 +32876,13 @@ fn sort_full_rows(
     // expensive (any expression), so observe the deadline while doing it.
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+    let forms = predicate::key_forms(order.iter().map(|(e, _)| e), schema);
     for (i, row) in rows.iter().enumerate() {
         check.tick()?;
         let mut keys = Vec::with_capacity(order.len());
-        for (e, _) in order {
-            keys.push(predicate::eval_row(e, schema, row)?);
+        for (at, (e, _)) in order.iter().enumerate() {
+            let v = predicate::eval_row(e, schema, row)?;
+            keys.push(predicate::sort_key(forms.as_deref(), at, v));
         }
         keyed.push((keys, i));
     }
@@ -27163,18 +32893,23 @@ fn sort_full_rows(
 }
 
 fn sort_mutation_matches(
-    rows: &mut [(Vec<u8>, Vec<Value>)],
+    rows: &mut [KeyedRow],
     schema: &Schema,
     order: &[(Expr, bool)],
     cancel: &std::sync::Arc<elyra_core::cancel::QueryCancel>,
 ) -> Result<()> {
     let mut check = elyra_core::cancel::CancelCheck::new(cancel.clone());
     let mut keyed = Vec::with_capacity(rows.len());
+    let forms = predicate::key_forms(order.iter().map(|(e, _)| e), schema);
     for (position, (_, row)) in rows.iter().enumerate() {
         check.tick()?;
         let keys = order
             .iter()
-            .map(|(expr, _)| predicate::eval_row(expr, schema, row))
+            .enumerate()
+            .map(|(at, (expr, _))| {
+                let v = predicate::eval_row(expr, schema, row)?;
+                Ok(predicate::sort_key(forms.as_deref(), at, v))
+            })
             .collect::<Result<Vec<_>>>()?;
         keyed.push((keys, position));
     }
@@ -27182,7 +32917,7 @@ fn sort_mutation_matches(
     sort_keyed_coll(&mut keyed, order, &collations);
     let reordered = keyed
         .iter()
-        .map(|(_, position)| rows[*position].clone())
+        .map(|(_, position)| std::mem::take(&mut rows[*position]))
         .collect::<Vec<_>>();
     for (slot, row) in rows.iter_mut().zip(reordered) {
         *slot = row;
@@ -27199,13 +32934,18 @@ fn order_output_rows(
     if order.is_empty() {
         return Ok(());
     }
-    // Resolve each order expr to an output column index.
+    // Resolve each order expr to an output column index, or to an expression
+    // over the output columns.
+    enum Key<'a> {
+        Column(usize),
+        Expr(&'a Expr),
+    }
     let mut cols = Vec::with_capacity(order.len());
     for (e, _) in order {
         // Positional ORDER BY (e.g. `ORDER BY 2`) -> the Nth output column.
         if let Some(n) = order_ordinal(e) {
             if n >= 1 && n <= schema.columns.len() {
-                cols.push(n - 1);
+                cols.push(Key::Column(n - 1));
                 continue;
             }
             return Err(Error::Query(format!(
@@ -27216,23 +32956,55 @@ fn order_output_rows(
         let name = ident_name(e)
             .map(|s| s.to_string())
             .unwrap_or_else(|| e.to_string());
-        let idx = schema
+        match schema
             .columns
             .iter()
             .position(|c| predicate::identifier_eq(&c.name, &name))
-            .ok_or_else(|| {
-                Error::Query(format!("ORDER BY references unknown output column: {name}"))
-            })?;
-        cols.push(idx);
+        {
+            Some(idx) => cols.push(Key::Column(idx)),
+            // An expression of the output columns, as MySQL sorts a UNION by:
+            // `SELECT 1 AS a UNION SELECT 2 ORDER BY -a`. It was refused as an
+            // unknown column named `-a`.
+            None if ident_name(e).is_none() => cols.push(Key::Expr(e)),
+            None => {
+                return Err(Error::Query(format!(
+                    "ORDER BY references unknown output column: {name}"
+                )))
+            }
+        }
     }
-    // Collation per key: the resolved output column's collation.
-    let colls: Vec<elyra_core::Collation> =
-        cols.iter().map(|&c| schema.columns[c].collation).collect();
-    let mut keyed: Vec<(Vec<Value>, usize)> = rows
+    // Collation per key: the resolved output column's collation, or the one
+    // the expression compares under.
+    let colls: Vec<elyra_core::Collation> = cols
         .iter()
-        .enumerate()
-        .map(|(i, row)| (cols.iter().map(|&c| row[c].clone()).collect(), i))
+        .map(|key| match key {
+            Key::Column(c) => schema.columns[*c].collation,
+            Key::Expr(e) => collationfn::of(e, schema),
+        })
         .collect();
+    // What each key sorts as, decided once.
+    let forms: Vec<predicate::KeyForm> = cols
+        .iter()
+        .map(|key| match key {
+            Key::Column(c) => predicate::KeyForm::of_column(&schema.columns[*c]),
+            Key::Expr(e) => predicate::KeyForm::of(e, schema),
+        })
+        .collect();
+    let mut keyed: Vec<(Vec<Value>, usize)> = Vec::with_capacity(rows.len());
+    for (i, row) in rows.iter().enumerate() {
+        let key = cols
+            .iter()
+            .enumerate()
+            .map(|(at, key)| {
+                let v = match key {
+                    Key::Column(c) => row[*c].clone(),
+                    Key::Expr(e) => predicate::eval_row(e, schema, row)?,
+                };
+                Ok(forms[at].apply(v))
+            })
+            .collect::<Result<Vec<Value>>>()?;
+        keyed.push((key, i));
+    }
     sort_keyed_coll(&mut keyed, order, &colls);
     reorder(rows, &keyed);
     Ok(())
@@ -27315,7 +33087,9 @@ pub async fn analyze_table(db: &Session, name: &str) -> Result<QueryResult> {
     let mut cursor: Option<Vec<u8>> = None;
     let mut rows = 0u64;
     loop {
-        let batch = db.scan_batch(prefix.clone(), cursor.clone(), 8192).await?;
+        let batch = db
+            .statement_batch(prefix.clone(), cursor.clone(), 8192)
+            .await?;
         if batch.is_empty() {
             break;
         }
@@ -27392,7 +33166,11 @@ pub async fn analyze_table(db: &Session, name: &str) -> Result<QueryResult> {
     ]);
     // MySQL names the table with its database: `app.orders`.
     let row = vec![
-        Value::Text(format!("{}.{name}", db.database())),
+        Value::Text(format!(
+            "{}.{}",
+            db.database(),
+            crate::session::temp_table_client_name(name)
+        )),
         Value::Text("analyze".into()),
         Value::Text("status".into()),
         Value::Text("OK".into()),
@@ -27428,6 +33206,103 @@ pub async fn purge_binary_logs(db: &Session, to: &str) -> Result<QueryResult> {
     handle.flush()?;
     let n = elyra_storage::binlog::purge(dir, to)?;
     Ok(QueryResult::Affected(n))
+}
+
+/// A foreign key from `child` to `parent` (stored names): neither may be a
+/// temporary table, as in MySQL -- the key would outlive one of them.
+fn refuse_temp_foreign_key(child: &str, parent: &str) -> Result<()> {
+    if crate::session::is_temp_table_name(child) {
+        return Err(Error::CannotAddForeign);
+    }
+    if crate::session::is_temp_table_name(parent) {
+        return Err(Error::ForeignParentMissing(
+            crate::session::temp_table_client_name(parent).to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Drop the temporary table stored as `stored`, with the keys a table's name
+/// keeps after an ordinary DROP: no table is ever stored under it again.
+pub(crate) async fn drop_temp_table_storage(db: &Session, stored: &str) -> Result<()> {
+    if catalog::exists(db, stored).await? {
+        let mut deletes = table_delete_keys(db, stored).await?;
+        deletes.push(catalog::generation_key(stored));
+        deletes.push(catalog::wcount_key(stored));
+        db.commit_write(vec![], deletes).await?;
+    }
+    Ok(())
+}
+
+/// Every temporary table in the database: at start, before any session, all
+/// of them are left from a run that ended without dropping them.
+pub(crate) async fn drop_orphan_temp_tables(db: &Session) -> Result<usize> {
+    let prefix = format!("catalog::{}", crate::session::TEMP_TABLE_PREFIX).into_bytes();
+    let mut dropped = 0;
+    loop {
+        let batch = db.scan_batch(prefix.clone(), None, 64).await?;
+        if batch.is_empty() {
+            return Ok(dropped);
+        }
+        for (key, _) in batch {
+            let stored = String::from_utf8_lossy(&key[b"catalog::".len()..]).into_owned();
+            drop_temp_table_storage(db, &stored).await?;
+            dropped += 1;
+        }
+    }
+}
+
+/// Refuse to drop or truncate `tables` while another table's foreign key
+/// refers to one of them, as MySQL does (3730, 1701): what is left would be
+/// rows whose parent is gone, in a table that takes no new ones.
+/// `foreign_key_checks = 0` lifts it. A table that refers to itself, or that
+/// goes in the same statement, is no hindrance to a DROP.
+pub(crate) async fn refuse_referenced(
+    db: &Session,
+    tables: &[String],
+    truncate: bool,
+) -> Result<()> {
+    if !db.foreign_key_checks() {
+        return Ok(());
+    }
+    for table in tables {
+        for child in referencing_children(db, table).await? {
+            let goes = match truncate {
+                true => predicate::identifier_eq(&child.name, table),
+                false => tables
+                    .iter()
+                    .any(|t| predicate::identifier_eq(t, &child.name)),
+            };
+            let Some(fk) = child
+                .foreign_keys
+                .iter()
+                .find(|fk| !goes && fk.ref_table.eq_ignore_ascii_case(table))
+            else {
+                continue;
+            };
+            return Err(match truncate {
+                true => Error::Raised(
+                    1701,
+                    format!(
+                        "Cannot truncate a table referenced in a foreign key constraint \
+                         ({}.{}, CONSTRAINT {})",
+                        quoted_name(&db.database()),
+                        quoted_name(&child.name),
+                        quoted_name(&fk.name)
+                    ),
+                ),
+                false => Error::Raised(
+                    3730,
+                    format!(
+                        "Cannot drop table '{table}' referenced by a foreign key constraint \
+                         '{}' on table '{}'.",
+                        fk.name, child.name
+                    ),
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 pub async fn drop_table(db: &Session, name: &str, if_exists: bool) -> Result<QueryResult> {
@@ -27470,6 +33345,7 @@ async fn table_delete_keys(db: &Session, name: &str) -> Result<Vec<Vec<u8>>> {
         catalog::coldecl_time_key(name),
         catalog::tblcomment_key(name),
         catalog::tblcollation_key(name),
+        catalog::tblextra_key(name),
         partmeta_key(name),
         stats_key(name),
     ];
@@ -27512,8 +33388,48 @@ fn source_rows(source: &SqlQuery) -> Result<Option<&[Vec<sqlparser::ast::Expr>]>
 /// (`'10:30:00.5'` in a `DATETIME` is 10:30:01). Comparisons and key lookups
 /// use [`coerce`], which does not round: MySQL compares a constant at its own
 /// precision.
-fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
+pub(crate) fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
     coerce_to_column(v, col, true)
+}
+
+/// A column's `DEFAULT` written to a row that does not name the column. A
+/// zero date default -- created where `sql_mode` allowed it -- is stored as
+/// it is, as MySQL stores it: `INSERT INTO t VALUES ()` is not refused
+/// under `NO_ZERO_DATE`, an explicit `'0000-00-00'` is.
+fn coerce_default(
+    db: &Session,
+    v: Value,
+    col: &ColumnDef,
+    ignore: bool,
+    row_number: usize,
+) -> Result<Value> {
+    if is_fitted_number(col) {
+        // The note for a default with too many decimals was the
+        // declaration's (see `check_number_default`).
+        return diag::quiet(|| assigned_value(true, v.clone(), col, row_number))
+            .or_else(|_| coerce_assigned(db, v, col, ignore, row_number));
+    }
+    match coerce_to_column(v.clone(), col, true) {
+        Err(Error::IncorrectValue(_))
+            if matches!(col.ty, ColumnType::Date | ColumnType::DateTime)
+                && matches!(
+                    stored_datetime_checked(&v),
+                    Err(elyra_core::datetime::NotADate::Zero
+                        | elyra_core::datetime::NotADate::ZeroInDate)
+                ) =>
+        {
+            coerce_to_column(v, col, false)
+        }
+        other => other,
+    }
+}
+
+/// Whether `v` is text for a date with a zero month or day that `sql_mode`
+/// has no `NO_ZERO_IN_DATE` against.
+pub(crate) fn zero_in_date_kept(v: &Value) -> bool {
+    matches!(v, Value::Text(_))
+        && !diag::modes().no_zero_in_date
+        && stored_datetime_checked(v) == Err(elyra_core::datetime::NotADate::ZeroInDate)
 }
 
 /// `v` as written to `col`, in strict SQL mode or not: converted to its
@@ -27522,6 +33438,9 @@ fn coerce_into(v: Value, col: &ColumnDef) -> Result<Value> {
 fn coerce_to_column(v: Value, col: &ColumnDef, strict: bool) -> Result<Value> {
     if col.result_metadata.year {
         return year_into(v, &col.name, strict);
+    }
+    if col.result_metadata.bit.is_some() {
+        return crate::vartype::store_number(v, col, strict, 1);
     }
     coerce_with_mode(v, &col.ty, &col.name, strict).map(|v| round_to_column(v, col))
 }
@@ -27571,6 +33490,18 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
     if v.is_null() {
         return Ok(Value::Null);
     }
+    // A binary string is read as text by any type but a string's own.
+    let v = match v {
+        Value::Bytes(bytes)
+            if !matches!(
+                ty,
+                ColumnType::Bytes | ColumnType::Text | ColumnType::Json | ColumnType::Vector(_)
+            ) =>
+        {
+            Value::Text(String::from_utf8_lossy(&bytes).into_owned())
+        }
+        v => v,
+    };
     Ok(match (ty, v) {
         (ColumnType::Int, Value::Int(i)) => Value::Int(i),
         (ColumnType::Int, Value::Bool(b)) => Value::Int(b as i64),
@@ -27599,7 +33530,7 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
             | Value::Float(_)),
         ) => match stored_datetime(&v).filter(|r| !(strict && r.truncated)) {
             Some(read) => Value::Date(read.micros.div_euclid(86_400_000_000) as i32),
-            None if !strict => Value::Text("0000-00-00".into()),
+            None if !strict || zero_date_allowed(&v) => Value::Text("0000-00-00".into()),
             None => return Err(incorrect_temporal("date", &v, col)),
         },
         (ColumnType::DateTime, Value::DateTime(t)) => Value::DateTime(t),
@@ -27612,7 +33543,7 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
             | Value::Float(_)),
         ) => match stored_datetime(&v).filter(|r| !(strict && r.truncated)) {
             Some(read) => Value::DateTime(read.micros),
-            None if !strict => Value::Text("0000-00-00 00:00:00".into()),
+            None if !strict || zero_date_allowed(&v) => Value::Text("0000-00-00 00:00:00".into()),
             None => return Err(incorrect_temporal("datetime", &v, col)),
         },
         (ColumnType::Decimal(_, sc), Value::Text(s)) => elyra_core::value::parse_decimal(&s, *sc)
@@ -27621,6 +33552,11 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
         (ColumnType::Decimal(_, sc), Value::Int(i)) => {
             Value::Decimal(i as i128 * 10i128.pow(*sc as u32), *sc)
         }
+        // TRUE and a comparison's result are 1 and 0, as in MySQL.
+        (ColumnType::Decimal(_, sc), Value::Bool(b)) => {
+            Value::Decimal(i128::from(b) * 10i128.pow(*sc as u32), *sc)
+        }
+        (ColumnType::Float, Value::Bool(b)) => Value::Float(f64::from(u8::from(b))),
         (ColumnType::Decimal(_, sc), Value::Float(f)) => {
             elyra_core::value::parse_decimal(&f.to_string(), *sc)
                 .map(|(u, s)| Value::Decimal(u, s))
@@ -27748,11 +33684,17 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
         (ColumnType::Date, Value::DateTime(m)) => Value::Date(m.div_euclid(86_400_000_000) as i32),
         (ColumnType::DateTime, Value::Date(d)) => Value::DateTime(d as i64 * 86_400_000_000),
         (ColumnType::Text, other) => Value::Text(other.to_wire_string().unwrap_or_default()),
+        // A number or a date in a VARBINARY or BLOB is its text.
+        (ColumnType::Bytes, v) if !matches!(v, Value::Vector(_)) => {
+            Value::Bytes(v.to_wire_string().unwrap_or_default().into_bytes())
+        }
         (want, got) => {
+            let written = got.to_wire_string().unwrap_or_default();
+            let written: String = written.chars().take(64).collect();
             return Err(Error::Type(format!(
-                "value {got:?} is not compatible with column '{col}' of type {}",
+                "value '{written}' is not compatible with column '{col}' of type {}",
                 want.display_name()
-            )))
+            )));
         }
     })
 }
@@ -27762,15 +33704,66 @@ fn coerce_with_mode(v: Value, ty: &ColumnType, col: &str, strict: bool) -> Resul
 /// before year 1000 that CAST takes. `truncated` when text followed the
 /// value or a DATE's number had a fraction (`20240115.5`).
 fn stored_datetime(v: &Value) -> Option<elyra_core::datetime::DateTimeRead> {
+    stored_datetime_checked(v).ok()
+}
+
+/// [`stored_datetime`], telling why a value is no date.
+fn stored_datetime_checked(
+    v: &Value,
+) -> std::result::Result<elyra_core::datetime::DateTimeRead, elyra_core::datetime::NotADate> {
+    use elyra_core::datetime::{self as dt, NotADate};
     match v {
-        Value::Text(s) => elyra_core::datetime::read_datetime(s),
+        Value::Text(s) => dt::check_datetime(s),
         _ => {
-            let (negative, whole, nanos) = v.temporal_parts()?;
+            let (negative, whole, nanos) = v.temporal_parts().ok_or(NotADate::Invalid)?;
             if negative {
-                return None;
+                return Err(NotADate::Invalid);
             }
-            elyra_core::datetime::number_to_datetime(i64::try_from(whole).ok()?, nanos, false)
+            let whole = i64::try_from(whole).map_err(|_| NotADate::Invalid)?;
+            dt::check_number_datetime(whole, nanos, false)
         }
+    }
+}
+
+/// `v` is the zero date (`'0000-00-00'`, `0`) and `sql_mode` has no
+/// `NO_ZERO_DATE`: MySQL stores it as it is, in strict mode too.
+fn zero_date_allowed(v: &Value) -> bool {
+    !diag::modes().no_zero_date
+        && stored_datetime_checked(v) == Err(elyra_core::datetime::NotADate::Zero)
+}
+
+/// The warning MySQL raises for a value a DATE, DATETIME or TIMESTAMP column
+/// cannot hold, outside strict mode: 1264 "Out of range" for a day beyond
+/// its month, and for a zero date or part that `NO_ZERO_DATE` or
+/// `NO_ZERO_IN_DATE` refuses; 1265 "Data truncated" for anything else.
+fn temporal_warning_code(v: &Value, ty: &ColumnType) -> u16 {
+    use elyra_core::datetime::NotADate;
+    match ty {
+        ColumnType::Date | ColumnType::DateTime => {
+            let modes = diag::modes();
+            match stored_datetime_checked(v) {
+                Err(NotADate::OutOfRange) => 1264,
+                Err(NotADate::Zero) if modes.no_zero_date => 1264,
+                Err(NotADate::ZeroInDate) if modes.no_zero_in_date => 1264,
+                _ => 1265,
+            }
+        }
+        // A time's shape beyond its range (`'25:61:00'`, `'900:00:00'`) is
+        // out of range; anything else (`'abc'`, `'10:00x'`) truncated.
+        ColumnType::Time => match v {
+            Value::Text(text)
+                if text.trim().chars().next().is_some()
+                    && text
+                        .trim()
+                        .chars()
+                        .all(|c| c.is_ascii_digit() || matches!(c, ':' | '.' | ' ' | '-')) =>
+            {
+                1264
+            }
+            Value::Text(_) => 1265,
+            _ => 1264,
+        },
+        _ => 1265,
     }
 }
 
@@ -28022,7 +34015,7 @@ mod cte_rewrite_tests {
             let Err(error) = engine.execute(sql, Privilege::Admin, &session).await else {
                 panic!("mismatched CTE column aliases unexpectedly succeeded")
             };
-            assert!(error.to_string().contains("column alias count"), "{error}");
+            assert_eq!(error.mysql_code(), 1353, "{error}");
         }
     }
 
@@ -28041,7 +34034,7 @@ mod cte_rewrite_tests {
             let Err(error) = engine.execute(sql, Privilege::Admin, &session).await else {
                 panic!("mismatched recursive CTE aliases unexpectedly succeeded")
             };
-            assert!(error.to_string().contains("column alias count"), "{error}");
+            assert_eq!(error.mysql_code(), 1353, "{error}");
         }
     }
 
@@ -28056,7 +34049,7 @@ mod cte_rewrite_tests {
             let Err(error) = engine.execute(sql, Privilege::Admin, &session).await else {
                 panic!("case-insensitive duplicate CTE unexpectedly succeeded")
             };
-            assert!(error.to_string().contains("duplicate CTE name"), "{error}");
+            assert_eq!(error.mysql_code(), 1066, "{error}");
         }
 
         assert_eq!(
@@ -28765,7 +34758,8 @@ mod cte_rewrite_tests {
             })
             .collect::<Vec<_>>()
             .join(", ");
-        session.cancel_token().cancel();
+        session.cancel_token().begin();
+        session.cancel_token().kill_query();
         let result = engine
             .execute(
                 &format!(
@@ -28780,8 +34774,8 @@ mod cte_rewrite_tests {
         let Err(error) = result else {
             panic!("a cancelled iterative CTE chain must stop");
         };
-        assert!(error.to_string().contains("cancelled"));
-        session.disarm_cancel();
+        assert_eq!(error.mysql_code(), 1317);
+        session.cancel_token().end();
     }
 
     #[tokio::test]
@@ -28970,7 +34964,7 @@ mod numeric_evaluation_coercion_tests {
                 Value::Float(0.0),
                 Value::Float(0.0),
                 Value::Float(0.0),
-                Value::Int(0),
+                Value::Decimal(0, 6),
                 Value::Null,
             ]]
         );
@@ -29033,7 +35027,7 @@ mod substitution_tests {
         let sql = r#"SELECT 'otilia@example.com', 'O\'Keefe', "quoted@example", `column@example`, @answer"#;
 
         assert_eq!(
-            substitute_uvars(sql, &vars),
+            substitute_uvars(sql, &vars.into()),
             r#"SELECT 'otilia@example.com', 'O\'Keefe', "quoted@example", `column@example`, 42"#
         );
     }
@@ -29118,6 +35112,7 @@ mod plan_tests {
             checks: Vec::new(),
             foreign_keys: Vec::new(),
             storage_generation: 0,
+            extras: Default::default(),
         }
     }
 
@@ -29279,7 +35274,8 @@ mod cancel_tests {
 
         // Now ask the session to stop; the next statement must refuse to grind
         // through its rows.
-        sess.cancel_token().cancel();
+        sess.cancel_token().begin();
+        sess.cancel_token().kill_query();
         let err = engine
             .execute(
                 "SELECT COUNT(*) FROM t WHERE v > 0",
@@ -29289,13 +35285,10 @@ mod cancel_tests {
             .await
             .map(|_| ())
             .expect_err("a cancelled statement must not run to completion");
-        assert!(
-            err.to_string().contains("cancelled"),
-            "expected a cancellation error, got: {err}"
-        );
+        assert_eq!(err.mysql_code(), 1317, "{err}");
 
         // Clearing the cancellation makes the session usable again.
-        sess.disarm_cancel();
+        sess.cancel_token().end();
         engine
             .execute(
                 "SELECT COUNT(*) FROM t WHERE v > 0",
@@ -29332,7 +35325,8 @@ mod cancel_tests {
                 .await
                 .unwrap();
         }
-        sess.cancel_token().cancel();
+        sess.cancel_token().begin();
+        sess.cancel_token().kill_query();
         let err = engine
             .execute(
                 "SELECT a.id FROM j a, j b, j c WHERE a.v = b.v AND b.v = c.v ORDER BY a.id DESC",
@@ -29342,10 +35336,7 @@ mod cancel_tests {
             .await
             .map(|_| ())
             .expect_err("a cancelled join must abort");
-        assert!(
-            err.to_string().contains("cancelled"),
-            "expected a cancellation error, got: {err}"
-        );
+        assert_eq!(err.mysql_code(), 1317, "{err}");
     }
 }
 

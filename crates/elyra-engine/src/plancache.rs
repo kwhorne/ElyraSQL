@@ -45,6 +45,10 @@ const STRING_KEEPERS: &[&str] = &[
     "charset",
     "character",
     "binary",
+    // ODBC's `{d '2024-01-15'}`.
+    "d",
+    "t",
+    "ts",
 ];
 
 fn is_word(c: u8) -> bool {
@@ -189,6 +193,10 @@ pub(crate) fn normalize(sql: &str) -> Option<(String, Vec<&str>)> {
                     i += 1;
                 }
                 key.push_str(&sql[start..i]);
+                // Its paths and defaults are syntax.
+                if sql[start..i].eq_ignore_ascii_case("json_table") {
+                    return None;
+                }
                 prev_word = Some((start, i));
             }
             c if c.is_ascii_whitespace() => {

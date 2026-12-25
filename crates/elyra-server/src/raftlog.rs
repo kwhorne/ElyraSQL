@@ -105,11 +105,33 @@ impl RaftLog {
             Err(e) => return Err(e),
         }
         let mut pos = 0;
+        // Whether a record with a checksum has been read; see `encode`.
+        let mut checked = false;
+        // Entries without one, written by a release from before checksums.
+        let mut unchecked = false;
         while pos < buf.len() {
-            let Some(e) = decode_at(&buf, pos) else {
+            let Some((e, end)) = decode_at(&buf, pos) else {
                 break;
             };
-            let next = pos + 4 + bincode::serialized_size(&e).unwrap_or(0) as usize;
+            if e.index == 0 {
+                // A checksum where an entry should be.
+                break;
+            }
+            let mut next = end;
+            match decode_at(&buf, end) {
+                Some((sum, sum_end)) if sum.index == 0 => {
+                    if sum.term != checksum(&buf[pos + 4..end]) {
+                        // Damaged where its length and framing still hold.
+                        break;
+                    }
+                    checked = true;
+                    next = sum_end;
+                }
+                // Each record has its checksum after it from the first one
+                // on: one without was cut off before its checksum was written.
+                _ if checked => break,
+                _ => unchecked = true,
+            }
             if e.index <= snapshot_index {
                 // Already compacted: the file was not rewritten yet when the
                 // compaction was interrupted.
@@ -132,6 +154,9 @@ impl RaftLog {
             );
             dirty = true;
         }
+        // A log from before checksums is read as it is, and written again
+        // whole, with them, at its next write.
+        dirty |= unchecked;
         let durable = entries.last().map_or(snapshot_index, |e| e.index);
         let data_bytes = entries.iter().map(|e| e.data.len()).sum();
         Ok(RaftLog {
@@ -538,10 +563,33 @@ impl RaftLog {
         cand_last_term > my_term || (cand_last_term == my_term && cand_last_index >= my_index)
     }
 
-    /// Entries strictly after `index` (what a leader sends a lagging follower).
+    /// Entries strictly after `index`, all of them.
+    #[cfg(test)]
     pub fn entries_after(&self, index: u64) -> Vec<LogEntry> {
+        self.entries_after_at_most(index, usize::MAX, usize::MAX)
+    }
+
+    /// Entries strictly after `index`, what a leader sends a lagging follower
+    /// in one AppendEntries: at most `max_entries`, with at most `max_bytes`
+    /// of data between them. The first is taken whatever its size, or a
+    /// follower could never be sent an entry larger than that.
+    pub fn entries_after_at_most(
+        &self,
+        index: u64,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> Vec<LogEntry> {
         let from = self.entries.partition_point(|e| e.index <= index);
-        self.entries.range(from..).cloned().collect()
+        let mut bytes = 0usize;
+        let mut out = Vec::new();
+        for e in self.entries.range(from..).take(max_entries.max(1)) {
+            bytes = bytes.saturating_add(e.data.len());
+            if !out.is_empty() && bytes > max_bytes {
+                break;
+            }
+            out.push(e.clone());
+        }
+        out
     }
 }
 
@@ -577,25 +625,54 @@ fn write_snapshot_meta(path: &Path, index: u64, term: u64) -> std::io::Result<()
     )
 }
 
-/// Length-prefixed records for `entries`, as the log file holds them.
+/// Length-prefixed records for `entries`, as the log file holds them: each
+/// entry's record, then a record with its checksum.
+///
+/// The checksum record is an entry too, with index 0 -- which no entry has --
+/// and the CRC32 of the entry's record as its term. A release from before
+/// checksums reads it as an entry already compacted and skips it, so a node
+/// can still be moved back to one; that release then writes the log again
+/// without them. This release reads a log without them as before, and writes
+/// it again with them at its next write.
+///
+/// Framing caught a write cut short, but not a record damaged in place: its
+/// length and its entry's index still read right, and its data was applied
+/// as it was.
 fn encode<'a>(entries: impl IntoIterator<Item = &'a LogEntry>) -> std::io::Result<Vec<u8>> {
     let mut buf = Vec::new();
     for e in entries {
-        let bytes = bincode::serialize(e)
-            .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
-        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&bytes);
+        let bytes = serialize(e)?;
+        let sum = LogEntry {
+            term: checksum(&bytes),
+            index: 0,
+            data: Vec::new(),
+        };
+        for record in [bytes, serialize(&sum)?] {
+            buf.extend_from_slice(&(record.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&record);
+        }
     }
     Ok(buf)
 }
 
-/// The record at `pos`, if a whole one that decodes is there.
-fn decode_at(buf: &[u8], pos: usize) -> Option<LogEntry> {
-    let len = u32::from_le_bytes(buf.get(pos..pos + 4)?.try_into().ok()?) as usize;
-    let body = buf.get(pos + 4..(pos + 4).checked_add(len)?)?;
+fn serialize(e: &LogEntry) -> std::io::Result<Vec<u8>> {
+    bincode::serialize(e).map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))
+}
+
+/// The checksum of an entry's record (see [`encode`]).
+fn checksum(record: &[u8]) -> u64 {
+    u64::from(crc32fast::hash(record))
+}
+
+/// The record at `pos`, if a whole one that decodes is there, and where it
+/// ends.
+fn decode_at(buf: &[u8], pos: usize) -> Option<(LogEntry, usize)> {
+    let len = u32::from_le_bytes(buf.get(pos..pos.checked_add(4)?)?.try_into().ok()?) as usize;
+    let end = (pos + 4).checked_add(len)?;
+    let body = buf.get(pos + 4..end)?;
     let e: LogEntry = bincode::deserialize(body).ok()?;
     // A record that decodes from fewer bytes than its length says is not one.
-    (bincode::serialized_size(&e).ok()? == len as u64).then_some(e)
+    (bincode::serialized_size(&e).ok()? == len as u64).then_some((e, end))
 }
 
 /// Durably replace `path` with `bytes`: write a sibling `<path>.tmp`, fsync it,
@@ -784,6 +861,106 @@ mod tests {
         assert_eq!(log.last_index(), 40);
         assert_eq!(log.entries_after(0).len(), 40);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Records as a release from before checksums wrote them.
+    fn encode_without_checksums(entries: &[LogEntry]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for e in entries {
+            let bytes = bincode::serialize(e).unwrap();
+            buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&bytes);
+        }
+        buf
+    }
+
+    /// A record damaged in place -- its length and framing intact -- ends the
+    /// log there, as a torn one does. It used to be read, and its data applied.
+    #[test]
+    fn a_record_damaged_in_place_ends_the_log() {
+        let (dir, path) = temp_log("damaged");
+        {
+            let mut log = RaftLog::open(path.clone()).unwrap();
+            for i in 1..=3u8 {
+                log.leader_append(1, vec![0xA0 + i; 16]);
+            }
+            log.sync().unwrap();
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(16).position(|w| w == [0xA2; 16]).unwrap();
+        bytes[at + 3] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+        let log = RaftLog::open(path.clone()).unwrap();
+        assert_eq!(log.last_index(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A log from before checksums opens as it did, and is written again with
+    /// them at its next write.
+    #[test]
+    fn a_log_from_before_checksums_opens_and_gets_them() {
+        let (dir, path) = temp_log("legacy");
+        let old: Vec<LogEntry> = (1..=3u8)
+            .map(|i| LogEntry {
+                term: 1,
+                index: u64::from(i),
+                data: vec![0xB0 + i; 16],
+            })
+            .collect();
+        std::fs::write(&path, encode_without_checksums(&old)).unwrap();
+        {
+            let mut log = RaftLog::open(path.clone()).unwrap();
+            assert_eq!(log.entries_after(0), old);
+            log.leader_append(1, vec![0xB4; 16]);
+            log.sync().unwrap();
+        }
+        let log = RaftLog::open(path.clone()).unwrap();
+        assert_eq!(log.last_index(), 4);
+        assert_eq!(log.entries_after(0)[..3], old[..]);
+        // The old entries have checksums now: damage to one is found.
+        let mut bytes = std::fs::read(&path).unwrap();
+        let at = bytes.windows(16).position(|w| w == [0xB1; 16]).unwrap();
+        bytes[at] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(RaftLog::open(path.clone()).unwrap().last_index(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A release from before checksums reads a log with them: it takes a
+    /// checksum record for an entry already compacted, and skips it. So a node
+    /// can be moved back to one.
+    #[test]
+    fn a_release_from_before_checksums_reads_a_log_with_them() {
+        let entries: Vec<LogEntry> = (1..=3).map(|i| e(1, i)).collect();
+        let buf = encode(&entries).unwrap();
+        // How that release read the file (with nothing compacted).
+        let mut read = Vec::new();
+        let mut pos = 0;
+        while let Some((e, end)) = decode_at(&buf, pos) {
+            if e.index > 0 {
+                read.push(e);
+            }
+            pos = end;
+        }
+        assert_eq!(pos, buf.len());
+        assert_eq!(read, entries);
+    }
+
+    /// An AppendEntries carries at most so many entries and bytes, and always
+    /// one entry, however large.
+    #[test]
+    fn entries_are_handed_out_a_part_at_a_time() {
+        let mut log = RaftLog::new();
+        for i in 1..=10u8 {
+            log.leader_append(1, vec![i; 100]);
+        }
+        assert_eq!(log.entries_after_at_most(0, 4, usize::MAX).len(), 4);
+        assert_eq!(log.entries_after_at_most(0, usize::MAX, 250).len(), 2);
+        assert_eq!(log.entries_after_at_most(0, usize::MAX, 300).len(), 3);
+        let one = log.entries_after_at_most(7, usize::MAX, 10);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].index, 8);
+        assert!(log.entries_after_at_most(10, 4, 1000).is_empty());
     }
 
     /// Make `dir` and `file` unwritable; `false` if writes still work (root).

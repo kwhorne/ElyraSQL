@@ -1,0 +1,256 @@
+SELECT 1
+= 1
+CREATE TABLE op (id INT PRIMARY KEY, code VARCHAR(5) UNIQUE)
+= ok
+CREATE TABLE oc (a INT, b VARCHAR(5), c INT, d INT GENERATED ALWAYS AS (a+c) STORED, v INT AS (a*2) VIRTUAL, e ENUM('x','y') DEFAULT 'y', PRIMARY KEY (c,a), UNIQUE KEY ub (b), KEY kd (d,b), CONSTRAINT ckk CHECK (a < c), FOREIGN KEY (b) REFERENCES op(code) ON UPDATE CASCADE ON DELETE SET NULL)
+= ok
+INSERT INTO op VALUES (1,'p'),(2,'q')
+= ok
+INSERT INTO oc (a,b,c,e) VALUES (1,'p',5,'x'),(2,'q',6,'y')
+= ok
+CREATE TRIGGER oct BEFORE INSERT ON oc FOR EACH ROW SET NEW.b = LOWER(NEW.b)
+= ok
+DROP TRIGGER oct
+= ok
+ALTER TABLE oc MODIFY c INT FIRST, MODIFY e ENUM('x','y') DEFAULT 'y' AFTER c, ADD n INT DEFAULT 4 AFTER e, CHANGE b bb VARCHAR(5) AFTER a
+= ok
+SHOW CREATE TABLE oc
+= oc | CREATE TABLE `oc` (\n  `c` int NOT NULL,\n  `e` enum('x','y') DEFAULT 'y',\n  `n` int DEFAULT '4',\n  `a` int NOT NULL,\n  `bb` varchar(5) DEFAULT NULL,\n  `d` int GENERATED ALWAYS AS ((`a` + `c`)) STORED,\n  `v` int GENERATED ALWAYS AS ((`a` * 2)) VIRTUAL,\n  PRIMARY KEY (`c`,`a`),\n  UNIQUE KEY `ub` (`bb`),\n  KEY `kd` (`d`,`bb`),\n  CONSTRAINT `oc_ibfk_1` FOREIGN KEY (`bb`) REFERENCES `op` (`code`) ON DELETE SET NULL ON UPDATE CASCADE,\n  CONSTRAINT `ckk` CHECK ((`a` < `c`))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT * FROM oc ORDER BY c
+= 5 | x | 4 | 1 | p | 6 | 2
+= 6 | y | 4 | 2 | q | 8 | 4
+INSERT INTO oc (c,e,n,a,bb) VALUES (9,'x',1,3,'P')
+= ERR 1062
+INSERT INTO oc (c,a) VALUES (10,3)
+= ok
+INSERT INTO oc (c,a,e) VALUES (11,3,'z')
+= ERR 1265
+INSERT INTO oc (c,a) VALUES (3,4)
+= ERR 3819
+SELECT * FROM oc WHERE d>5 ORDER BY d
+= 5 | x | 4 | 1 | p | 6 | 2
+= 6 | y | 4 | 2 | q | 8 | 4
+= 10 | y | 4 | 3 | NULL | 13 | 6
+SELECT * FROM oc WHERE bb='q'
+= 6 | y | 4 | 2 | q | 8 | 4
+SELECT * FROM oc WHERE c=5 AND a=1
+= 5 | x | 4 | 1 | p | 6 | 2
+UPDATE op SET code='zz' WHERE id=2
+= ok
+DELETE FROM op WHERE id=1
+= ok
+SELECT * FROM oc ORDER BY c
+= 5 | x | 4 | 1 | NULL | 6 | 2
+= 6 | y | 4 | 2 | zz | 8 | 4
+= 10 | y | 4 | 3 | NULL | 13 | 6
+UPDATE oc SET a=2 WHERE c=5
+= ok
+SELECT * FROM oc ORDER BY c
+= 5 | x | 4 | 2 | NULL | 7 | 4
+= 6 | y | 4 | 2 | zz | 8 | 4
+= 10 | y | 4 | 3 | NULL | 13 | 6
+CHECK TABLE oc
+= elyra.oc | check | status | OK
+SELECT column_name,ordinal_position,column_key FROM information_schema.columns WHERE table_name='oc' AND table_schema=DATABASE() ORDER BY ordinal_position
+= c | 1 | PRI
+= e | 2 | 
+= n | 3 | 
+= a | 4 | PRI
+= bb | 5 | UNI
+= d | 6 | MUL
+= v | 7 | 
+SELECT index_name,seq_in_index,column_name FROM information_schema.statistics WHERE table_name='oc' AND table_schema=DATABASE() ORDER BY 1,2
+= kd | 1 | d
+= kd | 2 | bb
+= PRIMARY | 1 | c
+= PRIMARY | 2 | a
+= ub | 1 | bb
+SELECT constraint_name,column_name,ordinal_position,referenced_column_name FROM information_schema.key_column_usage WHERE table_name='oc' AND table_schema=DATABASE() ORDER BY 1,3
+= oc_ibfk_1 | bb | 1 | code
+= PRIMARY | c | 1 | NULL
+= PRIMARY | a | 2 | NULL
+= ub | bb | 1 | NULL
+CREATE TABLE opt (id INT, y INT, s VARCHAR(5), PRIMARY KEY (id)) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)
+= ok
+INSERT INTO opt VALUES (1,2,'a'),(20,3,'b')
+= ok
+ALTER TABLE opt MODIFY s VARCHAR(5) FIRST
+= ok
+SELECT * FROM opt ORDER BY id
+= a | 1 | 2
+= b | 20 | 3
+INSERT INTO opt VALUES ('c',30,4)
+= ok
+SELECT * FROM opt WHERE id>9 ORDER BY id
+= b | 20 | 3
+= c | 30 | 4
+SHOW CREATE TABLE opt
+= opt | CREATE TABLE `opt` (\n  `s` varchar(5) DEFAULT NULL,\n  `id` int NOT NULL,\n  `y` int DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION p0 VALUES LESS THAN (10) ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */
+ALTER TABLE opt DROP PARTITION p1
+= ok
+SELECT * FROM opt
+= a | 1 | 2
+CREATE TABLE oft (id INT PRIMARY KEY, x INT, t TEXT, FULLTEXT KEY ft (t))
+= ok
+INSERT INTO oft VALUES (1,1,'hello world'),(2,2,'other words')
+= ok
+ALTER TABLE oft MODIFY t TEXT FIRST
+= ok
+INSERT INTO oft VALUES ('hello again',3,3)
+= ok
+SELECT id FROM oft WHERE MATCH(t) AGAINST('hello') ORDER BY id
+= 1
+= 3
+SHOW CREATE TABLE oft
+= oft | CREATE TABLE `oft` (\n  `t` text,\n  `id` int NOT NULL,\n  `x` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  FULLTEXT KEY `ft` (`t`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE oc ADD (aa INT, bz VARCHAR(3) NOT NULL DEFAULT 'q'), ADD COLUMN (cc INT)
+= ok
+SELECT * FROM oc ORDER BY c
+= 5 | x | 4 | 2 | NULL | 7 | 4 | NULL | q | NULL
+= 6 | y | 4 | 2 | zz | 8 | 4 | NULL | q | NULL
+= 10 | y | 4 | 3 | NULL | 13 | 6 | NULL | q | NULL
+ALTER TABLE oc ADD zz INT AFTER nope
+= ERR 1054
+ALTER TABLE oc MODIFY a INT AFTER a
+= ERR 1054
+ALTER TABLE oc ADD zz INT AFTER zz
+= ERR 1054
+ALTER TABLE oc ADD z1 INT AFTER aa, ADD z2 INT AFTER z1, RENAME COLUMN aa TO ab, ADD z3 INT AFTER ab
+= ERR 1054
+SELECT * FROM oc ORDER BY c
+= 5 | x | 4 | 2 | NULL | 7 | 4 | NULL | q | NULL
+= 6 | y | 4 | 2 | zz | 8 | 4 | NULL | q | NULL
+= 10 | y | 4 | 3 | NULL | 13 | 6 | NULL | q | NULL
+ALTER TABLE oc ADD z4 INT FIRST, ADD z5 INT AFTER nope
+= ERR 1054
+SHOW COLUMNS FROM oc
+= c | int | NO | PRI | NULL | 
+= e | enum('x','y') | YES |  | y | 
+= n | int | YES |  | 4 | 
+= a | int | NO | PRI | NULL | 
+= bb | varchar(5) | YES | UNI | NULL | 
+= d | int | YES | MUL | NULL | STORED GENERATED
+= v | int | YES |  | NULL | VIRTUAL GENERATED
+= aa | int | YES |  | NULL | 
+= bz | varchar(3) | NO |  | q | 
+= cc | int | YES |  | NULL | 
+CREATE TABLE big (id INT PRIMARY KEY AUTO_INCREMENT, a INT, b INT)
+= ok
+INSERT INTO big (a,b) VALUES (1,2),(3,4),(NULL,6)
+= ok
+ALTER TABLE big ADD c INT NOT NULL DEFAULT 9 FIRST, ADD d VARCHAR(4) AFTER id
+= ok
+INSERT INTO big VALUES (1,NULL,'d',2,3)
+= ok
+SELECT * FROM big
+= 9 | 1 | NULL | 1 | 2
+= 9 | 2 | NULL | 3 | 4
+= 9 | 3 | NULL | NULL | 6
+= 1 | 4 | d | 2 | 3
+CREATE VIEW vw AS SELECT * FROM big
+= ok
+CREATE VIEW vj (k, l, m, n, o, p) AS SELECT x.*, y.id FROM big x JOIN big y USING (id)
+= ok
+ALTER TABLE big MODIFY b INT FIRST, ADD zz INT AFTER b
+= ok
+SELECT * FROM vw ORDER BY id
+= 9 | 1 | NULL | 1 | 2
+= 9 | 2 | NULL | 3 | 4
+= 9 | 3 | NULL | NULL | 6
+= 1 | 4 | d | 2 | 3
+SELECT * FROM vj ORDER BY l LIMIT 1
+= 9 | 1 | NULL | 1 | 2 | 1
+SELECT * FROM big ORDER BY id LIMIT 1
+= 2 | NULL | 9 | 1 | NULL | 1
+CREATE TABLE bign (a INT, b INT, KEY (b))
+= ok
+INSERT INTO bign VALUES (1,2),(1,2),(3,4)
+= ok
+ALTER TABLE bign MODIFY b INT FIRST
+= ok
+INSERT INTO bign VALUES (5,6)
+= ok
+SELECT * FROM bign WHERE b > 1 ORDER BY b, a
+= 2 | 1
+= 2 | 1
+= 4 | 3
+= 5 | 6
+CREATE TABLE pkn (a INT, b INT, c INT, PRIMARY KEY (a,b))
+= ok
+ALTER TABLE pkn MODIFY a INT NULL
+= ERR 1171
+ALTER TABLE pkn MODIFY a INT DEFAULT NULL
+= ERR 1171
+ALTER TABLE pkn CHANGE a a2 INT DEFAULT 5
+= ok
+SHOW COLUMNS FROM pkn
+= a2 | int | NO | PRI | 5 | 
+= b | int | NO | PRI | NULL | 
+= c | int | YES |  | NULL | 
+CREATE TABLE pkm (a INT NULL PRIMARY KEY)
+= ERR 1171
+CREATE TABLE cas (a INT NOT NULL, b INT DEFAULT 4) AS SELECT 1 AS a, 2 AS b
+= ok
+SHOW CREATE TABLE cas
+= cas | CREATE TABLE `cas` (\n  `a` int NOT NULL,\n  `b` int DEFAULT '4'\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CREATE TABLE cau (a INT, b INT NOT NULL) AS SELECT 1 AS a, NULL AS b
+= ERR 1048
+SELECT 1
+= 1
+CREATE TABLE ix (a INT, b INT, c INT, KEY ka (a), KEY kab (a, b), UNIQUE KEY uac (a, c))
+= ok
+INSERT INTO ix VALUES (1, 2, 3), (2, 2, 4)
+= ok
+ALTER TABLE ix DROP a
+= ok
+SHOW CREATE TABLE ix
+= ix | CREATE TABLE `ix` (\n  `b` int DEFAULT NULL,\n  `c` int DEFAULT NULL,\n  UNIQUE KEY `uac` (`c`),\n  KEY `kab` (`b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE ix ADD d INT DEFAULT 7, ADD UNIQUE KEY ucd (c, d)
+= ok
+ALTER TABLE ix DROP c
+= ERR 1062
+SHOW COLUMNS FROM ix
+= b | int | YES | MUL | NULL | 
+= c | int | YES | UNI | NULL | 
+= d | int | YES |  | 7 | 
+SELECT 1
+= 1
+CREATE TABLE po (a INT, b INT)
+= ok
+ALTER TABLE po ADD z1 INT AFTER a, ADD z2 INT AFTER z1
+= ok
+SHOW COLUMNS FROM po
+= a | int | YES |  | NULL | 
+= z1 | int | YES |  | NULL | 
+= z2 | int | YES |  | NULL | 
+= b | int | YES |  | NULL | 
+ALTER TABLE po RENAME COLUMN a TO aa, ADD z4 INT AFTER aa
+= ok
+ALTER TABLE po RENAME COLUMN a TO aa, ADD z4 INT AFTER a
+= ERR 1054
+ALTER TABLE po CHANGE a aa INT, ADD z5 INT AFTER aa
+= ERR 1054
+ALTER TABLE po CHANGE a aa INT, ADD z5 INT AFTER a
+= ERR 1054
+ALTER TABLE po DROP b, ADD z6 INT AFTER b
+= ERR 1054
+ALTER TABLE po MODIFY b INT FIRST, MODIFY z1 INT AFTER b
+= ok
+SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name='po' AND table_schema=DATABASE()
+= b,z1,aa,z4,z2
+ALTER TABLE po ADD z7 INT AFTER z2, MODIFY z2 INT FIRST
+= ok
+SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name='po' AND table_schema=DATABASE()
+= z2,b,z1,aa,z4,z7
+ALTER TABLE po ADD y1 INT FIRST, ADD y2 INT FIRST, ADD y3 INT AFTER y1
+= ok
+SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name='po' AND table_schema=DATABASE()
+= y2,y1,y3,z2,b,z1,aa,z4,z7
+ALTER TABLE po ADD q INT AFTER q2, ADD q2 INT
+= ERR 1054
+ALTER TABLE po DROP y1, ADD y1 VARCHAR(3) AFTER y2
+= ok
+SELECT GROUP_CONCAT(column_name ORDER BY ordinal_position) FROM information_schema.columns WHERE table_name='po' AND table_schema=DATABASE()
+= y2,y1,y3,z2,b,z1,aa,z4,z7
+DROP TABLE po
+= ok

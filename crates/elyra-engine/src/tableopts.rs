@@ -287,7 +287,7 @@ fn is_string(token: &str) -> bool {
 }
 
 /// A MySQL string literal's value: `''` and backslash escapes resolved.
-fn unquote(token: &str) -> Option<String> {
+pub(crate) fn unquote(token: &str) -> Option<String> {
     let quote = token.chars().next()?;
     let body = token.strip_prefix(quote)?.strip_suffix(quote)?;
     let mut out = String::with_capacity(body.len());

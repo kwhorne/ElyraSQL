@@ -58,6 +58,42 @@ pub fn canonical(text: &str) -> Option<String> {
     parse_text(text).map(|json| json.to_json_string())
 }
 
+/// The type of a VARBINARY, and of a binary string that is no column's.
+pub const VARCHAR: u8 = 15;
+/// The type of a BIT.
+pub const BIT: u8 = 16;
+/// The type of a BLOB.
+pub const BLOB: u8 = 252;
+/// A MEDIUMBLOB.
+pub const MEDIUM_BLOB: u8 = 250;
+/// A LONGBLOB.
+pub const LONG_BLOB: u8 = 251;
+
+pub const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Base64 in lines of 76 characters, as MySQL breaks them.
+pub fn to_base64(bytes: &[u8]) -> String {
+    const LINE: usize = 76;
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4 + bytes.len() / 57);
+    for (i, part) in bytes.chunks(3).enumerate() {
+        if i > 0 && i * 4 % LINE == 0 {
+            out.push('\n');
+        }
+        let n = part
+            .iter()
+            .chain([0, 0].iter())
+            .take(3)
+            .fold(0u32, |n, b| n << 8 | u32::from(*b));
+        for digit in 0..4 {
+            match digit <= part.len() {
+                true => out.push(BASE64[(n >> (18 - 6 * digit) & 63) as usize] as char),
+                false => out.push('='),
+            }
+        }
+    }
+    out
+}
+
 impl Json {
     fn canonicalize_numbers(&mut self) {
         match self {
@@ -218,8 +254,15 @@ impl Json {
             // MySQL: `JSON_ARRAY(NOW())` is `["2024-01-02 03:04:05.000000"]`.
             Value::DateTime(t) => Json::Str(with_micros(crate::datetime::format_datetime(*t))),
             Value::Time(t) => Json::Str(with_micros(crate::datetime::format_time(*t))),
+            Value::Bytes(b) => Json::opaque(b, VARCHAR),
             other => Json::Str(other.to_wire_string().unwrap_or_default()),
         }
+    }
+
+    /// A binary string in a document, as MySQL shows it: its base64 after the
+    /// type it is of ([`VARCHAR`], [`BIT`] or [`BLOB`]).
+    pub fn opaque(bytes: &[u8], field_type: u8) -> Json {
+        Json::Str(format!("base64:type{field_type}:{}", to_base64(bytes)))
     }
 
     /// `JSON_SET`/`JSON_INSERT`/`JSON_REPLACE` at `path`. Returns whether the
@@ -856,6 +899,10 @@ fn parse_path(path: &str) -> Option<Vec<Step>> {
                     while p < b.len() && b[p] != b'"' {
                         p += 1;
                     }
+                    // An unclosed `$."abc` is no path (3143), as in MySQL.
+                    if p == b.len() {
+                        return None;
+                    }
                     steps.push(Step::Key(
                         String::from_utf8_lossy(&b[start..p]).into_owned(),
                     ));
@@ -880,6 +927,10 @@ fn parse_path(path: &str) -> Option<Vec<Step>> {
                 let start = p;
                 while p < b.len() && b[p] != b']' {
                     p += 1;
+                }
+                // Nor is an unclosed `$[0`.
+                if p == b.len() {
+                    return None;
                 }
                 let idx: usize = String::from_utf8_lossy(&b[start..p]).trim().parse().ok()?;
                 steps.push(Step::Index(idx));
@@ -992,14 +1043,48 @@ fn hex4(b: &[u8], at: usize) -> Option<u32> {
 
 fn parse_number(b: &[u8], p: &mut usize) -> Option<Json> {
     let start = *p;
-    while *p < b.len() && matches!(b[*p], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E') {
-        *p += 1;
-    }
+    *p = number_end(b, start)?;
     let s = std::str::from_utf8(&b[start..*p]).ok()?;
-    if s.is_empty() || s.parse::<f64>().is_err() {
-        return None;
-    }
     Some(Json::Num(s.to_string()))
+}
+
+/// Where the JSON number starting at `start` ends, or `None` if none does.
+///
+/// JSON's grammar, as MySQL reads it: `-? (0 | [1-9][0-9]*) (.[0-9]+)?
+/// ([eE][+-]?[0-9]+)?`, and the value must fit a double. Rust's `f64` parse
+/// took `+1`, `.5`, `1.` and `1e500` (as infinity), and a run of digits took
+/// `01`; MySQL refuses all of them (3141, or 0 from JSON_VALID). After a
+/// leading zero the number ends, so `01` is a document with text after it.
+pub(crate) fn number_end(b: &[u8], start: usize) -> Option<usize> {
+    let digits = |p: usize| {
+        let mut end = p;
+        while b.get(end).is_some_and(u8::is_ascii_digit) {
+            end += 1;
+        }
+        (end > p).then_some(end)
+    };
+    let mut p = start;
+    if b.get(p) == Some(&b'-') {
+        p += 1;
+    }
+    p = match b.get(p)? {
+        b'0' => p + 1,
+        b'1'..=b'9' => digits(p)?,
+        _ => return None,
+    };
+    if b.get(p) == Some(&b'.') {
+        p = digits(p + 1)?;
+    }
+    if matches!(b.get(p), Some(b'e' | b'E')) {
+        p += 1;
+        if matches!(b.get(p), Some(b'+' | b'-')) {
+            p += 1;
+        }
+        p = digits(p)?;
+    }
+    // ASCII by construction; only its magnitude is left to check.
+    let text = std::str::from_utf8(&b[start..p]).ok()?;
+    text.parse::<f64>().ok()?.is_finite().then_some(p)
 }
 
 fn parse_array(b: &[u8], p: &mut usize, depth: usize) -> Option<Json> {
@@ -1094,7 +1179,7 @@ fn mysql_key_cmp(a: &str, b: &str) -> std::cmp::Ordering {
 
 /// An object's members in the order MySQL stores and prints them (see
 /// [`mysql_key_cmp`]); a duplicated key keeps its last value.
-fn mysql_key_order(pairs: &[(String, Json)]) -> Vec<&(String, Json)> {
+pub fn mysql_key_order(pairs: &[(String, Json)]) -> Vec<&(String, Json)> {
     let mut order: Vec<&(String, Json)> = pairs.iter().collect();
     // Stable, so of a duplicated key the last one written comes last.
     order.sort_by(|(a, _), (b, _)| mysql_key_cmp(a, b));

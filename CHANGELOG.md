@@ -6,6 +6,2982 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.46] - 2026-12-24
+
+Closes two leaks through `information_schema`, reads `LOAD DATA` files and
+handles `ENUM` and `SET` as MySQL does, and adds `:=` in expressions,
+`AES_ENCRYPT` and the privilege tables. Several statements MySQL refuses are
+refused now: read "Upgrading" first, also if you load dumps of older versions.
+
+### Upgrading
+
+- **A number written to an `ENUM` or `SET` column is the member's place**, or a
+  `SET`'s bits. It was taken for text: `1` was refused, or stored `''` outside
+  strict mode, and `2` in an `ENUM('p','q','2')` was the third member, not the
+  second.
+- **`LOAD DATA` reads files as MySQL does.** Escapes (`\n`, `\t`, `\\`) are read,
+  a quoted field may hold separators and line ends, an empty line is a row, and
+  a clause that is misplaced or misspelt is 1064. `FIELDS TERMINATED BY ''` and
+  a `CHARACTER SET` that is not UTF-8 are 1235.
+- **An `ENUM` or `SET` that declares a member twice is refused** (1291), as is a
+  `SET` member with a comma (1367) and a `DEFAULT` that is no member (1067).
+- **A foreign key that MySQL refuses is refused**, in `CREATE TABLE` and `ALTER
+  TABLE`, also with `foreign_key_checks = 0`: one that references a column that
+  does not exist (3734), columns without a unique key (6125) or a column of
+  another type, such as `BIGINT` to `INT` (3780). One to a table that does not
+  exist is 1824 unless the checks are off. They were accepted. A dump with such
+  a key has to be corrected first. Tables that have one keep it, and can be
+  read, written and altered as before.
+- `DROP INDEX` of the index a foreign key needs is 1553, and `MODIFY` of a
+  column in one 1832, 1833 or 3780, as in MySQL. They broke the key.
+- `CREATE TABLE ... LIKE` copies no foreign keys, as in MySQL.
+- A row with NULL for a table's `HASH` expression is in the partition MySQL has
+  it in (`p2` of 3, `p3` of 5), not always `p0`. No row is moved or changed:
+  it matters to `PARTITION (p0)` and `TRUNCATE PARTITION`.
+- Dropping an index or foreign key that does not exist is 1091 in every form.
+- **Account statements that went on after their end are refused (1064).** What
+  followed was ignored and the statement carried out: `DROP USER a x` dropped
+  `a`. So are names that are none, as a reserved word without quotes: write
+  `` CREATE USER `system` ``.
+- **`GRANT` refuses what it does not do (1235)**: `INSERT`, `UPDATE` and
+  `REFERENCES` on columns, `WITH GRANT OPTION` for less than `ALL PRIVILEGES`,
+  `WITH ADMIN OPTION`. They were accepted and ignored, but for the first, which
+  gave `SELECT` on the columns. **Such grants are still stored**: `SHOW GRANTS`
+  now lists column grants, so look for `SELECT (...)` you did not give. A
+  privilege there is none of is 1149.
+- **A password with a backslash in `CREATE USER`, `ALTER USER` and `SET
+  PASSWORD` is read as MySQL reads it**: `'a\\b'` is `a\b`. The backslashes were
+  kept as written. Accounts that exist keep their password; a script that sets
+  one again with the same text may set another.
+- `mysql.user` no longer lists `root` where there is no such account, and lists
+  the other accounts configured at startup.
+- `REVOKE SELECT ON t` takes away `SELECT` on the columns of `t` too, as in
+  MySQL.
+- **`ORDER BY` an `ENUM` or `SET` column gives another order than before**, that
+  of its members. See below.
+- **`GROUP BY ... WITH ROLLUP` sorts its rows by the groups** and puts each
+  subtotal after its own group, and `LIMIT` counts in that order, as in MySQL.
+  The subtotals came after all the groups. Add an `ORDER BY` if a client counts
+  on the old order.
+- **A definition with a user variable is refused**, as in MySQL: a view (1351),
+  a `DEFAULT` or a generated column (3772), a `CHECK` (3816). The value the
+  variable had was stored. Those already created keep it; write the value itself
+  in new ones.
+- **`CAST` and `CONVERT` take MySQL's types only**; others are 1064, as in
+  MySQL. Views, columns, triggers and routines already stored go on working, and
+  are shown with MySQL's types; a dump made by an older version has to be
+  changed. Write:
+
+  | Before | Now |
+  |---|---|
+  | `CAST(x AS INT)`, `BIGINT`, `x::int` | `CAST(x AS SIGNED)` |
+  | `CAST(x AS INT UNSIGNED)` | `CAST(x AS UNSIGNED)` |
+  | `CAST(x AS TEXT)`, `VARCHAR(n)`, `STRING` | `CAST(x AS CHAR)`, `CHAR(n)` |
+  | `CAST(x AS NUMERIC(p,s))` | `CAST(x AS DECIMAL(p,s))` |
+  | `CAST(x AS TIMESTAMP)` | `CAST(x AS DATETIME)` |
+  | `CAST(x AS BLOB)`, `VARBINARY(n)` | `CAST(x AS BINARY)` |
+
+  `VARCHAR(n)` did not cut the text; `CHAR(n)` does.
+- **Outside strict mode, NULL in a NOT NULL column is stored as the implicit
+  default** (`0`, `''`) with a warning, by `UPDATE`, `INSERT ... SELECT` and an
+  `INSERT` of several rows, as in MySQL. They were refused with 1048. So is a
+  column left out that has no default (1364). Strict mode, the default, is as
+  before.
+- **A `DATE` column copied into a `BIGINT` one** gets `20200102000000`, as in
+  MySQL. Such a statement was refused; `CAST(d AS DATE)` gives `20200102`.
+- **`BIT` values come out as bytes in more places**: from a scalar subquery, `IF`,
+  `CASE`, `GROUP_CONCAT` and `JSON_ARRAYAGG(b) OVER (...)`, and a `TEXT` or `BLOB`
+  column stores a `BIT`'s bytes, not its digits. Use `b + 0` for the number.
+- **Bytes that are not UTF-8 are refused in a `TEXT` column** (1366), as in
+  MySQL. They were replaced with U+FFFD.
+- **Outside strict mode `ALTER TABLE ... MODIFY` clips values** that do not fit
+  the new type, with warnings. It was refused.
+- **`LOAD DATA ... SET` is refused** (1235). The `SET` was ignored.
+
+### Security
+
+- **`information_schema.COLUMN_STATISTICS` showed every account the least and
+  the greatest value of each column, and values between them, of any table
+  `ANALYZE TABLE` had been run on.** An account sees those of the columns it may
+  `SELECT` now.
+- **A materialized view over `information_schema.ROUTINES` stored the bodies of
+  every routine**, whoever created it. One over `ROUTINES`, `PARAMETERS`,
+  `COLUMN_STATISTICS` or a privilege table is refused (1235). Drop those there
+  are: what they stored stays until then.
+
+### Added
+
+- **`ALTER TABLE ... ORDER BY a, b DESC`** stores the rows in that order. With
+  a primary key it does nothing but warn (1105), as in MySQL. It was 1064.
+- **`information_schema.USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`,
+  `TABLE_PRIVILEGES` and `COLUMN_PRIVILEGES`** (they were 1235), with MySQL's
+  columns and the rows `SHOW GRANTS` lists. An account without a global
+  `SELECT` sees its own rows only.
+- `SHOW CREATE USER` for an account configured at startup (it was 1396). Its
+  password is not shown.
+- `REVOKE IF EXISTS` and `REVOKE ... IGNORE UNKNOWN USER`.
+- **`AES_ENCRYPT` and `AES_DECRYPT`**, with `block_encryption_mode`, init vectors
+  and the key derivations `hkdf` and `pbkdf2_hmac`. The `cfb1` modes are refused
+  (1235).
+- **`:=` in an expression**: `SELECT @n := @n + 1 AS n, id FROM t ORDER BY v`,
+  running totals, ranks within a group, `UPDATE t SET n = (@n := @n + 1) ORDER BY
+  v`, also in prepared statements and stored programs. Where MySQL's answer
+  depends on its plan, it is 1235; see `docs/mysql-compatibility.md`.
+- `UPDATE t SET a := 1`.
+- `CAST(x AS NATIONAL CHAR(n))`.
+
+### Changed
+
+- **`UPDATE` and `DELETE ... ORDER BY ... LIMIT n` read an index that has the
+  order**, forwards or backwards, and stop at the limit. They read and sorted
+  the whole table. The rows are the same. On a million rows, with a commit of
+  4 ms: `UPDATE ... ORDER BY created LIMIT 1` 216 ms -> 4 ms, `DELETE ... ORDER
+  BY created LIMIT 100` 256 ms -> 25 ms. A `WHERE` that passes next to no row
+  costs more, 167 ms -> 205 ms, as the walk gives up after 50,000 rows and the
+  table is read. A `SERIALIZABLE` transaction conflicts over what such a
+  statement read, no longer over the whole table; the same goes for any scan
+  that ended early.
+
+### Fixed
+
+- **`LOAD DATA` split a quoted field at the separators in it.** `"a,b"` in a CSV
+  file became two fields, and the row's last was dropped with a warning.
+  `ESCAPED BY`, `LINES STARTING BY` and `CHARACTER SET` were ignored, `""` in a
+  quoted field was not one quote, and words of the statement were also looked
+  for in the file's name. `PARTITION (...)` is supported.
+- **An `ENUM` or `SET` value is stored as its member was declared**: `'P'` is `p`
+  and `'b,a'` is `a,b`. It was stored as written, and its number was 0 when it
+  differed in more than ASCII case. `DEFAULT` too. Rows stored before keep their
+  spelling until they are written again.
+- **An `ENUM` or `SET` column is its number** in `WHERE e`, `IF(e, ...)`, `NOT e`,
+  `AND`, `OR`, `ABS()`, `ROUND()` and the other functions of numbers, `CAST(e AS
+  SIGNED)`, `SUM(DISTINCT e)`, `SUM(e) OVER` and `NULLIF(e, 2)`. Its text was
+  read as a number there, usually 0. `e + 1` is a `DOUBLE`.
+- Outside strict mode a `SET` keeps the members a value does have. It became `''`.
+- **`ENUM` and `SET` columns were sorted by their text**, not in the order their
+  members were declared in: in `ORDER BY`, a window's `ORDER BY` and
+  `GROUP_CONCAT(... ORDER BY ...)`. So `UPDATE` and `DELETE ... ORDER BY e LIMIT
+  1` changed another row than in MySQL. Such a sort no longer reads an index on
+  the column. (`MIN`, `MAX` and `<` compare the text, as in MySQL.)
+- A `UNION` of `ENUM` columns is `VARCHAR(n)` in `CREATE TABLE ... AS`, not
+  `LONGTEXT`.
+- **`UNION`, `INTERSECT` and `EXCEPT` of one table with qualified columns**, as
+  in `SELECT id FROM t WHERE t.k = 1 UNION SELECT id FROM t WHERE t.k = 2`, was
+  1054 "Unknown column 't.k'". So were two `t PARTITION (...)`.
+- One name for two tables of a `FROM` is 1066 where a column was named by it; it
+  was 1054.
+- `ALTER TABLE ... CONVERT TO CHARACTER SET ... COLLATE` did not look at the
+  table's foreign keys. It is 3780, unless `foreign_key_checks` is off.
+- 1451 and 1452 name the child table with its database, as in MySQL.
+- An index made for a foreign key goes when a later index can serve it, as in
+  MySQL.
+- **`mysql.user` said `Y` in `Select_priv` for every account**, whatever it
+  held, and listed `root` whether or not it was configured but no other startup
+  account.
+- **`GRANT SELECT ON *.* TO a, nobody` granted to `a`** before it failed on
+  `nobody`: now all accounts are granted to or none.
+- `GRANT SELECT (a), DELETE ON t` left out the `DELETE`.
+- `SHOW GRANTS` did not list column grants.
+- `DROP USER 'a'@` dropped `'a'@'%'`: it names the account at the empty host.
+- `SHOW GRANTS FOR` with no or an unreadable name listed every account's
+  grants; it is 1064.
+- The views of `information_schema` have no `ENGINE` and no `TABLE_COLLATION`
+  in `information_schema.TABLES`, as in MySQL.
+- **A date or time could not be stored in a numeric column**: 1366, with
+  internal names in the text. It is stored as its number (`20200102`,
+  `20200102030405`), by every statement, trigger and variable.
+- **`INSERT INTO t (int_col) VALUES ('2020-01-02')`** is 1265 `Data truncated
+  for column`, and `'abc'` 1366 `Incorrect integer value: 'abc'`, as in MySQL.
+- **NULL in a NOT NULL column outside strict mode**, and with `IGNORE` for every
+  type, follows MySQL, also in `ON DUPLICATE KEY UPDATE`, triggers and `LOAD
+  DATA`.
+- **An `ENUM NOT NULL` column left out of an `INSERT`** was 1364. It gets its first
+  member.
+- **A `BIT` lost its type** in a scalar subquery, as a column of the outer query,
+  in a window's `JSON_ARRAYAGG`, and in `IF`, `CASE`, `COALESCE` and `IFNULL`: a
+  string function read its digits as text, or the wrong number of bytes.
+- **`SELECT id, RAND(5) r FROM t ORDER BY r` sorted by other values than it
+  showed**, and so did stored functions. `RAND(n)` draws in MySQL's order in
+  `WHERE`, `HAVING`, `GROUP BY`, `UPDATE` and `DELETE` too.
+- `SET @c := (@b := 5) + 1` left `@c` NULL.
+- `CONVERT(x, DECIMAL(5,2))`, `CHAR(n)`, `DATETIME(n)` and other types with a
+  length were 1305.
+- `CAST(x AS CHARACTER(n))` and `NCHAR(n)` did not cut the text to `n`.
+- **`SELECT 1 ORDER BY nope` was accepted.** The names in the `ORDER BY` and
+  `GROUP BY` of a query without `FROM`, in the windows of a query, and in the
+  query of `INSERT ... SELECT` and `CREATE TABLE ... AS`, also over no rows, are
+  checked: 1054, 1109 and 3029 as in MySQL.
+- A constant grouped by its position is NULL on the grand total of `WITH
+  ROLLUP`.
+- A view with `WITH ROLLUP` could be created and not read (1064).
+- `GROUPING()` of what is not a group is 3602, and of a constant 1210.
+
+## [1.13.45] - 2026-12-24
+
+`SHOW GRANTS` answers for accounts configured at startup, and lists the
+account's own grants when no other is named, as in MySQL.
+
+### Upgrading
+
+- `SHOW GRANTS` without `FOR` lists the account's own grants, as in MySQL. An
+  account with global `SELECT` or `ADMIN` got every account's: ask `SHOW GRANTS
+  FOR` each account in `mysql.user`.
+
+### Fixed
+
+- **`SHOW GRANTS` had no rows for an account configured at startup** (`--user`,
+  `--auth`, `ELYRASQL_USER`), and `SHOW GRANTS FOR` it was 1141. It lists what
+  the account's role gives. So too for a login to a server without accounts.
+
+## [1.13.44] - 2026-12-23
+
+Rights to define a table can be given on that table alone, a table that a
+foreign key refers to is protected from `DROP TABLE`, and string functions read
+a `BIT` column as bytes, all as in MySQL. A query stops when its client leaves
+or the server shuts down. Read the list below before you upgrade.
+
+### Upgrading
+
+- **Grants of `CREATE`, `DROP`, `ALTER`, `INDEX` and `REFERENCES` have an effect
+  when they are given by this version.** Those given before counted for `RENAME
+  TABLE` and materialized views only, on a table or on `*.*`, and still do, so
+  that an upgrade gives no account new rights: repeat the ones you want. `GRANT
+  ALL` is as before.
+- **`DROP TABLE` and `TRUNCATE` refuse a table that another table's foreign key
+  refers to** (3730, 1701), as in MySQL. Migrations that drop the parent first
+  need `SET foreign_key_checks = 0`, or both tables in one `DROP TABLE`.
+- **A string function reads the bytes of a `BIT` column**, not its digits:
+  `CONCAT(b)`, `LENGTH(b)`, `CAST(b AS CHAR)`, `b LIKE '6%'`, `JSON_ARRAY(b)`.
+  Use `b + 0` for the number.
+- A query is stopped when its client disconnects. It ran to its end.
+
+### Added
+
+- `REVOKE ALL PRIVILEGES, GRANT OPTION FROM account [, ...]`, with `IF EXISTS`
+  and `IGNORE UNKNOWN USER`.
+- `CAST(x AS UNSIGNED INTEGER)` and `SIGNED INTEGER`.
+- `ALTER`, `INDEX`, `DROP`, `CREATE` and `REFERENCES` on one table let an account
+  change that table. They took an administrator.
+
+### Fixed
+
+- **`DROP TABLE` of a table others refer to was carried out**, and left foreign
+  keys without a parent.
+- **A long query held up the server's shutdown** until it was done. SIGTERM
+  stops running statements now.
+- **A query ran on after its client had disconnected**, holding a thread and its
+  memory.
+- `b LIKE 'A'` over a `BIT` column found nothing, and string functions read its
+  digits.
+- An insert into a table whose foreign key's parent does not exist is 1452. It
+  was 1146.
+- A number or a date is stored in a `VARBINARY`, `BINARY` or `BLOB` column as its
+  text from any source; from a column of another table it was refused (1366).
+
+### Security
+
+- `GRANT CREATE VIEW`, `CREATE USER`, `CREATE ROLE`, `CREATE TEMPORARY TABLES` and
+  `DROP ROLE` were recorded as `CREATE` and `DROP`. They are not.
+
+## [1.13.43] - 2026-12-23
+
+MySQL's built-in functions, `SLEEP` and subqueries as operands; and table
+definitions as in MySQL: `FIRST` and `AFTER` place the column, `BIT(n)` is a
+type, and `SHOW CREATE TABLE` has MySQL's form. Fixes wrong rows beside an
+`ALTER TABLE` and in joins over an index of another collation. Several results
+change to MySQL's: read the list below before you upgrade.
+
+### Upgrading
+
+- **Binary strings are compared exactly in more places.** `UNHEX`, `CHAR`,
+  `FROM_BASE64`, `COMPRESS` and `CONVERT(s USING binary)` return binary
+  strings, as in MySQL: `UNHEX('41') = 'a'` is false now, and a client gets
+  bytes. `CHAR(65 USING utf8mb4)` or `CONVERT(x USING utf8mb4)` gives text.
+  `UPPER` and `LOWER` leave a binary string as it is.
+- **A user variable keeps the collation of its string.** After `SET @u = 'A'
+  COLLATE utf8mb4_bin`, or `SELECT bin_column INTO @u`, `@u = 'a'` is false.
+- **More statements warn, and a strict write with such a warning is refused.**
+  `SUM` and `AVG` of text that is no number, `CAST(x AS CHAR(n))` that cuts, a
+  bit operator's string and several date functions raise 1292, and
+  `GROUP_CONCAT` past `group_concat_max_len` 1260: an `INSERT ... SELECT` that
+  stored the result fails, as in MySQL.
+- `RAND(n)` gives MySQL's sequence for `n`. The argument was ignored.
+- **`^` binds more tightly than `*`, `&` and `|`, and `<<` and `>>` more
+  tightly than `&`**, as in MySQL: `6 & 5 ^ 3` is 6 (was 7), and `4 & 1 << 2`
+  is 4. Expressions with parentheses are unaffected.
+- `RAND()`, `UUID()`, `NOW()`, `SLEEP()`, `USER()` and the like are refused in
+  a new generated column (3763) or CHECK (3814). Existing tables keep theirs,
+  but a dump of one is refused until the expression is changed.
+- `utc_date`, `utc_time` and `utc_timestamp` are the functions, also without
+  parentheses. Quote a column with such a name, also in a view.
+- `GROUP_CONCAT(... ORDER BY 1)` sorts by its first argument. `1` was a
+  constant, and the values came in the order found.
+- Regular expressions: an empty pattern is 3685, a binary string with a text
+  one 3995; `$` and the POSIX classes match as MySQL's do. One longer than
+  1 MiB, or whose program is, at 10 MiB, too large, is 3700: many long ones
+  could take gigabytes of memory.
+- `JSON_QUOTE` and `JSON_UNQUOTE` of a number are 3064, a NULL key of
+  `JSON_OBJECT` 3158, and a binary string as a document 3144. In a document it
+  is `base64:typeN:...`. `WHERE json_column` is true for every document but
+  the number 0, and `JSON_VALID(1)` is 0.
+- `COUNT(DISTINCT *)`, `SUM(a, b)`, and `DISTINCT` in `STDDEV`, `VARIANCE`, the
+  `BIT_` and the `JSON_` aggregates are 1064. They ran, `DISTINCT` ignored.
+- `UNIX_TIMESTAMP` of a time with a fraction is a DECIMAL, and a time read as
+  an integer is rounded to a second first.
+- A STORED generated column that uses a function whose result changed keeps its
+  values until its row is written.
+- **`ALTER TABLE ... FIRST` and `AFTER c` move the column now.** Migrations
+  that have them give new tables another column order than the same migrations
+  gave before; tables that exist stay as they are. An `INSERT` without a
+  column list that was written for the old, wrong order needs a look. Such an
+  `ALTER` rewrites every row in one transaction, so it is bound by
+  `ELYRASQL_TXN_MAX_BYTES` and takes time on a large table; `ADD COLUMN` at
+  the end does not. Other sessions' writes may wait for it, or get 1213
+  (*the definition of table 't' changed*) and must be repeated.
+- **A new `BIT(n)` column is `bit(n)`, not `bigint`**, and is sent as MySQL
+  sends it: type BIT, with its bytes (`b'\x05'`), in both protocols. Drivers
+  give bytes, a bit string or a boolean where they gave a number; `b + 0` is a
+  number. A value over `n` bits is 1406 in strict mode. **A `BIT` column of an
+  existing table stays a `bigint`** with its values; `ALTER TABLE t MODIFY b
+  BIT(4)` makes it one, and is refused if a value does not fit.
+- `SHOW CREATE TABLE`, `SHOW COLUMNS`, `SHOW INDEX` and `information_schema`
+  give types, defaults, expressions and options as MySQL prints them. A schema
+  diff against text saved from an earlier version shows every table as
+  changed. `COLUMN_DEFAULT` of a text column has no quotes (`x`, not `'x'`).
+- `SHOW COLUMNS ... LIKE`, `WHERE` and `FULL` are followed; they were read
+  past.
+- A new view with `SELECT *` keeps the columns its tables had when it was
+  created, as in MySQL. An existing view still follows its tables; create it
+  again to fix its columns.
+- `ON UPDATE CURRENT_TIMESTAMP` works on new columns; it was accepted and
+  ignored. An existing column gets it with `ALTER TABLE ... MODIFY`.
+- Refused now, as in MySQL: two foreign keys of the same name in a table
+  (1826), two CHECKs of the same name in a table (3822), a prefix length on a
+  column that is not a string (1089), a primary key column declared `NULL`
+  (1171), and an integer column's `DEFAULT` that is no number (1067).
+- Dropping a column takes it out of an index over several columns, as in
+  MySQL; such an index was dropped. A `UNIQUE` one that has duplicates without
+  the column refuses the `ALTER` (1062).
+- Refused now, because it was accepted and dropped: a key, a CHECK, a foreign
+  key, `AUTO_INCREMENT` or a generated column in `CREATE TABLE (columns) AS
+  SELECT` (1235). Add it with `ALTER TABLE` afterwards. `NOT NULL`, `DEFAULT`
+  and `COMMENT` are kept.
+- After a downgrade, tables open as before, but an older version treats a
+  `BIT` column as a `BIGINT UNSIGNED` without a limit, does not stamp `ON
+  UPDATE` columns, and prints `SHOW CREATE TABLE` in its own form.
+
+### Added
+
+- **MySQL's built-in functions**, but for a short list in [MySQL
+  compatibility](docs/mysql-compatibility.md): `QUOTE`, `MAKE_SET`,
+  `EXPORT_SET`, `INTERVAL(n, ...)`, `BIT_LENGTH`, `LOCATE` with a start,
+  `INET_ATON`, `INET6_ATON`, `INET6_NTOA`, `IS_IPV4` and its siblings,
+  `UUID_TO_BIN`, `BIN_TO_UUID`, `IS_UUID`, `MAKETIME`, `PERIOD_ADD`,
+  `PERIOD_DIFF`, `GET_FORMAT`, `COMPRESS`, `RANDOM_BYTES`, `FORMAT_BYTES`,
+  `CONVERT(s USING charset)`, `REGEXP_INSTR`, and the optional arguments of
+  the `REGEXP_` functions.
+- **`SLEEP` and `BENCHMARK`**, which hold up no other connection and end at
+  `KILL` and at `ELYRASQL_QUERY_TIMEOUT_MS`.
+- `COUNT(DISTINCT a, b)`; `SOUNDS LIKE`; `FROM DUAL` everywhere MySQL takes it;
+  `_binary b'101'`.
+- A subquery, correlated or not, as an operand of `LIKE`, `REGEXP`, `IN`,
+  `BETWEEN`, `CASE` and the rest, and in `SET @v = (SELECT ...)`.
+- `&`, `|`, `^`, `~`, `<<` and `>>` on binary strings.
+- `ALTER TABLE t ADD (a INT, b VARCHAR(5))`.
+- `RENAME TABLE a TO b, c TO d`: several tables, swaps (`a TO tmp, b TO a,
+  tmp TO b`) and views, as a whole or not at all, with the rights MySQL asks
+  for: `ALTER` and `DROP` on the old name, `CREATE` and `INSERT` on the new.
+- `CHECK TABLE`, `CHECKSUM TABLE`, `OPTIMIZE TABLE` and `REPAIR TABLE`, and
+  `ANALYZE TABLE` of several tables. `CHECK TABLE` reads every row and
+  compares every index with the rows. The number `CHECKSUM TABLE` gives is
+  ElyraSQL's own, not the one MySQL has for the same rows.
+- `ON UPDATE CURRENT_TIMESTAMP`.
+- Index comments, `DESC` key parts, prefix lengths and `INVISIBLE` are kept
+  and shown. They do not change how the index is used.
+
+### Fixed
+
+- `RPAD` and `LPAD` with an empty or NULL pad, or a negative length.
+- `JSON_QUOTE(c) = '"A"'` was false for every row.
+- `WHERE id = FLOOR(1 + RAND() * 6)` read `RAND()` once for the query when `id`
+  has an index, and so never found no row or two, as MySQL can.
+- `HEX(1.7e0)`, `NULLIF(x'05', 5)`, `STRCMP` of numbers, `GREATEST` and `LEAST`
+  of equal strings, and `ROUND`, `CEIL`, `FLOOR` and `TRUNCATE` of numbers a
+  DOUBLE does not hold exactly.
+- A string is read as a number once for an `IN` list, with one warning.
+- `SELECT *` without a table is 1096.
+- **`ALTER TABLE ... ADD`, `MODIFY` and `CHANGE` ignored `FIRST` and `AFTER
+  c`**, so `INSERT INTO t VALUES (...)` and `SELECT *` had another column
+  order than MySQL. An unknown column after `AFTER` is 1054.
+- **A statement beside an `ALTER TABLE` could use the old definition for new
+  rows.** An `INSERT` stored values in the wrong columns, and a `SELECT` gave
+  another column's values or ended the connection. The query is run again from
+  one snapshot now; the `INSERT` is repeated or refused with 1213.
+- **A join could use an index of another collation than it compares under**, in
+  a transaction and with `DISTINCT`, `LIMIT`, `GROUP BY` or an outer join: `ON
+  x.ci_column = t.bin_column` also gave rows that differ in case, and `ON
+  x.bin_column = t.c COLLATE utf8mb4_0900_ai_ci` lost some.
+- `BIT(64)` with all bits set was -1 in arithmetic.
+- A scan in a transaction that has written very many rows took time by the
+  square of their number.
+- An index over an expression (`KEY k ((a + 1))`) is 1235 in `CREATE TABLE`,
+  `CREATE INDEX` and `ALTER TABLE`.
+- An unnamed CHECK is numbered from 1 (`t_chk_1`), as MySQL does.
+
+## [1.13.42] - 2026-12-23
+
+Fixes statements that deleted or changed rows they were not to: `DROP` and
+`TRUNCATE PARTITION` could empty the whole table, `PARTITION (p0)` in a
+`DELETE` or `UPDATE` was ignored, and a joined `DELETE` with a misleading alias
+got past the check of its rights. Stored routines and triggers get MySQL's
+rights, and many statement forms are new. Upgrade before you use partitions.
+
+### Upgrading
+
+- **A stored procedure or function created since 1.13.42 takes
+  `EXECUTE`, and runs as its definer**, as in MySQL. What is in the database
+  before the upgrade keeps running as it did: every account may call it, with
+  its own rights. So nothing changes until a routine is created again, by a
+  migration, by a restored dump or by hand. An application whose account is no
+  administrator then gets 1370 until you grant it: `GRANT EXECUTE ON *.* TO
+  app`, or `GRANT EXECUTE ON PROCEDURE p TO app`. The grant
+  can be given right after the upgrade, before that happens. Accounts configured at startup
+  (`--user`, `--auth`) need no grant.
+- **Look through your routines before you create them again**: without `SQL
+  SECURITY INVOKER` they now read and write what their definer may, for
+  everyone with `EXECUTE`. They used to stop at what the caller may.
+- A routine from before is shown as `SQL SECURITY INVOKER`, which is how it
+  runs; it was shown as `DEFINER`. A dump restores it as such, and it then
+  takes `EXECUTE`. `ALTER PROCEDURE p SQL SECURITY {DEFINER | INVOKER}` makes
+  it one like any other, too.
+- **`GRANT EXECUTE` was accepted and ignored, and `CREATE ROUTINE` and `ALTER
+  ROUTINE` were stored as `CREATE` and `ALTER`.** Give them again, and revoke
+  `CREATE` and `ALTER` where they were not meant (they show in `SHOW GRANTS`).
+- **A trigger created since 1.13.42 runs as its definer**, not as an
+  administrator. `DEFINER = app` was ignored: such a trigger now needs that
+  account to have the rights its body uses. Triggers from before go on as
+  administrator.
+- **A definer that is no account is 1449 when the routine or trigger runs**, as
+  in MySQL: a dump with ``DEFINER=`shop`@`localhost` `` needs that account
+  first, or every write to a table with such a trigger fails. The `CREATE`
+  gives note 1449. An account configured at startup is found by its name, on
+  any host. The same happens when the server is started with another `--user`
+  than the one that created them, or with its first: create an account of the
+  old name, with `ACCOUNT LOCK` if no one is to log in with it.
+- `information_schema.ROUTINES`, `SHOW PROCEDURE STATUS` and `SHOW CREATE
+  PROCEDURE` show an account the new routines it has a privilege on, and the
+  body only of its own or with `SELECT` on `*.*`.
+- `Com_select` in `SHOW STATUS` no longer counts `SHOW` and `EXPLAIN t`, nor
+  `Com_insert` `REPLACE` and `INSERT ... SELECT`: they have MySQL's counters of
+  their own. `SHOW STATUS` gives the connection's `Com_` counters, and `SHOW
+  GLOBAL STATUS` the server's. The Prometheus metrics are unchanged.
+- **`UPDATE t SET a = a + 1, b = a` gives `b` the new `a`**, as in MySQL: the
+  assignments of a single-table `UPDATE` run from left to right. `b` got the
+  old value.
+- **`t PARTITION (p0)` reads and writes that partition only.** The clause was
+  read and dropped, so a `SELECT` returned, and a `DELETE` deleted, the rows of
+  every partition.
+- **`ALTER TABLE t DROP PARTITION p` and `TRUNCATE PARTITION p` could delete
+  every row of the table.** That happened when a partition's bound was not a
+  plain whole number: `RANGE COLUMNS (d) (... LESS THAN ('2010-01-01'))`,
+  `RANGE (TO_DAYS(d)) (... LESS THAN (TO_DAYS('2010-01-01')))`, `LESS THAN
+  (5+5)`. Every version since 0.8.8 is affected. **If you have run them on such
+  a table, check what is left.** They work now for tables created from here on.
+  A table created before did not keep its bounds, and its partitions are
+  refused (1235): create it again, or delete the rows with a `WHERE`.
+- NULL in a `LIST` partition is kept, and `DROP PARTITION` of the first `RANGE`
+  partition deletes the rows with NULL, as in MySQL.
+- `CREATE TABLE IF NOT EXISTS t ... PARTITION BY` leaves the partitioning of a
+  table that is there; it replaced it.
+- `sql_mode = 'ANSI'` sets its modes (`||` joins strings, `"a"` is a name); it
+  was stored and did nothing.
+- **An `ORDER BY` or `LIMIT` after a query in parentheses is applied**:
+  `(SELECT ... LIMIT 5) ORDER BY a LIMIT 1` returned five rows.
+- `FOUND_ROWS()` is the number of rows of the last `SELECT`, and without its
+  `LIMIT` after `SQL_CALC_FOUND_ROWS`.
+- `SET` checks the names, scopes and values of everything in its list before
+  it sets anything. An unknown variable is 1193 (was 1235), and `sql_mode`
+  with an unknown mode is 1231: it was taken. `NO_AUTO_CREATE_USER`, which
+  older frameworks set and MySQL 8 refuses, is still taken, with warning 3090.
+- An unqualified column in an `UPDATE` over a join belongs to the table that
+  has it, and is 1052 when several do. `UPDATE` and `DELETE` over a join with
+  `ORDER BY` or `LIMIT` are 1221.
+- `UPDATE` and `DELETE` over a join take privileges on the tables they name;
+  they took global ones. Accounts with table grants can now run them.
+- **`CREATE TABLE t (a INT) SELECT b FROM u` is refused** (1235) when the
+  query's columns are not named as the declared ones, in their order. `b` was
+  stored in `a`; MySQL makes a table with both. Write `SELECT b AS a`.
+- A derived table without an alias is 1248 (was 1105), and an unknown savepoint
+  1305. Savepoint names have no case.
+- `SELECT ... INTO @v` reports one affected row, as in MySQL.
+- The database files are as they were. After a downgrade, a view or a stored
+  program that uses one of the forms added here fails when it is used.
+
+### Security
+
+- **`DELETE FROM b USING a b JOIN ...` was checked against the alias.** It
+  deletes from `a`, which is called `b` there, but asked for `DELETE` on the
+  table `b`: an account with `DELETE` on one table could delete rows of any
+  table it had `SELECT` on. The table's own name decides now. 1.13.41 is
+  affected; older versions were not tested.
+
+### Added
+
+- **`ALTER PROCEDURE` and `ALTER FUNCTION`** with `COMMENT`, `SQL SECURITY`,
+  the data access and `LANGUAGE SQL`.
+- **`EXECUTE`, `CREATE ROUTINE` and `ALTER ROUTINE`**, on `*.*`, `db.*` and `ON
+  {PROCEDURE | FUNCTION} name`, also `WITH GRANT OPTION`, through roles, and in
+  `SHOW GRANTS`. Who creates a routine may run, alter and drop it. The grants
+  go with the routine and the account, and follow `RENAME USER`.
+- **`CREATE TRIGGER ... {FOLLOWS | PRECEDES} other`**, and the order in
+  `ACTION_ORDER`. `CREATED` and `DEFINER` of a trigger are its own.
+- `SHOW STATUS` has MySQL's `Com_` counters: `Com_call_procedure`,
+  `Com_alter_function`, `Com_kill` and some hundred others, for the server and
+  for each connection, and takes any `LIKE` pattern and `WHERE`.
+- Warning 4005 when an account that is a definer is created, dropped or
+  renamed.
+- `USE`, `FORCE` and `IGNORE INDEX`, `STRAIGHT_JOIN`, `HIGH_PRIORITY` and the
+  `SQL_*` modifiers of a `SELECT`. The hints change no plan; an unknown index
+  is 1176.
+- `SQL_CALC_FOUND_ROWS`, with `UNION` and prepared statements.
+- `TABLE t` and `VALUES ROW(...)`, as statements, in derived tables, `UNION`,
+  subqueries, `INSERT`, `REPLACE` and `CREATE TABLE ... AS`; `REPLACE ... SET`;
+  `DEFAULT` and columns in a `VALUES` list.
+- `UPDATE` and `DELETE` over a join when the table has no primary key.
+- `PARTITION BY` over an expression and with `COLUMNS`, `DROP` and `TRUNCATE
+  PARTITION` of several partitions, `TRUNCATE PARTITION ALL`, and MySQL's
+  errors for a partitioning that makes no sense.
+- `WITH ... UPDATE`, `WITH ... DELETE` and `INSERT INTO t (WITH ...)`.
+- `SET GLOBAL`, `SET @@GLOBAL.x`, `x = DEFAULT`, `SET GLOBAL TRANSACTION` and
+  `SHOW GLOBAL VARIABLES`, for the sessions that connect afterwards and until
+  the server stops. `SET PERSIST` stays refused: nothing would keep the value.
+  So does every variable whose promise ElyraSQL would not keep.
+- `JSON_TABLE` in `FROM`, with `NESTED PATH`, and with a document from a table
+  before it.
+- With `ELYRASQL_STMT_DESCRIBE`, a prepare describes the columns of derived
+  tables, CTEs and the forms above.
+
+### Fixed
+
+- **`SQL SECURITY DEFINER`, the default, was accepted and ignored**: the body
+  ran with the rights of the caller, while `CURRENT_USER()` said `root@%`,
+  and it did so for `INVOKER` too.
+- **`DEFINER` of a trigger was accepted and ignored**: every trigger ran as
+  administrator, and was shown as ``DEFINER=`root`@`%` ``.
+- A stored function called with the name of the current database (`SELECT
+  shop.f(1)`) was 1305 unless that was `elyra`, and errors about routines named
+  `elyra` whatever the current database is.
+- `SHOW CREATE PROCEDURE other.p` is 1305, as in MySQL, not 1049.
+- `LANGUAGE` other than SQL in `CREATE PROCEDURE` or `FUNCTION` is refused; it
+  was ignored.
+- `CREATE`, `ALTER` and `DROP` of a routine with a comment, a newline or
+  several spaces between its first words; they were 1064 or 1235.
+- `SAVEPOINT` outside a transaction was 1105. It does nothing, as in MySQL.
+- `SET @x = LAST_INSERT_ID()`, `ROW_COUNT()`, `FOUND_ROWS()` and `DATABASE()`
+  read the session's values.
+
+## [1.13.41] - 2026-12-22
+
+Fixes `DELETE` statements that deleted the wrong rows: `ORDER BY` was ignored,
+and so was the `LIMIT` of a `DELETE` over several tables. Every earlier version
+is affected. Upgrade before running such statements.
+
+### Upgrading
+
+- `DELETE` of several tables with `ORDER BY` or `LIMIT` is refused (1064), as
+  in MySQL. It ran without them.
+- `ORDER BY 1` in an `UPDATE` or `DELETE` is 1054, as in MySQL: there is no
+  select list for it to be a position in.
+
+### Fixed
+
+- **`DELETE ... ORDER BY ... LIMIT n` deleted the wrong rows.** `ORDER BY` was
+  checked and then ignored: `DELETE FROM t ORDER BY created LIMIT 100` deleted
+  the first 100 rows found, most often those with the lowest primary keys.
+  Every earlier version does this. An `UPDATE` sorted its rows.
+- **`DELETE a FROM a JOIN b ... LIMIT n` deleted every row the join found.**
+- `DELETE ... WHERE <correlated subquery> LIMIT 0` deleted one row.
+- `ORDER BY` a subquery in `UPDATE` and `DELETE`; it was 1235 in an `UPDATE`.
+- Rows are deleted in the order given, which triggers see, and which lets
+  `DELETE FROM tree ORDER BY id DESC` delete a table that references itself.
+- `UPDATE ... LIMIT` stops reading at the limit, and `ORDER BY ... LIMIT` no
+  longer holds every matching row in memory.
+
+## [1.13.40] - 2026-12-22
+
+`KILL`, `UNSIGNED` and `ZEROFILL` for `DECIMAL` and floating-point columns,
+and hex and bit literals as numbers. Three silent wrong results are fixed:
+aggregates in a transaction lost rows of a table with an exact multiple of
+8192, `WHERE i = 0x05` found none, and an expression over a `utf8mb4_bin`
+column was compared without regard to case. A number outside its column's range
+is refused; it was stored as it was.
+
+### Upgrading
+
+- **A value outside a `DECIMAL(p,s)` or `FLOAT` column's range is refused**
+  with 1264 in strict mode, and clipped with a warning without it or with
+  `IGNORE`, as in MySQL. Writes that stored `1234.5` in a `DECIMAL(5,2)` fail
+  now: give the column a type that holds its values. A generated column whose
+  value does not fit fails the write as well.
+- **Values already stored out of range stay as they are** and can be read,
+  also after an UPDATE of other columns. **Restoring a `mysqldump` clips them,
+  with no more than a warning**, because the dump turns strict mode off. Look
+  for them before you rely on a dump: `SELECT * FROM t WHERE ABS(a) >= 1000`
+  for a `DECIMAL(5,2)`. `ALTER TABLE t MODIFY a DECIMAL(10,2)` makes room.
+- A column whose stored `DEFAULT` is out of range keeps it, but an INSERT that
+  uses it is refused, and so is a dump that declares it (1067).
+- A new `FLOAT` column is declared `float`, not `double`, and refuses values
+  over 3.4e38. Existing ones stay `double`. `information_schema` gives a
+  `DOUBLE` the precision 22, as MySQL does, not 53.
+- After a downgrade, tables with `DECIMAL`, `FLOAT` or `DOUBLE` `UNSIGNED`, or
+  with `ZEROFILL`, can be read and written, but an older version does not
+  check their range, sends no zeros, and cannot read back its own `SHOW CREATE
+  TABLE` of them. A function or procedure that uses such a type cannot be run
+  there.
+- `ELYRASQL_QUERY_TIMEOUT_MS`, where it is set, now also stops work it did not
+  reach: correlated subqueries, recursive CTEs, projections, lock waits, and
+  the reads of `INSERT ... SELECT`, `UPDATE`, `DELETE`, `ALTER TABLE` and
+  `CREATE INDEX`. The client was already told that the statement timed out;
+  the work went on behind it.
+- **An expression over a `utf8mb4_bin` column is compared exactly**, as in
+  MySQL. A query that relied on `UPPER(b) = 'a'` or `CONCAT(b, '') = 'A'`
+  matching without regard to case returns fewer rows now, and `GROUP BY`,
+  `DISTINCT` and `COUNT(DISTINCT ...)` over such an expression more groups.
+  Write `COLLATE utf8mb4_0900_ai_ci` where that is wanted. CHECK constraints,
+  triggers and procedures follow the same rule from the first start;
+  a STORED generated column keeps its values until its row is written.
+- `CREATE TABLE ... AS SELECT` gives a column the collation of its source,
+  and `information_schema.COLUMNS` shows a view's: a copied `utf8mb4_bin`
+  column became `utf8mb4_0900_ai_ci`. A table made before keeps what it has.
+- Two different explicit collations are 1267 also inside a function:
+  `CONCAT(a COLLATE utf8mb4_bin, '') = b COLLATE utf8mb4_0900_ai_ci`.
+- `INSTR`, `LOCATE`, `POSITION` and `FIND_IN_SET` over case-insensitive
+  strings find a string in other case, as in MySQL; they looked for the exact
+  bytes.
+
+### Added
+
+- **`KILL [CONNECTION | QUERY] expr`**, as in MySQL 8.4; it was error 1235.
+  `KILL QUERY` interrupts the running statement (1317), whose transaction and
+  connection go on; `KILL` closes the connection and rolls back its
+  transaction. An account may kill its own connections, and others with
+  `ADMIN`. It works on replicas and Raft followers too. A write that has been
+  handed over to be committed is not interrupted. See
+  [KILL](docs/mysql-compatibility.md#kill).
+- **`UNSIGNED` and `ZEROFILL` for `DECIMAL`, `NUMERIC`, `FLOAT`, `DOUBLE` and
+  `REAL`**, `FLOAT(m,d)` and `DOUBLE(m,d)`, and `ZEROFILL` for the integer
+  types, in tables and in stored programs. They were syntax errors. `SHOW`,
+  `information_schema` and `mysqldump` keep the declaration, and a `ZEROFILL`
+  column is sent with its zeros (`0004.50`).
+
+### Fixed
+
+- **Aggregates in a transaction lost rows** when a table held an exact
+  multiple of 8192: `BEGIN; SELECT COUNT(*) FROM t` over 8192 rows was 0, and
+  `SUM`, `MIN`, `MAX` and `GROUP BY` lacked the last batches too. Outside a
+  transaction they were right.
+- **A number outside its column's range was stored as it was**: `1234.5` in a
+  `DECIMAL(5,2)`, or `1000.00` for `999.995`. INSERT, UPDATE, REPLACE, ON
+  DUPLICATE KEY UPDATE, LOAD DATA, ALTER TABLE, triggers, generated columns
+  and defaults (1067) now do what MySQL does, and a number rounded to its
+  column is note 1265.
+- **`ALTER TABLE ... ADD` of a generated column gives the rows there are its
+  value.** They had NULL in it until they were next updated.
+- **An expression over a `utf8mb4_bin` column keeps its collation.** `UPPER(b)
+  = 'a'`, `CONCAT(b, c) = 'aa'`, `COALESCE(b, 'z')`, `IF`, `CASE`,
+  `SUBSTRING`, `TRIM`, `REPLACE` and the rest compared without regard to case,
+  and returned rows MySQL does not, without an error. So did `IN`, `LIKE`,
+  `BETWEEN`, joins, `ORDER BY`, `GROUP BY`, `DISTINCT`, `COUNT(DISTINCT ...)`,
+  `MIN`, `MAX`, `UNION` and windows over one, a computed column of a derived
+  table or view, `NEW` and `OLD` in triggers, and `UPDATE` and `DELETE`. One
+  rule, MySQL's coercibility, now decides them all, and it is the one
+  `COLLATION()` answers by.
+- A comparison of several operands (`IN`, `BETWEEN`, `CASE x WHEN`,
+  `GREATEST`, `LEAST`) is made under one collation, that of all of them.
+- `INSTR`, `LOCATE`, `POSITION`, `FIELD` and `FIND_IN_SET` compare under the
+  collation of their arguments: `INSTR('ABC', 'b')` is 2; it was 0.
+- `s = x'41'` and `s = _binary 'A'` over a column `s` compare under the
+  column's collation, and find `'a'` too when it is case-insensitive.
+- **A write that a Raft leader could not confirm says so** (`commit not
+  confirmed`) however the leadership ended. When the leader lost contact with
+  its quorum the client was told `lost quorum contact (lease expired)`, and in
+  a narrow race `not the leader`, as if the write had been refused; the next
+  leader may still commit it, and a client that wrote again without a unique
+  key stored its row twice.
+- **Hex and bit literals are numbers where MySQL reads one.** `x'05'`, `0x05`,
+  `b'101'` and `0b101` are binary strings that act as numbers in arithmetic,
+  against a numeric column or value, and stored in a numeric column. They were
+  read as text: `WHERE i = 0x05` found no rows, `x'05' + 0` was 0 and
+  `INSERT INTO t (i) VALUES (0x05)` failed with 1366. Bytes that are not
+  written as a literal (a column, a parameter, `_binary '...'`) are text, as
+  before.
+- **A binary string is read as a number** where a text one is: `vb + 1`,
+  `vb = 7`, `IF(vb, ...)`, `SQRT(vb)` and `SUM(vb)` over a `VARBINARY`
+  column. Arithmetic was refused with 1366, and the others gave no rows, false
+  or NULL. One that is not all a number raises 1292, an error in a strict
+  write.
+- **`b'101'` and `0b101`** are read; `b'101'` was refused with 1235 and `0b101`
+  was an unknown column. A literal of other digits (`b'2'`, `x'abc'`) is 1064.
+- **`HEX()` of an unsigned, DECIMAL or DOUBLE number** writes the number; it
+  wrote the hex of its digits as text. `BIN`, `OCT` and `CONV` read all 64
+  bits and stop at the largest number instead of wrapping around, and are NULL
+  for an empty string.
+- **`ALTER TABLE ... ADD | MODIFY | CHANGE COLUMN ... CHECK (...)`** keeps the
+  CHECK, and refuses with 3819 when a row fails it. It was dropped without a
+  word.
+- `~` inside parentheses and function calls (`HEX(~0)`), and before a hex or
+  bit literal; it was a syntax error.
+- `CHAR()` of a number above 255 is its bytes: `CHAR(16706)` is `AB`.
+
+## [1.13.39] - 2026-12-22
+
+Stored functions, SQL statements and subqueries in BEFORE triggers, and
+comparisons with `ANY`, `SOME` and `ALL` of a subquery. Local variables and
+parameters of stored programs take their declared type. Two silent wrong
+results are fixed: `NULL NOT IN` an empty set lost rows, and a `utf8mb4_bin`
+value from a subquery was compared without regard to case.
+
+### Upgrading
+
+- **A trigger that writes a table in use by the statement that fired it is
+  refused with 1442**, as in MySQL: `CREATE TRIGGER ... AFTER INSERT ON t FOR
+  EACH ROW UPDATE t SET ...` ran before, and every INSERT into `t` now fails.
+  Set the column with `SET NEW.col` in a BEFORE trigger instead. Look for
+  such triggers in `SHOW TRIGGERS` before upgrading.
+- **BEFORE triggers with SQL statements run.** The writes that fired them
+  were refused with 1235, so a trigger stored that way takes effect now.
+- AFTER triggers run after each row, not after the last one: one that reads
+  its own table sees the rows written so far. An INSERT, UPDATE or DELETE of
+  many rows from a table whose triggers run SQL took about 13 % longer in
+  our measurements (20,000 rows, a trigger that logs each); tables without
+  triggers, or with triggers that only set `NEW` or signal, are as fast as
+  before.
+- **Stored functions can be created.** A dump with `--routines` that was
+  restored with `mysql --force` left its functions out; restore them now. A
+  function that says none of `DETERMINISTIC`, `NO SQL` and `READS SQL DATA` is
+  accepted. An older version cannot open them: after a downgrade, statements
+  and views that call one fail with 1305.
+- `SELECT ... INTO` a local variable is held to strict mode: `SELECT CAST('x'
+  AS SIGNED) INTO v` in a procedure or trigger is error 1292, as in MySQL. It
+  gave 0.
+- `information_schema.ROUTINES` has MySQL's columns in MySQL's order;
+  `DTD_IDENTIFIER` moved, and is NULL for a procedure instead of `''`.
+- `NEW.id` in a BEFORE INSERT trigger is 0 when the row is to have its next
+  `AUTO_INCREMENT` value, as in MySQL. It was the value itself.
+- Local variables and parameters of procedures and triggers now have their
+  declared type, those stored before the upgrade too. A value that does not fit
+  (`SET v = 'abcdef'` of a `VARCHAR(3)`, `300` of a `TINYINT`, `'x'` of an
+  `INT`) was kept as it was; it is now an error in strict mode, and cut or
+  clipped with a warning without it, as in MySQL. `DECIMAL(4,1)` rounds, and
+  `INT` does: `SET v = 7 / 2` is 4.
+- `CREATE PROCEDURE` and `CREATE TRIGGER` refuse a type that is none
+  (`DECLARE v VARCHAR`, `DECLARE v INT NOT NULL`) and a variable in `LIMIT`
+  that is no integer. What is stored already loads and runs.
+
+### Added
+
+- **SQL statements and subqueries in BEFORE triggers**, `CALL` with `NEW.col`
+  as an `OUT` argument included; see [Triggers](docs/mysql-compatibility.md#triggers).
+- **Stored functions**: `CREATE`, `DROP` and `SHOW CREATE FUNCTION`, `SHOW
+  FUNCTION STATUS`, `information_schema.ROUTINES`, and calls wherever an
+  expression may stand; see
+  [Stored functions](docs/mysql-compatibility.md#stored-functions).
+- `DO expression, ...`.
+- `information_schema.PARAMETERS`, of procedures and functions.
+- Comparisons with `ANY`, `SOME` and `ALL` of a subquery: `x > ANY (SELECT
+  ...)`, `x >= ALL (SELECT ...)` and the rest, correlated or not, in every
+  clause. Only `= ANY` and `<> ALL` were taken; the others were 1235.
+- `(SELECT a, b ...) IN (...)`, a subquery's row in a list or a subquery.
+
+### Fixed
+
+- `LAST_INSERT_ID()` after an INSERT is the statement's own, not one an
+  AFTER trigger's INSERT generated.
+- A generated column is computed again when a BEFORE trigger changes a column
+  it is computed from. It kept the value from before the trigger.
+- `NOW()` in a trigger's statement is the time of the statement that fired
+  it.
+- A multi-table DELETE runs its triggers in the order the join reaches the
+  rows. The order was random.
+- Triggers that fire triggers many tables deep are given stack to run on.
+- Local variables and parameters of stored programs take their declared type,
+  as in MySQL: conversion, length, precision and rounding, `UNSIGNED`, `ENUM`,
+  `SET`, `YEAR`, `BIT`, the binary types and `JSON`, in `DECLARE ... DEFAULT`,
+  `SET`, `SELECT ... INTO`, `FETCH`, `GET DIAGNOSTICS` and `CALL`, with MySQL's
+  errors, warnings and notes under the routine's own `sql_mode`. Only dates and
+  times were converted. A failed assignment leaves NULL, and handlers can take
+  its error.
+- The error of a `DEFAULT` no longer runs an outer block's handler when the
+  block has one for it, as in MySQL.
+- A `JSON` variable is a document in an expression (`JSON_ARRAY(j)` nested it
+  as a string), and a `DOUBLE` one a DOUBLE.
+- `LIMIT n` in a routine, with an `n` that is no integer, is 1064 at `CREATE`:
+  `The variable "n" has a non-integer based type`.
+- **`NULL NOT IN` an empty set was NULL**, not 1: `WHERE x NOT IN (SELECT ...)`
+  lost the rows whose `x` is NULL when the subquery returned no rows, for
+  that row or at all. `NULL IN` an empty set is 0.
+- **A value read from a `utf8mb4_bin` column lost its collation** when a
+  subquery returned it or read it from the outer row: `WHERE c IN (SELECT b
+  ...)`, `c = (SELECT b ...)` and `WHERE i.c = o.b` in a correlated subquery
+  matched `'A'` with `'a'`. An index is used as before where both columns are
+  `_bin`; where only the value is, the rows are read, as in MySQL.
+- `(1, 2) IN ((SELECT x, y ...))`, a subquery in double parentheses, is the
+  subquery's rows, not one row: 1242 for several and NULL for none before.
+
+## [1.13.38] - 2026-12-21
+
+Window functions over any FROM, comparisons of rows, `GROUP BY` a subquery,
+`RENAME USER` and `SHOW CREATE USER`, and `CASE`, `SIGNAL` and `GET
+DIAGNOSTICS` in procedures and triggers. One security fix, for accounts with
+column grants, and three silent wrong results: index joins over different
+types that lost rows, aggregates that ran without their `OVER`, and `OUT`
+arguments that never reached a local variable. `COALESCE`, `IF`, `CASE`,
+`GREATEST` and `LEAST` have one type for mixed arguments.
+
+### Upgrading
+
+- `NOW(n)`, `CURTIME(n)`, `SYSDATE()` and column defaults of
+  `CURRENT_TIMESTAMP` follow the session's `time_zone`, as `NOW()` already
+  did. A session with an offset (`SET time_zone = '+02:00'`) stored UTC
+  through a `DEFAULT CURRENT_TIMESTAMP`; it now stores its local time, as in
+  MySQL. Rows already written are not changed. Sessions in UTC see no
+  difference.
+- A DOUBLE of `1e15` or more, or below `1e-15`, is written with an exponent,
+  as MySQL writes it: `1e20` where it was `100000000000000000000`.
+- `ROW_NUMBER() OVER (...) - 2` over the first row is 1690, `BIGINT UNSIGNED
+  value is out of range`, as in MySQL: cast it to SIGNED where a negative
+  result is meant.
+- Without `ORDER BY`, a query with window functions returns its rows in the
+  order of the last window's sort, as MySQL does.
+- **`CREATE PROCEDURE` and `CREATE TRIGGER` refuse what MySQL refuses** in a
+  body: a syntax error (1064), a `SET` of a name that is neither declared nor
+  a system variable (1193), an undefined condition (1319), and in a trigger
+  `NEW` or `OLD` where the event has no such row or the table no such column
+  (1363, 1362, 1054), and a statement that ends the transaction (1422) or
+  returns rows (1415). What is stored already still runs as it did. A
+  statement MySQL has and ElyraSQL does not is no error at `CREATE`; it
+  fails when it runs, as before.
+- **A `SET` of a system variable in a procedure takes effect** on the
+  session, as in MySQL (`SET foreign_key_checks = 0`). It set a local variable
+  of that name, so nothing happened. One ElyraSQL does not support is 1235
+  there, as outside a procedure.
+- **BEFORE DELETE triggers fire.** They were stored and never ran. `REPLACE`
+  fires the DELETE triggers for the rows it replaces. **One with an SQL
+  statement in it (`INSERT INTO log ...`) now refuses every DELETE from its
+  table with 1235**, as BEFORE INSERT and UPDATE triggers do: look for them in
+  `SHOW TRIGGERS` before upgrading, and make them AFTER DELETE or drop them.
+- A trigger's event is the word after its timing. It was looked for in the
+  whole text before `ON`, so a trigger named `log_insert` was read as one on
+  INSERT whatever it was on. **A trigger created that way keeps the event it
+  was stored with**: check `SHOW TRIGGERS`, and recreate it if it is wrong.
+- `FOLLOWS` and `PRECEDES` in `CREATE TRIGGER` are 1235. The words were taken
+  into the body, and every write to the table failed.
+- The file format is unchanged. A procedure or trigger whose body uses the
+  new statements fails when it runs on an earlier version.
+- **A prepared statement is checked against the schema when it is prepared**,
+  by SQL `PREPARE` and `COM_STMT_PREPARE`, as in MySQL: one that names a table
+  or column that does not exist (1146, 1054), or a table the account may not
+  use (1142), is refused then, not at its first `EXECUTE`. Code that prepares
+  a statement before it creates the table must create the table first. DDL
+  and `SHOW` statements are prepared as before.
+- A result column that holds a parameter is named by its text, `?` in it, as
+  in MySQL (`SELECT ?` has a column `?`), not by the value sent. Code that
+  read such a column by the value's name should give it an alias.
+- A function that does not exist is error 1305 (was 1235). 1235 is now for a
+  function that MySQL has and ElyraSQL does not.
+- Nothing changes on disk.
+- Statements that ran and are now refused, as in MySQL: an INSERT that names
+  a column twice (1110; the last value was kept), `INSERT ... SELECT` into a
+  generated column (3105; the value was ignored), and `INSERT ... SELECT`
+  with another number of columns whose query has no row (1136).
+- A view, derived table or CTE with a column list of another length than its
+  query is 1353 (it was 1105), and `CREATE TABLE t (a INT, b INT) AS SELECT
+  1` is refused (1235).
+- `GROUP BY ... WITH ROLLUP` over a query without an aggregate gives one
+  grand-total row, not one for each row of the table, and none for an empty
+  table. The totals of `MIN(g)`, `SUM(g)` and other aggregates of a grouped
+  column were NULL, and are the totals. See Fixed.
+
+### Added
+
+- **Window functions over any FROM**: a derived table (a `UNION` too), a CTE,
+  a view, a join, `information_schema` and none, with `WHERE`, grouping,
+  `HAVING`, `WITH ROLLUP`, `DISTINCT`, `ORDER BY`, `LIMIT`, named windows and
+  subqueries. `ROW_NUMBER()`, `RANK()`, `LAG()` and the rest were an unknown
+  function (1235) there.
+- `PERCENT_RANK` and `CUME_DIST`, and `BIT_AND`, `BIT_OR`, `BIT_XOR`, `STD`, `STDDEV`,
+  `STDDEV_POP`, `STDDEV_SAMP`, `VARIANCE`, `VAR_POP`, `VAR_SAMP` and
+  `JSON_OBJECTAGG` with `OVER`.
+- `RANGE` frames with an `INTERVAL` distance over a `DATE`, `DATETIME` or
+  `TIME`.
+- The `CASE` statement in stored programs, simple and searched, with 1339
+  when no branch is true.
+- `SIGNAL` and `RESIGNAL`, with MySQL's `SET` items, conditions, defaults and
+  errors. A BEFORE trigger that signals refuses the write. `SIGNAL` works
+  outside a stored program too.
+- `GET [CURRENT|STACKED] DIAGNOSTICS`, for the statement and its conditions.
+- Variables, control flow and handlers in triggers, and subqueries in the
+  `SET`, `IF` and other expressions of a procedure or an AFTER trigger.
+- `CREATE PROCEDURE p() <statement>`, without `BEGIN ... END`.
+- `information_schema.ROUTINES` has `ROUTINE_DEFINITION`, `SQL_DATA_ACCESS`,
+  `SECURITY_TYPE` and `ROUTINE_COMMENT` as they were given, and `SHOW
+  PROCEDURE STATUS` the last two.
+- **`RENAME USER a TO b [, c TO d]`.** Password, lock, grants at every level,
+  roles and default roles follow the account, in one write that is replicated
+  like the other account statements. All pairs are renamed or none: 1396, or
+  3532 for a role that is granted to someone. An account configured at
+  startup is refused (1235). The renamed account's open sessions hold
+  nothing from their next statement, as after `DROP USER`, and a view keeps
+  the definer it was created with (warning 4005).
+- **`SHOW CREATE USER`**, for one's own account, and for others with a global
+  SELECT (1044 otherwise). The password hash is shown only to an account
+  that also has ADMIN; others see `<secret>`.
+- `COLLATION()`, `CHARSET()` and `COERCIBILITY()`.
+- The ODBC forms `{d '...'}`, `{t '...'}`, `{ts '...'}` and `{fn ...}`.
+- `PREPARE` of `SELECT ... INTO @v`, which was a syntax error.
+- **Comparisons of rows**: `(a, b) = (1, 2)`, `<>`, `<`, `<=`, `>`, `>=`,
+  `<=>`, `ROW(a, b)`, rows of rows, and a row against a subquery's (`(a, b)
+  = (SELECT x, y ...)`), in any clause, with parameters, and in `CHECK` and
+  views; they were 1235. Columns are compared from the left with MySQL's
+  NULL logic, each by its own collation. The equality of two rows uses an
+  index or the primary key. `= ANY`, `= SOME` and `<> ALL` over a subquery
+  are `IN` and `NOT IN`. Another number of columns is 1241, at `PREPARE` too.
+- **`GROUP BY` a subquery**, correlated or not, by its alias, its position
+  or written out; it was 1235. `ONLY_FULL_GROUP_BY` reads it as MySQL does.
+- `CREATE VIEW v (a, b) AS` a query with a `*` or a `UNION`.
+
+### Fixed
+
+- **`COALESCE`, `IFNULL`, `IF` and `CASE` over mixed types ended the
+  connection.** The result column took the type of the first value, and a
+  later value of another type could not be sent: `COALESCE(d, dt)` over a
+  DATE and a DATETIME, or `IFNULL(n, 'none')`, lost the connection
+  mid-result. In other cases the value came through unconverted. These,
+  `GREATEST` and `LEAST` now have one type for all arguments by MySQL's
+  rules, over both protocols, in expressions over aggregates, over no rows,
+  and in `CREATE TABLE ... AS SELECT` and views.
+- **`GREATEST` and `LEAST` with a date** compare as dates and answer in a
+  date's form: `LEAST(d, '2024-1-5')` is `2024-01-05`.
+- **`NOW(6)` and the other clock functions with a precision** read the clock
+  anew for every row and ignored `time_zone`, as did `SYSDATE()` and
+  `DEFAULT CURRENT_TIMESTAMP`. They read the statement's instant in the
+  session's zone (`SYSDATE()` the clock), send exactly `n` digits, and refuse
+  a precision over 6 with 1426.
+- **A `DATETIME(n)` or `TIME(n)` read as text** has its `n` digits:
+  `CONCAT(dt3, '')` ends in `.125`, not `.125000`, and `dt3 LIKE '%.125'`
+  matches.
+- **A computed column over no rows** has its type, not VAR_STRING.
+- **`SUM(DISTINCT text)` and `AVG(DISTINCT text)`** count `'1'` and `'1.0'`
+  once, as the same number.
+- **Wrong result**: an aggregate with `OVER` over anything but one table ran
+  without its `OVER`: `SELECT id, COUNT(*) OVER () FROM (SELECT * FROM t) q`
+  gave one row. No path reads an aggregate and leaves its window out any
+  more: it computes the window or refuses the statement.
+- **Wrong result**: a join that looks up a table's rows by an index lost those
+  whose key has another type than the column: `u.id = q.rn` where `u.id` is
+  an INT and `rn` a BIGINT UNSIGNED, a DECIMAL, a DOUBLE or a
+  `ROW_NUMBER()`, `u.id = t.s` where `s` is text, and a DATE beside a
+  DATETIME. An index is used where the value has one key in it (`'7'` for an
+  INT); the rows are compared otherwise.
+- **Security**: an account with SELECT on some columns of a table could sort
+  by the others in a window (`RANK() OVER (ORDER BY secret)`) or in
+  `GROUP_CONCAT(id ORDER BY secret)`, whose result gave their order away. It
+  is 1143, as in MySQL.
+- Window functions have MySQL's column types: `ROW_NUMBER`, `RANK`,
+  `DENSE_RANK` and `NTILE` are BIGINT UNSIGNED and never NULL, and `LAG` and
+  `LEAD` have the common type of the value and the default, also in a view.
+- A window function where MySQL allows none (`WHERE`, `GROUP BY`, `HAVING`,
+  `ON`, `UPDATE ... SET`, a generated column) is 3593, and a wrong window
+  definition has its own error (3579-3589, 3591, 3594-3596).
+- `NTILE(0)`, `NTH_VALUE(x, 0)` and a negative or NULL row count are 1210 or a
+  syntax error, as in MySQL; they were taken for another number. `DISTINCT`
+  and `IGNORE NULLS` in a window function, which were ignored, are 1235.
+- **Wrong result**: a procedure's local variable passed as an `OUT` or `INOUT`
+  argument (`DECLARE x INT; CALL p(x);`) gets the value. It stayed as it was,
+  without an error. Such an argument that is no variable is 1414 there too.
+- A `CALL` that fails returns the result sets of the statements before, and
+  then the error, as MySQL does, over both protocols. It returned the error
+  alone.
+- An AFTER trigger that fails undoes the statement that fired it, and what
+  the triggers before it wrote. The rows stayed.
+- Handlers are chosen as in MySQL: by the innermost block, and in it an error
+  code before an SQLSTATE before a class. A warning of a statement that
+  succeeds, and an error in an `IF`, `WHILE` or `CASE` condition, reach them.
+- `ROW_COUNT()` between a procedure's statements and after a `CALL` is
+  MySQL's.
+- `SHOW CREATE PROCEDURE` writes the characteristics as MySQL does.
+- A statement after a `CREATE PROCEDURE` or `CREATE TRIGGER` in one query
+  runs. The whole text was taken as the routine's.
+- `PREPARE` and `COM_STMT_PREPARE` of a statement over a missing table or
+  column, or a table the account may not use, succeeded; see Upgrading. The
+  check costs a few microseconds for each prepare, and a `SELECT`'s first
+  execution does not repeat it.
+- `PREPARE` and `COM_STMT_PREPARE` refused (1055, since 1.13.37) a query over
+  a join that groups by a select alias which is also the name of a column of
+  two of its tables (`SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ON ... GROUP
+  BY c`). The same query ran when it was sent as text.
+- `CURRENT_USER()` in a view whose definer matched another host's account
+  (`'app'@'10.0.0.1'` running as `'app'@'%'`) is that account, not the
+  definer as written; and `CREATE VIEW` takes `CURRENT_USER` without
+  parentheses (it was 1054).
+- Names in errors as MySQL writes them: `Unknown column 't.nope' in 'field
+  list'` (had the database in it, or no clause), `Unknown database 'x'`,
+  1051 for `SELECT x.*` of an unknown table (was 1235), `Unknown table 'x' in
+  MULTI DELETE`. An unknown column or function is reported before 1055.
+- `SELECT *, id FROM t` and any other column beside a bare `*` over one
+  table: the column was left out of the result.
+- `ORDER BY s / COUNT(*)` and `ORDER BY s * -1`, where `s` is a select-list
+  alias, over a grouped join (1054).
+- An alias beside a `*` that is also a column's name: `SELECT t.*, id + 1 AS
+  id FROM t ORDER BY id` sorts by the item, and `SELECT t.*, COUNT(*) AS id
+  FROM t GROUP BY id` groups by the column with warning 1052 (both were
+  1052).
+- `HAVING` reads a column the select list has behind an alias: `SELECT
+  u.t_id AS tid ... GROUP BY tid HAVING t_id > 1`, `HAVING u.t_id > 1` and
+  `GROUP BY 1` (1054). Where another item had the column's name as its alias
+  (`SELECT n AS t_id, t_id AS k FROM u HAVING u.t_id > 3`), `HAVING` tested
+  that item, and gave the wrong rows.
+- A subquery in `HAVING`, `WHERE` or the select list over a table of the
+  outer query's name reads the outer column its own `HAVING` names
+  (`(SELECT COUNT(*) FROM t WHERE g = 1 HAVING COUNT(*) > t.id)`; 1054).
+- A subquery that names a column of the outer table without its table
+  (`SELECT (SELECT MAX(n) FROM u WHERE t_id = g) FROM t`) where the outer
+  query reads one table (1054).
+- `WITH ROLLUP`: a column of the select list spelled another way than in
+  `GROUP BY` (`g` and `t.g`), under an alias of its own, or from a `*`, kept
+  a value on the rows it is rolled up in; an aggregate of a grouped column
+  was NULL there; `GROUP BY g, g` made NULL of a group; `GROUPING(t.g)` with
+  `GROUP BY g` was refused.
+- `INSERT ... SELECT` with another number of columns is 1136 in every shape
+  (some were 1105), also at `PREPARE`.
+- `PREPARE` gives the errors of the names in `GROUP BY`, `HAVING` and `ORDER
+  BY` (1052, 1054, 1056), and no 1055 for a name it had not resolved.
+
+## [1.13.37] - 2026-12-21
+
+Accounts with hosts, as in MySQL, and five security fixes for released
+versions: a dropped account's open sessions, a `caching_sha2_password` login
+race, a view whose definer was dropped, account names with `::`, and an
+empty user name. `ONLY_FULL_GROUP_BY` is checked at `PREPARE`; `GROUP BY`,
+`HAVING` and `ORDER BY` resolve names as MySQL does; an interval over text is
+text; stored procedures, `LOCK TABLES` and `LOAD DATA` answer MySQL's error
+codes, and two ways a procedure could crash the server are gone.
+
+### Upgrading
+
+- A 1.13.36 database opens in 1.13.37 without conversion. No configuration
+  changes are needed, but read the notes below: accounts gain a host, some
+  account statements that used to be accepted are refused, and procedure code
+  that MySQL refuses now fails here too. **Do not downgrade** once an
+  account at a host other than `%` or a locked account exists (see below).
+- Accounts are `'name'@'host'`, as in MySQL. Every existing account reads
+  as `'name'@'%'`, with no file conversion, and logs in from any host as
+  before; a role created by 1.13.35 keeps its host. An account created at
+  another host (`CREATE USER 'u'@'localhost'`) is a separate account, and a
+  login uses the most specific account whose host matches the client.
+  Statements that named a user with a host other than `%`
+  (`GRANT ... TO 'u'@'localhost'`, `DROP USER 'u'@'localhost'`) used to
+  reach `'u'@'%'`; they now name `'u'@'localhost'`, which must exist
+  (1410, 1396, 1141, 1133 otherwise, as in MySQL).
+- A loopback client is `localhost`, as MySQL resolves it: `USER()` and the
+  1142/1143 errors say `u@localhost` where they said `u@127.0.0.1`. A
+  client that reaches the server through a proxy or tunnel on the same
+  machine connects from the loopback, so it matches `'u'@'localhost'`
+  accounts whatever its real address.
+- A view runs as the account its `DEFINER` matches, as in MySQL: the
+  account of that name a login from the definer's host would use, so
+  `` DEFINER=`app`@`localhost` `` (as mysqldump writes it) runs as
+  `'app'@'localhost'`, or as `'app'@'%'` when there is none. **A view whose
+  definer matches no account -- dropped, or never created -- is refused**:
+  1449 for an administrator, 1045 for anyone else, as in MySQL. It used to
+  read everything. A view whose definer is an account configured at
+  startup (`--user`, `--auth`) reads everything, as before, and so, on a
+  server started with no account configured, does one whose definer is
+  `root` when no stored account matches it (ElyraSQL's own administrator,
+  which procedures and triggers run as). On a server with `--user` or
+  `--auth`, `root` is a name like any other: **a view with `DEFINER=root`
+  and no stored `root` account to match is refused** there -- recreate it
+  with a definer that exists. Recreate a view whose definer you dropped,
+  with `DEFINER` naming an account that exists.
+- **The open sessions of a dropped account hold nothing** from their next
+  statement: they read and write no table -- also once an account of the
+  same name and host is created again, which is another account (each
+  account records an instance when it is created; a session is bound to
+  the one it logged in to). MySQL keeps a dropped account's global
+  privileges in its open sessions until they end, and gives them the
+  privileges of an account created again under the name; ElyraSQL does
+  neither. Sessions of accounts configured at startup, and of the
+  administrator of a server that had no accounts when they logged in,
+  keep their tier, as before.
+- `CREATE USER` and `CREATE ROLE` refuse the name of an account
+  configured at startup (`--user`, `--auth`), at any host (1235): every
+  login by that name uses the startup account, so a stored user would
+  never log in, its grants and lock would be the startup account's, and a
+  role's grants would reach it (`CREATE ROLE boot; GRANT ALL ON *.* TO
+  boot` gave a read-only startup account `boot` every privilege). The
+  server logs a warning at start for a stored user or role that already
+  shares such a name; drop it, or configure the startup account under
+  another name.
+- With the password policy on (the default), `IDENTIFIED WITH
+  mysql_native_password AS ''` -- no password -- is refused as
+  `IDENTIFIED BY ''` is, and so is the hash of the empty password. The hash
+  of a weak but non-empty password cannot be checked, and is accepted.
+- `CREATE USER`, `ALTER USER` and `SET PASSWORD` refuse the clauses
+  ElyraSQL does not carry out (1235) where they used to be accepted and
+  ignored, or worse: `PASSWORD EXPIRE`, `REQUIRE SSL`, resource limits,
+  `FAILED_LOGIN_ATTEMPTS`, `COMMENT`, `DEFAULT ROLE`, `IDENTIFIED BY RANDOM
+  PASSWORD`, `TO RANDOM`, plugins other than `mysql_native_password` and
+  `caching_sha2_password`. MySQL 5.7's `IDENTIFIED BY PASSWORD '*hash'`
+  and `= PASSWORD('pw')`, and `IDENTIFIED BY` with no password, are syntax
+  errors (1064), as in MySQL 8.4. A script that used them needs editing.
+  The defaults `SHOW CREATE USER` writes (`REQUIRE NONE PASSWORD EXPIRE
+  DEFAULT ACCOUNT UNLOCK ...`) are accepted.
+- `CREATE USER` and `CREATE ROLE` refuse a name with `::` in it or ending
+  in `:` (1235). An account an earlier version created with such a name
+  keeps working, and the server logs a warning for it at start: its grants
+  are stored under keys another account can read as its own. Drop it and
+  create it under another name.
+- `--user ''` and `--auth ':password'` are refused at start.
+- **Downgrading below this version is unsupported, and unsafe**, once an
+  account at a host other than `%`, a locked account, or a view whose
+  definer names such an account exists. An older version opens the file,
+  but it ignores account locks, and it reads a view whose definer is
+  `'rep'@'localhost'` as having no stored account -- so that view reads
+  every table. Accounts at `%` and their views are stored as before, with
+  one more key per account (its instance), which an older version ignores
+  and leaves behind when it drops the account. To downgrade, first drop the
+  accounts at other hosts and the views they define, and unlock the locked
+  accounts.
+- A stored procedure's DATE, DATETIME, TIMESTAMP and TIME parameters and
+  variables now hold their type. In strict SQL mode an invalid value set to
+  one (`CALL p('2024-02-30')`, `SET d = 'garbage'`, a DEFAULT of
+  `'0000-00-00'` with `NO_ZERO_DATE`) fails with 1292, as in MySQL; it was
+  accepted as text. Without strict mode it is converted with a warning, as a
+  column converts it.
+- Stored procedures, `LOCK TABLES` and `LOAD DATA` answer MySQL's error
+  codes where they answered 1105 (or a syntax error, or nothing): a
+  cursor that is not open is 1326, a `LOAD DATA` file that is missing 29
+  (2 with `LOCAL`), a row of it with too few or too many fields warning
+  1261 / 1262, an `INSERT` with the wrong number of values 1136. A client
+  that matched 1105 for these sees the MySQL code.
+- Code that ran on 1.13.36 and now fails, as it does in MySQL:
+  - `CREATE PROCEDURE` of a name that exists is 1304; it replaced the
+    procedure. Drop it first, use `CREATE PROCEDURE IF NOT EXISTS` (a note
+    1304 when it exists), or `CREATE OR REPLACE`, which still replaces it.
+  - A procedure that calls itself, directly or through another, is 1456
+    unless `@@max_sp_recursion_depth` allows it: by default 0, so any
+    recursion is refused. Set it (up to 255) for the session, or with `SET
+    GLOBAL` for new sessions.
+  - A `FETCH` past the last row with no NOT FOUND handler is error 1329; the
+    procedure went on with its variables unchanged. A `SELECT ... INTO`
+    that finds no row stays warning 1329.
+  - A `SQLWARNING` handler no longer takes errors, and a handler `FOR 1062`
+    or `FOR SQLSTATE '23000'` no longer takes other errors: an error no
+    handler names ends the procedure. Name the condition, or use
+    `SQLEXCEPTION`.
+  - A nested `BEGIN ... END` in a procedure no longer commits the caller's
+    open transaction: it ran as the statements `BEGIN` and `END`, so
+    `BEGIN; CALL p(); ROLLBACK` kept what `p` wrote after the block. Now the
+    ROLLBACK undoes it, as in MySQL.
+  - `CREATE TRIGGER` of a name that exists is 1359 and `DROP TRIGGER` of a
+    missing one 1360; the first replaced the trigger, the second was 1105.
+    `CREATE TRIGGER IF NOT EXISTS` keeps the trigger that exists (note
+    4099); it replaced it too.
+- `CREATE PROCEDURE` checks the body as MySQL does and refuses what MySQL
+  refuses: a duplicate variable, cursor, condition, handler or parameter, a
+  declaration out of order, an undefined cursor, condition or label,
+  `RETURN`, and `LOCK TABLES`, `USE`, `LOAD DATA` or routine DDL in the
+  body. A procedure created before is not checked again.
+- `CALL` needs as many arguments as the procedure has parameters (1318) and
+  a variable for each OUT or INOUT one (1414).
+- A nested `BEGIN ... END` in a procedure is a block, as in MySQL: what it
+  declares ends with it, `LEAVE label` and an EXIT handler declared in it end
+  it, not the procedure. It used to run as the statements `BEGIN` and `END`,
+  which started and committed a transaction. A handler's `BEGIN ... END`
+  action runs when the handler does; its statements used to run where the
+  handler was declared.
+- Under `LOCK TABLES`, `TRUNCATE`, `DROP TABLE`, `ALTER TABLE`, `CREATE` /
+  `DROP INDEX` and `RENAME TABLE` need the table locked `WRITE` (1099,
+  1100), `CREATE TABLE` is 1100 and `CREATE VIEW` 1192, and a procedure's
+  statements use only the locked tables, as in MySQL; these ran. `START
+  TRANSACTION` releases the table locks (not `FLUSH TABLES WITH READ
+  LOCK`).
+- `LOAD DATA LOCAL` and `LOAD DATA ... IGNORE` make errors in the data
+  warnings, and `REPLACE` replaces duplicates, as in MySQL; both keywords
+  were ignored.
+
+### Added
+
+- **Accounts with hosts.** `CREATE USER`, `DROP USER`, `ALTER USER`,
+  `SET PASSWORD`, `GRANT`, `REVOKE`, `SHOW GRANTS`, `CREATE ROLE`,
+  `DROP ROLE`, `SET ROLE`, `SET DEFAULT ROLE`, `CURRENT_USER()`,
+  `mysql.user`, `mysql.role_edges`, `mysql.default_roles`, view definers
+  and the privilege errors name an account by name and host. `'u'@'%'` and
+  `'u'@'localhost'` are two accounts with their own passwords, privileges
+  and roles, and so are two roles of one name. A host is lower-cased, and a
+  missing host is `%`. A login picks the account as MySQL 8.4 does: of the
+  accounts with the user's name, the one with the most specific host that
+  matches the client -- an IPv4 address, then a netmask
+  (`10.0.0.0/255.0.0.0`, `10.0.0.0/8`), then a name, then patterns by how
+  late their first `%` or `_` comes, `%`, and the empty host -- and only its
+  password. The client is `localhost` when it connects over the loopback,
+  and otherwise its address (ElyraSQL resolves no names). `CURRENT_USER()`
+  is `u@localhost` for that account; 1044, 1045 and 3530 name the account,
+  1142 and 1143 the client, as in MySQL. A refused login is
+  `Access denied for user 'u'@'localhost' (using password: YES)`.
+- **`ACCOUNT LOCK` and `ACCOUNT UNLOCK`** on `CREATE USER` and `ALTER
+  USER`. A locked account's login is refused after its password is checked,
+  as in MySQL: the right password is 3118 (`Access denied for user
+  'u'@'localhost'. Account is locked.`), a wrong one 1045.
+  `mysql.user.account_locked` shows it. A role is a locked account: logging
+  in as one is 3118 too, where it was 1045.
+- `IDENTIFIED WITH mysql_native_password AS '*...'`, as mysqldump writes an
+  account, keeps its password: ElyraSQL stores the same digest. A hash of
+  another form is MySQL's 1827. `IDENTIFIED WITH caching_sha2_password BY
+  'pw'` sets the password.
+- `ALTER USER a IDENTIFIED BY ..., b IDENTIFIED BY ...` changes every
+  account named, or none (1396). `ALTER USER IF EXISTS` (note 3162 for an
+  account that does not exist).
+
+### Fixed
+
+- **Security: the open session of a dropped account read every table**
+  (since 1.12.0, through 1.13.36). An account dropped while connected kept
+  its session, and the session now found no stored record: a missing record
+  was taken for the `Read` tier with its global `SELECT`, so an account
+  with no grants read every table once dropped. One with a global write
+  privilege (`GRANT INSERT ON *.*`) kept its tier, and the per-privilege
+  check skipped it as an account configured at startup: it updated and
+  deleted rows in every table. Such a session now holds nothing (see
+  Upgrading), and a missing record grants nothing anywhere a privilege is
+  derived from one. Nor does an account created again under the same name
+  and host give an old session back what it had, or its own grants.
+- **Security: a `caching_sha2_password` login could get a session with no
+  account, which reads everything** (since 0.9.9, with
+  `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`). A login with no password
+  to an account that had none was let in if the password check failed but
+  an earlier look had found the account needed no password: given a
+  password, or dropped, in between, the login answered OK without setting
+  an account, and the session read every table (`CURRENT_USER()` was
+  `root@%`). `COM_CHANGE_USER` took the same path. Only a password check
+  that succeeds lets a client in now, and a session is never built without
+  the account its login set: the server refuses it (1045) whatever the
+  protocol layer concluded.
+- **Security: a view whose definer was dropped read every table** (since
+  1.12.7). Its definer was no stored account, which was taken for an
+  account configured at startup. It is 1449 or 1045 now, as in MySQL --
+  `DEFINER=root` included, on a server with `--user` or `--auth`.
+- **Security: account names with `::` shared their grants** (since 0.5.0).
+  `CREATE USER 'k::b'` and a grant to it on `secret` let `'k'` read a table
+  named `b::secret`, and `DROP USER 'k'` deleted `'k::b'`'s grants. Such
+  names are refused now (see Upgrading).
+- **Security: an empty user name logged in as the server itself.** With an
+  anonymous account stored (`CREATE USER ''`, accepted until now), a client
+  that sent an empty user name and that account's password was let in, and
+  its session ran with no account: it read every table, whatever its
+  grants. ElyraSQL no longer creates anonymous accounts and never logs in
+  as one: when the account MySQL would pick is anonymous, the login is
+  refused (1045) rather than tried as a less specific account. `--user ''`
+  and `--auth ':pw'` configured such an administrator at startup; they are
+  refused.
+- **Account clauses that did something else.** `ACCOUNT LOCK` and
+  `PASSWORD EXPIRE` were ignored, so the account still logged in;
+  `IDENTIFIED BY RANDOM PASSWORD` set the password `RANDOM`, `IDENTIFIED BY
+  PASSWORD '*hash'` the password `PASSWORD`, `IDENTIFIED WITH
+  mysql_native_password AS '*hash'` and `SET PASSWORD ... TO RANDOM` the
+  empty password, `= PASSWORD(CONCAT('a','b'))` the password `a`, and
+  `ALTER USER u IDENTIFIED BY` (nothing after) or `ALTER USER u ACCOUNT
+  LOCK` the empty password; `ALTER USER a ..., b ...` changed only `a`.
+  Each is carried out or refused now (see Added and Upgrading).
+- `GRANT ... TO` an account that does not exist is 1410, `REVOKE ... FROM`
+  one 1141, `ALTER USER` 1396 and `SET PASSWORD FOR` 1133, with MySQL's
+  text; they were 1105. 1141 has MySQL's SQLSTATE, 42000.
+- `ONLY_FULL_GROUP_BY` checks a prepared statement when it is prepared, as
+  MySQL 8.4 does: `PREPARE s FROM 'SELECT a, b FROM t GROUP BY a'` and a
+  binary-protocol `COM_STMT_PREPARE` of the same text fail at once with
+  1055 (1140, 3065) and MySQL's text, where the statement used to be
+  prepared and refused only at `EXECUTE`. A `?` is no constant there, as in
+  MySQL: `WHERE b = ?` determines no `b`, and `GROUP BY ?` groups by no
+  column. A statement keeps the sql_mode it was prepared under: prepared
+  without the mode it runs after `SET sql_mode` turns it on (it was refused),
+  and it is checked again, under the mode of that `EXECUTE`, only when a
+  table or view it reads was changed (`ALTER TABLE`, `CREATE INDEX`, `CREATE
+  OR REPLACE VIEW`, a table dropped and a view created in its place, a
+  temporary table that hid it dropped), when MySQL prepares it again. A `PREPARE` in a stored
+  routine is checked under the routine's mode, and a handler for 1055 catches
+  it. An account that may not read the table still gets its privilege error
+  at `EXECUTE`, and no column name at `PREPARE`.
+- `GROUP BY c`, where `c` is a select-list item's name and a column of two
+  relations of a join (`SELECT t1.c AS c, COUNT(*) FROM t1 JOIN t2 ...
+  GROUP BY c`), failed with 1105 (`ambiguous column`), or 1055 under
+  `ONLY_FULL_GROUP_BY`. It groups by the item, as in MySQL: an aggregate
+  there is 1056, and with no item by the name (or only a column with it
+  behind an alias) it is 1052, `Column 'c' in group statement is
+  ambiguous`. The one column a `USING` or `NATURAL` join makes of two is
+  read the same way, where the join's column used to be taken. Inside an
+  expression of `GROUP BY` or `ORDER BY` (`c + 1`, `SUM(c)`), and inside an
+  aggregate in `HAVING`, such a name is 1052 for the clause instead of
+  1105 (1235 in `HAVING`), unless the expression is a select-list item's
+  (`SELECT t1.c + 1 ... GROUP BY c + 1`), which it then is, as in MySQL. `HAVING c` with two
+  different columns `c` in `GROUP BY` is 1052 where it ran, and with
+  nothing by the name in the select list or `GROUP BY`, two relations
+  having it, 1054 instead of 1052. `GROUP BY (c)` and `ORDER BY (c)` read
+  the name as `GROUP BY c` and `ORDER BY c` do (`SELECT a AS c FROM t
+  ORDER BY (c)` sorted by the column `c`). Where the table's column is
+  taken over an item by its name (`SELECT t2.b AS a ... GROUP BY a`),
+  MySQL's warning 1052 is given, in `group statement` or `having clause`.
+- `HAVING t1.c > 1` of a column `GROUP BY` names that the select list does
+  not have (`SELECT COUNT(*) FROM t1 GROUP BY t1.c HAVING t1.c > 1`) failed
+  with 1054 over a table, a join, a view or a derived table; and `HAVING c`
+  where two relations of a join have `c` and `GROUP BY` names one of them
+  was 1052. Both read that column, as in MySQL.
+- An aggregate in `HAVING` that the select list does not have, over a join
+  (`SELECT t1.c FROM t1 JOIN t2 ... GROUP BY t1.c HAVING MAX(t2.b) > 150`),
+  failed with 1235 (`unknown function: max`) or 1054. It is computed over
+  the group, as over one table.
+- A column in `HAVING`, outside an aggregate, that neither the select list
+  nor `GROUP BY` has is 1054, `Unknown column 't2.c' in 'having clause'`,
+  as in MySQL with `ONLY_FULL_GROUP_BY` or without. `SELECT t1.c, COUNT(*)
+  FROM t1 JOIN t2 ... GROUP BY t1.c HAVING t2.c > 1` returned rows, read
+  from the select list's `t1.c`; others gave the 1054 with another text.
+  `SELECT t1.c AS x FROM t1 HAVING t1.c > 1` reads the item, where it was
+  1054.
+- A name two relations have in the select list, in `WHERE` or in `ON`
+  (`SELECT t1.a FROM t1 JOIN t2 ON t1.id = t2.id WHERE c > 0`) is 1052,
+  `Column 'c' in where clause is ambiguous` (`field list`, `on clause`),
+  as in MySQL, where it was 1105; in the `WHERE` of a multi-table `UPDATE`
+  or `DELETE` too.
+- `ORDER BY t.id` beside `t.*` in a grouped query (`SELECT t.*, COUNT(x.id)
+  AS n FROM t LEFT JOIN x ON x.t_id = t.id GROUP BY t.id ORDER BY t.id`, a
+  common ORM shape) sorted by another column: the item's place in the
+  select list was taken for its output column, which the `*` shifts. Any
+  `ORDER BY` expression after a `*` is read at its output column now. And
+  `ORDER BY c` or `HAVING c` beside a `*`, where an item that is not a
+  column goes by `c` (`SELECT t.*, COUNT(*) AS c ... ORDER BY c`), reads the
+  item as MySQL does, where it was 1052.
+- A subquery's `HAVING name` that neither its select list nor its `GROUP
+  BY` has reads the query around it, as in MySQL, even where the
+  subquery's FROM has a column by the name; 1054 where no query around has
+  it. `SELECT t.id, (SELECT MAX(v) FROM x GROUP BY t_id HAVING t_id = id)
+  FROM t` read `x.id` (the same value on every row), and `... IN (SELECT
+  t_id FROM x GROUP BY t_id HAVING COUNT(*) > id)` failed with 1054.
+- `SELECT t.status ... GROUP BY t.status WITH ROLLUP HAVING status = 1`
+  failed with 1054: the rolled-up rows lost the item's name.
+- An interval over an operand that is neither a date nor a time
+  (`'2024-01-31' + INTERVAL 1 DAY`, `DATE_ADD(varchar_col, ...)`,
+  `ADDDATE(20240131, 1)`, `TIMESTAMPADD(MONTH, 1, @v)`, `NULL + INTERVAL 1
+  DAY`) is text, as in MySQL: a `STRING` column 29 characters wide with 31
+  decimals, sent as text over the binary protocol too, and a `varchar(29)` in
+  `CREATE TABLE ... AS SELECT`, grouped or `DISTINCT` too. It was a DATE or
+  DATETIME, so binary-protocol clients read a date where MySQL sends a
+  string. The text is the same as before, and in arithmetic the value is
+  still its number (`+ 0` is `20240201`), as in MySQL. Over a DATE,
+  DATETIME, TIMESTAMP or TIME column, and over a prepared statement's
+  parameter, the type is unchanged. Such a column (`SELECT DATE_ADD(?,
+  INTERVAL 1 DAY)`) is named as MySQL names it, with `?`; it was named with
+  the bound value.
+- The text is one value with the same text from elsewhere, as in MySQL:
+  `UNION`, `INTERSECT` and `EXCEPT` with `'2024-02-01'`, `GROUP BY`,
+  `DISTINCT` and `COUNT(DISTINCT)` over a derived table, a join on a derived
+  table's column, `IN (SELECT ...)` and a join on the interval find them
+  equal; they were a date and a text. Compared with text it is compared as
+  text (`'2024-02-01 00:00:00' + INTERVAL 0 DAY = '2024-02-01'`, `BETWEEN`,
+  `IN (...)` are false), and `ORDER BY` sorts it by its text. Out of a
+  derived table with `LIMIT`, or a scalar subquery, `+ 0` is `2024`, as
+  MySQL makes it of the text it wrote; out of a merged derived table it is
+  still `20240201`.
+- A stored procedure's DATE, DATETIME and TIME parameters and variables, and
+  a trigger's `NEW` and `OLD` values, keep their type: an interval over one
+  is a DATE, DATETIME or TIME, `CREATE TABLE ... AS SELECT` in a procedure
+  declares `datetime`, `d + 0` is `20240131` and `NEW.t + INTERVAL 1 HOUR`
+  is `11:00:00`. They were put into the statement as text. A
+  DATETIME(n) or TIME(n) keeps its `n` fractional digits, and where
+  `NO_ZERO_IN_DATE` is not set a DATE keeps a zero month or day
+  (`'2024-00-10'`), as in MySQL.
+- `SUM`, `AVG`, `STD`, `VAR_*` and `BIT_*` over an interval's text from a
+  derived table, view or CTE read the interval's number, as MySQL does:
+  `SUM(x)` over 2024-02-01 and 2024-02-29 05:06:07 is 20240249290808, a
+  DOUBLE. `SUM` over a VARCHAR is a DOUBLE, as in MySQL; it was sent as
+  text.
+- An interval over `LAST_DAY()`, `DATE()`, `COALESCE()` or `CASE` of dates
+  is a DATE in a grouped or aggregate query too (`LAST_DAY(MAX(d)) +
+  INTERVAL 1 DAY`); it was text.
+- `MAX(v) + INTERVAL 1 DAY` over a VARCHAR was typed DOUBLE, and its date
+  could not be sent as one: the connection was dropped.
+- A hex literal as an interval's amount (`INTERVAL 0x10 DAY`,
+  `ADDDATE(d, 0x10)`, `TIMESTAMPADD(DAY, X'10', d)`) is its number, 16, as in
+  MySQL; it was 0. Leading zero bytes count for nothing; more than eight
+  bytes after them are 0, with warning 1292. A binary string amount is read
+  as its text.
+- `TIME + INTERVAL ... DAY_MICROSECOND` is a TIME (`35:01:01.500000`), as in
+  MySQL; it was a DATETIME today.
+- `CREATE TABLE ... AS SELECT` declares a TIME expression with fractional
+  digits as `time(n)`; it was `time`.
+- **A procedure calling itself, or a handler whose action failed, aborted
+  the server.** Recursion went on until the stack overflowed; it is now
+  bounded by `@@max_sp_recursion_depth` (1456). A handler was active while
+  its own action ran, so an action that raised (`RESIGNAL`, a failing
+  statement) called itself without end; the action's error now goes to the
+  caller, as in MySQL.
+- Stored procedures, by MySQL's codes and texts: `CREATE PROCEDURE` of an
+  existing name 1304 (it replaced it); `CALL` with the wrong number of
+  arguments 1318 (it bound what it had, or failed reading a missing
+  parameter as a column); an OUT or INOUT argument that is no variable 1414
+  (it ran and wrote the value nowhere); a routine of another database 1305
+  (1049); `DROP PROCEDURE|FUNCTION IF EXISTS` of a missing one note 1305;
+  `ALTER PROCEDURE|FUNCTION` of a missing one 1305 (1064). Cursors: open
+  already 1325 (it started over), not open 1326 (1105 for FETCH, nothing
+  for CLOSE), a FETCH into another number of variables 1328 (it ran), past
+  the last row with no handler 1329 (it went on). At `CREATE PROCEDURE`:
+  1313, 1330 to 1333, 1337, 1338, 1413, 1324, 1308, 1309, 1310, 1319, 1407,
+  1327, 1314, 1303 and 1357 where MySQL raises them.
+- `DECLARE a, b INT` declared one variable, named `a,`. `DECLARE c
+  CONDITION FOR ...` and handlers for a named condition, `SQLSTATE VALUE
+  '...'` and `SQLWARNING` (as its own condition) are read as in MySQL; a
+  handler for a declared condition was a syntax error.
+- `CALL p(CONCAT('a', 'b'))` split its argument at the comma inside it.
+- A prepared `CALL` with `?` for an OUT or INOUT parameter returns the
+  parameter: `EXECUTE s USING @a, @b` writes `@b`, and over the binary
+  protocol the values come as a result set flagged `SERVER_PS_OUT_PARAMS`
+  before the final OK, as MySQL sends them. The value was lost.
+- `CREATE PROCEDURE IF NOT EXISTS p()` created a procedure named `IF`; it
+  creates `p`, and is note 1304 when `p` exists.
+- The label of a procedure's body is found when whitespace or a comment
+  stands between it, its colon and `BEGIN` (`proc : BEGIN`, `main: --
+  comment`), as in MySQL; `LEAVE proc` was 1308. A procedure or parameter
+  whose name starts with `begin` (`begin_date`) no longer cuts the body
+  there.
+- While a handler runs, only the handlers of its own block are off, as in
+  MySQL; an outer block's still take what the action raises. Its action
+  reads and sets the variables of the scope it was declared in, not those
+  of an inner block that declares the same names.
+- `SET a = 1, b = a + 1` in a procedure made only the first assignment,
+  with the rest read into its value; it makes each in turn.
+- A prepared `CALL` sends its OUT parameters' result set only to a client
+  that set `CLIENT_PS_MULTI_RESULTS`, and its procedure's result sets over
+  the binary protocol only to one that set `CLIENT_MULTI_RESULTS` (1312
+  otherwise), as MySQL does.
+- A CASE expression in a procedure (`SET r = CASE WHEN a THEN 1 ELSE 2
+  END`, `SELECT CASE ... END INTO x`, `IF CASE ... END = 1 THEN`) was cut
+  into pieces at its THEN, ELSE and END, and the statement failed with 1064
+  at CALL; it runs. The CASE
+  statement is still not supported (1235).
+- A procedure as mysqldump writes it, `/*!50003 CREATE*/ /*!50020
+  DEFINER=...*/ /*!50003 PROCEDURE p() BEGIN ...; END */`, was split at the
+  `;` in its body and failed with 1064; it is created.
+- `SET GLOBAL max_sp_recursion_depth` (1064) and `SET max_sp_recursion_depth
+  = DEFAULT` (1105) work; a value out of 0 to 255 is clamped with warning
+  1292, `-1` too.
+- `SIGNAL`, `RESIGNAL`, the `CASE` statement and `CREATE FUNCTION` are not
+  supported; they are MySQL's 1235, not a syntax error (1064).
+- `LOCK TABLES`: DDL on a table not locked `WRITE` ran (see Upgrading); a
+  temporary table under `LOCK TABLES` was refused with 1100, and needs no
+  lock, as in MySQL; `LOCK TABLES t READ, t AS a WRITE` was 1066; `LOCK
+  TABLES ... READ` under `FLUSH TABLES WITH READ LOCK` released the global
+  lock, which is now kept until `UNLOCK TABLES` while statements are checked
+  against the table locks (1099, 1100), and `LOCK TABLES ... WRITE` or
+  `CREATE TABLE` there is 1223; `SELECT ... FOR UPDATE` of a table locked
+  `READ` is 1099.
+- `LOAD DATA`: a file that cannot be opened is 29 (`File '...' not found
+  (OS errno 2 - No such file or directory)`), with `LOCAL` 2 as the mysql
+  client reports it, and one that cannot be read 2; these were 1105. A row
+  with too few fields loads the rest of the columns' defaults with warning
+  1261 for each missing field, and one with too many drops the extra with
+  1262 -- errors in a strict load without `LOCAL` or `IGNORE` -- where the
+  load failed with 1105. `IGNORE` before `INTO TABLE` was taken for `IGNORE
+  n LINES`, so `IGNORE 1 LINES` after it loaded the header.
+- `INSERT` with another number of values than columns is 1136 (`Column
+  count doesn't match value count at row 1`), not 1105.
+- `INSERT IGNORE` into a table with a primary key, `LOAD DATA LOCAL`
+  included, takes the bulk-insert path when no row collides; a collision
+  sends the rows the way they went before, which leaves it out.
+- `INSERT IGNORE` leaves out a row without a parent with warning 1452, as
+  MySQL does, and counts it in `Duplicates:`; it went silently. A row it
+  leaves out for a CHECK constraint is counted in neither `Records:` nor
+  `Duplicates:`, as in MySQL.
+
+- The expression-depth guard (`ELYRASQL_MAX_EXPR_DEPTH`) was sized to the
+  evaluator's frames of an earlier version, which had since doubled. A depth
+  it let through could overflow a small stack (an embedded host's thread, or
+  a server with the ceiling set near its 5000 maximum) and abort the process,
+  where it should have been refused with "too deeply nested". A server with
+  the defaults (2000 levels, 16 MiB worker stacks) was not at risk and
+  refuses nothing new.
+
+## [1.13.36] - 2026-12-21
+
+One wrong join result fixed: a column comparison written with the right
+side's column first.
+
+### Upgrading
+
+- A 1.13.35 database opens in 1.13.36 without conversion. No configuration
+  changes are needed.
+
+### Fixed
+
+- A join whose condition compares a column of each side, written with the
+  right side's column first (`t JOIN (SELECT x FROM s) d ON d.x > t.a`),
+  compared the other way round: the nested-loop join's fast path swapped the
+  operands without mirroring the operator, so `>` acted as `<`. LEFT, RIGHT
+  and inner joins against a derived table or CTE returned wrong rows, or NULL
+  where MySQL finds a match. `t.a < d.x` was not affected. Present since
+  1.9.2 (#53).
+
+## [1.13.35] - 2026-12-20
+
+MySQL 8.4's default `sql_mode`, `ONLY_FULL_GROUP_BY` enforced, MySQL's
+conversion warnings, roles with hosts, MySQL's privilege errors, the TEXT
+byte limit, interval rounding and TIME arithmetic, outer aggregates in
+subqueries and LIMIT operands as in MySQL. Security: `REPLACE` and `ON
+DUPLICATE KEY UPDATE` no longer bypass DELETE and UPDATE privileges, and
+the `mysql` grant tables are no longer readable by every account.
+
+### Upgrading
+
+- A plain `TEXT` column in a new or altered table holds 65,535 bytes: 1406
+  in strict mode, cut with warning 1265 otherwise. Columns of existing
+  tables keep no limit, and `SHOW CREATE TABLE` shows them as `LONGTEXT`,
+  so a dump restores them without one. New spatial columns show as
+  `point`, `geometry` and so on, and `CREATE TABLE ... SELECT` keeps a
+  copied column's type.
+- `REPLACE` needs INSERT and DELETE, and `INSERT ... ON DUPLICATE KEY
+  UPDATE` needs INSERT and UPDATE, as in MySQL; INSERT alone used to be
+  enough. A refused privilege is MySQL's 1142, 1143, 1227, 1044 or 1045
+  with its text, not 1105. `mysql.user`, `mysql.db`, `mysql.role_edges` and
+  `mysql.default_roles`, and another account's `SHOW GRANTS`, need global
+  SELECT.
+- A role granted to an account that is connected counts on that
+  connection after `SET ROLE` or a new login, as in MySQL, and
+  `COM_RESET_CONNECTION` keeps the active roles. Roles carry a host
+  (`'r'@'%'`), which `SHOW GRANTS` and `CURRENT_ROLE()` show.
+- Interval values are rounded as in MySQL (`INTERVAL 1.5 DAY` is two
+  days, `INTERVAL 1.5 SECOND` keeps the half second), TIME arithmetic
+  returns a TIME instead of NULL, a TIME read as a date is on the
+  statement's date in the session time zone, and interval results carry
+  MySQL's fixed digits.
+- `ONLY_FULL_GROUP_BY` is now in the default `sql_mode`, as in MySQL 8.4,
+  and enforced. A query that reads, outside an aggregate, a column that is
+  neither grouped nor determined by the grouped columns now fails with 1055
+  (`SELECT a, b FROM t GROUP BY a`), 1140 (`SELECT a, COUNT(*) FROM t`) or
+  3065 (`SELECT DISTINCT a FROM t ORDER BY b`) where it used to run.
+  Rewrite the query (group by the column, use `ANY_VALUE(b)` or an
+  aggregate), or take the mode out of `sql_mode` for the session (`SET
+  sql_mode = ''`, or `REPLACE(@@sql_mode, 'ONLY_FULL_GROUP_BY', '')`).
+  Laravel with `'strict' => true` (its default) already sets the mode, and
+  now gets MySQL's errors. A view is checked where it is used, as in MySQL.
+- `@@sql_mode` and `@@GLOBAL.sql_mode` start as MySQL 8.4's default,
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION`.
+- Stored procedures and triggers now run under the `sql_mode` they were
+  created with, not the caller's. One stored by 1.13.34 or older has no
+  recorded mode and runs under that version's default,
+  `STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION`, as it always has: a loose
+  `GROUP BY` in it keeps working after the upgrade. To move one to the new
+  default, recreate it from a session with that mode.
+- The database file: a procedure's and a trigger's catalog record gains its
+  sql_mode at the end, and a materialized view's under a key of its own.
+  Records already stored are read as before; a new record is still read by
+  1.13.34, which ignores the mode.
+- The default `sql_mode` adds `NO_ZERO_IN_DATE`, `NO_ZERO_DATE` and
+  `ERROR_FOR_DIVISION_BY_ZERO` (with `ONLY_FULL_GROUP_BY` above, it is
+  MySQL 8.4's default). A strict INSERT or
+  UPDATE now refuses a division by zero (1365) and a zero date or a date with
+  a zero month or day (1292); `SELECT 1/0` is NULL with warning 1365. A client
+  that sets `sql_mode` itself is unaffected. Rows already stored keep their
+  values.
+- In strict mode an INSERT, UPDATE, DELETE, `INSERT ... SELECT` or `CREATE
+  TABLE ... SELECT` fails with 1292 where MySQL's does: a string that is not
+  all a number read as one (`CAST('12abc' AS SIGNED)`, `'1x' + 0`), its
+  `WHERE` included (`DELETE FROM t WHERE varchar_col = 5` over a value that
+  is no number), and a string that is no date read as one. `IGNORE` keeps
+  the warning.
+- A DATE or DATETIME column compared with a constant string that is no date
+  (`WHERE d = 'garbage'`) is error 1525, in a SELECT too, as in MySQL; it
+  matched no row.
+- A `DEFAULT` for a DATE or DATETIME that is no date, or a zero date the
+  `sql_mode` refuses, is 1067 in strict mode.
+- `LIMIT @v` (a user variable) is a syntax error (1064), as in MySQL; it
+  used the variable's value. Use a prepared statement (`LIMIT ?`) or a
+  routine's variable. `LIMIT -1`, `LIMIT '2'`, `LIMIT NULL`, `LIMIT 1+1` and
+  the like are 1064 too, on the server and in the embedded API.
+- A `LIMIT ?` value MySQL refuses is refused: on `EXECUTE` a string, decimal
+  or float is 1210 and a negative number 1690; on the binary protocol a
+  negative integer is 1690 and a float 1210. NULL is 0.
+- An aggregate where its query takes none (`WHERE SUM(b) > 1`) is 1111, not
+  1105.
+- Queries with an outer query's aggregate in a subquery return MySQL's rows
+  (`SELECT (SELECT SUM(t.b)) FROM t` is one row), and `GROUP BY c` over a
+  merged derived table, view or CTE can group by the select list's `c`
+  where it grouped by the relation's column.
+
+### Fixed
+
+- **Security: an account with only INSERT could REPLACE and update rows**
+  (since 1.3.0). `REPLACE` deletes the row it replaces and `INSERT ... ON
+  DUPLICATE KEY UPDATE` updates the row it collides with, yet INSERT alone
+  let REPLACE run, and INSERT with SELECT let ON DUPLICATE KEY UPDATE run --
+  rewriting rows the account had no DELETE or UPDATE for. As in MySQL,
+  REPLACE (`... SELECT` too) now takes INSERT and DELETE, and ON DUPLICATE
+  KEY UPDATE takes INSERT and UPDATE, refused before any row is written
+  whether or not a row collides: 1142 naming what is missing (`DELETE`,
+  `UPDATE`, `INSERT`, or both). The target's write privileges are checked
+  before the tables a statement reads, as in MySQL (`REPLACE INTO t SELECT
+  ... FROM s` names DELETE on `t` first). `ON DUPLICATE KEY UPDATE c =
+  <literal>` no longer takes SELECT on the table; MySQL asks none for it.
+- **`CREATE USER a ..., b ...` created only `a`** and answered OK. Every
+  account named is created, each with its own password; the `IDENTIFIED`
+  clause of one no longer runs on into the next. An account named twice in
+  one `CREATE USER`/`CREATE ROLE`/`DROP USER`/`DROP ROLE` is MySQL's 1396,
+  and the statement changes nothing; `CREATE ROLE 'r'@'localhost', 'r'@'%'`
+  used to answer OK and keep only `'r'@'%'` (MySQL creates both; ElyraSQL
+  holds one account per name, so it is 1396). `IF NOT EXISTS` / `IF EXISTS`
+  raise MySQL's notes 3163 / 3162 for the accounts they pass over.
+- **Account statements with comments, a newline or a trailing `;`**: `SHOW
+  GRANTS;` on a read-only node (a replica or follower) was refused with
+  "user management requires ADMIN privilege"; `/* c */ CREATE USER ...` and
+  `GRANT\nSELECT ...` were syntax errors, and `SHOW /* c */ GRANTS` 1235.
+  They run as the plain statement, as in MySQL. The query log's credential
+  redaction recognises them the same way.
+- **A role granted to a connected account is no longer active at once.**
+  As in MySQL, a session's active roles are fixed when they are activated:
+  at login (every role granted then, as with `activate_all_roles_on_login=ON`)
+  or by `SET ROLE`. `SET ROLE ALL` and `ALL EXCEPT` activate the roles
+  granted at that moment. A role granted later counts only after `SET ROLE`
+  or a new login (`COM_CHANGE_USER` is one); `CURRENT_ROLE()` lists the same
+  roles. A role revoked while active gives nothing from the next statement
+  on, but is still listed. Privileges granted to or revoked from an active
+  role apply at once. `COM_RESET_CONNECTION` keeps the active roles, as in
+  MySQL; it used to activate every role again.
+- **Roles have a host**, as in MySQL. `CREATE ROLE 'r'@'localhost'` makes
+  `` `r`@`localhost` `` (hosts lower-cased, as MySQL stores them); `r` alone
+  is `` `r`@`%` ``. `GRANT`/`REVOKE` of a role, `SET ROLE`, `SET DEFAULT
+  ROLE`, `DROP ROLE`/`DROP USER`, privilege grants and `SHOW GRANTS FOR`
+  must name a role with its host. `CURRENT_ROLE()`, `SHOW GRANTS`, the
+  errors (1396, 3523, 3530, 1141) and `mysql.user` show it. Roles created
+  before this are `@'%'`. `GRANT 'r'@'h' TO u` used to read `h` as a second
+  role; an unknown role or grantee there is now 3523 (`Unknown authorization
+  ID`), not 1105.
+- **`GRANT ... TO 'u'@'host'` with a quoted host** was a syntax error ("invalid
+  GRANT/REVOKE object scope") for privilege grants. `'u'@'%'`, `` `u`@`h` ``
+  and `"u"@"h"` all work.
+- **`SHOW GRANTS` shows MySQL's account form and the roles granted**:
+  `` GRANT ... TO `u`@`%` `` (it was `TO 'u'`), and a line `` GRANT
+  `r1`@`%`,`r2`@`h` TO `u`@`%` `` for the roles. A table grant was shown as
+  `SELECT, INSERT, UPDATE, DELETE` whatever privileges it held; it shows them
+  exactly. `SHOW GRANTS FOR` an unknown account, or a role with the wrong
+  host, is 1141.
+- **`SHOW GRANTS` for another account takes global SELECT** (MySQL asks
+  SELECT on its `mysql` schema). Any account could list every account's
+  grants. An account still sees its own: `SHOW GRANTS`, `SHOW GRANTS FOR`
+  itself and `FOR CURRENT_USER`.
+- **`mysql.role_edges` and `mysql.default_roles`** are readable, with MySQL's
+  columns and hosts, by an account with global SELECT.
+- **Security: `mysql.user` and `mysql.db` were readable by any account**
+  (since 0.9.2). Never a password hash -- `authentication_string` has always
+  been empty -- but every account's name and coarse privileges. They now take
+  global SELECT, as in MySQL (1142 otherwise), however the query reaches
+  them: subquery, UNION, CTE, join, EXPLAIN, a prepared statement. A view an
+  administrator defines over them is read as its definer, as in MySQL.
+- **Refused privileges answer with MySQL's codes and text**:
+  - a table refused, 1142: `` INSERT command denied to user 'u'@'host' for
+    table 't' ``, naming the privileges MySQL names (`INSERT, DELETE` for
+    REPLACE, `DROP` for TRUNCATE, `DROP, ALTER` for RENAME, `INDEX`,
+    `CREATE VIEW`, ...);
+  - a column refused, 1143;
+  - `CREATE USER`, `DROP USER`, `ALTER USER`, `CREATE ROLE`, `DROP ROLE`,
+    `GRANT role`, `SET DEFAULT ROLE` for another account: 1227, naming
+    MySQL's privilege;
+  - `GRANT`/`REVOKE` on a table: 1142 naming what the caller lacks and GRANT;
+    on `db.*`, 1044; on `*.*`, 1045, as MySQL answers;
+  - `SET PASSWORD FOR` another account: 1044.
+
+  These were 1105 with ElyraSQL's own text. The host is the client's, as
+  `USER()` gives it (`127.0.0.1` where MySQL resolves `localhost`). A read-only
+  node, and a session with no account (the MCP server's), keep the old text.
+- A TIME plus or minus an interval (`TIME '10:00' + INTERVAL 1 HOUR`,
+  `DATE_ADD(t, INTERVAL 90 MINUTE)`, `TIMESTAMPADD(HOUR, 1, t)`) was NULL. A
+  time unit now gives a TIME (NULL with warning 1441 past ±838:59:59), and a
+  date unit a DATETIME on today's date, as in MySQL.
+- A single-unit interval value with a fraction is read as MySQL reads it:
+  `INTERVAL 1.5 DAY` is two days (it was one), a DOUBLE rounds to the
+  nearest even, and `INTERVAL 1.5 SECOND` / `'1.6' SECOND` keep their
+  fraction (it was dropped). The same holds for `ADDDATE(d, n)` and
+  `TIMESTAMPADD`; `TIMESTAMPADD(DAY, NULL, d)` and `ADDDATE(d, NULL)` are
+  NULL (they returned `d`). Text that is not a whole number warns 1292, and a
+  value MySQL cannot take (`'9223372036854775808' DAY`, `'1:2:3'
+  MINUTE_SECOND`) is NULL with warning 1441.
+- An interval's result has MySQL's type and fractional digits, and is sent
+  with exactly those digits: `DATE '2024-01-01' + INTERVAL 1000000
+  MICROSECOND` is `2024-01-01 00:00:01.000000` (a fraction was sent only
+  when not zero, always with six digits), `dt + INTERVAL 1.5 SECOND` has one
+  digit, and a column of NULLs keeps its TIME, DATE or DATETIME type.
+- A TIME read as a date (`EXTRACT(YEAR_MONTH FROM t)`, `YEAR(t)`, `DATE(t)`,
+  `TO_DAYS(t)`, `DATE_FORMAT(t, ...)`, `TIMESTAMPDIFF(DAY, t, dt)`) is today
+  at that time; it was 1970-01-01. "Today" is CURDATE()'s date: the
+  statement's, in the session time zone. A TIME compared with or combined
+  with a DATETIME was on UTC's date, read from the clock at each use, so
+  `SET time_zone = '+10:00'` put it on another day than `CURDATE()`.
+- `EXTRACT(MICROSECOND ...)` and `EXTRACT(WEEK ...)` were NULL; `EXTRACT`
+  of a negative TIME's hour, minute, second or microsecond is negative.
+  `MICROSECOND()` and `TO_SECONDS()` were unknown functions.
+- `WEEK(d)` and `WEEK(d, mode)` with an even mode, and `YEARWEEK(d)`, were
+  one week off where the year starts late in the week (`WEEK('2024-01-01')`
+  is 0, not 1).
+- `TO_DAYS` of a date in January or February of year 0 was one less than
+  MySQL's.
+- `TIMESTAMPADD` and `TIMESTAMPDIFF` over a table failed with 1054
+  (`unknown column: SECOND`). MySQL's `SQL_TSI_DAY`-style unit names work,
+  and any other unit is 1064; it was NULL.
+- A text query planned once for its shape named a column holding a temporal
+  literal with its placeholders: `SELECT DATE '2024-01-01' + INTERVAL 1 DAY`
+  was named `DATE '2024-01-01' + INTERVAL ?1 DAY`. A prepared statement's
+  names show `?`, as in MySQL, and an alias the query wrote keeps its text
+  (`` SELECT 7 AS `x ?1` `` is named `x ?1`).
+- **A `TEXT` holds 65,535 bytes**, as in MySQL. A longer value is 1406 in
+  strict mode and cut at a character boundary with warning 1265 outside it
+  or with `IGNORE`; trailing spaces are cut with note 1265 in any mode. It
+  was stored whole. A `text` column of a table created before this release
+  is left unlimited, as ElyraSQL declared spatial columns, ENUM/SET (before
+  1.13.34) and some `CREATE TABLE ... SELECT` columns `text` too, and a
+  geometry's WKT can be longer: those tables keep working as they did. A
+  TEXT added to such a table, or one a column is modified to, has the
+  limit. A table without stored declarations (from before ElyraSQL stored
+  them, or from `CREATE TABLE ... SELECT` before this release) has no
+  length limits at all, as before: `ALTER ... MODIFY c TEXT` there neither
+  cuts nor refuses its rows. `SHOW CREATE TABLE` shows such an unlimited
+  `text` as `LONGTEXT`, so a dump restores its long rows; `SHOW COLUMNS`
+  and `information_schema` still say `text`.
+- **`TEXT(n)` is accepted** and is the smallest TEXT type that holds `n`
+  characters, four bytes each in utf8mb4 (one with `CHARACTER SET latin1`):
+  `TEXT(63)` is a `TINYTEXT`, `TEXT(64)` a `TEXT`, `TEXT(16384)` a
+  `MEDIUMTEXT`, as in MySQL. It was a syntax error.
+- **Spatial columns are declared as MySQL declares them**: `SHOW COLUMNS`,
+  `information_schema.columns` and `SHOW CREATE TABLE` say `point`,
+  `geometry`, `polygon`, `linestring`, `multipoint`, `multilinestring`,
+  `multipolygon` and `geomcollection`, with NULL length, octet length,
+  character set and collation. They said `text`, with a length of 65,535.
+  `GEOMCOLLECTION` is accepted as the name of `GEOMETRYCOLLECTION`; it was
+  1235.
+- **`CREATE TABLE ... SELECT` keeps the declarations of the columns it
+  copies**: a column taken as it is from a table (named, or through `*`,
+  joins too) is declared as that column is -- `varchar(5)`, `longtext`,
+  `int`, `datetime(3)`, `point`, `enum('x','yy')` -- and holds what it
+  holds, as in MySQL. Every such column was `text`, `bigint`, `datetime`
+  or `blob`, with no limit. An expression, and a column of a view, a
+  derived table or a `UNION`, is declared by its storage type, as before.
+  The rows are copied as they are: a value an earlier release stored past
+  its column's declaration is not cut or refused. A DATETIME of a table
+  without declarations leaves the copy without declarations, so its
+  fraction is kept.
+- Warnings MySQL raises and ElyraSQL did not, measured against MySQL 8.4.3:
+  1292 for `CAST`/`CONVERT` of a string to SIGNED, UNSIGNED, DECIMAL, DOUBLE
+  or FLOAT, for a string compared with a number (`'12abc' = 12`, `IN`,
+  `BETWEEN`, `CASE`), read as a truth value or by a math function; 1105 when
+  a CAST to SIGNED or UNSIGNED wraps around; 1264 with the value clamped for
+  a CAST to a DECIMAL(M,D) too small (it was not clamped); 1292 `Incorrect
+  datetime value` and `Truncated incorrect date value` from `CAST(... AS
+  DATE)`, `DATE`, `YEAR`, `DATE_ADD` and the other date functions; 1292
+  and 1525 for a date column compared with a string that is no date; 1411
+  from `STR_TO_DATE`; 1264 (not 1265) for a date out of range outside strict
+  mode; 3135 for a strict `sql_mode` without the three date modes. A
+  constant compared with a column warns once a statement, as in MySQL.
+- `CAST` reads a string as MySQL does: `CAST('1e3' AS SIGNED)` is 1, a
+  number past the range saturates, `CAST('-12abc' AS UNSIGNED)` is
+  18446744073709551604.
+- `STR_TO_DATE` matches MySQL on formats it got wrong: a time-only format
+  gives a TIME (`STR_TO_DATE('10:30', '%H:%i')` is `10:30:00`), a date-only
+  one a DATE, a date that does not exist or text that does not match the
+  format is NULL, spaces are skipped as MySQL skips them, `%r`, `%T`, `%j`
+  and `%p` are read as MySQL reads them.
+- `SET sql_mode = 'TRADITIONAL'` lists the modes it stands for, as MySQL
+  does.
+- A comparison stops at a NULL operand, as MySQL's does: the other operand
+  is not read, so `UPDATE t SET ... WHERE d = DATE('garbage')` over rows
+  whose `d` is NULL raises nothing and runs in strict mode. A DATE or
+  DATETIME column is read first wherever it stands. A constant the planner
+  reads ahead of the rows to look keys up raises no warning.
+- A string from COALESCE, IFNULL, GREATEST or LEAST read as a number raises
+  no warning, as in MySQL: `UPDATE t SET n = COALESCE('1x') + 1` runs in
+  strict mode.
+- `INSERT INTO t VALUES ()` and an INSERT that leaves out a DATE or DATETIME
+  column whose default is the zero date store it under `NO_ZERO_DATE`, as
+  MySQL does; a zero date written out is refused.
+- TRUE, FALSE and a comparison's result are written to a DECIMAL or DOUBLE
+  column as 1 and 0; they were refused with 1366.
+- An ENUM or SET column compared with or computed with a number is its
+  index, as in MySQL: `WHERE e = 1` is the first member, `e + 0` its
+  position, a SET's bits; they were the text read as a number (0).
+- `STR_TO_DATE` reads a week and a day of it (`%U`, `%u`, `%V`, `%v`, `%X`,
+  `%x` with `%w`, `%W` or `%a`) as MySQL does:
+  `STR_TO_DATE('202401 Monday', '%X%V %W')` is 2024-01-08.
+- `YEAR`, `MONTH`, `DAY` and `QUARTER` of a number that is no date warn
+  `Incorrect datetime value` (an error in a strict write), as in MySQL;
+  `MONTH(20240015)` and `YEAR(0)` stay 0 without one.
+- `DECIMAL(0)` is `DECIMAL(10,0)` in a CAST and a column, as in MySQL; a
+  precision past 65 is 1426, a scale past 30 1425, and a scale past the
+  precision 1427, in a CAST and in CREATE/ALTER TABLE. `CAST(5 AS
+  DECIMAL(0))` was 0, `DECIMAL(256)` wrapped around.
+- An interval's value that is not all a number (`INTERVAL '1x' DAY`,
+  `ADDDATE(d, '3x')`, `TIMESTAMPADD(DAY, '2x', d)`) is error 1292 in a strict
+  INSERT or UPDATE, as in MySQL; it was only a warning. `EXTRACT` of a
+  compound unit warns as MySQL does: `Truncated incorrect time value` for
+  text that is no time or has more after it (`EXTRACT(HOUR_MINUTE FROM
+  '10:30x')`), `Incorrect datetime value` for `YEAR_MONTH` of text that is
+  no date, an error in a strict write too; `EXTRACT(YEAR_MONTH FROM
+  '2024-00-01')` is 202400 (it was NULL).
+- A filter that storage evaluates on a thread of its own (an `ORDER BY ...
+  LIMIT` walk, a scan) reads the session's `sql_mode` and raises its
+  warnings in the statement's area; it read the default modes.
+
+- **`sql_mode` `ONLY_FULL_GROUP_BY` is enforced**, with MySQL's errors and
+  texts: 1055 for the select list, `ORDER BY` and a window's `PARTITION BY`
+  / `ORDER BY` of a grouped query, 1140 in an aggregated query without
+  `GROUP BY`, and 3065 for `SELECT DISTINCT ... ORDER BY` a column the
+  select list does not have. A column is allowed when it is grouped, inside
+  an aggregate or `ANY_VALUE()`, or functionally dependent on the grouped
+  columns as MySQL 8.0 finds it: a `PRIMARY KEY` or `UNIQUE` key whose
+  columns are grouped (`SELECT users.*, COUNT(posts.id) ... GROUP BY
+  users.id`), `x = y` and `x = <constant>` in `WHERE` and `ON` (an outer
+  join's only toward its inner side), `USING` / `NATURAL`, generated
+  columns, and through views, derived tables and CTEs (their keys,
+  equalities and `GROUP BY`). `WITH ROLLUP` allows only the grouped columns,
+  and `IN` / `EXISTS` subqueries are read as MySQL reads them. Measured
+  against MySQL 8.4.3 over about 300 queries, Laravel's grouped shapes
+  included. The mode was accepted in `sql_mode` but not enforced.
+- **Stored procedures and triggers run under the `sql_mode` they were
+  created with**, as in MySQL, and the caller's mode comes back when the
+  body ends, after an error too. The mode is recorded at `CREATE PROCEDURE`
+  / `CREATE TRIGGER` in MySQL's spelling (upper case, MySQL's order:
+  `strict_trans_tables,only_full_group_by` is
+  `ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES`) and shown in `SHOW CREATE
+  PROCEDURE`, `SHOW CREATE TRIGGER`, `SHOW TRIGGERS` and
+  `information_schema.ROUTINES` / `TRIGGERS` (`SQL_MODE`); they showed the
+  server default. A body ran under the caller's mode, so a procedure
+  created for the loose mode failed when called from a default session.
+  A `BEFORE` trigger's `SET NEW.col = ...` is strict as the trigger's mode
+  is (`'abc'` into an INT is 0 outside strict mode; it was always 1366).
+- **`SET sql_mode = ...` in a procedure body** sets the session's mode for
+  the rest of the body (also `@@sql_mode`, `@@SESSION.sql_mode`, `SESSION
+  sql_mode`), unless a parameter or local variable has that name. It made
+  a local variable named `sql_mode`, and a later `@@sql_mode` in the body
+  was a syntax error.
+- **`@@name` in a procedure's `SET`, `DECLARE ... DEFAULT` or condition**
+  reads the session's variable; it read the server default (`SET @m =
+  @@sql_mode` gave the default mode whatever the session's was). A
+  parameter or local named like a variable (`sql_mode`) no longer replaces
+  the name after `@@`.
+- **A materialized view refreshes under the `sql_mode` it was created
+  with**, on `REFRESH` and when read stale, whoever reads it; one stored
+  by 1.13.34 or older, under that version's default. Its query used to run
+  under the reading session's mode.
+- **`ANY_VALUE()`** is supported; it was 1235 `unknown function`.
+- **A grouped query's expression over a column the groups determine** has
+  its value: `SELECT id, a + b FROM t GROUP BY id` gave NULL for `a + b`
+  (only a bare column, or one that was grouped, was read).
+- **`SELECT a, COUNT(*) FROM t`** (without `ONLY_FULL_GROUP_BY`) gives the
+  first row's `a`, as MySQL does; it gave NULL when the whole table was
+  counted or summed without a `WHERE` (also `SELECT id, SUM(COUNT(*)) OVER
+  () FROM t`).
+- `GROUP BY one WITH ROLLUP`, where `one` is a select-list alias, is NULL in
+  the super-aggregate row (it took a row's value once the grand total kept
+  one).
+- **An aggregate of the outer query inside a subquery** is computed over the
+  outer query's groups, as in MySQL: `SELECT a, (SELECT COUNT(*) FROM u
+  WHERE u.x < SUM(t.b)) FROM t GROUP BY a`, `HAVING (SELECT ... WHERE u.k =
+  MAX(t.k))`, `ORDER BY (SELECT ...)` and `SELECT (SELECT SUM(t.b)) FROM t`
+  (one row, the sum). The aggregate is the outer query's when all its
+  columns are the outer query's (`SUM(t.b + u.x)` stays the subquery's), and
+  a `COUNT(*)` in the subquery's `WHERE` counts the outer group; it makes a
+  query without `GROUP BY` one group. In an implicit group over no rows such
+  a subquery in the select list is NULL, as in MySQL. They were refused
+  (`aggregate function sum is not allowed in row expression`) or computed
+  over the subquery's rows. An aggregate of a query not aggregated
+  otherwise, only in its `ORDER BY`, is MySQL's 3029.
+- **Correlated subqueries and windows over a grouped query**: a correlated
+  subquery in the select list, `HAVING` or `ORDER BY` of a grouped query
+  with window functions, a window function in the `ORDER BY` of a grouped
+  query (`ORDER BY ROW_NUMBER() OVER (...)`), a subquery inside a window's
+  `OVER (...)`, and without grouping a window beside a correlated subquery,
+  a window only in `ORDER BY` and a correlated subquery only in `ORDER BY`
+  now run as in MySQL; they were 1235 or `unknown function`.
+- **`GROUP BY c` / `HAVING c` over a view, CTE or derived table MySQL
+  merges**: where the select list's `c` is another plain column of it
+  (`SELECT n AS c FROM (SELECT c, n FROM t) d GROUP BY c`), `GROUP BY` and
+  `HAVING` take the item, as MySQL does; a derived table MySQL does not
+  merge (`LIMIT`, `DISTINCT`), an expression item and a table's own column
+  leave the name to the FROM's column. `HAVING c` of a grouped column the
+  select list does not have (`SELECT COUNT(*) FROM t GROUP BY c HAVING c >
+  'a'`) works; it was 1054.
+- **`LIMIT` takes what MySQL's grammar takes**: an unsigned integer literal,
+  a `?` of a prepared statement or a routine's variable. `LIMIT @v`, `LIMIT
+  @@var`, `LIMIT 1+1`, `LIMIT (2)`, `LIMIT -1`, `LIMIT '2'`, `LIMIT 2.0`,
+  `LIMIT NULL`, `LIMIT TRUE`, a hex, bit or float literal and a number past
+  18446744073709551615 are 1064 near the operand, with MySQL's text, in
+  `SELECT`, `UPDATE`, `DELETE`, `UNION`, subqueries, `SHOW WARNINGS`,
+  `PREPARE` (on both protocols) and routine bodies (at `CREATE PROCEDURE`);
+  `LIMIT n` outside a routine is 1327 `Undeclared variable: n`. `LIMIT @v`
+  used the variable's value; the others were 1105 or ran. The check covers
+  the embedded API (`Connection::execute`, the C API) and each statement of
+  a multi-statement text. `EXECUTE` checks a `LIMIT ?` value as MySQL does:
+  a string, decimal or float is 1210, a negative number 1690, NULL is 0;
+  `COM_STMT_EXECUTE` too, with MySQL's rules there: a negative integer is
+  1690 and a float 1210, NULL is 0, and a string is read by its leading
+  integer (`'2abc'` is 2, `'-1'` every row). A routine's NULL variable is 0
+  and a negative one every row, as in MySQL; they were 1105.
+- An aggregate where its query takes none (`WHERE SUM(b) > 1`, an outer
+  query's aggregate in a subquery of its `WHERE`: `WHERE EXISTS (SELECT 1
+  FROM u WHERE u.x < SUM(t.b))`) is MySQL's 1111, `Invalid use of group
+  function`; it was 1105, and the subquery form ran.
+- `SELECT COUNT(*)`, `SELECT AVG(10)` and other aggregates without `FROM`
+  are over one row, with `WHERE` and `HAVING`; they were 1235.
+
+## [1.13.34] - 2026-12-20
+
+MySQL warnings; roles (`SET ROLE`, `CURRENT_ROLE()`); compound interval
+units; `--` comments as in MySQL; and wrong results fixed in `GROUP BY 1`,
+`SELECT * ... ORDER BY n` and window functions over a grouped query.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- Warnings are reported: `SHOW WARNINGS`, `SHOW ERRORS`,
+  `@@warning_count` and the warning count in OK and EOF packets. Clients
+  now see non-zero counts, and the `mysql` client prints them.
+- A date function result out of range (`DATE_ADD('9999-12-31', INTERVAL 1
+  DAY)`) is error 1441 in a strict-mode INSERT or UPDATE; it was stored as
+  NULL. Outside strict mode it is NULL with warning 1441.
+- Outside strict mode, a string too long for its column is cut to fit with
+  warning 1265; it was stored whole. In strict mode, TINYTEXT, MEDIUMTEXT
+  and BLOB-family values over their limit are 1406, and a value whose cut
+  part is only spaces is accepted, as in MySQL. Rows already stored keep
+  their values.
+- `--` directly followed by text is no longer a comment: `SELECT 1--1` is
+  2, and `SELECT 1 --note` is 1054, as in MySQL.
+- `GROUP BY 1` groups by the first select-list item, `SELECT * ... ORDER BY
+  n` sorts, and window functions in a grouped query run once per group:
+  such queries return different, correct rows. `ORDER BY 0`, out-of-range
+  positions and window positions are errors, as in MySQL.
+- Ambiguous names in ORDER BY, GROUP BY and HAVING are 1052 with MySQL's
+  text; they were 1105.
+- `SELECT *` from `information_schema.columns` returns MySQL's 22 columns
+  in MySQL's order; code that reads it by position must change. New ENUM,
+  SET and BLOB-family columns are described with their MySQL types.
+- `SET ROLE` and `SET DEFAULT ROLE` now run, and `CURRENT_ROLE()` lists the
+  active roles. A WRITE account can create and refresh materialized views
+  (a stored account also needs CREATE); a materialized view whose stored
+  query is more than one statement no longer refreshes (1064).
+
+### Fixed
+
+- **A window function in a grouped query runs over the groups**, as in
+  MySQL. `SELECT c, ROW_NUMBER() OVER (ORDER BY c) FROM t GROUP BY c` gave
+  a row for each table row, numbered over them all; it now gives one row a
+  group. An aggregate inside a window is the group's, so `SUM(COUNT(*)) OVER
+  ()`, `RANK() OVER (ORDER BY SUM(n))` and `PARTITION BY COUNT(*)` work;
+  they were refused as nested. Also with `HAVING`, `WITH ROLLUP`, `DISTINCT`,
+  joins, named windows, a `*`, an uncorrelated subquery and the query's
+  `ORDER BY` / `LIMIT`. `HAVING c`, where `GROUP BY c` takes the table's
+  column and the select list's `c` is another item, reads the column, as in
+  MySQL. A correlated subquery in such a query, and a window function in the
+  `ORDER BY` of a grouped query, are refused (1235) rather than run over the
+  table's rows. An aggregate inside an aggregate is now 1111, as in MySQL;
+  it was 1105.
+- **`GROUP BY 1` groups by the first select-list item**, as in MySQL. A
+  position was read as the constant 1, so `SELECT c, COUNT(*) FROM t GROUP
+  BY 1` gave one row, and `SELECT n % 2, COUNT(*) ... GROUP BY 1` one row
+  with NULL. It is now the item, with `WITH ROLLUP`, `HAVING`, in
+  subqueries, views, `UNION` branches, `INSERT ... SELECT` and `CREATE TABLE
+  ... SELECT`. A position past the list is 1054 (`Unknown column '3' in
+  'group statement'`), one on an aggregate 1056 (`Can't group on
+  'COUNT(*)'`). Also: `SELECT * ... ORDER BY 2` sorts by the second column
+  of the `*`; it did not sort at all. A position counts a `*` as its
+  columns in `GROUP BY` too (`SELECT *, COUNT(*) FROM t GROUP BY 2`).
+  `ORDER BY 0` and a position past the list (or past a `*`'s columns) are
+  1054; they were accepted, 1105, or left the rows unsorted. A window's
+  `PARTITION BY 1` or `ORDER BY 1` is 3592, as in MySQL; it was a constant.
+  A value is never a position, as in MySQL: `GROUP BY @v`, `ORDER BY ?` in
+  a prepared statement (binary or `PREPARE`, whether it runs from a plan or
+  from its text) and a routine's variable there group or sort by the value.
+  Such a value is shown as written in the process list, the audit and
+  slow-query logs and error messages. A `*` over a table that does not
+  exist is 1146 with a position too.
+- **Compound interval units work**: `SECOND_MICROSECOND`,
+  `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`,
+  `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`
+  and `YEAR_MONTH`, in `DATE_ADD`, `DATE_SUB`, `d + INTERVAL ...`, `d -
+  INTERVAL ...` and `EXTRACT(unit FROM ...)`. They were syntax errors. The
+  value is read as MySQL reads it (`'1:30'`, `'-1 2'`, `1.30`, `'5'` for the
+  last field), and too many numbers give NULL. `INTERVAL NULL DAY` is NULL;
+  it left the date as it was. A unit MySQL does not have (`CENTURY`,
+  `EPOCH`) and `INTERVAL ... HOUR TO MINUTE` are 1064; they were accepted.
+- **`--` is a comment only before a space or a control character**, or at
+  the end, as in MySQL: `SELECT 1--1` is 2; it was 1, the rest read as a
+  comment. Strings, quoted names, statement splitting, `?` counting
+  (`?--?` is two placeholders) and procedure bodies follow the same rule. A
+  `--` written straight before text (`SELECT 1 --note`) is no longer a
+  comment, so such a statement now fails as it does in MySQL.
+- **`SELECT 'c', c FROM t ORDER BY c` runs**, as in MySQL: a bare name in
+  `ORDER BY`, `GROUP BY` or `HAVING` that two select-list items go by is the
+  one MySQL takes (the literal, here), and was refused as ambiguous. Where
+  MySQL refuses it -- two different columns by the name, `SELECT a AS c, c
+  ... ORDER BY c`, or a `UNION` with two columns by it -- the error is now
+  MySQL's 1052, `Column 'c' in order clause is ambiguous` (`group
+  statement`, `having clause`), not 1105. `GROUP BY c`, and `c` inside a
+  `GROUP BY` or `ORDER BY` expression, read the FROM's columns as MySQL does:
+  `SELECT 'c', c + 1 AS c, COUNT(*) FROM t GROUP BY c` groups by `t.c`, in a
+  join too when one table has `c`; when two tables have it, `GROUP BY c`
+  takes the select list's item and `ORDER BY c + 0` is 1052.
+- **Warnings, as MySQL keeps them.** Each session has MySQL's diagnostics
+  area: `SHOW WARNINGS [LIMIT ...]`, `SHOW ERRORS`, `SHOW COUNT(*)
+  WARNINGS|ERRORS`, `@@warning_count`, `@@error_count`, `@@max_error_count`
+  and `@@sql_notes` answer as in MySQL 8.4, and the OK and EOF packets
+  (text protocol, multi-statement batches, `CALL`, `COM_STMT_EXECUTE`) and
+  the `Warnings:` of the info text carry the count. `SHOW WARNINGS` was
+  always empty and every count 0. Every statement but a diagnostic one
+  clears the area; a failing one leaves its error there. A diagnostic
+  statement is recognised with comments and whitespace anywhere in it
+  (`/* app */ SHOW WARNINGS`, as sqlcommenter sends it).
+- **Warning 1441 for a date function out of range**: `DATE_ADD('9999-12-31',
+  INTERVAL 1 DAY)`, `+ INTERVAL`, `ADDDATE`, `DATE_SUB`, `SUBDATE` and
+  `TIMESTAMPADD` are NULL with `Datetime function: datetime field
+  overflow`, `ADDTIME` with `add_time field overflow`; in strict mode an
+  INSERT or UPDATE fails with error 1441, as in MySQL, where it stored NULL.
+  A result in year 0 is `0000-00-00` (it was a date in year 0, or NULL), as
+  MySQL counts days.
+- **`MAKEDATE` and `FROM_DAYS`** exist, with MySQL's results (`FROM_DAYS`
+  of year 10000 is NULL with warning 1441). They were unknown functions.
+- **Warning 1265 for a string cut to its column** outside strict mode or
+  with `IGNORE`, and note 1265 when only spaces are cut off a `VARCHAR` or
+  TEXT (in strict mode too), with the row number; `INSERT IGNORE` and
+  `UPDATE IGNORE` raise MySQL's 1062, 1264, 1048, 3819 and 1265 for what
+  they skip or change, and `Records: 3  Duplicates: 2  Warnings: 2` counts
+  them.
+- **Outside strict mode an integer too large for its column is its bound**
+  (127 in a TINYINT) with warning 1264, a string with a number in front is
+  that number in a DOUBLE or DECIMAL (`'1.5y'` is 1.5) with 1265, and an
+  `ENUM` non-member is `''` with 1265, as MySQL stores them. They were
+  refused. `'12x'` in an INT, and an unreadable date, warn 1265; `'abc'` in
+  an INT 1366.
+- **Warning 1292** for a string read as a number in arithmetic (`'2024x' +
+  0`), **1365** for division by zero under `ERROR_FOR_DIVISION_BY_ZERO` (an
+  error in a strict INSERT or UPDATE), and **notes 1051 and 1050** for
+  `DROP TABLE|VIEW IF EXISTS` and `CREATE TABLE IF NOT EXISTS`.
+- **Outside strict mode a string too long for its column is cut to it**, as
+  MySQL stores it: `'abcdef'` in a `VARCHAR(3)` is `'abc'`. It was stored
+  whole. Characters for `CHAR` and `VARCHAR`, bytes for `BINARY`,
+  `VARBINARY`, the BLOB family, `TINYTEXT`, `MEDIUMTEXT` and `LONGTEXT` (at
+  a character boundary), on INSERT (every row), INSERT ... SELECT, UPDATE, a multi-table
+  UPDATE, `ON DUPLICATE KEY UPDATE`, REPLACE, `CREATE TABLE ... SELECT` and
+  `ALTER ... MODIFY`, with MySQL's warning 1265.
+- **Trailing spaces cut off a character string are not 1406 in strict
+  mode**: `'abc  '` in a `VARCHAR(3)` or a `CHAR(3)` is stored as `'abc'`,
+  as in MySQL. A binary string's trailing spaces still count.
+- **A BLOB, `TINYTEXT`, `MEDIUMTEXT` or `LONGTEXT` value longer than its
+  type is 1406 in strict mode** (`TINYTEXT` and `TINYBLOB` hold 255 bytes);
+  it was stored whole. `INSERT IGNORE` cuts it. A plain `TEXT` is not
+  limited yet: spatial columns are declared as one.
+- **`information_schema.columns` has `CHARACTER_OCTET_LENGTH`**, and MySQL's
+  22 columns in MySQL's order for `SELECT *`: `TABLE_CATALOG`,
+  `DATETIME_PRECISION` and `SRS_ID` were missing, and `CHARACTER_SET_NAME`,
+  `COLLATION_NAME` and `PRIVILEGES` were elsewhere. Selecting the rows of
+  information_schema's own views dropped the connection.
+- **`TINYBLOB`, `MEDIUMBLOB`, `LONGBLOB`, `BLOB(n)`, `ENUM` and `SET`
+  columns are described as MySQL describes them** in `SHOW COLUMNS` and
+  `information_schema.columns`, with their lengths; they were `blob` without
+  one and `text`. `SHOW CREATE TABLE` writes an ENUM's and a SET's
+  members as declared (`ENUM('small','Large')`) and not the CHECK their
+  membership is stored as, so a dump (`mysqldump` included) restores the
+  table as it was. A table created before keeps its `TEXT` and its CHECK,
+  as before.
+- **An UPDATE or `ON DUPLICATE KEY UPDATE` checks only what it changes**:
+  a stored value longer than its column (a `TINYTEXT` from before its limit,
+  a `VARCHAR` written outside strict mode by an earlier version), or an
+  integer outside its width, is neither cut nor refused with 1406 or 1264
+  when the statement writes another column. A strict-mode UPDATE of another
+  column was refused with 1406 before too.
+- **`ALTER ... MODIFY` that makes two values of a unique index one is
+  1062**, as in MySQL, and leaves the table as it was: cutting
+  `'abcdef'` and `'abcxyz'` to a `VARCHAR(3)` outside strict mode, or padding
+  `'a'` and `X'6100'` to a `BINARY(3)`, wrote both rows under one index
+  entry.
+- **`SET ROLE`, `SET DEFAULT ROLE` and `CURRENT_ROLE()`.** Every granted
+  role is still active at login, as with MySQL's
+  `activate_all_roles_on_login=ON`, which `@@activate_all_roles_on_login`
+  now reports (it was NULL). `SET ROLE DEFAULT | NONE | ALL | ALL EXCEPT
+  ... | r1, r2` was refused as unsupported; it now changes which roles
+  count in every privilege check on the session, and `SET ROLE NONE` leaves
+  the account its own privileges. `SET DEFAULT ROLE NONE | ALL | r1, r2 TO
+  u` was a syntax error; an account may set its own, anyone's with ADMIN
+  (1227 without), and it commits the open transaction, as in MySQL. A role
+  not granted is 3530, `ALL TO` an unknown account 3523. `CURRENT_ROLE()`
+  was always `NONE`; it lists the active roles as MySQL does:
+  `` `r1`@`%`,`r2`@`%` ``, in a statement, a view and a column `DEFAULT`
+  alike. A procedure or trigger runs as its definer, `root@%`, who has no
+  roles, so there `CURRENT_ROLE()` is `NONE` and `SET ROLE` applies to the
+  body alone (a role named is 3530), as MySQL treats a definer's roles; it
+  never changes the caller's. `SET DEFAULT ROLE` is refused in a read-only
+  session or transaction (1792), as `GRANT` is. `REVOKE` of a role also
+  takes it out of the account's default roles, and `DROP USER`/`DROP ROLE`
+  delete the default roles naming the account.
+- **A WRITE account can create and refresh a materialized view.** Both are
+  gated at WRITE, but the `DROP TABLE` and `CREATE TABLE ... AS` they run
+  inside needed ADMIN, so a WRITE account got past the gate and was refused
+  halfway. Those steps now run with the server's own authority, after the
+  view's query is checked against the caller's own privileges -- column
+  grants and views' definers included -- so a view shows no one what they
+  could not read directly. An account made with `CREATE USER` also needs
+  `CREATE` to create one. `DROP MATERIALIZED VIEW` is still `DROP TABLE`,
+  ADMIN's. The view's query must be one `SELECT` (1064 otherwise), checked
+  before it is stored and again at every refresh, which also covers views
+  stored by earlier versions; the view's name is quoted in the statements
+  run for it, so a backtick in it no longer ends the name.
+
+## [1.13.33] - 2026-12-19
+
+`BINARY(n)` holds n bytes, padded with `0x00`, as in MySQL.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `BINARY(n)` values are padded to n bytes as they are written. Rows
+  written before keep their unpadded values, which no longer equal a
+  padded value (`X'61'` is not `X'61000000'`); `ALTER TABLE t MODIFY b
+  BINARY(n)` pads them, and refuses with 1062 if two primary keys become
+  one.
+- A `BINARY` or `VARBINARY` value longer than its column is 1406 in strict
+  mode, counted in bytes; it was stored whole.
+- The text of 1406 no longer starts with `data too long:`.
+
+### Fixed
+
+- **`BINARY(n)` holds n bytes, padded with `0x00`.** A shorter value was
+  stored as given: `X'61'` in a `BINARY(4)` was `X'61'`, one byte long, not
+  equal to `X'61000000'`, and a second key with it. Values are now padded on
+  INSERT, UPDATE, `ON DUPLICATE KEY UPDATE`, a DEFAULT, `CREATE TABLE ... AS
+  SELECT` and `ALTER ... MODIFY`/`CHANGE` (which moves a padded primary key's
+  rows, and refuses with 1062 two keys padding makes equal), and `ALTER ...
+  ADD COLUMN` pads its default. `CAST(x AS BINARY(n))` is n bytes, cut or
+  padded; it was x.
+- **A `BINARY` or `VARBINARY` value longer than its column is 1406** in strict
+  mode, counted in bytes; it was stored whole. `INSERT IGNORE` cuts it.
+- The text of 1406 is MySQL's, without a `data too long:` prefix of ours.
+- **A binary value in a 1062 is shown as MySQL shows it**: `'\x00a'`, with
+  the `BINARY(n)` padding left out. The bytes went out raw, and a client cut
+  the message at the first `0x00`.
+
+## [1.13.32] - 2026-12-19
+
+The fixes for the remaining P1 and P2 points of the external audit:
+logins, replication and PITR, storage and Raft, SQL semantics and edge
+cases, wire details, roles, materialized views and `elyrasql mcp`.
+
+### Upgrading
+
+- No change to the database file. The Raft log (`.raftlog`) gains a
+  CRC32 record after each entry; 1.13.31 and earlier skip it, so a node
+  can be moved back. A log from before is read as it is and gets
+  checksums at its next write.
+- Refused logins are 1045 `Access denied for user ... (using password:
+  YES|NO)`, as in MySQL; they were 1698. With `caching_sha2_password`, a
+  password sent for an account without one is refused.
+- A replica or Raft follower no longer accepts writes from an account
+  whose grants (or roles) allow them: the node's read-only cap holds.
+- Roles granted to an account count in every privilege check, also for
+  BACKUP, GRANT, CREATE PROCEDURE/TRIGGER, RENAME TABLE, the reserved
+  admin connection and COM_DEBUG.
+- `elyrasql mcp`'s `query` tool runs one statement: SELECT and the other
+  reads, and INSERT/UPDATE/DELETE/REPLACE with `--allow-writes`. SET,
+  USE, transactions, LOCK TABLES, CALL, PREPARE and schema statements are
+  refused. Requests are capped at 4 MiB.
+- `serve --binlog` refuses to start on a binlog that a stopped `binlog
+  replay --until-lsn` came from, or on one with a gap after the
+  database's LSN. See docs/backup.md for the PITR steps.
+- `restore --force` refuses a data file in use by a running server.
+- Integer columns are range-checked in every `sql_mode` in `CREATE TABLE
+  ... AS SELECT` (1264), in defaults (1067) and in `ALTER`.
+- `elyrasql cluster` takes `--user`, `--password` and `--auth`, and
+  AppendEntries is capped by `ELYRASQL_RAFT_APPEND_MAX_BYTES` (1 MiB).
+
+### Fixed
+
+- **A role's privileges count everywhere.** Statements the engine handles as
+  text -- `CREATE PROCEDURE`/`TRIGGER`, `RENAME TABLE`, `GRANT`, `BACKUP`,
+  `LOCK TABLES`, table options, `DROP INDEX`, partitions, `LOAD DATA` and the
+  rest -- and the server's own checks for the administrator-reserved
+  connection slot, `COM_DEBUG` and the full process list read the account's
+  own tier alone, so a user who was an administrator through `GRANT role TO
+  user` could `CREATE TABLE` but not `CREATE PROCEDURE`. Roles are read fresh
+  on each check, so one revoked applies to the next statement.
+- **A replica or cluster follower accepts no writes from a stored account.**
+  The server caps every connection there at read, but the engine raised it
+  again by the account's grants: an account granted `INSERT` (its own, or a
+  role's) wrote to a replica rows its primary never had.
+- **A stale materialized view can be read by anyone allowed to read it.**
+  The auto-refresh ran with the reader's privilege, and its `DROP TABLE`
+  needs ADMIN: every `SELECT` on a stale view by anyone else -- a reader, a
+  writer, `elyrasql mcp`, any connection on a replica or follower -- failed.
+  It now runs with the server's own authority after the reader's right to
+  the view is checked; a replica, a follower and a read-only transaction read
+  the view as last refreshed.
+- **`elyrasql mcp`: one statement per call, and nothing that outlives it.**
+  `SELECT 1; DELETE FROM t` ran both statements and answered with the first
+  one's result; it is refused now and none of it runs. `query` runs only reads
+  and row changes: `SET`, `USE`, transactions, locks, `CALL` and every schema
+  statement are refused, so an agent can no longer turn off foreign key checks
+  for the session or, with `--allow-writes`, drop a partition. A request line
+  over 4 MiB is answered with a JSON-RPC error instead of being read into
+  memory without bound.
+- **The handshake carries the connection's id.** Every client was told it
+  was connection 8 (`mysql_thread_id()`), whatever `CONNECTION_ID()` said, so
+  a client that killed its own query by that id killed another connection's,
+  or none.
+- **`SHOW PROCESSLIST` and `SHOW STATUS` among several statements** answer as
+  they do alone. They listed only the engine's own session, as process 1, and
+  its counters.
+- **HAVING after `*` tests its own expression.** `SELECT *, COUNT(*) ... GROUP
+  BY a, b HAVING COUNT(*) > 1` paired the SELECT list with the output columns
+  one to one, so `COUNT(*)` was read from a column of the table. HAVING also
+  read expressions by output name, which two joined columns can share.
+- **A `utf8mb4_bin` column keeps case** in `UNION`, `INTERSECT`, `EXCEPT`, a
+  recursive CTE, `OVER (PARTITION BY ...)`, `OVER (ORDER BY ...)`, the ORDER
+  BY of a query with window functions, and `GROUP_CONCAT(... ORDER BY ...)`:
+  `'a'` and `'A'` were one row or partition, or sorted as equal. A `UNION`
+  with a `_bin` branch is `_bin`, as in MySQL.
+- `ORDER BY 2` in a query with window functions orders by the second column;
+  it did not order at all.
+- **Session functions are read everywhere in a statement.** `NOW()`,
+  `LAST_INSERT_ID()`, `DATABASE()` and the rest were resolved only in the
+  outer SELECT list, WHERE and ORDER BY, and in INSERT ... SELECT and UPDATE.
+  In a DELETE, a CTE, a derived table, a later UNION branch, a JOIN's ON,
+  HAVING or `ON DUPLICATE KEY UPDATE`, `NOW()` ignored `time_zone`,
+  `LAST_INSERT_ID()` was 0 and `DATABASE()` the default database.
+- **`INSERT ... AS new` follows MySQL's rules for bare names.** A column the
+  row does not have (`b = b + new.a`) was 1052; it is the table's. A column
+  alias that is also a table column (`AS new(x, b) ... a = b`) is 1052; it
+  was taken as the row's.
+- **Binary values stay whole in `new.col` and `VALUES(col)`**, and in a
+  correlated subquery's result; they went through a lossy UTF-8 conversion
+  (`FF` became `EF BF BD`). A VECTOR in a trigger's `NEW`/`OLD` is its value;
+  it was NULL.
+- **BIGINT UNSIGNED keeps all 64 bits** in `CAST('18446744073709551615' AS
+  UNSIGNED)` and `BIT_OR` / `BIT_AND` / `BIT_XOR`: every value from 2^63 up
+  became 9223372036854775807.
+- `JSON_QUOTE()` is a string, as in MySQL; it was described as JSON.
+- **`caching_sha2_password`: a password for an account without one is
+  refused.** With `ELYRASQL_AUTH_PLUGIN=caching_sha2_password`, any password
+  opened an account created with an empty password. It is now refused with
+  1045, as in MySQL. A server without accounts still takes any password.
+- **A client that answers with another plugin is asked to switch.** The
+  server sent an Auth Switch Request only when the client's answer was empty,
+  so a client whose plugin differs from the account's -- most often in a
+  `COM_CHANGE_USER` -- had its answer checked as the wrong plugin's and was
+  refused. It is now asked whenever the plugins differ, as in MySQL.
+- A refused login is 1045 (`Access denied for user 'u' (using password:
+  YES)`), as in MySQL; it was 1698 with a text of ElyraSQL's own.
+- **An integer column holds only its range.** `CREATE TABLE t (c TINYINT)
+  AS SELECT 1000`, a `DEFAULT 1000` on a TINYINT, and `MODIFY` to a narrower
+  type outside strict mode each stored a value the column cannot hold, and a
+  prepared statement reading it lost its connection. They are now 1264, 1067
+  and 1264, as in MySQL (which clamps outside strict mode, where ElyraSQL
+  refuses, as it does on INSERT). A table made by `CREATE TABLE ... AS SELECT`
+  with declared columns now keeps their widths for later writes too.
+- **A YEAR in a `UNION` with another type is not a YEAR.** `SELECT y ... UNION
+  ALL SELECT 100000` was sent as a YEAR, and a prepared statement lost its
+  connection.
+- **A value a column cannot be sent as is an error, not a dropped
+  connection.** Over the binary protocol the row is dropped and an error
+  sent in its place.
+- `SET sql_mode = DEFAULT` sets the default mode; it set a mode named
+  `DEFAULT`, which turned strict mode off. The same for `autocommit` and
+  `foreign_key_checks`.
+- **Cluster: the commit quorum is over the members.** It was over the
+  followers that had answered, so right after `AddPeer` a majority of the
+  old members committed (two of five), and a removed member kept counting.
+  A member that has not answered now counts as holding nothing, and
+  `RemovePeer` forgets its progress.
+- **Cluster: a write is never answered with another write's result.** A
+  leader deposed between its check and its append could leave a client
+  waiting on an index that a later leadership filled with another entry, and
+  answer it `OK`. A proposal now looks at the leadership again after it
+  waits, a new leadership fails the waiters of an earlier one, and an entry
+  of an earlier term is never appended after one of a later term.
+- **Cluster: no entry is applied while a snapshot is installed**, so one
+  applied late can no longer put older data and an older applied index over
+  the snapshot.
+- **Cluster: crash safety with `ELYRASQL_SYNC=normal`.** The log was
+  compacted, and a snapshot recorded as installed, before the database had
+  the data on disk; a power loss could leave a node behind its log's start,
+  with entries gone from both. The database is flushed first now, and a node
+  that starts behind its log's start starts over as a new member and is sent
+  the leader's database.
+- **Cluster: a snapshot part with keys out of order is refused.** It made an
+  inverted range, on which the storage panicked and the server aborted. An
+  inverted range is now empty everywhere in the storage.
+- **C API: `elyra_last_error()` stays valid until the next failing call**, as
+  documented. Every call freed it, also a successful one, so a host that
+  read the message, ran a cleanup call and then logged it read freed memory.
+- **C API: a failing call sets its out-pointer to `NULL`.** It left it
+  untouched, so a cleanup path freeing an uninitialised handle freed a wild
+  pointer.
+- **C API: binary values come back whole.** A value holding a NUL byte (any
+  `BINARY(n)`, most binary strings) was an error, and a binary string's
+  non-UTF-8 bytes were replaced. A value's bytes are now returned as stored,
+  with the new `elyra_rows_value_len` for their length.
+- **Embedded: a `Connection` may outlive its `Database`.** Dropping the
+  `Database` first waited 5 seconds and then deleted a temporary database's
+  file under the live connection. The file now closes, and a temporary one is
+  deleted, when the last handle is dropped.
+- **A recursive CTE's `LIMIT` / `OFFSET` applies to the CTE.** It was copied
+  into the anchor and into every iteration: `LIMIT 5 OFFSET 1` returned no
+  rows, and `LIMIT 4` without a `WHERE` ran until the iteration limit. Now it
+  applies once to all rows and ends the recursion when it is reached, as in
+  MySQL. An `ORDER BY` there is 1235, as in MySQL; it was 1054.
+- **A recursive CTE can no longer take the server's memory.** Its rows are
+  held in memory, and a recursive term that multiplies them (a cross join
+  with two rows doubles them each iteration) ran the server out of memory
+  well within the iteration limit. It is now refused past
+  `ELYRASQL_CTE_MAX_BYTES` (default 1 GiB).
+- The iteration limit is `@@cte_max_recursion_depth`, settable per session
+  as in MySQL (default 1000), and exceeding it is 3636 with MySQL's text; it
+  was a fixed 1000 and 1105.
+- **`CREATE TEMPORARY TABLE` makes a temporary table.** It made an
+  ordinary table: every connection saw it, it stayed after the connection
+  ended, and `CREATE TEMPORARY TABLE t` failed with 1050 when a table `t`
+  existed -- after which `DROP TABLE t` dropped the real table. Now it is the
+  connection's own, as in MySQL: other connections do not see it and can
+  have their own of the same name, it hides a table of the same name, `DROP
+  TABLE` drops it first, and it is dropped when the connection ends or is
+  reset. Listings do not show it, and `SHOW CREATE TABLE` shows `CREATE
+  TEMPORARY TABLE`. A start drops any a crash left behind. A view over one
+  is 1352, a trigger on one 1361, and a foreign key on or to one 1215/1824,
+  as in MySQL.
+- `DROP TABLE` of a missing table is 1051 (`Unknown table 'db.t'`), as in
+  MySQL; it was 1146.
+- A negated integer literal beyond BIGINT (`-9223372036854775809`,
+  `-(18446744073709551615)`) is a DECIMAL, as in MySQL; it was 1690. So
+  `SELECT * ... WHERE a > -9223372036854775809` answers as `SELECT COUNT(*)`
+  with the same `WHERE` already did. Negating such a column value is still
+  1690.
+- **A row in `IN` and `NOT IN` is three-valued.** `(1, 9) NOT IN ((1, NULL))`
+  is NULL, as in MySQL; it was 1, so `WHERE (a, b) NOT IN (...)` kept rows
+  MySQL drops. `(a, b) IN (SELECT x, y ...)` compares whole rows; it compared
+  only the first column and never matched. A row of another width is 1241.
+- A UNION's `ORDER BY` takes an expression of its columns (`ORDER BY -a`);
+  it was refused as an unknown column.
+- **An interval or count at the ends of BIGINT no longer panics.**
+  `DATE_ADD`/`DATE_SUB`, `+`/`- INTERVAL`, `ADDDATE` and `TIMESTAMPADD` with
+  an interval such as `9223372036854775807 SECOND` overflowed, and
+  `SUBSTRING_INDEX(s, d, -9223372036854775808)` too; the panic dropped the
+  connection, or with the release build's `panic = "abort"` the server. A
+  result outside years 0000-9999 is NULL, as in MySQL; it was a date such as
+  `10000-01-01` (MySQL also warns 1441, ElyraSQL does not yet).
+- **JSON paths and numbers follow the grammar.** An unclosed path (`'$."abc'`,
+  `'$[0'`) is 3143; it was read as if closed. A number JSON does not have
+  (`+1`, `.5`, `1.`, `01`, or `1e500`, beyond a double) is invalid JSON
+  (3141, `JSON_VALID` 0), as in MySQL; it was accepted.
+- **A stored procedure's body splits outside quotes and comments.** A `;` or
+  a keyword in a `\'`-escaped string, a `"..."` string, a `` `...` `` name or a
+  `--`, `#` or `/* */` comment split the statement or started a block, so the
+  procedure failed with a syntax error. Comments are now dropped and the
+  others kept whole, as MySQL reads them.
+- A read of up to 64 keys at once no longer holds up the other tasks of its
+  thread. While other reads were in progress it read straight on the async
+  worker, so from a cold disk a task queued behind it -- in a cluster, the
+  Raft heartbeat -- waited for every key. It now hands the worker on first,
+  as a lone read does; a read of one key is unchanged.
+- Closing a database waits for a periodic flush under way, and flushes. The
+  flush thread could still hold the file when the close reported it
+  released, so an immediate reopen failed as locked; and with
+  `ELYRASQL_SYNC=normal` or a binlog the last commits were on disk only if
+  the periodic flush had run after them. (`elyrasql` itself already flushed
+  on SIGINT/SIGTERM.)
+- A transaction refused in a group commit (a conflict, a duplicate key) no
+  longer counts as resetting the `AUTO_INCREMENT` or row-id counters it
+  deleted. It deleted nothing, but the table's id allocator was reloaded
+  from the stored counter, behind ids already handed out to inserts not yet
+  committed, which could then be handed out again.
+- A Raft follower that is behind is sent its entries about 1 MiB per
+  `AppendEntries` (`ELYRASQL_RAFT_APPEND_MAX_BYTES`, and at most 8192
+  entries), round after round without waiting for a heartbeat. It was sent
+  everything it lacked in one message -- up to 128 MiB after a restart --
+  which could not arrive within the 500 ms deadline, so it was sent again
+  each round and the follower did not catch up until the leader had
+  compacted past it and sent it the whole database.
+- Each record of a node's Raft log file is followed by a CRC32 of it. A
+  record damaged on disk, its framing intact, was read and applied; now the
+  log ends there, as at a write a crash cut short. The checksums are
+  records an earlier release skips, so a node can still be moved back; a log
+  from an earlier release opens as before and gets them at its next write.
+- In a cluster, a transaction that wrote nothing -- `SERIALIZABLE`, or with
+  rows locked by `FOR SHARE`/`FOR UPDATE` -- commits on a follower. Its
+  reads were checked through the Raft log, which a follower may not write
+  to, so its `COMMIT` failed ("not the leader"); they are checked on the
+  node, against what it has applied, and a leader no longer writes a log
+  entry for it.
+- `elyrasql cluster` takes `--user`/`--password` and `--auth
+  USER:PASS:ROLE`, as `serve` and `replica` do. It took none, so a node
+  accepted any login as `Admin` until an account was made with `CREATE
+  USER`, and one listening off loopback refused to start, naming options it
+  did not have.
+- **A replica's acknowledgements of a catch-up from the binlog count.** The
+  primary did not note what it streamed to a reconnecting replica from its
+  binlog as sent, and dropped the replica's acknowledgements of it as
+  impossible. A commit waiting on them under `--sync-replicas` waited until a
+  later write was acknowledged -- with `--sync-strict` and no timeout, for
+  good if none came. They release it now.
+- **A point-in-time recovery stays at the point it stopped at.**
+  `binlog-replay` applied every record from the start of the binlog onto a
+  backup that already held them, and did not record how far it got. A server
+  started on the result with the same `--binlog` found the backup's LSN and
+  applied the rest of the binlog, the statement the recovery stopped short of
+  included. Replay now starts after the last record the database holds and
+  records where it stopped; a server started on the old binlog after a replay
+  that stopped short of its end refuses to start, and starts on an empty
+  binlog directory.
+- **A binlog with records missing after the database's is refused.** A server
+  started on a binlog whose segments were purged past the database (an older
+  backup), and `binlog-replay` onto it, applied the later records over the
+  gap. Both stop with an error now.
+- **`PURGE BINARY LOGS` never deletes the segment being written.** A name
+  past the newest segment deleted it too, and every later commit went into
+  the deleted file: lost to replicas catching up, to point-in-time recovery,
+  and to the next start.
+- **A replica that bootstrapped at LSN 0 resumes on reconnect.** A replica
+  bootstraps at LSN 0 from a primary whose binlog has no record yet. On
+  reconnect the primary took it for a new replica and sent it a full
+  snapshot, which it cannot apply over its data: it exited with 75 to
+  bootstrap again. It now catches up like any other, from the primary's
+  binlog. Replicas of this version still work with primaries of earlier ones.
+- **A replica stopped in the middle of its first copy starts it again.** A
+  primary that was once a replica sent the LSN it had applied as a replica
+  with its data, and a replica killed during the copy found it on its next
+  start and resumed its half-copied data from there. Only the end of the copy
+  records the LSN now.
+- **`elyrasql restore` neither writes to the backup nor overwrites a running
+  server's file.** It checked the backup by opening it in place, which writes
+  to it, so a read-only backup could not be restored, and with `--force` it
+  copied the backup over the target in place, truncating the file of a
+  server running on it. It now copies the backup next to the target, checks
+  the copy, and renames it into place, and refuses a target a server has
+  open.
+
+## [1.13.31] - 2026-12-19
+
+`UNIQUE` on a column in `ALTER TABLE` builds its index, keys without a
+name are named as in MySQL, and a second primary key is 1068.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `ALTER TABLE ... ADD COLUMN u INT UNIQUE` (and `MODIFY`/`CHANGE` with
+  `UNIQUE`) now builds the unique index. When existing rows repeat a
+  value the ALTER fails with 1062 and is undone, as in MySQL.
+- Keys declared without a name in new statements are named after their
+  first column (`a`, `a_2`, ...) instead of `uniq_a`. Existing tables
+  keep their index names; a script that drops `uniq_<col>` on a table
+  created by 1.13.31 must use the new name.
+- A second primary key in `CREATE TABLE` or `ALTER TABLE` is refused
+  with 1068.
+
+### Fixed
+
+- **`UNIQUE` on a column in `ALTER TABLE` builds the unique index.**
+  `ADD COLUMN u INT UNIQUE`, `MODIFY c INT UNIQUE` and `CHANGE c d INT
+  UNIQUE` dropped the UNIQUE without a word, and the column took
+  duplicates. The index is built over the existing rows, which must not
+  repeat a value (1062, and the ALTER is undone), as in MySQL.
+- **Two keys no longer share a name.** `CREATE TABLE t (a INT UNIQUE, ...,
+  UNIQUE (a))` named both keys `uniq_a`, and they wrote their entries over
+  each other. Keys declared without a name are now named as MySQL names
+  them -- after their first column, `a_2`, `a_3`, ... when that is taken --
+  in `CREATE TABLE` and `ALTER TABLE ... ADD`, and a name given twice is
+  1061. Existing tables keep their names.
+- **A second primary key is 1068**, as in MySQL. In `CREATE TABLE` two
+  inline `PRIMARY KEY`s made a composite key, and a table-level one
+  replaced an inline one; in `ALTER TABLE` it was 1105.
+- `UNIQUE KEY` on a column (`b INT UNIQUE KEY`) is accepted; it was 1064.
+
+## [1.13.30] - 2026-12-19
+
+Joins between columns of different types return their rows, TEXT against
+JSON compares as JSON everywhere, and a key on a JSON column is refused.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A join between columns of different types now returns the rows MySQL
+  does; it returned none.
+- `DATE'2020-01-02' = TIMESTAMP'2020-01-02 10:00:00'` is now 0, as in
+  MySQL (a DATE is midnight).
+- `INDEX`, `UNIQUE` or `PRIMARY KEY` on a JSON column is refused with
+  3152. An index on JSON an older release built is no longer used for
+  lookups or ordering; drop it with `DROP INDEX`.
+
+### Fixed
+
+- **Joins between columns of different types return their rows.** The
+  streamed join hashed `int_col = varchar_col`, `decimal_col = double_col`,
+  `date_col = datetime_col` and `text_col = json_col` on keys of different
+  types that never met, and returned no rows. They are now compared per
+  pair with SQL's coercions, as MySQL does: `'2x' = 2` holds, a DATE is
+  midnight against a DATETIME.
+- **TEXT against JSON compares as JSON in joins and correlated
+  subqueries.** The string is a JSON string, compared exactly: `'x'` meets
+  `"x"` but not `"X"`, and `'1'` is not the number `1`. The per-pair join
+  check, the WHERE filter over a join and a correlated `EXISTS` compared the
+  document's text instead.
+- **A DATE against a DATETIME compares as datetimes.**
+  `DATE'2020-01-02' = TIMESTAMP'2020-01-02 10:00:00'` was 1; it is 0, as in
+  MySQL.
+- **A key on a JSON column is refused with 3152**, as in MySQL, in `CREATE
+  TABLE`, `CREATE INDEX`, `ALTER TABLE ... ADD INDEX/UNIQUE/PRIMARY KEY`,
+  `ADD COLUMN ... JSON UNIQUE` and `MODIFY`/`CHANGE` to JSON. An index on
+  JSON that an older release built is no longer read: it keyed documents by
+  their text, so `WHERE j = CAST('1.0' AS JSON)` missed `1`, and `ORDER BY j
+  LIMIT n` came back in text order.
+
+## [1.13.29] - 2026-12-18
+
+`INSERT ... ON DUPLICATE KEY UPDATE` updates the row it collides with as an
+UPDATE does, and `LAST_INSERT_ID(expr)` works.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- An upsert whose update breaks a unique key, NOT NULL, a CHECK or a
+  foreign key is now refused with MySQL's error (1062, 1048, 3819, 1451),
+  where it was written. Assigning a generated column is 3105.
+- An upsert fires BEFORE and AFTER UPDATE triggers for the rows it updates,
+  where it fired AFTER INSERT.
+
+### Fixed
+
+- **`INSERT ... ON DUPLICATE KEY UPDATE` now updates a row as an UPDATE
+  does.** An update that changed the primary key wrote the row back under
+  its old key, so `WHERE id = <new id>` did not find it. The updated row's
+  unique keys were not checked, so it could take a value another row held.
+  Its generated columns were not recomputed, its NOT NULL and CHECK
+  constraints were not checked, and foreign keys referencing a key it
+  changed got no ON UPDATE action. It fired AFTER INSERT where MySQL fires
+  BEFORE and AFTER UPDATE. Each row now runs in order against the rows as
+  the statement left them, as in MySQL: a key one row gives up is free for
+  the next. The update can fail with 1062, 1048, 3819 or 1451, and assigning
+  a generated column is 3105.
+- **An upsert row that collided with two rows** (on the primary key and on
+  a unique key) was an error of Elyra's own, "upsert conflicts with more
+  than one unique row". As in MySQL, the row with that primary key is
+  updated.
+- **`LAST_INSERT_ID(expr)` returned 0.** It returns `expr`. In an
+  `ON DUPLICATE KEY UPDATE` it also sets `LAST_INSERT_ID()` and the OK's
+  insert id, so the common `id = LAST_INSERT_ID(id)` reports the updated
+  row's id. Before, it set the id to 0.
+- **An upsert row that updated another row still set `LAST_INSERT_ID()`** to
+  the id it was given. As in MySQL, only a row that is inserted sets it.
+
+## [1.13.28] - 2026-12-18
+
+A security release. Prepared statements read their parameters as MySQL
+does, and several statements in one text no longer slip past the
+multi-statements check.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `USE db; ...`, and a text whose version comment holds a `;`, are 1064
+  without `CLIENT_MULTI_STATEMENTS`, as in MySQL, where they ran (in part).
+- SQL-level `PREPARE` of several statements is 1064, where it was accepted.
+- A `?` inside a version comment that runs is a parameter now; a statement
+  with one there takes one more value.
+
+### Security
+
+- **A value bound to a prepared statement could run as SQL.** The scan
+  that finds `?` markers read the `/` of `/*/` as closing the comment it
+  opens. In `SELECT ... /*/ ? */` it counted a marker the parser does not
+  see; with no parsed parameter to put the value in, the statement ran with
+  the value pasted into its text -- inside the comment, where a `*/` in the
+  value ended the comment and the rest of the value ran as SQL. A comment is
+  now read as the parser reads it, and such a statement has no parameters,
+  as in MySQL. It took a statement text with `/*/` in it; ordinary
+  statements were not affected.
+- **Several statements could run without `CLIENT_MULTI_STATEMENTS`.** A `;`
+  inside a version comment that runs (`SELECT 1 /*! ; DROP TABLE t */`) was
+  not seen as ending a statement, so the check passed, and the engine, which
+  runs the comment's body, ran both. And `USE db; ...` was answered by the
+  wire layer, which set the database to the whole text and dropped what
+  followed without an error. Both are now MySQL's 1064 near the second
+  statement, and nothing runs.
+
+### Fixed
+
+- **SQL-level `PREPARE` of several statements was accepted.** It is MySQL's
+  1064 near the second statement.
+- **A `?` inside a version comment that runs** (`/*! ... */`) was not a
+  parameter. It is, as in MySQL.
+- **A prepared statement executed again with the types it was first sent
+  read wrong values.** `COM_STMT_EXECUTE`'s new-params-bound flag was
+  consumed only when it was 1. A client that sends 0 on a later execution,
+  reusing the types it sent before -- libmysqlclient, PHP's mysqlnd and
+  Connector/J do -- had the 0 read as the first byte of its first value: an
+  integer 1 became 256, the string `'abc'` became `''`, and every value after
+  it shifted, without an error. The flag is always consumed now, as MySQL
+  reads it. A first execution that reuses types it never sent is MySQL's
+  1210 `Incorrect arguments to mysqld_stmt_execute`, and a malformed
+  parameter block its 1835 `Malformed communication packet.`
+
+## [1.13.27] - 2026-12-18
+
+Several statements in one query only for a client that asked for them, as in
+MySQL.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A query of several statements from a client that did not set
+  `CLIENT_MULTI_STATEMENTS` nor turn multi-statements on with
+  `COM_SET_OPTION` is 1064 near the second statement, and none of it runs,
+  where all of it ran. This is what MySQL 8.4 does. A client that asks --
+  `mysql_async`, PDO, the `mysql` client, mysqli's `multi_query()` -- is
+  unaffected; the server now offers the flag, so one that masks its flags
+  with the server's can ask for it.
+- `COM_STMT_PREPARE` of several statements is that 1064, where it was
+  prepared.
+
+### Fixed
+
+- **Several statements in one query ran for a client that had not asked for
+  them.** A client that set `CLIENT_MULTI_RESULTS` had them all run, and one
+  with neither that nor `CLIENT_MULTI_STATEMENTS` had them all run and saw
+  only the first one's result. As in MySQL 8.4, they now run only for a
+  client that set `CLIENT_MULTI_STATEMENTS` or turned them on with
+  `COM_SET_OPTION`; for any other the query is 1064 near the second
+  statement, and none of it runs. A trailing `;`, empty statement or comment
+  is not a second statement.
+- **The server did not offer `CLIENT_MULTI_STATEMENTS`** in its greeting, so
+  a client that masks its flags with the server's -- `mysql_async` does --
+  could not ask for it. It is offered, as MySQL offers it.
+- **`COM_STMT_PREPARE` of several statements was prepared.** It is MySQL's
+  1064 near the second statement, whatever the client asked for.
+- **The 1064 for a second statement** read the text as sent. As in MySQL, it
+  is read without its leading white space and the `;` and white space at its
+  end: `SELECT 1;\nSELECT 2;\n` is near `'SELECT 2'`, not `'SELECT 2;'`.
+
+## [1.13.26] - 2026-12-17
+
+Unknown commands as MySQL's 1047, and the statement, statistics and debug
+commands answered as MySQL answers them.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A command MySQL 8.4 does not know or has removed is 1047 `Unknown command`
+  where it got an OK packet. A client that sent one and took the OK for
+  success now sees the error.
+- `COM_STMT_EXECUTE` of an unknown statement id is 1243, and a statement
+  command too short for its fields 1835, where the connection was closed.
+
+### Fixed
+
+- **Unknown commands got an OK packet**, as though carried out -- also
+  `COM_SHUTDOWN`, `COM_PROCESS_KILL` and the replication commands. They are
+  MySQL's 1047 `Unknown command` now, the connection kept.
+- **A statement command for an unknown id dropped the connection.**
+  `COM_STMT_EXECUTE` of an id never prepared, or closed, is MySQL's 1243;
+  `COM_STMT_SEND_LONG_DATA` for one is dropped without a reply, as MySQL
+  drops it; and a statement command too short for its fields is 1835, where
+  it closed the connection too.
+- **`COM_STMT_RESET`, `COM_STMT_FETCH`, `COM_STATISTICS` and `COM_DEBUG`**
+  got the same bare OK. `COM_STMT_RESET` now drops the statement's
+  `COM_STMT_SEND_LONG_DATA` data (1243 for an unknown id), `COM_STMT_FETCH`
+  is 1421 (no statement runs with a cursor), `COM_STATISTICS` answers
+  MySQL's status line, the one `mysqladmin status` prints, and
+  `COM_DEBUG` an EOF packet, 1227 for a user who is not an administrator.
+
+## [1.13.25] - 2026-12-17
+
+`COM_SET_OPTION` as MySQL answers it, and the multi-statements option it sets.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `COM_SET_OPTION` is answered with an EOF packet (for `CLIENT_DEPRECATE_EOF`,
+  the OK packet headed `0xFE`) where it was an OK packet.
+- A client that turns multi-statements off with `COM_SET_OPTION` gets 1064
+  for a query of several statements, and none of it runs; it used to run.
+  Clients that never send it are unchanged, apart from
+  `CLIENT_MULTI_STATEMENTS` on its own now running several statements.
+
+### Fixed
+
+- **`COM_SET_OPTION` was answered with an OK packet, and did nothing.**
+  MySQL answers it with an EOF packet -- for a client with
+  `CLIENT_DEPRECATE_EOF`, the OK packet headed `0xFE` that stands for one --
+  and turns multi-statements on or off. PHP's mysqlnd sends it around
+  `multi_query()`. The reply is now MySQL's byte for byte, with the
+  session's status flags; with multi-statements off, a query of several
+  statements is MySQL's 1064 near the second one, and none of it runs. An
+  option other than on (0) and off (1) is 1047, a payload under two bytes
+  1835, as in MySQL.
+- **`CLIENT_MULTI_STATEMENTS` on its own** did not let a query of several
+  statements run: only `CLIENT_MULTI_RESULTS` did, and the text went to the
+  engine whole. Either flag now runs them one by one, each with its result.
+
+## [1.13.24] - 2026-12-16
+
+The status flags of `COM_PING` and every other OK packet, as MySQL sends them.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- The OK packet for `COM_PING` inside a transaction has
+  `SERVER_STATUS_IN_TRANS`. A client that pings to check its transaction
+  after an error (Laravel for Rust 0.4) now keeps it and its connection.
+- Every OK and EOF packet has `SERVER_STATUS_AUTOCOMMIT` while autocommit is
+  on, and `SERVER_STATUS_IN_TRANS_READONLY` in a read-only transaction. A
+  client that reads autocommit from the status flags (PyMySQL's
+  `get_autocommit()`) now sees it on, as against MySQL.
+
+### Fixed
+
+- **`COM_PING` reported no open transaction.** The OK packet for `COM_PING`
+  had no status flags, so inside a transaction `SERVER_STATUS_IN_TRANS` was
+  cleared, also after a failed statement left the transaction open. A client
+  that pings to learn whether its transaction survived an error -- Laravel
+  for Rust 0.4 does -- took it for gone: it sent no `ROLLBACK TO SAVEPOINT`,
+  dropped the connection, and lost the outer transaction with the inner one.
+  `COM_PING`, `COM_INIT_DB`, `COM_RESET_CONNECTION`, `COM_FIELD_LIST` and the
+  OK packet after authentication now carry the session's flags, as MySQL's
+  do.
+- **`SERVER_STATUS_AUTOCOMMIT` and `SERVER_STATUS_IN_TRANS_READONLY`.** No OK
+  or EOF packet carried either flag, so a client reading autocommit from the
+  status (PyMySQL's `get_autocommit()`) saw it off. Every OK and EOF packet
+  now has `SERVER_STATUS_AUTOCOMMIT` while autocommit is on and
+  `SERVER_STATUS_IN_TRANS_READONLY` in a read-only transaction, and the
+  handshake greeting `SERVER_STATUS_AUTOCOMMIT`, as in MySQL.
+
+## [1.13.23] - 2026-12-12
+
+SMALLINT, MEDIUMINT and INT columns sent as SHORT, INT24 and LONG.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A `SMALLINT`, `MEDIUMINT` or `INT` column -- an `id` from Laravel's
+  `increments()`, an `integer()` -- is described as `SHORT`, `INT24` or
+  `LONG` with MySQL's length (6, 9, 11; one less unsigned), and sent two,
+  four or four bytes wide over the binary protocol, not as an eight-byte
+  `LONGLONG`. Drivers that decode an integer (mysql_async, mysqlnd/PDO,
+  mysql2, Connector/J, Go's driver) see no difference. A client that matched
+  on the LONGLONG type code, or read a fixed eight bytes from a binary row,
+  should follow the column's type, as against MySQL.
+- A `UNION` of a TINYINT and an INT is described as the INT (`LONG`), not
+  `LONGLONG`.
+
+### Fixed
+
+- **SMALLINT, MEDIUMINT and INT columns are sent as SHORT, INT24 and LONG.**
+  Each went out as a `LONGLONG`, eight bytes wide, because every integer is
+  stored as a 64-bit integer. MySQL describes them as `SHORT`, `INT24` and
+  `LONG` and sends them two, four and four bytes wide, with lengths 6, 9 and
+  11 (one less unsigned); so does ElyraSQL now, as it does a TINYINT since
+  1.13.22. `MIN`/`MAX` of one keeps its type, and a `UNION` of two is the
+  wider of them. A BIGINT stays a `LONGLONG`.
+
+## [1.13.22] - 2026-12-12
+
+TINYINT columns sent as TINY, and integer arithmetic in a grouped query as
+BIGINT.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A `TINYINT` column, `TINYINT(1)` included, is described as `TINY` and sent
+  one byte wide over the binary protocol, not as `LONGLONG`. Drivers that
+  decode an integer see no difference; a client that matched on the
+  LONGLONG type code, or read a fixed 8-byte value, should accept TINY, as
+  against MySQL.
+- `n + 0`, `n * 2` or `n - 1` in a query with `GROUP BY` is described as a
+  BIGINT, not a DECIMAL. A client that decoded it as a decimal string should
+  decode the integer.
+
+### Fixed
+
+- **TINYINT columns are sent as TINY.** A `TINYINT(1)` -- Laravel's
+  boolean column -- a `TINYINT` and a `TINYINT UNSIGNED` went out as
+  `LONGLONG`; MySQL describes each as a `TINY` and sends it one byte wide
+  over the binary protocol, and so does ElyraSQL now, with MySQL's lengths
+  (1, 4, 3) and the UNSIGNED flag. `MIN`/`MAX` of one, and the column through
+  a derived table, a view, a join or a `UNION` of TINYINTs, stays a TINY.
+- **Integer arithmetic in a grouped query is a BIGINT.** `n + 0`, `n * 2`
+  or `n - 1` in a query with `GROUP BY` went out as a DECIMAL; it is a
+  BIGINT, as in MySQL. `n / 2` stays a DECIMAL.
+
+## [1.13.21] - 2026-12-12
+
+Comparisons sent as BIGINTs, and `UNION` columns typed from every branch.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A comparison or other predicate (`n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
+  `EXISTS`, ...) is described as a BIGINT (`LONGLONG`), not a TINYINT; a
+  BOOL column itself is still a TINYINT. Drivers that decode either as an
+  integer see no difference; a client that matched on the TINY type code
+  should accept LONGLONG, as against MySQL.
+- A `UNION`, `INTERSECT` or `EXCEPT` whose branches have different types
+  now returns MySQL's type and the values converted to it: a number mixed
+  with text is text, an integer with a DECIMAL the DECIMAL (`5` is `5.00`),
+  a DATE with a DATETIME a DATETIME. Such a query used to return wrong values
+  or close the connection. Branches of different widths fail with 1222
+  instead of 1105.
+
+### Fixed
+
+- **Comparisons are sent as BIGINTs.** `n = 5`, `NOT b`, `TRUE`, `x IS NULL`,
+  `BETWEEN`, `IN`, `LIKE`, `EXISTS`, and `COALESCE` or `IF` over a BOOL went
+  out as `TINY`; MySQL sends every one of them as `LONGLONG`, and so does
+  ElyraSQL now, over the text and the binary protocol. `NULL = 1` and a
+  predicate over no rows were a `VAR_STRING` and are a `LONGLONG` too. A BOOL
+  column itself, and `MIN`/`MAX` of one, stays a `TINY`, as in MySQL.
+- **`UNION` gave wrong values and closed the connection.** A `UNION`,
+  `INTERSECT` or `EXCEPT` took its column types from its first branch and
+  kept the other branches' values as they were. `SELECT b FROM t UNION ALL
+  SELECT 7` over a BOOL returned 1 for the 7, and `SELECT 1 UNION ALL SELECT
+  'abc'`, a number column with a text, DATE or DATETIME mixed in, closed the
+  connection. The column types are now aggregated from every branch as MySQL
+  aggregates them, and the values converted to them: `n UNION 'x'` is text,
+  an INT and a DECIMAL(10,2) a DECIMAL with `5.00`, a DATE and a DATETIME a
+  DATETIME, and `SELECT NULL UNION SELECT 5` a BIGINT. Branches of different
+  widths are MySQL's 1222 instead of 1105.
+
+## [1.13.20] - 2026-12-12
+
+`RETURNING` refused as MySQL refuses it, aggregates inside `IS NULL`, and
+MySQL's types for expressions over aggregates.
+
+### Fixed
+
+- **`INSERT ... RETURNING` was ignored.** MySQL has no `RETURNING` on
+  `INSERT`, `REPLACE`, `UPDATE` or `DELETE`, and refuses it as a syntax
+  error. ElyraSQL accepted it, wrote the row and sent no row back, so a
+  client that asked for the new id got neither the row nor an error. It
+  is now refused with MySQL's 1064 (`... near 'RETURNING id' at line 1`)
+  and nothing is written. `JSON_VALUE(... RETURNING type)` is unaffected.
+- **An aggregate inside `IS NULL`.** `MAX(id) IS NOT NULL` was refused
+  with 1235: an aggregate was evaluated per group only inside arithmetic,
+  functions and `CASE`. It now is inside `IS [NOT] NULL`, `IS [NOT]
+  TRUE/FALSE/UNKNOWN`, `BETWEEN`, `IN (...)`, `LIKE` and `REGEXP` too, in
+  the select list, `HAVING` and `ORDER BY`.
+- **The types of expressions over aggregates.** An expression over
+  aggregates was typed by a rule of its own: `COALESCE(MAX(n), 0)` went
+  out as VAR_STRING, `MAX(u) + 1` over a BIGINT UNSIGNED as DOUBLE,
+  `COUNT(*) + 1` as DECIMAL, and `COALESCE` over a DOUBLE as text. A typed
+  client (`mysql_async`, sqlx) failed to decode them as the numbers they
+  are. They now have MySQL's types, from the rules views already use: an
+  integer is a BIGINT, signed or UNSIGNED as in MySQL.
+- **UNSIGNED in a view's column types.** A view's computed column ignored
+  UNSIGNED: `u + 1` over a BIGINT UNSIGNED was `bigint`, and
+  `COALESCE(u, 0)` `bigint` too. As in MySQL, integer arithmetic with an
+  UNSIGNED operand is `bigint unsigned`, as are `ABS(u)` and `u DIV 2`,
+  and a common type of UNSIGNED and signed integers (`COALESCE`, `IF`,
+  `GREATEST`, `CASE`) is a `decimal(20,0)`.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- `INSERT`, `REPLACE`, `UPDATE` and `DELETE ... RETURNING` now fail with
+  1064 and write nothing; they wrote the row and returned none before. A
+  client that sent one should drop the clause and read the id from the OK
+  packet (`LAST_INSERT_ID()`), as against MySQL.
+- An expression over aggregates may be described with another type than
+  before: `COALESCE(MAX(n), 0)` as a BIGINT, not a VAR_STRING;
+  `COALESCE(MAX(x), 0)` over a DOUBLE as a DOUBLE; `MAX(u) + 1` over a
+  BIGINT UNSIGNED as a BIGINT UNSIGNED, not a DOUBLE. These are MySQL's
+  types. A client that decoded the old type as a string should decode the
+  number.
+- A view's computed column over a BIGINT UNSIGNED shows MySQL's type in
+  `information_schema.COLUMNS` and `SHOW COLUMNS`: `bigint unsigned` for
+  `u + 1`, `decimal(20,0)` for `COALESCE(u, 0)`.
+
+## [1.13.19] - 2026-12-12
+
+The row alias of `INSERT ... ON DUPLICATE KEY UPDATE`, as Laravel writes
+every upsert.
+
+### Fixed
+
+- **The row alias of `INSERT ... ON DUPLICATE KEY UPDATE`.** MySQL 8.0.19's
+  `INSERT INTO t (a, b) VALUES (?, ?) AS new ON DUPLICATE KEY UPDATE
+  b = new.b`, which replaces `VALUES(b)` (deprecated since 8.0.20), was
+  refused with 1054 (`unknown column: new.b`). Laravel writes it for every
+  upsert on a MySQL connection, its database session and cache stores
+  among them, so with `SESSION_DRIVER=database` every request failed. The
+  alias now names the inserted row, as in MySQL: `new.col` is the value
+  that would have been inserted, column aliases (`AS new(x, y)`) name the
+  inserted columns and can stand alone, and `INSERT ... SET` takes the
+  alias too. MySQL's errors come with it: 1054 for a column the row does
+  not have (only the inserted columns are in it), 1052 for a bare name the
+  table and the row both have, 1353 for a wrong number of column aliases,
+  1066 for an alias that is the table's name.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A row alias was ignored before: an upsert that used it failed, and one
+  that had it without using it ran as if it were not there. Such an upsert
+  is now checked as MySQL checks it: a bare column name in the update
+  (`AS new ON DUPLICATE KEY UPDATE v = v + 1`) is ambiguous (1052) --
+  qualify it with the table's name -- and an alias that is the table's own
+  name is refused (1066).
+
+## [1.13.18] - 2026-12-12
+
+Prepared statements over outer joins and beside correlated subqueries, and
+queries of several statements, as MySQL answers them.
+
+### Fixed
+
+- **An outer join closed a prepared statement's connection.** A NOT NULL
+  column on the side of a LEFT, RIGHT or FULL JOIN that can be left without
+  a row kept its NOT_NULL flag, and when a row had no match, the binary
+  protocol (`COM_STMT_EXECUTE`, which `mysql_async`, sqlx, JDBC with
+  `useServerPrepStmts` and mysql-connector's prepared cursors use) refused
+  the NULL and closed the connection. Such a column is now nullable, as in
+  MySQL -- also through a derived table, and in a `UNION` whose later
+  branch has the NULL -- and a NULL is never refused at the wire.
+- **Types beside a correlated subquery.** In a select list with a
+  correlated subquery, DATE and DECIMAL columns, and the subquery's own
+  `SUM()`, `MAX(date)` or arithmetic over it, were sent as VAR_STRING and
+  text values, so a typed client failed to decode them. They now have
+  their types, as in MySQL, with or without a join.
+- **Queries of several statements.** `SET FOREIGN_KEY_CHECKS = 0; DROP
+  TABLE a, b`, as Laravel's `migrate:fresh` sends it, failed with 1064: a
+  query starting with `SET` was read as one `SET` statement, and the
+  statements after it did not run. A query of several statements also
+  answered with the first statement's result only. Each statement now runs
+  on its own and sends its result, as in MySQL, and an error ends the
+  query, the statements after it not run.
+
+### Security
+
+- **serde_json 1.0.157**, for RUSTSEC-2026-0649, RUSTSEC-2026-0650 and
+  RUSTSEC-2026-0659 (1.0.154 before). The JSON column type and functions
+  have their own parser; serde_json reads the requests of `elyrasql mcp`
+  and the answers of an embedding provider, where a deeply nested message
+  could overflow the stack.
+
+### Upgrading
+
+- No change to the database file and no configuration changes.
+- A column from the side of an outer join that can be left without a row is
+  described as nullable, as in MySQL; it was NOT NULL. A client that reads
+  the flag to choose a non-optional type now gets an optional one, as
+  against MySQL.
+- A query of several statements now sends a result for each statement, and
+  stops at the first error. A client that read only the first result and
+  ignored the rest should read them all, or send the statements one by one,
+  as MySQL requires too.
+
 ## [1.13.17] - 2026-12-01
 
 `TIMESTAMP()`, `ADDTIME()`, `SUBTIME()` and `TIMEDIFF()`; columns named and

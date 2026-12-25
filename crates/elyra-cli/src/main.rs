@@ -156,6 +156,19 @@ enum Command {
         /// Peer nodes as `id@host:port` (control addresses). Repeatable.
         #[arg(long = "peer", value_name = "ID@HOST:PORT")]
         peers: Vec<String>,
+
+        /// Require this username to connect (enables authentication).
+        #[arg(long, env = "ELYRASQL_USER")]
+        user: Option<String>,
+
+        /// Password for --user.
+        #[arg(long, env = "ELYRASQL_PASSWORD", default_value = "")]
+        password: String,
+
+        /// Additional user as `user:password:role` (role: admin|write|read).
+        /// Repeatable. Enables authentication.
+        #[arg(long = "auth", value_name = "USER:PASS:ROLE")]
+        auth: Vec<String>,
     },
     /// Run as a read-only replica of a primary. The --data file resumes from the
     /// last write it applied, catching up from the primary's binlog; it is
@@ -244,7 +257,40 @@ fn parse_auth_spec(spec: &str) -> anyhow::Result<(String, String, elyra_core::Pr
         "read" | "readonly" => elyra_core::Privilege::Read,
         other => anyhow::bail!("unknown role '{other}' (use admin|write|read)"),
     };
+    if parts[0].is_empty() {
+        anyhow::bail!("--auth needs a user name, got '{spec}'");
+    }
     Ok((parts[0].to_string(), parts[1].to_string(), role))
+}
+
+/// The accounts given with `--user`/`--password` and `--auth`.
+fn bootstrap_accounts(
+    user: Option<String>,
+    password: String,
+    auth: Vec<String>,
+) -> anyhow::Result<Vec<(String, String, elyra_core::Privilege)>> {
+    let mut entries = Vec::new();
+    if let Some(u) = user {
+        // An empty name would be an account no client names but one sending
+        // an empty user name, and it would be an administrator.
+        if u.is_empty() {
+            anyhow::bail!("--user needs a user name");
+        }
+        entries.push((u, password, elyra_core::Privilege::Admin));
+    }
+    for spec in auth {
+        entries.push(parse_auth_spec(&spec)?);
+    }
+    Ok(entries)
+}
+
+/// Authentication with `accounts`; open to any login when there are none.
+fn auth_for(accounts: Vec<(String, String, elyra_core::Privilege)>) -> elyra_server::Auth {
+    if accounts.is_empty() {
+        elyra_server::Auth::open()
+    } else {
+        elyra_server::Auth::with_users(accounts)
+    }
 }
 
 /// Resolves on SIGINT (Ctrl-C) or SIGTERM, the signal `docker stop`, systemd
@@ -293,6 +339,81 @@ async fn open_replica(data: &std::path::Path) -> anyhow::Result<Db> {
     Ok(db)
 }
 
+/// Put the backup `input` in place at `data` (`elyrasql restore`).
+///
+/// The backup is copied next to the target, checked there, and renamed over
+/// the target. It used to be checked by opening it where it was -- which
+/// writes to it, so a read-only backup could not be restored, and whose
+/// release nobody waited for before reading it -- and then copied straight
+/// over the target, which is truncated first: with `--force`, a server
+/// running on the target went on writing into a file that changed under it,
+/// and corrupted it. A target in use is refused now, and the target is held,
+/// so that no server opens it, until the backup has taken its place.
+fn restore(input: &std::path::Path, data: &std::path::Path, force: bool) -> anyhow::Result<()> {
+    if !input.exists() {
+        anyhow::bail!("backup file not found: {}", input.display());
+    }
+    if data.exists() && !force {
+        anyhow::bail!(
+            "target {} already exists (use --force to overwrite)",
+            data.display()
+        );
+    }
+    let mut copy = data.as_os_str().to_owned();
+    copy.push(".restoring");
+    let copy = PathBuf::from(copy);
+    let restored = (|| {
+        // A file of its own rather than `fs::copy`, which would give the copy
+        // a read-only backup's permissions.
+        let _ = std::fs::remove_file(&copy);
+        let mut to = std::fs::File::create_new(&copy)?;
+        std::io::copy(&mut std::fs::File::open(input)?, &mut to)?;
+        to.sync_all()?;
+        drop(to);
+        // The backup must open as an ElyraSQL database before it is put in
+        // place.
+        close_db(Db::open(&copy)?)?;
+        let held = if data.exists() {
+            match Db::open(data) {
+                Ok(db) => Some(db),
+                Err(elyra_core::Error::StorageLocked(_)) => anyhow::bail!(
+                    "target {} is in use (is a server running on it?); stop it before restoring",
+                    data.display()
+                ),
+                // A damaged target, which is what a restore is for: replaced
+                // without being held.
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        std::fs::rename(&copy, data)?;
+        if let Some(dir) = data.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(dir) {
+                let _ = dir.sync_all();
+            }
+        }
+        if let Some(db) = held {
+            close_db(db)?;
+        }
+        Ok(())
+    })();
+    if restored.is_err() {
+        let _ = std::fs::remove_file(&copy);
+    }
+    restored
+}
+
+/// Drop `db` and wait until its file is released.
+fn close_db(db: Db) -> anyhow::Result<()> {
+    let closed = db.close_waiter();
+    drop(db);
+    if !closed.wait(std::time::Duration::from_secs(10)) {
+        anyhow::bail!("a database file is still in use after it was closed");
+    }
+    Ok(())
+}
+
 async fn shutdown_signal() -> &'static str {
     #[cfg(unix)]
     {
@@ -313,6 +434,8 @@ async fn shutdown_signal() -> &'static str {
 /// process exits and the host is perhaps shut down after it.
 fn shut_down(db: &Db, signal: &str) {
     tracing::info!(signal, "shutting down");
+    // Those still running would hold the process until they are done.
+    elyra_core::cancel::stop_all();
     if let Err(e) = db.flush() {
         tracing::error!(error = %e, "final flush failed");
     }
@@ -368,19 +491,7 @@ async fn run() -> anyhow::Result<()> {
             println!("backed up {n} rows to {}", out.display());
         }
         Command::Restore { input, data, force } => {
-            if !input.exists() {
-                anyhow::bail!("backup file not found: {}", input.display());
-            }
-            if data.exists() && !force {
-                anyhow::bail!(
-                    "target {} already exists (use --force to overwrite)",
-                    data.display()
-                );
-            }
-            // Validate that the backup opens as an ElyraSQL database before we
-            // put it in place.
-            Db::open(&input)?;
-            std::fs::copy(&input, &data)?;
+            restore(&input, &data, force)?;
             println!("restored {} -> {}", input.display(), data.display());
         }
         Command::Serve {
@@ -426,6 +537,12 @@ async fn run() -> anyhow::Result<()> {
             // Before any connection is accepted, so no query sees a half-migrated
             // keyspace. A database whose indexed text is pure ASCII is untouched.
             engine.migrate_collation().await?;
+            // Temporary tables a crash left behind; every one belongs to a
+            // session of an earlier run.
+            let orphans = engine.drop_orphan_temp_tables().await?;
+            if orphans > 0 {
+                tracing::info!(orphans, "dropped temporary tables left by an earlier run");
+            }
 
             // Embedding indexes are kept in step by a periodic sweep. It reads
             // its work from the data rather than from a write hook, so it also
@@ -436,21 +553,8 @@ async fn run() -> anyhow::Result<()> {
                 tracing::debug!(secs = embedding_sweep_secs, "embedding sweeper started");
             }
 
-            let mut entries: Vec<(String, String, elyra_core::Privilege)> = Vec::new();
-            if let Some(u) = user {
-                entries.push((u, password, elyra_core::Privilege::Admin));
-            }
-            for spec in auth {
-                entries.push(parse_auth_spec(&spec)?);
-            }
-            let auth = std::sync::Arc::new(
-                if entries.is_empty() {
-                    elyra_server::Auth::open()
-                } else {
-                    elyra_server::Auth::with_users(entries)
-                }
-                .with_db(db.clone()),
-            );
+            let entries = bootstrap_accounts(user, password, auth)?;
+            let auth = std::sync::Arc::new(auth_for(entries).with_db(db.clone()));
             let tls = match (tls_cert, tls_key) {
                 (Some(cert), Some(key)) => {
                     Some(std::sync::Arc::new(elyra_server::load_tls(&cert, &key)?))
@@ -501,7 +605,13 @@ async fn run() -> anyhow::Result<()> {
             control_listen,
             replication_listen,
             peers,
+            user,
+            password,
+            auth,
         } => {
+            // The accounts first: a mistake in one stops the node before it
+            // opens anything.
+            let accounts = bootstrap_accounts(user, password, auth)?;
             let db = Db::open(&data)?;
             let engine = Engine::new(db.clone());
             // The same migrations `serve` runs at open, before any connection
@@ -533,7 +643,11 @@ async fn run() -> anyhow::Result<()> {
                 node.clone(),
                 read_only.clone(),
             ));
-            let auth = std::sync::Arc::new(elyra_server::Auth::open().with_db(db.clone()));
+            // A cluster node took no accounts at start: until one was made
+            // with CREATE USER it accepted any login as Admin, and one
+            // listening off loopback refused to start, pointing at options it
+            // did not have.
+            let auth = std::sync::Arc::new(auth_for(accounts).with_db(db.clone()));
             let config = elyra_server::ServerConfig {
                 listen,
                 auth,
@@ -561,13 +675,7 @@ async fn run() -> anyhow::Result<()> {
             // A replica serves replicated (often production) data over its
             // MySQL port. Refuse the credential-less default: without this,
             // any process that can reach the port is Admin on that data.
-            let mut entries: Vec<(String, String, elyra_core::Privilege)> = Vec::new();
-            if let Some(u) = user {
-                entries.push((u, password, elyra_core::Privilege::Admin));
-            }
-            for spec in auth {
-                entries.push(parse_auth_spec(&spec)?);
-            }
+            let entries = bootstrap_accounts(user, password, auth)?;
             if entries.is_empty() && !elyra_server::env_flag("ELYRASQL_ALLOW_OPEN_AUTH") {
                 anyhow::bail!(
                     "refusing to start an unauthenticated replica listener. \
@@ -604,14 +712,7 @@ async fn run() -> anyhow::Result<()> {
                 std::process::exit(75);
             });
 
-            let auth = std::sync::Arc::new(
-                if entries.is_empty() {
-                    elyra_server::Auth::open()
-                } else {
-                    elyra_server::Auth::with_users(entries)
-                }
-                .with_db(db.clone()),
-            );
+            let auth = std::sync::Arc::new(auth_for(entries).with_db(db.clone()));
             let config = elyra_server::ServerConfig {
                 listen,
                 auth,
@@ -629,4 +730,21 @@ async fn run() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod startup_account_tests {
+    use super::{bootstrap_accounts, parse_auth_spec};
+
+    /// An account configured at startup must have a name: an empty one was
+    /// an administrator that a client sending an empty user name logged in
+    /// as.
+    #[test]
+    fn an_empty_startup_account_name_is_refused() {
+        assert!(parse_auth_spec(":pw:admin").is_err());
+        assert!(parse_auth_spec(":pw").is_err());
+        assert!(bootstrap_accounts(Some(String::new()), "pw".into(), vec![]).is_err());
+        assert!(parse_auth_spec("u:pw:read").is_ok());
+        assert!(bootstrap_accounts(Some("root".into()), "pw".into(), vec![]).is_ok());
+    }
 }

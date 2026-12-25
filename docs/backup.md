@@ -40,8 +40,10 @@ elyrasql backup --data /var/lib/elyrasql/elyra.edb --out /var/backups/elyra.edb
 elyrasql restore --input /var/backups/elyra.edb --data /var/lib/elyrasql/elyra.edb --force
 ```
 
-`restore` validates that the backup opens as a valid ElyraSQL database before
-copying it over the target.
+`restore` copies the backup next to the target, checks that the copy opens as
+an ElyraSQL database, and then renames it over the target. The backup file is
+only read, so a read-only backup restores too. A target that a running server
+has open is refused: stop the server first.
 
 ## Restoring a hot backup
 
@@ -79,7 +81,8 @@ SHOW BINARY LOGS;                       -- Log_name, File_size
 PURGE BINARY LOGS TO 'binlog.000010';   -- delete segments before this one
 ```
 
-Prune segments that predate your most recent full backup.
+Prune segments that predate your most recent full backup. The segment the
+server is writing to is never deleted, even when the name given is past it.
 
 ### Durability
 
@@ -120,9 +123,27 @@ elyrasql binlog-replay --data recovered.edb --binlog /var/lib/elyrasql/binlog --
 # or --until-lsn 421   (omit both to replay everything)
 ```
 
+A backup of a server with a binlog records the last LSN it holds, and replay
+starts after it; it records how far it got the same way, so a second replay
+carries on from there. A binlog that no longer holds the records right after
+the database's (its segments purged past the backup) is refused rather than
+applied over the gap.
+
 Replaying the whole binlog onto an empty file also reconstructs the full state
 from genesis. Combine periodic full backups with a continuous binlog for
 recovery to any moment.
+
+After a replay that stopped before the end of the binlog, start the recovered
+database with a new, empty binlog directory, and keep the old one elsewhere:
+
+```bash
+mv /var/lib/elyrasql/binlog /var/lib/elyrasql/binlog-before-recovery
+elyrasql serve --data recovered.edb --binlog /var/lib/elyrasql/binlog
+```
+
+Started on the old binlog, the server refuses to start, as it would apply the
+records the recovery left out. It refuses too when its binlog has no records
+right after the ones the database holds.
 
 !!! note "Not yet available"
     There is no incremental (block-level) backup. See
@@ -167,8 +188,12 @@ Things to know:
 - **A procedure created before 1.12.9 is dumped without its parameter types**,
   which were not recorded until then. ElyraSQL reads it back; MySQL does not.
   Drop and create it again to record them.
-- **Triggers and procedures are dumped with `DEFINER=`root`@`%``** and the
-  server's default `sql_mode`, which is what they run with.
+- **Triggers and routines are dumped with their definer** and `sql_mode`. The
+  definer has to be an account where the dump is restored: without it, a call,
+  and every write to a table with such a trigger, is 1449. The dump has no
+  accounts and no grants: give `EXECUTE` again to those who call the routines.
+  Routines from before 1.13.42 are dumped with `SQL SECURITY INVOKER`
+  and ``DEFINER=`root`@`%` ``, which is how they run.
 - **Into MySQL:** a `DATETIME` column declared without fractional seconds keeps
   them in ElyraSQL, and MySQL rounds them away on restore.
 
@@ -187,7 +212,7 @@ mysql -h elyrasql.example.com -P 3307 -u root -p elyra < shop.sql
 ```
 
 Tables, rows, indexes, foreign keys, views (with their definer and `SQL
-SECURITY`), triggers and stored procedures arrive as they were; this was
+SECURITY`), triggers, stored procedures and functions arrive as they were; this was
 checked with MySQL 8.4's `mysqldump`. The dump's version comments
 (`/*!50001 ... */`) and session settings run as they do in MySQL.
 
@@ -196,9 +221,5 @@ they are, arrive byte for byte. With `--databases`, the dump's `CREATE DATABASE
 IF NOT EXISTS ... DEFAULT CHARACTER SET ...` is accepted and changes nothing,
 as in MySQL for a database that exists.
 
-One thing to know:
-
-- **Stored functions are not supported yet.** A dump with `--routines`
-  contains every `CREATE FUNCTION`, and the restore stops at the first one.
-  Leave them out of the dump, or restore with `mysql --force`, which reports
-  each and carries on.
+Stored functions are restored since 1.13.39. Earlier versions stop
+at the first `CREATE FUNCTION` of a dump made with `--routines`.

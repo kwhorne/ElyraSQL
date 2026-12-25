@@ -1,0 +1,47 @@
+CREATE TABLE m1 (id INT PRIMARY KEY, a INT, s VARCHAR(9), UNIQUE KEY (a), KEY (s, a))
+= ok
+INSERT INTO m1 VALUES (1, NULL, 'x'), (2, 5, NULL), (3, 6, 'x')
+= ok
+CREATE TABLE m2 (a INT)
+= ok
+CREATE VIEW mv AS SELECT a FROM m1
+= ok
+CHECK TABLE m1, m2
+= elyra.m1 | check | status | OK
+= elyra.m2 | check | status | OK
+CHECK TABLE m1 QUICK
+= elyra.m1 | check | status | OK
+CHECK TABLE mv
+= elyra.mv | check | status | OK
+CHECK TABLE nope, m1
+= elyra.nope | check | Error | Table 'elyra.nope' doesn't exist
+= elyra.nope | check | status | Operation failed
+= elyra.m1 | check | status | OK
+CHECKSUM TABLE nope
+= elyra.nope | NULL
+CHECKSUM TABLE m1 QUICK
+= elyra.m1 | NULL
+CHECKSUM TABLE m2
+= elyra.m2 | 0
+REPAIR TABLE m1, m2
+= elyra.m1 | repair | note | The storage engine for the table doesn't support repair
+= elyra.m2 | repair | note | The storage engine for the table doesn't support repair
+REPAIR TABLE nope
+= elyra.nope | repair | Error | Table 'elyra.nope' doesn't exist
+= elyra.nope | repair | status | Operation failed
+ANALYZE TABLE m1, m2
+= elyra.m1 | analyze | status | OK
+= elyra.m2 | analyze | status | OK
+ANALYZE LOCAL TABLE m1
+= elyra.m1 | analyze | status | OK
+PREPARE st FROM 'CHECKSUM TABLE nope'
+= ok
+EXECUTE st
+= elyra.nope | NULL
+DROP TABLE m2
+= ok
+ALTER TABLE m1 DROP COLUMN a
+= ok
+CHECK TABLE mv
+= elyra.mv | check | Error | View 'elyra.mv' references invalid table(s) or column(s) or function(s) or definer/invoker of view lack rights to use them
+= elyra.mv | check | error | Corrupt

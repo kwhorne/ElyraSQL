@@ -77,6 +77,96 @@ pub struct TableDef {
     /// serialized `TableDef` remains backward compatible.
     #[serde(skip)]
     pub storage_generation: u64,
+    /// What the statement that made the table said beyond the above; under a
+    /// key of its own ([`tblextra_key`]) for the same reason.
+    #[serde(skip)]
+    pub extras: Box<TableExtras>,
+}
+
+/// The parts of a table's definition [`TableDef`] has no field for. Stored as
+/// JSON under [`tblextra_key`], so a later field needs no new key, and by
+/// name rather than position, so an older version's `ALTER TABLE`, which does
+/// not know of it, leaves the rest of it true. A table from before it was
+/// kept has none.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct TableExtras {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub columns: std::collections::BTreeMap<String, ColumnExtra>,
+    /// The CHECK constraints' names with their expressions as in
+    /// [`TableDef::checks`]. One without a name here goes by its number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub check_names: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub indexes: std::collections::BTreeMap<String, IndexExtra>,
+}
+
+/// What an index was declared with that changes no answer: ElyraSQL indexes
+/// whole values, read in either direction.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct IndexExtra {
+    /// Each key part's prefix length, and whether it is `DESC`; empty when no
+    /// part has either.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<(Option<u32>, bool)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub invisible: bool,
+    /// Made for a foreign key that no index served; it goes when one does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub implied: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct ColumnExtra {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub comment: String,
+    /// `ON UPDATE CURRENT_TIMESTAMP[(n)]`, as SQL text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_update: Option<String>,
+    /// A generated column declared STORED or VIRTUAL; `None` where not known.
+    /// Its values are stored either way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stored: Option<bool>,
+}
+
+impl TableExtras {
+    pub fn is_empty(&self) -> bool {
+        *self == TableExtras::default()
+    }
+
+    pub fn column(&self, name: &str) -> Option<&ColumnExtra> {
+        self.columns.get(&name.to_lowercase())
+    }
+
+    pub fn index(&self, name: &str) -> Option<&IndexExtra> {
+        self.indexes.get(&name.to_lowercase())
+    }
+
+    /// Record `extra` for index `name`, replacing what it had.
+    pub fn set_index(&mut self, name: &str, extra: IndexExtra) {
+        let name = name.to_lowercase();
+        if extra == IndexExtra::default() {
+            self.indexes.remove(&name);
+        } else {
+            self.indexes.insert(name, extra);
+        }
+    }
+
+    /// Record `extra` for column `name`, replacing what it had.
+    pub fn set_column(&mut self, name: &str, extra: ColumnExtra) {
+        let name = name.to_lowercase();
+        if extra == ColumnExtra::default() {
+            self.columns.remove(&name);
+        } else {
+            self.columns.insert(name, extra);
+        }
+    }
+}
+
+/// Where a table's [`TableExtras`] are; absent when it has none.
+pub fn tblextra_key(table: &str) -> Vec<u8> {
+    format!("tblextra::{table}").into_bytes()
 }
 
 /// A FOREIGN KEY: `columns` in this table reference `ref_columns` of
@@ -102,7 +192,26 @@ pub enum RefAction {
     SetNull,
 }
 
+/// Keys to write with their values, and keys to delete.
+pub type Writes = (Vec<(Vec<u8>, Vec<u8>)>, Vec<Vec<u8>>);
+
 impl TableDef {
+    /// The writes that store this definition: the catalog entry, and its
+    /// extras or their removal.
+    pub fn stored(&self) -> Result<Writes> {
+        let mut puts = vec![(catalog_key(&self.name), self.encode()?)];
+        let mut deletes = Vec::new();
+        let key = tblextra_key(&self.name);
+        if self.extras.is_empty() {
+            deletes.push(key);
+        } else {
+            let json = serde_json::to_vec(&self.extras)
+                .map_err(|e| Error::Storage(format!("definition of '{}': {e}", self.name)))?;
+            puts.push((key, json));
+        }
+        Ok((puts, deletes))
+    }
+
     pub fn storage_name(&self) -> String {
         storage_name(&self.name, self.storage_generation)
     }
@@ -119,6 +228,19 @@ impl TableDef {
 
     pub fn has_pk(&self) -> bool {
         !self.pk_cols.is_empty()
+    }
+
+    /// Whether any of `cols` is a JSON column. MySQL refuses a key on one
+    /// (3152); an index on JSON that an older ElyraSQL built keys documents
+    /// by their text, so `1` and `1.0` miss each other, and the planner must
+    /// not answer from it.
+    pub fn has_json_col(&self, cols: &[usize]) -> bool {
+        cols.iter().any(|&i| {
+            self.schema
+                .columns
+                .get(i)
+                .is_some_and(|c| matches!(c.ty, elyra_core::ColumnType::Json))
+        })
     }
 
     /// Collation of column `i` (default `Ci`).
@@ -173,10 +295,18 @@ impl TableDef {
                 // Filled in by `load` from the declared-type sidecar, which is
                 // a separate storage key and so not reachable from here.
                 character_max_length: None,
+                long_text: false,
                 fractional_digits: None,
                 year: false,
+                bit: None,
+                bit_item: None,
                 zerofill: false,
                 hybrid: false,
+                declared_int: None,
+                number: None,
+                members: None,
+                interval_text: None,
+                coercibility: None,
             })
             .collect::<Vec<_>>();
         for (column, metadata) in self.schema.columns.iter_mut().zip(metadata) {
@@ -314,7 +444,104 @@ pub struct ProcSource {
     pub definition: String,
     /// When it was created, in whole seconds, as microseconds since the epoch.
     pub created: i64,
+    /// The sql_mode of the session that created it, which its body runs
+    /// under. `None` for one stored before ElyraSQL recorded it; see
+    /// [`ProcSource::sql_mode`].
+    pub sql_mode: Option<String>,
+    /// The account it runs as with `SQL SECURITY DEFINER`, `user@host`.
+    /// `None` for one stored before ElyraSQL recorded it, which runs with
+    /// the rights of whoever calls it (see `runas`).
+    pub definer: Option<String>,
+    /// What `ALTER PROCEDURE` or `ALTER FUNCTION` changed of what
+    /// `definition` says.
+    pub altered: Altered,
+    /// When that was, as `created` is; `None` if it never was.
+    pub modified: Option<i64>,
 }
+
+/// The characteristics `ALTER PROCEDURE` and `ALTER FUNCTION` gave a routine:
+/// `None` leaves what its `CREATE` said.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Altered {
+    /// The COMMENT, a string literal as written.
+    pub comment: Option<String>,
+    /// `NO SQL`, `READS SQL DATA`, ...
+    pub data_access: Option<String>,
+    /// `SQL SECURITY INVOKER`, or `DEFINER`.
+    pub invoker: Option<bool>,
+}
+
+/// [`ProcSource`] as ElyraSQL 1.13.35 to 1.13.41 stored it.
+#[derive(Deserialize)]
+struct ProcSourceV2 {
+    name: String,
+    definition: String,
+    created: i64,
+    sql_mode: Option<String>,
+}
+
+/// [`ProcSource`] as ElyraSQL 1.13.34 and older stored it. bincode encodes a
+/// struct's fields one after the other, with nothing to mark a missing one,
+/// so a record of this shape fails to decode as the new one -- it ends where
+/// the mode would start -- and is read as this instead. An older version
+/// reading a new record stops after `created` and never sees the mode.
+#[derive(Deserialize)]
+struct ProcSourceV1 {
+    name: String,
+    definition: String,
+    created: i64,
+}
+
+impl ProcSource {
+    /// The mode its body runs under: the one recorded, or for a procedure
+    /// from before modes were recorded, the default of that time, which it
+    /// has always run under.
+    pub fn sql_mode(&self) -> &str {
+        self.sql_mode
+            .as_deref()
+            .unwrap_or(crate::session::LEGACY_ROUTINE_SQL_MODE)
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<ProcSource> {
+        if let Ok(source) = bincode::deserialize::<ProcSource>(bytes) {
+            return Some(source);
+        }
+        if let Ok(old) = bincode::deserialize::<ProcSourceV2>(bytes) {
+            return Some(ProcSource {
+                sql_mode: old.sql_mode,
+                ..ProcSource::unrecorded(old.name, old.definition, old.created)
+            });
+        }
+        let old: ProcSourceV1 = bincode::deserialize(bytes).ok()?;
+        Some(ProcSource::unrecorded(
+            old.name,
+            old.definition,
+            old.created,
+        ))
+    }
+
+    /// A routine of which no more was recorded.
+    pub(crate) fn unrecorded(name: String, definition: String, created: i64) -> ProcSource {
+        ProcSource {
+            name,
+            definition,
+            created,
+            sql_mode: None,
+            definer: None,
+            altered: Altered::default(),
+            modified: None,
+        }
+    }
+}
+
+/// The key of the stored function `name`: its [`ProcSource`], whose
+/// definition is everything after the name in its `CREATE FUNCTION`.
+pub fn func_key(name: &str) -> Vec<u8> {
+    [FUNCTION_PREFIX, name.to_ascii_lowercase().as_bytes()].concat()
+}
+
+/// The prefix of every [`func_key`].
+pub const FUNCTION_PREFIX: &[u8] = b"sys::func::";
 
 pub fn procsrc_key(name: &str) -> Vec<u8> {
     format!("sys::procsrc::{}", name.to_ascii_lowercase()).into_bytes()
@@ -323,7 +550,7 @@ pub fn procsrc_key(name: &str) -> Vec<u8> {
 /// The recorded source of procedure `name`, if it has one.
 pub async fn load_proc_source(db: &Session, name: &str) -> Result<Option<ProcSource>> {
     match db.get(procsrc_key(name)).await? {
-        Some(bytes) => Ok(bincode::deserialize(&bytes).ok()),
+        Some(bytes) => Ok(ProcSource::decode(&bytes)),
         None => Ok(None),
     }
 }
@@ -345,6 +572,158 @@ pub struct TriggerDef {
     pub before: bool,
     pub event: TrigEvent,
     pub body: String,
+    /// The sql_mode of the session that created it, which its body runs
+    /// under; `None` for one stored before ElyraSQL recorded it. A record
+    /// that ends before it is the older layout, [`TriggerDefV1`].
+    pub sql_mode: Option<String>,
+    /// The account it runs as, `user@host`; `None` for one stored before
+    /// ElyraSQL recorded it, which runs as the server's administrator, as it
+    /// always has.
+    pub definer: Option<String>,
+    /// When it was created, as microseconds since the epoch.
+    pub created: Option<i64>,
+    /// Its place among the table's triggers of its timing and event, from 1;
+    /// 0 for one stored before ElyraSQL recorded it (see [`in_order`]).
+    pub order: u32,
+}
+
+/// [`TriggerDef`] as ElyraSQL 1.13.35 to 1.13.41 stored it.
+#[derive(Deserialize)]
+struct TriggerDefV2 {
+    name: String,
+    table: String,
+    before: bool,
+    event: TrigEvent,
+    body: String,
+    sql_mode: Option<String>,
+}
+
+/// [`TriggerDef`] as ElyraSQL 1.13.34 and older stored it; see
+/// [`ProcSourceV1`] for how the two layouts are told apart.
+#[derive(Deserialize)]
+struct TriggerDefV1 {
+    name: String,
+    table: String,
+    before: bool,
+    event: TrigEvent,
+    body: String,
+}
+
+impl TriggerDef {
+    /// The mode its body runs under: the one recorded, or for a trigger from
+    /// before modes were recorded, the default of that time.
+    pub fn sql_mode(&self) -> &str {
+        self.sql_mode
+            .as_deref()
+            .unwrap_or(crate::session::LEGACY_ROUTINE_SQL_MODE)
+    }
+
+    /// A stored trigger, in either layout.
+    pub fn decode(bytes: &[u8]) -> Option<TriggerDef> {
+        if let Ok(trigger) = bincode::deserialize::<TriggerDef>(bytes) {
+            return Some(trigger);
+        }
+        let old: TriggerDefV2 = bincode::deserialize(bytes).ok().or_else(|| {
+            let old: TriggerDefV1 = bincode::deserialize(bytes).ok()?;
+            Some(TriggerDefV2 {
+                name: old.name,
+                table: old.table,
+                before: old.before,
+                event: old.event,
+                body: old.body,
+                sql_mode: None,
+            })
+        })?;
+        Some(TriggerDef {
+            name: old.name,
+            table: old.table,
+            before: old.before,
+            event: old.event,
+            body: old.body,
+            sql_mode: old.sql_mode,
+            definer: None,
+            created: None,
+            order: 0,
+        })
+    }
+
+    /// Whether it and `other` run for the same timing and event.
+    fn runs_with(&self, other: &TriggerDef) -> bool {
+        self.before == other.before && self.event == other.event
+    }
+}
+
+/// A table's `triggers`, read by name, in the order they run in: BEFORE and
+/// AFTER, INSERT, UPDATE and DELETE each by [`TriggerDef::order`], those
+/// without one first, by name, as they ran before there was one.
+pub(crate) fn in_order(mut triggers: Vec<TriggerDef>) -> Vec<TriggerDef> {
+    // Stable: equal orders stay in the order of their names.
+    triggers.sort_by_key(|t| (t.event as u8, !t.before, t.order));
+    triggers
+}
+
+/// `t`'s place among `triggers`, those of its table and timing and event
+/// numbered from 1: `ACTION_ORDER`.
+pub(crate) fn action_order(triggers: &[TriggerDef], t: &TriggerDef) -> usize {
+    1 + triggers
+        .iter()
+        .filter(|other| other.table.eq_ignore_ascii_case(&t.table) && other.runs_with(t))
+        .take_while(|other| !other.name.eq_ignore_ascii_case(&t.name))
+        .count()
+}
+
+/// Put `t` among `triggers`, its table's in order: last, or beside the one
+/// `beside` names -- after it, or before it. Returns the ones whose place
+/// changes, `t` among them; `None` when there is no such trigger of its
+/// timing and event. A trigger of `t`'s own name is replaced, in its place
+/// unless `beside` gives another.
+pub(crate) fn place(
+    triggers: &[TriggerDef],
+    t: &TriggerDef,
+    beside: Option<(bool, &str)>,
+) -> Option<Vec<TriggerDef>> {
+    let named = |other: &TriggerDef, name: &str| other.name.eq_ignore_ascii_case(name);
+    let mut group: Vec<TriggerDef> = triggers
+        .iter()
+        .filter(|other| other.runs_with(t))
+        .cloned()
+        .collect();
+    let replaced = group.iter().position(|other| named(other, &t.name));
+    if let Some(at) = replaced {
+        group.remove(at);
+    }
+    let at = match beside {
+        Some((after, name)) => {
+            let at = group.iter().position(|other| named(other, name))?;
+            at + usize::from(after)
+        }
+        None => replaced.unwrap_or(group.len()),
+    };
+    group.insert(at, t.clone());
+    Some(renumbered(group, Some(&t.name)))
+}
+
+/// The triggers whose place changes when `t` goes.
+pub(crate) fn close_gap(triggers: &[TriggerDef], t: &TriggerDef) -> Vec<TriggerDef> {
+    let group = triggers
+        .iter()
+        .filter(|other| other.runs_with(t) && !other.name.eq_ignore_ascii_case(&t.name))
+        .cloned()
+        .collect();
+    renumbered(group, None)
+}
+
+/// `group` numbered from 1: the ones whose number was another, and `always`.
+fn renumbered(group: Vec<TriggerDef>, always: Option<&str>) -> Vec<TriggerDef> {
+    group
+        .into_iter()
+        .zip(1..)
+        .filter_map(|(mut t, order)| {
+            let changes = t.order != order || always == Some(t.name.as_str());
+            t.order = order;
+            changes.then_some(t)
+        })
+        .collect()
 }
 
 fn trigger_prefix(table: &str) -> Vec<u8> {
@@ -376,10 +755,12 @@ pub async fn load_triggers(db: &Session, table: &str) -> Result<Vec<TriggerDef>>
     }
     let prefix = trigger_prefix(table);
     let batch = db.scan_batch(prefix, None, 4096).await?;
-    let triggers: Vec<TriggerDef> = batch
-        .iter()
-        .filter_map(|(_, v)| bincode::deserialize(v).ok())
-        .collect();
+    let triggers = in_order(
+        batch
+            .iter()
+            .filter_map(|(_, v)| TriggerDef::decode(v))
+            .collect(),
+    );
     if db.schema_cache_ok() {
         trigger_cache()
             .write()
@@ -395,7 +776,7 @@ pub async fn stored_triggers(db: &Session, table: &str) -> Result<Vec<(Vec<u8>, 
     let batch = db.scan_batch(trigger_prefix(table), None, 4096).await?;
     Ok(batch
         .into_iter()
-        .filter_map(|(key, value)| Some((key, bincode::deserialize(&value).ok()?)))
+        .filter_map(|(key, value)| Some((key, TriggerDef::decode(&value)?)))
         .collect())
 }
 
@@ -429,7 +810,7 @@ pub async fn find_trigger(db: &Session, name: &str) -> Result<Option<TriggerDef>
     if let Some(table) = db.get(trigname_key(name)).await? {
         let table = String::from_utf8_lossy(&table).into_owned();
         if let Some(v) = db.get(trigger_key(&table, name)).await? {
-            return Ok(bincode::deserialize(&v).ok());
+            return Ok(TriggerDef::decode(&v));
         }
     }
     // Legacy fallback: scan (bounded) for triggers without an index entry.
@@ -438,7 +819,7 @@ pub async fn find_trigger(db: &Session, name: &str) -> Result<Option<TriggerDef>
         .scan_batch(b"sys::trigger::".to_vec(), None, 100_000)
         .await?;
     for (_, v) in &batch {
-        if let Ok(t) = bincode::deserialize::<TriggerDef>(v) {
+        if let Some(t) = TriggerDef::decode(v) {
             if t.name.eq_ignore_ascii_case(&want) {
                 return Ok(Some(t));
             }
@@ -490,16 +871,84 @@ pub fn colwidth_key(table: &str) -> Vec<u8> {
 /// encoding. The execution schema intentionally remains compact: it records
 /// only the storage type, while this sidecar retains the information schema
 /// and `SHOW` need to report the original MySQL family and modifiers.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Stored as [`ColumnDeclarations::encode`] writes it: the declarations, then
+/// one byte of flags per column (see [`ColumnDeclaration::unlimited_text`]).
+/// A sidecar from before the flags is the declarations alone; it decodes with
+/// every `text` unlimited. A release from before the flags reads the newer
+/// layout too, as bincode leaves the trailing flags unread.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ColumnDeclarations {
     /// Parallel to `schema.columns`. An older sidecar may be shorter; callers
     /// fall back to the storage type for an absent entry.
     pub columns: Vec<ColumnDeclaration>,
 }
 
+/// [`ColumnDeclaration::unlimited_text`] in a column's flags byte.
+const UNLIMITED_TEXT: u8 = 1;
+
+impl ColumnDeclarations {
+    /// The sidecar's stored bytes: the declarations, then their flags.
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        let flags: Vec<u8> = self
+            .columns
+            .iter()
+            .map(|column| {
+                if column.unlimited_text {
+                    UNLIMITED_TEXT
+                } else {
+                    0
+                }
+            })
+            .collect();
+        bincode::serialize(&(&self.columns, flags))
+            .map_err(|e| Error::Storage(format!("column declarations: {e}")))
+    }
+
+    /// A DOUBLE has 22 digits, as MySQL reports it. It was declared with 53,
+    /// its bits.
+    fn with_double_digits(mut self) -> Self {
+        for column in &mut self.columns {
+            if column.data_type == "double" && column.numeric_scale.is_none() {
+                column.numeric_precision = Some(22);
+            }
+        }
+        self
+    }
+
+    /// The declarations [`encode`](Self::encode) wrote, or a sidecar from
+    /// before the flags: there a `text` was also what a spatial column, an
+    /// ENUM or SET and some `CREATE TABLE ... SELECT` columns were declared
+    /// as, so every `text` in it is unlimited. `None` for bytes that are
+    /// neither.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        // The older layout ends where the flags would start, so it never
+        // reads as the newer one.
+        if let Ok((mut columns, flags)) =
+            bincode::deserialize::<(Vec<ColumnDeclaration>, Vec<u8>)>(bytes)
+        {
+            for (i, column) in columns.iter_mut().enumerate() {
+                column.unlimited_text = match flags.get(i) {
+                    Some(flags) => flags & UNLIMITED_TEXT != 0,
+                    None => column.data_type == "text",
+                };
+            }
+            return Some(Self { columns }.with_double_digits());
+        }
+        let mut columns: Vec<ColumnDeclaration> = bincode::deserialize(bytes).ok()?;
+        for column in &mut columns {
+            column.unlimited_text = column.data_type == "text";
+        }
+        Some(Self { columns }.with_double_digits())
+    }
+}
+
 /// The pieces of a declared MySQL type exposed by `SHOW COLUMNS` and
 /// `information_schema.COLUMNS`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+///
+/// Two declarations are equal when they describe the same type: the
+/// [`unlimited_text`](Self::unlimited_text) flag is left out.
+#[derive(Debug, Clone, Serialize, Deserialize, Eq)]
 pub struct ColumnDeclaration {
     /// Canonical lowercase base type, such as `varchar` or `decimal`.
     pub data_type: String,
@@ -512,9 +961,109 @@ pub struct ColumnDeclaration {
     pub numeric_precision: Option<u64>,
     /// Decimal scale for exact numeric columns, when defined.
     pub numeric_scale: Option<u64>,
+    /// A `text` that is not known to be a TEXT, so it holds a value of any
+    /// length instead of 65,535 bytes: one from a sidecar written before
+    /// spatial columns, ENUM/SET and `CREATE TABLE ... SELECT` columns had
+    /// declarations of their own, or one typed only by its storage. Its
+    /// rows may be a geometry's WKT longer than a TEXT holds. Not part of
+    /// the declaration's own encoding ([`ColumnDeclarations`] stores it).
+    #[serde(skip)]
+    pub unlimited_text: bool,
+}
+
+impl PartialEq for ColumnDeclaration {
+    fn eq(&self, other: &Self) -> bool {
+        self.data_type == other.data_type
+            && self.column_type == other.column_type
+            && self.character_maximum_length == other.character_maximum_length
+            && self.numeric_precision == other.numeric_precision
+            && self.numeric_scale == other.numeric_scale
+    }
 }
 
 impl ColumnDeclaration {
+    /// Give `column`, a column of this type, what its results are sent with.
+    pub(crate) fn describe(&self, column: &mut elyra_core::ColumnDef, time_marked: bool) {
+        let metadata = &mut column.result_metadata;
+        metadata.character_max_length = self
+            .character_maximum_length
+            .and_then(|length| u32::try_from(length).ok());
+        metadata.long_text = self.data_type.ends_with("text") || self.data_type.ends_with("blob");
+        metadata.fractional_digits = self.fractional_digits(time_marked);
+        metadata.year = self.data_type == "year";
+        metadata.zerofill = metadata.year;
+        metadata.bit = match self.data_type.as_str() {
+            "bit" => self.numeric_precision.and_then(|n| u8::try_from(n).ok()),
+            _ => None,
+        };
+        metadata.declared_int = self.declared_int(&column.ty);
+        metadata.number = crate::numtype::declared_number(self);
+        metadata.members = self.members();
+    }
+
+    /// The narrower-than-BIGINT integer type of a column stored as an
+    /// integer, and its display width as MySQL reports it: the `1` of
+    /// `tinyint(1)`, else 4 for a `tinyint`, 6 for a `smallint`, 9 for a
+    /// `mediumint` and 11 for an `int`, one less unsigned. `None` for a
+    /// BIGINT, any other column, and a BOOL, which has its own type.
+    /// An ENUM's or SET's members, read back from `enum('a','b')`.
+    pub fn members(&self) -> Option<elyra_core::Members> {
+        let set = match self.data_type.as_str() {
+            "enum" => false,
+            "set" => true,
+            _ => return None,
+        };
+        let inner = self.column_type.split_once('(')?.1.strip_suffix(')')?;
+        let mut names = Vec::new();
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c != '\'' {
+                continue;
+            }
+            let mut name = String::new();
+            loop {
+                match chars.next()? {
+                    '\'' if chars.peek() == Some(&'\'') => {
+                        chars.next();
+                        name.push('\'');
+                    }
+                    '\'' => break,
+                    c => name.push(c),
+                }
+            }
+            names.push(name);
+        }
+        Some(elyra_core::Members::intern(set, names))
+    }
+
+    pub fn declared_int(&self, ty: &elyra_core::ColumnType) -> Option<elyra_core::DeclaredInt> {
+        use elyra_core::IntKind;
+        if !matches!(
+            ty,
+            elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
+        ) {
+            return None;
+        }
+        let (kind, signed_width) = match self.data_type.as_str() {
+            "tinyint" => (IntKind::Tiny, 4),
+            "smallint" => (IntKind::Short, 6),
+            "mediumint" => (IntKind::Medium, 9),
+            "int" => (IntKind::Long, 11),
+            _ => return None,
+        };
+        let unsigned = self.column_type.contains("unsigned");
+        let declared = self
+            .column_type
+            .strip_prefix(self.data_type.as_str())
+            .and_then(|rest| rest.strip_prefix('('))
+            .and_then(|rest| rest.split_once(')'))
+            .and_then(|(width, _)| width.parse().ok());
+        Some(elyra_core::DeclaredInt {
+            kind,
+            width: declared.unwrap_or(signed_width - u8::from(unsigned)),
+        })
+    }
+
     /// The fractional-second digits of a DATETIME, TIMESTAMP or TIME column:
     /// `n` of `datetime(n)`, 0 without one. `None` for any other type.
     /// `time_marked`: the table has [`coldecl_time_key`].
@@ -536,49 +1085,6 @@ impl ColumnDeclaration {
                 .and_then(|(digits, _)| digits.trim().parse::<u8>().ok())
                 .map_or(0, |n| n.min(6)),
         )
-    }
-}
-
-#[cfg(test)]
-mod fractional_digit_tests {
-    use super::ColumnDeclaration;
-
-    fn declared(data_type: &str, column_type: &str) -> ColumnDeclaration {
-        ColumnDeclaration {
-            data_type: data_type.into(),
-            column_type: column_type.into(),
-            character_maximum_length: None,
-            numeric_precision: None,
-            numeric_scale: None,
-        }
-    }
-
-    #[test]
-    fn declared_digits_and_older_plain_time() {
-        assert_eq!(
-            declared("datetime", "datetime(3)").fractional_digits(false),
-            Some(3)
-        );
-        assert_eq!(
-            declared("datetime", "datetime").fractional_digits(false),
-            Some(0)
-        );
-        assert_eq!(
-            declared("timestamp", "timestamp(6)").fractional_digits(false),
-            Some(6)
-        );
-        assert_eq!(
-            declared("time", "time(2)").fractional_digits(false),
-            Some(2)
-        );
-        // A table from before 1.13.15 declared `TIME(2)` as plain `time` too.
-        assert_eq!(declared("time", "time").fractional_digits(false), None);
-        assert_eq!(declared("time", "time").fractional_digits(true), Some(0));
-        assert_eq!(declared("date", "date").fractional_digits(true), None);
-        assert_eq!(
-            declared("varchar", "varchar(3)").fractional_digits(true),
-            None
-        );
     }
 }
 
@@ -626,7 +1132,7 @@ pub async fn load_table_comment(db: &Session, table: &str) -> Result<String> {
 /// stay readable and retain their pre-existing storage semantics.
 pub async fn load_declarations(db: &Session, table: &str) -> Result<Option<ColumnDeclarations>> {
     match crate::schemacache::get(db, coldecl_key(table)).await? {
-        Some(bytes) => Ok(bincode::deserialize(&bytes).ok()),
+        Some(bytes) => Ok(ColumnDeclarations::decode(&bytes)),
         None => Ok(None),
     }
 }
@@ -644,6 +1150,23 @@ pub async fn load_widths(db: &Session, table: &str) -> Result<Option<ColumnWidth
 /// in a normal table of the same name).
 pub fn matview_key(name: &str) -> Vec<u8> {
     format!("matview::{name}").into_bytes()
+}
+
+/// Storage key for the sql_mode a materialized view's query runs under on
+/// every refresh: the one of the session that created it. A view stored
+/// before it was recorded has none, and refreshes under the default of that
+/// time ([`crate::session::LEGACY_ROUTINE_SQL_MODE`]). Not under `matview::`,
+/// whose keys are the views.
+pub fn matview_mode_key(name: &str) -> Vec<u8> {
+    format!("matviewmode::{name}").into_bytes()
+}
+
+/// The sql_mode materialized view `name` refreshes under.
+pub async fn matview_sql_mode(db: &Session, name: &str) -> Result<String> {
+    Ok(match db.get(matview_mode_key(name)).await? {
+        Some(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        None => crate::session::LEGACY_ROUTINE_SQL_MODE.to_string(),
+    })
 }
 
 /// Storage key for a materialized view's base-table dependencies + the write
@@ -673,6 +1196,31 @@ pub struct PartitionSpec {
     /// HASH partition count (0 for RANGE/LIST).
     #[serde(default)]
     pub hash_count: u32,
+    /// The partitioning as it was written. `None` for a table made before
+    /// 1.13.42, which kept only whole numbers over a column. Last, so an older
+    /// version reads the record without it.
+    pub source: Option<PartitionSource>,
+}
+
+/// What `PARTITION BY` says (see `crate::partdef`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PartitionSource {
+    /// What is between its parentheses.
+    pub expr: String,
+    /// `RANGE COLUMNS` or `LIST COLUMNS`.
+    pub columns: bool,
+    /// Each RANGE or LIST partition's values, as SQL: `MAXVALUE` and `NULL`
+    /// too.
+    pub bounds: Vec<Vec<String>>,
+}
+
+/// [`PartitionSpec`] as versions before 1.13.42 stored it.
+#[derive(Deserialize)]
+struct PartitionSpecV1 {
+    method: String,
+    column: String,
+    parts: Vec<PartitionDef>,
+    hash_count: u32,
 }
 
 pub fn partmeta_key(table: &str) -> Vec<u8> {
@@ -682,7 +1230,20 @@ pub fn partmeta_key(table: &str) -> Vec<u8> {
 /// Load a table's partitioning scheme, if partitioned.
 pub async fn load_partspec(db: &Session, table: &str) -> Result<Option<PartitionSpec>> {
     match db.get(partmeta_key(table)).await? {
-        Some(b) => Ok(bincode::deserialize(&b).ok()),
+        Some(b) => {
+            if let Ok(spec) = bincode::deserialize(&b) {
+                return Ok(Some(spec));
+            }
+            let old: PartitionSpecV1 =
+                bincode::deserialize(&b).map_err(|e| Error::Storage(e.to_string()))?;
+            Ok(Some(PartitionSpec {
+                method: old.method,
+                column: old.column,
+                parts: old.parts,
+                hash_count: old.hash_count,
+                source: None,
+            }))
+        }
         None => Ok(None),
     }
 }
@@ -787,6 +1348,7 @@ pub fn cache_tag() -> CacheTag {
 
 const FEATURE_MATVIEWS: u8 = 0;
 const FEATURE_COLGRANTS: u8 = 1;
+const FEATURE_TRIGGERS: u8 = 2;
 
 #[allow(clippy::type_complexity)]
 fn feature_cache() -> &'static std::sync::RwLock<std::collections::HashMap<(u64, u8), (u64, bool)>>
@@ -830,6 +1392,11 @@ pub async fn matviews_exist(sess: &Session) -> bool {
     feature_exists(sess, FEATURE_MATVIEWS, b"matview::").await
 }
 
+/// Whether any trigger exists.
+pub async fn triggers_exist(sess: &Session) -> bool {
+    feature_exists(sess, FEATURE_TRIGGERS, b"sys::trigger::").await
+}
+
 /// Whether any per-column grant exists.
 pub async fn colgrants_exist(sess: &Session) -> bool {
     feature_exists(sess, FEATURE_COLGRANTS, b"sys::colgrant::").await
@@ -864,7 +1431,11 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
         }
     }
     let mut values = db
-        .multi_get(vec![catalog_key(table), generation_key(table)])
+        .multi_get(vec![
+            catalog_key(table),
+            generation_key(table),
+            tblextra_key(table),
+        ])
         .await?
         .into_iter();
     let mut def = match values.next().flatten() {
@@ -882,6 +1453,10 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
         .and_then(|bytes| bytes.as_slice().try_into().ok())
         .map(u64::from_le_bytes)
         .unwrap_or(0);
+    if let Some(bytes) = values.next().flatten() {
+        def.extras = serde_json::from_slice(&bytes)
+            .map_err(|e| Error::Storage(format!("definition of table '{table}': {e}")))?;
+    }
     // Declared widths live in their own key, so they are merged in here rather
     // than in `TableDef::decode`. The result is cached with the definition, so
     // this costs one extra read per cache miss, not per query.
@@ -895,12 +1470,7 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             .iter_mut()
             .zip(declarations.columns.iter())
         {
-            column.result_metadata.character_max_length = declaration
-                .character_maximum_length
-                .and_then(|length| u32::try_from(length).ok());
-            column.result_metadata.fractional_digits = declaration.fractional_digits(time_marked);
-            column.result_metadata.year = declaration.data_type == "year";
-            column.result_metadata.zerofill = column.result_metadata.year;
+            declaration.describe(column, time_marked);
         }
     }
     if db.schema_cache_ok() {
@@ -912,7 +1482,45 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
     Ok(def)
 }
 
-/// List all user table names (excluding internal temp relations), sorted.
+/// The tables with a foreign key to `parent`, in order. Only a definition that
+/// holds the name is decoded: a database has many tables, and every change of
+/// one asks this.
+pub async fn tables_referencing(db: &Session, parent: &str) -> Result<Vec<String>> {
+    const BATCH: usize = 4096;
+    let prefix = b"catalog::";
+    let mut names = Vec::new();
+    let mut after = None;
+    loop {
+        let batch = db.scan_batch(prefix.to_vec(), after.take(), BATCH).await?;
+        let last = batch.len() < BATCH;
+        after = batch.last().map(|(key, _)| key.clone());
+        for (key, value) in batch {
+            let holds_name = value
+                .windows(parent.len().max(1))
+                .any(|bytes| bytes.eq_ignore_ascii_case(parent.as_bytes()));
+            if !holds_name {
+                continue;
+            }
+            let name = String::from_utf8_lossy(&key[prefix.len()..]).into_owned();
+            if name.starts_with("__cte_") || crate::session::is_temp_table_name(&name) {
+                continue;
+            }
+            let references = TableDef::decode(&value)?
+                .foreign_keys
+                .iter()
+                .any(|key| key.ref_table.eq_ignore_ascii_case(parent));
+            if references {
+                names.push(name);
+            }
+        }
+        if last {
+            return Ok(names);
+        }
+    }
+}
+
+/// List all user table names, sorted: not the internal relations, nor any
+/// session's temporary tables, which no listing shows, as in MySQL.
 pub async fn list_tables(db: &Session) -> Result<Vec<String>> {
     // UPDATE and DELETE call this to find the foreign keys that point at their
     // table; it used to scan every table definition each time.
@@ -921,7 +1529,7 @@ pub async fn list_tables(db: &Session) -> Result<Vec<String>> {
         .await?
         .iter()
         .map(|k| String::from_utf8_lossy(&k[prefix.len()..]).into_owned())
-        .filter(|name| !name.starts_with("__cte_"))
+        .filter(|name| !name.starts_with("__cte_") && !crate::session::is_temp_table_name(name))
         .collect();
     names.sort();
     Ok(names)
@@ -942,4 +1550,48 @@ pub async fn list_views(db: &Session) -> Result<Vec<String>> {
 /// Check whether a table exists.
 pub async fn exists(db: &Session, table: &str) -> Result<bool> {
     Ok(db.get(catalog_key(table)).await?.is_some())
+}
+
+#[cfg(test)]
+mod fractional_digit_tests {
+    use super::ColumnDeclaration;
+
+    fn declared(data_type: &str, column_type: &str) -> ColumnDeclaration {
+        ColumnDeclaration {
+            data_type: data_type.into(),
+            column_type: column_type.into(),
+            character_maximum_length: None,
+            numeric_precision: None,
+            numeric_scale: None,
+            unlimited_text: false,
+        }
+    }
+
+    #[test]
+    fn declared_digits_and_older_plain_time() {
+        assert_eq!(
+            declared("datetime", "datetime(3)").fractional_digits(false),
+            Some(3)
+        );
+        assert_eq!(
+            declared("datetime", "datetime").fractional_digits(false),
+            Some(0)
+        );
+        assert_eq!(
+            declared("timestamp", "timestamp(6)").fractional_digits(false),
+            Some(6)
+        );
+        assert_eq!(
+            declared("time", "time(2)").fractional_digits(false),
+            Some(2)
+        );
+        // A table from before 1.13.15 declared `TIME(2)` as plain `time` too.
+        assert_eq!(declared("time", "time").fractional_digits(false), None);
+        assert_eq!(declared("time", "time").fractional_digits(true), Some(0));
+        assert_eq!(declared("date", "date").fractional_digits(true), None);
+        assert_eq!(
+            declared("varchar", "varchar(3)").fractional_digits(true),
+            None
+        );
+    }
 }

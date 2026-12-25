@@ -126,6 +126,24 @@ pub struct OkResponse {
 }
 
 pub use crate::errorcodes::ErrorKind;
+
+/// What an ERR packet names its error by: a code and an SQLSTATE. One of
+/// MySQL's own errors ([`ErrorKind`]) has both; `SIGNAL` raises any code with
+/// any SQLSTATE.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorCode {
+    pub code: u16,
+    pub sqlstate: [u8; 5],
+}
+
+impl From<ErrorKind> for ErrorCode {
+    fn from(kind: ErrorKind) -> Self {
+        ErrorCode {
+            code: kind as u16,
+            sqlstate: *kind.sqlstate(),
+        }
+    }
+}
 pub use crate::params::{ParamParser, ParamValue, Params};
 pub use crate::resultset::{InitWriter, QueryResultWriter, RowWriter, StatementMetaWriter};
 pub use crate::value::{decode::to_naive_datetime, ToMysqlValue, Value, ValueInner};
@@ -165,6 +183,13 @@ pub trait AsyncMysqlShim<W: Send> {
     fn version(&self) -> String {
         // 5.1.10 because that's what Ruby's ActiveRecord requires
         "5.1.10-alpha-msql-proxy".to_string()
+    }
+
+    /// The client's host as a refused login (1045) names it, MySQL's
+    /// `'u'@'host'`: `localhost` for a loopback client. `None` names the
+    /// user alone.
+    fn login_host(&self) -> Option<String> {
+        None
     }
 
     /// Connection id
@@ -220,11 +245,25 @@ pub trait AsyncMysqlShim<W: Send> {
         None
     }
 
+    /// The error for a refused authentication, when it is not MySQL's plain
+    /// 1045: a locked account whose password was right is 3118, as in MySQL.
+    /// Asked only after the authentication failed; it never lets a client in.
+    async fn login_refusal(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+        None
+    }
+
     /// `caching_sha2_password`: whether this account needs a password, so the
     /// full-authentication exchange must run (false for open mode / no-password
     /// accounts, which succeed immediately).
     async fn caching_sha2_requires_password(&self, _username: &[u8]) -> bool {
         true
+    }
+
+    /// `caching_sha2_password`: whether any password is accepted (a server
+    /// without accounts). Otherwise a password sent for an account that has
+    /// none is refused, as in MySQL.
+    fn caching_sha2_open(&self) -> bool {
+        false
     }
 
     /// `caching_sha2_password`: verify a cleartext password (obtained over TLS,
@@ -283,6 +322,40 @@ pub trait AsyncMysqlShim<W: Send> {
     where
         W: 'async_trait,
     {
+    }
+
+    /// The session's server status flags -- `SERVER_STATUS_IN_TRANS` while a
+    /// transaction is open, `SERVER_STATUS_AUTOCOMMIT` as autocommit is set --
+    /// for an OK packet the protocol layer writes itself: for `COM_PING`,
+    /// `COM_INIT_DB`, `COM_RESET_CONNECTION` and the end of authentication.
+    /// MySQL sends the real flags there as in any other OK packet, and a
+    /// client may ping only to read them.
+    fn status_flags(&self) -> StatusFlags {
+        StatusFlags::empty()
+    }
+
+    /// `COM_SET_OPTION`: the client turns multi-statements on (`true`,
+    /// `MYSQL_OPTION_MULTI_STATEMENTS_ON`) or off. A text of several
+    /// statements is refused while they are off, as in MySQL.
+    async fn on_set_option<'a>(&'a mut self, _multi_statements: bool)
+    where
+        W: 'async_trait,
+    {
+    }
+
+    /// `COM_STATISTICS`: MySQL's one line of server status, as `mysqladmin
+    /// status` prints it.
+    fn statistics(&self) -> String {
+        "Uptime: 0  Threads: 0  Questions: 0  Slow queries: 0  Opens: 0  \
+         Flush tables: 0  Open tables: 0  Queries per second avg: 0.000"
+            .to_string()
+    }
+
+    /// `COM_DEBUG`: whether the user may ask for it -- MySQL's `SUPER`.
+    /// Asynchronous, so an implementor can look the account's privileges up
+    /// when the command arrives.
+    async fn may_debug(&self) -> bool {
+        true
     }
 
     /// Called when the client issues a query for immediate execution.
@@ -396,6 +469,28 @@ pub struct AsyncMysqlIntermediary<B, S: AsyncRead + Unpin, W> {
     writer: packet_writer::PacketWriter<W>,
 }
 
+/// Whether to ask the client to answer again with the account's plugin (an
+/// Auth Switch Request). MySQL asks whenever the client answered with another
+/// plugin. It was asked only when the client sent no answer, so a client
+/// whose own plugin differs -- most often in a `COM_CHANGE_USER` -- had its
+/// answer checked as the wrong plugin's, and was refused. A client that names
+/// no plugin answered with `mysql_native_password`'s and cannot be asked.
+fn needs_auth_switch(expected: &str, client_plugin: &[u8], no_answer: bool) -> bool {
+    !expected.is_empty()
+        && client_plugin != expected.as_bytes()
+        && (no_answer || !client_plugin.is_empty())
+}
+
+/// MySQL's text for a refused login (1045).
+fn access_denied(username: &[u8], host: Option<String>, with_password: bool) -> String {
+    let host = host.map(|h| format!("@'{h}'")).unwrap_or_default();
+    format!(
+        "Access denied for user '{}'{host} (using password: {})",
+        String::from_utf8_lossy(username),
+        if with_password { "YES" } else { "NO" }
+    )
+}
+
 impl<B, R, W> AsyncMysqlIntermediary<B, R, W>
 where
     W: AsyncWrite + Send + Unpin,
@@ -429,16 +524,14 @@ where
             )
             .await?;
         if !authenticated {
-            let msg = format!(
-                "Access denied for user '{}'",
-                String::from_utf8_lossy(&change.username)
-            );
-            writers::write_err(
-                ErrorKind::ER_ACCESS_DENIED_ERROR,
-                msg.as_bytes(),
-                &mut self.writer,
-            )
-            .await?;
+            let (kind, msg) = match self.shim.login_refusal(&change.username).await {
+                Some(refusal) => refusal,
+                None => (
+                    ErrorKind::ER_ACCESS_DENIED_ERROR,
+                    access_denied(&change.username, self.shim.login_host(), true),
+                ),
+            };
+            writers::write_err(kind, msg.as_bytes(), &mut self.writer).await?;
             self.writer.flush_all().await?;
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg).into());
         }
@@ -451,6 +544,7 @@ where
             Some(Ok(db)) => {
                 let w = InitWriter {
                     client_capabilities: self.client_capabilities,
+                    status_flags: self.shim.status_flags(),
                     writer: &mut self.writer,
                 };
                 self.shim.on_init(db, w).await?;
@@ -459,7 +553,10 @@ where
                 writers::write_ok_packet(
                     &mut self.writer,
                     self.client_capabilities,
-                    OkResponse::default(),
+                    OkResponse {
+                        status_flags: self.shim.status_flags(),
+                        ..Default::default()
+                    },
                 )
                 .await?;
             }
@@ -487,10 +584,7 @@ where
             .to_string();
 
         // auth switch
-        if !auth_plugin_expect.is_empty()
-            && auth_response.is_empty()
-            && client_plugin != auth_plugin_expect.as_bytes()
-        {
+        if needs_auth_switch(&auth_plugin_expect, client_plugin, auth_response.is_empty()) {
             self.writer.set_seq(*seq + 1);
             self.writer.write_all(&[0xfe])?;
             self.writer.write_all(auth_plugin_expect.as_bytes())?;
@@ -547,13 +641,23 @@ where
             )
         };
 
+        // An empty password is sent as nothing, or as one NUL (as MySQL reads it).
+        let no_password = initial.is_empty() || initial == [0];
+        let requires = self.shim.caching_sha2_requires_password(username).await;
         // No password required (open mode / empty-password account).
-        if initial.is_empty() || !self.shim.caching_sha2_requires_password(username).await {
+        if no_password || !requires {
+            // A password sent for an account that has none is wrong, as in
+            // MySQL. It used to be let in: any password opened such an account.
+            if !no_password && !self.shim.caching_sha2_open() {
+                return Ok(false);
+            }
             // No password: skip fast_auth_success and let the caller send OK
-            // directly (the writer is already positioned at seq+1).
-            let ok = self.shim.caching_sha2_verify(username, b"").await
-                || !self.shim.caching_sha2_requires_password(username).await;
-            return Ok(ok);
+            // directly (the writer is already positioned at seq+1). Only the
+            // verification lets the client in: `requires` was read before
+            // it, and the account may have got a password, or gone, since.
+            // It used to count as success on its own (`|| !requires`), and
+            // such a login ran with no account at all, which reads everything.
+            return Ok(self.shim.caching_sha2_verify(username, b"").await);
         }
 
         // Request full authentication.
@@ -679,6 +783,11 @@ where
             // only asks for what the server offers.
             | CapabilityFlags::CLIENT_MULTI_RESULTS
             | CapabilityFlags::CLIENT_PS_MULTI_RESULTS
+            // Several statements in one query, for a client that asks, as
+            // MySQL offers it. A client that masks its flags with the
+            // server's (mysql_async does) would otherwise never ask, and be
+            // refused every such query.
+            | CapabilityFlags::CLIENT_MULTI_STATEMENTS
             // An UPDATE counts the rows it matched rather than changed, for a
             // client that asks: Django, Rails' mysql2 and Connector/J do.
             // Clients that mask their flags with the server's would not ask
@@ -702,7 +811,8 @@ where
         writer.write_all(&server_capabilities_vec[..2])?; // The lower 2 bytes of the Capabilities Flags, 0x42
                                                           // self.writer.write_all(&[0x00, 0x42])?;
         writer.write_all(&[0x21])?; // UTF8_GENERAL_CI
-        writer.write_all(&[0x00, 0x00])?; // status_flags
+                                    // status_flags: SERVER_STATUS_AUTOCOMMIT, as a new session has it.
+        writer.write_all(&StatusFlags::SERVER_STATUS_AUTOCOMMIT.bits().to_le_bytes())?;
         writer.write_all(&server_capabilities_vec[2..4])?; // The upper 2 bytes of the Capabilities Flags
 
         if default_auth_plugin.is_empty() {
@@ -839,7 +949,19 @@ where
             }
 
             self.client_capabilities = handshake.capabilities;
-            if let Some(username) = &handshake.username {
+            // A handshake without a user name is never let in unauthenticated.
+            let Some(username) = &handshake.username else {
+                let msg = access_denied(b"", self.shim.login_host(), false);
+                writers::write_err(
+                    ErrorKind::ER_ACCESS_DENIED_ERROR,
+                    msg.as_bytes(),
+                    &mut self.writer,
+                )
+                .await?;
+                self.writer.flush_all().await?;
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg).into());
+            };
+            {
                 let authenticated = self
                     .authenticate_client(
                         username,
@@ -850,22 +972,21 @@ where
                     )
                     .await?;
                 if !authenticated {
-                    let auth_plugin_expect = self
-                        .shim
-                        .auth_plugin_for_username(username)
-                        .await
-                        .to_string();
-                    let err_msg = format!(
-                        "Authenticate failed, user: {:?}, auth_plugin: {:?}",
-                        String::from_utf8_lossy(username),
-                        auth_plugin_expect,
-                    );
-                    writers::write_err(
-                        ErrorKind::ER_ACCESS_DENIED_NO_PASSWORD_ERROR,
-                        err_msg.as_bytes(),
-                        &mut self.writer,
-                    )
-                    .await?;
+                    // MySQL's 1045. It was 1698, MySQL's error for an
+                    // account that logs in without a password (`auth_socket`),
+                    // which clients do not take for a wrong password.
+                    let (kind, err_msg) = match self.shim.login_refusal(username).await {
+                        Some(refusal) => refusal,
+                        None => (
+                            ErrorKind::ER_ACCESS_DENIED_ERROR,
+                            access_denied(
+                                username,
+                                self.shim.login_host(),
+                                !handshake.auth_response.is_empty(),
+                            ),
+                        ),
+                    };
+                    writers::write_err(kind, err_msg.as_bytes(), &mut self.writer).await?;
                     self.writer.flush_all().await?;
                     return Err(io::Error::new(io::ErrorKind::PermissionDenied, err_msg).into());
                 }
@@ -882,6 +1003,7 @@ where
                 if let Some(Ok(db)) = handshake.db.as_ref().map(|x| std::str::from_utf8(x)) {
                     let w = InitWriter {
                         client_capabilities: self.client_capabilities,
+                        status_flags: self.shim.status_flags(),
                         writer: &mut self.writer,
                     };
                     self.shim.on_init(db, w).await?;
@@ -896,7 +1018,10 @@ where
                     writers::write_ok_packet(
                         &mut self.writer,
                         self.client_capabilities,
-                        OkResponse::default(),
+                        OkResponse {
+                            status_flags: self.shim.status_flags(),
+                            ..Default::default()
+                        },
                     )
                     .await?;
                 }
@@ -920,6 +1045,7 @@ where
                     match cmd.1 {
                         Command::Query(q) => {
                             if q.starts_with(b"SELECT @@") || q.starts_with(b"select @@") {
+                                let status = self.shim.status_flags();
                                 let w = QueryResultWriter::new(
                                     &mut self.writer,
                                     false,
@@ -942,7 +1068,7 @@ where
                                     b"max_allowed_packet" => {
                                         let mut w = w.start(cols).await?;
                                         w.write_row(iter::once(67108864u32)).await?;
-                                        w.finish().await?;
+                                        w.finish_with_status(status).await?;
                                     }
                                     _ => match ::std::str::from_utf8(q) {
                                         Ok(query) => self.shim.on_query(query, w).await?,
@@ -954,6 +1080,7 @@ where
                             {
                                 let w = InitWriter {
                                     client_capabilities: self.client_capabilities,
+                                    status_flags: self.shim.status_flags(),
                                     writer: &mut self.writer,
                                 };
                                 let schema = ::std::str::from_utf8(&q[b"USE ".len()..])
@@ -990,12 +1117,18 @@ where
                                 .await?;
                         }
                         Command::Execute { stmt, params } => {
-                            let state = stmts.get_mut(&stmt).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("asked to execute unknown statement {}", stmt),
+                            // An id the client never prepared, or closed, is
+                            // MySQL's 1243; it used to drop the connection.
+                            let Some(state) = stmts.get_mut(&stmt) else {
+                                writers::write_err(
+                                    ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                                    unknown_statement(stmt).as_bytes(),
+                                    &mut self.writer,
                                 )
-                            })?;
+                                .await?;
+                                self.writer.flush_all().await?;
+                                continue;
+                            };
                             if state.long_data_overflow {
                                 // Streamed parameter data went over
                                 // `max_allowed_packet`. COM_STMT_SEND_LONG_DATA has
@@ -1022,12 +1155,11 @@ where
                             }
                         }
                         Command::SendLongData { stmt, param, data } => {
-                            let state = stmts.get_mut(&stmt).ok_or_else(|| {
-                                io::Error::new(
-                                    io::ErrorKind::InvalidData,
-                                    format!("got long data packet for unknown statement {}", stmt),
-                                )
-                            })?;
+                            // No reply, as in MySQL: data for an unknown id is
+                            // dropped. It used to drop the connection.
+                            let Some(state) = stmts.get_mut(&stmt) else {
+                                continue;
+                            };
                             // Bound the accumulated parameter data. This command
                             // has no reply and the buffer is only cleared by an
                             // execute, so an unbounded stream that never executes
@@ -1047,6 +1179,7 @@ where
                             // see https://github.com/datafuselabs/databend/issues/4439
                             let ok_packet = OkResponse {
                                 header: 0xfe,
+                                status_flags: self.shim.status_flags(),
                                 ..Default::default()
                             };
                             writers::write_ok_packet(
@@ -1059,6 +1192,7 @@ where
                         Command::Init(schema) => {
                             let w = InitWriter {
                                 client_capabilities: self.client_capabilities,
+                                status_flags: self.shim.status_flags(),
                                 writer: &mut self.writer,
                             };
                             self.shim
@@ -1074,7 +1208,10 @@ where
                             writers::write_ok_packet(
                                 &mut self.writer,
                                 self.client_capabilities,
-                                OkResponse::default(),
+                                OkResponse {
+                                    status_flags: self.shim.status_flags(),
+                                    ..Default::default()
+                                },
                             )
                             .await?;
                         }
@@ -1087,7 +1224,10 @@ where
                             writers::write_ok_packet(
                                 &mut self.writer,
                                 self.client_capabilities,
-                                OkResponse::default(),
+                                OkResponse {
+                                    status_flags: self.shim.status_flags(),
+                                    ..Default::default()
+                                },
                             )
                             .await?;
                         }
@@ -1108,24 +1248,175 @@ where
                             self.shim.on_reset(true).await;
                             self.change_user(change, seq).await?;
                         }
+                        Command::SetOption(payload) => {
+                            // MySQL reads the option from the first two bytes and
+                            // answers an EOF packet; a shorter payload is malformed
+                            // and an option other than on (0) or off (1) unknown.
+                            match payload.get(..2).map(|b| u16::from_le_bytes([b[0], b[1]])) {
+                                Some(option @ (0 | 1)) => {
+                                    self.shim.on_set_option(option == 0).await;
+                                    writers::write_eof_reply(
+                                        &mut self.writer,
+                                        self.client_capabilities,
+                                        self.shim.status_flags(),
+                                    )
+                                    .await?;
+                                }
+                                Some(_) => {
+                                    writers::write_err(
+                                        ErrorKind::ER_UNKNOWN_COM_ERROR,
+                                        b"Unknown command",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                None => {
+                                    writers::write_err(
+                                        ErrorKind::ER_MALFORMED_PACKET,
+                                        b"Malformed communication packet.",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                        Command::StmtReset(payload) => {
+                            // Drops the parameter data sent with
+                            // COM_STMT_SEND_LONG_DATA, as MySQL's does.
+                            match statement_id(payload, 4) {
+                                None => {
+                                    writers::write_err(
+                                        ErrorKind::ER_MALFORMED_PACKET,
+                                        b"Malformed communication packet.",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                Some(stmt) => match stmts.get_mut(&stmt) {
+                                    Some(state) => {
+                                        state.reset_long_data();
+                                        writers::write_ok_packet(
+                                            &mut self.writer,
+                                            self.client_capabilities,
+                                            OkResponse {
+                                                status_flags: self.shim.status_flags(),
+                                                ..Default::default()
+                                            },
+                                        )
+                                        .await?;
+                                    }
+                                    None => {
+                                        writers::write_err(
+                                            ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                                            unknown_statement(stmt).as_bytes(),
+                                            &mut self.writer,
+                                        )
+                                        .await?;
+                                    }
+                                },
+                            }
+                        }
+                        Command::StmtFetch(payload) => {
+                            // No statement is executed with a cursor here, so a
+                            // fetch finds none open: MySQL's 1421.
+                            match statement_id(payload, 8) {
+                                None => {
+                                    writers::write_err(
+                                        ErrorKind::ER_MALFORMED_PACKET,
+                                        b"Malformed communication packet.",
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                Some(stmt) if stmts.contains_key(&stmt) => {
+                                    writers::write_err(
+                                        ErrorKind::ER_STMT_HAS_NO_OPEN_CURSOR,
+                                        format!("The statement ({stmt}) has no open cursor.")
+                                            .as_bytes(),
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                                Some(stmt) => {
+                                    writers::write_err(
+                                        ErrorKind::ER_UNKNOWN_STMT_HANDLER,
+                                        unknown_statement(stmt).as_bytes(),
+                                        &mut self.writer,
+                                    )
+                                    .await?;
+                                }
+                            }
+                        }
+                        Command::Statistics => {
+                            // A bare string, no packet header byte.
+                            let line = self.shim.statistics();
+                            self.writer.write_all(line.as_bytes())?;
+                            self.writer.end_packet().await?;
+                        }
+                        Command::Debug => {
+                            if self.shim.may_debug().await {
+                                writers::write_eof_reply(
+                                    &mut self.writer,
+                                    self.client_capabilities,
+                                    self.shim.status_flags(),
+                                )
+                                .await?;
+                            } else {
+                                writers::write_err(
+                                    ErrorKind::ER_SPECIFIC_ACCESS_DENIED_ERROR,
+                                    b"Access denied; you need (at least one of) the SUPER \
+                                      privilege(s) for this operation",
+                                    &mut self.writer,
+                                )
+                                .await?;
+                            }
+                        }
                     }
                     self.writer.flush_all().await?;
                 }
                 Err(_) => {
-                    // if parser err, we need also stay the conn,
-                    // because we can not support all command.
-                    writers::write_ok_packet(
-                        &mut self.writer,
-                        self.client_capabilities,
-                        OkResponse::default(),
-                    )
-                    .await?;
+                    // A statement command too short for its fields is
+                    // malformed, any other command unknown -- MySQL's 1835 and
+                    // 1047, the connection kept. An unknown command used to get
+                    // an OK packet, as though it had been carried out.
+                    let malformed = packet.first().is_some_and(|&b| {
+                        b == crate::myc::constants::Command::COM_STMT_EXECUTE as u8
+                            || b == crate::myc::constants::Command::COM_STMT_SEND_LONG_DATA as u8
+                            || b == crate::myc::constants::Command::COM_STMT_CLOSE as u8
+                    });
+                    if malformed {
+                        writers::write_err(
+                            ErrorKind::ER_MALFORMED_PACKET,
+                            b"Malformed communication packet.",
+                            &mut self.writer,
+                        )
+                        .await?;
+                    } else {
+                        writers::write_err(
+                            ErrorKind::ER_UNKNOWN_COM_ERROR,
+                            b"Unknown command",
+                            &mut self.writer,
+                        )
+                        .await?;
+                    }
                     self.writer.flush_all().await?;
                 }
             }
         }
         Ok(())
     }
+}
+
+/// The statement id at the head of a statement command's payload, if the
+/// payload holds the `min` bytes the command needs.
+fn statement_id(payload: &[u8], min: usize) -> Option<u32> {
+    (payload.len() >= min)
+        .then(|| u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]))
+}
+
+/// MySQL's 1243 message for a statement id it does not know.
+fn unknown_statement(stmt: u32) -> String {
+    format!("Unknown prepared statement handler ({stmt}) given to mysql_stmt_precheck")
 }
 
 #[cfg(test)]
@@ -1185,5 +1476,133 @@ mod long_data_tests {
         assert!(s.long_data_overflow);
         assert!(s.long_data.is_empty());
         assert_eq!(s.long_data_bytes, 0);
+    }
+}
+
+#[cfg(test)]
+mod auth_switch_tests {
+    use super::needs_auth_switch;
+
+    /// A client that answered with another plugin is asked to answer again
+    /// with the account's, whether or not it sent an answer, as in MySQL.
+    #[test]
+    fn a_client_with_another_plugin_is_switched() {
+        let native = "mysql_native_password";
+        let sha2 = "caching_sha2_password";
+        assert!(needs_auth_switch(native, sha2.as_bytes(), false));
+        assert!(needs_auth_switch(native, sha2.as_bytes(), true));
+        assert!(needs_auth_switch(sha2, native.as_bytes(), false));
+        assert!(!needs_auth_switch(sha2, sha2.as_bytes(), false));
+        assert!(!needs_auth_switch(sha2, sha2.as_bytes(), true));
+        // A client naming no plugin answered with mysql_native_password's.
+        assert!(!needs_auth_switch(native, b"", false));
+        assert!(needs_auth_switch(sha2, b"", true));
+        assert!(!needs_auth_switch("", sha2.as_bytes(), true));
+    }
+}
+
+#[cfg(test)]
+mod login_tests {
+    //! What a login gets when the shim's answers disagree. No MySQL value is
+    //! involved: these pin that only a successful verification lets a client in.
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A `caching_sha2_password` shim whose account needed no password when
+    /// asked (`requires` false) but whose verification then fails: the account
+    /// got a password, or was dropped, between the two calls.
+    struct Raced;
+
+    #[async_trait]
+    impl<W: AsyncWrite + Send + Unpin + 'static> AsyncMysqlShim<W> for Raced {
+        type Error = io::Error;
+        fn default_auth_plugin(&self) -> &str {
+            CACHING_SHA2_PASSWORD
+        }
+        async fn auth_plugin_for_username(&self, _user: &[u8]) -> &str {
+            CACHING_SHA2_PASSWORD
+        }
+        async fn caching_sha2_requires_password(&self, _username: &[u8]) -> bool {
+            false
+        }
+        async fn caching_sha2_verify(&self, _username: &[u8], _password: &[u8]) -> bool {
+            false
+        }
+        async fn on_prepare<'a>(
+            &'a mut self,
+            _query: &'a str,
+            _info: StatementMetaWriter<'a, W>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        async fn on_execute<'a>(
+            &'a mut self,
+            _id: u32,
+            _params: ParamParser<'a>,
+            _results: QueryResultWriter<'a, W>,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+        async fn on_close<'a>(&'a mut self, _stmt: u32)
+        where
+            W: 'async_trait,
+        {
+        }
+        async fn on_query<'a>(
+            &'a mut self,
+            _query: &'a str,
+            results: QueryResultWriter<'a, W>,
+        ) -> io::Result<()> {
+            results.completed(OkResponse::default()).await
+        }
+    }
+
+    async fn read_packet(r: &mut (impl AsyncReadExt + Unpin)) -> Vec<u8> {
+        let mut head = [0u8; 4];
+        r.read_exact(&mut head).await.unwrap();
+        let len = u32::from_le_bytes([head[0], head[1], head[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        r.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    /// The handshake response of a client that logs in as `user` with
+    /// `caching_sha2_password` and no password.
+    fn handshake_response(user: &[u8]) -> Vec<u8> {
+        let caps = CapabilityFlags::CLIENT_PROTOCOL_41
+            | CapabilityFlags::CLIENT_SECURE_CONNECTION
+            | CapabilityFlags::CLIENT_PLUGIN_AUTH
+            | CapabilityFlags::CLIENT_LONG_PASSWORD;
+        let mut p = Vec::new();
+        p.extend_from_slice(&caps.bits().to_le_bytes());
+        p.extend_from_slice(&16_777_216u32.to_le_bytes());
+        p.push(255);
+        p.extend_from_slice(&[0u8; 23]);
+        p.extend_from_slice(user);
+        p.push(0);
+        p.push(0); // no auth response
+        p.extend_from_slice(CACHING_SHA2_PASSWORD.as_bytes());
+        p.push(0);
+        let mut packet = (p.len() as u32).to_le_bytes()[..3].to_vec();
+        packet.push(1);
+        packet.extend(p);
+        packet
+    }
+
+    /// A failed verification is a refused login, whatever `requires` said.
+    /// It used to be let in, as no account: the session read every table.
+    #[tokio::test]
+    async fn a_login_whose_verification_fails_is_refused() {
+        let (client, server) = tokio::io::duplex(1 << 16);
+        let (sr, sw) = tokio::io::split(server);
+        let task = tokio::spawn(AsyncMysqlIntermediary::run_on(Raced, sr, sw));
+        let (mut cr, mut cw) = tokio::io::split(client);
+        read_packet(&mut cr).await; // the server's handshake
+        cw.write_all(&handshake_response(b"e")).await.unwrap();
+        let answer = read_packet(&mut cr).await;
+        assert_eq!(answer.first(), Some(&0xff), "{answer:?}");
+        assert_eq!(u16::from_le_bytes([answer[1], answer[2]]), 1045);
+        drop(cw);
+        let _ = task.await;
     }
 }

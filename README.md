@@ -43,7 +43,7 @@ workload — served over the protocol your stack already knows.
 **[→ Get started in 60 seconds](#quick-start)** &nbsp;·&nbsp;
 **[→ Full documentation](https://elyracode.com/docs/sql-server)**
 
-> **Stable release: v1.13.17.** A broad, MySQL-compatible SQL engine: full
+> **Stable release: v1.13.46.** A broad, MySQL-compatible SQL engine: full
 > DDL/DML, all join types (INNER/LEFT/RIGHT/FULL/CROSS/NATURAL/USING, streamed for large
 > analytical joins — including non-equi and cross joins, which never buffer the
 > product), subqueries (correlated too), CTEs (incl. `WITH RECURSIVE`),
@@ -109,8 +109,8 @@ workload — served over the protocol your stack already knows.
 - **Backup** — hot, consistent `BACKUP TO '<path>'` while serving, plus offline
   `elyrasql backup`/`restore` CLI commands.
 - **Programmability** — row-level triggers (`BEFORE`/`AFTER` with `NEW`/`OLD`),
-  stored procedures with parameters, variables and `IF`/`WHILE`, and full-text
-  `MATCH ... AGAINST`.
+  stored procedures with parameters, variables, `IF`/`CASE`/`WHILE`, cursors,
+  handlers and `SIGNAL`, and full-text `MATCH ... AGAINST`.
 - **Users & access control** — persistent accounts via `CREATE USER`/`DROP USER`,
   `GRANT`/`REVOKE`, `SET PASSWORD`, `SHOW GRANTS`; coarse `read`/`write`/`admin`
   privileges; `mysql_native_password` auth; optional TLS.
@@ -190,7 +190,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p
 SELECT 1;
 SELECT 1 + 1 AS two;
 SELECT 'hei fra ElyraSQL' AS msg;
-SELECT VERSION();   -- 8.0.12-ElyraSQL-1.13.17
+SELECT VERSION();   -- 8.0.12-ElyraSQL-1.13.46
 ```
 
 ## Embedded (no server)
@@ -294,7 +294,7 @@ tar xzf elyrasql.tar.gz
 Multi-arch image (amd64 + arm64) on GHCR:
 
 ```bash
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.17
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.46
 # with auth + a persistent volume:
 docker run -p 3307:3307 -v elyra:/var/lib/elyrasql \
   -e ELYRASQL_USER=root -e ELYRASQL_PASSWORD=secret \

@@ -22,14 +22,25 @@ const SCAN_CHUNK: usize = 1024;
 pub struct RowStream {
     pub schema: Schema,
     src: Source,
+    /// The area the rows' conditions are raised in as they are read, after
+    /// the statement that made them returned (see `crate::diag`).
+    diagnostics: Option<std::sync::Arc<crate::diag::Diagnostics>>,
+    /// What stops the statement while its rows are read.
+    cancel: Option<std::sync::Arc<elyra_core::cancel::QueryCancel>>,
+    /// Its row is there, whatever was killed while it was computed.
+    settled: bool,
+    /// `FOUND_ROWS()` of the session that reads the rows, and the rows the
+    /// query left out or has returned.
+    found: Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, usize)>,
 }
 
-#[allow(clippy::large_enum_variant)]
 enum Source {
     /// Small, already-computed rows (literal SELECTs, PK point-lookups, ...).
     Literal(std::vec::IntoIter<Vec<Value>>),
     /// Bounded-memory clustered scan over a table.
-    Scan(Scan),
+    /// Boxed: every result is moved through the statement's futures, whose
+    /// frames would hold its many fields each time.
+    Scan(Box<Scan>),
     /// Length-prefixed, bincode-encoded rows owned by this stream.
     Spill(Spill),
 }
@@ -129,6 +140,23 @@ fn reconcile_numeric_types(schema: &mut Schema, rows: &[Vec<Value>]) {
 }
 
 impl RowStream {
+    /// This, with every row read already.
+    pub(crate) async fn read_all(mut self) -> Result<Self> {
+        if matches!(self.src, Source::Literal(_)) {
+            return Ok(self);
+        }
+        let mut rows = Vec::new();
+        loop {
+            let batch = self.next_batch(1024).await?;
+            if batch.is_empty() {
+                break;
+            }
+            rows.extend(batch);
+        }
+        self.src = Source::Literal(rows.into_iter());
+        Ok(self)
+    }
+
     /// Wrap already-computed rows. The declared numeric column types are
     /// reconciled with the actual values so computed columns (aggregates,
     /// expressions) report the right wire type (e.g. an integer conditional
@@ -137,6 +165,10 @@ impl RowStream {
         reconcile_numeric_types(&mut schema, &rows);
         Self {
             schema,
+            diagnostics: None,
+            cancel: None,
+            settled: false,
+            found: None,
             src: Source::Literal(rows.into_iter()),
         }
     }
@@ -148,14 +180,23 @@ impl RowStream {
     /// ran: a row moved from the start of the table to the end could be read
     /// twice, and a sum over the rows could match no state the table was ever
     /// in.
-    pub fn scan(db: Db, table: &TableDef, spec: ScanSpec) -> Result<Self> {
+    pub fn scan(
+        db: Db,
+        table: &TableDef,
+        spec: ScanSpec,
+        cancel: std::sync::Arc<elyra_core::cancel::QueryCancel>,
+    ) -> Result<Self> {
         let prefix = table.data_prefix();
         let mut end = prefix.clone();
         // Data prefixes end in `::`, so the next byte value bounds the table.
         *end.last_mut().expect("a data prefix is not empty") += 1;
         Ok(Self {
             schema: spec.out_schema,
-            src: Source::Scan(Scan {
+            diagnostics: None,
+            cancel: Some(cancel),
+            settled: false,
+            found: None,
+            src: Source::Scan(Box::new(Scan {
                 snapshot: db.snapshot()?,
                 prefix,
                 end,
@@ -176,7 +217,7 @@ impl RowStream {
                 offset: spec.offset,
                 limit: spec.limit,
                 done: false,
-            }),
+            })),
         })
     }
 
@@ -193,6 +234,10 @@ impl RowStream {
         }
         Ok(Self {
             schema,
+            diagnostics: None,
+            cancel: None,
+            settled: false,
+            found: None,
             src: Source::Spill(Spill {
                 reader: BufReader::new(file),
                 path,
@@ -201,13 +246,96 @@ impl RowStream {
         })
     }
 
+    /// Stop reading rows when `cancel` stops the statement they are of.
+    pub fn set_cancel(&mut self, cancel: std::sync::Arc<elyra_core::cancel::QueryCancel>) {
+        if !self.settled {
+            self.cancel = Some(cancel);
+        }
+    }
+
+    /// Send the rows even if the statement was killed: a `SELECT SLEEP(9)`
+    /// answers with what the sleep it was killed in did.
+    pub(crate) fn settled(mut self) -> Self {
+        self.settled = true;
+        self
+    }
+
+    /// Whether [`count_in`](Self::count_in) was asked for already.
+    pub(crate) fn is_counted(&self) -> bool {
+        self.found.is_some()
+    }
+
+    /// The number of rows, when they are all made already.
+    pub(crate) fn known_len(&self) -> Option<usize> {
+        match &self.src {
+            Source::Literal(rows) => Some(rows.len()),
+            _ => None,
+        }
+    }
+
+    /// Keep `counter` at what `FOUND_ROWS()` is after this result: its rows,
+    /// and the `skipped` its OFFSET left out before them.
+    pub(crate) fn count_in(
+        &mut self,
+        counter: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        skipped: usize,
+    ) {
+        let now = match &self.src {
+            Source::Literal(rows) if rows.len() > 0 => skipped + rows.len(),
+            _ => 0,
+        };
+        counter.store(now as u64, std::sync::atomic::Ordering::Relaxed);
+        self.found = Some((counter, skipped));
+    }
+
+    /// Count the `rows` just read. A scan knows how many its OFFSET really
+    /// left out, which may be all there were.
+    fn count_read(&mut self, rows: usize) {
+        let Some((counter, seen)) = &mut self.found else {
+            return;
+        };
+        let skipping = match &self.src {
+            Source::Literal(_) => return,
+            Source::Scan(scan) => scan.offset,
+            Source::Spill(_) => 0,
+        };
+        *seen += rows;
+        counter.store(
+            seen.saturating_sub(skipping) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Raise the conditions of the rows read from here on in `diagnostics`.
+    pub fn set_diagnostics(&mut self, diagnostics: std::sync::Arc<crate::diag::Diagnostics>) {
+        // A literal's rows are made already.
+        if !matches!(self.src, Source::Literal(_)) {
+            self.diagnostics = Some(diagnostics);
+        }
+    }
+
     /// Fetch the next batch of up to `n` output rows. Empty = exhausted.
     pub async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
-        match &mut self.src {
-            Source::Literal(iter) => Ok(iter.by_ref().take(n).collect()),
-            Source::Scan(scan) => scan.next_batch(n).await,
-            Source::Spill(spill) => spill.next_batch(n),
+        match self.diagnostics.clone() {
+            Some(diagnostics) if !crate::diag::in_scope() => {
+                crate::diag::scope(diagnostics, self.next_batch_here(n)).await
+            }
+            _ => self.next_batch_here(n).await,
         }
+    }
+
+    async fn next_batch_here(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
+        let cancel = self.cancel.as_deref();
+        if let Some(cancel) = cancel {
+            cancel.check()?;
+        }
+        let rows = match &mut self.src {
+            Source::Literal(iter) => iter.by_ref().take(n).collect(),
+            Source::Scan(scan) => scan.next_batch(n, cancel).await?,
+            Source::Spill(spill) => spill.next_batch(n)?,
+        };
+        self.count_read(rows.len());
+        Ok(rows)
     }
 }
 
@@ -266,10 +394,19 @@ impl Drop for Spill {
 }
 
 impl Scan {
-    async fn next_batch(&mut self, n: usize) -> Result<Vec<Vec<Value>>> {
+    async fn next_batch(
+        &mut self,
+        n: usize,
+        cancel: Option<&elyra_core::cancel::QueryCancel>,
+    ) -> Result<Vec<Vec<Value>>> {
         let mut out = Vec::new();
 
         while !self.done && out.len() < n {
+            // Once a chunk: a filter that keeps no row reads the whole table
+            // in one call.
+            if let Some(cancel) = cancel {
+                cancel.check()?;
+            }
             if self.limit == Some(0) {
                 self.done = true;
                 break;

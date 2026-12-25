@@ -15,7 +15,10 @@
 
 pub mod binlog;
 mod db;
-pub use db::{read_in_place, CloseWaiter, Consensus, Db, Validation, WriteEvent, WriteOp};
+pub use db::{
+    read_batch_in_place, read_in_place, set_read_context, CloseWaiter, Consensus, Db, ReadContext,
+    Validation, WriteEvent, WriteOp,
+};
 
 mod cache;
 pub use cache::{page_cache_bytes, CacheSource, PAGE_CACHE_ENV};
@@ -150,6 +153,11 @@ impl Snapshot {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it. redb panics on an
+        // inverted one, and a panic aborts the server.
+        if end.is_some_and(|end| start >= end) {
+            return Ok(Vec::new());
+        }
         let t = self
             .rtx
             .open_table(KV)
@@ -168,6 +176,34 @@ impl Snapshot {
             if out.len() >= limit {
                 break;
             }
+        }
+        Ok(out)
+    }
+
+    /// The last `limit` pairs of `[start, end)`, from its end.
+    pub fn scan_range_rev(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        // redb panics on an inverted range.
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let t = self
+            .rtx
+            .open_table(KV)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        for item in t
+            .range::<&[u8]>(start..end)
+            .map_err(|e| Error::Storage(e.to_string()))?
+            .rev()
+            .take(limit)
+        {
+            let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
+            out.push((k.value().to_vec(), v.value().to_vec()));
         }
         Ok(out)
     }
@@ -219,6 +255,11 @@ impl Snapshot {
         F: FnMut(&[u8], &[u8]) -> Result<()>,
     {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it (redb panics on an
+        // inverted one).
+        if start >= end {
+            return Ok(());
+        }
         let t = self
             .rtx
             .open_table(KV)
@@ -293,6 +334,7 @@ pub const SCHEMA_PREFIXES: &[&[u8]] = &[
     b"coldecl::",
     b"coldecltime::",
     b"colwidth::",
+    b"tblextra::",
     b"meta::generation::",
 ];
 
@@ -316,9 +358,66 @@ fn bump_schema_generation() {
     SCHEMA_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
-/// Whether any key is a schema key.
-fn touches_schema<'a>(mut keys: impl Iterator<Item = &'a [u8]>) -> bool {
-    keys.any(|k| SCHEMA_PREFIXES.iter().any(|p| k.starts_with(p)))
+/// How often a table's definition was changed in a database, and how many
+/// commits that change one are under way: see
+/// [`Storage::definition_generation`]. (A temporary table's is its session's
+/// own.)
+#[derive(Default)]
+struct Definitions {
+    generation: std::sync::atomic::AtomicU64,
+    changing: std::sync::atomic::AtomicU64,
+}
+
+/// What the keys of a write are to the schema.
+#[derive(Clone, Copy, Default)]
+struct SchemaTouch {
+    schema: bool,
+    definition: bool,
+}
+
+impl SchemaTouch {
+    fn of<'a>(keys: impl Iterator<Item = &'a [u8]>) -> SchemaTouch {
+        let mut touch = SchemaTouch::default();
+        touch.add(keys);
+        touch
+    }
+
+    fn add<'a>(&mut self, keys: impl Iterator<Item = &'a [u8]>) {
+        for key in keys {
+            if SCHEMA_PREFIXES.iter().any(|p| key.starts_with(p)) {
+                self.schema = true;
+                self.definition |= [&b"catalog::"[..], b"meta::generation::"]
+                    .iter()
+                    .filter_map(|p| key.strip_prefix(*p))
+                    .any(|table| !table.starts_with(b"elyra$tmp$"));
+            }
+        }
+    }
+
+    /// Held over the commit of the write, and what moves the generations on
+    /// after it.
+    fn committing(self, definitions: &Definitions) -> SchemaCommit<'_> {
+        if self.definition {
+            let changing = &definitions.changing;
+            changing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        SchemaCommit(self, definitions)
+    }
+}
+
+struct SchemaCommit<'a>(SchemaTouch, &'a Definitions);
+
+impl Drop for SchemaCommit<'_> {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        if self.0.schema {
+            bump_schema_generation();
+        }
+        if self.0.definition {
+            self.1.generation.fetch_add(1, SeqCst);
+            self.1.changing.fetch_sub(1, SeqCst);
+        }
+    }
 }
 
 /// Counters that hand out row identities: the AUTO_INCREMENT counter and the
@@ -411,6 +510,11 @@ fn put_kv(
 /// past it are write-sets the binlog made durable but the database did not.
 pub const BINLOG_LSN_KEY: &[u8] = b"meta::binlog_lsn";
 
+/// Set by `binlog-replay` when it stops short of the binlog's end (a
+/// point-in-time recovery): the database deliberately lacks the records past
+/// [`BINLOG_LSN_KEY`], so they are not ones to bring it up to at open.
+pub const BINLOG_STOP_KEY: &[u8] = b"meta::binlog_stop";
+
 /// Runs inside a group's write transaction, after every job is applied and
 /// before the commit, with each job's outcome (`true` = applied). Returns the
 /// LSN to record under [`BINLOG_LSN_KEY`], if any. An error aborts the whole
@@ -452,7 +556,7 @@ pub struct OrderedJob<'a> {
 /// Whether every `(key, value)` in `keys` and every range in `ranges` still
 /// holds what the transaction read: false means another write changed it.
 fn validation_holds(
-    t: &redb::Table<'_, &[u8], &[u8]>,
+    t: &impl ReadableTable<&'static [u8], &'static [u8]>,
     keys: &[(Vec<u8>, Option<Vec<u8>>)],
     ranges: &[RangeSnapshot],
 ) -> Result<bool> {
@@ -484,6 +588,20 @@ fn validation_holds(
         }
     }
     Ok(true)
+}
+
+/// The keys deleted by the jobs that were applied. A job refused (a conflict,
+/// a duplicate) deleted nothing: counting its deletes as resets restarted an
+/// id allocator from the stored counter, behind values already handed out.
+fn applied_deletes<'a, J>(
+    jobs: &'a [J],
+    results: &'a [Result<()>],
+    deletes: impl Fn(&'a J) -> &'a [Vec<u8>] + 'a,
+) -> impl Iterator<Item = &'a [u8]> + 'a {
+    jobs.iter()
+        .zip(results)
+        .filter(|(_, r)| r.is_ok())
+        .flat_map(move |(j, _)| deletes(j).iter().map(Vec::as_slice))
 }
 
 /// Whether an `INSERT` of `new` collides: a key present after the job's own
@@ -554,6 +672,7 @@ pub struct Storage {
     counter_resets: std::sync::Mutex<std::collections::HashMap<Vec<u8>, u64>>,
     /// The last write sequence handed out (see [`WSEQ_KEY`]).
     wseq: std::sync::atomic::AtomicU64,
+    definitions: Definitions,
 }
 
 /// Read the configured durability from `ELYRASQL_SYNC` (`full` -> Immediate,
@@ -635,6 +754,7 @@ impl Storage {
             flush_seq: std::sync::atomic::AtomicU64::new(0),
             wseq: std::sync::atomic::AtomicU64::new(wseq),
             counter_resets: Default::default(),
+            definitions: Definitions::default(),
         })
     }
 
@@ -684,6 +804,19 @@ impl Storage {
             .unwrap_or(0)
     }
 
+    /// A number that stays the same while no table's definition changes;
+    /// `None` while a change is being committed. What was read between two
+    /// calls that give the same number was read by the definitions its rows
+    /// were stored by.
+    pub fn definition_generation(&self) -> Option<u64> {
+        use std::sync::atomic::Ordering::SeqCst;
+        let Definitions {
+            generation,
+            changing,
+        } = &self.definitions;
+        (changing.load(SeqCst) == 0).then(|| generation.load(SeqCst))
+    }
+
     /// Record that a committed write deleted `keys`, counting the id counters
     /// among them.
     fn note_counter_deletes<'a>(&self, keys: impl Iterator<Item = &'a [u8]>) {
@@ -729,6 +862,24 @@ impl Storage {
         Ok(())
     }
 
+    /// Whether `keys` and `ranges` still hold what a transaction read (see
+    /// [`Storage::apply_validated`]), in the current committed state. Writes
+    /// nothing.
+    pub fn validation_holds(
+        &self,
+        keys: &[(Vec<u8>, Option<Vec<u8>>)],
+        ranges: &[RangeSnapshot],
+    ) -> Result<bool> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let t = rtx
+            .open_table(KV)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        validation_holds(&t, keys, ranges)
+    }
+
     /// Take an MVCC read snapshot of the current committed state.
     pub fn snapshot(&self) -> Result<Snapshot> {
         let rtx = self
@@ -760,6 +911,7 @@ impl Storage {
             flush_seq: std::sync::atomic::AtomicU64::new(0),
             wseq: std::sync::atomic::AtomicU64::new(0),
             counter_resets: Default::default(),
+            definitions: Definitions::default(),
         })
     }
 
@@ -775,10 +927,8 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let _schema = SchemaTouch::of(std::iter::once(key)).committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        if touches_schema(std::iter::once(key)) {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -835,11 +985,9 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let _schema = SchemaTouch::of(std::iter::once(key)).committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(std::iter::once(key));
-        if touches_schema(std::iter::once(key)) {
-            bump_schema_generation();
-        }
         Ok(existed)
     }
 
@@ -1205,6 +1353,11 @@ impl Storage {
         F: FnMut(&[u8], &[u8]) -> Result<()>,
     {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it (redb panics on an
+        // inverted one).
+        if start >= end {
+            return Ok(());
+        }
         let rtx = self
             .db
             .begin_read()
@@ -1266,6 +1419,37 @@ impl Storage {
         Ok(Some((first, last)))
     }
 
+    /// The last `limit` pairs of `[start, end)`, from its end.
+    pub fn scan_range_rev(
+        &self,
+        start: &[u8],
+        end: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        // redb panics on an inverted range.
+        if start >= end {
+            return Ok(Vec::new());
+        }
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let t = rtx
+            .open_table(KV)
+            .map_err(|e| Error::Storage(e.to_string()))?;
+        let mut out = Vec::with_capacity(limit.min(1024));
+        for item in t
+            .range::<&[u8]>(start..end)
+            .map_err(|e| Error::Storage(e.to_string()))?
+            .rev()
+            .take(limit)
+        {
+            let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
+            out.push((k.value().to_vec(), v.value().to_vec()));
+        }
+        Ok(out)
+    }
+
     /// Scan keys in `[start, end)` (end exclusive; unbounded when `None`), up
     /// to `limit` pairs. Backs ordered range lookups on the clustered data
     /// keyspace and on secondary indexes.
@@ -1276,6 +1460,11 @@ impl Storage {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         use std::ops::Bound;
+        // An empty or inverted range has nothing in it. redb panics on an
+        // inverted one, and a panic aborts the server.
+        if end.is_some_and(|end| start >= end) {
+            return Ok(Vec::new());
+        }
         let rtx = self
             .db
             .begin_read()
@@ -1352,17 +1541,14 @@ impl Storage {
             let outcomes: Vec<bool> = results.iter().map(Result::is_ok).collect();
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
-        wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        self.note_counter_deletes(
-            jobs.iter()
-                .flat_map(|j| j.deletes.iter().map(Vec::as_slice)),
-        );
-        if jobs.iter().any(|j| {
-            touches_schema(j.puts.iter().map(|(k, _)| k.as_slice()))
-                || touches_schema(j.deletes.iter().map(Vec::as_slice))
-        }) {
-            bump_schema_generation();
+        let mut touch = SchemaTouch::default();
+        for job in jobs {
+            touch.add(job.puts.iter().map(|(k, _)| k.as_slice()));
+            touch.add(job.deletes.iter().map(Vec::as_slice));
         }
+        let _schema = touch.committing(&self.definitions);
+        wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
+        self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
         Ok(results)
     }
 
@@ -1432,13 +1618,11 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let mut touch = SchemaTouch::of(puts.iter().map(|(k, _)| k.as_slice()));
+        touch.add(deletes.iter().map(Vec::as_slice));
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(deletes.iter().map(Vec::as_slice));
-        if touches_schema(puts.iter().map(|(k, _)| k.as_slice()))
-            || touches_schema(deletes.iter().map(Vec::as_slice))
-        {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -1463,13 +1647,11 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let mut touch = SchemaTouch::of(puts.iter().map(|(k, _)| k.as_slice()));
+        touch.add(deletes.iter().map(Vec::as_slice));
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(deletes.iter().map(Vec::as_slice));
-        if touches_schema(puts.iter().map(|(k, _)| k.as_slice()))
-            || touches_schema(deletes.iter().map(Vec::as_slice))
-        {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -1499,7 +1681,7 @@ impl Storage {
     ) -> Result<Vec<Result<()>>> {
         let wtx = self.raw_begin_write()?;
         let mut results = Vec::with_capacity(jobs.len());
-        let mut schema = false;
+        let mut touch = SchemaTouch::default();
         {
             let mut t = wtx
                 .open_table(KV)
@@ -1519,13 +1701,9 @@ impl Storage {
                 for (k, v) in job.new.unwrap_or_default().iter().chain(job.puts) {
                     put_kv(&mut t, k, v, job.deletes)?;
                 }
-                schema |= touches_schema(
-                    job.new
-                        .unwrap_or_default()
-                        .iter()
-                        .chain(job.puts)
-                        .map(|(k, _)| k.as_slice()),
-                ) || touches_schema(job.deletes.iter().map(Vec::as_slice));
+                let new = job.new.unwrap_or_default();
+                touch.add(new.iter().chain(job.puts).map(|(k, _)| k.as_slice()));
+                touch.add(job.deletes.iter().map(Vec::as_slice));
                 results.push(Ok(()));
             }
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
@@ -1533,14 +1711,9 @@ impl Storage {
             let outcomes: Vec<bool> = results.iter().map(Result::is_ok).collect();
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        self.note_counter_deletes(
-            jobs.iter()
-                .flat_map(|j| j.deletes.iter().map(Vec::as_slice)),
-        );
-        if schema {
-            bump_schema_generation();
-        }
+        self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
         Ok(results)
     }
 
@@ -1563,7 +1736,7 @@ impl Storage {
     ) -> Result<Vec<Result<()>>> {
         let wtx = self.raw_begin_write()?;
         let mut results = Vec::with_capacity(jobs.len());
-        let mut schema = false;
+        let mut touch = SchemaTouch::default();
         {
             let mut t = wtx
                 .open_table(KV)
@@ -1588,13 +1761,9 @@ impl Storage {
                 for (k, v) in job.new.unwrap_or_default().iter().chain(job.puts) {
                     put_kv(&mut t, k, v, job.deletes)?;
                 }
-                schema |= touches_schema(
-                    job.new
-                        .unwrap_or_default()
-                        .iter()
-                        .chain(job.puts)
-                        .map(|(k, _)| k.as_slice()),
-                ) || touches_schema(job.deletes.iter().map(Vec::as_slice));
+                let new = job.new.unwrap_or_default();
+                touch.add(new.iter().chain(job.puts).map(|(k, _)| k.as_slice()));
+                touch.add(job.deletes.iter().map(Vec::as_slice));
                 results.push(Ok(()));
             }
             for (k, v) in meta {
@@ -1606,14 +1775,9 @@ impl Storage {
             let outcomes: Vec<bool> = results.iter().map(Result::is_ok).collect();
             record_binlog_lsn(&mut t, &outcomes, before_commit)?;
         }
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
-        self.note_counter_deletes(
-            jobs.iter()
-                .flat_map(|j| j.deletes.iter().map(Vec::as_slice)),
-        );
-        if schema {
-            bump_schema_generation();
-        }
+        self.note_counter_deletes(applied_deletes(jobs, &results, |j| j.deletes));
         Ok(results)
     }
 
@@ -1655,13 +1819,11 @@ impl Storage {
             t.insert(WSEQ_KEY, self.next_wseq().to_le_bytes().as_slice())
                 .map_err(|e| Error::Storage(e.to_string()))?;
         }
+        let mut touch = SchemaTouch::of(new.iter().chain(aux).map(|(k, _)| k.as_slice()));
+        touch.add(deletes.iter().map(Vec::as_slice));
+        let _schema = touch.committing(&self.definitions);
         wtx.commit().map_err(|e| Error::Storage(e.to_string()))?;
         self.note_counter_deletes(deletes.iter().map(Vec::as_slice));
-        if touches_schema(new.iter().chain(aux).map(|(k, _)| k.as_slice()))
-            || touches_schema(deletes.iter().map(Vec::as_slice))
-        {
-            bump_schema_generation();
-        }
         Ok(())
     }
 
@@ -1687,6 +1849,41 @@ mod tests {
             puts,
             deletes,
         }
+    }
+
+    /// An inverted range holds nothing. redb panics on one, and a panic
+    /// aborts the server: a snapshot part from a peer could make one.
+    #[test]
+    fn an_inverted_range_is_empty_not_a_panic() {
+        let s = Storage::in_memory().unwrap();
+        s.put(b"data::a", b"1").unwrap();
+        s.put(b"data::b", b"2").unwrap();
+        assert!(s
+            .scan_range(b"data::b", Some(b"data::a"), 10)
+            .unwrap()
+            .is_empty());
+        assert!(s
+            .scan_range(b"data::a", Some(b"data::a"), 10)
+            .unwrap()
+            .is_empty());
+        let mut seen = 0;
+        s.scan_range_each(b"data::b", b"data::a", |_, _| {
+            seen += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, 0);
+        let snap = s.snapshot().unwrap();
+        assert!(snap
+            .scan_range(b"data::b", Some(b"data::a"), 10)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            snap.scan_range(b"data::a", Some(b"data::c"), 10)
+                .unwrap()
+                .len(),
+            2
+        );
     }
 
     /// Raft entries are applied this way: in order, a refusal per entry, the
@@ -1759,6 +1956,73 @@ mod tests {
         assert_eq!(s.get(b"meta::raft::applied").unwrap(), Some(b"3".to_vec()));
     }
 
+    /// A job refused in a group deleted nothing, so the id counters among its
+    /// deletes were not reset. They used to be counted all the same, and the
+    /// engine's allocator for the table started again from the stored counter,
+    /// behind ids it had already handed out.
+    #[test]
+    fn a_refused_job_resets_no_counter() {
+        let s = Storage::in_memory().unwrap();
+        let counter = b"meta::autoinc::t".to_vec();
+        let other = b"meta::autoinc::u".to_vec();
+        s.put(&counter, &5i64.to_le_bytes()).unwrap();
+        s.put(b"data::t::1", b"a").unwrap();
+        let stale = [(b"data::t::1".to_vec(), Some(b"old".to_vec()))];
+        let held = [(b"data::t::1".to_vec(), Some(b"a".to_vec()))];
+        let gone = [counter.clone()];
+        let other_gone = [other.clone()];
+
+        // Validated commits in one group: the first conflicts.
+        let results = s
+            .apply_validated_batch(&[
+                ValidatedCommit {
+                    keys: &stale,
+                    ranges: &[],
+                    puts: &[],
+                    deletes: &gone,
+                },
+                ValidatedCommit {
+                    keys: &held,
+                    ranges: &[],
+                    puts: &[],
+                    deletes: &other_gone,
+                },
+            ])
+            .unwrap();
+        assert!(matches!(results[0], Err(Error::Conflict(_))));
+        assert!(results[1].is_ok());
+        assert_eq!(s.counter_resets(&counter), 0);
+        assert_eq!(s.counter_resets(&other), 1);
+
+        // Plain jobs: an INSERT of a key that is there is refused.
+        let dup = [text_kv("data::t::1", "b")];
+        s.apply_jobs(&[PlainJob {
+            new: Some(&dup),
+            puts: &[],
+            deletes: &gone,
+        }])
+        .unwrap();
+        assert_eq!(s.counter_resets(&counter), 0);
+
+        // Ordered jobs (a Raft batch): one that fails its validation.
+        let results = s
+            .apply_ordered_with(
+                &[OrderedJob {
+                    keys: &stale,
+                    ranges: &[],
+                    new: None,
+                    puts: &[],
+                    deletes: &gone,
+                }],
+                &[],
+                &mut |_| Ok(None),
+            )
+            .unwrap();
+        assert!(results[0].is_err());
+        assert_eq!(s.counter_resets(&counter), 0);
+        assert!(s.get(&counter).unwrap().is_some());
+    }
+
     /// Every write path that commits a schema key moves the generation on,
     /// after the commit. (Other tests run concurrently and may bump it too, so
     /// only "moved on" is asserted here; which keys count is tested below.)
@@ -1828,7 +2092,7 @@ mod tests {
             b"meta::wcount::t",
             b"stats::t",
         ];
-        assert!(!touches_schema(data.iter().copied()));
+        assert!(!SchemaTouch::of(data.iter().copied()).schema);
         for key in [
             &b"sys::user::bob"[..],
             b"catalog::t",
@@ -1839,7 +2103,7 @@ mod tests {
             b"meta::generation::t",
         ] {
             assert!(
-                touches_schema([&b"data::t::1"[..], key].into_iter()),
+                SchemaTouch::of([&b"data::t::1"[..], key].into_iter()).schema,
                 "{key:?}"
             );
         }

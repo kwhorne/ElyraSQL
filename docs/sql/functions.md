@@ -163,8 +163,11 @@ follows three-valued logic in `AND`/`OR`/`IN`/`BETWEEN` (e.g. `NULL AND 1` and
   GRANT SELECT ON elyra.my_docs TO alice;  -- not on docs itself
   ```
 - `CONNECTION_ID()` — the connection's id, as `SHOW PROCESSLIST` lists it.
-- `CAST(x AS <type>)` / `CONVERT` — to `CHAR`/text, `SIGNED`/integer,
-  `DECIMAL(p,s)` (exact, rescaled), `BINARY`/bytes, `DATE`, `DATETIME`, `TIME`.
+- `CAST(x AS <type>)` / `CONVERT(x, <type>)` — to `CHAR`, `SIGNED`, `UNSIGNED`,
+  `DECIMAL(p,s)` (exact, rescaled), `DOUBLE`, `FLOAT`, `BINARY`, `DATE`,
+  `DATETIME`, `TIME`, `YEAR` and `JSON`. A column's types (`INT`, `TEXT`,
+  `VARCHAR`, `TIMESTAMP`, ...) are 1064 there, as in MySQL (since
+  1.13.46).
 
 Decimal arithmetic (`+`, `-`, `*`) and `SUM(DECIMAL)` are computed exactly.
 

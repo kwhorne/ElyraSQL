@@ -257,6 +257,36 @@ impl Cluster {
         }
     }
 
+    /// Stop node `id` where it stands (`SIGSTOP`): it answers nothing, and
+    /// keeps its connections, until [`Cluster::resume`].
+    #[cfg(unix)]
+    pub fn pause(&self, id: u64) {
+        self.signal(id, "-STOP");
+    }
+
+    #[cfg(unix)]
+    pub fn resume(&self, id: u64) {
+        self.signal(id, "-CONT");
+    }
+
+    #[cfg(unix)]
+    fn signal(&self, id: u64, signal: &str) {
+        let child = self.node(id).child.as_ref().expect("a running node");
+        let sent = Command::new("kill")
+            .args([signal, &child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(sent.success(), "kill {signal} node {id}");
+    }
+
+    /// How many elections the nodes' logs say were won.
+    pub fn elections(&self) -> usize {
+        self.nodes
+            .iter()
+            .map(|n| self.log(n.id).matches("elected leader").count())
+            .sum()
+    }
+
     /// Stop node `id` from writing anything but its database file: its Raft log
     /// and election state can be neither written nor replaced. `false` if the
     /// permissions do not stop this user (root), and nothing changed.

@@ -16,6 +16,20 @@
 //! refused. An agent that can be talked into deleting rows should not also be
 //! able to drop the table they were in, or grant itself more.
 //!
+//! # One statement, and nothing that outlives it
+//!
+//! The `query` tool runs exactly one statement, and only one that reads
+//! (`SELECT`, `WITH`, `TABLE`, `VALUES`, `SHOW`, `DESCRIBE`, `EXPLAIN`) or
+//! changes rows (`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, still refused by
+//! the privilege without `--allow-writes`). Everything else is refused before
+//! it runs. The session is one for every call the agent makes, so a `SET
+//! foreign_key_checks = 0`, a `USE`, an open transaction or a table lock would
+//! quietly change what every later call does; and the privilege alone lets
+//! `Write` through a few statements that change a schema -- `ALTER TABLE ...
+//! DROP PARTITION`, materialized views -- which `--allow-writes` promises it
+//! cannot. This list is the narrow, documented surface; the privilege check
+//! stays the gate for writes.
+//!
 //! # stdout belongs to the protocol
 //!
 //! Transport is newline-delimited JSON-RPC on stdin/stdout, so anything else
@@ -45,6 +59,18 @@ const DEFAULT_MAX_ROWS: usize = 200;
 /// Hard ceiling on `max_rows`, whatever the caller asks for.
 const ROW_LIMIT: usize = 5_000;
 
+/// Longest request line read, in bytes. A line is read whole before it is
+/// parsed, so without a bound a client that never sends a newline makes this
+/// process allocate until it is killed. A longer one is answered with a
+/// JSON-RPC error and skipped.
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+
+/// The statements `query` runs, by their first keyword (see the module docs).
+const QUERY_STATEMENTS: &[&str] = &[
+    "select", "with", "table", "values", "show", "describe", "desc", "explain", "insert", "update",
+    "delete", "replace",
+];
+
 pub struct Server {
     engine: Engine,
     session: Session,
@@ -69,19 +95,30 @@ impl Server {
     pub async fn run(&self) -> anyhow::Result<()> {
         let stdin = std::io::stdin();
         let mut stdout = std::io::stdout();
-        let mut line = String::new();
 
         loop {
-            line.clear();
-            if stdin.lock().read_line(&mut line)? == 0 {
-                return Ok(()); // client hung up
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
+            let line = match read_request(&mut stdin.lock(), MAX_REQUEST_BYTES)? {
+                Request::Eof => return Ok(()), // client hung up
+                Request::TooLong => {
+                    // Its id was never read: the protocol-level error shape,
+                    // with a null id, as for malformed JSON.
+                    write_line(
+                        &mut stdout,
+                        &error_response(
+                            Json::Null,
+                            -32600,
+                            &format!("request too large: over {MAX_REQUEST_BYTES} bytes"),
+                        ),
+                    )?;
+                    continue;
+                }
+                Request::Line(line) => line,
+            };
+            if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
 
-            let request: Json = match serde_json::from_str(trimmed) {
+            let request: Json = match serde_json::from_slice(&line) {
                 Ok(v) => v,
                 Err(e) => {
                     // No id to answer against, so this is the one case that uses
@@ -167,6 +204,7 @@ impl Server {
             }
             "query" => {
                 let sql = string_arg(&args, "sql")?;
+                check_statement(&sql).map_err(Failure::Tool)?;
                 let max_rows = args
                     .get("max_rows")
                     .and_then(Json::as_u64)
@@ -250,6 +288,95 @@ impl Server {
     }
 }
 
+/// One line of input: a request, or why there is none.
+enum Request {
+    Line(Vec<u8>),
+    /// Longer than the bound; what was read of it is dropped.
+    TooLong,
+    Eof,
+}
+
+/// Read one newline-terminated request of at most `max` bytes. A longer line
+/// is read to its end and dropped, never held, so the next request still
+/// starts at a line of its own.
+fn read_request(input: &mut impl BufRead, max: usize) -> std::io::Result<Request> {
+    let mut line = Vec::new();
+    let mut too_long = false;
+    let mut read_any = false;
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            return Ok(match (read_any, too_long) {
+                (false, _) => Request::Eof,
+                (true, true) => Request::TooLong,
+                (true, false) => Request::Line(line),
+            });
+        }
+        read_any = true;
+        let newline = available.iter().position(|&b| b == b'\n');
+        let chunk = &available[..newline.unwrap_or(available.len())];
+        if !too_long {
+            if line.len() + chunk.len() > max {
+                too_long = true;
+                line = Vec::new();
+            } else {
+                line.extend_from_slice(chunk);
+            }
+        }
+        let used = chunk.len() + usize::from(newline.is_some());
+        input.consume(used);
+        if newline.is_some() {
+            return Ok(if too_long {
+                Request::TooLong
+            } else {
+                Request::Line(line)
+            });
+        }
+    }
+}
+
+/// Whether `query` may run `sql`: one statement, of a kind in
+/// [`QUERY_STATEMENTS`]. The message says what to do instead.
+fn check_statement(sql: &str) -> Result<(), String> {
+    // A text of several statements ran all of them, and only the first
+    // one's result came back: a `SELECT 1; DELETE FROM t` reported one row.
+    if elyra_engine::sqllex::split_statements(sql).is_some() {
+        return Err("one statement per call: send each statement in a query of its own".into());
+    }
+    // A version comment, `/*!40101 SET ... */`, is code: read the statement
+    // as the engine will run it. Comments before the keyword are skipped, and
+    // the parentheses of `(SELECT ...)`.
+    let text = elyra_engine::sqllex::expand_version_comments(
+        sql,
+        elyra_engine::sqllex::mysql_version_id(),
+    )
+    .unwrap_or_else(|| sql.to_string());
+    let keyword = elyra_engine::sqllex::code_bytes(&text)
+        .find(|c| !c.byte.is_ascii_whitespace() && c.byte != b'(')
+        .map(|c| {
+            text[c.index..]
+                .chars()
+                .take_while(char::is_ascii_alphabetic)
+                .collect::<String>()
+                .to_ascii_lowercase()
+        })
+        .unwrap_or_default();
+    if QUERY_STATEMENTS.contains(&keyword.as_str()) {
+        return Ok(());
+    }
+    Err(format!(
+        "refused: the query tool runs reads (SELECT, SHOW, DESCRIBE, EXPLAIN) and row \
+         changes (INSERT, UPDATE, DELETE, REPLACE) only; session settings (SET, USE), \
+         transactions, locks, procedures and schema changes are not available here \
+         (got: {})",
+        if keyword.is_empty() {
+            "no statement".to_string()
+        } else {
+            keyword.to_ascii_uppercase()
+        }
+    ))
+}
+
 /// How a request failed: at the protocol level, or inside a tool.
 enum Failure {
     Protocol(i64, String),
@@ -258,9 +385,12 @@ enum Failure {
 
 fn tool_definitions(privilege: Privilege) -> Vec<Json> {
     let query_description = if privilege >= Privilege::Write {
-        "Run one SQL statement. This session may modify data."
+        "Run one SQL statement: a read (SELECT, SHOW, DESCRIBE, EXPLAIN) or a row change \
+         (INSERT, UPDATE, DELETE, REPLACE). This session may modify data. Schema changes, \
+         SET, transactions and locks are refused."
     } else {
-        "Run one read-only SQL statement. Writes are refused."
+        "Run one read-only SQL statement (SELECT, SHOW, DESCRIBE, EXPLAIN). Writes, SET, \
+         transactions and locks are refused."
     };
     vec![
         json!({

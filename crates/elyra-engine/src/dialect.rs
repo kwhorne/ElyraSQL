@@ -9,8 +9,10 @@
 //! binds more tightly than any operator around it.
 //!
 //! It also parses MySQL 8's `v MEMBER OF (doc)` and `JSON_VALUE(... RETURNING
-//! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]), and
-//! MySQL's `!x`.
+//! ...)`, which sqlparser does not know (see [`crate::jsonvalue`]), the
+//! functions with a form of their own (see [`crate::callform`]), MySQL's
+//! `!x`, the compound interval units (see [`crate::interval`]) and the ODBC
+//! escape `{d '2024-01-15'}` (see [`crate::temporal`]).
 //!
 //! Every other behaviour is MySQL's dialect, delegated. [`Dialect::dialect`]
 //! reports sqlparser's `MySqlDialect`, so the parser's `dialect_of!` checks
@@ -18,7 +20,7 @@
 
 use std::any::TypeId;
 
-use sqlparser::ast::{Expr, Statement};
+use sqlparser::ast::{BinaryOperator, Expr, Statement};
 use sqlparser::dialect::{Dialect, Precedence};
 use sqlparser::parser::{Parser, ParserError};
 use sqlparser::tokenizer::Token;
@@ -62,7 +64,7 @@ impl Dialect for MySqlDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-        prefix(self, parser).or_else(|| BASE.parse_prefix(parser))
+        prefix(parser).or_else(|| BASE.parse_prefix(parser))
     }
 
     fn parse_infix(
@@ -71,7 +73,7 @@ impl Dialect for MySqlDialect {
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
-        infix(parser, expr).or_else(|| BASE.parse_infix(parser, expr, precedence))
+        infix(parser, expr, precedence).or_else(|| BASE.parse_infix(parser, expr, precedence))
     }
 
     fn parse_statement(&self, parser: &mut Parser) -> Option<Result<Statement, ParserError>> {
@@ -95,11 +97,62 @@ impl Dialect for MySqlDialect {
     }
 }
 
+/// What binds as `^` does in MySQL: above `*` and below the signs, where
+/// sqlparser has it under `&` (`6 & 5 ^ 3` is 6).
+const XOR_BITS: u8 = 45;
+
 /// The expressions ElyraSQL parses that sqlparser does not: `JSON_VALUE(...
 /// RETURNING ...)` and MySQL's `!x`.
-fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+fn prefix(parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+    if let Some(parsed) = crate::uservar::parse_prefix(parser) {
+        return Some(parsed);
+    }
     if jsonvalue::at_json_value(parser) {
         return Some(jsonvalue::parse_json_value(parser));
+    }
+    if let Some(parsed) = crate::callform::parse_prefix(parser) {
+        return Some(parsed);
+    }
+    // `INTERVAL '1:30' MINUTE_SECOND` and `EXTRACT(DAY_HOUR FROM d)`: MySQL's
+    // compound units, which sqlparser does not know.
+    if let Some(parsed) = crate::interval::parse_prefix(parser) {
+        return Some(parsed);
+    }
+    if let Some(parsed) = crate::temporal::parse_odbc(parser) {
+        return Some(parsed);
+    }
+    // `-a ^ b` is `(-a) ^ b`.
+    if parser.peek_token().token == Token::Minus {
+        parser.next_token();
+        let operand = parser.parse_subexpr(XOR_BITS);
+        return Some(operand.map(|operand| Expr::UnaryOp {
+            op: sqlparser::ast::UnaryOperator::Minus,
+            expr: Box::new(operand),
+        }));
+    }
+    // `~x`, and `~~x` and `!~x`, whose signs are one token.
+    use sqlparser::ast::UnaryOperator::{BangNot, PGBitwiseNot};
+    let outer = match parser.peek_token().token {
+        Token::Tilde => Some(None),
+        Token::DoubleTilde => Some(Some(PGBitwiseNot)),
+        Token::ExclamationMarkTilde => Some(Some(BangNot)),
+        _ => None,
+    };
+    if let Some(outer) = outer {
+        parser.next_token();
+        let of = |op, operand| Expr::UnaryOp {
+            op,
+            expr: Box::new(operand),
+        };
+        return Some(
+            parser
+                .parse_subexpr(XOR_BITS)
+                .map(|operand| of(PGBitwiseNot, operand))
+                .map(|not| match outer {
+                    Some(op) => of(op, not),
+                    None => not,
+                }),
+        );
     }
     // MySQL's `!x`: logical NOT, binding as tightly as unary minus, so
     // `!a = b` is `(!a) = b`, not `NOT (a = b)`, and `!-1` and `SUM(!b)`
@@ -112,54 +165,72 @@ fn prefix(dialect: &dyn Dialect, parser: &mut Parser) -> Option<Result<Expr, Par
         Token::ExclamationMark | Token::DoubleExclamationMark
     ) {
         parser.next_token();
-        return Some(
-            parser
-                .parse_subexpr(dialect.prec_value(Precedence::MulDivModOp))
-                .map(|operand| {
-                    // `! !x` prints as `!!x`, which reads back as one `!`;
-                    // `!(!x)` reads back as written, as a view's text must.
-                    let operand = match operand {
-                        inner @ Expr::UnaryOp {
-                            op: sqlparser::ast::UnaryOperator::BangNot,
-                            ..
-                        } => Expr::Nested(Box::new(inner)),
-                        other => other,
-                    };
-                    Expr::UnaryOp {
-                        op: sqlparser::ast::UnaryOperator::BangNot,
-                        expr: Box::new(operand),
-                    }
-                }),
-        );
+        return Some(parser.parse_subexpr(XOR_BITS).map(|operand| {
+            // `! !x` prints as `!!x`, which reads back as one `!`;
+            // `!(!x)` reads back as written, as a view's text must.
+            let operand = match operand {
+                inner @ Expr::UnaryOp {
+                    op: sqlparser::ast::UnaryOperator::BangNot,
+                    ..
+                } => Expr::Nested(Box::new(inner)),
+                other => other,
+            };
+            Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::BangNot,
+                expr: Box::new(operand),
+            }
+        }));
     }
     None
 }
 
-/// `v MEMBER OF (doc)`.
-fn infix(parser: &mut Parser, expr: &Expr) -> Option<Result<Expr, ParserError>> {
+/// What binds as `<<` and `>>` do in MySQL: below `+` and above `&`, where
+/// sqlparser has them under `&` (`4 & 1 << 2` is 4).
+const SHIFT: u8 = 27;
+
+/// `v MEMBER OF (doc)`, `a SOUNDS LIKE b`, `a << b` and `a >> b`.
+fn infix(parser: &mut Parser, expr: &Expr, precedence: u8) -> Option<Result<Expr, ParserError>> {
+    if crate::callform::at_sounds_like(parser) {
+        return Some(crate::callform::parse_sounds_like(parser, expr, precedence));
+    }
     if jsonvalue::at_member_of(parser) {
         return Some(jsonvalue::parse_member_of(parser, expr));
     }
-    None
+    let op = match parser.peek_token().token {
+        Token::ShiftLeft => BinaryOperator::PGBitwiseShiftLeft,
+        Token::ShiftRight => BinaryOperator::PGBitwiseShiftRight,
+        _ => return None,
+    };
+    parser.next_token();
+    Some(parser.parse_subexpr(SHIFT).map(|right| Expr::BinaryOp {
+        left: Box::new(expr.clone()),
+        op,
+        right: Box::new(right),
+    }))
 }
 
-/// MySQL's precedence for `->`, `->>` and `MEMBER OF`.
+/// MySQL's precedence for `->`, `->>`, `^`, `<<`, `>>`, `MEMBER OF` and
+/// `SOUNDS LIKE`.
 fn precedence(dialect: &dyn Dialect, parser: &Parser) -> Option<Result<u8, ParserError>> {
     match parser.peek_token().token {
         // Above multiplication (and unary minus): `column->path` is a
         // primary, so nothing on either side can take its operands.
         Token::Arrow | Token::LongArrow => Some(Ok(dialect.prec_value(Precedence::DoubleColon))),
+        Token::Caret => Some(Ok(XOR_BITS)),
         // A predicate on a bit expression, as `IN` is in MySQL: above `=`
         // (`a = b MEMBER OF (d)` is `a = (b MEMBER OF (d))`), below `|`
         // and arithmetic (`a + 1 MEMBER OF (d)` tests `a + 1`).
-        _ if jsonvalue::at_member_of(parser) => Some(Ok(dialect.prec_value(Precedence::Pipe))),
+        Token::ShiftLeft | Token::ShiftRight => Some(Ok(SHIFT)),
+        _ if jsonvalue::at_member_of(parser) || crate::callform::at_sounds_like(parser) => {
+            Some(Ok(dialect.prec_value(Precedence::Pipe)))
+        }
         _ => None,
     }
 }
 
 /// sqlparser's generic dialect with the same additions as [`MySqlDialect`].
-/// A statement the MySQL dialect refuses -- `GROUP BY ... WITH ROLLUP`, the
-/// `<<` and `>>` operators -- is parsed again with this one, and without the
+/// A statement the MySQL dialect refuses -- `GROUP BY ... WITH ROLLUP` -- is
+/// parsed again with this one, and without the
 /// additions `!x`, `->` next to an operator, `MEMBER OF` and `JSON_VALUE`
 /// failed or parsed wrongly there.
 #[derive(Debug, Default, Clone, Copy)]
@@ -273,7 +344,7 @@ impl Dialect for GenericDialect {
     }
 
     fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
-        prefix(self, parser).or_else(|| GENERIC.parse_prefix(parser))
+        prefix(parser).or_else(|| GENERIC.parse_prefix(parser))
     }
 
     fn parse_infix(
@@ -282,7 +353,7 @@ impl Dialect for GenericDialect {
         expr: &Expr,
         precedence: u8,
     ) -> Option<Result<Expr, ParserError>> {
-        infix(parser, expr).or_else(|| GENERIC.parse_infix(parser, expr, precedence))
+        infix(parser, expr, precedence).or_else(|| GENERIC.parse_infix(parser, expr, precedence))
     }
 
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {

@@ -120,6 +120,27 @@ fn snapshot_chunk_bytes() -> usize {
     usize::try_from(n.max(1)).unwrap_or(usize::MAX)
 }
 
+/// At most about this much entry data goes in one AppendEntries
+/// (`ELYRASQL_RAFT_APPEND_MAX_BYTES`, default 1 MiB), and at most
+/// [`APPEND_MAX_ENTRIES`] entries. A follower that lacks more is sent the rest
+/// in the rounds that follow, at once rather than a heartbeat later.
+///
+/// A follower used to be sent everything it lacked in one message: after a
+/// restart, up to twice `ELYRASQL_RAFT_LOG_KEEP_BYTES` (128 MiB by default).
+/// That does not cross a network within the exchange's deadline
+/// (`PEER_RPC_MS`), so the exchange was given up and the same message sent
+/// again the next round -- and the follower never caught up, until the leader
+/// compacted past it and sent it the whole database instead.
+fn append_max_bytes() -> usize {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let n = *N.get_or_init(|| env_number("ELYRASQL_RAFT_APPEND_MAX_BYTES", 1 << 20));
+    usize::try_from(n.max(1)).unwrap_or(usize::MAX)
+}
+
+/// At most this many entries go in one AppendEntries (see
+/// [`append_max_bytes`]).
+const APPEND_MAX_ENTRIES: usize = 8192;
+
 /// The smallest key after `k`.
 fn successor(k: &[u8]) -> Vec<u8> {
     let mut s = k.to_vec();
@@ -404,8 +425,23 @@ impl Node {
                 applied, "resuming from the last applied Raft entry"
             );
         }
+        // The database behind the log's start: entries were compacted away
+        // before the database had them on disk (an earlier release, or a disk
+        // that lost a flush). They cannot be applied again, so this node starts
+        // over as a new member, as after an interrupted install, and is sent
+        // the leader's database.
+        let behind = applied < log.snapshot_index();
+        if behind {
+            warn!(
+                id = cfg_id,
+                applied,
+                compacted_to = log.snapshot_index(),
+                "the database is behind the Raft log's start; this node starts over \
+                 as a new member"
+            );
+        }
         log.restore_applied(applied);
-        let interrupted = install_interrupted(&db)?;
+        let interrupted = behind || install_interrupted(&db)?;
         if interrupted {
             warn!(
                 id = cfg_id,
@@ -526,11 +562,14 @@ impl Node {
         let _ = self.leader_tx.send(leader);
     }
 
-    /// Fail every pending client proposal (called on step-down / leadership loss).
-    fn drain_pending(&self, err: &str) {
+    /// Fail every pending client proposal (called on step-down / leadership
+    /// loss). Their entries are in this node's log and may be in others', so a
+    /// later leader may still commit them: whatever the reason, the clients are
+    /// told that the outcome is unknown.
+    fn drain_pending(&self, reason: &str) {
         let mut p = self.pending.lock().unwrap();
         for (_, tx) in p.drain() {
-            let _ = tx.send(Err(elyra_core::Error::Storage(err.into())));
+            let _ = tx.send(Err(unconfirmed(reason)));
         }
     }
 
@@ -621,6 +660,7 @@ impl Node {
                 }
                 Msg::RemovePeer { id } => {
                     self.peers.lock().unwrap().retain(|x| x.id != id);
+                    self.progress.lock().unwrap().remove(&id);
                     Msg::CtlAck { ok: true }
                 }
                 Msg::RequestVote {
@@ -807,7 +847,7 @@ impl Node {
         // leader. Their outcome is unknown now -- a later leader may still
         // commit them -- and they are told so.
         if deposed {
-            self.drain_pending("commit not confirmed: a later term deposed this leader");
+            self.drain_pending("a later term deposed this leader");
             self.publish(None);
         }
         Msg::Vote {
@@ -903,7 +943,7 @@ impl Node {
             let saved = self.save_state(&mut s);
             if was_leader {
                 drop(s);
-                self.drain_pending("stepped down: no longer leader");
+                self.drain_pending("a later leader took over");
             }
             saved?;
         }
@@ -919,11 +959,38 @@ impl Node {
     /// Compact the log if it holds enough applied entries (see
     /// [`RaftLog::compaction_target`]).
     fn compact_log(&self) {
+        let Some(to) = self
+            .log
+            .lock()
+            .unwrap()
+            .compaction_target(keep_entries(), keep_bytes())
+        else {
+            return;
+        };
+        // The entries dropped from the log must be in the database on disk
+        // first. With relaxed durability (`ELYRASQL_SYNC=normal`) they may not
+        // be yet; a power loss then left the database behind the log's start,
+        // with the entries between gone from both.
+        if let Err(e) = self.db.flush() {
+            warn!(id = self.cfg.id, error = %e, "log not compacted: the database could not be flushed");
+            return;
+        }
+        // `to` was applied before the flush, so it is on disk; another round
+        // may have compacted past it meanwhile.
         let mut log = self.log.lock().unwrap();
-        if let Some(to) = log.compaction_target(keep_entries(), keep_bytes()) {
+        if to > log.snapshot_index() {
             let compacted = log.compact(to);
             let _ = self.disk(&self.log_failing, "log", compacted);
         }
+    }
+
+    /// Everything stored so far, on disk.
+    async fn flush_db(&self) -> std::io::Result<()> {
+        let db = self.db.clone();
+        tokio::task::spawn_blocking(move || db.flush())
+            .await
+            .map_err(Error::other)?
+            .map_err(storage_io)
     }
 
     /// Store one part of a snapshot from the leader.
@@ -962,6 +1029,27 @@ impl Node {
             return Ok(refused(current));
         }
         let mut install = self.install.lock().await;
+        // No entries are applied while a snapshot is installed: one applied
+        // after it landed would put older data and an older applied index over
+        // the snapshot's.
+        let _serial = self.apply_lock.lock().await;
+        // A part's keys ascend, and start after the previous part's. Out of
+        // order, the range to replace would be inverted.
+        let ascending = chunk.windows(2).all(|w| w[0].0 < w[1].0);
+        let after_covered = match (
+            install.as_ref().and_then(|st| st.covered.as_ref()),
+            chunk.first(),
+        ) {
+            (Some(covered), Some((first, _))) if seq != 0 => first > covered,
+            _ => true,
+        };
+        if !ascending || !after_covered {
+            warn!(
+                id = self.cfg.id,
+                seq, "refused a snapshot part: its keys are out of order"
+            );
+            return Ok(refused(term));
+        }
         if seq == 0 {
             let partial = install.is_some() || self.discard_install.load(Ordering::SeqCst);
             if !partial && self.log.lock().unwrap().last_applied() >= last_index {
@@ -986,6 +1074,10 @@ impl Node {
                 )
                 .await
                 .map_err(storage_io)?;
+            // The marker on disk before any part: with relaxed durability a
+            // part could reach the disk and the marker not, and a restart would
+            // take the half-old, half-new data for a whole database.
+            self.flush_db().await?;
             *install = Some(Install {
                 term,
                 last_index,
@@ -1023,6 +1115,8 @@ impl Node {
         st.covered = chunk.last().map(|(k, _)| k.clone()).or(st.covered.take());
         st.seq += 1;
         if done {
+            // Every part on disk before the log says the snapshot is installed.
+            self.flush_db().await?;
             // The log first: should this node stop between the two, the marker
             // is still there and the install is discarded at its next start.
             let installed = self
@@ -1144,6 +1238,7 @@ impl Node {
     /// A node lagging so far behind that it needed a snapshot holds nothing a
     /// majority lacks, so forgetting its log loses no committed entry.
     async fn discard_partial_install(&self, install: &mut Option<Install>) -> std::io::Result<()> {
+        let _serial = self.apply_lock.lock().await;
         warn!(
             id = self.cfg.id,
             "discarding a snapshot install that was not finished; this node starts \
@@ -1284,6 +1379,9 @@ impl Node {
             *self.lease.lock().unwrap() = Instant::now(); // fresh lease on election
                                                           // Initialise follower progress and append a no-op so entries from
                                                           // prior terms become committable in this term (Raft §5.4.2).
+                                                          // Waiters of an earlier leadership of this node are not this one's:
+                                                          // their indexes may be filled by other entries now.
+            self.drain_pending("leadership changed");
             let last = self.log.lock().unwrap().last_index();
             {
                 let mut prog = self.progress.lock().unwrap();
@@ -1404,7 +1502,9 @@ impl Node {
             let (prev_term, entries) = {
                 let log = self.log.lock().unwrap();
                 let prev_term = log.term_at(prev_index).unwrap_or(0);
-                (prev_term, log.entries_after(prev_index))
+                let entries =
+                    log.entries_after_at_most(prev_index, APPEND_MAX_ENTRIES, append_max_bytes());
+                (prev_term, entries)
             };
             let m = Msg::AppendEntries {
                 term,
@@ -1446,24 +1546,38 @@ impl Node {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(PEER_RPC_MS);
         let mut acks = 1usize; // this leader counts itself
         let mut answered = 0usize;
+        // A follower that took what it was sent and lacks more: it was sent
+        // only part (see `append_max_bytes`).
+        let mut more = false;
         while acks < self.majority() && answered < launched {
             let Ok(Some(reply)) = tokio::time::timeout_at(deadline, repl.replies.recv()).await
             else {
                 break;
             };
             let this_round = reply.round == round;
+            let peer = reply.peer;
             match self.take_reply(repl, term, reply) {
                 ReplyOutcome::SteppedDown => return,
-                ReplyOutcome::Acked if this_round => acks += 1,
+                ReplyOutcome::Acked => {
+                    acks += usize::from(this_round);
+                    more |= self.lacks_entries(peer);
+                }
                 _ => {}
             }
             answered += usize::from(this_round);
         }
         // Whatever else has arrived only moves followers' progress on.
         while let Ok(reply) = repl.replies.try_recv() {
-            if let ReplyOutcome::SteppedDown = self.take_reply(repl, term, reply) {
-                return;
+            let peer = reply.peer;
+            match self.take_reply(repl, term, reply) {
+                ReplyOutcome::SteppedDown => return,
+                ReplyOutcome::Acked => more |= self.lacks_entries(peer),
+                _ => {}
             }
+        }
+        if more {
+            // The next round at once, not a heartbeat later.
+            self.replicate.notify_one();
         }
 
         // Renew the leader lease if a quorum acknowledged this round.
@@ -1472,6 +1586,16 @@ impl Node {
         }
         self.advance_commit_and_apply(term).await;
         self.compact_log();
+    }
+
+    /// Whether `peer` lacks entries this log holds.
+    fn lacks_entries(&self, peer: u64) -> bool {
+        let last = self.log.lock().unwrap().last_index();
+        self.progress
+            .lock()
+            .unwrap()
+            .get(&peer)
+            .is_some_and(|p| p.next <= last)
     }
 
     /// Record one follower's answer: keep its connection, move its progress on,
@@ -1514,9 +1638,7 @@ impl Node {
                         s.voted_for = None;
                         let _ = self.save_state(&mut s);
                         drop(s);
-                        self.drain_pending(
-                            "commit not confirmed: a later term deposed this leader",
-                        );
+                        self.drain_pending("a later term deposed this leader");
                         self.publish(None);
                     }
                     return ReplyOutcome::SteppedDown;
@@ -1620,13 +1742,21 @@ impl Node {
     /// Compute the quorum commit index and apply newly committed entries.
     async fn advance_commit_and_apply(self: &Arc<Self>, term: u64) {
         {
+            // The quorum is over the members, each with what it has matched (0
+            // before its first answer). It was over the progress entries: a
+            // member just added had none until it answered, so a majority of
+            // the old members committed, and a removed one kept its entry.
+            let peers = self.peer_snapshot();
             let mut log = self.log.lock().unwrap();
             // The leader counts itself only with what is on its disk: entries
             // proposed since its last sync may already be on the followers, but
             // they are not on this node until the next round syncs them.
             let mut match_indexes = vec![log.durable_index()];
-            for p in self.progress.lock().unwrap().values() {
-                match_indexes.push(p.match_);
+            {
+                let progress = self.progress.lock().unwrap();
+                for peer in &peers {
+                    match_indexes.push(progress.get(&peer.id).map_or(0, |p| p.match_));
+                }
             }
             log.maybe_commit(&mut match_indexes, term);
         }
@@ -1638,6 +1768,12 @@ impl Node {
             }
         }
     }
+}
+
+/// The error of a write whose entry was logged but not committed while this
+/// node led. It may yet be stored, so it must not read as a refusal.
+fn unconfirmed(reason: &str) -> elyra_core::Error {
+    elyra_core::Error::Storage(format!("commit not confirmed: {reason}"))
 }
 
 #[async_trait::async_trait]
@@ -1655,19 +1791,40 @@ impl Consensus for Node {
         let data =
             bincode::serialize(&op).map_err(|e| elyra_core::Error::Storage(e.to_string()))?;
         let (tx, rx) = oneshot::channel();
+        let lost = || {
+            elyra_core::Error::Storage(
+                "not the leader: writes must go to the current leader".into(),
+            )
+        };
         let index = {
             let mut log = self.log.lock().unwrap();
+            // Leadership may have changed since the check above. An entry of an
+            // earlier term after one of a later term would break the log.
+            if log.last_term() > term {
+                return Err(lost());
+            }
             let index = log.leader_append(term, data);
             self.pending.lock().unwrap().insert(index, tx);
             index
         };
+        // A step-down fails the waiting proposals after it changes the role.
+        // One that changed it before this proposal waited would not fail it,
+        // and a later leadership could then answer it with the result of a
+        // different entry at the same index: so look again.
+        {
+            let s = self.state.lock().unwrap();
+            if s.role != Role::Leader || s.term != term {
+                drop(s);
+                self.pending.lock().unwrap().remove(&index);
+                // The entry is in the log, and may have been sent already.
+                return Err(unconfirmed("leadership changed"));
+            }
+        }
         self.replicate.notify_one();
         let _ = index;
         match rx.await {
             Ok(r) => r,
-            Err(_) => Err(elyra_core::Error::Storage(
-                "commit not confirmed (leadership change)".into(),
-            )),
+            Err(_) => Err(unconfirmed("leadership changed")),
         }
     }
 }
@@ -2492,8 +2649,11 @@ mod tests {
             }
         ));
         assert_eq!(db.fence(), None);
+        // The install flushes the database (`meta::flush_seq` is the flush's).
+        let mut held = keys(&db).await;
+        held.retain(|key| key.as_slice() != b"meta::flush_seq");
         assert_eq!(
-            keys(&db).await,
+            held,
             [
                 b"data::b".to_vec(),
                 b"data::y".to_vec(),
@@ -2636,6 +2796,141 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    fn leader_with_peers(peers: &[u64]) -> Arc<Node> {
+        let node = Node::new(
+            ClusterConfig {
+                id: 1,
+                control_listen: String::new(),
+                replication_addr: String::new(),
+                peers: peers
+                    .iter()
+                    .map(|&id| Peer {
+                        id,
+                        control_addr: String::new(),
+                    })
+                    .collect(),
+                state_path: None,
+                log_path: None,
+            },
+            Db::in_memory().unwrap(),
+        )
+        .unwrap();
+        {
+            let mut s = node.state.lock().unwrap();
+            s.term = 1;
+            s.role = Role::Leader;
+        }
+        node
+    }
+
+    /// The quorum is over the members. A member that has not answered yet
+    /// holds nothing; it used to be left out, so after two members were added
+    /// to three, two of the five committed.
+    #[tokio::test]
+    async fn a_member_that_has_not_answered_holds_nothing_for_the_quorum() {
+        let node = leader_with_peers(&[2, 3]);
+        {
+            let mut log = node.log.lock().unwrap();
+            log.leader_append(
+                1,
+                entry(&WriteOp::Plain {
+                    puts: vec![],
+                    deletes: vec![],
+                }),
+            );
+            log.sync().unwrap();
+        }
+        node.progress
+            .lock()
+            .unwrap()
+            .insert(2, Progress { next: 2, match_: 1 });
+        // Two members join; neither has answered.
+        for id in [4, 5] {
+            node.peers.lock().unwrap().push(Peer {
+                id,
+                control_addr: String::new(),
+            });
+        }
+        node.advance_commit_and_apply(1).await;
+        assert_eq!(
+            node.log.lock().unwrap().commit_index(),
+            0,
+            "2 of 5 committed"
+        );
+        node.progress
+            .lock()
+            .unwrap()
+            .insert(4, Progress { next: 2, match_: 1 });
+        node.advance_commit_and_apply(1).await;
+        assert_eq!(node.log.lock().unwrap().commit_index(), 1);
+    }
+
+    /// A leader deposed between its check and its append does not append an
+    /// entry of its old term after one of a later term.
+    #[tokio::test]
+    async fn a_proposal_of_an_earlier_term_is_refused() {
+        let node = leader_with_peers(&[]);
+        // A later leader's entry arrived; this node still thinks it leads term 1.
+        node.log.lock().unwrap().leader_append(2, vec![]);
+        let op = WriteOp::Plain {
+            puts: vec![(b"k".to_vec(), b"v".to_vec())],
+            deletes: vec![],
+        };
+        assert!(node.propose(op).await.is_err());
+        assert_eq!(node.log.lock().unwrap().last_index(), 1);
+        assert!(node.pending.lock().unwrap().is_empty());
+    }
+
+    /// A snapshot part whose keys are out of order is refused; it used to
+    /// make an inverted range, on which the storage panicked and the server
+    /// aborted.
+    #[tokio::test]
+    async fn a_snapshot_part_out_of_key_order_is_refused() {
+        let dir = temp_dir("install-order");
+        let (node, db) = single_node(&dir);
+        let refused = |m: &Msg| matches!(m, Msg::SnapshotAck { ok: false, .. });
+        let ack = snapshot_part(
+            &node,
+            1,
+            0,
+            vec![pair("data::b", "x"), pair("data::a", "x")],
+            false,
+        )
+        .await
+        .unwrap();
+        assert!(refused(&ack));
+        let ack = snapshot_part(&node, 1, 0, vec![pair("data::m", "x")], false)
+            .await
+            .unwrap();
+        assert!(!refused(&ack));
+        // The next part starts before the previous one ended.
+        let ack = snapshot_part(&node, 1, 1, vec![pair("data::c", "x")], true)
+            .await
+            .unwrap();
+        assert!(refused(&ack));
+        close(node, db).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A database behind the log's start (its entries were compacted away
+    /// before it had them on disk) cannot apply them again: the node starts
+    /// over as a new member, as after an interrupted install.
+    #[tokio::test]
+    async fn a_database_behind_the_logs_start_starts_over() {
+        let dir = temp_dir("behind");
+        let (node, db) = single_node(&dir);
+        node.log.lock().unwrap().install_snapshot(10, 1).unwrap();
+        close(node, db).await;
+        let (node, db) = single_node(&dir);
+        assert!(node.discard_install.load(Ordering::SeqCst));
+        assert!(
+            db.fence().is_some(),
+            "queries are refused until it starts over"
+        );
+        close(node, db).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A follower reports as matched what the leader sent it, not the end of
     /// its log: a tail from an earlier term is not the leader's.
     #[tokio::test]
@@ -2730,6 +3025,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_write_left_unconfirmed_says_so_however_the_leadership_ended() {
+        // A leader that lost its quorum answered "lost quorum contact", which
+        // reads as a refusal: a client that wrote again stored its row twice
+        // when the next leader committed the first one.
+        for how in ["lost quorum", "a later leader"] {
+            let node = Arc::new(
+                Node::new(
+                    ClusterConfig {
+                        id: 1,
+                        control_listen: String::new(),
+                        replication_addr: String::new(),
+                        peers: Vec::new(),
+                        state_path: None,
+                        log_path: None,
+                    },
+                    Db::in_memory().unwrap(),
+                )
+                .unwrap(),
+            );
+            {
+                let mut s = node.state.lock().unwrap();
+                s.role = Role::Leader;
+                s.term = 1;
+                s.leader = Some(1);
+            }
+            let write = tokio::spawn({
+                let node = node.clone();
+                async move {
+                    node.propose(WriteOp::Plain {
+                        puts: vec![(b"k".to_vec(), b"v".to_vec())],
+                        deletes: vec![],
+                    })
+                    .await
+                }
+            });
+            while node.pending.lock().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            match how {
+                "lost quorum" => node.step_down("lost quorum contact (lease expired)"),
+                _ => assert_eq!(node.follow(2, 3, String::new(), &[]).unwrap(), None),
+            }
+            let err = tokio::time::timeout(Duration::from_secs(2), write)
+                .await
+                .expect("the write was left waiting")
+                .unwrap()
+                .expect_err("an unconfirmed write reported success");
+            assert!(
+                err.to_string().contains("commit not confirmed: "),
+                "{how}: {err}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn a_leader_deposed_by_a_vote_request_answers_its_clients() {
         // A leader that took on a later term from a candidate's vote request
         // left its clients' writes waiting, and went on publishing itself as
@@ -2816,5 +3166,118 @@ mod tests {
             recv(&mut b).await.unwrap(),
             Some(Msg::RemovePeer { id: 7 })
         ));
+    }
+
+    /// A follower that lacks more than fits in one AppendEntries is sent it a
+    /// part at a time, each round straight after the last. It used to be sent
+    /// all of it at once -- up to 128 MiB after a restart -- which did not
+    /// arrive within the exchange's deadline and was sent again, and again.
+    #[tokio::test]
+    async fn a_follower_far_behind_is_sent_its_entries_a_part_at_a_time() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        crate::test_env::set_env("ELYRASQL_CLUSTER_SECRET", None);
+        // A follower that takes whatever it is sent, and notes its size.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let sizes = Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
+        let noted = sizes.clone();
+        let follower = tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let noted = noted.clone();
+                tokio::spawn(async move {
+                    while let Ok(Some(Msg::AppendEntries {
+                        term,
+                        prev_index,
+                        entries,
+                        ..
+                    })) = recv(&mut s).await
+                    {
+                        noted
+                            .lock()
+                            .unwrap()
+                            .push(entries.iter().map(|e| e.data.len()).sum());
+                        let match_index = prev_index + entries.len() as u64;
+                        let ack = Msg::AppendAck {
+                            term,
+                            success: true,
+                            match_index,
+                        };
+                        if send(&mut s, &ack).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let node = Node::new(
+            ClusterConfig {
+                id: 1,
+                control_listen: String::new(),
+                replication_addr: String::new(),
+                peers: vec![Peer {
+                    id: 2,
+                    control_addr: addr,
+                }],
+                state_path: None,
+                log_path: None,
+            },
+            Db::in_memory().unwrap(),
+        )
+        .unwrap();
+        {
+            let mut s = node.state.lock().unwrap();
+            s.term = 1;
+            s.role = Role::Leader;
+        }
+        let part = append_max_bytes();
+        let n = 10u64;
+        {
+            let mut log = node.log.lock().unwrap();
+            for i in 0..n {
+                let op = WriteOp::Plain {
+                    puts: vec![(format!("data::t::{i}").into_bytes(), vec![7; part / 3])],
+                    deletes: vec![],
+                };
+                log.leader_append(1, entry(&op));
+            }
+        }
+        let mut repl = Replication::new();
+        let matched = |node: &Node| {
+            node.progress
+                .lock()
+                .unwrap()
+                .get(&2)
+                .map_or(0, |p| p.match_)
+        };
+        // Rounds until the follower has acknowledged `enough` entries. How many
+        // that takes is up to the machine: an exchange that a busy one does
+        // not finish in time is made again, and a round while one is under way
+        // sends nothing and returns at once.
+        let within = tokio::time::Instant::now() + Duration::from_secs(60);
+        let mut rounds_until = async |enough: u64| {
+            while matched(&node) < enough {
+                assert!(
+                    tokio::time::Instant::now() < within,
+                    "the follower has {} of {n} entries",
+                    matched(&node)
+                );
+                node.replicate_round(&mut repl).await;
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        rounds_until(1).await;
+        assert!(matched(&node) < n, "all of it was sent at once");
+        // The next round is due at once, not a heartbeat later.
+        tokio::time::timeout(Duration::from_millis(10), node.replicate.notified())
+            .await
+            .expect("no round was asked for straight after");
+        rounds_until(n).await;
+        assert_eq!(matched(&node), n);
+        assert_eq!(node.log.lock().unwrap().commit_index(), n);
+        let sizes = sizes.lock().unwrap().clone();
+        assert!(sizes.len() > 1);
+        assert!(sizes.iter().all(|&b| b <= part), "{sizes:?}");
+        follower.abort();
     }
 }

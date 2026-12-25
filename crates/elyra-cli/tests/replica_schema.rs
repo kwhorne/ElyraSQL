@@ -129,6 +129,94 @@ async fn a_replica_follows_ddl_and_grants_made_after_it_looked() {
             == Some(7)
     );
 
+    // Stored functions, one replacing another, and a view that calls one.
+    for sql in [
+        "CREATE FUNCTION rf(a INT) RETURNS INT DETERMINISTIC RETURN a + 1",
+        "CREATE FUNCTION rn() RETURNS INT READS SQL DATA RETURN (SELECT COUNT(*) FROM rt)",
+        "CREATE FUNCTION rw() RETURNS INT BEGIN INSERT INTO rt VALUES (9, 'x', 'y', 1); RETURN 1; END",
+        "CREATE VIEW rv AS SELECT id, rf(id) AS f FROM rt",
+    ] {
+        p.query_drop(sql).await.unwrap();
+    }
+    eventually!(
+        "called the stored functions",
+        r.query_first::<(i64, i64, i64), _>("SELECT f, rf(10), rn() FROM rv")
+            .await
+            .ok()
+            .flatten()
+            == Some((2, 11, 1))
+    );
+    assert!(
+        r.query_drop("SELECT rw()").await.is_err(),
+        "a replica wrote"
+    );
+    p.query_drop("DROP FUNCTION rf").await.unwrap();
+    p.query_drop("CREATE FUNCTION rf(a INT) RETURNS INT DETERMINISTIC RETURN a + 2")
+        .await
+        .unwrap();
+    eventually!(
+        "called the replaced function",
+        r.query_first::<i64, _>("SELECT rf(10)")
+            .await
+            .ok()
+            .flatten()
+            == Some(12)
+    );
+
+    // Procedures: EXECUTE and SQL SECURITY hold on the replica as they are
+    // set on the primary, and a definer's rights do not write there.
+    for sql in [
+        "CREATE PROCEDURE rp() SELECT COUNT(secret) FROM rt",
+        "CREATE PROCEDURE rwp() INSERT INTO rt VALUES (10, 'x', 'y', 1)",
+        "CREATE USER plain IDENTIFIED BY 'passw0rd'",
+        "GRANT EXECUTE, CREATE ROUTINE ON *.* TO plain",
+    ] {
+        p.query_drop(sql).await.unwrap();
+    }
+    let code = |r: Result<(), mysql_async::Error>| match r {
+        Err(mysql_async::Error::Server(e)) => e.code,
+        _ => 0,
+    };
+    eventually!(
+        "refused the procedure to one without EXECUTE",
+        code(lim.query_drop("CALL rp()").await) == 1370
+    );
+    let mut plain = connect(mysql_r, "plain", "passw0rd").await;
+    eventually!(
+        "ran the procedure with its definer's rights",
+        plain
+            .query_first::<i64, _>("CALL rp()")
+            .await
+            .ok()
+            .flatten()
+            == Some(1)
+    );
+    assert_ne!(code(plain.query_drop("CALL rwp()").await), 0);
+    assert_ne!(
+        code(plain.query_drop("CREATE PROCEDURE own() SELECT 1").await),
+        0
+    );
+    p.query_drop("GRANT EXECUTE ON PROCEDURE rp TO lim")
+        .await
+        .unwrap();
+    eventually!(
+        "let the granted account call it",
+        lim.query_first::<i64, _>("CALL rp()").await.ok().flatten() == Some(1)
+    );
+    p.query_drop("ALTER PROCEDURE rp SQL SECURITY INVOKER")
+        .await
+        .unwrap();
+    eventually!(
+        "ran it with its caller's rights",
+        code(plain.query_drop("CALL rp()").await) == 1142
+    );
+    assert_eq!(
+        r.query_first::<i64, _>("SELECT COUNT(*) FROM rt")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+
     // A column restriction on the primary.
     p.query_drop("GRANT SELECT(public) ON rt TO lim")
         .await

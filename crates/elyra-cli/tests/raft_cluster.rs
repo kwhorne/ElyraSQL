@@ -265,8 +265,13 @@ async fn a_follower_caught_up_by_snapshot_applies_a_later_alter_table() {
     // which went on without the key.
     let mut c = compacting(Cluster::new("alter", 3));
     c.start_all();
+    // `v` is unique, so that an INSERT tried again after a change of leader
+    // finds its row instead of writing it twice.
     let leader = c
-        .write("CREATE TABLE t (id INT, v INT)", Duration::from_secs(30))
+        .write(
+            "CREATE TABLE t (id INT, v INT, UNIQUE (v))",
+            Duration::from_secs(30),
+        )
         .await
         .unwrap_or_else(|| panic!("no leader accepted a write\n{}", c.logs()));
     let rows = |ids: std::ops::RangeInclusive<i64>| {
@@ -357,6 +362,132 @@ async fn every_node_runs_a_recursive_cte_in_a_transaction() {
             conn.query_drop("COMMIT")
                 .await
                 .unwrap_or_else(|e| panic!("node {id}, {begin}: COMMIT: {e}\n{}", c.logs()));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_node_commits_a_transaction_that_only_read_and_checked() {
+    // A transaction that wrote nothing but has reads to check -- SERIALIZABLE,
+    // or rows it locked with FOR SHARE / FOR UPDATE -- was proposed to the
+    // Raft log at COMMIT, and a follower refused it ("not the leader").
+    let mut c = Cluster::new("check-only", 3);
+    c.start_all();
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY)",
+        "INSERT INTO t VALUES (1)",
+    ] {
+        c.write(sql, Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("no leader accepted {sql}\n{}", c.logs()));
+    }
+    for id in 1..=3 {
+        c.until_count(id, "t", 1).await;
+    }
+    let ways = [
+        (
+            "SET SESSION TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SELECT COUNT(*) FROM t",
+        ),
+        (
+            "SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ",
+            "SELECT COUNT(*) FROM t WHERE id = 1 FOR SHARE",
+        ),
+    ];
+    for id in 1..=3 {
+        for (level, read) in ways {
+            let mut conn = c.conn(id).await.expect("connect");
+            conn.query_drop(level).await.unwrap();
+            conn.query_drop("START TRANSACTION").await.unwrap();
+            let n: Option<i64> = conn
+                .query_first(read)
+                .await
+                .unwrap_or_else(|e| panic!("node {id}, {read}: {e}\n{}", c.logs()));
+            assert_eq!(n, Some(1), "node {id}, {read}");
+            conn.query_drop("COMMIT")
+                .await
+                .unwrap_or_else(|e| panic!("node {id}, {read}: COMMIT: {e}\n{}", c.logs()));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_node_takes_accounts() {
+    // `cluster` took no `--user`/`--password`/`--auth`, as `serve` does: it
+    // accepted any login as Admin.
+    let mut c = Cluster::new("accounts", 1)
+        .with_env("ELYRASQL_USER", "admin")
+        .with_env("ELYRASQL_PASSWORD", "s3cret");
+    c.start_all();
+    let login = |password: &str| {
+        mysql_async::OptsBuilder::default()
+            .ip_or_hostname("127.0.0.1")
+            .tcp_port(c.node(1).mysql)
+            .user(Some("admin"))
+            .pass(Some(password))
+            .prefer_socket(false)
+    };
+    let mut conn = mysql_async::Conn::new(login("s3cret"))
+        .await
+        .unwrap_or_else(|e| panic!("the account was refused: {e}\n{}", c.logs()));
+    let one: Option<i64> = conn.query_first("SELECT 1").await.unwrap();
+    assert_eq!(one, Some(1));
+    drop(conn);
+    assert!(
+        mysql_async::Conn::new(login("wrong")).await.is_err(),
+        "a wrong password was let in"
+    );
+    assert!(c.conn(1).await.is_none(), "any login was let in");
+}
+
+/// `RENAME USER` is one replicated write, as the other account statements
+/// are: every node has the account under its new name, with its grants, and
+/// nothing under the old one -- also a node that was down meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cluster_replicates_a_renamed_account() {
+    let mut c = Cluster::new("rename_user", 3)
+        .with_env("ELYRASQL_USER", "root")
+        .with_env("ELYRASQL_PASSWORD", "");
+    c.start_all();
+    let write = async |c: &Cluster, sql: &str| {
+        c.write(sql, Duration::from_secs(30))
+            .await
+            .unwrap_or_else(|| panic!("{sql} was not accepted\n{}", c.logs()))
+    };
+    write(&c, "CREATE TABLE t (id INT PRIMARY KEY)").await;
+    write(&c, "CREATE USER a IDENTIFIED BY 'Passw0rd1'").await;
+    let leader = write(&c, "GRANT SELECT ON t TO a").await;
+    let down = (1..=3).find(|&id| id != leader).unwrap();
+    c.kill(down);
+    write(&c, "RENAME USER a TO 'b'@'localhost'").await;
+    c.start(down);
+    for id in 1..=3 {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let mut grants: Vec<String> = Vec::new();
+            let mut old = None;
+            if let Some(mut conn) = c.conn(id).await {
+                grants = conn
+                    .query("SHOW GRANTS FOR 'b'@'localhost'")
+                    .await
+                    .unwrap_or_default();
+                old = match conn.query_drop("SHOW GRANTS FOR a").await {
+                    Err(mysql_async::Error::Server(e)) => Some(e.code),
+                    _ => None,
+                };
+            }
+            let select = grants
+                .iter()
+                .any(|g| g.contains("SELECT") && g.contains("`b`@`localhost`"));
+            if select && old == Some(1141) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "node {id}: {grants:?}, the old name {old:?}\n{}",
+                c.logs()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 }

@@ -17,6 +17,347 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.46"
+
+    A 1.13.45 database opens in 1.13.46 without conversion, and no
+    configuration changes are needed. Tables, views and routines that exist go
+    on working, but **new statements are checked as MySQL checks them**, so
+    scripts, migrations and dumps made by an older version may have to be
+    edited:
+
+    - `CAST(x AS INT)`, `TEXT`, `VARCHAR(n)` and other column types are 1064:
+      write `SIGNED` or `CHAR`.
+    - A foreign key needs a primary or unique key of the same type at the other
+      end, also with `foreign_key_checks = 0`.
+    - `GRANT` forms that did nothing are 1235, and so is `LOAD DATA ... SET`.
+      Look in `SHOW GRANTS` for `SELECT (...)` you did not give: `GRANT INSERT
+      (a)` gave that.
+    - A number written to an `ENUM` or `SET` is the member's place, and
+      `ORDER BY` one follows the order of its members. `WITH ROLLUP` puts each
+      subtotal after its group.
+
+    **Drop materialized views over `information_schema.ROUTINES`,
+    `PARAMETERS` or `COLUMN_STATISTICS`**: what they stored may be read by
+    accounts that should not see it. The
+    [changelog](https://github.com/kwhorne/ElyraSQL/blob/main/CHANGELOG.md)
+    has the whole list.
+
+!!! note "Upgrading to 1.13.45"
+
+    A 1.13.44 database opens in 1.13.45 without conversion, and no
+    configuration changes are needed. `SHOW GRANTS` without `FOR` lists the
+    account's own grants; an account with global `SELECT` or `ADMIN` got every
+    account's. Scripts that relied on that ask `SHOW GRANTS FOR` each account.
+
+!!! note "Upgrading to 1.13.44"
+
+    A 1.13.43 database opens in 1.13.44 without conversion, and no
+    configuration changes are needed. **Repeat grants of `CREATE`, `DROP`,
+    `ALTER`, `INDEX` and `REFERENCES`** that should let an account change
+    tables: those given by an earlier version keep only the effect they had.
+    `GRANT ALL` is as before.
+
+    `DROP TABLE` and `TRUNCATE` refuse a table that another table's foreign
+    key refers to. Migrations that drop the parent first need
+    `SET foreign_key_checks = 0`, or both tables in one `DROP TABLE`. String
+    functions read the bytes of a `BIT` column: use `b + 0` for the number. A
+    query is stopped when its client disconnects.
+
+!!! note "Upgrading to 1.13.43"
+
+    A 1.13.42 database opens in 1.13.43 without conversion, and no
+    configuration changes are needed. **Migrations with `FIRST` or `AFTER` now
+    give new tables the column order MySQL gives them**; it was ignored.
+    Existing tables stay as they are, so an `INSERT` without a column list may
+    fit one and not the other: name the columns.
+
+    A new `BIT` column reaches drivers as bytes, not as a number. `UNHEX`,
+    `CHAR` and `FROM_BASE64` return binary strings, which are compared exactly.
+    A strict `INSERT ... SELECT` that sums text or cuts a value is refused.
+    `utc_date`, `utc_time` and `utc_timestamp` are functions without
+    parentheses too: quote a column with such a name, also in a view. Tools
+    that compare with saved `SHOW CREATE TABLE` text show every table as
+    changed, once.
+
+!!! note "Upgrading to 1.13.42"
+
+    A 1.13.41 database opens in 1.13.42 without conversion, and no
+    configuration changes are needed. **Upgrade before running `ALTER TABLE
+    ... DROP PARTITION` or `TRUNCATE PARTITION`**: every version since 0.8.8
+    could delete every row of the table when a partition's bound was not a
+    plain whole number, such as a date or `TO_DAYS(...)`. `DELETE` and `UPDATE`
+    with `PARTITION (p0)` wrote to every partition. If you have run any of
+    them, check what is left. A table with such bounds has lost them: create it
+    again before you drop or select its partitions, which are refused until
+    then (1235).
+
+    Routines and triggers in the database run as before. Those you create from
+    now on follow MySQL: a routine takes `EXECUTE` and runs as its definer, and
+    a trigger runs as its definer. An application whose account is no
+    administrator gets 1370 for a routine that was created again, until you
+    grant it: `GRANT EXECUTE ON *.* TO app`. Look also for `UPDATE t SET a = a
+    + 1, b = a`, which gives `b` the new `a` now, as in MySQL.
+
+!!! note "Upgrading to 1.13.41"
+
+    A 1.13.40 database opens in 1.13.41 without conversion, and no
+    configuration changes are needed. **Upgrade before running `DELETE ...
+    ORDER BY ... LIMIT` or a `DELETE` over several tables with `LIMIT`**: every
+    earlier version ignored the `ORDER BY` of the first and deleted other rows
+    than asked for, and ignored the `LIMIT` of the second and deleted every
+    row the join found. If you have run them, in a clean-up job for example,
+    check what is left. The second is refused now (1064), as in MySQL: name
+    the rows in a derived table instead.
+
+!!! note "Upgrading to 1.13.40"
+
+    A 1.13.39 database opens in 1.13.40 without conversion, and no
+    configuration changes are needed. **Look for numbers outside their
+    `DECIMAL(p,s)` or `FLOAT` column's range before upgrading** (`SELECT * FROM
+    t WHERE ABS(a) >= 1000` for a `DECIMAL(5,2)`): they stay and can be read,
+    but new ones are refused in strict mode (1264), and restoring a
+    `mysqldump` clips the ones there are with no more than a warning. `ALTER
+    TABLE ... MODIFY` makes room. An expression over a `utf8mb4_bin` column is
+    compared exactly: a query that relied on `UPPER(b) = 'a'` returns fewer
+    rows. Results of `COUNT`, `SUM`, `MIN`, `MAX` and `GROUP BY` read inside a
+    transaction may have lacked rows before this release. Where
+    `ELYRASQL_QUERY_TIMEOUT_MS` is set, it stops work it did not reach before.
+    See the changelog for the full list.
+
+!!! note "Upgrading to 1.13.39"
+
+    A 1.13.38 database opens in 1.13.39 without conversion, and no
+    configuration changes are needed. **Look through `SHOW TRIGGERS` before
+    upgrading**: a trigger that writes a table in use by the statement that
+    fired it is refused with 1442, as in MySQL, and every such write fails;
+    and BEFORE triggers with SQL statements, whose writes were refused
+    (1235), run now. Local variables and parameters of procedures and
+    triggers have their declared type: a value that does not fit is an error
+    in strict mode. AFTER triggers run after each row, and `NEW.id` is 0 in a
+    BEFORE INSERT trigger when the row takes the next `AUTO_INCREMENT` value.
+    Stored functions can be created: restore the ones that a dump with
+    `--routines` left out. See the changelog for the full list.
+
+!!! note "Upgrading to 1.13.38"
+
+    A 1.13.37 database opens in 1.13.38 without conversion, and no
+    configuration changes are needed. This release fixes a security issue:
+    an account with SELECT on some columns of a table could learn the order
+    of the others through a window function or `GROUP_CONCAT(... ORDER BY)`;
+    upgrade promptly if you use column grants. **Look through `SHOW
+    TRIGGERS` before upgrading**: BEFORE DELETE triggers never ran and do
+    now, and one with an SQL statement in it refuses every DELETE from its
+    table (1235) -- make it AFTER DELETE or drop it. `REPLACE` fires DELETE
+    triggers. A trigger with `insert`, `update` or `delete` in its name may
+    be stored with the wrong event: recreate it. A failing AFTER trigger
+    undoes its statement. A statement over a missing table or column is
+    refused when it is prepared, not when it runs. See the changelog for the
+    full list.
+
+!!! note "Upgrading to 1.13.37"
+
+    A 1.13.36 database opens in 1.13.37 without conversion, and no
+    configuration changes are needed. This release fixes five security
+    issues in released versions; upgrade promptly. Until then, `KILL` the
+    sessions of an account you drop. Accounts are now `'name'@'host'`, as in
+    MySQL: existing accounts read as `'name'@'%'` and log in as before, and
+    a loopback client is `localhost`. A view whose definer matches no
+    account is refused (1449 / 1045) where it used to read everything.
+    Stored procedure code that MySQL refuses now fails here too: recursion
+    is refused unless `max_sp_recursion_depth` allows it (1456), a `FETCH`
+    past the last row without a handler is 1329, creating a procedure that
+    exists is 1304 and a trigger that exists is 1359. `ONLY_FULL_GROUP_BY`
+    is checked when a statement is prepared. **Downgrading is unsupported**
+    once an account at a host other than `%` or a locked account exists.
+    See the changelog for the full list.
+
+!!! note "Upgrading to 1.13.36"
+
+    A 1.13.35 database opens in 1.13.36 without conversion, and no
+    configuration changes are needed. This release fixes one wrong result:
+    a join condition comparing a column of each side, written with the
+    right side's column first (`d.x > t.a`), compared the other way round
+    against a derived table or CTE. See the changelog.
+
+!!! note "Upgrading to 1.13.35"
+
+    A 1.13.34 database opens in 1.13.35 without conversion, and no
+    configuration changes are needed. New column declarations, procedures,
+    triggers and materialized views carry a little more in the file
+    (TEXT limit flags, the creating `sql_mode`); 1.13.34 still reads them.
+    The default `sql_mode` is now MySQL 8.4's, `ONLY_FULL_GROUP_BY` and the
+    date and division modes included: a loose `GROUP BY` fails with 1055,
+    and a strict INSERT or UPDATE refuses zero dates (1292) and division by
+    zero (1365). Procedures, triggers and materialized views stored by
+    older versions keep running under the old default. `REPLACE` now needs
+    DELETE and `ON DUPLICATE KEY UPDATE` needs UPDATE, as in MySQL, and a
+    refused privilege is 1142/1143/1227/1044/1045, not 1105. A plain TEXT
+    holds 65,535 bytes in new tables. `LIMIT @v` is 1064, and `INTERVAL 1.5
+    DAY` rounds to two days. See the changelog.
+
+!!! note "Upgrading to 1.13.34"
+
+    No change to the database file; a 1.13.33 database opens in 1.13.34
+    unchanged, and no configuration changes. Things to check: warnings are
+    now reported (`SHOW WARNINGS`, `@@warning_count` and the count in OK
+    and EOF packets), so clients see non-zero warning counts; a date
+    function result out of range is error 1441 in a strict-mode INSERT or
+    UPDATE; outside strict mode a string too long for its column is cut
+    with warning 1265; `--` directly followed by text is no longer a
+    comment (`SELECT 1--1` is 2); `GROUP BY 1` groups by the first
+    select-list item and window functions in a grouped query run once per
+    group, so such queries return different (correct) rows;
+    `information_schema.columns` has MySQL's 22 columns in MySQL's order;
+    `SET ROLE` and `SET DEFAULT ROLE` now run. See the changelog.
+
+!!! note "Upgrading to 1.13.33"
+
+    No change to the database file; a 1.13.32 database opens in 1.13.33
+    unchanged, and no configuration changes. `BINARY(n)` values are now
+    padded with `0x00` to n bytes as they are written, as in MySQL; rows
+    written before keep their unpadded values until `ALTER TABLE t MODIFY
+    b BINARY(n)` pads them. A `BINARY` or `VARBINARY` value longer than
+    its column is refused with 1406 in strict mode. See the changelog.
+
+!!! note "Upgrading to 1.13.32"
+
+    No change to the database file; a 1.13.31 database opens in 1.13.32
+    unchanged. Things to check: refused logins are 1045 (was 1698);
+    accounts with write grants can no longer write on a replica or Raft
+    follower; `elyrasql mcp` takes one read or row change per call and
+    refuses SET, USE, transactions and schema changes; `serve --binlog`
+    refuses a binlog that a stopped `binlog replay --until-lsn` came from,
+    or one with a gap; the Raft log gains a CRC32 per entry, readable by
+    older releases. Integer columns are range-checked in `CREATE TABLE ...
+    AS SELECT`, defaults and `ALTER` in every `sql_mode`. See the
+    changelog.
+
+!!! note "Upgrading to 1.13.31"
+
+    No change to the database file; a 1.13.30 database opens in 1.13.31
+    unchanged, and no configuration changes. `UNIQUE` on a column in
+    `ALTER TABLE ... ADD/MODIFY/CHANGE` now builds the unique index, so
+    the ALTER fails with 1062 when existing rows repeat a value; it used
+    to drop the UNIQUE silently. Keys declared without a name in new
+    `CREATE TABLE` or `ALTER TABLE ... ADD` statements are named as MySQL
+    names them (`a`, `a_2`, ...) instead of `uniq_a`; existing tables keep
+    their names. A second primary key is refused with 1068. See the
+    changelog.
+
+!!! note "Upgrading to 1.13.30"
+
+    No change to the database file; a 1.13.29 database opens in 1.13.30
+    unchanged, and no configuration changes. Joins between columns of
+    different types (`int_col = varchar_col`, `date_col = datetime_col`,
+    `text_col = json_col`) now return their rows; they returned none. A
+    DATE against a DATETIME compares as datetimes. A key on a JSON column
+    is refused with 3152, as in MySQL. An index on JSON that an older
+    release built is no longer used; drop it with `DROP INDEX` (a
+    generated column on the JSON path can be indexed instead). See the
+    changelog.
+
+!!! note "Upgrading to 1.13.29"
+
+    No change to the database file; a 1.13.28 database opens in 1.13.29
+    unchanged, and no configuration changes. `INSERT ... ON DUPLICATE KEY
+    UPDATE` now updates a row as an UPDATE does: a changed primary key moves
+    the row, and unique keys, generated columns, NOT NULL, CHECK, foreign
+    keys and the UPDATE triggers apply. An upsert that broke one of these
+    and was accepted is now refused with MySQL's error.
+    `id = LAST_INSERT_ID(id)` reports the updated row's id instead of
+    setting the id to 0. See the changelog.
+
+!!! note "Upgrading to 1.13.28"
+
+    No change to the database file; a 1.13.27 database opens in 1.13.28
+    unchanged, and no configuration changes. A security release: a value
+    bound to a prepared statement whose text has `/*/` in it could run as
+    SQL, and several statements could run without `CLIENT_MULTI_STATEMENTS`
+    through a version comment or `USE db; ...`. Prepared statements executed
+    again with reused parameter types (libmysqlclient, mysqlnd, Connector/J)
+    read their values correctly. See the changelog.
+
+!!! note "Upgrading to 1.13.27"
+
+    No change to the database file; a 1.13.26 database opens in 1.13.27
+    unchanged, and no configuration changes. A query of several statements
+    runs only for a client that set `CLIENT_MULTI_STATEMENTS`, which the
+    server now offers, or turned them on with `COM_SET_OPTION`, as in MySQL.
+    A client that sends several without asking gets 1064 and none of them
+    runs. See the changelog.
+
+!!! note "Upgrading to 1.13.26"
+
+    No change to the database file; a 1.13.25 database opens in 1.13.26
+    unchanged, and no configuration changes. A command MySQL does not know
+    is 1047 where it got an OK packet, and a statement command for an
+    unknown id is 1243 where it closed the connection. See the changelog.
+
+!!! note "Upgrading to 1.13.25"
+
+    No change to the database file; a 1.13.24 database opens in 1.13.25
+    unchanged, and no configuration changes. `COM_SET_OPTION` is answered
+    with an EOF packet and turns multi-statements on or off, as in MySQL: a
+    client that turns them off gets 1064 for a query of several statements.
+    See the changelog.
+
+!!! note "Upgrading to 1.13.24"
+
+    No change to the database file; a 1.13.23 database opens in 1.13.24
+    unchanged, and no configuration changes. `COM_PING` and the other OK
+    packets carry the session's status flags, so a ping inside a
+    transaction reports it open, and every OK packet has
+    `SERVER_STATUS_AUTOCOMMIT` while autocommit is on, as in MySQL. See the
+    changelog.
+
+!!! note "Upgrading to 1.13.23"
+
+    No change to the database file; a 1.13.22 database opens in 1.13.23
+    unchanged, and no configuration changes. `SMALLINT`, `MEDIUMINT` and
+    `INT` columns are described as `SHORT`, `INT24` and `LONG` and sent two,
+    four and four bytes wide, as in MySQL. Most tables have INT columns, so
+    check a client that matched on the old `LONGLONG` type code or read a
+    fixed eight bytes. See the changelog.
+
+!!! note "Upgrading to 1.13.22"
+
+    No change to the database file; a 1.13.21 database opens in 1.13.22
+    unchanged, and no configuration changes. TINYINT columns, `TINYINT(1)`
+    among them, are described as TINY, and integer arithmetic in a grouped
+    query as BIGINT, as in MySQL. See the changelog.
+
+!!! note "Upgrading to 1.13.21"
+
+    No change to the database file; a 1.13.20 database opens in 1.13.21
+    unchanged, and no configuration changes. Comparisons are described as
+    BIGINT, and `UNION`, `INTERSECT` and `EXCEPT` columns get the type
+    every branch aggregates to, as in MySQL. See the changelog.
+
+!!! note "Upgrading to 1.13.20"
+
+    No change to the database file; a 1.13.19 database opens in 1.13.20
+    unchanged, and no configuration changes. `... RETURNING` on a write is
+    refused with 1064, as in MySQL, and writes nothing; expressions over
+    aggregates and views' computed columns over UNSIGNED integers have
+    MySQL's types. See the changelog.
+
+!!! note "Upgrading to 1.13.19"
+
+    No change to the database file; a 1.13.18 database opens in 1.13.19
+    unchanged, and no configuration changes. `INSERT ... VALUES (...) AS new
+    ON DUPLICATE KEY UPDATE c = new.c` works as in MySQL 8.0.19, so Laravel's
+    upserts -- its database session and cache stores among them -- run. See
+    the changelog.
+
+!!! note "Upgrading to 1.13.18"
+
+    No change to the database file; a 1.13.17 database opens in 1.13.18
+    unchanged, and no configuration changes. Prepared statements over an
+    outer join no longer close the connection, columns beside a correlated
+    subquery keep their DATE and DECIMAL types, and a query of several
+    statements runs each and sends a result for each, as in MySQL. See the
+    changelog.
+
 !!! note "Upgrading to 1.13.17"
 
     No change to the database file; a 1.13.16 database opens in 1.13.17
@@ -495,7 +836,7 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
 
     A mysqldump of a MySQL 8.4 database now restores with the `mysql` client --
     tables, rows, views, triggers and procedures -- except stored functions,
-    which ElyraSQL does not have yet. See
+    which ElyraSQL did not have then. See
     [Importing a MySQL dump](backup.md#importing-a-mysql-dump).
 
 !!! info "Upgrading to 1.12.6"
@@ -1050,8 +1391,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.17   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.17
+docker pull ghcr.io/kwhorne/elyrasql:1.13.46   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.46
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

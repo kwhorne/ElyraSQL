@@ -7,18 +7,49 @@
 //! `ai_embed` pre-pass -- keeps evaluation stateless and works wherever the
 //! function appears (projection, `WHERE`, `VALUES`, `SET`, `ORDER BY`).
 
-use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue};
+use sqlparser::ast::{Expr, Query, SetExpr, Statement, Value as SqlValue, VisitMut};
 
 /// Who a connection is: what `USER()`, `CURRENT_USER()` and `CONNECTION_ID()`
 /// answer. Set by the server once the client has authenticated.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Identity {
-    /// The account name the client logged in as.
+    /// The account the client logged in as: its id
+    /// (`elyra_core::users::account_id`), which is its name for an account
+    /// at `%`.
     pub user: String,
-    /// The client's address, as MySQL reports it in `USER()`.
+    /// The client's host, as MySQL reports it in `USER()`: `localhost` for
+    /// a loopback client, else its address.
     pub host: String,
     /// The connection's id, as `SHOW PROCESSLIST` lists it.
     pub connection_id: u64,
+    /// Whether the account is stored nowhere: one configured at startup, or
+    /// any name logged in while the server had no accounts (it stays the
+    /// administrator after the first is created). Its tier is the one the
+    /// server gave it, and no stored record is looked for. A stored account
+    /// is not: once it is dropped, the session holds nothing.
+    pub configured: bool,
+    /// The instance of the stored account the client logged in as
+    /// (`elyra_core::users::account_instance_key`), or `None` for one that is
+    /// not bound to an instance (configured, or embedded). Once the stored
+    /// account is another instance -- dropped and created again -- the
+    /// session holds nothing of it.
+    pub instance: Option<u64>,
+}
+
+impl Identity {
+    /// `CURRENT_USER()`: the account, `name@host`.
+    pub fn account(&self) -> String {
+        format!(
+            "{}@{}",
+            elyra_core::users::id_name(&self.user),
+            elyra_core::users::id_host(&self.user)
+        )
+    }
+
+    /// `USER()`: the name the client logged in with, and its host.
+    pub fn client(&self) -> String {
+        format!("{}@{}", elyra_core::users::id_name(&self.user), self.host)
+    }
 }
 
 impl Default for Identity {
@@ -28,6 +59,8 @@ impl Default for Identity {
             user: "root".into(),
             host: "localhost".into(),
             connection_id: 1,
+            configured: true,
+            instance: None,
         }
     }
 }
@@ -42,7 +75,7 @@ pub const DEFINER: &str = "root@%";
 ///
 /// - `USER()`, `SESSION_USER()`, `SYSTEM_USER()`: `user@client-host`, the
 ///   connection's own, also inside a view or routine;
-/// - `CURRENT_USER()` / `CURRENT_USER`: the account, `user@%`; but inside a
+/// - `CURRENT_USER()` / `CURRENT_USER`: the account, `user@host`; but inside a
 ///   view, procedure or trigger the definer's (`definer`), as in MySQL;
 /// - `CONNECTION_ID()`.
 ///
@@ -53,24 +86,27 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
     node: &mut V,
     id: &Identity,
     definer: Option<&str>,
+    current_role: &str,
 ) {
-    use std::ops::ControlFlow;
-    let user = format!("{}@{}", id.user, id.host);
-    let account = format!("{}@%", id.user);
+    let user = id.client();
+    let account = id.account();
     let current = definer.unwrap_or(&account);
-    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+    let replace = |e: &mut Expr| {
         // `CURRENT_USER` without parentheses is the same function in MySQL
         // (a reserved word, never a column); the parser reads it as a name.
         if let Expr::Identifier(ident) = e {
             if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_user") {
                 *e = str_lit(current);
             }
-            return ControlFlow::<()>::Continue(());
+            return;
         }
         if let Some(name) = niladic_name(e) {
             let lit = match name.as_str() {
                 "user" | "session_user" | "system_user" => Some(str_lit(&user)),
                 "current_user" => Some(str_lit(current)),
+                // `Session::current_role`: the active roles, resolved before
+                // the statement, as `` `r1`@`%`,`r2`@`%` `` or `NONE`.
+                "current_role" => Some(str_lit(current_role)),
                 "connection_id" => Some(Expr::Value(SqlValue::Number(
                     id.connection_id.to_string(),
                     false,
@@ -81,7 +117,35 @@ pub fn rewrite_identity<V: sqlparser::ast::VisitMut>(
                 *e = lit;
             }
         }
-        ControlFlow::<()>::Continue(())
+    };
+    let _ = node.visit(&mut Rewrite(replace));
+}
+
+/// Write `CURRENT_USER` without parentheses in a view's query as the call it
+/// is, for the view to resolve when it is read: left as the parser reads it,
+/// a name, `CREATE VIEW v AS SELECT CURRENT_USER` was 1054.
+pub fn call_current_user<V: sqlparser::ast::VisitMut>(node: &mut V) {
+    use sqlparser::ast::{Function, FunctionArgumentList, FunctionArguments, ObjectName};
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        if let Expr::Identifier(ident) = e {
+            if ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("current_user") {
+                *e = Expr::Function(Function {
+                    name: ObjectName(vec![ident.clone()]),
+                    uses_odbc_syntax: false,
+                    parameters: FunctionArguments::None,
+                    args: FunctionArguments::List(FunctionArgumentList {
+                        duplicate_treatment: None,
+                        args: Vec::new(),
+                        clauses: Vec::new(),
+                    }),
+                    filter: None,
+                    null_treatment: None,
+                    over: None,
+                    within_group: Vec::new(),
+                });
+            }
+        }
+        std::ops::ControlFlow::<()>::Continue(())
     });
 }
 
@@ -113,6 +177,44 @@ fn niladic_name(e: &Expr) -> Option<String> {
         return None;
     }
     Some(f.name.0.last()?.value.to_ascii_lowercase())
+}
+
+/// `(SELECT RAND())` as `RAND()`: MySQL reads a subquery without a table as
+/// what it selects, computed for each row.
+pub(crate) fn unwrap_random(node: &mut impl sqlparser::ast::VisitMut) {
+    let _ = sqlparser::ast::visit_expressions_mut(node, |e| {
+        let selected = match e {
+            Expr::Subquery(query) => only_item(query),
+            _ => None,
+        };
+        if let Some(item) = selected.filter(crate::predicate::is_random) {
+            *e = Expr::Nested(Box::new(item));
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+}
+
+/// What `query` selects when that is all it does.
+fn only_item(query: &Query) -> Option<Expr> {
+    use sqlparser::ast::{GroupByExpr, SelectItem};
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return None;
+    };
+    let plain = query.with.is_none()
+        && query.limit.is_none()
+        && query.offset.is_none()
+        && select.from.is_empty()
+        && select.selection.is_none()
+        && select.having.is_none()
+        && matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
+    match select.projection.as_slice() {
+        [SelectItem::UnnamedExpr(item) | SelectItem::ExprWithAlias { expr: item, .. }]
+            if plain && !crate::aggregate::contains_aggregate(item) =>
+        {
+            Some(item.clone())
+        }
+        _ => None,
+    }
 }
 
 /// Run `rewrite` over `stmt`, keeping the column names its select lists wrote.
@@ -212,9 +314,11 @@ impl Names {
 fn written_name(e: &Expr) -> Option<String> {
     match e {
         // `CURRENT_USER` without parentheses, which `rewrite_identity`
-        // replaces; every other bare name is a column.
+        // replaces, and a bit literal `0b101`; every other bare name is a
+        // column.
         Expr::Identifier(ident) => (ident.quote_style.is_none()
-            && ident.value.eq_ignore_ascii_case("current_user"))
+            && (ident.value.eq_ignore_ascii_case("current_user")
+                || crate::hexlit::is_bit_literal(&ident.value)))
         .then(|| ident.value.clone()),
         Expr::CompoundIdentifier(_) | Expr::Value(SqlValue::Number(..)) => None,
         Expr::Value(
@@ -226,7 +330,7 @@ fn written_name(e: &Expr) -> Option<String> {
             value: SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s),
             ..
         } => Some(s.clone()),
-        e => Some(e.to_string()),
+        e => Some(crate::uservar::written(e).map_or_else(|| e.to_string(), |e| e.to_string())),
     }
 }
 
@@ -235,6 +339,7 @@ pub fn rewrite(
     stmt: &mut Statement,
     last_insert_id: i64,
     row_count: i64,
+    found_rows: u64,
     database: &str,
     now_micros: i64,
     tz_offset_minutes: i32,
@@ -242,36 +347,70 @@ pub fn rewrite(
     let ctx = Ctx {
         last_insert_id,
         row_count,
+        found_rows,
         database,
         now_micros,
         tz_offset_minutes,
     };
-    match stmt {
-        Statement::Query(q) => ctx.query(q),
-        Statement::Insert(ins) => {
-            if let Some(src) = &mut ins.source {
-                ctx.query(src);
-            }
-        }
-        Statement::Update {
-            assignments,
-            selection,
-            ..
-        } => {
-            for a in assignments {
-                ctx.expr(&mut a.value);
-            }
-            if let Some(w) = selection {
-                ctx.expr(w);
-            }
-        }
-        _ => {}
+    // Every expression of the statement, wherever it is: a CTE, a derived
+    // table, each UNION branch, a JOIN's ON, HAVING, a DELETE's WHERE, an
+    // upsert's `ON DUPLICATE KEY UPDATE`. Only the SELECT list, WHERE and
+    // ORDER BY of the outer query were rewritten, so elsewhere the evaluator
+    // read NOW() in UTC whatever `time_zone` said, LAST_INSERT_ID() as 0, and
+    // DATABASE() as its default.
+    if matches!(
+        stmt,
+        Statement::Query(_)
+            | Statement::Insert(_)
+            | Statement::Update { .. }
+            | Statement::Delete(_)
+    ) {
+        let _ = stmt.visit(&mut Rewrite(|e: &mut Expr| ctx.node(e)));
+    }
+}
+
+/// [`rewrite`] for an expression that is evaluated by itself, as `sess`: a
+/// `SET` value's. `SET @id = LAST_INSERT_ID()` was 0 and `SET @db =
+/// DATABASE()` the default's name, as the evaluator knows no session.
+pub(crate) fn rewrite_scalar(e: &mut Expr, sess: &crate::Session) {
+    let now_micros = match crate::diag::statement_clock() {
+        Some((started, _)) if sess.in_trigger() => started,
+        _ => crate::predicate::wall_micros(),
+    };
+    let database = sess.database();
+    let ctx = Ctx {
+        last_insert_id: sess.last_insert_id(),
+        row_count: sess.row_count(),
+        found_rows: sess.found_rows(),
+        database: &database,
+        now_micros,
+        tz_offset_minutes: sess.time_zone_offset_minutes(),
+    };
+    let _ = e.visit(&mut Rewrite(|e: &mut Expr| ctx.node(e)));
+}
+
+/// A rewrite of each expression, its arguments first; but `COLLATION(x)` and
+/// its kin before their argument, which they describe as it is written.
+struct Rewrite<F>(F);
+
+impl<F: FnMut(&mut Expr)> sqlparser::ast::VisitorMut for Rewrite<F> {
+    type Break = ();
+
+    fn pre_visit_expr(&mut self, e: &mut Expr) -> std::ops::ControlFlow<()> {
+        crate::collationfn::resolve(e);
+        std::ops::ControlFlow::Continue(())
+    }
+
+    fn post_visit_expr(&mut self, e: &mut Expr) -> std::ops::ControlFlow<()> {
+        (self.0)(e);
+        std::ops::ControlFlow::Continue(())
     }
 }
 
 struct Ctx<'a> {
     last_insert_id: i64,
     row_count: i64,
+    found_rows: u64,
     database: &'a str,
     /// Wall-clock micros captured once for this statement, so every NOW()-family
     /// call in it agrees -- MySQL freezes them to statement start.
@@ -352,16 +491,23 @@ impl Ctx<'_> {
                 &f.args,
                 sqlparser::ast::FunctionArguments::List(l) if l.args.is_empty()
             );
-        if !empty {
+        let name = f.name.0.last()?.value.to_ascii_lowercase();
+        // `NOW(6)` is as frozen as `NOW()`; it was read anew on every row, and
+        // in UTC whatever `time_zone` said. A precision past 6 is left for the
+        // evaluator to refuse.
+        let digits = if empty { Some(0) } else { clock_precision(f) };
+        if !empty && !(digits.is_some() && takes_precision(&name)) {
             return None;
         }
-        let name = f.name.0.last()?.value.to_ascii_lowercase();
+        let digits = digits.unwrap_or(0);
+        let precision = (digits > 0).then_some(u64::from(digits));
+        let cut = |micros| crate::predicate::cut_fraction(micros, digits);
         let value = match name.as_str() {
             "last_insert_id" => {
                 Expr::Value(SqlValue::Number(self.last_insert_id.to_string(), false))
             }
             "row_count" => Expr::Value(SqlValue::Number(self.row_count.to_string(), false)),
-            "found_rows" => Expr::Value(SqlValue::Number(self.row_count.max(0).to_string(), false)),
+            "found_rows" => Expr::Value(SqlValue::Number(self.found_rows.to_string(), false)),
             "database" | "schema" => {
                 Expr::Value(SqlValue::SingleQuotedString(self.database.to_string()))
             }
@@ -373,12 +519,12 @@ impl Ctx<'_> {
             // deliberately absent: MySQL leaves it live, so it falls through to
             // the evaluator.
             "now" | "current_timestamp" | "localtime" | "localtimestamp" => frozen_temporal(
-                elyra_core::datetime::format_datetime(self.local_micros()),
-                datetime_type(),
+                elyra_core::datetime::format_datetime_digits(cut(self.local_micros()), digits),
+                sqlparser::ast::DataType::Datetime(precision),
             ),
             "utc_timestamp" => frozen_temporal(
-                elyra_core::datetime::format_datetime(self.now_micros),
-                datetime_type(),
+                elyra_core::datetime::format_datetime_digits(cut(self.now_micros), digits),
+                sqlparser::ast::DataType::Datetime(precision),
             ),
             "curdate" | "current_date" => {
                 let days = self.local_micros().div_euclid(86_400_000_000) as i32;
@@ -397,15 +543,15 @@ impl Ctx<'_> {
             "curtime" | "current_time" => {
                 let tod = self.local_micros().rem_euclid(86_400_000_000);
                 frozen_temporal(
-                    elyra_core::datetime::format_time(tod),
-                    sqlparser::ast::DataType::Time(None, sqlparser::ast::TimezoneInfo::None),
+                    elyra_core::datetime::format_time_digits(cut(tod), digits),
+                    sqlparser::ast::DataType::Time(precision, sqlparser::ast::TimezoneInfo::None),
                 )
             }
             "utc_time" => {
                 let tod = self.now_micros.rem_euclid(86_400_000_000);
                 frozen_temporal(
-                    elyra_core::datetime::format_time(tod),
-                    sqlparser::ast::DataType::Time(None, sqlparser::ast::TimezoneInfo::None),
+                    elyra_core::datetime::format_time_digits(cut(tod), digits),
+                    sqlparser::ast::DataType::Time(precision, sqlparser::ast::TimezoneInfo::None),
                 )
             }
             // UNIX_TIMESTAMP() with no argument is the frozen epoch seconds --
@@ -422,107 +568,18 @@ impl Ctx<'_> {
         Some(value)
     }
 
-    fn expr(&self, e: &mut Expr) {
+    /// Rewrite one expression whose own operands were rewritten already
+    /// (the visit is bottom-up): a session function becomes its value, and
+    /// with a session offset an interpreting temporal function reads its
+    /// argument or gives its result in the session's zone.
+    fn node(&self, e: &mut Expr) {
         if let Some(lit) = self.literal_for(e) {
             *e = lit;
             return;
         }
-        match e {
-            Expr::Function(f) => {
-                for x in crate::aiembed::fn_arg_exprs_mut(f) {
-                    self.expr(x);
-                }
-                // With a non-UTC session offset, the interpreting temporal
-                // functions read their argument (or produce their result) in
-                // the session zone. The stateless evaluator only knows UTC, so
-                // wrap them in CONVERT_TZ here where the offset is known. Args
-                // are resolved above first, so any nested session function is
-                // already a literal by now.
-                if self.tz_offset_minutes != 0 {
-                    if let Some(wrapped) = self.tz_wrap(e) {
-                        *e = wrapped;
-                    }
-                }
-            }
-            Expr::BinaryOp { left, right, .. } => {
-                self.expr(left);
-                self.expr(right);
-            }
-            Expr::UnaryOp { expr, .. }
-            | Expr::Nested(expr)
-            | Expr::Collate { expr, .. }
-            | Expr::Cast { expr, .. }
-            | Expr::IsNull(expr)
-            | Expr::IsNotNull(expr) => self.expr(expr),
-            Expr::Between {
-                expr, low, high, ..
-            } => {
-                self.expr(expr);
-                self.expr(low);
-                self.expr(high);
-            }
-            Expr::InList { expr, list, .. } => {
-                self.expr(expr);
-                for x in list {
-                    self.expr(x);
-                }
-            }
-            Expr::Subquery(query)
-            | Expr::Exists {
-                subquery: query, ..
-            } => self.query(query),
-            Expr::InSubquery { expr, subquery, .. } => {
-                self.expr(expr);
-                self.query(subquery);
-            }
-            Expr::Case {
-                operand,
-                conditions,
-                results,
-                else_result,
-            } => {
-                if let Some(o) = operand {
-                    self.expr(o);
-                }
-                for c in conditions {
-                    self.expr(c);
-                }
-                for r in results {
-                    self.expr(r);
-                }
-                if let Some(er) = else_result {
-                    self.expr(er);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn query(&self, q: &mut Query) {
-        if let SetExpr::Select(sel) = q.body.as_mut() {
-            for item in &mut sel.projection {
-                use sqlparser::ast::SelectItem;
-                match item {
-                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                        self.expr(e)
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(w) = &mut sel.selection {
-                self.expr(w);
-            }
-        }
-        if let SetExpr::Values(v) = q.body.as_mut() {
-            for row in &mut v.rows {
-                for e in row {
-                    self.expr(e);
-                }
-            }
-        }
-        if let Some(ob) = &mut q.order_by {
-            for o in &mut ob.exprs {
-                self.expr(&mut o.expr);
+        if self.tz_offset_minutes != 0 {
+            if let Some(wrapped) = self.tz_wrap(e) {
+                *e = wrapped;
             }
         }
     }
@@ -583,8 +640,27 @@ fn render_offset(minutes: i32) -> String {
 }
 
 /// `DATETIME` target type for a frozen NOW() literal.
-fn datetime_type() -> sqlparser::ast::DataType {
-    sqlparser::ast::DataType::Datetime(None)
+/// The now-family functions that take a number of fractional digits.
+fn takes_precision(name: &str) -> bool {
+    matches!(
+        name,
+        "now"
+            | "current_timestamp"
+            | "localtime"
+            | "localtimestamp"
+            | "utc_timestamp"
+            | "curtime"
+            | "current_time"
+            | "utc_time"
+    )
+}
+
+/// The `n` of `NOW(n)`, 0 to 6; `None` for anything else.
+fn clock_precision(f: &sqlparser::ast::Function) -> Option<u8> {
+    match fn_call_args(f)?.as_slice() {
+        [Expr::Value(SqlValue::Number(n, _))] => n.parse().ok().filter(|n| *n <= 6),
+        _ => None,
+    }
 }
 
 /// Wrap a rendered temporal string in `CAST(... AS <type>)`, so the evaluator
@@ -611,7 +687,7 @@ mod frozen_now_tests {
 
     fn rewritten_tz(sql: &str, now: i64, tz_offset_minutes: i32) -> String {
         let mut stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
-        rewrite(&mut stmt, 0, 0, "elyra", now, tz_offset_minutes);
+        rewrite(&mut stmt, 0, 0, 0, "elyra", now, tz_offset_minutes);
         stmt.to_string()
     }
 
@@ -749,13 +825,15 @@ mod identity_tests {
             user: "alice".into(),
             host: "10.0.0.7".into(),
             connection_id: 42,
+            configured: false,
+            instance: None,
         }
     }
 
     fn resolved(sql: &str, definer: Option<&str>) -> String {
         let mut stmt = Parser::parse_sql(&MySqlDialect {}, sql).unwrap().remove(0);
         assert!(resolves_identity(&stmt), "{sql}");
-        rewrite_identity(&mut stmt, &alice(), definer);
+        rewrite_identity(&mut stmt, &alice(), definer, "NONE");
         stmt.to_string()
     }
 

@@ -9,6 +9,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use elyra_core::cancel::QueryCancel;
+use elyra_engine::diag::Diagnostics;
 use elyra_engine::sqlprepare::{max_prepared_stmts, StmtPermit};
 use elyra_engine::{Engine, QueryResult, Session};
 use elyra_wire::{
@@ -19,10 +21,12 @@ use tokio::io::AsyncWrite;
 use tokio::net::TcpListener;
 /// The TLS configuration `ServerConfig::tls` takes and `load_tls` builds.
 pub use tokio_rustls::rustls::ServerConfig as TlsServerConfig;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 pub mod auth;
 pub mod cluster;
+mod commands;
+mod killable;
 mod observ;
 mod prepared;
 pub mod raftlog;
@@ -186,9 +190,14 @@ impl Drop for ConnPermit {
 struct Prepared {
     sql: String,
     params: usize,
+    /// The parameters (0-based) that are `LIMIT` operands.
+    limits: Vec<usize>,
     /// The statement parsed once at prepare time, when the engine can take it
     /// (see `Engine::prepare_plan`); `None` runs every execution as text.
     plan: Option<elyra_engine::PreparedPlan>,
+    /// Its `ONLY_FULL_GROUP_BY` check, made when it was prepared (see
+    /// `Engine::prepare_group_check`).
+    group_by: Option<elyra_engine::sqlprepare::PreparedGroupBy>,
     /// Holds this statement's slot in the global budget; released on drop.
     _permit: StmtPermit,
 }
@@ -203,12 +212,24 @@ pub struct ElyraShim {
     /// Per-connection transaction state (BEGIN/COMMIT/ROLLBACK).
     session: Session,
     stmts: HashMap<u32, Prepared>,
+    /// Multi-statements as `COM_SET_OPTION` last set them, `None` until it
+    /// does: a text of several statements then runs for a client that reads
+    /// several results.
+    multi_statements: Option<bool>,
     next_id: u32,
     metrics: Arc<Metrics>,
+    /// This connection's `Com_*` counters.
+    commands: commands::Commands,
     procs: Arc<ProcRegistry>,
     conn_id: u32,
     /// Authenticated user name (for per-table grant checks).
     user: std::sync::Mutex<String>,
+    /// Whether an authentication set the account (`on_auth_success`). A
+    /// session without one would run as no account -- as the server itself,
+    /// which reads everything -- so `post_auth_check` refuses it.
+    logged_in: std::sync::atomic::AtomicBool,
+    /// Why the last authentication was refused, when not MySQL's 1045.
+    refusal: std::sync::Mutex<Option<(ErrorKind, String)>>,
     /// True when this connection took the administrator-reserved slot above
     /// `max_connections`; only an `Admin` account may use it.
     on_reserved_slot: bool,
@@ -234,19 +255,74 @@ fn configured_auth_plugin() -> &'static str {
 impl ElyraShim {
     /// Record privilege + username on a successful authentication (shared by the
     /// native-password and caching_sha2 paths).
-    fn on_auth_success(&self, username: &[u8]) {
-        *self.privilege.lock().unwrap() = self.auth.privilege(username);
-        let name = String::from_utf8_lossy(username).into_owned();
-        *self.user.lock().unwrap() = name.clone();
+    ///
+    /// `account` is the account the login matched (its id, as
+    /// `elyra_core::users::account_id` builds it, and its own tier): the one
+    /// statements run as, and `CURRENT_USER()`'s.
+    /// What a verification found: the account the session runs as, or why
+    /// the login is refused (MySQL's 3118 for a locked account, kept for
+    /// `login_refusal`). Only a verified account is ever set.
+    async fn on_verified(
+        &self,
+        username: &[u8],
+        account: Result<auth::Verified, auth::Refusal>,
+    ) -> bool {
+        match account {
+            Ok(account) => {
+                self.on_auth_success(account);
+                self.session.activate_login_roles().await;
+                true
+            }
+            Err(refusal) => {
+                *self.refusal.lock().unwrap() = (refusal == auth::Refusal::Locked).then(|| {
+                    (
+                        ErrorKind::ER_ACCOUNT_HAS_BEEN_LOCKED,
+                        format!(
+                            "Access denied for user '{}'@'{}'. Account is locked.",
+                            String::from_utf8_lossy(username),
+                            self.client_host().shown()
+                        ),
+                    )
+                });
+                false
+            }
+        }
+    }
+
+    fn on_auth_success(&self, account: auth::Verified) {
+        let (id, privilege, instance) = account;
+        *self.privilege.lock().unwrap() = privilege;
+        self.session.set_login_privilege(privilege);
+        *self.user.lock().unwrap() = id.clone();
+        // An account stored nowhere: one configured at startup (every login
+        // by its name uses it), or any login while the server has no
+        // accounts. Asked after the verification: a server that gained its
+        // first account in between makes this a stored login, which holds
+        // nothing -- the safe side.
+        let configured = self.auth.is_startup_account(&id) || self.auth.is_open();
         self.session.set_identity(elyra_engine::Identity {
-            user: name.clone(),
-            host: self
+            user: id.clone(),
+            host: self.client_host().shown(),
+            connection_id: u64::from(self.conn_id),
+            configured,
+            // The stored account instance the login verified: a session holds
+            // nothing of an account created again under its id.
+            instance: (!configured).then_some(instance),
+        });
+        self.procs.set_user(self.conn_id, id);
+        self.logged_in
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The client as login matching sees it: its address, `localhost` for a
+    /// loopback one (`elyra_core::users::ClientHost`).
+    fn client_host(&self) -> elyra_core::users::ClientHost {
+        elyra_core::users::ClientHost::parse(
+            &self
                 .procs
                 .host(self.conn_id)
                 .unwrap_or_else(|| "localhost".into()),
-            connection_id: u64::from(self.conn_id),
-        });
-        self.procs.set_user(self.conn_id, name);
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -259,8 +335,9 @@ impl ElyraShim {
         read_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
         audit: Option<Arc<AuditLog>>,
         on_reserved_slot: bool,
+        cancel: Arc<QueryCancel>,
     ) -> Self {
-        let session = engine.session();
+        let session = engine.session().with_cancel_token(cancel);
         Self {
             engine,
             auth,
@@ -268,11 +345,15 @@ impl ElyraShim {
             privilege: std::sync::Mutex::new(elyra_core::Privilege::Read),
             session,
             stmts: HashMap::new(),
+            multi_statements: None,
             next_id: 1,
             metrics,
+            commands: commands::Commands::default(),
             procs,
             conn_id,
             user: std::sync::Mutex::new(String::new()),
+            logged_in: std::sync::atomic::AtomicBool::new(false),
+            refusal: std::sync::Mutex::new(None),
             on_reserved_slot,
             read_only,
             audit,
@@ -283,6 +364,20 @@ impl ElyraShim {
         self.user.lock().unwrap().clone()
     }
 
+    /// Whether the authenticated account is an administrator: its own tier
+    /// or one a role granted to it gives it (the tier stored at login is its
+    /// own alone). Asked fresh, so a role granted or revoked since login
+    /// counts. Not capped on a read-only node: this is who the account is,
+    /// not what it may write -- an operator must still get in to a replica.
+    async fn is_admin(&self) -> bool {
+        let own = *self.privilege.lock().unwrap_or_else(|e| e.into_inner());
+        let user = self.user();
+        self.engine
+            .account_privilege(own, &user, &self.session)
+            .await
+            .is_ok_and(|p| p == elyra_core::Privilege::Admin)
+    }
+
     fn privilege(&self) -> elyra_core::Privilege {
         if self.read_only.load(std::sync::atomic::Ordering::Relaxed) {
             return elyra_core::Privilege::Read;
@@ -290,52 +385,200 @@ impl ElyraShim {
         *self.privilege.lock().unwrap()
     }
 
+    /// Begin a statement of this connection: it is in the process list, and
+    /// open to `KILL QUERY`, until what this returns is dropped. Held until the
+    /// result is sent: its rows are read from the storage meanwhile.
+    fn start(&self, sql: &str) -> std::io::Result<observ::RunningStatement> {
+        self.procs
+            .start(self.conn_id, sql, self.session.cancel_token())
+            .ok_or_else(killed)
+    }
+
+    /// Count a statement that ran.
+    fn record<T>(&self, sql: &str, res: &elyra_core::Result<T>, elapsed: std::time::Duration) {
+        self.metrics.record(sql, res.is_ok(), elapsed);
+        if !matches!(res, Err(e) if e.mysql_code() == 1064) {
+            self.metrics.count(&self.commands, sql);
+        }
+    }
+
+    /// Run one text statement, with its timeout, metrics and audit record.
+    async fn run_text(
+        &mut self,
+        query: &str,
+        found_rows: bool,
+    ) -> elyra_core::Result<Vec<elyra_engine::QueryResult>> {
+        let privilege = self.privilege();
+        let user = self.user();
+        self.session.set_client_found_rows(found_rows);
+        let start = std::time::Instant::now();
+        let res =
+            with_query_timeout(
+                self.engine
+                    .execute_text(query, privilege, &user, &self.session),
+            )
+            .await;
+        self.record(query, &res, start.elapsed());
+        if let Some(a) = &self.audit {
+            a.record(self.conn_id, &user, query, res.is_ok());
+        }
+        res
+    }
+
+    /// The statements of one query, each run and its result sent in turn,
+    /// every result but the last flagged `SERVER_MORE_RESULTS_EXISTS`. An
+    /// error is the last result: the statements after it do not run.
+    async fn on_statements<W: AsyncWrite + Send + Unpin>(
+        &mut self,
+        statements: &[String],
+        results: QueryResultWriter<'_, W>,
+    ) -> Result<(), std::io::Error> {
+        let found_rows = results.client_found_rows();
+        let mut writer = results;
+        for (i, statement) in statements.iter().enumerate() {
+            let _running = self.start(statement)?;
+            if i + 1 < statements.len() {
+                // The ones after it run with the client gone, as in MySQL.
+                self.session.cancel_token().writes();
+            }
+            // `SHOW PROCESSLIST` and `SHOW STATUS` are answered here, as they
+            // are alone. Among several statements they went to the engine,
+            // which knows only its own session: one process, id 1.
+            let observed = self.observ_result(statement).await.map(|(columns, rows)| {
+                let schema = elyra_core::Schema::new(
+                    columns
+                        .iter()
+                        .map(|c| elyra_core::ColumnDef::new(*c, elyra_core::ColumnType::Text, true))
+                        .collect(),
+                );
+                let rows = rows
+                    .into_iter()
+                    .map(|row| row.into_iter().map(elyra_core::Value::Text).collect())
+                    .collect();
+                vec![QueryResult::Rows(elyra_engine::RowStream::literal(
+                    schema, rows,
+                ))]
+            });
+            let outcomes = match observed {
+                Some(outcomes) => {
+                    self.session.diagnostics().begin(false);
+                    Ok(outcomes)
+                }
+                None => self.run_text(statement, found_rows).await,
+            };
+            let outcomes = match outcomes {
+                Ok(outcomes) => outcomes,
+                Err(e) => {
+                    let text = client_error_text(&e);
+                    return self.write_error(statement, &e, &text, false, writer).await;
+                }
+            };
+            let status = session_status(&self.session);
+            let diagnostics = self.session.diagnostics().clone();
+            if i + 1 == statements.len() {
+                return write_outcomes(outcomes, writer, status, &diagnostics, is_call(statement))
+                    .await;
+            }
+            match write_more_outcomes(outcomes, writer, status, &diagnostics, is_call(statement))
+                .await?
+            {
+                Some(next) => writer = next,
+                None => return Ok(()),
+            }
+        }
+        writer.no_more_results().await
+    }
+
+    /// A failed statement's error, after the result sets a `CALL` returned
+    /// before it failed: MySQL has sent those by then.
+    async fn write_error<W: AsyncWrite + Send + Unpin>(
+        &self,
+        sql: &str,
+        error: &elyra_core::Error,
+        text: &str,
+        prepared: bool,
+        results: QueryResultWriter<'_, W>,
+    ) -> Result<(), std::io::Error> {
+        let returned = self.session.take_results_before_error();
+        if returned.is_empty() || !is_call(sql) {
+            return results.error(elyra_kind(error), text.as_bytes()).await;
+        }
+        // The CALL of a client that cannot read them ends at the first.
+        let readable = if prepared {
+            results.client_multi_results_flag()
+        } else {
+            results.client_multi_results()
+        };
+        if !readable {
+            let message = format!(
+                "PROCEDURE {} can't return a result set in the given context",
+                called_routine_name(sql, &self.session)
+            );
+            return results
+                .error(ErrorKind::ER_SP_BADSELECT, message.as_bytes())
+                .await;
+        }
+        let status = session_status(&self.session);
+        let diagnostics = self.session.diagnostics();
+        match write_more_outcomes(returned, results, status, diagnostics, true).await? {
+            Some(writer) => writer.error(elyra_kind(error), text.as_bytes()).await,
+            None => Ok(()),
+        }
+    }
+
     /// Intercept the observability queries (`SHOW STATUS` / `SHOW PROCESSLIST`)
     /// and return their column names and rows, if this is one.
-    fn observ_result(&self, query: &str) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
+    async fn observ_result(&self, query: &str) -> Option<(Vec<&'static str>, Vec<Vec<String>>)> {
         let t = query.trim().trim_end_matches(';').trim();
-        if t.len() > 96 {
+        if t.len() > 512 {
             return None;
         }
         let lower = t.to_ascii_lowercase();
         let l = lower.as_str();
         if l == "show processlist" || l == "show full processlist" {
-            let privilege = self.privilege();
+            self.metrics.count(&self.commands, t);
+            let admin = self.is_admin().await;
             return Some((
                 vec![
                     "Id", "User", "Host", "db", "Command", "Time", "State", "Info",
                 ],
-                self.procs.rows_for(
-                    self.conn_id,
-                    &self.user(),
-                    privilege == elyra_core::Privilege::Admin,
-                ),
+                self.procs.rows_for(self.conn_id, &self.user(), admin),
             ));
         }
-        if l.starts_with("show status")
-            || l.starts_with("show global status")
-            || l.starts_with("show session status")
-        {
-            let mut rows = self.metrics.status_rows();
-            if let Some(pos) = l.find("like") {
-                let pat = t[pos + 4..]
-                    .trim()
-                    .trim_matches(['\'', '"', ';', ' '])
-                    .trim_end_matches('%')
-                    .to_ascii_lowercase();
-                rows.retain(|(k, _)| k.to_ascii_lowercase().starts_with(&pat));
-            }
-            let out = rows.into_iter().map(|(k, v)| vec![k, v]).collect();
-            return Some((vec!["Variable_name", "Value"], out));
+        let scope = l.strip_prefix("show ").map(str::trim_start)?;
+        let global = scope.starts_with("global ");
+        let rest = ["global ", "session ", "local "]
+            .iter()
+            .find_map(|word| scope.strip_prefix(word))
+            .unwrap_or(scope)
+            .trim_start();
+        let filter = rest.strip_prefix("status")?;
+        if filter.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_') {
+            return None;
         }
-        None
+        self.metrics.count(&self.commands, t);
+        let rows = self
+            .metrics
+            .status_rows((!global).then_some(&self.commands));
+        // One it cannot read is the engine's to refuse.
+        let rows = elyra_engine::filter_status_rows(&t[t.len() - filter.len()..], rows)?;
+        Some((vec!["Variable_name", "Value"], rows))
     }
 }
 
 /// Map an ElyraSQL error to the MySQL error code the wire should report
 /// (e.g. 1064 parse, 1146 no-such-table, 1213 serialization failure).
-fn elyra_kind(e: &elyra_core::Error) -> ErrorKind {
-    ErrorKind::from(e.mysql_code())
+/// An error's text as the client reads it: a temporary table is named as the
+/// client named it, never by its stored name.
+fn client_error_text(e: &elyra_core::Error) -> String {
+    elyra_engine::client_table_names(&e.to_string()).into_owned()
+}
+
+fn elyra_kind(e: &elyra_core::Error) -> elyra_wire::ErrorCode {
+    elyra_wire::ErrorCode {
+        code: e.mysql_code(),
+        sqlstate: *e.sqlstate(),
+    }
 }
 
 /// Whether to describe prepared-statement result columns at PREPARE time
@@ -374,6 +617,13 @@ fn column_flags(column: &elyra_core::ColumnDef) -> ColumnFlags {
     }
     if matches!(column.ty, elyra_core::ColumnType::UInt) {
         flags |= ColumnFlags::UNSIGNED_FLAG;
+    }
+    if let Some(number) = column.result_metadata.number {
+        flags.set(
+            ColumnFlags::UNSIGNED_FLAG,
+            number.unsigned || flags.contains(ColumnFlags::UNSIGNED_FLAG),
+        );
+        flags.set(ColumnFlags::ZEROFILL_FLAG, number.fill.is_some());
     }
     // A YEAR column is UNSIGNED ZEROFILL, as MySQL describes it; a YEAR
     // expression UNSIGNED BINARY.
@@ -426,15 +676,48 @@ fn is_character_column(ty: &elyra_core::ColumnType) -> bool {
     matches!(ty, elyra_core::ColumnType::Text)
 }
 
+/// A TINYINT, SMALLINT, MEDIUMINT or INT column, or `MIN`/`MAX` of one: an
+/// integer MySQL sends narrower than a BIGINT.
+fn declared_int(column: &elyra_core::ColumnDef) -> Option<elyra_core::DeclaredInt> {
+    column.result_metadata.declared_int.filter(|_| {
+        matches!(
+            column.ty,
+            elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt
+        )
+    })
+}
+
+/// The `(M,D)` a FLOAT or DOUBLE column is declared with.
+fn float_digits(column: &elyra_core::ColumnDef) -> Option<(u8, u8)> {
+    column.result_metadata.number.and_then(|n| n.digits)
+}
+
+fn declared_int_type(declared: elyra_core::DeclaredInt) -> ColumnType {
+    match declared.kind {
+        elyra_core::IntKind::Tiny => ColumnType::MYSQL_TYPE_TINY,
+        elyra_core::IntKind::Short => ColumnType::MYSQL_TYPE_SHORT,
+        elyra_core::IntKind::Medium => ColumnType::MYSQL_TYPE_INT24,
+        elyra_core::IntKind::Long => ColumnType::MYSQL_TYPE_LONG,
+    }
+}
+
 fn column_length(column: &elyra_core::ColumnDef) -> u32 {
     if column.result_metadata.year {
         return 4;
+    }
+    if let Some(width) = column.result_metadata.bit_width() {
+        return u32::from(width);
+    }
+    if let Some(declared) = declared_int(column) {
+        return u32::from(declared.width);
     }
     let declared = column.result_metadata.character_max_length;
     match &column.ty {
         elyra_core::ColumnType::Bool => 1,
         elyra_core::ColumnType::Int | elyra_core::ColumnType::UInt => 20,
-        elyra_core::ColumnType::Float => 22,
+        elyra_core::ColumnType::Float => {
+            float_digits(column).map_or(22, |(digits, _)| u32::from(digits))
+        }
         // `CHAR`/`VARCHAR`/`TEXT` all land on `Text`, and `BINARY`/`VARBINARY`/
         // `BLOB` on `Bytes`; the declared width tells them apart. Without one
         // -- an unbounded type, or a table written before declared types were
@@ -450,7 +733,8 @@ fn column_length(column: &elyra_core::ColumnDef) -> u32 {
         // `DATETIME(3)` is 23 wide: 19 and a point and three digits.
         elyra_core::ColumnType::DateTime => 19 + fraction_width(column),
         elyra_core::ColumnType::Decimal(precision, scale) => {
-            u32::from(*precision) + 1 + u32::from(*scale > 0)
+            let sign = column.result_metadata.number.is_none_or(|n| !n.unsigned);
+            u32::from(*precision) + u32::from(sign) + u32::from(*scale > 0)
         }
         elyra_core::ColumnType::Time => 10 + fraction_width(column),
         elyra_core::ColumnType::Json => u32::MAX,
@@ -465,9 +749,23 @@ fn fraction_width(column: &elyra_core::ColumnDef) -> u32 {
     }
 }
 
+/// An interval's result as text, still the interval (see
+/// [`elyra_core::IntervalText::Item`]), which MySQL sends as a `STRING` with
+/// 31 decimals (`NOT_FIXED_DEC`).
+fn is_interval_text(column: &elyra_core::ColumnDef) -> bool {
+    column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
+        && matches!(column.ty, elyra_core::ColumnType::Text)
+}
+
 fn column_decimals(column: &elyra_core::ColumnDef) -> u8 {
+    if is_interval_text(column) {
+        return 31;
+    }
     match &column.ty {
-        elyra_core::ColumnType::Float => 31,
+        elyra_core::ColumnType::Float => match float_digits(column) {
+            Some((_, decimals)) => decimals,
+            None => 31,
+        },
         elyra_core::ColumnType::Decimal(_, scale) => *scale,
         // A `DATETIME(3)` / `TIME(2)` reports its fractional digits, as MySQL
         // does; clients size and format the value by it.
@@ -484,6 +782,12 @@ fn result_column(table: String, column: &elyra_core::ColumnDef) -> Column {
         column: column.name.clone(),
         coltype: if column.result_metadata.year {
             ColumnType::MYSQL_TYPE_YEAR
+        } else if column.result_metadata.bit_width().is_some() {
+            ColumnType::MYSQL_TYPE_BIT
+        } else if let Some(declared) = declared_int(column) {
+            declared_int_type(declared)
+        } else if is_interval_text(column) {
+            ColumnType::MYSQL_TYPE_STRING
         } else {
             column_type(&column.ty)
         },
@@ -531,11 +835,10 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         salt: &[u8],
         auth_data: &[u8],
     ) -> bool {
-        let ok = self.auth.verify(username, salt, auth_data);
-        if ok {
-            self.on_auth_success(username);
-        }
-        ok
+        let account = self
+            .auth
+            .verify(username, &self.client_host(), salt, auth_data);
+        self.on_verified(username, account).await
     }
 
     /// Enforce the administrator-reserved connection slot.
@@ -546,12 +849,28 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     /// sessions on a saturated server. Anyone else is told the truth (1040, too many
     /// connections) rather than an authentication error, which would be misleading
     /// since their credentials were fine.
-    async fn post_auth_check(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+    async fn post_auth_check(&self, username: &[u8]) -> Option<(ErrorKind, String)> {
+        // Defence in depth: whatever the protocol layer concluded, a session
+        // is only ever built for the account an authentication set -- never
+        // for no account, which would read everything.
+        if !self.logged_in.load(std::sync::atomic::Ordering::SeqCst) {
+            warn!(
+                user = %String::from_utf8_lossy(username),
+                "login accepted without an account; refused"
+            );
+            return Some((
+                ErrorKind::ER_ACCESS_DENIED_ERROR,
+                format!(
+                    "Access denied for user '{}'@'{}' (using password: YES)",
+                    String::from_utf8_lossy(username),
+                    self.client_host().shown()
+                ),
+            ));
+        }
         if !self.on_reserved_slot {
             return None;
         }
-        let privilege = *self.privilege.lock().unwrap_or_else(|e| e.into_inner());
-        if privilege == elyra_core::Privilege::Admin {
+        if self.is_admin().await {
             return None;
         }
         Some((
@@ -565,15 +884,26 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     }
 
     async fn caching_sha2_requires_password(&self, username: &[u8]) -> bool {
-        self.auth.requires_password(username)
+        self.auth.requires_password(username, &self.client_host())
+    }
+
+    fn login_host(&self) -> Option<String> {
+        Some(self.client_host().shown())
+    }
+
+    fn caching_sha2_open(&self) -> bool {
+        self.auth.is_open()
     }
 
     async fn caching_sha2_verify(&self, username: &[u8], password: &[u8]) -> bool {
-        let ok = self.auth.verify_cleartext(username, password);
-        if ok {
-            self.on_auth_success(username);
-        }
-        ok
+        let account = self
+            .auth
+            .verify_cleartext(username, &self.client_host(), password);
+        self.on_verified(username, account).await
+    }
+
+    async fn login_refusal(&self, _username: &[u8]) -> Option<(ErrorKind, String)> {
+        self.refusal.lock().unwrap().clone()
     }
 
     fn caching_sha2_public_key(&self) -> Vec<u8> {
@@ -589,6 +919,42 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         query: &'a str,
         info: StatementMetaWriter<'a, W>,
     ) -> Result<(), Self::Error> {
+        // A statement is prepared one at a time: MySQL refuses a text of
+        // several with a syntax error at the second, whatever the client's
+        // multi-statements setting.
+        if elyra_engine::sqllex::split_statements(query).is_some() {
+            let message = elyra_engine::sqllex::second_statement_error(query);
+            return info
+                .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
+                .await;
+        }
+        // A `LIMIT` takes an integer, a `?` or a routine's variable, as
+        // MySQL's grammar reads it when it prepares (`LIMIT @v` is 1064).
+        if let Err(error) = elyra_engine::sqllex::check_limit_operands(query, true) {
+            let (kind, message) = match error {
+                elyra_engine::sqllex::LimitOperandError::Syntax(message) => {
+                    (ErrorKind::ER_PARSE_ERROR, message)
+                }
+                elyra_engine::sqllex::LimitOperandError::Undeclared(name) => (
+                    ErrorKind::ER_SP_UNDECLARED_VAR,
+                    format!("Undeclared variable: {name}"),
+                ),
+            };
+            return info.error(kind, message.as_bytes()).await;
+        }
+        // So with the types of a cast: `CAST(a AS INT)` is 1064.
+        if let Err(message) = elyra_engine::casttype::check(query) {
+            return info
+                .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
+                .await;
+        }
+        // SIGNAL, RESIGNAL and GET DIAGNOSTICS cannot be prepared (1295).
+        if elyra_engine::is_signal_statement(query) {
+            let e = elyra_core::Error::UnsupportedPs;
+            return info
+                .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                .await;
+        }
         let param_count = prepared::count_placeholders(query);
         // Reserve a slot in the server-wide budget first: without this an
         // authenticated client could prepare without ever closing and grow
@@ -606,19 +972,36 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                 )
                 .await;
         };
+        let numbered = prepared::number_placeholders(query);
+        let plan = self
+            .engine
+            .prepare_plan(&numbered, param_count, &self.session);
+        // `ONLY_FULL_GROUP_BY` refuses the statement here, as MySQL's prepare
+        // does (1055, 1140, 3065), not at its first execution.
+        let privilege = self.privilege();
+        let user = self.user();
+        let group_by = match self
+            .engine
+            .prepare_group_check(&numbered, plan.as_ref(), privilege, &user, &self.session)
+            .await
+        {
+            Ok(group_by) => group_by,
+            Err(e) => {
+                return info
+                    .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                    .await
+            }
+        };
         let id = self.next_id;
         self.next_id += 1;
-        let plan = self.engine.prepare_plan(
-            &prepared::number_placeholders(query),
-            param_count,
-            &self.session,
-        );
         self.stmts.insert(
             id,
             Prepared {
                 sql: query.to_string(),
                 params: param_count,
+                limits: elyra_engine::sqllex::limit_placeholders(query),
                 plan,
+                group_by,
                 _permit: permit,
             },
         );
@@ -674,17 +1057,59 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // Render bound parameters as SQL literals and substitute them for the
         // `?` placeholders, producing a concrete statement to execute.
         let mut literals: Vec<String> = Vec::with_capacity(stmt.params);
-        for p in params {
+        for (at, p) in params.into_iter().enumerate() {
             let p = match p {
                 Ok(p) => p,
-                Err(error) => {
+                // As MySQL answers them: no types ever sent is 1210, a packet
+                // too short or with an unknown type 1835.
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidInput => {
                     return results
-                        .error(ErrorKind::ER_MALFORMED_PACKET, error.to_string().as_bytes())
+                        .error(
+                            ErrorKind::ER_WRONG_ARGUMENTS,
+                            b"Incorrect arguments to mysqld_stmt_execute",
+                        )
+                        .await
+                }
+                Err(_) => {
+                    return results
+                        .error(
+                            ErrorKind::ER_MALFORMED_PACKET,
+                            b"Malformed communication packet.",
+                        )
                         .await
                 }
             };
-            literals.push(prepared::value_to_literal(p.value.into_inner()));
+            let value = p.value.into_inner();
+            if stmt.limits.contains(&at) {
+                // A `LIMIT ?` value, as MySQL 8.4 takes it on this protocol.
+                match prepared::limit_value(&value) {
+                    Ok(count) => literals.push(count.to_string()),
+                    Err(prepared::LimitValueError::Negative) => {
+                        return results
+                            .error(
+                                ErrorKind::ER_DATA_OUT_OF_RANGE,
+                                b"signed integer value is out of range in 'mysqld_stmt_execute'",
+                            )
+                            .await
+                    }
+                    Err(prepared::LimitValueError::NotInteger) => {
+                        return results
+                            .error(
+                                ErrorKind::ER_WRONG_ARGUMENTS,
+                                b"Incorrect arguments to mysqld_stmt_execute",
+                            )
+                            .await
+                    }
+                    Err(prepared::LimitValueError::Other) => {
+                        literals.push(prepared::value_to_literal(value))
+                    }
+                }
+                continue;
+            }
+            literals.push(prepared::value_to_literal(value));
         }
+        // The statement with its parameters, as it is shown: in the process
+        // list, the slow-query and audit logs.
         let sql = match prepared::bind(&stmt.sql, &literals) {
             Ok(s) => s,
             Err(e) => {
@@ -694,16 +1119,65 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
             }
         };
 
+        // A `CALL`'s OUT and INOUT parameters bound to `?`: each goes through
+        // a variable of the connection's own, and their values come back as
+        // a result set of their own, flagged SERVER_PS_OUT_PARAMS, as MySQL
+        // sends them. The values used to be pasted in, and OUT was lost.
+        let mut out_parameters: Vec<(String, String)> = Vec::new();
+        let mut run_literals = literals.clone();
+        if is_call(&stmt.sql) {
+            let outs = self
+                .engine
+                .call_out_parameters(&stmt.sql, &self.session)
+                .await;
+            if outs.len() == literals.len() {
+                for (at, out) in outs.into_iter().enumerate() {
+                    let Some(parameter) = out else { continue };
+                    let variable = format!("__elyra_ps_out_{at}");
+                    if let Err(e) =
+                        self.engine
+                            .set_user_var_literal(&self.session, &variable, &literals[at])
+                    {
+                        return results
+                            .error(elyra_kind(&e), client_error_text(&e).as_bytes())
+                            .await;
+                    }
+                    run_literals[at] = format!("@{variable}");
+                    out_parameters.push((parameter, variable));
+                }
+            }
+        }
+
         let privilege = self.privilege();
         let user = self.user();
         self.session
             .set_client_found_rows(results.client_found_rows());
-        self.procs.begin_query(self.conn_id, &sql);
+        let _running = self.start(&sql)?;
         let start = std::time::Instant::now();
         // The statement as parsed at prepare time, with the parameters put in
         // its tree -- or, when it has no plan or this execution can't use it,
         // the text with them substituted, as every execution used to run.
         let res = with_query_timeout(async {
+            // Prepared again when what it reads changed, as in MySQL: then
+            // checked under the sql_mode of now; else not checked again.
+            let _checked = match &stmt.group_by {
+                Some(group_by) => {
+                    self.engine
+                        .prepared_group_check(group_by, privilege, &user, &self.session)
+                        .await?
+                }
+                None => None,
+            };
+            if !out_parameters.is_empty() {
+                // The variables stand as they are written: a mark would hide
+                // them from the CALL.
+                let bound =
+                    prepared::bind(&stmt.sql, &run_literals).map_err(elyra_core::Error::Query)?;
+                return self
+                    .engine
+                    .execute_as(&bound, privilege, &user, &self.session)
+                    .await;
+            }
             if let Some(plan) = &stmt.plan {
                 if let Some(res) = self
                     .engine
@@ -713,24 +1187,73 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
                     return res;
                 }
             }
+            // Run with the values marked, so that a parameter is never a
+            // position (`GROUP BY ?`); the mark stays in the parse.
+            let marked =
+                prepared::bind_values(&stmt.sql, &literals).map_err(elyra_core::Error::Query)?;
             self.engine
-                .execute_as(&sql, privilege, &user, &self.session)
+                .execute_as(&marked, privilege, &user, &self.session)
                 .await
         })
         .await;
-        self.metrics.record(&sql, res.is_ok(), start.elapsed());
-        self.procs.end_query(self.conn_id);
+        let out_values: Vec<(String, elyra_core::Value)> = out_parameters
+            .into_iter()
+            .map(|(parameter, variable)| {
+                let value = self.session.user_var(&variable);
+                self.session.remove_user_var(&variable);
+                (parameter, value)
+            })
+            .collect();
+        self.record(&sql, &res, start.elapsed());
         if let Some(a) = &self.audit {
             a.record(self.conn_id, &user, &sql, res.is_ok());
         }
         match res {
-            Ok(outcomes) => {
-                write_outcomes(outcomes, results, self.session.in_txn(), is_call(&sql)).await
+            Ok(mut outcomes) => {
+                // Over the binary protocol MySQL sends a procedure's result
+                // sets only to a client that set CLIENT_MULTI_RESULTS (1312
+                // otherwise), and the OUT parameters only to one that set
+                // CLIENT_PS_MULTI_RESULTS: a client without it -- Connector/
+                // Python's pure driver -- reads the rows and the final OK,
+                // and an extra result set broke its connection.
+                let call = is_call(&sql);
+                let returns_rows = outcomes[..outcomes.len().saturating_sub(1)]
+                    .iter()
+                    .any(|outcome| matches!(outcome, QueryResult::Rows(_)));
+                if call && returns_rows && !results.client_multi_results_flag() {
+                    return results
+                        .error(
+                            ErrorKind::ER_SP_BADSELECT,
+                            format!(
+                                "PROCEDURE {} can't return a result set in the given context",
+                                called_routine_name(&sql, &self.session)
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                }
+                let out_params_at = (!out_values.is_empty() && results.client_ps_multi_results())
+                    .then(|| {
+                        let at = outcomes.len().saturating_sub(1);
+                        outcomes.insert(at, Engine::out_parameters_result(out_values));
+                        at
+                    });
+                write_outcomes_with_out_params(
+                    outcomes,
+                    results,
+                    session_status(&self.session),
+                    self.session.diagnostics(),
+                    call,
+                    out_params_at,
+                )
+                .await
             }
             Err(e) => {
-                results
-                    .error(elyra_kind(&e), e.to_string().as_bytes())
-                    .await
+                let mut text = client_error_text(&e);
+                if !stmt.sql.contains(elyra_engine::params::PASTED) {
+                    text = elyra_engine::params::unmark_text(&text).into_owned();
+                }
+                self.write_error(&sql, &e, &text, true, results).await
             }
         }
     }
@@ -747,15 +1270,53 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
     /// starts with neither, and the authentication that follows sets it.
     async fn on_reset(&mut self, change_user: bool) {
         self.stmts.clear();
-        let old = std::mem::replace(&mut self.session, self.engine.session());
+        // The connection stays the one `KILL` knows.
+        let session = self
+            .engine
+            .session()
+            .with_cancel_token(self.session.cancel_token());
+        let old = std::mem::replace(&mut self.session, session);
         if change_user {
+            self.logged_in
+                .store(false, std::sync::atomic::Ordering::SeqCst);
             *self.privilege.lock().unwrap() = elyra_core::Privilege::Read;
             self.user.lock().unwrap().clear();
         } else {
             self.session.set_identity(old.identity());
+            self.session.set_login_privilege(old.login_privilege());
+            // The active roles stay as they were, as in MySQL: a reset is
+            // no new login.
+            self.session.inherit_roles(&old);
             self.session.set_database(&old.database());
         }
         drop(old);
+    }
+
+    /// `COM_PING`, `COM_INIT_DB` and `COM_RESET_CONNECTION` answer with the
+    /// session's real flags: a client pings to learn whether its transaction
+    /// is still open.
+    fn status_flags(&self) -> StatusFlags {
+        session_status(&self.session)
+    }
+
+    /// The id the handshake gives the client (`mysql_thread_id()`): this
+    /// connection's, the one `CONNECTION_ID()` and `KILL` use. It was 8 for
+    /// every connection.
+    fn connect_id(&self) -> u32 {
+        self.conn_id
+    }
+
+    async fn on_set_option(&mut self, multi_statements: bool) {
+        self.multi_statements = Some(multi_statements);
+    }
+
+    fn statistics(&self) -> String {
+        self.metrics.statistics_line()
+    }
+
+    /// `COM_DEBUG` needs MySQL's `SUPER`: an administrator here.
+    async fn may_debug(&self) -> bool {
+        self.is_admin().await
     }
 
     async fn on_init<'a>(
@@ -793,34 +1354,48 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         query: &'a str,
         results: QueryResultWriter<'a, W>,
     ) -> Result<(), Self::Error> {
-        if let Some((cols, rows)) = self.observ_result(query) {
-            return write_string_rows(results, &cols, rows, self.session.in_txn()).await;
+        // Several statements: each runs alone and sends its own result, as in
+        // MySQL, and the first error ends them. They used to go to the engine
+        // as one text, whose first statement's result was all that was sent,
+        // and whose text passes read only the first statement's head.
+        // Only a client that asked for them may send several: one that set
+        // `CLIENT_MULTI_STATEMENTS` when it connected, or turned them on with
+        // `COM_SET_OPTION`. For any other, MySQL refuses the text with a
+        // syntax error at the second statement, and runs none of it.
+        // `CLIENT_MULTI_RESULTS` alone is not enough: it only lets a `CALL`
+        // answer with several results.
+        let multi = self
+            .multi_statements
+            .unwrap_or_else(|| results.client_multi_statements());
+        if let Some(statements) = elyra_engine::sqllex::split_statements(query) {
+            if !multi {
+                let message = elyra_engine::sqllex::second_statement_error(query);
+                return results
+                    .error(ErrorKind::ER_PARSE_ERROR, message.as_bytes())
+                    .await;
+            }
+            return self.on_statements(&statements, results).await;
         }
-        let privilege = self.privilege();
-        let user = self.user();
-        self.session
-            .set_client_found_rows(results.client_found_rows());
-        self.procs.begin_query(self.conn_id, query);
-        let start = std::time::Instant::now();
-        let res =
-            with_query_timeout(
-                self.engine
-                    .execute_text(query, privilege, &user, &self.session),
-            )
-            .await;
-        self.metrics.record(query, res.is_ok(), start.elapsed());
-        self.procs.end_query(self.conn_id);
-        if let Some(a) = &self.audit {
-            a.record(self.conn_id, &user, query, res.is_ok());
+        let _running = self.start(query)?;
+        if let Some((cols, rows)) = self.observ_result(query).await {
+            self.session.diagnostics().begin(false);
+            return write_string_rows(results, &cols, rows, session_status(&self.session)).await;
         }
+        let res = self.run_text(query, results.client_found_rows()).await;
         match res {
             Ok(outcomes) => {
-                write_outcomes(outcomes, results, self.session.in_txn(), is_call(query)).await
+                write_outcomes(
+                    outcomes,
+                    results,
+                    session_status(&self.session),
+                    self.session.diagnostics(),
+                    is_call(query),
+                )
+                .await
             }
             Err(e) => {
-                results
-                    .error(elyra_kind(&e), e.to_string().as_bytes())
-                    .await
+                let text = client_error_text(&e);
+                self.write_error(query, &e, &text, false, results).await
             }
         }
     }
@@ -831,7 +1406,7 @@ async fn write_string_rows<W: AsyncWrite + Send + Unpin>(
     results: QueryResultWriter<'_, W>,
     col_names: &[&str],
     rows: Vec<Vec<String>>,
-    in_trans: bool,
+    status: StatusFlags,
 ) -> Result<(), std::io::Error> {
     let cols: Vec<Column> = col_names
         .iter()
@@ -852,19 +1427,29 @@ async fn write_string_rows<W: AsyncWrite + Send + Unpin>(
         }
         rw.end_row().await?;
     }
-    rw.finish_with_status(transaction_status(in_trans)).await
+    rw.finish_with_status(status).await
 }
 
 /// Rows pulled from storage per batch while streaming a result set. Bounds
 /// per-connection memory regardless of table size.
 const STREAM_BATCH: usize = 1024;
 
-fn transaction_status(in_trans: bool) -> StatusFlags {
-    if in_trans {
-        StatusFlags::SERVER_STATUS_IN_TRANS
-    } else {
-        StatusFlags::empty()
+/// The status flags MySQL puts in every OK and EOF packet:
+/// `SERVER_STATUS_IN_TRANS` while a transaction is open (and
+/// `SERVER_STATUS_IN_TRANS_READONLY` when it is read-only), and
+/// `SERVER_STATUS_AUTOCOMMIT` when autocommit is on.
+fn session_status(session: &elyra_engine::Session) -> StatusFlags {
+    let mut flags = StatusFlags::empty();
+    if session.autocommit() {
+        flags |= StatusFlags::SERVER_STATUS_AUTOCOMMIT;
     }
+    if session.in_txn() {
+        flags |= StatusFlags::SERVER_STATUS_IN_TRANS;
+        if session.in_read_only_txn() {
+            flags |= StatusFlags::SERVER_STATUS_IN_TRANS_READONLY;
+        }
+    }
+    flags
 }
 
 /// The wire columns of a result set.
@@ -902,7 +1487,15 @@ async fn stream_rows<W: AsyncWrite + Send + Unpin>(
             // Encode each cell as the type advertised in the result metadata.
             // This matters for binary prepared statements.
             for (v, column) in row.iter().zip(&stream.schema.columns) {
-                write_cell(rw, v, column)?;
+                if let Err(e) = write_cell(rw, v, column) {
+                    // A value its column cannot be sent as: an error for the
+                    // statement, in place of the row, not a dropped
+                    // connection.
+                    if e.kind() == std::io::ErrorKind::InvalidData && rw.discard_row() {
+                        return Ok(Some(elyra_core::Error::Query(e.to_string())));
+                    }
+                    return Err(e);
+                }
             }
             rw.end_row().await?;
         }
@@ -916,35 +1509,88 @@ fn is_call(sql: &str) -> bool {
         && sql[4..].starts_with(|c: char| c.is_whitespace() || c == '`')
 }
 
+/// The routine a `CALL` names, `db.name` as MySQL's messages name it.
+fn called_routine_name(sql: &str, session: &Session) -> String {
+    let rest = sql.trim_start().get(4..).unwrap_or("").trim_start();
+    let name: String = rest
+        .chars()
+        .take_while(|c| !c.is_whitespace() && !matches!(c, '(' | ';'))
+        .filter(|&c| c != '`')
+        .collect();
+    if name.contains('.') {
+        name
+    } else {
+        format!("{}.{name}", session.database())
+    }
+}
+
+/// The warning count of the packet that ends a statement's result: every
+/// condition it raised (see `elyra_engine::diag`), as MySQL counts them.
+fn warning_count(diagnostics: &Diagnostics) -> u16 {
+    diagnostics.packet_warning_count()
+}
+
+/// Drain `stream` onto `rw`; an engine error mid-stream is the statement's
+/// error, in its diagnostics area as on the wire.
+async fn stream_rows_noting<W: AsyncWrite + Send + Unpin>(
+    rw: &mut elyra_wire::RowWriter<'_, W>,
+    stream: &mut elyra_engine::RowStream,
+    diagnostics: &Diagnostics,
+) -> Result<Option<elyra_core::Error>, std::io::Error> {
+    let error = stream_rows(rw, stream).await?;
+    if let Some(e) = &error {
+        diagnostics.push_error(e);
+    }
+    Ok(error)
+}
+
 async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
+    outcomes: Vec<QueryResult>,
+    results: QueryResultWriter<'_, W>,
+    status: StatusFlags,
+    diagnostics: &Diagnostics,
+    call: bool,
+) -> Result<(), std::io::Error> {
+    write_outcomes_with_out_params(outcomes, results, status, diagnostics, call, None).await
+}
+
+/// [`write_outcomes`], with the result set at `out_params_at` (of a `CALL`)
+/// the OUT parameters of a prepared statement's, flagged
+/// `SERVER_PS_OUT_PARAMS`.
+async fn write_outcomes_with_out_params<W: AsyncWrite + Send + Unpin>(
     mut outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'_, W>,
-    in_trans: bool,
+    status: StatusFlags,
+    diagnostics: &Diagnostics,
     call: bool,
+    out_params_at: Option<usize>,
 ) -> Result<(), std::io::Error> {
     // Report an open transaction in the OK status flags so clients can track
     // transaction state correctly.
-    let status_flags = transaction_status(in_trans);
+    let status_flags = status;
     if call && outcomes.len() > 1 {
-        return write_call_outcomes(outcomes, results, status_flags).await;
+        return write_call_outcomes(outcomes, results, status_flags, diagnostics, out_params_at)
+            .await;
     }
     // Any other statement returns a single result.
     match outcomes.drain(..).next() {
         Some(QueryResult::Rows(mut stream)) => {
             let cols = columns_of(&stream);
             let mut rw = results.start(&cols).await?;
-            if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
+            if let Some(e) = stream_rows_noting(&mut rw, &mut stream, diagnostics).await? {
                 // Mid-stream engine error: surface it and stop.
-                let msg = e.to_string().into_bytes();
+                let msg = client_error_text(&e).into_bytes();
                 return rw.finish_error(elyra_kind(&e), &msg).await;
             }
-            rw.finish_with_status(status_flags).await
+            rw.finish_with_status_warnings(status_flags, warning_count(diagnostics))
+                .await
         }
         Some(QueryResult::Affected(n)) => {
             results
                 .completed(OkResponse {
                     affected_rows: n,
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     ..Default::default()
                 })
                 .await
@@ -959,6 +1605,7 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
                     affected_rows,
                     last_insert_id,
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     info,
                     ..Default::default()
                 })
@@ -972,6 +1619,7 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
                 .completed(OkResponse {
                     affected_rows,
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     info,
                     ..Default::default()
                 })
@@ -981,10 +1629,88 @@ async fn write_outcomes<W: AsyncWrite + Send + Unpin>(
             results
                 .completed(OkResponse {
                     status_flags,
+                    warnings: warning_count(diagnostics),
                     ..Default::default()
                 })
                 .await
         }
+    }
+}
+
+/// One statement's results with more statements' to follow, each flagged
+/// `SERVER_MORE_RESULTS_EXISTS`: a `CALL`'s every result, any other
+/// statement's one. `None` when a result set ended in an error, which ends
+/// the query.
+async fn write_more_outcomes<'a, W: AsyncWrite + Send + Unpin>(
+    outcomes: Vec<QueryResult>,
+    results: QueryResultWriter<'a, W>,
+    status: StatusFlags,
+    diagnostics: &Diagnostics,
+    call: bool,
+) -> Result<Option<QueryResultWriter<'a, W>>, std::io::Error> {
+    let status_flags = status;
+    let mut outcomes = outcomes.into_iter();
+    let outcomes: Vec<QueryResult> = if call {
+        outcomes.collect()
+    } else {
+        outcomes.next().into_iter().collect()
+    };
+    let mut writer = results;
+    if outcomes.is_empty() {
+        return Ok(Some(
+            writer
+                .complete_one(ok_response(None, status_flags, diagnostics))
+                .await?,
+        ));
+    }
+    for outcome in outcomes {
+        writer = match outcome {
+            QueryResult::Rows(mut stream) => {
+                let mut rw = writer.start_owned(columns_of(&stream)).await?;
+                if let Some(e) = stream_rows_noting(&mut rw, &mut stream, diagnostics).await? {
+                    let msg = client_error_text(&e).into_bytes();
+                    rw.finish_error(elyra_kind(&e), &msg).await?;
+                    return Ok(None);
+                }
+                rw.finish_one_with_status_warnings(status_flags, warning_count(diagnostics))
+                    .await?
+            }
+            other => {
+                writer
+                    .complete_one(ok_response(Some(other), status_flags, diagnostics))
+                    .await?
+            }
+        };
+    }
+    Ok(Some(writer))
+}
+
+/// The OK packet for a statement's outcome that is not a result set.
+fn ok_response(
+    outcome: Option<QueryResult>,
+    status_flags: StatusFlags,
+    diagnostics: &Diagnostics,
+) -> OkResponse {
+    let (affected_rows, last_insert_id, info) = match outcome {
+        Some(QueryResult::Insert {
+            affected_rows,
+            last_insert_id,
+            info,
+        }) => (affected_rows, last_insert_id, info),
+        Some(QueryResult::AffectedInfo {
+            affected_rows,
+            info,
+        }) => (affected_rows, 0, info),
+        Some(other) => (other.affected_rows().unwrap_or(0), 0, String::new()),
+        None => (0, 0, String::new()),
+    };
+    OkResponse {
+        affected_rows,
+        last_insert_id,
+        status_flags,
+        warnings: warning_count(diagnostics),
+        info,
+        ..Default::default()
     }
 }
 
@@ -996,6 +1722,8 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
     mut outcomes: Vec<QueryResult>,
     results: QueryResultWriter<'_, W>,
     status_flags: StatusFlags,
+    diagnostics: &Diagnostics,
+    out_params_at: Option<usize>,
 ) -> Result<(), std::io::Error> {
     if !results.client_multi_results() {
         return results
@@ -1017,15 +1745,33 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
         })
         .collect();
     let mut writer = results;
-    for (outcome, cols) in outcomes.into_iter().zip(&columns) {
+    for (at, (outcome, cols)) in outcomes.into_iter().zip(&columns).enumerate() {
         writer = match outcome {
             QueryResult::Rows(mut stream) => {
-                let mut rw = writer.start(cols).await?;
-                if let Some(e) = stream_rows(&mut rw, &mut stream).await? {
-                    let msg = e.to_string().into_bytes();
+                let out_params = out_params_at == Some(at);
+                let mut rw = if out_params {
+                    // MySQL flags them in the EOF after the column
+                    // definitions too, where libmysqlclient looks.
+                    writer
+                        .start_with_metadata_status(
+                            cols,
+                            status_flags
+                                | StatusFlags::SERVER_MORE_RESULTS_EXISTS
+                                | StatusFlags::SERVER_PS_OUT_PARAMS,
+                        )
+                        .await?
+                } else {
+                    writer.start(cols).await?
+                };
+                if let Some(e) = stream_rows_noting(&mut rw, &mut stream, diagnostics).await? {
+                    let msg = client_error_text(&e).into_bytes();
                     return rw.finish_error(elyra_kind(&e), &msg).await;
                 }
-                rw.finish_one_with_status(status_flags).await?
+                let mut flags = status_flags;
+                if out_params {
+                    flags |= StatusFlags::SERVER_PS_OUT_PARAMS;
+                }
+                rw.finish_one_with_status(flags).await?
             }
             other => {
                 writer
@@ -1042,6 +1788,7 @@ async fn write_call_outcomes<W: AsyncWrite + Send + Unpin>(
         .completed(OkResponse {
             affected_rows,
             status_flags,
+            warnings: warning_count(diagnostics),
             ..Default::default()
         })
         .await
@@ -1070,6 +1817,44 @@ impl ToMysqlValue for WireYear {
             u16::try_from(self.0).map_err(|_| invalid_temporal_value("year out of range"))?;
         writer.write_all(&year.to_le_bytes())
     }
+}
+
+/// An integer or DOUBLE of a column with ZEROFILL or a number of decimals: its
+/// text as MySQL sends it, `00010.50`, and the value the binary protocol has.
+struct WireNumber<T> {
+    text: String,
+    value: T,
+}
+
+impl<T: ToMysqlValue> ToMysqlValue for WireNumber<T> {
+    fn to_mysql_text<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        self.text.to_mysql_text(writer)
+    }
+
+    fn to_mysql_bin<W: Write>(&self, writer: &mut W, column: &Column) -> io::Result<()> {
+        self.value.to_mysql_bin(writer, column)
+    }
+}
+
+/// The text of `v` in a column that has a fixed one (see [`WireNumber`]).
+fn fixed_number_text(v: &elyra_core::Value, column: &elyra_core::ColumnDef) -> Option<String> {
+    let number = column.result_metadata.number?;
+    if number.fill.is_none() && number.digits.is_none() {
+        return None;
+    }
+    let text = match (v, number.digits) {
+        (elyra_core::Value::Float(f), Some((_, decimals))) => {
+            format!("{f:.0$}", usize::from(decimals))
+        }
+        _ => v.to_wire_string()?,
+    };
+    let width = usize::from(number.fill.unwrap_or(0));
+    // A negative number has no zeros in front of it: a column with ZEROFILL
+    // holds none.
+    Some(match text.len() < width && !text.starts_with('-') {
+        true => format!("{text:0>width$}"),
+        false => text,
+    })
 }
 
 /// A temporal result value encoded according to its MySQL binary wire type.
@@ -1228,6 +2013,55 @@ fn write_cell<W: AsyncWrite + Send + Unpin>(
         };
         return rw.write_col(WireYear(year, column.result_metadata.zerofill));
     }
+    // A BIT(n) goes out as the bytes its n bits take, the highest first.
+    if let Some(width) = column.result_metadata.bit_width() {
+        let bits = match v {
+            Value::UInt(u) => *u,
+            Value::Int(i) => *i as u64,
+            _ => numeric_wire_value(v, ty)? as u64,
+        };
+        if let Some(elyra_core::BitItem::Digits(_)) = column.result_metadata.bit_item {
+            return rw.write_col(bits.to_string().as_bytes());
+        }
+        let from = 8 - usize::from(width.div_ceil(8).clamp(1, 8));
+        return rw.write_col(&bits.to_be_bytes()[from..]);
+    }
+    // A TINYINT, SMALLINT, MEDIUMINT or INT goes out as wide as its type
+    // says: the wire narrows an `isize`/`usize` to the column's type and
+    // refuses a value it cannot hold, which no such column stores.
+    if declared_int(column).is_some() {
+        let value = match v {
+            Value::Int(i) => i128::from(*i),
+            Value::UInt(u) => i128::from(*u),
+            _ => numeric_wire_value(v, ty)? as i128,
+        };
+        return match ty {
+            elyra_core::ColumnType::UInt => usize::try_from(value)
+                .map_err(|_| incompatible_wire_value(v, ty))
+                .and_then(|value| match fixed_number_text(v, column) {
+                    Some(text) => rw.write_col(WireNumber { text, value }),
+                    None => rw.write_col(value),
+                }),
+            _ => isize::try_from(value)
+                .map_err(|_| incompatible_wire_value(v, ty))
+                .and_then(|n| rw.write_col(n)),
+        };
+    }
+
+    if let Some(text) = fixed_number_text(v, column) {
+        return match v {
+            Value::UInt(value) => rw.write_col(WireNumber {
+                text,
+                value: *value,
+            }),
+            // Text over the binary protocol too, with its zeros.
+            Value::Decimal(..) => rw.write_col(text),
+            _ => rw.write_col(WireNumber {
+                text,
+                value: numeric_wire_value(v, ty)?,
+            }),
+        };
+    }
 
     match ty {
         // Expression metadata is necessarily static, while CASE, COALESCE and
@@ -1358,6 +2192,14 @@ pub fn env_flag(var: &str) -> bool {
     )
 }
 
+/// What ends a connection that was killed, for the task that serves it.
+fn killed() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::ConnectionAborted,
+        "the connection was killed",
+    )
+}
+
 /// Optional per-query wall-clock timeout (`ELYRASQL_QUERY_TIMEOUT_MS`; `0`/unset
 /// = no limit). Read once.
 fn query_timeout() -> Option<std::time::Duration> {
@@ -1425,6 +2267,43 @@ pub async fn serve(config: ServerConfig, engine: Engine) -> std::io::Result<()> 
 
 /// [`serve`] on a listener the caller has bound already -- a test that binds
 /// port 0 learns its port without the race of picking a free one first.
+/// Accounts stored by an earlier version whose name has `::` in it or ends
+/// in `:` (no longer created): their grants are stored under keys another
+/// account's can read as its own. Logged, so an operator renames them.
+async fn warn_ambiguous_account_names(engine: &Engine, auth: &auth::Auth) {
+    for name in engine.ambiguous_account_names().await.unwrap_or_default() {
+        warn!(
+            account = %name,
+            "account name has '::' in it or ends in ':': its grants can be read as another \
+             account's; drop it and create it under another name"
+        );
+    }
+    for name in shadowed_account_names(engine, auth).await {
+        warn!(
+            account = %name,
+            "a stored user or role has the name of an account configured at startup, which \
+             every login by that name uses: a user by that name is never logged in to, and a \
+             role by it is granted to the startup account; drop it, or configure the startup \
+             account under another name"
+        );
+    }
+}
+
+/// The names of stored accounts that an account configured at startup
+/// shadows: every login by the name uses the startup one.
+async fn shadowed_account_names(engine: &Engine, auth: &auth::Auth) -> Vec<String> {
+    let mut names: Vec<String> = engine
+        .stored_account_names()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|name| auth.is_startup_account(name))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 pub async fn serve_on(
     listener: TcpListener,
     config: ServerConfig,
@@ -1437,11 +2316,41 @@ pub async fn serve_on(
         .unwrap_or_else(|_| config.listen.clone());
     info!(addr = %addr, tls = tls_enabled, "ElyraSQL accepting MySQL-protocol connections");
 
-    let engine = Arc::new(engine);
+    // The engine learns when this node serves reads only, so that no grant
+    // lifts a connection past the server's cap and no read refreshes a stale
+    // materialized view there.
+    let procs = Arc::new(ProcRegistry::new());
+    let connections = procs.clone();
+    let engine = Arc::new(
+        engine
+            .with_node_read_only(config.read_only.clone())
+            .with_kill(Arc::new(move |kill| connections.kill(kill))),
+    );
     let auth = config.auth;
+    // The accounts configured at startup, which are stored nowhere: a view
+    // they define reads everything, and only they (or, on a server without
+    // accounts, anyone) are definers that need no stored account.
+    {
+        let auth = auth.clone();
+        let open = auth.clone();
+        let tiers = auth.clone();
+        let listed = auth.clone();
+        engine.set_startup_accounts(elyra_engine::StartupAccounts {
+            root_is_admin: !auth.has_startup_accounts(),
+            configured: Arc::new(move |name: &str| auth.is_startup_account(name)),
+            open: Arc::new(move || open.is_open()),
+            tier: Arc::new(move |name: &str| tiers.startup_tier(name)),
+            list: Arc::new(move || {
+                let accounts = listed.startup_accounts().into_iter();
+                accounts
+                    .map(|(name, password)| elyra_engine::StartupAccount { name, password })
+                    .collect()
+            }),
+        });
+    }
+    warn_ambiguous_account_names(&engine, &auth).await;
     let tls = config.tls;
     let metrics = Arc::new(Metrics::new(config.slow_query_ms));
-    let procs = Arc::new(ProcRegistry::new());
     let audit = match &config.audit_log {
         Some(p) => match AuditLog::open(p) {
             Ok(a) => {
@@ -1477,6 +2386,7 @@ pub async fn serve_on(
             }
         });
     }
+    tokio::spawn(procs.clone().watch_clients());
     let read_only = config.read_only;
     static CONN_SEQ: AtomicU32 = AtomicU32::new(0);
     loop {
@@ -1516,7 +2426,10 @@ pub async fn serve_on(
         let audit = audit.clone();
         tokio::spawn(async move {
             metrics.connect();
-            procs.register(conn_id, peer.ip().to_string());
+            let cancel = Arc::new(QueryCancel::new());
+            let stream = Arc::new(stream);
+            let socket = Arc::downgrade(&stream);
+            procs.register(conn_id, peer.ip().to_string(), cancel.clone(), socket);
             let res = handle_connection(
                 stream,
                 engine,
@@ -1528,6 +2441,7 @@ pub async fn serve_on(
                 read_only,
                 audit,
                 on_reserved_slot,
+                cancel.clone(),
             )
             .await;
             procs.deregister(conn_id);
@@ -1535,8 +2449,15 @@ pub async fn serve_on(
             // Explicit so the permit's lifetime (and why it is held this long) is
             // obvious: the slot is only returned once the connection is finished.
             drop(permit);
-            if let Err(e) = res {
-                error!(%peer, error = %e, "connection ended with error");
+            if cancel.abandoned() {
+                info!(%peer, conn_id, "the client is gone: its query was stopped");
+            } else if cancel.connection_killed() {
+                info!(%peer, conn_id, "connection killed");
+            } else if let Err(e) = res.map_err(|e| (e, elyra_core::cancel::stopping())) {
+                match e {
+                    (e, true) => debug!(%peer, error = %e, "connection ended by the shutdown"),
+                    (e, false) => error!(%peer, error = %e, "connection ended with error"),
+                }
             }
         });
     }
@@ -1586,7 +2507,7 @@ async fn serve_metrics(addr: String, metrics: Arc<Metrics>) -> std::io::Result<(
 
 #[allow(clippy::too_many_arguments)]
 async fn handle_connection(
-    stream: tokio::net::TcpStream,
+    stream: Arc<tokio::net::TcpStream>,
     engine: Engine,
     auth: Arc<Auth>,
     tls: Option<Arc<TlsServerConfig>>,
@@ -1596,10 +2517,14 @@ async fn handle_connection(
     read_only: std::sync::Arc<std::sync::atomic::AtomicBool>,
     audit: Option<Arc<AuditLog>>,
     on_reserved_slot: bool,
+    cancel: Arc<QueryCancel>,
 ) -> std::io::Result<()> {
     use elyra_wire::{plain_run_with_options, secure_run_with_options, IntermediaryOptions};
 
-    let (mut r, mut w) = stream.into_split();
+    let (r, w) = killable::halves(&stream);
+    drop(stream);
+    let mut r = killable::Killable::new(r, cancel.clone());
+    let mut w = killable::Killable::new(w, cancel.clone());
     let mut shim = ElyraShim::new(
         engine,
         auth,
@@ -1609,8 +2534,15 @@ async fn handle_connection(
         read_only,
         audit,
         on_reserved_slot,
+        cancel,
     );
-    let opts = IntermediaryOptions::default();
+    // `USE` goes to the query handler like any statement, so it is checked
+    // as one: read by the wire layer, `USE db; CREATE TABLE t (...)` set the
+    // database to the whole text and dropped the CREATE without an error.
+    let opts = IntermediaryOptions {
+        process_use_statement_on_query: true,
+        ..IntermediaryOptions::default()
+    };
 
     // Read the handshake first; the client tells us whether it wants TLS.
     let (is_ssl, init) =
@@ -1698,7 +2630,9 @@ mod guard_tests {
                 Prepared {
                     sql: "SELECT 1".into(),
                     params: 0,
+                    limits: Vec::new(),
                     plan: None,
+                    group_by: None,
                     _permit: StmtPermit::acquire().expect("slot available"),
                 },
             );
@@ -1827,5 +2761,122 @@ mod guard_tests {
         drop(held);
         assert_eq!(ConnPermit::live(), before);
         assert!(ConnPermit::acquire().is_some_and(|p| !p.reserved));
+    }
+}
+
+#[cfg(test)]
+mod login_gate_tests {
+    //! A session is only ever built for the account an authentication set.
+    //! No MySQL value is involved: this pins ElyraSQL's own defence.
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn shim(auth: Auth) -> ElyraShim {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let auth = Arc::new(auth.with_db(db.clone()));
+        ElyraShim::new(
+            Engine::new(db),
+            auth,
+            Arc::new(Metrics::new(0)),
+            Arc::new(ProcRegistry::new()),
+            1,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+            Arc::new(QueryCancel::new()),
+        )
+    }
+
+    /// Without an authentication that set an account, the session is
+    /// refused (1045): it would have run as no account, reading everything.
+    #[tokio::test]
+    async fn a_session_without_an_account_is_refused() {
+        let shim = shim(Auth::single("root", "rootpw"));
+        let refused = <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root").await;
+        assert!(
+            matches!(refused, Some((ErrorKind::ER_ACCESS_DENIED_ERROR, _))),
+            "{refused:?}"
+        );
+        // A failed verification sets none either.
+        assert!(
+            !<ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"x")
+                .await
+        );
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_some()
+        );
+        // One that succeeds does.
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"rootpw")
+                .await
+        );
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_none()
+        );
+    }
+
+    /// A change of user starts with no account until its authentication
+    /// sets one.
+    #[tokio::test]
+    async fn a_change_of_user_clears_the_account() {
+        let mut shim = shim(Auth::single("root", "rootpw"));
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::caching_sha2_verify(&shim, b"root", b"rootpw")
+                .await
+        );
+        <ElyraShim as AsyncMysqlShim<Vec<u8>>>::on_reset(&mut shim, true).await;
+        assert!(
+            <ElyraShim as AsyncMysqlShim<Vec<u8>>>::post_auth_check(&shim, b"root")
+                .await
+                .is_some()
+        );
+    }
+}
+
+#[cfg(test)]
+mod startup_account_tests {
+    //! The accounts configured at startup beside the stored ones. ElyraSQL's
+    //! own rules: MySQL has no accounts configured at startup.
+    use super::*;
+
+    /// A stored account by the name of one configured at startup is listed
+    /// for the warning at start: every login by that name uses the startup
+    /// account, so the stored one's grants and lock never apply.
+    #[tokio::test]
+    async fn a_stored_account_shadowed_by_a_startup_one_is_found() {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let engine = Engine::new(db.clone());
+        let sess = engine.session();
+        for sql in [
+            "CREATE USER 'boot'@'localhost' IDENTIFIED BY 'pw_boot1'",
+            "CREATE USER 'boot'@'%' IDENTIFIED BY 'pw_boot1'",
+            "CREATE USER other IDENTIFIED BY 'pw_other1'",
+        ] {
+            engine
+                .execute(sql, elyra_core::Privilege::Admin, &sess)
+                .await
+                .unwrap();
+        }
+        let auth = Auth::single("boot", "bootpw").with_db(db);
+        assert_eq!(shadowed_account_names(&engine, &auth).await, ["boot"]);
+    }
+
+    /// A stored role by a startup account's name is listed too: it is
+    /// granted to every login by that name.
+    #[tokio::test]
+    async fn a_role_shadowed_by_a_startup_account_is_found() {
+        let db = elyra_storage::Db::in_memory().expect("in-memory database");
+        let engine = Engine::new(db.clone());
+        let sess = engine.session();
+        engine
+            .execute("CREATE ROLE rboot", elyra_core::Privilege::Admin, &sess)
+            .await
+            .unwrap();
+        let auth = Auth::single("rboot", "bootpw").with_db(db);
+        assert_eq!(shadowed_account_names(&engine, &auth).await, ["rboot"]);
     }
 }

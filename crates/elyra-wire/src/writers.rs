@@ -20,15 +20,36 @@ use crate::myc::constants::{CapabilityFlags, StatusFlags};
 use crate::myc::io::WriteMysqlExt;
 //use crate::packet::PacketWriter;
 use crate::packet_writer::PacketWriter;
-use crate::{Column, ErrorKind, OkResponse};
+use crate::{Column, ErrorCode, OkResponse};
 
 pub(crate) async fn write_eof_packet<W: AsyncWrite + Unpin>(
     w: &mut PacketWriter<W>,
     s: StatusFlags,
+    warnings: u16,
 ) -> io::Result<()> {
-    w.write_all(&[0xFE, 0x00, 0x00])?;
+    w.write_u8(0xFE)?;
+    w.write_u16::<LittleEndian>(warnings)?;
     w.write_u16::<LittleEndian>(s.bits())?;
     w.end_packet().await
+}
+
+/// The end-of-file reply MySQL gives `COM_SET_OPTION`: an EOF packet, or for
+/// a client with `CLIENT_DEPRECATE_EOF` the OK packet that stands for one --
+/// headed `0xFE`, and without the info string even with
+/// `CLIENT_SESSION_TRACK`, as MySQL writes it.
+pub(crate) async fn write_eof_reply<W: AsyncWrite + Unpin>(
+    w: &mut PacketWriter<W>,
+    client_capabilities: CapabilityFlags,
+    s: StatusFlags,
+) -> io::Result<()> {
+    if client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
+        w.write_all(&[0xFE, 0x00, 0x00])?; // header, affected rows, last insert id
+        w.write_u16::<LittleEndian>(s.bits())?;
+        w.write_all(&[0x00, 0x00])?; // no warnings
+        w.end_packet().await
+    } else {
+        write_eof_packet(w, s, 0).await
+    }
 }
 
 pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
@@ -41,7 +62,7 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
     w.write_lenenc_int(ok_packet.last_insert_id)?;
     if client_capabilities.contains(CapabilityFlags::CLIENT_PROTOCOL_41) {
         w.write_u16::<LittleEndian>(ok_packet.status_flags.bits())?;
-        w.write_all(&[0x00, 0x00])?; // no warnings
+        w.write_u16::<LittleEndian>(ok_packet.warnings)?;
     } else if client_capabilities.contains(CapabilityFlags::CLIENT_TRANSACTIONS) {
         w.write_u16::<LittleEndian>(ok_packet.status_flags.bits())?;
     }
@@ -64,14 +85,15 @@ pub(crate) async fn write_ok_packet<W: AsyncWrite + Unpin>(
 }
 
 pub async fn write_err<W: AsyncWrite + Unpin>(
-    err: ErrorKind,
+    err: impl Into<ErrorCode>,
     msg: &[u8],
     w: &mut PacketWriter<W>,
 ) -> io::Result<()> {
+    let err = err.into();
     w.write_u8(0xFF)?;
-    w.write_u16::<LittleEndian>(err as u16)?;
+    w.write_u16::<LittleEndian>(err.code)?;
     w.write_u8(b'#')?;
-    w.write_all(err.sqlstate())?;
+    w.write_all(&err.sqlstate)?;
     w.write_all(msg)?;
     w.end_packet().await
 }
@@ -147,7 +169,7 @@ where
     }
 
     if !client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF) {
-        write_eof_packet(w, StatusFlags::empty()).await
+        write_eof_packet(w, StatusFlags::empty(), 0).await
     } else {
         Ok(())
     }
@@ -157,6 +179,7 @@ pub(crate) async fn column_definitions<'a, I, W>(
     i: I,
     w: &mut PacketWriter<W>,
     client_capabilities: CapabilityFlags,
+    status: StatusFlags,
 ) -> io::Result<()>
 where
     I: IntoIterator<Item = &'a Column>,
@@ -166,5 +189,20 @@ where
     let i = i.into_iter();
     w.write_lenenc_int(i.len() as u64)?;
     w.end_packet().await?;
-    write_column_definitions_41(i, w, client_capabilities, false).await
+    if status.is_empty() {
+        return write_column_definitions_41(i, w, client_capabilities, false).await;
+    }
+    let deprecate_eof = client_capabilities.contains(CapabilityFlags::CLIENT_DEPRECATE_EOF);
+    write_column_definitions_41(
+        i,
+        w,
+        client_capabilities | CapabilityFlags::CLIENT_DEPRECATE_EOF,
+        false,
+    )
+    .await?;
+    if deprecate_eof {
+        Ok(())
+    } else {
+        write_eof_packet(w, status, 0).await
+    }
 }

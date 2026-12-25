@@ -1,0 +1,107 @@
+CREATE TABLE p1 (id INT PRIMARY KEY, c VARCHAR(5) COLLATE utf8mb4_bin UNIQUE)
+= ok
+CREATE TABLE s1 (id INT NOT NULL AUTO_INCREMENT, v INT, n INT DEFAULT 3, u BIGINT UNSIGNED NOT NULL DEFAULT '7', d DECIMAL(5,2) DEFAULT 1.5, f DOUBLE DEFAULT 2, s VARCHAR(10) DEFAULT 'it''s', b VARCHAR(5) COLLATE utf8mb4_bin DEFAULT 'x', c CHAR(3) NOT NULL DEFAULT '', t TEXT, bl BLOB, vb VARBINARY(4), e ENUM('a','b') DEFAULT 'b', st SET('x','y') NOT NULL, dt DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), ts TIMESTAMP NULL, da DATE DEFAULT '2024-01-02', y YEAR, j JSON, bo BOOLEAN DEFAULT TRUE, x INT DEFAULT (n+1), g INT GENERATED ALWAYS AS (v*2) VIRTUAL, h INT AS (v+n) STORED NOT NULL COMMENT 'sum', PRIMARY KEY (id), UNIQUE KEY us (s,d), KEY kv (v DESC), KEY kp (s(3)) COMMENT 'pre', KEY (n), CHECK (v > 0), CONSTRAINT named CHECK (n <> 5 AND s LIKE 'a%'), CONSTRAINT fkc FOREIGN KEY (b) REFERENCES p1 (c) ON DELETE CASCADE ON UPDATE SET NULL) COMMENT='tbl'
+= ok
+SHOW CREATE TABLE s1
+= s1 | CREATE TABLE `s1` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` int DEFAULT NULL,\n  `n` int DEFAULT '3',\n  `u` bigint unsigned NOT NULL DEFAULT '7',\n  `d` decimal(5,2) DEFAULT '1.50',\n  `f` double DEFAULT '2',\n  `s` varchar(10) DEFAULT 'it''s',\n  `b` varchar(5) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT 'x',\n  `c` char(3) NOT NULL DEFAULT '',\n  `t` text,\n  `bl` blob,\n  `vb` varbinary(4) DEFAULT NULL,\n  `e` enum('a','b') DEFAULT 'b',\n  `st` set('x','y') NOT NULL,\n  `dt` datetime(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),\n  `ts` timestamp NULL DEFAULT NULL,\n  `da` date DEFAULT '2024-01-02',\n  `y` year DEFAULT NULL,\n  `j` json DEFAULT NULL,\n  `bo` tinyint(1) DEFAULT '1',\n  `x` int DEFAULT ((`n` + 1)),\n  `g` int GENERATED ALWAYS AS ((`v` * 2)) VIRTUAL,\n  `h` int GENERATED ALWAYS AS ((`v` + `n`)) STORED NOT NULL COMMENT 'sum',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `us` (`s`,`d`),\n  KEY `kv` (`v` DESC),\n  KEY `kp` (`s`(3)) COMMENT 'pre',\n  KEY `n` (`n`),\n  KEY `fkc` (`b`),\n  CONSTRAINT `fkc` FOREIGN KEY (`b`) REFERENCES `p1` (`c`) ON DELETE CASCADE ON UPDATE SET NULL,\n  CONSTRAINT `named` CHECK (((`n` <> 5) and (`s` like _utf8mb4'a%'))),\n  CONSTRAINT `s1_chk_1` CHECK ((`v` > 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='tbl'
+CREATE TABLE s2 (id INT NOT NULL AUTO_INCREMENT, v INT, n INT DEFAULT 3, u BIGINT UNSIGNED NOT NULL DEFAULT '7', d DECIMAL(5,2) DEFAULT 1.5, f DOUBLE DEFAULT 2, s VARCHAR(10) DEFAULT 'it''s', b VARCHAR(5) COLLATE utf8mb4_bin DEFAULT 'x', c CHAR(3) NOT NULL DEFAULT '', t TEXT, bl BLOB, vb VARBINARY(4), e ENUM('a','b') DEFAULT 'b', st SET('x','y') NOT NULL, dt DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), ts TIMESTAMP NULL, da DATE DEFAULT '2024-01-02', y YEAR, j JSON, bo BOOLEAN DEFAULT TRUE, x INT DEFAULT (n+1), g INT GENERATED ALWAYS AS (v*2) VIRTUAL, h INT AS (v+n) STORED NOT NULL COMMENT 'sum', PRIMARY KEY (id), UNIQUE KEY us (s,d), KEY kv (v DESC), KEY kp (s(3)) COMMENT 'pre', KEY (n), CHECK (v > 0), CONSTRAINT named2 CHECK (n <> 5 AND s LIKE 'a%')) COMMENT='tbl'
+= ok
+SHOW CREATE TABLE s2
+= s2 | CREATE TABLE `s2` (\n  `id` int NOT NULL AUTO_INCREMENT,\n  `v` int DEFAULT NULL,\n  `n` int DEFAULT '3',\n  `u` bigint unsigned NOT NULL DEFAULT '7',\n  `d` decimal(5,2) DEFAULT '1.50',\n  `f` double DEFAULT '2',\n  `s` varchar(10) DEFAULT 'it''s',\n  `b` varchar(5) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin DEFAULT 'x',\n  `c` char(3) NOT NULL DEFAULT '',\n  `t` text,\n  `bl` blob,\n  `vb` varbinary(4) DEFAULT NULL,\n  `e` enum('a','b') DEFAULT 'b',\n  `st` set('x','y') NOT NULL,\n  `dt` datetime(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3),\n  `ts` timestamp NULL DEFAULT NULL,\n  `da` date DEFAULT '2024-01-02',\n  `y` year DEFAULT NULL,\n  `j` json DEFAULT NULL,\n  `bo` tinyint(1) DEFAULT '1',\n  `x` int DEFAULT ((`n` + 1)),\n  `g` int GENERATED ALWAYS AS ((`v` * 2)) VIRTUAL,\n  `h` int GENERATED ALWAYS AS ((`v` + `n`)) STORED NOT NULL COMMENT 'sum',\n  PRIMARY KEY (`id`),\n  UNIQUE KEY `us` (`s`,`d`),\n  KEY `kv` (`v` DESC),\n  KEY `kp` (`s`(3)) COMMENT 'pre',\n  KEY `n` (`n`),\n  CONSTRAINT `named2` CHECK (((`n` <> 5) and (`s` like _utf8mb4'a%'))),\n  CONSTRAINT `s2_chk_1` CHECK ((`v` > 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci COMMENT='tbl'
+SHOW COLUMNS FROM s2
+= id | int | NO | PRI | NULL | auto_increment
+= v | int | YES | MUL | NULL | 
+= n | int | YES | MUL | 3 | 
+= u | bigint unsigned | NO |  | 7 | 
+= d | decimal(5,2) | YES |  | 1.50 | 
+= f | double | YES |  | 2 | 
+= s | varchar(10) | YES | MUL | it's | 
+= b | varchar(5) | YES |  | x | 
+= c | char(3) | NO |  |  | 
+= t | text | YES |  | NULL | 
+= bl | blob | YES |  | NULL | 
+= vb | varbinary(4) | YES |  | NULL | 
+= e | enum('a','b') | YES |  | b | 
+= st | set('x','y') | NO |  | NULL | 
+= dt | datetime(3) | YES |  | CURRENT_TIMESTAMP(3) | DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)
+= ts | timestamp | YES |  | NULL | 
+= da | date | YES |  | 2024-01-02 | 
+= y | year | YES |  | NULL | 
+= j | json | YES |  | NULL | 
+= bo | tinyint(1) | YES |  | 1 | 
+= x | int | YES |  | (`n` + 1) | DEFAULT_GENERATED
+= g | int | YES |  | NULL | VIRTUAL GENERATED
+= h | int | NO |  | NULL | STORED GENERATED
+SHOW COLUMNS FROM s2 LIKE 'd%'
+= d | decimal(5,2) | YES |  | 1.50 | 
+= dt | datetime(3) | YES |  | CURRENT_TIMESTAMP(3) | DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3)
+= da | date | YES |  | 2024-01-02 | 
+SHOW FULL COLUMNS FROM s2 WHERE Field = 'h'
+= h | int | NULL | NO |  | NULL | STORED GENERATED | select,insert,update,references | sum
+SELECT column_name, column_default, is_nullable, column_type, column_key, extra, column_comment, generation_expression FROM information_schema.columns WHERE table_name='s2' AND table_schema=DATABASE() ORDER BY ordinal_position
+= id | NULL | NO | int | PRI | auto_increment |  | 
+= v | NULL | YES | int | MUL |  |  | 
+= n | 3 | YES | int | MUL |  |  | 
+= u | 7 | NO | bigint unsigned |  |  |  | 
+= d | 1.50 | YES | decimal(5,2) |  |  |  | 
+= f | 2 | YES | double |  |  |  | 
+= s | it's | YES | varchar(10) | MUL |  |  | 
+= b | x | YES | varchar(5) |  |  |  | 
+= c |  | NO | char(3) |  |  |  | 
+= t | NULL | YES | text |  |  |  | 
+= bl | NULL | YES | blob |  |  |  | 
+= vb | NULL | YES | varbinary(4) |  |  |  | 
+= e | b | YES | enum('a','b') |  |  |  | 
+= st | NULL | NO | set('x','y') |  |  |  | 
+= dt | CURRENT_TIMESTAMP(3) | YES | datetime(3) |  | DEFAULT_GENERATED on update CURRENT_TIMESTAMP(3) |  | 
+= ts | NULL | YES | timestamp |  |  |  | 
+= da | 2024-01-02 | YES | date |  |  |  | 
+= y | NULL | YES | year |  |  |  | 
+= j | NULL | YES | json |  |  |  | 
+= bo | 1 | YES | tinyint(1) |  |  |  | 
+= x | (`n` + 1) | YES | int |  | DEFAULT_GENERATED |  | 
+= g | NULL | YES | int |  | VIRTUAL GENERATED |  | (`v` * 2)
+= h | NULL | NO | int |  | STORED GENERATED | sum | (`v` + `n`)
+CREATE TABLE s3 (id INT, r VARCHAR(3), PRIMARY KEY (id)) COLLATE=utf8mb4_bin PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN MAXVALUE)
+= ok
+SHOW CREATE TABLE s3
+= s3 | CREATE TABLE `s3` (\n  `id` int NOT NULL,\n  `r` varchar(3) COLLATE utf8mb4_bin DEFAULT NULL,\n  PRIMARY KEY (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin\n/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION p0 VALUES LESS THAN (10) ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */
+CREATE TABLE s4 (id INT PRIMARY KEY, a INT, FOREIGN KEY (a) REFERENCES p1 (id), CHECK (a>1), CHECK (a<9))
+= ok
+SHOW CREATE TABLE s4
+= s4 | CREATE TABLE `s4` (\n  `id` int NOT NULL,\n  `a` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `a` (`a`),\n  CONSTRAINT `s4_ibfk_1` FOREIGN KEY (`a`) REFERENCES `p1` (`id`),\n  CONSTRAINT `s4_chk_1` CHECK ((`a` > 1)),\n  CONSTRAINT `s4_chk_2` CHECK ((`a` < 9))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+CREATE TABLE s5 (a INT, CONSTRAINT x CHECK (a>1), CONSTRAINT x CHECK (a<9))
+= ERR 3822
+CREATE TABLE s5 (a INT, b INT, KEY (a), KEY (b), CONSTRAINT x FOREIGN KEY (a) REFERENCES p1 (id), CONSTRAINT x FOREIGN KEY (b) REFERENCES p1 (id))
+= ERR 1826
+CREATE TABLE s5 (a INT DEFAULT 'x')
+= ERR 1067
+CREATE TABLE s5 (a INT, KEY (a(3)))
+= ERR 1089
+CREATE TABLE ou (id INT PRIMARY KEY, v INT, t DATETIME ON UPDATE CURRENT_TIMESTAMP)
+= ok
+INSERT INTO ou VALUES (1,1,'2020-01-01'),(2,2,'2020-01-01'),(3,3,'2020-01-01'),(4,4,'2020-01-01')
+= ok
+UPDATE ou SET v=1 WHERE id=1
+= ok
+UPDATE ou SET v=9 WHERE id=2
+= ok
+UPDATE ou SET v=9, t=t WHERE id=3
+= ok
+INSERT INTO ou (id,v) VALUES (4,9) ON DUPLICATE KEY UPDATE v=9
+= ok
+SELECT id, v, t > '2021-01-01' FROM ou ORDER BY id
+= 1 | 1 | 0
+= 2 | 9 | 1
+= 3 | 9 | 0
+= 4 | 9 | 1
+CREATE TRIGGER ot BEFORE UPDATE ON ou FOR EACH ROW SET NEW.v = NEW.v + 1
+= ok
+UPDATE ou SET v=1 WHERE id=1
+= ok
+SELECT id, v, t > '2021-01-01' FROM ou WHERE id=1
+= 1 | 2 | 0
+CREATE TABLE ob (a INT ON UPDATE CURRENT_TIMESTAMP)
+= ERR 1294
+CREATE TABLE ob (a DATETIME(2) ON UPDATE CURRENT_TIMESTAMP)
+= ERR 1294

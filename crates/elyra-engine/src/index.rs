@@ -58,7 +58,9 @@ pub async fn fulltext_lookup(
     let mut cursor: Option<Vec<u8>> = None;
     let mut keys = Vec::new();
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -77,7 +79,7 @@ pub async fn fulltext_lookup(
 /// A stored key/value pair.
 type Entry = (Vec<u8>, Vec<u8>);
 
-fn index_prefix(table: &str, index: &str) -> Vec<u8> {
+pub(crate) fn index_prefix(table: &str, index: &str) -> Vec<u8> {
     index_prefix_storage(table, index)
 }
 
@@ -331,7 +333,7 @@ pub fn entry_keys_for_row(def: &TableDef, row: &[Value], data_key: &[u8]) -> Res
 pub fn index_on(def: &TableDef, col: usize) -> Option<&IndexDef> {
     def.indexes
         .iter()
-        .find(|i| !i.vector && i.single_col() == Some(col))
+        .find(|i| !i.vector && i.single_col() == Some(col) && !def.has_json_col(&i.cols))
 }
 
 /// Equality lookup on the full set of indexed columns: data keys of rows whose
@@ -346,7 +348,9 @@ pub async fn lookup_eq(
     let mut cursor: Option<Vec<u8>> = None;
     let mut keys = Vec::new();
     loop {
-        let chunk = db.scan_batch(prefix.clone(), cursor.clone(), 4096).await?;
+        let chunk = db
+            .statement_batch(prefix.clone(), cursor.clone(), 4096)
+            .await?;
         if chunk.is_empty() {
             break;
         }
@@ -398,6 +402,7 @@ pub async fn lookup_range(
 
     let mut keys = Vec::new();
     loop {
+        db.check_stopped()?;
         let batch = db
             .scan_range(start.clone(), Some(end.clone()), 4096)
             .await?;
@@ -444,6 +449,7 @@ pub async fn lookup_prefix_range(
 
     let mut keys = Vec::new();
     loop {
+        db.check_stopped()?;
         let batch = db
             .scan_range(start.clone(), Some(end.clone()), 4096)
             .await?;

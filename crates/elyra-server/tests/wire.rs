@@ -635,7 +635,8 @@ async fn dropping_an_indexed_column_removes_dependent_indexes() {
         .map(|row: mysql_async::Row| row.get("Key_name").unwrap())
         .collect();
     assert!(!indexes.iter().any(|name| name == "idx_obsolete"));
-    assert!(!indexes.iter().any(|name| name == "uniq_obsolete_retained"));
+    // An index of several columns loses only this one, as in MySQL.
+    assert!(indexes.iter().any(|name| name == "uniq_obsolete_retained"));
     assert!(indexes.iter().any(|name| name == "idx_retained"));
 
     let rows: Vec<(i64, i64)> = c
@@ -853,8 +854,10 @@ async fn session_setup_statements_need_no_privilege() {
         .query_drop("CREATE TABLE nope (id INT)")
         .await
         .unwrap_err();
+    // MySQL's 1142, its text; the host is the client's, as USER() gives it.
     assert!(
-        matches!(denied, mysql_async::Error::Server(ref e) if e.message.contains("access denied")),
+        matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
+            && e.message == "CREATE command denied to user 'reader'@'localhost' for table 'nope'"),
         "{denied:?}"
     );
 }
@@ -1415,8 +1418,8 @@ async fn declared_types_survive_catalog_metadata_and_strict_character_limits() {
         .await
         .unwrap();
     let ddl = ddl.unwrap().1;
-    assert!(ddl.contains("`v` VARCHAR(4)"), "{ddl}");
-    assert!(ddl.contains("`ts` TIMESTAMP"), "{ddl}");
+    assert!(ddl.contains("`v` varchar(4)"), "{ddl}");
+    assert!(ddl.contains("`ts` timestamp"), "{ddl}");
 
     // The sidecars are part of a schema copy and follow an ALTER type change.
     c.query_drop("CREATE TABLE declared_type_copy LIKE declared_type_test")
@@ -1435,7 +1438,7 @@ async fn declared_types_survive_catalog_metadata_and_strict_character_limits() {
         .unwrap();
     assert_eq!(copied, Some(("varchar(5)".into(), Some(5))));
 
-    c.query_drop("CREATE TABLE declared_type_ctas (v VARCHAR(3)) AS SELECT 'ok'")
+    c.query_drop("CREATE TABLE declared_type_ctas (v VARCHAR(3)) AS SELECT 'ok' AS v")
         .await
         .unwrap();
     let ctas: Option<(String, Option<i64>)> = c
@@ -1452,7 +1455,9 @@ async fn declared_types_survive_catalog_metadata_and_strict_character_limits() {
         .await
         .unwrap();
     match c
-        .query_drop("CREATE TABLE declared_type_ctas_too_long (v VARCHAR(3)) AS SELECT 'toolong'")
+        .query_drop(
+            "CREATE TABLE declared_type_ctas_too_long (v VARCHAR(3)) AS SELECT 'toolong' AS v",
+        )
         .await
         .unwrap_err()
     {
@@ -1744,7 +1749,7 @@ async fn unsigned_is_enforced_on_every_integer_width() {
             .query_first(format!("SHOW CREATE TABLE {table}"))
             .await
             .unwrap();
-        assert!(ddl.unwrap().1.contains("UNSIGNED"), "{ty}");
+        assert!(ddl.unwrap().1.contains(" unsigned "), "{ty}");
     }
 
     // A signed column is unaffected.
@@ -1925,7 +1930,10 @@ async fn show_create_table_echoes_checks_and_foreign_keys() {
 
     let ddl: Option<(String, String)> = c.query_first("SHOW CREATE TABLE child").await.unwrap();
     let ddl = ddl.expect("SHOW CREATE TABLE returned no row").1;
-    assert!(ddl.contains("CHECK (qty > 0)"), "{ddl}");
+    assert!(
+        ddl.contains("CONSTRAINT `child_chk_1` CHECK ((`qty` > 0))"),
+        "{ddl}"
+    );
     assert!(
         ddl.contains("FOREIGN KEY (`pid`) REFERENCES `parent` (`id`)"),
         "{ddl}"
@@ -2587,7 +2595,7 @@ async fn prepared_aggregate_rows_match_declared_result_types() {
         .await
         .unwrap();
 
-    let row: (String, i64) = c
+    let row: (f64, i64) = c
         .exec_first(
             "SELECT
                 COALESCE(
@@ -2606,10 +2614,10 @@ async fn prepared_aggregate_rows_match_declared_result_types() {
     // ABS keeps it exact rather than detouring through f64. It still reads as an
     // integer here because the value is whole.
     //
-    // `difference` comes back as text because COALESCE has no inferred type --
-    // MySQL sends it as DOUBLE. That divergence predates this test and is
-    // untouched by the decimal work; it is asserted as-is rather than hidden.
-    assert_eq!(row, ("400".into(), 1));
+    // `difference` is a DOUBLE, as MySQL sends it: COALESCE of a DOUBLE and an
+    // integer. It came back as text, COALESCE over aggregates having had no
+    // type of its own.
+    assert_eq!(row, (400.0, 1));
 }
 
 /// Qualified wildcard `alias.*` in the projection expands to that table's
@@ -4936,7 +4944,13 @@ async fn join_order_by_streaming() {
         )
         .await
         .unwrap_err();
-    assert!(error.to_string().contains("ambiguous column: id"));
+    // MySQL's 1052, which says where.
+    assert!(
+        error
+            .to_string()
+            .contains("Column 'id' in order clause is ambiguous"),
+        "{error}"
+    );
 }
 
 /// ESQL-50: the streaming join builds each combined row in a reusable buffer,
@@ -5570,14 +5584,28 @@ async fn duplicate_key_update_honors_unique_secondary_indexes() {
     c.query_drop("INSERT INTO keyed_values (`key`, label) VALUES ('d', 'old-d')")
         .await
         .unwrap();
-    let err = c
-        .query_drop(
-            "INSERT INTO keyed_values (id, `key`, label) VALUES (1, 'd', 'conflict')
-             ON DUPLICATE KEY UPDATE label = VALUES(label)",
-        )
+    // Colliding with two rows, on the primary key and on a unique key, the
+    // primary key's row is updated, as in MySQL. This was an error of
+    // Elyra's own ("more than one unique row").
+    c.query_drop(
+        "INSERT INTO keyed_values (id, `key`, label) VALUES (1, 'd', 'conflict')
+         ON DUPLICATE KEY UPDATE label = VALUES(label)",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(i64, String, String)> = c
+        .query("SELECT id, `key`, label FROM keyed_values ORDER BY id")
         .await
-        .unwrap_err();
-    assert!(err.to_string().contains("more than one unique row"));
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (1, "a".into(), "conflict".into()),
+            (2, "b".into(), "new-b".into()),
+            (5, "c".into(), "second".into()),
+            (7, "d".into(), "old-d".into()),
+        ]
+    );
 }
 
 /// SELECT DISTINCT deduplicates (was previously a no-op), applies LIMIT after
@@ -7987,7 +8015,6 @@ async fn mutation_and_ddl_schema_qualifiers_cannot_target_the_selected_database(
                  PARTITION pmax VALUES LESS THAN (MAXVALUE)
              )",
         "ALTER TABLE missing_database.partition_target TRUNCATE PARTITION p0",
-        "ANALYZE TABLE missing_database.victim",
         "SHOW CREATE TABLE missing_database.victim",
         "SHOW COLUMNS FROM missing_database.victim",
         "SHOW INDEX FROM missing_database.victim",
@@ -9048,15 +9075,17 @@ async fn qualifier_preflight_review_regressions() {
     c.query_drop("CREATE PROCEDURE local_procedure() BEGIN SELECT 1; END")
         .await
         .unwrap();
-    for sql in [
-        "DROP TRIGGER missing_database.local_trigger",
-        "DROP PROCEDURE missing_database.local_procedure",
-        "CALL missing_database.local_procedure()",
+    // A trigger of a missing database is 1049; a routine is 1305, as in
+    // MySQL 8.4.3.
+    for (sql, code) in [
+        ("DROP TRIGGER missing_database.local_trigger", 1049),
+        ("DROP PROCEDURE missing_database.local_procedure", 1305),
+        ("CALL missing_database.local_procedure()", 1305),
     ] {
         let error = c.query_drop(sql).await.unwrap_err();
         assert!(
-            matches!(error, mysql_async::Error::Server(ref error) if error.code == 1049),
-            "{sql}: expected 1049, got {error:?}"
+            matches!(error, mysql_async::Error::Server(ref error) if error.code == code),
+            "{sql}: expected {code}, got {error:?}"
         );
     }
     c.query_drop("INSERT INTO trigger_schema VALUES (7)")
@@ -9340,7 +9369,6 @@ async fn static_validation_rejects_runtime_incompatible_shapes() {
         ),
         ("invalid_year_arity", "SELECT YEAR() FROM source"),
         ("invalid_values", "VALUES (1)"),
-        ("invalid_table_query", "TABLE source"),
         (
             "invalid_union_values",
             "SELECT id FROM source UNION ALL VALUES (3)",
@@ -9896,11 +9924,16 @@ async fn information_schema_client_metadata_shapes() {
         )
     );
 
-    // A foreign key can outlive its parent after a DROP TABLE. Introspection
-    // must retain the row and report that the referenced unique key is unknown.
-    c.query_drop("DROP TABLE client_catalog_parent")
-        .await
-        .unwrap();
+    // A foreign key outlives its parent when that is dropped without foreign key
+    // checks. Introspection must retain the row and report that the referenced
+    // unique key is unknown.
+    for sql in [
+        "SET foreign_key_checks = 0",
+        "DROP TABLE client_catalog_parent",
+        "SET foreign_key_checks = 1",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
     let orphaned: (Option<String>, String, String) = c
         .query_first(
             "SELECT unique_constraint_name, table_name, referenced_table_name
@@ -9978,7 +10011,7 @@ async fn information_schema_client_metadata_shapes() {
         .unwrap();
     assert!(django_checks
         .iter()
-        .any(|(_, clause)| clause == "quantity > 0"));
+        .any(|(_, clause)| clause == "(`quantity` > 0)"));
 
     // Adminer's fields() query consumes the complete COLUMNS result shape.
     let mut adminer_columns = c
@@ -10006,7 +10039,7 @@ async fn information_schema_client_metadata_shapes() {
 
     // Adminer lists routines with DTD_IDENTIFIER. Procedures have no return
     // type, so the value is the empty type identifier rather than an error.
-    let routines: Vec<(String, String, String, String)> = c
+    let routines: Vec<(String, String, String, Option<String>)> = c
         .query(
             "SELECT specific_name, routine_name, routine_type, dtd_identifier
              FROM information_schema.routines WHERE routine_schema = DATABASE()",
@@ -10019,7 +10052,8 @@ async fn information_schema_client_metadata_shapes() {
             "client_catalog_routine".into(),
             "client_catalog_routine".into(),
             "PROCEDURE".into(),
-            String::new(),
+            // MySQL's NULL for a procedure, which returns nothing.
+            None,
         )]
     );
 
@@ -10961,6 +10995,10 @@ async fn group_by_expression() {
 
     // With full-group enforcement disabled, MySQL permits ordering groups by a
     // representative source value that is not part of the returned projection.
+    // With it (MySQL's default) the ORDER BY is 1055.
+    c.query_drop("SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+        .await
+        .unwrap();
     let rows: Vec<(String, i64)> = c
         .query(
             "SELECT DATE_FORMAT(ts, '%Y-%m-%d') AS day, COUNT(*)
@@ -11018,6 +11056,10 @@ async fn grouped_wildcard_projects_a_representative_row() {
     .await
     .unwrap();
 
+    // Without ONLY_FULL_GROUP_BY, which refuses this (1055), as MySQL does.
+    c.query_drop("SET sql_mode = 'STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION'")
+        .await
+        .unwrap();
     let rows: Vec<(i64, String, i64, Option<String>)> = c
         .query(
             "SELECT * FROM events
@@ -12065,7 +12107,7 @@ async fn call_returns_each_select_as_a_result_set() {
 /// Privilege checks read through a cache; every change must still take effect
 /// on the very next statement of a connection that has been reading all along
 /// (and so has the old answer cached): a global revoke and re-grant, a role
-/// granted and taken away, and a table grant.
+/// activated and taken away, and a table grant.
 #[tokio::test]
 async fn privilege_changes_apply_to_the_next_statement_of_a_reading_connection() {
     let srv = TestServer::start_with_auth("root", "rootpw").await;
@@ -12105,6 +12147,13 @@ async fn privilege_changes_apply_to_the_next_statement_of_a_reading_connection()
     ] {
         root.query_drop(sql).await.unwrap();
     }
+    // A role granted while connected is not active until SET ROLE, as in
+    // MySQL; the role's own privileges then count at once.
+    assert!(
+        reader.query_drop(read).await.is_err(),
+        "a role granted after login counted before SET ROLE"
+    );
+    reader.query_drop("SET ROLE ALL").await.unwrap();
     reader.query_drop(read).await.unwrap();
     root.query_drop("REVOKE cache_readers FROM cache_reader")
         .await
@@ -13595,7 +13644,9 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("exactly one numeric ORDER BY"));
+    assert!(err
+        .to_string()
+        .contains("requires exactly one ORDER BY expression"));
 
     let err = c
         .query_iter(
@@ -13605,7 +13656,10 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("constant expressions"));
+    assert!(
+        matches!(&err, mysql_async::Error::Server(e) if e.code == 1064),
+        "{err}"
+    );
 
     let err = c
         .query_iter(
@@ -13615,7 +13669,77 @@ async fn numeric_range_and_groups_window_frames_are_exact() {
         )
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("exact non-negative integers"));
+    assert!(err.to_string().contains("of non-integral type"));
+}
+
+/// A window's columns have MySQL's types over a derived table as over a
+/// table, by both protocols (MySQL 8.4.3's types and flags).
+#[tokio::test]
+async fn window_columns_have_mysqls_types_over_any_from() {
+    use MySqlColumnType::*;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE wt (id INT PRIMARY KEY, s VARCHAR(5), d DECIMAL(10,2), dt DATE)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO wt VALUES (1, 'a', 1.50, '2024-01-01'), (2, 'b', NULL, NULL)")
+        .await
+        .unwrap();
+    // Type, NOT NULL, UNSIGNED.
+    let want = [
+        (MYSQL_TYPE_LONGLONG, true, true),
+        (MYSQL_TYPE_DOUBLE, true, false),
+        (MYSQL_TYPE_LONGLONG, true, false),
+        (MYSQL_TYPE_NEWDECIMAL, false, false),
+        (MYSQL_TYPE_VAR_STRING, false, false),
+        (MYSQL_TYPE_DATE, false, false),
+        (MYSQL_TYPE_LONGLONG, false, false),
+        (MYSQL_TYPE_DOUBLE, false, false),
+    ];
+    for from in [
+        "wt",
+        "(SELECT * FROM wt) q",
+        "wt JOIN (SELECT 1) one",
+        "(SELECT * FROM wt UNION ALL SELECT * FROM wt WHERE id > 9) q",
+    ] {
+        let sql = format!(
+            "SELECT ROW_NUMBER() OVER w, PERCENT_RANK() OVER w, COUNT(*) OVER w, SUM(id) OVER w, \
+             LAG(s) OVER w, FIRST_VALUE(dt) OVER w, MAX(id) OVER w, STDDEV(d) OVER w \
+             FROM {from} WHERE id < ? WINDOW w AS (ORDER BY id)"
+        );
+        let mut text = c.query_iter(sql.replace('?', "5")).await.unwrap();
+        let text_columns = text.columns_ref().to_vec();
+        let text_rows: Vec<mysql_async::Row> = text.collect().await.unwrap();
+        drop(text);
+        let mut binary = c.exec_iter(sql.as_str(), (5,)).await.unwrap();
+        let binary_columns = binary.columns_ref().to_vec();
+        let binary_rows: Vec<mysql_async::Row> = binary.collect().await.unwrap();
+        drop(binary);
+        for columns in [&text_columns, &binary_columns] {
+            let got: Vec<_> = columns
+                .iter()
+                .map(|column| {
+                    let flags = column.flags();
+                    (
+                        column.column_type(),
+                        flags.contains(MySqlColumnFlags::NOT_NULL_FLAG),
+                        flags.contains(MySqlColumnFlags::UNSIGNED_FLAG),
+                    )
+                })
+                .collect();
+            assert_eq!(got, want, "{from}");
+        }
+        assert_eq!((text_rows.len(), binary_rows.len()), (2, 2), "{from}");
+        for rows in [text_rows, binary_rows] {
+            let [first, second] = <[_; 2]>::try_from(rows).unwrap();
+            assert_eq!(first.get::<Option<String>, _>(4).unwrap(), None, "{from}");
+            assert_eq!(second.get::<u64, _>(0).unwrap(), 2, "{from}");
+            assert_eq!(second.get::<f64, _>(1).unwrap(), 1.0, "{from}");
+            assert_eq!(second.get::<i64, _>(3).unwrap(), 3, "{from}");
+            assert_eq!(second.get::<String, _>(4).unwrap(), "a", "{from}");
+            assert_eq!(second.get::<i64, _>(6).unwrap(), 2, "{from}");
+        }
+    }
 }
 
 // Statements containing non-ASCII text must not panic the connection. The keyword
@@ -13937,9 +14061,15 @@ async fn a_malformed_procedure_body_is_refused_at_create_and_the_server_survives
         .query_drop("CREATE PROCEDURE p_bad() BEGIN DECLARE  cursor FOR SELECT 1; END")
         .await
         .expect_err("a nameless cursor must be rejected");
+    // MySQL's syntax error, near what it stops at.
+    let mysql_async::Error::Server(err) = err else {
+        panic!("{err}");
+    };
+    assert_eq!(err.code, 1064);
     assert!(
-        err.to_string().contains("cursor name"),
-        "unexpected error: {err}"
+        err.message.contains("near 'cursor FOR SELECT 1; END'"),
+        "unexpected error: {}",
+        err.message
     );
 
     // Nothing was stored, and the connection -- and the server -- are fine.
@@ -14416,7 +14546,10 @@ async fn mysqldump_session_statements_run() {
         .unwrap();
     assert_eq!(rows, vec![(0, "zero".into()), (5, "five".into())]);
     let mode: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
-    assert_eq!(mode, "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION");
+    assert_eq!(
+        mode,
+        "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"
+    );
 
     // Every right-hand side reads the variables as they were before the list.
     c.query_drop("SET @x = 5").await.unwrap();
@@ -14753,7 +14886,7 @@ async fn mysqldump_can_dump_a_database() {
             "md_o",
             "INSERT INTO md_log (msg) VALUES (CONCAT('order ', NEW.id))",
             "AFTER",
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION",
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION",
             "root@%",
             "utf8mb4",
             "utf8mb4_0900_ai_ci",
@@ -14776,7 +14909,7 @@ async fn mysqldump_can_dump_a_database() {
         create,
         (
             "md_o_ai".into(),
-            "STRICT_TRANS_TABLES,NO_ENGINE_SUBSTITUTION".into(),
+            "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION".into(),
             "CREATE DEFINER=`root`@`%` TRIGGER `md_o_ai` AFTER INSERT ON `md_o` FOR EACH ROW \
              INSERT INTO md_log (msg) VALUES (CONCAT('order ', NEW.id))"
                 .into(),
@@ -14935,7 +15068,8 @@ async fn tables_are_written_as_they_are_read() {
         .unwrap();
     assert_eq!(
         ddl.1,
-        "CREATE TABLE `md w` (\n  `a``b` INT NOT NULL,\n  `select` VARCHAR(5),\n  PRIMARY KEY (`a``b`)\n)"
+        "CREATE TABLE `md w` (\n  `a``b` int NOT NULL,\n  `select` varchar(5) DEFAULT NULL,\n  \
+         PRIMARY KEY (`a``b`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"
     );
     let parts: Vec<(String, String, i64, String, Option<String>)> = c
         .query(
@@ -14963,10 +15097,11 @@ async fn tables_are_written_as_they_are_read() {
         .unwrap();
     assert_eq!(
         ddl.1,
-        "CREATE TABLE `md_p` (\n  `id` INT NOT NULL,\n  PRIMARY KEY (`id`)\n)\n\
+        "CREATE TABLE `md_p` (\n  `id` int NOT NULL,\n  PRIMARY KEY (`id`)\n) \
+         ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n\
          /*!50100 PARTITION BY RANGE (`id`)\n\
-         (PARTITION `p0` VALUES LESS THAN (10) ENGINE = InnoDB,\n \
-         PARTITION `p1` VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */"
+         (PARTITION p0 VALUES LESS THAN (10) ENGINE = InnoDB,\n \
+         PARTITION p1 VALUES LESS THAN MAXVALUE ENGINE = InnoDB) */"
     );
 }
 
@@ -16632,6 +16767,117 @@ async fn reset_connection_starts_the_session_afresh() {
     .unwrap();
 }
 
+/// `mysql.user` (and the other `mysql` grant tables) were readable by any
+/// account: no password hash -- `authentication_string` is empty -- but
+/// every account's name and privileges. Refused now as MySQL refuses them,
+/// 1142, over the text and the binary protocol; global SELECT reads them.
+/// The host is the client's, as `USER()` gives it.
+#[tokio::test]
+async fn the_mysql_grant_tables_are_refused_without_select() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE USER gt_v IDENTIFIED BY 'passw0rd1'",
+        "CREATE USER gt_g IDENTIFIED BY 'passw0rd1'",
+        "GRANT SELECT ON *.* TO gt_g",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut v = srv.conn_as("gt_v", "passw0rd1").await;
+    let host: String = v.query_first("SELECT USER()").await.unwrap().unwrap();
+    let host = host.rsplit('@').next().unwrap().to_string();
+    for table in ["user", "db", "role_edges", "default_roles"] {
+        let sql = format!("SELECT COUNT(*) FROM mysql.{table}");
+        let expected = (
+            1142,
+            format!("SELECT command denied to user 'gt_v'@'{host}' for table '{table}'"),
+        );
+        for error in [
+            v.query_drop(sql.as_str()).await.unwrap_err(),
+            v.exec_drop(sql.as_str(), ()).await.unwrap_err(),
+        ] {
+            match error {
+                mysql_async::Error::Server(e) => assert_eq!((e.code, e.message), expected),
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+    let mut g = srv.conn_as("gt_g", "passw0rd1").await;
+    let n: i64 = g
+        .exec_first("SELECT COUNT(*) FROM mysql.user WHERE User LIKE 'gt%'", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n, 2);
+}
+
+/// A connection's active roles are the ones granted when it logged in, as in
+/// MySQL with `activate_all_roles_on_login=ON`: a role granted later does not
+/// count until `SET ROLE` or a new login (`COM_CHANGE_USER` is one), and
+/// `COM_RESET_CONNECTION`, which is none, keeps what was active. A role
+/// granted to a connected account used to count at once, and a reset used to
+/// activate every role again.
+#[tokio::test]
+async fn roles_are_activated_at_login_and_kept_by_a_reset() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE wr_t (id INT)",
+        "CREATE USER wr_u IDENTIFIED BY 'passw0rd1'",
+        "CREATE ROLE wr_a, 'wr_b'@'localhost'",
+        "GRANT SELECT ON wr_t TO wr_a",
+        "GRANT INSERT ON wr_t TO 'wr_b'@'localhost'",
+        "GRANT wr_a TO wr_u",
+    ] {
+        root.query_drop(sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+    async fn roles(c: &mut mysql_async::Conn) -> String {
+        c.query_first("SELECT CURRENT_ROLE()")
+            .await
+            .unwrap()
+            .unwrap()
+    }
+    let insert = "INSERT INTO wr_t VALUES (1)";
+    let mut u = srv.conn_as("wr_u", "passw0rd1").await;
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    root.query_drop("GRANT 'wr_b'@'localhost' TO wr_u")
+        .await
+        .unwrap();
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    assert!(u.query_drop(insert).await.is_err());
+
+    // A reset is no login: the active roles stay, SET ROLE's too.
+    assert!(u.reset().await.unwrap());
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`");
+    assert!(u.query_drop(insert).await.is_err());
+    u.query_drop("SET ROLE NONE").await.unwrap();
+    assert!(u.reset().await.unwrap());
+    assert_eq!(roles(&mut u).await, "NONE");
+    assert!(u.query_drop("SELECT * FROM wr_t").await.is_err());
+
+    // A change of user is a login: every role granted now.
+    u.change_user(
+        mysql_async::ChangeUserOpts::default()
+            .with_user(Some("wr_u".into()))
+            .with_pass(Some("passw0rd1".into())),
+    )
+    .await
+    .unwrap();
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+    u.query_drop(insert).await.unwrap();
+    let mut fresh = srv.conn_as("wr_u", "passw0rd1").await;
+    assert_eq!(roles(&mut fresh).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+
+    // A revoke applies to the next statement, though the role is listed.
+    root.query_drop("REVOKE 'wr_b'@'localhost' FROM wr_u")
+        .await
+        .unwrap();
+    assert!(u.query_drop(insert).await.is_err());
+    assert_eq!(roles(&mut u).await, "`wr_a`@`%`,`wr_b`@`localhost`");
+}
+
 /// `COM_CHANGE_USER` authenticates the new user and gives it a new session.
 /// It used to be answered with an OK: the client believed it had changed
 /// user, while the session went on as the old one -- with its privileges --
@@ -16666,7 +16912,8 @@ async fn change_user_authenticates_the_new_user() {
     assert_eq!(v, Some(None), "the old session's variables are gone");
     let denied = c.query_drop("INSERT INTO cu VALUES (1)").await.unwrap_err();
     assert!(
-        matches!(denied, mysql_async::Error::Server(ref e) if e.message.contains("access denied")),
+        matches!(denied, mysql_async::Error::Server(ref e) if e.code == 1142
+            && e.message == "INSERT command denied to user 'reader'@'localhost' for table 'cu'"),
         "the reader's privileges apply: {denied:?}"
     );
 
@@ -16846,7 +17093,7 @@ async fn ok_packets_carry_mysqls_info() {
         (
             "INSERT IGNORE INTO oi VALUES (1, 0, 1), (6, 0, 6), (7, 0, 2)",
             1,
-            "Records: 3  Duplicates: 2  Warnings: 0",
+            "Records: 3  Duplicates: 2  Warnings: 2",
         ),
         (
             "REPLACE INTO oi VALUES (6, 1, 6), (8, 1, 8), (9, 1, 3)",
@@ -16978,7 +17225,10 @@ async fn alter_table_options_apply_as_in_mysql() {
         .unwrap()
         .unwrap();
     assert!(
-        ddl.ends_with(") AUTO_INCREMENT=2001 COMMENT='Orders, archived'"),
+        ddl.ends_with(
+            ") ENGINE=InnoDB AUTO_INCREMENT=2001 DEFAULT CHARSET=utf8mb4 \
+             COLLATE=utf8mb4_0900_ai_ci COMMENT='Orders, archived'"
+        ),
         "{ddl}"
     );
 
@@ -17050,7 +17300,10 @@ async fn create_table_keeps_its_counter_and_comment() {
         .unwrap()
         .unwrap();
     assert!(
-        ddl.ends_with(") AUTO_INCREMENT=12 COMMENT='it''s kept'"),
+        ddl.ends_with(
+            ") ENGINE=InnoDB AUTO_INCREMENT=12 DEFAULT CHARSET=utf8mb4 \
+             COLLATE=utf8mb4_0900_ai_ci COMMENT='it''s kept'"
+        ),
         "{ddl}"
     );
     c.query_drop("DROP TABLE ct").await.unwrap();
@@ -17181,9 +17434,9 @@ async fn a_tables_collation_reaches_its_columns() {
         .await
         .unwrap()
         .unwrap();
-    assert!(ddl.contains("`s` VARCHAR(20) COLLATE utf8mb4_bin"), "{ddl}");
+    assert!(ddl.contains("`s` varchar(20) COLLATE utf8mb4_bin"), "{ddl}");
     assert!(
-        ddl.ends_with(") DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"),
+        ddl.ends_with(") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"),
         "{ddl}"
     );
     c.query_drop("DROP TABLE ta").await.unwrap();
@@ -18874,6 +19127,306 @@ async fn time_addition_matches_mysql() {
 }
 
 #[tokio::test]
+async fn interval_results_match_mysql() {
+    // An interval's result has MySQL's type and fractional digits, and is
+    // sent with exactly those digits: a TIME moved by a time unit is a TIME
+    // (it was NULL), by a date unit a DATETIME today; a DATETIME has the most
+    // digits of its operand and the interval -- six for a microsecond unit
+    // and for a SECOND of text or a DOUBLE, the value's own for a DECIMAL.
+    // Before, a fraction was sent with six digits and only when not zero.
+    // Generated from MySQL 8.4's answers.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE ti (id INT PRIMARY KEY, d DATE, dt DATETIME, dt3 DATETIME(3), t TIME, t2 TIME(2), f DOUBLE, n DECIMAL(5,2))",
+        "INSERT INTO ti VALUES (1, '2024-01-31', '2024-01-31 10:00:00', '2024-01-31 10:00:00.125', '10:00:00', '-01:30:00.25', 1.5, 2.5), (2, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let render = |rows: Vec<mysql_async::Row>| {
+        let columns: Vec<(T, u8)> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| (c.column_type(), c.decimals()))
+            .collect();
+        let values = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        (values, columns)
+    };
+    type Case<'a> = (&'a str, &'a str, Vec<(T, u8)>);
+    let cases: Vec<Case> = vec![
+        (
+            "SELECT TIME '10:00' + INTERVAL 1 HOUR, TIME '10:00:00.5' + INTERVAL 1 SECOND, TIME '10:00:00' + INTERVAL 1.5 SECOND, TIME '10:00:00' + INTERVAL '1.5' SECOND, TIME '10:00:00' + INTERVAL 1 MICROSECOND, TIME '10:00' + INTERVAL '1.5' SECOND_MICROSECOND, TIME '838:59:58' + INTERVAL 1000000 MICROSECOND",
+            "11:00:00,10:00:01.5,10:00:01.5,10:00:01.500000,10:00:00.000001,10:00:01.500000,838:59:59.000000",
+            vec![
+                (T::MYSQL_TYPE_TIME, 0),
+                (T::MYSQL_TYPE_TIME, 1),
+                (T::MYSQL_TYPE_TIME, 1),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+                (T::MYSQL_TYPE_TIME, 6),
+            ],
+        ),
+        (
+            "SELECT DATE '2024-01-01' + INTERVAL 1 DAY, DATE '2024-01-01' + INTERVAL 1000000 MICROSECOND, TIMESTAMP '2024-01-01 10:00:00' + INTERVAL 1.5 SECOND, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL 3/2 SECOND, TIMESTAMP '2024-01-01 00:00:00' + INTERVAL 1.5e0 SECOND, DATE_ADD(TIMESTAMP '2024-01-01 10:00:00.5', INTERVAL 1 DAY), TIMESTAMPADD(SECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00'), DATE '2024-01-01' - INTERVAL '1.000000' SECOND_MICROSECOND",
+            "2024-01-02,2024-01-01 00:00:01.000000,2024-01-01 10:00:01.5,2024-01-01 00:00:01.5000,2024-01-01 00:00:01.500000,2024-01-02 10:00:00.5,2024-01-01 00:00:01.5,2023-12-31 23:59:59.000000",
+            vec![
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 4),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 1),
+                (T::MYSQL_TYPE_DATETIME, 6),
+            ],
+        ),
+        (
+            "SELECT d + INTERVAL f SECOND, dt + INTERVAL n SECOND, dt3 + INTERVAL 1 SECOND, t2 + INTERVAL 1 HOUR, t + INTERVAL n SECOND, d + INTERVAL 1 DAY, TIME '10:00:00' + INTERVAL 1 DAY > '2000-01-01' FROM ti ORDER BY id",
+            "2024-01-31 00:00:01.500000,2024-01-31 10:00:02.50,2024-01-31 10:00:01.125,-00:30:00.25,10:00:02.50,2024-02-01,1;NULL,NULL,NULL,NULL,NULL,NULL,1",
+            vec![
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 2),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_TIME, 2),
+                (T::MYSQL_TYPE_TIME, 2),
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_LONGLONG, 0),
+            ],
+        ),
+        // `SQL_TSI_` units are typed as the plain ones.
+        (
+            "SELECT TIMESTAMPADD(SQL_TSI_SECOND, 1.5, TIMESTAMP '2024-01-01 00:00:00'), TIMESTAMPADD(SQL_TSI_HOUR, 1, CAST(NULL AS TIME))",
+            "2024-01-01 00:00:01.5,NULL",
+            vec![(T::MYSQL_TYPE_DATETIME, 1), (T::MYSQL_TYPE_TIME, 0)],
+        ),
+        // A column of NULLs keeps the type.
+        (
+            "SELECT t + INTERVAL 1 HOUR, t + INTERVAL 1 DAY, d + INTERVAL 1 DAY, dt3 + INTERVAL 1 MINUTE, TIMESTAMPADD(MICROSECOND, 1, d), CAST(NULL AS DATE) + INTERVAL 1.5 SECOND FROM ti WHERE id = 2",
+            "NULL,NULL,NULL,NULL,NULL,NULL",
+            vec![
+                (T::MYSQL_TYPE_TIME, 0),
+                (T::MYSQL_TYPE_DATETIME, 0),
+                (T::MYSQL_TYPE_DATE, 0),
+                (T::MYSQL_TYPE_DATETIME, 3),
+                (T::MYSQL_TYPE_DATETIME, 6),
+                (T::MYSQL_TYPE_DATETIME, 1),
+            ],
+        ),
+    ];
+    for (sql, want, columns) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(render(rows), (want.to_string(), columns), "{sql}");
+    }
+    // Over the binary protocol: the same types and digits.
+    use mysql_async::Value as V;
+    let stmt = c
+        .prep("SELECT t + INTERVAL ? SECOND, d + INTERVAL 1 MICROSECOND, dt3 + INTERVAL 1 DAY, TIME '10:00:00' + INTERVAL 1.5 SECOND FROM ti WHERE id = 1")
+        .await
+        .unwrap();
+    let row: mysql_async::Row = c.exec_first(&stmt, ("1.5",)).await.unwrap().unwrap();
+    let columns: Vec<(T, u8)> = row
+        .columns_ref()
+        .iter()
+        .map(|c| (c.column_type(), c.decimals()))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            (T::MYSQL_TYPE_TIME, 6),
+            (T::MYSQL_TYPE_DATETIME, 6),
+            (T::MYSQL_TYPE_DATETIME, 3),
+            (T::MYSQL_TYPE_TIME, 1),
+        ]
+    );
+    assert_eq!(
+        row.unwrap(),
+        [
+            V::Time(false, 0, 10, 0, 1, 500_000),
+            V::Date(2024, 1, 31, 0, 0, 0, 1),
+            V::Date(2024, 2, 1, 10, 0, 0, 125_000),
+            V::Time(false, 0, 10, 0, 1, 500_000),
+        ]
+    );
+    // A query planned once for its shape names its columns with its own
+    // values: `DATE '2024-01-01' + INTERVAL ?1 DAY` was the name.
+    for _ in 0..2 {
+        let rows: Vec<mysql_async::Row> = c
+            .query("SELECT 7, DATE '2024-01-01' + INTERVAL 5 DAY, CONCAT('?1', TIME '10:00')")
+            .await
+            .unwrap();
+        let names: Vec<String> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "7",
+                "DATE '2024-01-01' + INTERVAL 5 DAY",
+                "CONCAT('?1', TIME '10:00')"
+            ]
+        );
+    }
+    // An alias the query wrote keeps its text, `?1` and all, as in MySQL.
+    let name_of = |rows: &[mysql_async::Row]| -> Vec<String> {
+        rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.name_str().into_owned())
+            .collect()
+    };
+    for _ in 0..2 {
+        let rows: Vec<mysql_async::Row> = c
+            .query("SELECT 7 AS `x ?1`, DATE '2024-01-01' AS `y ?1`, DATE '2024-01-01' + INTERVAL 5 DAY")
+            .await
+            .unwrap();
+        assert_eq!(
+            name_of(&rows),
+            ["x ?1", "y ?1", "DATE '2024-01-01' + INTERVAL 5 DAY"]
+        );
+    }
+    let rows: Vec<mysql_async::Row> = c
+        .exec("SELECT ? AS `n ?2`, TIME '10:00' + INTERVAL ? HOUR", (5, 5))
+        .await
+        .unwrap();
+    assert_eq!(name_of(&rows), ["n ?2", "TIME '10:00' + INTERVAL ? HOUR"]);
+
+    // An interval over an operand that is neither a date nor a time -- text,
+    // a VARCHAR, a number, NULL, a user variable -- is text in MySQL 8.4.3:
+    // a STRING 29 characters (116 bytes) wide with 31 decimals, in
+    // utf8mb4_0900_ai_ci, without the BINARY flag, whose text is a date's or
+    // a datetime's. It was a DATE or DATETIME, which a binary-protocol client
+    // read as a date. `MAX(v) + INTERVAL 1 DAY` was typed a DOUBLE, and its
+    // date took the connection. Grouped through a temporary table, as MySQL
+    // groups an unindexed column, it is a VAR_STRING with no decimals.
+    for sql in [
+        "CREATE TABLE tv (id INT PRIMARY KEY, v VARCHAR(30), vd VARCHAR(30), i INT, d DATE, t TIME)",
+        "INSERT INTO tv VALUES (1, '2024-01-31', '2024-01-31 10:00:00', 20240131, '2024-01-31', '10:00:00'), (2, NULL, NULL, NULL, NULL, NULL)",
+        "SET @u = '2024-01-31'",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    type Meta = (T, u32, u8, u16, u16);
+    let meta = |rows: &[mysql_async::Row]| -> Vec<Meta> {
+        rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| {
+                (
+                    c.column_type(),
+                    c.column_length(),
+                    c.decimals(),
+                    c.character_set(),
+                    c.flags().bits(),
+                )
+            })
+            .collect()
+    };
+    let text: Meta = (T::MYSQL_TYPE_STRING, 116, 31, 255, 0);
+    let varchar: Meta = (T::MYSQL_TYPE_VAR_STRING, 116, 0, 255, 0);
+    let date: Meta = (T::MYSQL_TYPE_DATE, 10, 0, 63, 128);
+    let cases: Vec<(&str, &str, Vec<Meta>)> = vec![
+        (
+            "SELECT '2024-01-31' + INTERVAL 1 DAY, '2024-01-31' + INTERVAL 1 HOUR, DATE_ADD(v, INTERVAL 1 MONTH), DATE_SUB(vd, INTERVAL 1 MICROSECOND), ADDDATE(i, 1), SUBDATE(@u, INTERVAL '1:1' MINUTE_SECOND), TIMESTAMPADD(SECOND, 1.5, v), NULL + INTERVAL 1 DAY, 'abc' + INTERVAL 1 DAY, d + INTERVAL 1 DAY, t + INTERVAL 1 HOUR FROM tv ORDER BY id",
+            "2024-02-01,2024-01-31 01:00:00,2024-02-29,2024-01-31 09:59:59.999999,2024-02-01,2024-01-30 23:58:59,2024-01-31 00:00:01.500000,NULL,NULL,2024-02-01,11:00:00;2024-02-01,2024-01-31 01:00:00,NULL,NULL,NULL,2024-01-30 23:58:59,NULL,NULL,NULL,NULL,NULL",
+            [
+                vec![text; 9],
+                vec![date, (T::MYSQL_TYPE_TIME, 10, 0, 63, 128)],
+            ]
+            .concat(),
+        ),
+        (
+            "SELECT MAX(v) + INTERVAL 1 DAY, MAX(d) + INTERVAL 1 DAY, MAX(v + INTERVAL 1 HOUR) FROM tv",
+            "2024-02-01,2024-02-01,2024-01-31 01:00:00",
+            vec![text, date, text],
+        ),
+        (
+            "SELECT v + INTERVAL 1 DAY FROM tv GROUP BY v ORDER BY v",
+            "NULL;2024-02-01",
+            vec![varchar],
+        ),
+    ];
+    for (sql, want, columns) in cases {
+        let rows: Vec<mysql_async::Row> =
+            c.query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got_meta = meta(&rows);
+        assert_eq!(
+            (render(rows).0, got_meta),
+            (want.to_string(), columns),
+            "{sql}"
+        );
+    }
+    // Beside a window, through a temporary table too.
+    let sql = "SELECT ROW_NUMBER() OVER (ORDER BY id), v + INTERVAL 1 DAY FROM tv";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(meta(&rows)[1], varchar, "{sql}");
+    assert_eq!(render(rows).0, "1,2024-02-01;2,NULL", "{sql}");
+    // Over the binary protocol the text is sent as text; a parameter an
+    // interval moves is typed by its value, as MySQL types it there, a DATE.
+    let rows: Vec<mysql_async::Row> = c
+        .exec(
+            "SELECT v + INTERVAL ? DAY, '2024-01-31' + INTERVAL 1 HOUR, d + INTERVAL 1 DAY, ? + INTERVAL 1 DAY FROM tv WHERE id = ?",
+            (1, "2024-01-31", 1),
+        )
+        .await
+        .unwrap();
+    assert_eq!(meta(&rows), [text, text, date, date]);
+    // Named as MySQL names it, with `?` for the parameter.
+    assert_eq!(name_of(&rows)[3], "? + INTERVAL 1 DAY");
+    assert_eq!(
+        rows.into_iter().next().unwrap().unwrap(),
+        [
+            V::Bytes(b"2024-02-01".to_vec()),
+            V::Bytes(b"2024-01-31 01:00:00".to_vec()),
+            V::Date(2024, 2, 1, 0, 0, 0, 0),
+            V::Date(2024, 2, 1, 0, 0, 0, 0),
+        ]
+    );
+    // An interval over `LAST_DAY()` or `DATE()` of an aggregate is a DATE;
+    // it was text.
+    let sql = "SELECT LAST_DAY(MAX(d)) + INTERVAL 1 DAY, DATE(MAX(d)) + INTERVAL 1 DAY FROM tv";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(meta(&rows), [date, date], "{sql}");
+    assert_eq!(render(rows).0, "2024-02-01,2024-02-01", "{sql}");
+    // The text is one value with the same text from elsewhere: a UNION
+    // keeps one row, as MySQL does. It kept the date and the text.
+    let sql = "SELECT v + INTERVAL 1 DAY FROM tv WHERE id = 1 UNION SELECT '2024-02-01'";
+    let rows: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(render(rows).0, "2024-02-01", "{sql}");
+    // A procedure's DATE parameter and variable are DATEs, and an interval
+    // over one is a DATE; they were put into the statement as text.
+    c.query_drop(
+        "CREATE PROCEDURE tvp(IN p DATE) BEGIN DECLARE d DATE DEFAULT '2024-01-31'; \
+         SELECT d + INTERVAL 1 DAY, p + INTERVAL 1 DAY, DATE_ADD(p, INTERVAL 1 MONTH); END",
+    )
+    .await
+    .unwrap();
+    let mut result = c.query_iter("CALL tvp('2024-03-31')").await.unwrap();
+    let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+    result.drop_result().await.unwrap();
+    assert_eq!(meta(&rows), [date, date, date]);
+    assert_eq!(render(rows).0, "2024-02-01,2024-04-01,2024-04-30");
+}
+
+#[tokio::test]
 async fn timediff_matches_mysql() {
     // TIMEDIFF(a, b), which was an unknown function (1235): `a - b` as a
     // TIME, clipped to 838:59:59. Both are read as dates when either is a
@@ -19194,6 +19747,1464 @@ async fn pipes_in_views_and_tables_mean_what_they_meant() {
     assert_eq!(rows[0].get::<i64, _>(0), Some(1));
 }
 
+/// The tables of a report from a Laravel application moved to a Rust
+/// driver (`mysql_async`), which runs every query as a server-side prepared
+/// statement: an order may have no customer.
+async fn orders_and_customers(c: &mut mysql_async::Conn) {
+    for sql in [
+        "CREATE TABLE zz_customers (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+         name VARCHAR(100) NOT NULL, city VARCHAR(100) NULL)",
+        "CREATE TABLE zz_orders (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+         customer_id BIGINT UNSIGNED NULL, due_date DATE NOT NULL, total DECIMAL(12,2) NOT NULL)",
+        "INSERT INTO zz_customers (name, city) VALUES ('Acme', NULL)",
+        "INSERT INTO zz_orders (customer_id, due_date, total) VALUES \
+         (1, '2026-12-01', 100.00), (NULL, '2026-12-02', 50.00)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn outer_joins_are_nullable_over_the_binary_protocol() {
+    // A NOT NULL column on the side an outer join can leave without a row
+    // kept its NOT_NULL flag, and the binary-protocol writer, sent a NULL in
+    // it, closed the connection ("given NULL value for NOT NULL column").
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    orders_and_customers(&mut c).await;
+    let cases: &[(&str, &[bool])] = &[
+        (
+            "SELECT zz_customers.name FROM zz_orders LEFT JOIN zz_customers \
+             ON zz_customers.id = zz_orders.customer_id ORDER BY zz_orders.id",
+            &[false],
+        ),
+        (
+            "SELECT o.due_date, c.name FROM zz_customers c RIGHT JOIN zz_orders o \
+             ON c.id = o.customer_id ORDER BY o.id",
+            &[true, false],
+        ),
+        (
+            "SELECT o.id, c.name, c2.name FROM zz_orders o LEFT JOIN zz_customers c \
+             ON c.id = o.customer_id JOIN zz_customers c2 ON c2.id = 1 ORDER BY o.id",
+            &[true, false, true],
+        ),
+        (
+            "SELECT d.name FROM zz_orders o LEFT JOIN (SELECT id, name FROM zz_customers) d \
+             ON d.id = o.customer_id ORDER BY o.id",
+            &[false],
+        ),
+        (
+            "SELECT x.name FROM (SELECT c.name FROM zz_orders o LEFT JOIN zz_customers c \
+             ON c.id = o.customer_id ORDER BY o.id) x",
+            &[false],
+        ),
+        (
+            "SELECT name FROM zz_customers UNION ALL SELECT c.name FROM zz_orders o \
+             LEFT JOIN zz_customers c ON c.id = o.customer_id",
+            &[false],
+        ),
+    ];
+    for (sql, not_null) in cases {
+        let rows: Vec<mysql_async::Row> = c
+            .exec(*sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let flags: Vec<bool> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.flags().contains(MySqlColumnFlags::NOT_NULL_FLAG))
+            .collect();
+        assert_eq!(flags, *not_null, "{sql}");
+        assert!(
+            rows.iter().any(|r| r.as_ref(rows[0].len() - 1).is_some()),
+            "{sql}"
+        );
+    }
+    let names: Vec<Option<String>> = c
+        .exec(
+            "SELECT zz_customers.name FROM zz_orders LEFT JOIN zz_customers \
+             ON zz_customers.id = zz_orders.customer_id ORDER BY zz_orders.id",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(names, [Some("Acme".to_string()), None]);
+}
+
+#[tokio::test]
+async fn correlated_subqueries_keep_column_types() {
+    // Beside a correlated subquery in the select list, DATE and DECIMAL
+    // columns -- and the subquery's own SUM() or MAX() -- were sent as
+    // VAR_STRING, which a typed client cannot decode as a date or an amount.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    orders_and_customers(&mut c).await;
+    let cases: &[(&str, &[T])] = &[
+        (
+            "SELECT zz_orders.due_date, (SELECT SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.customer_id = zz_orders.id) AS c FROM zz_orders WHERE zz_orders.id = 1",
+            &[T::MYSQL_TYPE_DATE, T::MYSQL_TYPE_NEWDECIMAL],
+        ),
+        (
+            "SELECT zz_orders.total, (SELECT COUNT(*) FROM zz_customers AS c \
+             WHERE c.id = zz_orders.customer_id) AS n FROM zz_orders WHERE zz_orders.id = 1",
+            &[T::MYSQL_TYPE_NEWDECIMAL, T::MYSQL_TYPE_LONGLONG],
+        ),
+        (
+            "SELECT COALESCE((SELECT SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.id = zz_orders.id), 0) AS s FROM zz_orders",
+            &[T::MYSQL_TYPE_NEWDECIMAL],
+        ),
+        (
+            "SELECT (SELECT -SUM(o2.total) FROM zz_orders AS o2 WHERE o2.id = zz_orders.id) AS s \
+             FROM zz_orders",
+            &[T::MYSQL_TYPE_NEWDECIMAL],
+        ),
+        (
+            "SELECT o.total - (SELECT SUM(o2.total) FROM zz_orders o2 WHERE o2.id = o.id) AS d, \
+             (SELECT MAX(o2.due_date) FROM zz_orders o2 WHERE o2.id = o.id) AS md FROM zz_orders o",
+            &[T::MYSQL_TYPE_NEWDECIMAL, T::MYSQL_TYPE_DATE],
+        ),
+        // A join and a correlated subquery, as a query builder writes them.
+        (
+            "SELECT zz_orders.id, zz_orders.due_date, zz_orders.total, zz_customers.name, \
+             COALESCE((SELECT -SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.customer_id = zz_orders.id AND o2.id NOT IN (5, 6)), 0) AS credited \
+             FROM zz_orders LEFT JOIN zz_customers ON zz_customers.id = zz_orders.customer_id \
+             ORDER BY zz_orders.id",
+            &[
+                T::MYSQL_TYPE_LONGLONG,
+                T::MYSQL_TYPE_DATE,
+                T::MYSQL_TYPE_NEWDECIMAL,
+                T::MYSQL_TYPE_VAR_STRING,
+                T::MYSQL_TYPE_NEWDECIMAL,
+            ],
+        ),
+    ];
+    for (sql, types) in cases {
+        let rows: Vec<mysql_async::Row> = c
+            .exec(*sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got: Vec<T> = rows[0]
+            .columns_ref()
+            .iter()
+            .map(|c| c.column_type())
+            .collect();
+        assert_eq!(got, *types, "{sql}");
+    }
+    // The values decode as the types say.
+    let row: (mysql_async::Value, String, String) = c
+        .exec_first(
+            "SELECT zz_orders.due_date, zz_orders.total, (SELECT SUM(o2.total) FROM zz_orders AS o2 \
+             WHERE o2.customer_id = zz_orders.id) AS c FROM zz_orders WHERE zz_orders.id = 1",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.0, mysql_async::Value::Date(2026, 12, 1, 0, 0, 0, 0));
+    assert_eq!((row.1.as_str(), row.2.as_str()), ("100.00", "100.00"));
+}
+
+#[tokio::test]
+async fn multi_statements_run_each_statement_and_answer_each() {
+    // `SET FOREIGN_KEY_CHECKS = 0; DROP TABLE a, b`, as Laravel's
+    // migrate:fresh sends it, was read as one SET whose assignments ran on
+    // into the DROP (1064). Any query of several statements answered with
+    // the first statement's result only, and one starting with SET ran
+    // nothing after it.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE zz_drop_a (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE TABLE zz_drop_b (id INT PRIMARY KEY, a_id INT, \
+         FOREIGN KEY (a_id) REFERENCES zz_drop_a (id))",
+    )
+    .await
+    .unwrap();
+    c.query_drop("SET FOREIGN_KEY_CHECKS = 0; DROP TABLE zz_drop_a, zz_drop_b")
+        .await
+        .unwrap();
+    let left: Vec<String> = c.query("SHOW TABLES LIKE 'zz_drop%'").await.unwrap();
+    assert!(left.is_empty(), "{left:?}");
+
+    // A result per statement, in order.
+    let mut result = c
+        .query_iter("SET @a = 1; SET @b = 2, @c = 3; SELECT @a, @b, @c; SELECT 4")
+        .await
+        .unwrap();
+    let mut sets = Vec::new();
+    while !result.is_empty() {
+        let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+        sets.push(
+            rows.iter()
+                .map(|r| {
+                    (0..r.len())
+                        .map(|i| r.get::<i64, _>(i).unwrap())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>(),
+        );
+    }
+    drop(result);
+    assert_eq!(
+        sets,
+        [vec![], vec![], vec![vec![1, 2, 3]], vec![vec![4]]],
+        "result sets"
+    );
+
+    // An error is the last result: the statements after it do not run.
+    let mut result = c
+        .query_iter("SELECT 1; SELECT * FROM zz_nope; SET @after = 1")
+        .await
+        .unwrap();
+    let first: Vec<i64> = result.collect().await.unwrap();
+    assert_eq!(first, [1]);
+    assert!(result.collect::<mysql_async::Row>().await.is_err());
+    drop(result);
+    let after: Option<Option<i64>> = c.query_first("SELECT @after").await.unwrap();
+    assert_eq!(after, Some(None));
+
+    // A procedure's body keeps its own `;`.
+    c.query_drop("CREATE PROCEDURE zz_p() BEGIN SELECT 1; SELECT 2; END")
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn insert_row_alias_names_the_incoming_row() {
+    // MySQL 8.0.19's `INSERT ... VALUES (...) AS new ON DUPLICATE KEY UPDATE
+    // c = new.c`, which replaces the deprecated `VALUES(c)` and is what
+    // Laravel writes for every upsert -- its database session and cache
+    // stores among them. The alias was ignored, and `new.c` an unknown
+    // column (1054), so every request with database sessions failed.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE sessions (id VARCHAR(255) PRIMARY KEY, user_id BIGINT UNSIGNED NULL, \
+         ip_address VARCHAR(45) NULL, payload LONGTEXT NOT NULL, last_activity INT NOT NULL)",
+    )
+    .await
+    .unwrap();
+    let upsert = "insert into `sessions` (`user_id`, `ip_address`, `payload`, `last_activity`, \
+                  `id`) values (null, ?, ?, ?, ?) as `excluded` on duplicate key update \
+                  `user_id` = `excluded`.`user_id`, `ip_address` = `excluded`.`ip_address`, \
+                  `payload` = `excluded`.`payload`, `last_activity` = `excluded`.`last_activity`";
+    // As in MySQL: 1 for a new row, 2 for a changed one, 0 for no change.
+    for (args, affected) in [
+        (("127.0.0.1", "p1", 100, "s1"), 1),
+        (("10.0.0.1", "p2", 200, "s1"), 2),
+        (("10.0.0.1", "p2", 200, "s1"), 0),
+    ] {
+        c.exec_drop(upsert, args).await.unwrap();
+        assert_eq!(c.affected_rows(), affected, "{args:?}");
+    }
+    let row: Option<(String, String, i64)> = c
+        .query_first("SELECT ip_address, payload, last_activity FROM sessions WHERE id = 's1'")
+        .await
+        .unwrap();
+    assert_eq!(row, Some(("10.0.0.1".into(), "p2".into(), 200)));
+
+    // Column aliases name the inserted columns, also bare; the table's own
+    // value is the table's name. `INSERT ... SET` takes the alias too.
+    c.exec_drop(
+        "INSERT INTO sessions (id, payload, last_activity) VALUES (?, ?, ?) AS n(i, pl, la) \
+         ON DUPLICATE KEY UPDATE last_activity = sessions.last_activity + n.la, \
+         payload = CONCAT(pl, '!')",
+        ("s1", "x", 1),
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO sessions SET id = 's2', payload = 'q', last_activity = 5 AS r \
+         ON DUPLICATE KEY UPDATE last_activity = r.last_activity",
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(String, String, i64)> = c
+        .query("SELECT id, payload, last_activity FROM sessions ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            ("s1".into(), "x!".into(), 201),
+            ("s2".into(), "q".into(), 5)
+        ]
+    );
+
+    // MySQL's errors: a column the row does not have, a bare name that
+    // both the table and the row have, a wrong number of column aliases,
+    // and an alias that is the table's own name.
+    for (sql, code) in [
+        (
+            "INSERT INTO sessions (id, payload) VALUES ('s9', 'p') AS n \
+             ON DUPLICATE KEY UPDATE last_activity = n.last_activity",
+            1054,
+        ),
+        (
+            "INSERT INTO sessions (id, payload, last_activity) VALUES ('s1', 'p', 1) AS n \
+             ON DUPLICATE KEY UPDATE last_activity = n.last_activity + last_activity",
+            1052,
+        ),
+        (
+            "INSERT INTO sessions (id, payload, last_activity) VALUES ('s9', 'p', 1) AS n(a) \
+             ON DUPLICATE KEY UPDATE last_activity = a",
+            1353,
+        ),
+        (
+            "INSERT INTO sessions (id, payload, last_activity) VALUES ('s9', 'p', 1) AS sessions \
+             ON DUPLICATE KEY UPDATE last_activity = sessions.last_activity",
+            1066,
+        ),
+    ] {
+        match c.query_drop(sql).await {
+            Err(mysql_async::Error::Server(e)) => assert_eq!(e.code, code, "{sql}: {e}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn returning_is_refused_as_mysql_refuses_it() {
+    // MySQL has no `INSERT/REPLACE/UPDATE/DELETE ... RETURNING`; it is a
+    // syntax error there. It was accepted and the clause ignored: the row
+    // was written and none came back, so a client that asked for the new
+    // id got neither the row nor an error.
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_r (id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY, \
+         name VARCHAR(50) NOT NULL)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO zz_r (name) VALUES ('kept')")
+        .await
+        .unwrap();
+    for sql in [
+        "INSERT INTO zz_r (name) VALUES ('a') RETURNING id",
+        "INSERT INTO zz_r (name) SELECT 'b' RETURNING id, name",
+        "REPLACE INTO zz_r (id, name) VALUES (1, 'c') RETURNING *",
+        "UPDATE zz_r SET name = 'd' RETURNING id",
+        "DELETE FROM zz_r WHERE id = 1 RETURNING id",
+    ] {
+        for prepared in [false, true] {
+            let result = if prepared {
+                c.exec_drop(sql, ()).await
+            } else {
+                c.query_drop(sql).await
+            };
+            match result {
+                Err(mysql_async::Error::Server(e)) => {
+                    assert_eq!(e.code, 1064, "{sql}: {e}");
+                    assert!(e.message.contains("near 'RETURNING"), "{sql}: {e}");
+                }
+                other => panic!("{sql} (prepared: {prepared}): {other:?}"),
+            }
+        }
+    }
+    // Nothing was written, and RETURNING in JSON_VALUE is unaffected.
+    let rows: Vec<(u64, String)> = c.query("SELECT id, name FROM zz_r").await.unwrap();
+    assert_eq!(rows, [(1, "kept".to_string())]);
+    let n: Option<i64> = c
+        .query_first("SELECT JSON_VALUE('{\"a\": 5}', '$.a' RETURNING SIGNED)")
+        .await
+        .unwrap();
+    assert_eq!(n, Some(5));
+}
+
+#[tokio::test]
+async fn aggregates_inside_is_and_their_result_types() {
+    // `MAX(id) IS NOT NULL` was refused with 1235: an aggregate was evaluated
+    // only inside arithmetic, functions and CASE. And an expression over
+    // aggregates had no type of its own: `COALESCE(MAX(n), 0)` went out as
+    // VAR_STRING, `MAX(u) + 1` over a BIGINT UNSIGNED as DOUBLE,
+    // `COUNT(*) + 1` as DECIMAL -- not what a typed client decodes.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_g (g INT, v INT NULL, u BIGINT UNSIGNED, s VARCHAR(10), d DECIMAL(10,2))",
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO zz_g VALUES (1, 1, 10, 'ab', 1.50), (1, NULL, 20, 'cd', 2.00), \
+         (2, NULL, 30, NULL, NULL), (3, 5, 40, 'x', 3.25), (3, 7, 50, 'y', 4.00)",
+    )
+    .await
+    .unwrap();
+
+    type Group = (i64, i64, i64, i64, Option<i64>, Option<i64>);
+    let rows: Vec<Group> = c
+        .exec(
+            "SELECT g, MAX(v) IS NULL, SUM(v) IS NOT NULL, (MAX(v) > 3) IS TRUE, \
+             MAX(v) BETWEEN 2 AND 6, MAX(s) LIKE 'c%' FROM zz_g GROUP BY g ORDER BY g",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rows,
+        [
+            (1, 0, 1, 0, Some(0), Some(1)),
+            (2, 1, 0, 0, None, None),
+            (3, 0, 1, 1, Some(0), Some(0)),
+        ]
+    );
+    let groups: Vec<i64> = c
+        .exec(
+            "SELECT g FROM zz_g GROUP BY g HAVING MAX(v) IS NOT NULL ORDER BY g",
+            (),
+        )
+        .await
+        .unwrap();
+    assert_eq!(groups, [1, 3]);
+
+    // Types and UNSIGNED flags as MySQL 8.4 sends them, over the binary
+    // protocol, and the values decode as those types.
+    let row: mysql_async::Row = c
+        .exec_first(
+            "SELECT MAX(u) + 1, COALESCE(MAX(v), 0), COUNT(*) + 1, COALESCE(MAX(u), 0), \
+             MAX(u) > 0, COALESCE(MAX(d), 0), MAX(u) - MIN(u), MAX(id_free) IS NULL \
+             FROM zz_g, (SELECT NULL AS id_free) AS f",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let described: Vec<(T, bool)> = row
+        .columns_ref()
+        .iter()
+        .map(|c| {
+            (
+                c.column_type(),
+                c.flags().contains(MySqlColumnFlags::UNSIGNED_FLAG),
+            )
+        })
+        .collect();
+    assert_eq!(
+        described,
+        [
+            (T::MYSQL_TYPE_LONGLONG, true),
+            (T::MYSQL_TYPE_LONGLONG, false),
+            (T::MYSQL_TYPE_LONGLONG, false),
+            (T::MYSQL_TYPE_NEWDECIMAL, false),
+            (T::MYSQL_TYPE_LONGLONG, false),
+            (T::MYSQL_TYPE_NEWDECIMAL, false),
+            (T::MYSQL_TYPE_LONGLONG, true),
+            (T::MYSQL_TYPE_LONGLONG, false),
+        ]
+    );
+    let values: (u64, i64, i64, String, i64, String, u64, i64) = mysql_async::from_row(row);
+    assert_eq!(values, (51, 7, 6, "50".into(), 1, "4.00".into(), 40, 1));
+}
+
+#[tokio::test]
+async fn comparisons_are_bigints_and_a_bool_column_a_tinyint() {
+    // A comparison, `NOT x`, `TRUE` or `x IS NULL` went out as a TINY: MySQL
+    // sends every one of them as a LONGLONG. Only a BOOL column itself, and
+    // MIN/MAX of one, is a TINY. Types as MySQL 8.4 sends them, over the text
+    // and the binary protocol.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE zz_b (id INT PRIMARY KEY, b BOOL, n INT, s VARCHAR(10))")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO zz_b VALUES (1, 1, 5, 'a')")
+        .await
+        .unwrap();
+
+    let sql = "SELECT n = 5, NOT b, TRUE, n IS NULL, n BETWEEN 1 AND 9, n IN (1, 5), \
+               s LIKE 'a%', n = 5 AND b, EXISTS (SELECT 1 FROM zz_b), COALESCE(b, 0), \
+               IF(n = 5, b, 0), b, (n = 5) + 1, NULL = 1 FROM zz_b";
+    let expected = [
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_TINY,
+        T::MYSQL_TYPE_LONGLONG,
+        T::MYSQL_TYPE_LONGLONG,
+    ];
+    let types = |row: &mysql_async::Row| -> Vec<T> {
+        row.columns_ref().iter().map(|c| c.column_type()).collect()
+    };
+    let text: mysql_async::Row = c.query_first(sql).await.unwrap().unwrap();
+    assert_eq!(types(&text), expected);
+    let binary: mysql_async::Row = c.exec_first(sql, ()).await.unwrap().unwrap();
+    assert_eq!(types(&binary), expected);
+    let values: Vec<Option<i64>> = (0..expected.len())
+        .map(|i| binary.get::<Option<i64>, _>(i).unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            Some(1),
+            Some(0),
+            Some(1),
+            Some(0),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(1),
+            Some(2),
+            None
+        ]
+    );
+
+    // Without FROM, over no rows, and through a derived table and a view.
+    for sql in [
+        "SELECT 1 = 1, NULL = 1, FALSE",
+        "SELECT n = 5, n IS NULL FROM zz_b WHERE id = 0",
+        "SELECT x FROM (SELECT n = 5 AS x FROM zz_b) AS d",
+    ] {
+        let result = c.exec_iter(sql, ()).await.unwrap();
+        let columns: Vec<T> = result
+            .columns()
+            .unwrap()
+            .iter()
+            .map(|c| c.column_type())
+            .collect();
+        result.drop_result().await.unwrap();
+        assert!(
+            !columns.is_empty() && columns.iter().all(|&t| t == T::MYSQL_TYPE_LONGLONG),
+            "{sql}: {columns:?}"
+        );
+    }
+    let max: mysql_async::Row = c
+        .query_first("SELECT MAX(b), MAX(n = 5) FROM zz_b")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(types(&max), [T::MYSQL_TYPE_TINY, T::MYSQL_TYPE_LONGLONG]);
+}
+
+#[tokio::test]
+async fn union_columns_take_the_type_every_branch_aggregates_to() {
+    // A UNION took its column types from its first branch and kept every
+    // other branch's values as they were: 7 under a BOOL came back as 1, and
+    // a string under an integer was a value the wire could not encode, so the
+    // connection was closed. Types and values as MySQL 8.4 sends them.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_u (id INT PRIMARY KEY, b BOOL, n INT, u BIGINT UNSIGNED, \
+         d DECIMAL(10,2), f DOUBLE, dt DATE, dtm DATETIME)",
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO zz_u VALUES (1, 1, 5, 18446744073709551615, 1.50, 2.5, \
+         '2024-01-15', '2024-01-15 10:30:00')",
+    )
+    .await
+    .unwrap();
+
+    let cases: [(&str, T, &[Option<&str>]); 10] = [
+        (
+            "SELECT b FROM zz_u UNION ALL SELECT 7",
+            T::MYSQL_TYPE_LONGLONG,
+            &[Some("1"), Some("7")],
+        ),
+        (
+            "SELECT n FROM zz_u UNION ALL SELECT 'x'",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("5"), Some("x")],
+        ),
+        (
+            "SELECT 1 UNION ALL SELECT 'abc'",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("1"), Some("abc")],
+        ),
+        (
+            "SELECT n FROM zz_u UNION ALL SELECT u FROM zz_u",
+            T::MYSQL_TYPE_NEWDECIMAL,
+            &[Some("5"), Some("18446744073709551615")],
+        ),
+        (
+            "SELECT n FROM zz_u UNION ALL SELECT d FROM zz_u",
+            T::MYSQL_TYPE_NEWDECIMAL,
+            &[Some("5.00"), Some("1.50")],
+        ),
+        (
+            "SELECT d FROM zz_u UNION ALL SELECT f FROM zz_u",
+            T::MYSQL_TYPE_DOUBLE,
+            &[Some("1.5"), Some("2.5")],
+        ),
+        (
+            "SELECT d FROM zz_u UNION ALL SELECT 'x'",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("1.50"), Some("x")],
+        ),
+        (
+            "SELECT dt FROM zz_u UNION ALL SELECT dtm FROM zz_u",
+            T::MYSQL_TYPE_DATETIME,
+            &[Some("2024-01-15 00:00:00"), Some("2024-01-15 10:30:00")],
+        ),
+        (
+            "SELECT dt FROM zz_u UNION ALL SELECT 5",
+            T::MYSQL_TYPE_VAR_STRING,
+            &[Some("2024-01-15"), Some("5")],
+        ),
+        (
+            "SELECT NULL UNION ALL SELECT 5",
+            T::MYSQL_TYPE_LONGLONG,
+            &[None, Some("5")],
+        ),
+    ];
+    for (sql, ty, expected) in cases {
+        // Text protocol: the type, and the values as text.
+        let mut result = c.query_iter(sql).await.unwrap();
+        let described = result.columns().unwrap()[0].column_type();
+        let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+        let text: Vec<Option<String>> = rows
+            .iter()
+            .map(|r| match r.as_ref(0).unwrap() {
+                mysql_async::Value::NULL => None,
+                mysql_async::Value::Bytes(b) => Some(String::from_utf8(b.clone()).unwrap()),
+                other => Some(other.as_sql(true)),
+            })
+            .collect();
+        let expected: Vec<Option<String>> =
+            expected.iter().map(|v| v.map(str::to_string)).collect();
+        assert_eq!((described, &text), (ty, &expected), "{sql}");
+        // Binary protocol: the same type, and every row encodes.
+        let rows: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+        assert_eq!(rows[0].columns_ref()[0].column_type(), ty, "{sql}");
+        assert_eq!(rows.len(), expected.len(), "{sql}");
+    }
+
+    // A dedup compares converted values: `1 UNION '1'` is one row.
+    let one: Vec<String> = c.query("SELECT 1 UNION SELECT '1'").await.unwrap();
+    assert_eq!(one, ["1"]);
+    // INTERSECT and EXCEPT aggregate the same way.
+    let except: Vec<String> = c
+        .query("SELECT n FROM zz_u EXCEPT SELECT 'x'")
+        .await
+        .unwrap();
+    assert_eq!(except, ["5"]);
+    // Branches of different widths are MySQL's 1222.
+    let err = c
+        .query_drop("SELECT 1, 2 UNION SELECT 3")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, mysql_async::Error::Server(e) if e.code == 1222),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn tinyint_columns_are_sent_as_tiny() {
+    // A TINYINT, and a TINYINT(1) above all -- Laravel's boolean column --
+    // went out as a LONGLONG: it is stored as a 64-bit integer, as every
+    // integer is. MySQL describes it as a TINY and sends it one byte wide.
+    // Types and values as MySQL 8.4 sends them.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_ti (id INT PRIMARY KEY, t1 TINYINT(1), t4 TINYINT, \
+         tu TINYINT UNSIGNED, n INT)",
+    )
+    .await
+    .unwrap();
+    c.query_drop("INSERT INTO zz_ti VALUES (1, 1, -128, 255, 5), (2, 5, 127, 0, 6)")
+        .await
+        .unwrap();
+
+    let sql = "SELECT t1, t4, tu, MAX(t1), MIN(t4), t1 + 0, COALESCE(t1, 0) FROM zz_ti \
+               WHERE id = 1 GROUP BY t1, t4, tu";
+    let expected = [
+        (T::MYSQL_TYPE_TINY, false, 1),
+        (T::MYSQL_TYPE_TINY, false, 4),
+        (T::MYSQL_TYPE_TINY, true, 3),
+        (T::MYSQL_TYPE_TINY, false, 1),
+        (T::MYSQL_TYPE_TINY, false, 4),
+        (T::MYSQL_TYPE_LONGLONG, false, 20),
+        (T::MYSQL_TYPE_LONGLONG, false, 20),
+    ];
+    let described = |row: &mysql_async::Row| -> Vec<(T, bool, u32)> {
+        row.columns_ref()
+            .iter()
+            .map(|c| {
+                (
+                    c.column_type(),
+                    c.flags().contains(MySqlColumnFlags::UNSIGNED_FLAG),
+                    c.column_length(),
+                )
+            })
+            .collect()
+    };
+    let text: mysql_async::Row = c.query_first(sql).await.unwrap().unwrap();
+    assert_eq!(described(&text), expected);
+    let binary: mysql_async::Row = c.exec_first(sql, ()).await.unwrap().unwrap();
+    assert_eq!(described(&binary), expected);
+    // One byte wide over the binary protocol, the extremes included.
+    let values: (i8, i8, u8, i8, i8, i64, i64) = mysql_async::from_row(binary);
+    assert_eq!(values, (1, -128, 255, 1, -128, 1, 1));
+    let values: Vec<(i8, i8, u8)> = c
+        .exec("SELECT t1, t4, tu FROM zz_ti ORDER BY id", ())
+        .await
+        .unwrap();
+    assert_eq!(values, [(1, -128, 255), (5, 127, 0)]);
+
+    // Through a derived table, a view and a UNION of TINYINTs it stays one;
+    // a UNION with an INT is the INT.
+    c.query_drop("CREATE VIEW zz_tiv AS SELECT t1 FROM zz_ti")
+        .await
+        .unwrap();
+    for (sql, ty) in [
+        (
+            "SELECT t1 FROM (SELECT t1 FROM zz_ti) AS d",
+            T::MYSQL_TYPE_TINY,
+        ),
+        ("SELECT t1 FROM zz_tiv", T::MYSQL_TYPE_TINY),
+        (
+            "SELECT t1 FROM zz_ti UNION ALL SELECT t4 FROM zz_ti",
+            T::MYSQL_TYPE_TINY,
+        ),
+        // A TINYINT and an INT are the INT, as MySQL widens them.
+        (
+            "SELECT t1 FROM zz_ti UNION ALL SELECT n FROM zz_ti",
+            T::MYSQL_TYPE_LONG,
+        ),
+    ] {
+        let rows: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+        assert_eq!(rows[0].columns_ref()[0].column_type(), ty, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn smallint_mediumint_and_int_columns_are_sent_as_mysql_sends_them() {
+    // A SMALLINT, MEDIUMINT or INT went out as a LONGLONG, eight bytes wide:
+    // each is stored as a 64-bit integer. MySQL describes them as SHORT,
+    // INT24 and LONG, sends them two, four and four bytes wide, and gives them
+    // lengths 6, 9 and 11 (one less unsigned). A BIGINT stays a LONGLONG.
+    // Types, lengths and values as MySQL 8.4 sends them.
+    use mysql_async::consts::ColumnType as T;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE TABLE zz_in (id INT UNSIGNED PRIMARY KEY, s SMALLINT, su SMALLINT UNSIGNED, \
+         m MEDIUMINT, i INT, iu INT UNSIGNED, i11 INT(11), b BIGINT)",
+    )
+    .await
+    .unwrap();
+    c.query_drop(
+        "INSERT INTO zz_in VALUES \
+         (1, -32768, 65535, -8388608, -2147483648, 4294967295, 7, 5), \
+         (2, 32767, 0, 8388607, 2147483647, 0, 8, 6)",
+    )
+    .await
+    .unwrap();
+
+    let sql = "SELECT id, s, su, m, i, iu, i11, b FROM zz_in ORDER BY id";
+    let expected = [
+        (T::MYSQL_TYPE_LONG, true, 10),
+        (T::MYSQL_TYPE_SHORT, false, 6),
+        (T::MYSQL_TYPE_SHORT, true, 5),
+        (T::MYSQL_TYPE_INT24, false, 9),
+        (T::MYSQL_TYPE_LONG, false, 11),
+        (T::MYSQL_TYPE_LONG, true, 10),
+        (T::MYSQL_TYPE_LONG, false, 11),
+        (T::MYSQL_TYPE_LONGLONG, false, 20),
+    ];
+    let described = |row: &mysql_async::Row| -> Vec<(T, bool, u32)> {
+        row.columns_ref()
+            .iter()
+            .map(|c| {
+                (
+                    c.column_type(),
+                    c.flags().contains(MySqlColumnFlags::UNSIGNED_FLAG),
+                    c.column_length(),
+                )
+            })
+            .collect()
+    };
+    let text: Vec<mysql_async::Row> = c.query(sql).await.unwrap();
+    assert_eq!(described(&text[0]), expected);
+    let binary: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+    assert_eq!(described(&binary[0]), expected);
+    // As wide as the type over the binary protocol, the extremes included.
+    type Ints = (u32, i16, u16, i32, i32, u32, i32, i64);
+    let values: Vec<Ints> = binary.into_iter().map(mysql_async::from_row).collect();
+    assert_eq!(
+        values,
+        [
+            (1, -32768, 65535, -8388608, -2147483648, 4294967295, 7, 5),
+            (2, 32767, 0, 8388607, 2147483647, 0, 8, 6),
+        ]
+    );
+
+    // MIN/MAX keep the type, arithmetic is a BIGINT, and a UNION is the wider.
+    let row: mysql_async::Row = c
+        .exec_first(
+            "SELECT MAX(s), MIN(i), MAX(iu), i + 0 FROM zz_in GROUP BY i ORDER BY i",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        row.columns_ref()
+            .iter()
+            .map(|c| c.column_type())
+            .collect::<Vec<_>>(),
+        [
+            T::MYSQL_TYPE_SHORT,
+            T::MYSQL_TYPE_LONG,
+            T::MYSQL_TYPE_LONG,
+            T::MYSQL_TYPE_LONGLONG
+        ]
+    );
+    for (sql, ty) in [
+        (
+            "SELECT i FROM zz_in UNION ALL SELECT s FROM zz_in",
+            T::MYSQL_TYPE_LONG,
+        ),
+        (
+            "SELECT m FROM zz_in UNION ALL SELECT s FROM zz_in",
+            T::MYSQL_TYPE_INT24,
+        ),
+        (
+            "SELECT i FROM zz_in UNION ALL SELECT b FROM zz_in",
+            T::MYSQL_TYPE_LONGLONG,
+        ),
+    ] {
+        let rows: Vec<mysql_async::Row> = c.exec(sql, ()).await.unwrap();
+        assert_eq!(rows[0].columns_ref()[0].column_type(), ty, "{sql}");
+    }
+}
+
+/// A bare-bones MySQL client over a socket, for what `mysql_async` does not
+/// expose: the status flags of an OK packet.
+struct RawConn {
+    stream: tokio::net::TcpStream,
+    /// The server's greeting packet, as it came.
+    greeting: Vec<u8>,
+}
+
+impl RawConn {
+    /// Log in as `root` without a password and select no database.
+    async fn connect(port: u16) -> RawConn {
+        RawConn::connect_with(port, 0).await
+    }
+
+    /// As [`RawConn::connect`], asking for the capabilities `extra` too.
+    async fn connect_with(port: u16, extra: u32) -> RawConn {
+        let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut conn = RawConn {
+            stream,
+            greeting: Vec::new(),
+        };
+        conn.greeting = conn.read_packet().await;
+        // CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION | CLIENT_PLUGIN_AUTH
+        let capabilities: u32 = 0x0000_0200 | 0x0000_8000 | 0x0008_0000 | extra;
+        let mut response = Vec::new();
+        response.extend_from_slice(&capabilities.to_le_bytes());
+        response.extend_from_slice(&(16u32 * 1024 * 1024).to_le_bytes());
+        response.push(255); // utf8mb4_0900_ai_ci
+        response.extend_from_slice(&[0; 23]);
+        response.extend_from_slice(b"root\0");
+        response.push(0); // no auth response
+        response.extend_from_slice(b"mysql_native_password\0");
+        conn.write_packet(1, &response).await;
+        let ok = conn.read_packet().await;
+        assert_eq!(ok[0], 0x00, "login: {ok:?}");
+        conn
+    }
+
+    async fn read_packet(&mut self) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut header = [0u8; 4];
+        self.stream.read_exact(&mut header).await.unwrap();
+        let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        self.stream.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+
+    async fn write_packet(&mut self, seq: u8, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        let len = (payload.len() as u32).to_le_bytes();
+        self.stream
+            .write_all(&[len[0], len[1], len[2], seq])
+            .await
+            .unwrap();
+        self.stream.write_all(payload).await.unwrap();
+    }
+
+    /// Send a command and return the status flags of the OK packet it gets.
+    async fn command(&mut self, command: u8, argument: &[u8]) -> u16 {
+        let mut payload = vec![command];
+        payload.extend_from_slice(argument);
+        self.write_packet(0, &payload).await;
+        let ok = self.read_packet().await;
+        assert_eq!(ok[0], 0x00, "an OK packet: {ok:?}");
+        // 0x00, affected rows and last insert id as length-encoded integers
+        // (one byte each when below 251), then the two-byte status flags.
+        let mut at = 1;
+        for _ in 0..2 {
+            at += match ok[at] {
+                0xfc => 3,
+                0xfd => 4,
+                0xfe => 9,
+                _ => 1,
+            };
+        }
+        u16::from_le_bytes([ok[at], ok[at + 1]])
+    }
+
+    async fn query(&mut self, sql: &str) -> u16 {
+        self.command(0x03, sql.as_bytes()).await
+    }
+
+    /// Send a command and return the first packet of its reply as it is.
+    async fn reply(&mut self, command: u8, argument: &[u8]) -> Vec<u8> {
+        let mut payload = vec![command];
+        payload.extend_from_slice(argument);
+        self.write_packet(0, &payload).await;
+        self.read_packet().await
+    }
+}
+
+/// The error code and message of an ERR packet.
+fn raw_error(packet: &[u8]) -> (u16, String) {
+    assert_eq!(packet[0], 0xff, "an ERR packet: {packet:?}");
+    let code = u16::from_le_bytes([packet[1], packet[2]]);
+    // 0xff, the code, '#' and the five-byte SQL state, then the message.
+    (code, String::from_utf8_lossy(&packet[9..]).into_owned())
+}
+
+#[tokio::test]
+async fn unknown_commands_are_1047_and_statement_commands_answer_as_mysql() {
+    // Any command the parser did not know got an OK packet, as though it had
+    // been carried out, and a statement command with an unknown id or too
+    // short a payload dropped the connection. Replies as MySQL 8.4 sends them,
+    // the connection kept throughout.
+    const COM_PING: u8 = 0x0e;
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+    let unknown = (1047, "Unknown command".to_string());
+    let malformed = (1835, "Malformed communication packet.".to_string());
+
+    // COM_SLEEP, COM_CREATE_DB, COM_SHUTDOWN, COM_PROCESS_KILL, COM_TIME,
+    // COM_DAEMON and bytes past the last command are unknown to MySQL 8.4.
+    for command in [0x00, 0x05, 0x08, 0x0c, 0x0f, 0x1d, 0x22, 0x63, 0xff] {
+        assert_eq!(
+            raw_error(&c.reply(command, b"").await),
+            unknown,
+            "command {command:#04x}"
+        );
+    }
+    assert_eq!(c.command(COM_PING, b"").await, 0x02);
+
+    // COM_STATISTICS: one line of status, no header byte.
+    let line = String::from_utf8(c.reply(0x09, b"").await).unwrap();
+    assert!(line.starts_with("Uptime: "), "{line}");
+    assert!(line.contains("  Threads: "), "{line}");
+    assert!(line.contains("  Queries per second avg: "), "{line}");
+    // COM_DEBUG: an EOF packet for an administrator.
+    assert_eq!(c.reply(0x0d, b"").await, [0xfe, 0, 0, 0x02, 0]);
+
+    // A prepared statement, to reset and fetch from.
+    let prepared = c.reply(0x16, b"SELECT ?").await;
+    assert_eq!(prepared[0], 0x00, "{prepared:?}");
+    let stmt = u32::from_le_bytes([prepared[1], prepared[2], prepared[3], prepared[4]]);
+    let columns = u16::from_le_bytes([prepared[5], prepared[6]]);
+    let params = u16::from_le_bytes([prepared[7], prepared[8]]);
+    for count in [params, columns] {
+        if count > 0 {
+            for _ in 0..=count {
+                c.read_packet().await; // the definitions and their EOF
+            }
+        }
+    }
+    let id = stmt.to_le_bytes();
+    let mut fetch = id.to_vec();
+    fetch.extend_from_slice(&1u32.to_le_bytes());
+
+    // COM_STMT_RESET: OK for the statement, 1243 for an unknown one.
+    assert_eq!(c.command(0x1a, &id).await, 0x02);
+    assert_eq!(
+        raw_error(&c.reply(0x1a, &99u32.to_le_bytes()).await),
+        (
+            1243,
+            "Unknown prepared statement handler (99) given to mysql_stmt_precheck".to_string()
+        )
+    );
+    assert_eq!(raw_error(&c.reply(0x1a, &[1, 0]).await), malformed);
+    // COM_STMT_FETCH: no statement runs with a cursor.
+    assert_eq!(
+        raw_error(&c.reply(0x1c, &fetch).await),
+        (1421, format!("The statement ({stmt}) has no open cursor."))
+    );
+    assert_eq!(raw_error(&c.reply(0x1c, &id).await), malformed);
+
+    // COM_STMT_EXECUTE of an unknown id is 1243, a short one 1835.
+    let mut execute = 999u32.to_le_bytes().to_vec();
+    execute.push(0);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    assert_eq!(raw_error(&c.reply(0x17, &execute).await).0, 1243);
+    assert_eq!(raw_error(&c.reply(0x17, &[1, 0, 0, 0]).await), malformed);
+    // COM_STMT_SEND_LONG_DATA has no reply, for an unknown id either; a
+    // short one, or a short COM_STMT_CLOSE, is 1835.
+    let mut long_data = 999u32.to_le_bytes().to_vec();
+    long_data.extend_from_slice(&[0, 0]);
+    long_data.extend_from_slice(b"abc");
+    c.write_packet(0, &[&[0x18u8][..], &long_data].concat())
+        .await;
+    assert_eq!(c.command(COM_PING, b"").await, 0x02);
+    assert_eq!(raw_error(&c.reply(0x18, &[1]).await), malformed);
+    assert_eq!(raw_error(&c.reply(0x19, &[1]).await), malformed);
+    assert_eq!(c.command(COM_PING, b"").await, 0x02);
+}
+
+#[tokio::test]
+async fn set_option_answers_eof_and_switches_multi_statements() {
+    // COM_SET_OPTION got an OK packet where MySQL 8.4 sends an EOF packet --
+    // or, for a client with CLIENT_DEPRECATE_EOF, the OK packet headed 0xFE
+    // that stands for one -- and the option was ignored. PHP's mysqlnd turns
+    // multi-statements on and off this way around multi_query(). Bytes and
+    // errors as MySQL 8.4 sends them.
+    const COM_SET_OPTION: u8 = 0x1b;
+    const ON: &[u8] = &[0, 0];
+    const OFF: &[u8] = &[1, 0];
+    const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+    const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+    const CLIENT_DEPRECATE_EOF: u32 = 0x0100_0000;
+    let srv = TestServer::start().await;
+
+    // Without CLIENT_DEPRECATE_EOF: an EOF packet -- 0xFE, no warnings, the
+    // status flags.
+    let mut c = RawConn::connect_with(srv.port, CLIENT_MULTI_RESULTS).await;
+    assert_eq!(c.reply(COM_SET_OPTION, ON).await, [0xfe, 0, 0, 0x02, 0]);
+    assert_eq!(c.reply(COM_SET_OPTION, OFF).await, [0xfe, 0, 0, 0x02, 0]);
+
+    let mut c = RawConn::connect_with(
+        srv.port,
+        CLIENT_MULTI_STATEMENTS | CLIENT_MULTI_RESULTS | CLIENT_DEPRECATE_EOF,
+    )
+    .await;
+    c.command(0x02, b"elyra").await;
+    c.query("CREATE TABLE zz_setopt_t (a INT)").await;
+    // With it: the OK packet headed 0xFE, without an info string.
+    assert_eq!(
+        c.reply(COM_SET_OPTION, OFF).await,
+        [0xfe, 0, 0, 0x02, 0, 0, 0]
+    );
+    // Off: a text of two statements is a syntax error at the second, and
+    // neither runs. A trailing `;` or comment is not a second statement.
+    let (code, message) = raw_error(
+        &c.reply(
+            0x03,
+            b"INSERT INTO zz_setopt_t VALUES (1);\n  INSERT INTO zz_setopt_t VALUES (2)",
+        )
+        .await,
+    );
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'INSERT INTO zz_setopt_t VALUES (2)' at line 2"),
+        "{message}"
+    );
+    assert_eq!(
+        c.query("INSERT INTO zz_setopt_t VALUES (1); -- one").await,
+        0x02
+    );
+    // In a transaction the flags say so.
+    c.query("BEGIN").await;
+    assert_eq!(
+        c.reply(COM_SET_OPTION, ON).await,
+        [0xfe, 0, 0, 0x03, 0, 0, 0]
+    );
+    c.query("ROLLBACK").await;
+    // On again: both run, each with its own OK, the first with
+    // SERVER_MORE_RESULTS_EXISTS.
+    assert_eq!(
+        c.query("INSERT INTO zz_setopt_t VALUES (2); INSERT INTO zz_setopt_t VALUES (3)")
+            .await,
+        0x0a
+    );
+    let last = c.read_packet().await;
+    assert_eq!(last[0], 0x00, "the second statement's OK: {last:?}");
+    // An option other than on and off is unknown; a payload under two bytes
+    // is malformed.
+    assert_eq!(
+        raw_error(&c.reply(COM_SET_OPTION, &[2, 0]).await),
+        (1047, "Unknown command".to_string())
+    );
+    assert_eq!(
+        raw_error(&c.reply(COM_SET_OPTION, &[0]).await),
+        (1835, "Malformed communication packet.".to_string())
+    );
+    // The rows 1, 2 and 3: the refused text inserted nothing.
+    assert_eq!(
+        c.reply(0x03, b"SELECT COUNT(*) FROM zz_setopt_t").await,
+        [1]
+    );
+    let _column = c.read_packet().await;
+    assert_eq!(c.read_packet().await, [1, b'3']);
+    assert_eq!(c.read_packet().await[0], 0xfe);
+    c.query("DROP TABLE zz_setopt_t").await;
+}
+
+#[tokio::test]
+async fn execute_reusing_bound_types_reads_the_values_as_sent() {
+    // COM_STMT_EXECUTE's new-params-bound flag was consumed only when it was
+    // 1. A client that sends 0 on a later execution, reusing the types it
+    // sent before -- libmysqlclient, mysqlnd and Connector/J do -- had the 0
+    // read as the first byte of its first value: 1 became 256 and 'abc' an
+    // empty string. Rows and errors as MySQL 8.4 sends them.
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+
+    let ok = c.reply(0x16, b"SELECT ?, ?").await;
+    assert_eq!(ok[0], 0x00, "prepare: {ok:?}");
+    let id = [ok[1], ok[2], ok[3], ok[4]];
+    let columns = u16::from_le_bytes([ok[5], ok[6]]);
+    let params = u16::from_le_bytes([ok[7], ok[8]]);
+    assert_eq!(params, 2);
+    for _ in 0..params + 1 {
+        c.read_packet().await;
+    }
+    if columns > 0 {
+        for _ in 0..columns + 1 {
+            c.read_packet().await;
+        }
+    }
+
+    // id, no cursor, one iteration, a one-byte null bitmap, then the flag.
+    let execute = |flag: u8, n: i64, s: &[u8]| {
+        let mut p = id.to_vec();
+        p.extend_from_slice(&[0, 1, 0, 0, 0, 0, flag]);
+        if flag == 1 {
+            p.extend_from_slice(&[0x08, 0, 0xfd, 0]); // LONGLONG, VAR_STRING
+        }
+        p.extend_from_slice(&n.to_le_bytes());
+        p.push(s.len() as u8);
+        p.extend_from_slice(s);
+        p
+    };
+    let row = |n: i64, s: &[u8]| {
+        let mut r = vec![0x00, 0x00];
+        r.extend_from_slice(&n.to_le_bytes());
+        r.push(s.len() as u8);
+        r.extend_from_slice(s);
+        r
+    };
+    for (flag, n, s) in [(1, 1, &b"abc"[..]), (0, 1, b"abc"), (0, 7, b"xyz")] {
+        assert_eq!(
+            c.reply(0x17, &execute(flag, n, s)).await,
+            [2],
+            "flag {flag}"
+        );
+        for _ in 0..3 {
+            c.read_packet().await; // two columns and their EOF
+        }
+        assert_eq!(c.read_packet().await, row(n, s), "flag {flag}");
+        assert_eq!(c.read_packet().await[0], 0xfe);
+    }
+
+    // A first execution that reuses types it never sent is 1210; a packet
+    // without the flag is malformed.
+    let ok = c.reply(0x16, b"SELECT ?").await;
+    let fresh = [ok[1], ok[2], ok[3], ok[4]];
+    for _ in 0..2 {
+        c.read_packet().await;
+    }
+    let mut p = fresh.to_vec();
+    p.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0]);
+    p.extend_from_slice(&5i64.to_le_bytes());
+    assert_eq!(
+        raw_error(&c.reply(0x17, &p).await),
+        (
+            1210,
+            "Incorrect arguments to mysqld_stmt_execute".to_string()
+        )
+    );
+    let mut p = id.to_vec();
+    p.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+    assert_eq!(
+        raw_error(&c.reply(0x17, &p).await),
+        (1835, "Malformed communication packet.".to_string())
+    );
+}
+
+#[tokio::test]
+async fn comments_and_use_do_not_smuggle_statements_or_values() {
+    // Three ways around one statement per text, as the 1.13.27 audit found
+    // them. A prepared `/*/ ? */` counted a marker the parser did not see,
+    // and the value went into the comment as text, where its `*/` ran the
+    // rest as SQL. A `;` inside a version comment that runs was not seen
+    // as ending a statement, so `SELECT 1 /*! ; DROP TABLE t */` ran both
+    // without CLIENT_MULTI_STATEMENTS. And `USE db; ...` was read by the
+    // wire layer, which set the database to the whole text and dropped the
+    // rest. Results and errors as MySQL 8.4 gives them.
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+    c.command(0x02, b"elyra").await;
+    c.query("CREATE TABLE zz_smuggle (id INT PRIMARY KEY, pw VARCHAR(20))")
+        .await;
+    c.query("INSERT INTO zz_smuggle VALUES (1, 'secret')").await;
+
+    // No marker in `/*/ ? */`: MySQL prepares no parameters.
+    let ok = c.reply(0x16, b"SELECT 1 /*/ ? */").await;
+    assert_eq!(ok[0], 0x00, "{ok:?}");
+    assert_eq!(u16::from_le_bytes([ok[7], ok[8]]), 0);
+    let columns = u16::from_le_bytes([ok[5], ok[6]]);
+    if columns > 0 {
+        for _ in 0..columns + 1 {
+            c.read_packet().await;
+        }
+    }
+    // A marker in a version comment that runs is one.
+    let ok = c.reply(0x16, b"SELECT ? /*! , ? */").await;
+    assert_eq!(u16::from_le_bytes([ok[7], ok[8]]), 2);
+    let columns = u16::from_le_bytes([ok[5], ok[6]]);
+    for _ in 0..3 + if columns > 0 { columns + 1 } else { 0 } {
+        c.read_packet().await;
+    }
+
+    // A `;` in a version comment ends a statement; without
+    // CLIENT_MULTI_STATEMENTS the text is refused and nothing runs.
+    let (code, message) = raw_error(
+        &c.reply(0x03, b"SELECT 1 /*! ; DROP TABLE zz_smuggle */")
+            .await,
+    );
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'DROP TABLE zz_smuggle */' at line 1"),
+        "{message}"
+    );
+    let (code, _) = raw_error(&c.reply(0x16, b"SELECT 1 /*! ; SELECT 2 */").await);
+    assert_eq!(code, 1064);
+    // `USE` is a statement like any other.
+    let (code, message) = raw_error(&c.reply(0x03, b"USE elyra; DROP TABLE zz_smuggle").await);
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'DROP TABLE zz_smuggle' at line 1"),
+        "{message}"
+    );
+    assert_eq!(c.query("use elyra;").await & 0x08, 0);
+    // SQL-level PREPARE takes one statement too.
+    let (code, message) = raw_error(
+        &c.reply(
+            0x03,
+            b"PREPARE s FROM 'CREATE TABLE zz_b (x INT); CREATE TABLE zz_c (x INT)'",
+        )
+        .await,
+    );
+    assert_eq!(code, 1064);
+    assert!(
+        message.ends_with("near 'CREATE TABLE zz_c (x INT)' at line 1"),
+        "{message}"
+    );
+
+    // The table is there, in the database it was made in.
+    assert_eq!(
+        c.reply(0x03, b"SELECT DATABASE(), COUNT(*) FROM zz_smuggle")
+            .await,
+        [2]
+    );
+    for _ in 0..3 {
+        c.read_packet().await;
+    }
+    assert_eq!(
+        c.read_packet().await,
+        [5, b'e', b'l', b'y', b'r', b'a', 1, b'1']
+    );
+    assert_eq!(c.read_packet().await[0], 0xfe);
+    c.query("DROP TABLE zz_smuggle").await;
+}
+
+#[tokio::test]
+async fn several_statements_need_client_multi_statements() {
+    // A query of several statements ran for any client that set
+    // CLIENT_MULTI_RESULTS -- and for one with neither flag, every statement
+    // ran and only the first one's result was sent. MySQL 8.4 runs them only
+    // for a client that set CLIENT_MULTI_STATEMENTS or turned them on with
+    // COM_SET_OPTION, and refuses the text with 1064 at the second statement
+    // otherwise, running none. The server did not offer the flag either, so a
+    // client that masks its flags with the server's could not ask for it.
+    // Errors as MySQL 8.4 sends them.
+    const CLIENT_MULTI_STATEMENTS: u32 = 0x0001_0000;
+    const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+    const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+    let srv = TestServer::start().await;
+
+    // The greeting offers it: the capabilities' upper two bytes follow the
+    // version, the connection id, eight bytes of scramble, a filler, the
+    // lower two bytes, the character set and the status flags.
+    let c = RawConn::connect(srv.port).await;
+    let version_end = c.greeting.iter().position(|&b| b == 0).unwrap();
+    let lower = version_end + 1 + 4 + 8 + 1;
+    let capabilities = u32::from_le_bytes([
+        c.greeting[lower],
+        c.greeting[lower + 1],
+        c.greeting[lower + 2 + 1 + 2],
+        c.greeting[lower + 2 + 1 + 2 + 1],
+    ]);
+    assert_ne!(
+        capabilities & CLIENT_MULTI_STATEMENTS,
+        0,
+        "{capabilities:#x}"
+    );
+
+    let mut c = RawConn::connect_with(srv.port, CLIENT_MULTI_STATEMENTS).await;
+    c.command(0x02, b"elyra").await;
+    c.query("CREATE TABLE zz_multi_t (a INT)").await;
+
+    for extra in [0, CLIENT_MULTI_RESULTS, CLIENT_PS_MULTI_RESULTS] {
+        let mut c = RawConn::connect_with(srv.port, extra).await;
+        c.command(0x02, b"elyra").await;
+        let (code, message) = raw_error(
+            &c.reply(
+                0x03,
+                b"INSERT INTO zz_multi_t VALUES (1);\nINSERT INTO zz_multi_t VALUES (2);\n",
+            )
+            .await,
+        );
+        assert_eq!(code, 1064, "{extra:#x}");
+        // MySQL reads the text without the `;` and white space at its end.
+        assert!(
+            message.ends_with("near 'INSERT INTO zz_multi_t VALUES (2)' at line 2"),
+            "{extra:#x}: {message}"
+        );
+        // Without its leading white space either, so the line counts from
+        // the first code.
+        let (code, message) = raw_error(&c.reply(0x03, b"\n\n  SELECT 1; SELECT 2 ; ; ").await);
+        assert_eq!(code, 1064);
+        assert!(message.ends_with("near 'SELECT 2' at line 1"), "{message}");
+        // A trailing `;` or comment is not a second statement.
+        assert_eq!(
+            c.query("DELETE FROM zz_multi_t WHERE a = 9; -- c").await & 0x08,
+            0
+        );
+        // Turned on with COM_SET_OPTION, both run.
+        c.reply(0x1b, &[0, 0]).await;
+        assert_eq!(
+            c.query("INSERT INTO zz_multi_t VALUES (1); INSERT INTO zz_multi_t VALUES (2)")
+                .await
+                & 0x08,
+            0x08
+        );
+        assert_eq!(c.read_packet().await[0], 0x00);
+    }
+
+    // CLIENT_MULTI_STATEMENTS alone is enough.
+    assert_eq!(
+        c.query("INSERT INTO zz_multi_t VALUES (3); INSERT INTO zz_multi_t VALUES (4)")
+            .await
+            & 0x08,
+        0x08
+    );
+    assert_eq!(c.read_packet().await[0], 0x00);
+
+    // A statement is prepared one at a time, whatever the client asked for.
+    let (code, message) = raw_error(&c.reply(0x16, b"SELECT 1;\nSELECT 2;\n").await);
+    assert_eq!(code, 1064);
+    assert!(message.ends_with("near 'SELECT 2' at line 2"), "{message}");
+
+    // Three connections inserted 1 and 2, this one 3 and 4; the refused
+    // texts inserted nothing.
+    assert_eq!(c.reply(0x03, b"SELECT COUNT(*) FROM zz_multi_t").await, [1]);
+    let _column = c.read_packet().await;
+    let _eof = c.read_packet().await;
+    assert_eq!(c.read_packet().await, [1, b'8']);
+    assert_eq!(c.read_packet().await[0], 0xfe);
+    c.query("DROP TABLE zz_multi_t").await;
+}
+
+#[tokio::test]
+async fn ping_and_other_bare_ok_packets_carry_the_session_status() {
+    // The OK packet for COM_PING had no status flags: inside a transaction
+    // SERVER_STATUS_IN_TRANS was cleared, so a client that pings to learn
+    // whether its transaction survived an error -- Laravel for Rust 0.4 --
+    // took it for gone and dropped the connection. No OK packet carried
+    // SERVER_STATUS_AUTOCOMMIT either. Flags as MySQL 8.4 sends them.
+    const IN_TRANS: u16 = 0x0001;
+    const AUTOCOMMIT: u16 = 0x0002;
+    const IN_TRANS_READONLY: u16 = 0x2000;
+    const COM_INIT_DB: u8 = 0x02;
+    const COM_PING: u8 = 0x0e;
+    const COM_RESET_CONNECTION: u8 = 0x1f;
+    let srv = TestServer::start().await;
+    let mut c = RawConn::connect(srv.port).await;
+
+    assert_eq!(c.command(COM_INIT_DB, b"elyra").await, AUTOCOMMIT);
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT);
+    assert_eq!(
+        c.query("CREATE TABLE zz_ping_t (id INT PRIMARY KEY)").await,
+        AUTOCOMMIT
+    );
+
+    assert_eq!(c.query("BEGIN").await, AUTOCOMMIT | IN_TRANS);
+    assert_eq!(
+        c.query("INSERT INTO zz_ping_t VALUES (1)").await,
+        AUTOCOMMIT | IN_TRANS
+    );
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT | IN_TRANS);
+    assert_eq!(
+        c.command(COM_INIT_DB, b"elyra").await,
+        AUTOCOMMIT | IN_TRANS
+    );
+    c.query("SAVEPOINT sp1").await;
+    // A failed statement leaves the transaction open, and a ping says so.
+    c.write_packet(0, b"\x03INSERT INTO zz_ping_t VALUES (1)")
+        .await;
+    let err = c.read_packet().await;
+    assert_eq!((err[0], u16::from_le_bytes([err[1], err[2]])), (0xff, 1062));
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT | IN_TRANS);
+    assert_eq!(
+        c.query("ROLLBACK TO SAVEPOINT sp1").await,
+        AUTOCOMMIT | IN_TRANS
+    );
+
+    // A reset ends the transaction: its OK packet has none.
+    assert_eq!(c.command(COM_RESET_CONNECTION, b"").await, AUTOCOMMIT);
+    assert_eq!(c.command(COM_PING, b"").await, AUTOCOMMIT);
+
+    // With autocommit off, a write opens a transaction a ping reports.
+    c.query("SET autocommit = 0").await;
+    assert_eq!(c.command(COM_PING, b"").await, 0);
+    assert_eq!(c.query("INSERT INTO zz_ping_t VALUES (2)").await, IN_TRANS);
+    assert_eq!(c.command(COM_PING, b"").await, IN_TRANS);
+    c.query("ROLLBACK").await;
+    c.query("SET autocommit = 1").await;
+
+    // A read-only transaction says so too.
+    assert_eq!(
+        c.query("START TRANSACTION READ ONLY").await,
+        AUTOCOMMIT | IN_TRANS | IN_TRANS_READONLY
+    );
+    assert_eq!(
+        c.command(COM_PING, b"").await,
+        AUTOCOMMIT | IN_TRANS | IN_TRANS_READONLY
+    );
+}
+
 #[tokio::test]
 async fn json_functions_match_mysql() {
     let srv = TestServer::start().await;
@@ -19371,4 +21382,1107 @@ async fn facet_orders_values_by_count() {
         .unwrap()
         .unwrap();
     assert_eq!(facet, r#"{"web": 3, "sys": 2, "db": 1}"#);
+}
+
+/// The handshake gives the client its connection's id (`mysql_thread_id()`),
+/// the one `CONNECTION_ID()` returns. It was 8 for every connection.
+#[tokio::test]
+async fn the_handshake_carries_the_connection_id() {
+    let srv = TestServer::start().await;
+    let mut a = srv.conn().await;
+    let mut b = srv.conn().await;
+    for c in [&mut a, &mut b] {
+        let id: u32 = c
+            .query_first("SELECT CONNECTION_ID()")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c.id(), id);
+    }
+    assert_ne!(a.id(), b.id());
+}
+
+/// `SHOW PROCESSLIST` among several statements lists the server's
+/// connections, as it does alone. It listed only an engine session, id 1.
+#[tokio::test]
+async fn show_processlist_among_several_statements_lists_the_connections() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    let _other = srv.conn().await;
+    let me: u64 = c
+        .query_first("SELECT CONNECTION_ID()")
+        .await
+        .unwrap()
+        .unwrap();
+    let mut result = c.query_iter("SHOW PROCESSLIST; SELECT 1").await.unwrap();
+    let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+    let ids: Vec<String> = rows
+        .into_iter()
+        .map(|row| row.get::<String, _>(0).unwrap())
+        .collect();
+    assert!(ids.contains(&me.to_string()), "{ids:?}");
+    assert_eq!(ids.len(), 2, "{ids:?}");
+    let rest: Vec<i64> = result.collect().await.unwrap();
+    assert_eq!(rest, [1]);
+}
+
+/// A YEAR united with an integer that no YEAR holds is not sent as a YEAR.
+/// It was, and the binary protocol, unable to send 100000 as one, dropped
+/// the connection part way through the result.
+#[tokio::test]
+async fn a_year_united_with_an_integer_is_not_a_year() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE uy (y YEAR)").await.unwrap();
+    c.query_drop("INSERT INTO uy VALUES (2024)").await.unwrap();
+    let rows: Vec<i64> = c
+        .exec("SELECT y FROM uy UNION ALL SELECT 100000", ())
+        .await
+        .unwrap();
+    assert_eq!(rows, [2024, 100000]);
+    c.query_drop("SELECT 1").await.unwrap();
+}
+
+/// A value outside a TINYINT's range is refused where it would be stored:
+/// in `CREATE TABLE ... AS SELECT`, as a DEFAULT (1067), and by an ALTER that
+/// narrows the column, which clips it outside strict mode, as in MySQL. Each
+/// used to be stored, and the binary protocol then dropped the connection
+/// reading it.
+#[tokio::test]
+async fn a_tinyint_never_holds_what_it_cannot() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    let code = |e: mysql_async::Error| match e {
+        mysql_async::Error::Server(e) => e.code,
+        other => panic!("{other:?}"),
+    };
+    let e = c
+        .query_drop("CREATE TABLE ct (c TINYINT) AS SELECT 1000 AS c")
+        .await
+        .unwrap_err();
+    assert_eq!(code(e), 1264);
+    c.query_drop("CREATE TABLE dt (id INT)").await.unwrap();
+    for sql in [
+        "ALTER TABLE dt ADD COLUMN c TINYINT DEFAULT 1000",
+        "ALTER TABLE dt MODIFY id SMALLINT DEFAULT 70000",
+        "ALTER TABLE dt ALTER COLUMN id SET DEFAULT 99999999999",
+        "CREATE TABLE d2 (c TINYINT UNSIGNED DEFAULT -1)",
+    ] {
+        let e = c.query_drop(sql).await.unwrap_err();
+        assert_eq!(code(e), 1067, "{sql}");
+    }
+    c.query_drop("INSERT INTO dt VALUES (1000)").await.unwrap();
+    let e = c
+        .query_drop("ALTER TABLE dt MODIFY id TINYINT")
+        .await
+        .unwrap_err();
+    assert_eq!(code(e), 1264);
+    c.query_drop("SET SESSION sql_mode = ''").await.unwrap();
+    c.query_drop("ALTER TABLE dt MODIFY id TINYINT")
+        .await
+        .unwrap();
+    let raised: Option<(String, u16, String)> = c.query_first("SHOW WARNINGS").await.unwrap();
+    assert_eq!(raised.map(|(_, code, _)| code), Some(1264));
+    c.query_drop("SET SESSION sql_mode = DEFAULT")
+        .await
+        .unwrap();
+    let mode: String = c.query_first("SELECT @@sql_mode").await.unwrap().unwrap();
+    assert!(mode.contains("STRICT_TRANS_TABLES"), "{mode}");
+    let ids: Vec<i64> = c.exec("SELECT id FROM dt", ()).await.unwrap();
+    assert_eq!(ids, [127]);
+}
+
+/// An administrator through a role is one everywhere: in the statements the
+/// engine handles as text (CREATE PROCEDURE, RENAME TABLE, GRANT, BACKUP), and
+/// in what the server itself grants an administrator -- every session in the
+/// process list. Each used to read the account's own tier alone.
+#[tokio::test]
+async fn an_administrator_through_a_role_is_one_everywhere() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE role_t (id INT PRIMARY KEY)",
+        "CREATE USER role_bob IDENTIFIED BY 'bob-passw0rd'",
+        "CREATE ROLE role_adm",
+        "GRANT ALL PRIVILEGES ON *.* TO role_adm",
+        "GRANT role_adm TO role_bob",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut bob = srv.conn_as("role_bob", "bob-passw0rd").await;
+    let backup = std::env::temp_dir().join(format!("elyra-role-backup-{}.edb", std::process::id()));
+    let _ = std::fs::remove_file(&backup);
+    for sql in [
+        "CREATE PROCEDURE role_p() BEGIN SELECT 1; END".to_string(),
+        "RENAME TABLE role_t TO role_t2".to_string(),
+        "GRANT SELECT ON role_t2 TO role_adm".to_string(),
+        format!("BACKUP TO '{}'", backup.display()),
+    ] {
+        bob.query_drop(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let _ = std::fs::remove_file(&backup);
+
+    // root's session is in bob's process list.
+    let users: Vec<(u64, String)> = bob
+        .query("SHOW PROCESSLIST")
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|row: mysql_async::Row| {
+            (
+                row.get::<String, _>(0).unwrap().parse().unwrap(),
+                row.get(1).unwrap(),
+            )
+        })
+        .collect();
+    assert!(users.iter().any(|(_, u)| u == "root"), "{users:?}");
+
+    // Without the role, none of it.
+    root.query_drop("REVOKE role_adm FROM role_bob")
+        .await
+        .unwrap();
+    let denied = bob
+        .query_drop("CREATE PROCEDURE role_q() BEGIN SELECT 1; END")
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("ERROR 1044"), "{denied}");
+    let users: Vec<mysql_async::Row> = bob.query("SHOW PROCESSLIST").await.unwrap();
+    assert_eq!(users.len(), 1);
+}
+
+/// A replica (or a cluster follower) serves reads only. A stale materialized
+/// view is read as last refreshed there -- the refresh is a write -- and no
+/// grant lifts a connection past `Read`: a stored account granted INSERT
+/// wrote to the replica. On a writable server, any reader of a stale view gets
+/// it refreshed; the refresh used to need the reader to be an administrator.
+#[tokio::test]
+async fn a_read_only_server_reads_stale_views_and_writes_nothing() {
+    let srv = TestServer::start_with_auth("root", "rootpw").await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE ro_t (id INT PRIMARY KEY)",
+        "INSERT INTO ro_t VALUES (1)",
+        "CREATE MATERIALIZED VIEW ro_mv AS SELECT COUNT(*) AS n FROM ro_t",
+        "INSERT INTO ro_t VALUES (2)",
+        "CREATE USER ro_writer IDENTIFIED BY 'writer-passw0rd'",
+        "GRANT SELECT, INSERT ON *.* TO ro_writer",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut writer = srv.conn_as("ro_writer", "writer-passw0rd").await;
+
+    srv.read_only
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let n: Option<i64> = root.query_first("SELECT n FROM ro_mv").await.unwrap();
+    assert_eq!(n, Some(1), "read as last refreshed");
+    let denied = writer
+        .query_drop("INSERT INTO ro_t VALUES (3)")
+        .await
+        .unwrap_err();
+    assert!(denied.to_string().contains("access denied"), "{denied}");
+
+    srv.read_only
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    let n: Option<i64> = writer.query_first("SELECT n FROM ro_mv").await.unwrap();
+    assert_eq!(n, Some(2), "refreshed for a reader who is no administrator");
+}
+
+/// A `LIMIT` operand on both protocols, as MySQL 8.4.3 reads it: `LIMIT ?`
+/// prepares and takes its value; `LIMIT @v` is 1064 near it at prepare and
+/// as a text query.
+#[tokio::test]
+async fn limit_operands_on_both_protocols() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE lim (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO lim VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    c.query_drop("SET @v = 2").await.unwrap();
+    let ids: Vec<i64> = c
+        .exec("SELECT id FROM lim ORDER BY id LIMIT ?", (2,))
+        .await
+        .unwrap();
+    assert_eq!(ids, vec![1, 2]);
+    let near = "You have an error in your SQL syntax; check the manual that corresponds to \
+                your MySQL server version for the right syntax to use near '@v' at line 1";
+    let prepared = c
+        .prep("SELECT id FROM lim ORDER BY id LIMIT @v")
+        .await
+        .unwrap_err();
+    let text = c
+        .query_drop("SELECT id FROM lim ORDER BY id LIMIT @v")
+        .await
+        .unwrap_err();
+    for error in [prepared, text] {
+        match error {
+            mysql_async::Error::Server(error) => {
+                assert_eq!(error.code, 1064, "{}", error.message);
+                assert!(error.message.ends_with(near), "{}", error.message);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A `LIMIT ?` value on the binary protocol, as MySQL 8.4.3 takes it:
+    // NULL is 0, a string its leading integer (`'-1'` wraps to every row),
+    // a negative integer 1690 and a float 1210 -- and a DELETE refused
+    // deletes nothing.
+    let select = "SELECT id FROM lim ORDER BY id LIMIT ?";
+    use mysql_async::Value as V;
+    for (value, want) in [
+        (V::NULL, vec![]),
+        (V::Bytes(b"2abc".to_vec()), vec![1, 2]),
+        (V::Bytes(b"abc".to_vec()), vec![]),
+        (V::Bytes(b"-1".to_vec()), vec![1, 2, 3]),
+        (V::UInt(u64::MAX), vec![1, 2, 3]),
+    ] {
+        let got: Vec<i64> = c.exec(select, vec![value.clone()]).await.unwrap();
+        assert_eq!(got, want, "{value:?}");
+    }
+    for (sql, value, code) in [
+        (select, V::Int(-1), 1690),
+        (select, V::Double(2.0), 1210),
+        ("DELETE FROM lim LIMIT ?", V::Int(-1), 1690),
+    ] {
+        match c.exec_drop(sql, vec![value.clone()]).await.unwrap_err() {
+            mysql_async::Error::Server(error) => {
+                assert_eq!(error.code, code, "{value:?}: {}", error.message)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let left: Option<i64> = c.query_first("SELECT COUNT(*) FROM lim").await.unwrap();
+    assert_eq!(left, Some(3));
+}
+
+/// A prepared `CALL` with `?` for an OUT or INOUT parameter, over the binary
+/// protocol: the parameters come back as a result set of their own before
+/// the final OK, as MySQL 8.4.3 sends them (`b` = 30; `x` = 'ab!', `y` =
+/// 1.5 after the procedure's own result set). The values used to be pasted
+/// in, the OUT value was lost, and with the argument checks it was 1414.
+/// `CALL po(?, @o)` writes `@o`.
+#[tokio::test]
+async fn prepared_call_returns_out_parameters_over_the_binary_protocol() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE PROCEDURE po(IN a INT, OUT b INT) BEGIN SET b = a * 10; END")
+        .await
+        .unwrap();
+    c.query_drop(
+        "CREATE PROCEDURE pio(INOUT x VARCHAR(10), OUT y DECIMAL(5,2)) \
+         BEGIN SELECT 'rs' AS r; SET x = CONCAT(x, '!'); SET y = 1.5; END",
+    )
+    .await
+    .unwrap();
+
+    async fn result_sets(
+        c: &mut mysql_async::Conn,
+        sql: &str,
+        params: Vec<mysql_async::Value>,
+    ) -> Vec<(Vec<String>, Vec<Vec<mysql_async::Value>>)> {
+        let mut out = Vec::new();
+        let mut result = c.exec_iter(sql, params).await.unwrap();
+        loop {
+            let columns = result
+                .columns_ref()
+                .iter()
+                .map(|c| c.name_str().into_owned())
+                .collect::<Vec<_>>();
+            let rows: Vec<mysql_async::Row> = result.collect().await.unwrap();
+            if !columns.is_empty() {
+                out.push((columns, rows.into_iter().map(|r| r.unwrap()).collect()));
+            }
+            if result.is_empty() {
+                break;
+            }
+        }
+        out
+    }
+
+    let sets = result_sets(
+        &mut c,
+        "CALL po(?, ?)",
+        vec![mysql_async::Value::Int(3), mysql_async::Value::NULL],
+    )
+    .await;
+    assert_eq!(sets.len(), 1, "{sets:?}");
+    assert_eq!(sets[0].0, ["b"]);
+    assert_eq!(sets[0].1, [vec![mysql_async::Value::Int(30)]]);
+
+    let sets = result_sets(
+        &mut c,
+        "CALL pio(?, ?)",
+        vec![
+            mysql_async::Value::Bytes(b"ab".to_vec()),
+            mysql_async::Value::NULL,
+        ],
+    )
+    .await;
+    assert_eq!(sets.len(), 2, "{sets:?}");
+    assert_eq!(sets[0].0, ["r"]);
+    assert_eq!(sets[1].0, ["x", "y"]);
+    assert_eq!(sets[1].1[0][0], mysql_async::Value::Bytes(b"ab!".to_vec()));
+
+    let sets = result_sets(&mut c, "CALL po(?, @o)", vec![mysql_async::Value::Int(4)]).await;
+    assert!(sets.is_empty(), "{sets:?}");
+    let o: Option<i64> = c.query_first("SELECT @o").await.unwrap();
+    assert_eq!(o, Some(40));
+    // The variables that carried the parameters are gone.
+    let hidden: Option<Option<i64>> = c.query_first("SELECT @__elyra_ps_out_1").await.unwrap();
+    assert_eq!(hidden, Some(None));
+}
+
+/// A prepared `CALL` with OUT parameters, for a client that did not set
+/// `CLIENT_PS_MULTI_RESULTS` (Connector/Python's pure driver sets only
+/// `CLIENT_MULTI_RESULTS`): the procedure's rows and the final OK, no OUT
+/// parameters, and the connection goes on. The OUT parameters' result set
+/// used to be sent to any client, and broke such a one. Without
+/// `CLIENT_MULTI_RESULTS` the rows are 1312; with both flags the OUT
+/// parameters follow, flagged `SERVER_PS_OUT_PARAMS` in the EOF after their
+/// column definitions. Packets as MySQL 8.4.3 sends them.
+#[tokio::test]
+async fn prepared_call_out_parameters_need_client_ps_multi_results() {
+    const CLIENT_MULTI_RESULTS: u32 = 0x0002_0000;
+    const CLIENT_PS_MULTI_RESULTS: u32 = 0x0004_0000;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop(
+        "CREATE PROCEDURE pio(INOUT x VARCHAR(10), OUT y DECIMAL(5,2)) \
+         BEGIN SELECT 'rs' AS r; SET x = CONCAT(x, '!'); SET y = 1.5; END",
+    )
+    .await
+    .unwrap();
+    drop(c);
+
+    let status = |eof: &[u8]| {
+        assert_eq!(eof[0], 0xfe, "an EOF packet: {eof:?}");
+        u16::from_le_bytes([eof[3], eof[4]])
+    };
+    let ok_status = |ok: &[u8]| {
+        assert_eq!(ok[0], 0x00, "an OK packet: {ok:?}");
+        u16::from_le_bytes([ok[3], ok[4]])
+    };
+    for flags in [
+        CLIENT_MULTI_RESULTS,
+        CLIENT_PS_MULTI_RESULTS,
+        CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS,
+    ] {
+        let mut c = RawConn::connect_with(srv.port, flags).await;
+        c.command(0x02, b"elyra").await;
+        let ok = c.reply(0x16, b"CALL pio(?, ?)").await;
+        assert_eq!(ok[0], 0x00, "prepare: {ok:?}");
+        let id = [ok[1], ok[2], ok[3], ok[4]];
+        assert_eq!(u16::from_le_bytes([ok[7], ok[8]]), 2);
+        for _ in 0..3 {
+            c.read_packet().await; // two parameters and their EOF
+        }
+        // 'ab' and NULL: a null bitmap with the second bit, new types bound.
+        let mut execute = id.to_vec();
+        execute.extend_from_slice(&[0, 1, 0, 0, 0, 0b10, 1, 0xfd, 0, 0x06, 0, 2, b'a', b'b']);
+        let first = c.reply(0x17, &execute).await;
+        if flags == CLIENT_PS_MULTI_RESULTS {
+            assert_eq!(
+                raw_error(&first),
+                (
+                    1312,
+                    "PROCEDURE elyra.pio can't return a result set in the given context"
+                        .to_string()
+                )
+            );
+        } else {
+            assert_eq!(first, [1], "{flags:#x}");
+            c.read_packet().await; // the column
+            c.read_packet().await; // EOF
+            assert_eq!(c.read_packet().await, [0, 0, 2, b'r', b's']);
+            assert_ne!(status(&c.read_packet().await) & 0x0008, 0);
+            if flags & CLIENT_PS_MULTI_RESULTS != 0 {
+                assert_eq!(c.read_packet().await, [2], "{flags:#x}");
+                c.read_packet().await; // x
+                c.read_packet().await; // y
+                                       // SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXISTS
+                assert_eq!(status(&c.read_packet().await) & 0x1008, 0x1008);
+                let row = c.read_packet().await;
+                assert_eq!(&row[..6], [0, 0, 3, b'a', b'b', b'!']);
+                assert_eq!(status(&c.read_packet().await) & 0x0008, 0x0008);
+            }
+            assert_eq!(ok_status(&c.read_packet().await) & 0x0008, 0, "{flags:#x}");
+        }
+        // The connection goes on.
+        assert_eq!(c.reply(0x03, b"SELECT 42").await, [1], "{flags:#x}");
+        c.read_packet().await;
+        c.read_packet().await;
+        assert_eq!(c.read_packet().await, [2, b'4', b'2']);
+        assert_eq!(c.read_packet().await[0], 0xfe);
+    }
+}
+
+/// `COM_STMT_PREPARE` names what is wrong with a statement's tables, columns
+/// and functions, as MySQL 8.4.3 does, with its codes and SQLSTATEs; it used
+/// to say that the statement was right. What MySQL prepares still is, and a
+/// column that holds a parameter is named by its `?`.
+#[tokio::test]
+async fn com_stmt_prepare_checks_names() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE pt (id INT PRIMARY KEY, a INT)",
+        "INSERT INTO pt VALUES (1, 2)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, code, state, message) in [
+        (
+            "SELECT * FROM nope WHERE id = ?",
+            1146,
+            "42S02",
+            "Table 'elyra.nope' doesn't exist",
+        ),
+        (
+            "INSERT INTO nope VALUES (?)",
+            1146,
+            "42S02",
+            "Table 'elyra.nope' doesn't exist",
+        ),
+        (
+            "SELECT nope FROM pt",
+            1054,
+            "42S22",
+            "Unknown column 'nope' in 'field list'",
+        ),
+        (
+            "UPDATE pt SET a = ? WHERE nope = ?",
+            1054,
+            "42S22",
+            "Unknown column 'nope' in 'where clause'",
+        ),
+        (
+            "INSERT INTO pt VALUES (?)",
+            1136,
+            "21S01",
+            "Column count doesn't match value count at row 1",
+        ),
+        (
+            "SELECT nofunc(?)",
+            1305,
+            "42000",
+            "FUNCTION elyra.nofunc does not exist",
+        ),
+        (
+            "DELETE zz FROM pt JOIN pt b",
+            1109,
+            "42S02",
+            "Unknown table 'zz' in MULTI DELETE",
+        ),
+        ("SELECT zz.* FROM pt", 1051, "42S02", "Unknown table 'zz'"),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(
+                (error.code, &*error.state, &*error.message),
+                (code, state, message),
+                "{sql}"
+            ),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    for sql in [
+        "DROP TABLE nope",
+        "ALTER TABLE nope ADD x INT",
+        "SHOW COLUMNS FROM nope",
+    ] {
+        c.prep(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // A table made after a refused prepare is found, a temporary one too.
+    c.query_drop("CREATE TEMPORARY TABLE nope (id INT)")
+        .await
+        .unwrap();
+    c.exec_drop("INSERT INTO nope VALUES (?)", (7,))
+        .await
+        .unwrap();
+    let rows: Vec<i64> = c
+        .exec("SELECT * FROM nope WHERE id = ?", (7,))
+        .await
+        .unwrap();
+    assert_eq!(rows, [7]);
+
+    for (sql, names) in [
+        ("SELECT ?", vec!["?"]),
+        ("SELECT id, ? FROM pt", vec!["id", "?"]),
+        ("SELECT id, ? AS k FROM pt", vec!["id", "k"]),
+        ("SELECT * FROM (SELECT ?) d", vec!["?"]),
+    ] {
+        let mut result = c.exec_iter(sql, (5,)).await.unwrap();
+        let got: Vec<String> = result
+            .columns()
+            .unwrap()
+            .iter()
+            .map(|column| column.name_str().to_string())
+            .collect();
+        assert_eq!(got, names, "{sql}");
+        let row: mysql_async::Row = result.next().await.unwrap().unwrap();
+        assert_eq!(row.get::<i64, _>(names.len() - 1), Some(5), "{sql}");
+        result.drop_result().await.unwrap();
+    }
+}
+
+/// `COM_STMT_PREPARE` refuses a table the account may not use (1142), before
+/// it names a column of it.
+#[tokio::test]
+async fn com_stmt_prepare_checks_privileges_first() {
+    let srv =
+        TestServer::start_with_tiers(&[("root", "rootpw", elyra_core::Privilege::Admin)]).await;
+    let mut root = srv.conn_as("root", "rootpw").await;
+    for sql in [
+        "CREATE TABLE pt (id INT PRIMARY KEY, a INT)",
+        "CREATE TABLE ps (id INT PRIMARY KEY, z INT)",
+        "CREATE USER p IDENTIFIED BY 'Passw0rd1'",
+        "GRANT SELECT ON pt TO p",
+    ] {
+        root.query_drop(sql).await.unwrap();
+    }
+    let mut c = srv.conn_as("p", "Passw0rd1").await;
+    for (sql, command, table) in [
+        ("SELECT * FROM ps WHERE id = ?", "SELECT", "ps"),
+        ("SELECT nope FROM ps", "SELECT", "ps"),
+        (
+            "SELECT pt.id FROM pt JOIN ps ON ps.nope = 1",
+            "SELECT",
+            "ps",
+        ),
+        ("INSERT INTO pt VALUES (?, ?)", "INSERT", "pt"),
+        ("DELETE FROM pt WHERE nope = ?", "DELETE", "pt"),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(
+                (error.code, error.message),
+                (
+                    1142,
+                    format!("{command} command denied to user 'p'@'localhost' for table '{table}'")
+                ),
+                "{sql}"
+            ),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    c.prep("SELECT * FROM pt WHERE id = ?").await.unwrap();
+}
+
+/// `ONLY_FULL_GROUP_BY` on the binary protocol, as MySQL 8.4.3 answers it:
+/// `COM_STMT_PREPARE` itself returns the 1055 / 1140 / 3065 (a `?` is no
+/// constant: `WHERE b = ?` determines no `b`). A statement prepared without
+/// the mode runs after it is set, until a table it reads is changed: then it
+/// is prepared again, under the sql_mode of that execution.
+#[tokio::test]
+async fn only_full_group_by_at_prepare() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    c.query_drop("CREATE TABLE fg (a INT, b INT, c INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    c.query_drop("INSERT INTO fg VALUES (1,2,1),(1,3,2),(2,4,3)")
+        .await
+        .unwrap();
+    let not_grouped = |n: usize, column: &str| {
+        format!(
+            "Expression #{n} of SELECT list is not in GROUP BY clause and contains \
+             nonaggregated column 'elyra.fg.{column}' which is not functionally dependent on \
+             columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by"
+        )
+    };
+    for (sql, code, message) in [
+        ("SELECT a, b FROM fg GROUP BY a", 1055, not_grouped(2, "b")),
+        (
+            "SELECT SUM(a), b FROM fg",
+            1140,
+            "In aggregated query without GROUP BY, expression #2 of SELECT list contains \
+             nonaggregated column 'elyra.fg.b'; this is incompatible with \
+             sql_mode=only_full_group_by"
+                .to_string(),
+        ),
+        (
+            "SELECT DISTINCT a FROM fg ORDER BY b",
+            3065,
+            "Expression #1 of ORDER BY clause is not in SELECT list, references column \
+             'elyra.fg.b' which is not in SELECT list; this is incompatible with DISTINCT"
+                .to_string(),
+        ),
+        ("SELECT a, b FROM fg GROUP BY ?", 1055, not_grouped(1, "a")),
+        (
+            "SELECT a, b FROM fg WHERE b = ? GROUP BY a",
+            1055,
+            not_grouped(2, "b"),
+        ),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => {
+                assert_eq!((error.code, error.message), (code, message), "{sql}");
+            }
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let rows: Vec<(i64, i64)> = c
+        .exec("SELECT a, ? FROM fg GROUP BY a ORDER BY a", (7,))
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1, 7), (2, 7)]);
+
+    c.query_drop("SET sql_mode = ''").await.unwrap();
+    let loose = c.prep("SELECT a, b FROM fg GROUP BY a").await.unwrap();
+    c.query_drop("SET sql_mode = DEFAULT").await.unwrap();
+    for _ in 0..2 {
+        let rows: Vec<(i64, i64)> = c.exec(&loose, ()).await.unwrap();
+        assert_eq!(rows, vec![(1, 2), (2, 4)]);
+    }
+    c.query_drop("ALTER TABLE fg ADD COLUMN z INT")
+        .await
+        .unwrap();
+    match c.exec_drop(&loose, ()).await {
+        Err(mysql_async::Error::Server(error)) => {
+            assert_eq!((error.code, error.message), (1055, not_grouped(2, "b")));
+        }
+        other => panic!("{other:?}"),
+    }
+    c.query_drop("SET sql_mode = ''").await.unwrap();
+    let rows: Vec<(i64, i64)> = c.exec(&loose, ()).await.unwrap();
+    assert_eq!(rows, vec![(1, 2), (2, 4)]);
+}
+
+/// A binary-protocol statement that does not group, over a name that is
+/// later a view that groups (two tables replaced, one of them before the
+/// statement first ran), is refused at execution (1055), as MySQL refuses the
+/// statement it prepares again.
+#[tokio::test]
+async fn only_full_group_by_after_a_name_becomes_a_view() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE fv (a INT, b INT)",
+        "INSERT INTO fv VALUES (1,2),(1,3),(2,4)",
+        "CREATE TABLE w (a INT, b INT)",
+        "CREATE TABLE v1 (a INT, b INT)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let over_table = c.prep("SELECT * FROM w").await.unwrap();
+    let over_dropped = c.prep("SELECT * FROM v1").await.unwrap();
+    c.query_drop("DROP TABLE v1").await.unwrap();
+    let rows: Vec<(i64, i64)> = c.exec(&over_table, ()).await.unwrap();
+    assert!(rows.is_empty());
+    for sql in [
+        "DROP TABLE w",
+        "SET sql_mode = ''",
+        "CREATE VIEW w AS SELECT a, b FROM fv GROUP BY a",
+        "CREATE VIEW v1 AS SELECT a, b FROM fv GROUP BY a",
+        "SET sql_mode = DEFAULT",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for stmt in [&over_table, &over_dropped] {
+        match c.exec_drop(stmt, ()).await {
+            Err(mysql_async::Error::Server(error)) => {
+                assert_eq!(error.code, 1055, "{}", error.message);
+                assert!(error.message.contains("'elyra.fv.b'"), "{}", error.message);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+/// Rows compared, and grouped by a subquery, on the binary protocol: the
+/// 1241, 1055 and 1136 MySQL 8.4.3 gives at `COM_STMT_PREPARE`, and the rows
+/// of the statements it accepts.
+#[tokio::test]
+async fn row_comparisons_and_grouped_subqueries_prepared() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE rt (id INT PRIMARY KEY, a INT, b INT)",
+        "INSERT INTO rt VALUES (1,1,1),(2,1,NULL),(3,NULL,1),(4,2,3)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    for (sql, code) in [
+        ("SELECT id FROM rt WHERE (a, b) = (?, ?, ?)", 1241),
+        ("SELECT id FROM rt WHERE (a, b) < (SELECT ?)", 1241),
+        (
+            "SELECT (SELECT MAX(x.b) FROM rt x WHERE x.a = rt.a) m, id FROM rt GROUP BY m",
+            1055,
+        ),
+        ("INSERT INTO rt SELECT ?, 2", 1136),
+        ("INSERT INTO rt (id, a) VALUES (?, ?), (?)", 1136),
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(error)) => assert_eq!(error.code, code, "{sql}"),
+            other => panic!("{sql}: {other:?}"),
+        }
+    }
+    let ids: Vec<i64> = c
+        .exec("SELECT id FROM rt WHERE (a, b) = (?, ?)", (1, 1))
+        .await
+        .unwrap();
+    assert_eq!(ids, [1]);
+    let ids: Vec<i64> = c
+        .exec(
+            "SELECT id FROM rt WHERE (a, b) > (?, ?) ORDER BY id",
+            (1, 0),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ids, [1, 4]);
+    let compared: Vec<(i64, Option<i64>)> = c
+        .exec("SELECT id, (a, b) >= (?, 1) FROM rt ORDER BY id", (1,))
+        .await
+        .unwrap();
+    assert_eq!(compared, [(1, Some(1)), (2, None), (3, None), (4, Some(1))]);
+    let groups: Vec<(Option<i64>, i64)> = c
+        .exec(
+            "SELECT (SELECT MAX(x.b) FROM rt x WHERE x.a = rt.a) m, COUNT(*) FROM rt \
+             WHERE id > ? GROUP BY m ORDER BY m",
+            (0,),
+        )
+        .await
+        .unwrap();
+    assert_eq!(groups, [(None, 1), (Some(1), 2), (Some(3), 1)]);
+}
+
+/// Each result set of `result` as its first column's values, then the error
+/// that ended it.
+async fn sets_then_error<P: mysql_async::prelude::Protocol>(
+    mut result: mysql_async::QueryResult<'_, '_, P>,
+) -> (Vec<Vec<String>>, Option<mysql_async::ServerError>) {
+    let mut sets = Vec::new();
+    loop {
+        let mut rows = Vec::new();
+        loop {
+            match result.next().await {
+                Ok(Some(row)) => rows.push(row.get::<String, _>(0).unwrap()),
+                Ok(None) => break,
+                Err(mysql_async::Error::Server(e)) => {
+                    sets.extend((!rows.is_empty()).then_some(rows));
+                    return (sets, Some(e));
+                }
+                Err(e) => panic!("{e}"),
+            }
+        }
+        sets.push(rows);
+        if result.is_empty() {
+            // The driver keeps the error that ended the results for the
+            // connection's next use.
+            return match result.drop_result().await {
+                Err(mysql_async::Error::Server(e)) => (sets, Some(e)),
+                other => {
+                    other.unwrap();
+                    (sets, None)
+                }
+            };
+        }
+    }
+}
+
+/// A `CALL` that fails has sent the result sets of the statements before,
+/// and then sends the error, as MySQL does: it sent the error alone. Text and
+/// binary protocols, a nested `CALL`, and one among several statements.
+#[tokio::test]
+async fn a_failing_call_returns_its_result_sets_and_then_the_error() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE PROCEDURE pf() BEGIN SELECT 'one'; SELECT 'two'; \
+         SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'three', MYSQL_ERRNO = 5000; SELECT 'four'; END",
+        "CREATE PROCEDURE pn() BEGIN SELECT 'outer'; CALL pf(); SELECT 'never'; END",
+        "CREATE PROCEDURE p0() SIGNAL SQLSTATE 'AB123' SET MESSAGE_TEXT = 'alone'",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let sets = |names: &[&str]| -> Vec<Vec<String>> {
+        names.iter().map(|n| vec![n.to_string()]).collect()
+    };
+    for (call, want) in [
+        ("CALL pf()", sets(&["one", "two"])),
+        ("CALL pn()", sets(&["outer", "one", "two"])),
+    ] {
+        for binary in [false, true] {
+            let (got, error) = if binary {
+                sets_then_error(c.exec_iter(call, ()).await.unwrap()).await
+            } else {
+                sets_then_error(c.query_iter(call).await.unwrap()).await
+            };
+            assert_eq!(got, want, "{call}, binary: {binary}");
+            let error = error.expect("an error");
+            assert_eq!((error.code, error.state.as_str()), (5000, "45000"));
+            assert_eq!(error.message, "three");
+        }
+    }
+    let result = c
+        .query_iter("SELECT 'zero'; CALL pf(); SELECT 'five'")
+        .await;
+    let (got, error) = sets_then_error(result.unwrap()).await;
+    assert_eq!(got, sets(&["zero", "one", "two"]));
+    assert_eq!(error.expect("an error").code, 5000);
+    // Nothing of them is left for the next statement's error.
+    for binary in [false, true] {
+        let error = if binary {
+            c.exec_drop("CALL p0()", ()).await
+        } else {
+            c.query_drop("CALL p0()").await
+        };
+        match error {
+            Err(mysql_async::Error::Server(e)) => {
+                assert_eq!((e.code, e.state.as_str()), (1644, "AB123"));
+                assert_eq!(e.message, "alone");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let one: Option<i64> = c.query_first("SELECT 1").await.unwrap();
+    assert_eq!(one, Some(1));
+}
+
+/// `SIGNAL`, `RESIGNAL` and `GET DIAGNOSTICS` cannot be prepared (1295), and
+/// a prepared write whose BEFORE trigger signals is refused whole.
+#[tokio::test]
+async fn signals_over_the_binary_protocol() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "SIGNAL SQLSTATE '45000'",
+        "RESIGNAL",
+        "GET DIAGNOSTICS @n = NUMBER",
+    ] {
+        match c.prep(sql).await {
+            Err(mysql_async::Error::Server(e)) => {
+                assert_eq!((e.code, e.state.as_str()), (1295, "HY000"), "{sql}")
+            }
+            other => panic!("{sql}: {:?}", other.map(|_| ())),
+        }
+    }
+    for sql in [
+        "CREATE TABLE sg (id INT PRIMARY KEY, v INT)",
+        "CREATE TRIGGER sg_bi BEFORE INSERT ON sg FOR EACH ROW BEGIN \
+         IF NEW.v < 0 THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'negative'; END IF; \
+         SET NEW.v = NEW.v + 1; END",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let insert = c
+        .prep("INSERT INTO sg VALUES (?, ?), (?, ?)")
+        .await
+        .unwrap();
+    c.exec_drop(&insert, (1, 1, 2, 2)).await.unwrap();
+    match c.exec_drop(&insert, (3, 3, 4, -4)).await {
+        Err(mysql_async::Error::Server(e)) => {
+            assert_eq!((e.code, e.state.as_str()), (1644, "45000"));
+            assert_eq!(e.message, "negative");
+        }
+        other => panic!("{other:?}"),
+    }
+    let rows: Vec<(i64, i64)> = c.query("SELECT * FROM sg ORDER BY id").await.unwrap();
+    assert_eq!(rows, [(1, 2), (2, 3)]);
+}
+
+/// The engine names an error's SQLSTATE in the diagnostics area, the wire in
+/// the packet: from a table each, which agree on every code of both.
+#[test]
+fn the_engines_and_the_wires_sqlstates_agree() {
+    let mut compared = 0;
+    for code in 1000..=4200u16 {
+        // The wire's table has the codes of an older MySQL.
+        let kind = elyra_wire::ErrorKind::from(code);
+        if kind as u16 == code {
+            let state = elyra_core::sqlstate_of(code);
+            assert_eq!(state, kind.sqlstate(), "{code}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 800, "{compared}");
+}
+
+/// `COALESCE`, `IFNULL`, `IF`, `CASE`, `GREATEST` and `LEAST` give one type
+/// whichever argument they return, and every value as that type. The column
+/// was typed by its first value and the rest left as they were, so
+/// `COALESCE(d, dt)` over a DATE and a DATETIME, or `IFNULL(n, 'none')`,
+/// ended the connection at the first row of the other type.
+///
+/// The statements, types and rows are MySQL 8.4.3's, over both protocols.
+#[tokio::test]
+async fn mixed_argument_types_match_mysql() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    let mut wrong = Vec::new();
+    for line in include_str!("data/common_types.tsv").lines() {
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(setup) = line.strip_prefix('!') {
+            c.query_drop(setup).await.unwrap();
+            continue;
+        }
+        let mut fields = line.split('\t');
+        let (sql, types, want) = (
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+            fields.next().unwrap(),
+        );
+        let mut result = c.query_iter(sql).await.unwrap();
+        let got_types = result
+            .columns_ref()
+            .iter()
+            .map(|c| (c.column_type() as u8).to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let rows: Vec<mysql_async::Row> = result
+            .collect()
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let count = rows.len();
+        let got = rows
+            .into_iter()
+            .map(|row| {
+                row.unwrap()
+                    .into_iter()
+                    .map(|v| match v {
+                        mysql_async::Value::NULL => "NULL".to_string(),
+                        mysql_async::Value::Bytes(b) => String::from_utf8(b).unwrap(),
+                        other => format!("{other:?}"),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("|")
+            })
+            .collect::<Vec<_>>()
+            .join(";");
+        if got != want || got_types != types {
+            wrong.push(format!(
+                "{sql}\n  want {types} {want}\n  got  {got_types} {got}"
+            ));
+        }
+        // The binary protocol sends a value only as wide as its column's type.
+        let prepared: Vec<mysql_async::Row> = c
+            .exec(sql, ())
+            .await
+            .unwrap_or_else(|e| panic!("prepared {sql}: {e}"));
+        assert_eq!(prepared.len(), count, "prepared {sql}");
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} differ:\n{}",
+        wrong.len(),
+        wrong.join("\n")
+    );
+}
+
+/// `NOW(6)` and the like, a column default included, read the statement's
+/// instant in the session's time zone. With a precision they were read anew
+/// for every row, and in UTC whatever `time_zone` said.
+#[tokio::test]
+async fn the_clock_with_a_precision_is_the_statements() {
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "SET time_zone = '+05:00'",
+        "CREATE TABLE ck (id INT PRIMARY KEY, a DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6), \
+         b DATETIME DEFAULT CURRENT_TIMESTAMP, \
+         c DATETIME(3) DEFAULT CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3), d DATETIME(6))",
+        "INSERT INTO ck (id) VALUES (1), (2), (3)",
+        "UPDATE ck SET d = NOW(6)",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let distinct: (u64, u64, u64) = c
+        .query_first("SELECT COUNT(DISTINCT a), COUNT(DISTINCT c), COUNT(DISTINCT d) FROM ck")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(distinct, (1, 1, 1));
+    let hours = "ROUND(TIMESTAMPDIFF(SECOND, UTC_TIMESTAMP(), {}) / 3600)";
+    for e in [
+        "a",
+        "b",
+        "c",
+        "d",
+        "NOW(6)",
+        "LOCALTIME(3)",
+        "SYSDATE()",
+        "SYSDATE(3)",
+    ] {
+        let sql = format!("SELECT {} FROM ck WHERE id = 1", hours.replace("{}", e));
+        let got: Option<String> = c.query_first(&sql).await.unwrap();
+        assert_eq!(got.as_deref(), Some("5"), "{e}");
+        let got: Option<String> = c.exec_first(&sql, ()).await.unwrap();
+        assert_eq!(got.as_deref(), Some("5"), "prepared {e}");
+    }
+    for (sql, name) in [
+        ("SELECT NOW(7)", "now"),
+        ("SELECT CURTIME(9)", "curtime"),
+        ("SELECT SYSDATE(7)", "sysdate"),
+    ] {
+        let err = c.query_drop(sql).await.unwrap_err().to_string();
+        assert!(
+            err.contains("1426") && err.contains(&format!("'{name}'")),
+            "{err}"
+        );
+    }
+}
+
+/// A stored function in a prepared statement: its result has the declared
+/// type in the binary protocol, over no rows too, and many connections call
+/// functions that write at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_functions_over_the_binary_protocol() {
+    use mysql_async::consts::ColumnType::*;
+    let srv = TestServer::start().await;
+    let mut c = srv.conn().await;
+    for sql in [
+        "CREATE TABLE fw (id INT AUTO_INCREMENT PRIMARY KEY, m INT)",
+        "CREATE FUNCTION fi(a INT) RETURNS INT DETERMINISTIC RETURN a * 2",
+        "CREATE FUNCTION fd(a INT) RETURNS DATETIME DETERMINISTIC \
+         RETURN DATE_ADD('2024-01-01', INTERVAL a DAY)",
+        "CREATE FUNCTION fs(a VARCHAR(20)) RETURNS VARCHAR(20) DETERMINISTIC RETURN UPPER(a)",
+        "CREATE FUNCTION fw1(a INT) RETURNS INT BEGIN INSERT INTO fw (m) VALUES (a); \
+         RETURN LAST_INSERT_ID(); END",
+    ] {
+        c.query_drop(sql).await.unwrap();
+    }
+    let query = "SELECT fi(?), CAST(fd(?) AS CHAR), fs(?), fi(1) + 1";
+    let row: (i32, String, String, i64) =
+        c.exec_first(query, (4, 5, "abc")).await.unwrap().unwrap();
+    assert_eq!(row, (8, "2024-01-06 00:00:00".into(), "ABC".into(), 3));
+    let none = c
+        .exec_iter("SELECT fi(id), fd(id), fs(id) FROM fw", ())
+        .await
+        .unwrap();
+    let types: Vec<_> = none.columns_ref().iter().map(|c| c.column_type()).collect();
+    none.drop_result().await.unwrap();
+    assert_eq!(
+        types,
+        [MYSQL_TYPE_LONG, MYSQL_TYPE_DATETIME, MYSQL_TYPE_VAR_STRING]
+    );
+
+    let mut calls = Vec::new();
+    for k in 0..24 {
+        let mut c = srv.conn().await;
+        calls.push(tokio::spawn(async move {
+            for i in 0..10 {
+                let sql = "SELECT m FROM fw WHERE id = ?";
+                let id: i64 = c
+                    .exec_first("SELECT fw1(?)", (k * 100 + i,))
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let m: i32 = c.exec_first(sql, (id,)).await.unwrap().unwrap();
+                assert_eq!(m, k * 100 + i);
+            }
+        }));
+    }
+    for call in calls {
+        call.await.unwrap();
+    }
+    let count: i64 = c
+        .query_first("SELECT COUNT(DISTINCT m) FROM fw")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(count, 240);
 }

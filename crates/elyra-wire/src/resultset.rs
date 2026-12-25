@@ -12,36 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashMap;
 use std::io::{self, Write};
 
 use byteorder::WriteBytesExt;
-use mysql_common::constants::{CapabilityFlags, ColumnFlags, StatusFlags};
+use mysql_common::constants::{CapabilityFlags, StatusFlags};
 use tokio::io::AsyncWrite;
 
 use crate::packet_writer::PacketWriter;
 use crate::value::ToMysqlValue;
 use crate::{writers, OkResponse};
-use crate::{Column, ErrorKind, StatementData};
+use crate::{Column, ErrorCode, StatementData};
 
 /// Convenience type for responding to a client `USE <db>` command.
 pub struct InitWriter<'a, W> {
     pub(crate) client_capabilities: CapabilityFlags,
+    /// The session's status flags, sent in the OK packet.
+    pub(crate) status_flags: StatusFlags,
     pub(crate) writer: &'a mut PacketWriter<W>,
 }
 
 impl<'a, W: 'a + AsyncWrite + Unpin> InitWriter<'a, W> {
     /// Tell client that database context has been changed
     pub async fn ok(self) -> io::Result<()> {
-        writers::write_ok_packet(self.writer, self.client_capabilities, OkResponse::default()).await
+        let ok = OkResponse {
+            status_flags: self.status_flags,
+            ..Default::default()
+        };
+        writers::write_ok_packet(self.writer, self.client_capabilities, ok).await
     }
 
     /// Tell client that there was a problem changing the database context.
     /// Although you can return any valid MySQL error code you probably want
     /// to keep it similar to the MySQL server and issue either a
     /// `ErrorKind::ER_BAD_DB_ERROR` or a `ErrorKind::ER_DBACCESS_DENIED_ERROR`.
-    pub async fn error<E>(self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn error<E>(self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]> + ?Sized,
     {
@@ -88,7 +94,7 @@ impl<'a, W: AsyncWrite + Unpin + 'a> StatementMetaWriter<'a, W> {
     }
 
     /// Reply to the client's `PREPARE` with an error.
-    pub async fn error<E>(self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn error<E>(self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]> + ?Sized,
     {
@@ -98,13 +104,22 @@ impl<'a, W: AsyncWrite + Unpin + 'a> StatementMetaWriter<'a, W> {
 
 enum Finalizer {
     Ok(OkResponse),
-    Eof(StatusFlags),
+    /// The status flags and the warning count.
+    Eof(StatusFlags, u16),
 }
 
 fn add_status_flags(finalizer: &mut Finalizer, status_flags: StatusFlags) {
     match finalizer {
         Finalizer::Ok(response) => response.status_flags |= status_flags,
-        Finalizer::Eof(response_flags) => *response_flags |= status_flags,
+        Finalizer::Eof(response_flags, _) => *response_flags |= status_flags,
+    }
+}
+
+/// Put the statement's warning count in the packet that ends its result set.
+fn set_warnings(finalizer: &mut Finalizer, count: u16) {
+    match finalizer {
+        Finalizer::Ok(response) => response.warnings = count,
+        Finalizer::Eof(_, warnings) => *warnings = count,
     }
 }
 
@@ -156,9 +171,9 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
                 ok_packet.status_flags |= status;
                 writers::write_ok_packet(self.writer, self.client_capabilities, ok_packet).await
             }
-            Some(Finalizer::Eof(mut response_flags)) => {
+            Some(Finalizer::Eof(mut response_flags, warnings)) => {
                 response_flags |= status;
-                writers::write_eof_packet(self.writer, response_flags).await
+                writers::write_eof_packet(self.writer, response_flags, warnings).await
             }
         }
     }
@@ -170,7 +185,30 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     /// See [`RowWriter`](struct.RowWriter.html).
     pub async fn start(mut self, columns: &'a [Column]) -> io::Result<RowWriter<'a, W>> {
         self.finalize(true).await?;
-        RowWriter::new(self, columns).await
+        RowWriter::new(self, Cow::Borrowed(columns), StatusFlags::empty()).await
+    }
+
+    /// [`start`](struct.QueryResultWriter.html#method.start) with `status`
+    /// in the EOF packet after the column definitions (for a client without
+    /// `CLIENT_DEPRECATE_EOF`): MySQL flags a prepared `CALL`'s OUT
+    /// parameters there, `SERVER_PS_OUT_PARAMS | SERVER_MORE_RESULTS_EXISTS`,
+    /// and a client reads them as OUT parameters by that flag.
+    pub async fn start_with_metadata_status(
+        mut self,
+        columns: &'a [Column],
+        status: StatusFlags,
+    ) -> io::Result<RowWriter<'a, W>> {
+        self.finalize(true).await?;
+        RowWriter::new(self, Cow::Borrowed(columns), status).await
+    }
+
+    /// [`start`](struct.QueryResultWriter.html#method.start) with columns the
+    /// writer keeps, so the `QueryResultWriter` it yields back for the next
+    /// resultset does not borrow them: a server that learns each resultset's
+    /// columns only as it runs the statement can loop over several.
+    pub async fn start_owned(mut self, columns: Vec<Column>) -> io::Result<RowWriter<'a, W>> {
+        self.finalize(true).await?;
+        RowWriter::new(self, Cow::Owned(columns), StatusFlags::empty()).await
     }
 
     /// Send an empty resultset response to the client indicating that `rows` rows were affected by
@@ -193,7 +231,7 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
     }
 
     /// Reply to the client's query with an error.
-    pub async fn error<E>(mut self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn error<E>(mut self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]> + ?Sized,
     {
@@ -207,6 +245,27 @@ impl<'a, W: AsyncWrite + Unpin> QueryResultWriter<'a, W> {
         self.client_capabilities.intersects(
             CapabilityFlags::CLIENT_MULTI_RESULTS | CapabilityFlags::CLIENT_PS_MULTI_RESULTS,
         )
+    }
+
+    /// Whether the client set `CLIENT_MULTI_RESULTS` itself: over the
+    /// binary protocol MySQL sends a `CALL`'s result sets only then.
+    pub fn client_multi_results_flag(&self) -> bool {
+        self.client_capabilities
+            .contains(CapabilityFlags::CLIENT_MULTI_RESULTS)
+    }
+
+    /// Whether the client reads a prepared `CALL`'s OUT parameters as a
+    /// result set of their own (`CLIENT_PS_MULTI_RESULTS`).
+    pub fn client_ps_multi_results(&self) -> bool {
+        self.client_capabilities
+            .contains(CapabilityFlags::CLIENT_PS_MULTI_RESULTS)
+    }
+
+    /// Whether the client asked to send several statements in one text
+    /// (`CLIENT_MULTI_STATEMENTS`), which implies several results.
+    pub fn client_multi_statements(&self) -> bool {
+        self.client_capabilities
+            .contains(CapabilityFlags::CLIENT_MULTI_STATEMENTS)
     }
 
     /// Whether the client asked for an UPDATE's matched rows rather than its
@@ -241,7 +300,7 @@ pub struct RowWriter<'a, W: AsyncWrite + Unpin> {
     result: Option<QueryResultWriter<'a, W>>,
     bitmap_len: usize,
     data: Vec<u8>,
-    columns: &'a [Column],
+    columns: Cow<'a, [Column]>,
 
     // next column to write for the current row
     // NOTE: (ab)used to track number of *rows* for a zero-column resultset
@@ -255,7 +314,8 @@ where
 {
     async fn new(
         result: QueryResultWriter<'a, W>,
-        columns: &'a [Column],
+        columns: Cow<'a, [Column]>,
+        metadata_status: StatusFlags,
     ) -> io::Result<RowWriter<'a, W>> {
         let bitmap_len = (columns.len() + 7 + 2) / 8;
         let client_capabilities = result.client_capabilities;
@@ -270,17 +330,18 @@ where
 
             finished: false,
         };
-        rw.start().await?;
+        rw.start(metadata_status).await?;
         Ok(rw)
     }
 
     #[inline]
-    async fn start(&mut self) -> io::Result<()> {
+    async fn start(&mut self, metadata_status: StatusFlags) -> io::Result<()> {
         if !self.columns.is_empty() {
             writers::column_definitions(
-                self.columns,
+                &*self.columns,
                 self.result.as_mut().unwrap().writer,
                 self.client_capabilities,
+                metadata_status,
             )
             .await?;
         }
@@ -309,9 +370,9 @@ where
 
         if self.result.as_mut().unwrap().is_bin {
             if self.col == 0 {
-                self.result.as_mut().unwrap().writer.write_u8(0x00)?;
-
-                // leave space for nullmap
+                // Leave space for the NULL bitmap. The row's header byte is
+                // written with the row in `end_row`, so a row that fails part
+                // way has written nothing yet (see `discard_row`).
                 self.data.resize(self.bitmap_len, 0);
             }
 
@@ -322,17 +383,13 @@ where
                 )
             })?;
             if v.is_null() {
-                if c.colflags.contains(ColumnFlags::NOT_NULL_FLAG) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "given NULL value for NOT NULL column",
-                    ));
-                } else {
-                    // https://web.archive.org/web/20170404144156/https://dev.mysql.com/doc/internals/en/null-bitmap.html
-                    // NULL-bitmap-byte = ((field-pos + offset) / 8)
-                    // NULL-bitmap-bit  = ((field-pos + offset) % 8)
-                    self.data[(self.col + 2) / 8] |= 1u8 << ((self.col + 2) % 8);
-                }
+                // A NULL is sent as one even in a column described NOT NULL:
+                // the description is wrong then, and refusing the row closed
+                // the client's connection over it.
+                // https://web.archive.org/web/20170404144156/https://dev.mysql.com/doc/internals/en/null-bitmap.html
+                // NULL-bitmap-byte = ((field-pos + offset) / 8)
+                // NULL-bitmap-bit  = ((field-pos + offset) % 8)
+                self.data[(self.col + 2) / 8] |= 1u8 << ((self.col + 2) % 8);
             } else {
                 v.to_mysql_bin(&mut self.data, c)?;
             }
@@ -358,17 +415,29 @@ where
         }
 
         if self.result.as_mut().unwrap().is_bin {
-            self.result
-                .as_mut()
-                .unwrap()
-                .writer
-                .write_all(&self.data[..])?;
+            let writer = &mut self.result.as_mut().unwrap().writer;
+            writer.write_u8(0x00)?;
+            writer.write_all(&self.data[..])?;
             self.data.clear();
         }
         self.result.as_mut().unwrap().writer.end_packet().await?;
         self.col = 0;
 
         Ok(())
+    }
+
+    /// Drop the row being written, so an error can be sent in its place.
+    /// Possible over the binary protocol, which holds a row until it is
+    /// complete; a text row is written as it goes, and `false` says so. A
+    /// value a column could not be sent as used to end the connection
+    /// instead, part way through a row.
+    pub fn discard_row(&mut self) -> bool {
+        if self.columns.is_empty() || !self.result.as_ref().is_some_and(|r| r.is_bin) {
+            return false;
+        }
+        self.data.clear();
+        self.col = 0;
+        true
     }
 
     /// Write a single row as a part of this resultset.
@@ -424,7 +493,8 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
                 self.result.as_mut().unwrap().last_end = Some(Finalizer::Ok(resp));
             } else {
                 // we wrote out at least one row
-                self.result.as_mut().unwrap().last_end = Some(Finalizer::Eof(StatusFlags::empty()));
+                self.result.as_mut().unwrap().last_end =
+                    Some(Finalizer::Eof(StatusFlags::empty(), 0));
             }
         }
 
@@ -434,6 +504,36 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
     /// Indicate to the client that no more rows are coming.
     pub async fn finish(self) -> io::Result<()> {
         self.finish_with_info("").await
+    }
+
+    /// Finish the result set with connection status flags and the
+    /// statement's warning count on its terminating EOF/OK packet.
+    pub async fn finish_with_status_warnings(
+        mut self,
+        status_flags: StatusFlags,
+        warnings: u16,
+    ) -> io::Result<()> {
+        self.finish_inner("", true).await?;
+        if let Some(finalizer) = self.result.as_mut().unwrap().last_end.as_mut() {
+            add_status_flags(finalizer, status_flags);
+            set_warnings(finalizer, warnings);
+        }
+        self.result.take().unwrap().no_more_results().await
+    }
+
+    /// [`finish_with_status_warnings`](Self::finish_with_status_warnings),
+    /// leaving the writer open for another resultset.
+    pub async fn finish_one_with_status_warnings(
+        mut self,
+        status_flags: StatusFlags,
+        warnings: u16,
+    ) -> io::Result<QueryResultWriter<'a, W>> {
+        self.finish_inner("", true).await?;
+        if let Some(finalizer) = self.result.as_mut().unwrap().last_end.as_mut() {
+            add_status_flags(finalizer, status_flags);
+            set_warnings(finalizer, warnings);
+        }
+        Ok(self.result.take().unwrap())
     }
 
     /// Finish the result set with connection status flags on its terminating
@@ -486,7 +586,7 @@ impl<'a, W: AsyncWrite + Unpin + 'a> RowWriter<'a, W> {
     }
 
     /// End this resultset response, and indicate to the client there was an error.
-    pub async fn finish_error<E>(mut self, kind: ErrorKind, msg: &E) -> io::Result<()>
+    pub async fn finish_error<E>(mut self, kind: impl Into<ErrorCode>, msg: &E) -> io::Result<()>
     where
         E: Borrow<[u8]>,
     {
@@ -504,15 +604,17 @@ mod status_tests {
     fn result_finalizers_preserve_connection_status() {
         let status = StatusFlags::SERVER_STATUS_IN_TRANS;
 
-        let mut eof = Finalizer::Eof(StatusFlags::empty());
+        let mut eof = Finalizer::Eof(StatusFlags::empty(), 0);
         add_status_flags(&mut eof, status);
         assert!(matches!(
             eof,
-            Finalizer::Eof(flags) if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
+            Finalizer::Eof(flags, _) if flags.contains(StatusFlags::SERVER_STATUS_IN_TRANS)
         ));
 
         let mut ok = Finalizer::Ok(OkResponse::default());
         add_status_flags(&mut ok, status);
+        set_warnings(&mut ok, 3);
+        assert!(matches!(&ok, Finalizer::Ok(response) if response.warnings == 3));
         assert!(matches!(
             ok,
             Finalizer::Ok(response)

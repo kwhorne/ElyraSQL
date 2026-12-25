@@ -5,6 +5,8 @@
 //! [`GroupAggregator`] (the OLAP path in `exec`). The mergeable aggregation
 //! kernel itself lives in `elyra-olap`.
 
+use crate::collationfn;
+use crate::predicate::KeyForm;
 use elyra_core::{ColumnDef, ColumnType, Error, Result, Schema, Value};
 use elyra_olap::{AggFunc, AggSpec, GroupAggregator};
 use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem};
@@ -18,6 +20,9 @@ enum OutCol {
     Column(usize),
     Agg(usize),
     Computed(Box<Expr>),
+    /// An expression that is grouped by and is another value each time
+    /// (`RAND() > 0.5`): what the group has, at its place in the row read.
+    Key(usize, Box<Expr>),
 }
 
 /// A planned aggregation: group columns, aggregates, output layout and schema.
@@ -90,7 +95,8 @@ impl AggPlan {
     /// aggregates -- so its value is just the matching row count, which a
     /// covering index can supply without fetching any rows.
     pub fn is_count_star_only(&self) -> bool {
-        self.group_cols.is_empty()
+        !self.reads_sample()
+            && self.group_cols.is_empty()
             && self.arg_exprs.is_empty()
             && self.aggs.len() == 1
             && matches!(self.aggs[0].func, elyra_olap::AggFunc::CountStar)
@@ -155,7 +161,7 @@ impl AggPlan {
         let gc = self.group_cols[0];
         if self.plan.iter().any(|column| match column {
             OutCol::Column(index) => *index != gc,
-            OutCol::Computed(_) => true,
+            OutCol::Computed(_) | OutCol::Key(..) => true,
             OutCol::Agg(_) => false,
         }) {
             return None;
@@ -243,9 +249,50 @@ impl AggPlan {
             .iter()
             .filter_map(|column| match column {
                 OutCol::Column(index) => Some(*index),
-                OutCol::Agg(_) | OutCol::Computed(_) => None,
+                OutCol::Agg(_) | OutCol::Computed(_) | OutCol::Key(..) => None,
             })
             .collect()
+    }
+
+    /// The select-list expressions computed per group over its sample row
+    /// and the aggregate results, with the schema they read: the input
+    /// columns, then the results (`__agg_i`).
+    pub fn computed_exprs(&self) -> (impl Iterator<Item = &Expr>, &Schema) {
+        let exprs = self.plan.iter().filter_map(|column| match column {
+            OutCol::Computed(expr) | OutCol::Key(_, expr) => Some(&**expr),
+            OutCol::Column(_) | OutCol::Agg(_) => None,
+        });
+        (exprs, &self.eval_schema)
+    }
+
+    /// Whether the output reads a table column of a group's sample row,
+    /// directly or in a computed item (`SELECT a, COUNT(*)` without
+    /// ONLY_FULL_GROUP_BY, `ANY_VALUE(a)`): a path that keeps no row of the
+    /// table cannot answer it. An expression that cannot be resolved counts.
+    pub fn reads_sample(&self) -> bool {
+        let base = self.input_schema.columns.len();
+        self.plan.iter().any(|column| match column {
+            OutCol::Column(_) | OutCol::Key(..) => true,
+            OutCol::Agg(_) => false,
+            OutCol::Computed(expr) => {
+                let mut reads = false;
+                let _ = sqlparser::ast::visit_expressions(&**expr, |e| {
+                    let parts = match e {
+                        Expr::Identifier(id) => std::slice::from_ref(id),
+                        Expr::CompoundIdentifier(parts) => parts.as_slice(),
+                        _ => return std::ops::ControlFlow::Continue(()),
+                    };
+                    match crate::predicate::resolve_index_parts(parts, &self.eval_schema) {
+                        Ok(i) if i >= base => std::ops::ControlFlow::Continue(()),
+                        _ => {
+                            reads = true;
+                            std::ops::ControlFlow::Break(())
+                        }
+                    }
+                });
+                reads
+            }
+        })
     }
 
     /// Append the evaluated argument expressions to a row (if any).
@@ -267,6 +314,11 @@ impl AggPlan {
         Ok(())
     }
 
+    /// The columns the plan gives, whatever the rows are.
+    pub fn out_schema(&self) -> &Schema {
+        &self.out_schema
+    }
+
     /// Finalise an aggregator into output rows in projection order.
     pub fn finalize(&self, agg: GroupAggregator) -> Result<(Schema, Vec<Vec<Value>>)> {
         if agg.json_null_key() {
@@ -277,7 +329,11 @@ impl AggPlan {
         }
         let empty = agg.empty_result();
         let group_by_empty = self.group_cols.is_empty();
-        let groups = agg.into_groups();
+        let mut cut = Vec::new();
+        let groups = agg.into_groups(|value| cut.push(value));
+        for value in cut {
+            crate::diag::warn_or_fail(1260, || format!("Row {value} was cut by GROUP_CONCAT()"))?;
+        }
         let base_len = self.input_schema.columns.len();
 
         let mut out = Vec::with_capacity(groups.len().max(1));
@@ -301,7 +357,8 @@ impl AggPlan {
             .map(|o| match o {
                 OutCol::Column(i) => Ok(sample.get(*i).cloned().unwrap_or(Value::Null)),
                 OutCol::Agg(j) => Ok(results.get(*j).cloned().unwrap_or(Value::Null)),
-                OutCol::Computed(expr) => {
+                OutCol::Key(i, _) if *i < sample.len() => Ok(sample[*i].clone()),
+                OutCol::Computed(expr) | OutCol::Key(_, expr) => {
                     // Row = base input columns of the sample, then the aggregate
                     // results (named `__agg_i` in `eval_schema`).
                     let mut row: Vec<Value> = if sample.len() >= base_len {
@@ -319,9 +376,15 @@ impl AggPlan {
     }
 }
 
-/// Recognise an aggregate function call.
+/// Recognise an aggregate function call. One with `OVER` is a window
+/// function, which is computed for each row (`exec::windows`) and never here:
+/// taken for the aggregate, `COUNT(*) OVER ()` over a derived table collapsed
+/// the rows to one.
 fn agg_of(expr: &Expr) -> Option<(AggFunc, &sqlparser::ast::Function)> {
     let Expr::Function(f) = expr else { return None };
+    if f.over.is_some() {
+        return None;
+    }
     let name = f.name.0.last()?.value.to_ascii_lowercase();
     let func = match name.as_str() {
         "count" => AggFunc::Count,
@@ -346,15 +409,24 @@ fn agg_of(expr: &Expr) -> Option<(AggFunc, &sqlparser::ast::Function)> {
     Some((func, f))
 }
 
+/// Whether `expr` is a call of an aggregate function.
+pub(crate) fn is_aggregate_call(expr: &Expr) -> bool {
+    agg_of(expr).is_some()
+}
+
 pub(crate) fn validate_function_arity(name: &str, arity: usize) -> Result<()> {
     let valid = match name {
         "group_concat" => arity >= 1,
         "facet" => (1..=2).contains(&arity),
         "percentile" | "quantile" | "json_objectagg" => arity == 2,
         "json_arrayagg" => arity == 1,
-        "count" | "sum" | "avg" | "min" | "max" | "stddev" | "std" | "stddev_pop"
-        | "stddev_samp" | "variance" | "var_pop" | "var_samp" | "bit_or" | "bit_and"
-        | "bit_xor" | "median" => arity == 1,
+        // `COUNT(DISTINCT a, b)`; without DISTINCT it is refused with the
+        // call at hand (`check_arguments`).
+        "count" => arity >= 1,
+        "sum" | "avg" | "min" | "max" | "stddev" | "std" | "stddev_pop" | "stddev_samp"
+        | "variance" | "var_pop" | "var_samp" | "bit_or" | "bit_and" | "bit_xor" | "median" => {
+            arity == 1
+        }
         _ => {
             return Err(Error::Unsupported(format!(
                 "unknown aggregate function: {name}"
@@ -523,6 +595,80 @@ fn agg_order(f: &sqlparser::ast::Function) -> Vec<(Expr, bool)> {
     Vec::new()
 }
 
+/// Only `COUNT(DISTINCT ...)` and `GROUP_CONCAT` take several arguments, and
+/// `COUNT(DISTINCT *)` is no call. MySQL's grammar has neither.
+pub(crate) fn check_arguments(f: &sqlparser::ast::Function) -> Result<()> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Ok(());
+    };
+    let name = f.name.0.last().map_or("", |n| n.value.as_str());
+    let distinct = matches!(
+        list.duplicate_treatment,
+        Some(sqlparser::ast::DuplicateTreatment::Distinct)
+    );
+    let takes_distinct = ["count", "sum", "avg", "min", "max", "group_concat"];
+    if distinct && !takes_distinct.iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        let near = f.args.to_string();
+        let near = near.trim_start_matches('(');
+        return Err(Error::Parse(crate::sqllex::syntax_error_text(near, 1)));
+    }
+    let near = match list.args.as_slice() {
+        [FunctionArg::Unnamed(FunctionArgExpr::Wildcard)] if distinct => "*)".to_string(),
+        [_, second, ..] => {
+            let counts = name.eq_ignore_ascii_case("count");
+            let one = [
+                "sum",
+                "avg",
+                "min",
+                "max",
+                "std",
+                "stddev",
+                "stddev_pop",
+                "stddev_samp",
+                "variance",
+                "var_pop",
+                "var_samp",
+                "bit_or",
+                "bit_and",
+                "bit_xor",
+            ];
+            if !(counts && !distinct || one.iter().any(|n| name.eq_ignore_ascii_case(n))) {
+                return Ok(());
+            }
+            format!(", {second}")
+        }
+        _ => return Ok(()),
+    };
+    Err(Error::Parse(crate::sqllex::syntax_error_text(&near, 1)))
+}
+
+/// All of a call's arguments that are expressions.
+fn agg_args(f: &sqlparser::ast::Function) -> Vec<&Expr> {
+    let FunctionArguments::List(list) = &f.args else {
+        return Vec::new();
+    };
+    list.args
+        .iter()
+        .filter_map(|arg| match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) => Some(e),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The digits of the integer `e` is written as, in parentheses or not.
+fn position(e: &Expr) -> Option<&str> {
+    match e {
+        Expr::Nested(e) => position(e),
+        Expr::Value(sqlparser::ast::Value::Number(n, _))
+            if n.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(n)
+        }
+        _ => None,
+    }
+}
+
 fn agg_arg(f: &sqlparser::ast::Function) -> (Option<&Expr>, bool) {
     let FunctionArguments::List(list) = &f.args else {
         return (None, false);
@@ -665,28 +811,78 @@ pub fn build_plan(
                 ty: agg_types[slot].clone(),
                 nullable: true,
                 // `MAX(doc->>'$.s')` keeps the `_bin` of its argument.
-                collation: crate::predicate::derived_collation(expr).unwrap_or(ci),
+                collation: ci,
                 qualifier: Vec::new(),
-                // `MAX(b)` over a `DATETIME(3)` is a `DATETIME(3)` too.
-                result_metadata: elyra_core::ResultColumnMetadata {
-                    fractional_digits: match func {
-                        AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
-                            ident_index(arg, schema)
-                                .and_then(|i| schema.columns[i].result_metadata.fractional_digits)
-                                .or_else(|| crate::predicate::cast_fractional_digits(arg))
-                        }),
-                        _ => None,
-                    },
-                    // `MIN(y)` over a YEAR is a YEAR.
-                    year: matches!(func, AggFunc::Min | AggFunc::Max)
-                        && agg_arg(f).0.is_some_and(|arg| {
-                            ident_index(arg, schema)
-                                .is_some_and(|i| schema.columns[i].result_metadata.year)
-                                || crate::predicate::is_year_expr(arg)
-                        }),
-                    ..Default::default()
+                // `MAX(b)` over a `DATETIME(3)` is a `DATETIME(3)` too, and
+                // `MAX(v + INTERVAL 1 DAY)` over a VARCHAR an interval's text.
+                result_metadata: {
+                    let metadata = elyra_core::ResultColumnMetadata {
+                        fractional_digits: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                                ident_index(arg, schema)
+                                    .and_then(|i| {
+                                        schema.columns[i].result_metadata.fractional_digits
+                                    })
+                                    .or_else(|| crate::predicate::cast_fractional_digits(arg))
+                            }),
+                            _ => None,
+                        },
+                        // `MIN(y)` over a YEAR is a YEAR.
+                        year: matches!(func, AggFunc::Min | AggFunc::Max)
+                            && agg_arg(f).0.is_some_and(|arg| {
+                                ident_index(arg, schema)
+                                    .is_some_and(|i| schema.columns[i].result_metadata.year)
+                                    || crate::predicate::is_year_expr(arg)
+                            }),
+                        bit: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                                ident_index(arg, schema)
+                                    .and_then(|i| schema.columns[i].result_metadata.bit)
+                            }),
+                            _ => None,
+                        },
+                        // `MAX(t)` over a TINYINT or an INT is one too.
+                        declared_int: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f).0.and_then(|arg| {
+                                ident_index(arg, schema)
+                                    .and_then(|i| schema.columns[i].result_metadata.declared_int)
+                            }),
+                            _ => None,
+                        },
+                        // `MIN(d)` over a DECIMAL UNSIGNED is one, without the
+                        // zeros of a ZEROFILL.
+                        number: match func {
+                            AggFunc::Min | AggFunc::Max => agg_arg(f)
+                                .0
+                                .and_then(|arg| ident_index(arg, schema))
+                                .and_then(|i| schema.columns[i].result_metadata.number)
+                                .map(elyra_core::DeclaredNumber::of_value),
+                            _ => None,
+                        },
+                        ..Default::default()
+                    };
+                    let mut metadata = metadata;
+                    if let (AggFunc::Min | AggFunc::Max, Some(arg)) = (func, agg_arg(f).0) {
+                        if let Some(typed) = crate::hybrid::column_type(arg, &|e| {
+                            ident_index(e, schema).map(|i| schema.columns[i].clone())
+                        }) {
+                            crate::hybrid::describe(&mut metadata, &typed);
+                            crate::hybrid::store_bit(&mut metadata);
+                        }
+                    }
+                    match (func, agg_arg(f).0) {
+                        (AggFunc::Min | AggFunc::Max, Some(arg)) => {
+                            crate::predicate::with_interval_text(
+                                arg,
+                                &|e| ident_index(e, schema).map(|i| schema.columns[i].clone()),
+                                metadata,
+                            )
+                        }
+                        _ => metadata,
+                    }
                 },
             });
+            describe_last(&mut out_cols, expr, schema);
             plan.push(OutCol::Agg(slot));
             continue;
         }
@@ -709,22 +905,48 @@ pub fn build_plan(
                     name: alias.unwrap_or_else(|| expr.to_string()),
                     ty: infer_computed_type(expr, schema),
                     nullable: true,
-                    collation: crate::predicate::explicit_collation(expr)
-                        .or_else(|| crate::predicate::derived_collation(expr))
-                        .unwrap_or(ci),
+                    collation: ci,
                     qualifier: Vec::new(),
                     // `YEAR(d)` here is an integer: grouped, MySQL sends it
-                    // as one, not as a YEAR.
-                    result_metadata: elyra_core::ResultColumnMetadata {
-                        hybrid: crate::predicate::is_hybrid_expr(expr),
-                        fractional_digits: crate::predicate::fractional_digits_with(expr, &|arg| {
-                            ident_index(arg, schema)
-                                .map(|i| crate::predicate::column_precision(&schema.columns[i]))
-                        }),
-                        ..Default::default()
+                    // as one, not as a YEAR. `v + INTERVAL 1 DAY` over a
+                    // grouped VARCHAR is a VARCHAR(29), as MySQL's temporary
+                    // table makes it, no longer the STRING.
+                    result_metadata: {
+                        let metadata = elyra_core::ResultColumnMetadata {
+                            hybrid: crate::predicate::is_hybrid_expr(expr),
+                            fractional_digits: crate::predicate::fractional_digits_with(
+                                expr,
+                                &|arg| ident_index(arg, schema).map(|i| schema.columns[i].clone()),
+                            ),
+                            ..Default::default()
+                        };
+                        if crate::predicate::is_interval_text(expr, &|arg| {
+                            ident_index(arg, schema).map(|i| schema.columns[i].clone())
+                        }) {
+                            crate::predicate::stored_interval_text(metadata)
+                        } else {
+                            metadata
+                        }
                     },
                 });
-                plan.push(OutCol::Computed(Box::new(expr.clone())));
+                settle_hybrid(&mut out_cols, expr, &|e| {
+                    ident_index(e, schema).map(|i| schema.columns[i].clone())
+                });
+                // An integer in MySQL's temporary table.
+                if let Some(column) = out_cols.last_mut() {
+                    column.result_metadata.bit_item = None;
+                }
+                describe_last(&mut out_cols, expr, schema);
+                let key = group_cols.iter().find(|&&at| {
+                    at.checked_sub(schema.columns.len())
+                        .and_then(|at| arg_exprs.get(at))
+                        .is_some_and(|key| key == expr)
+                });
+                let random = crate::predicate::is_random(expr) || crate::storedfn::calls(expr);
+                plan.push(match key {
+                    Some(at) if random => OutCol::Key(*at, Box::new(expr.clone())),
+                    _ => OutCol::Computed(Box::new(expr.clone())),
+                });
             }
             continue;
         }
@@ -734,16 +956,34 @@ pub fn build_plan(
         // `__agg_i` reference and evaluate the rest per group.
         let rewritten =
             rewrite_aggregates(expr, schema, &mut aggs, &mut arg_exprs, &mut agg_types)?;
+        // MySQL's type where its rules give a number; the values are
+        // encoded to it on the wire.
+        let ty = crate::viewtype::numeric_result_type(expr, &|e| {
+            ident_index(e, schema).map(|i| schema.columns[i].ty.clone())
+        })
+        .unwrap_or_else(|| infer_computed_type(expr, schema));
         out_cols.push(ColumnDef {
             name: alias.unwrap_or_else(|| expr.to_string()),
-            ty: infer_computed_type(expr, schema),
+            ty,
             nullable: true,
-            collation: crate::predicate::explicit_collation(expr)
-                .or_else(|| crate::predicate::derived_collation(expr))
-                .unwrap_or(ci),
+            collation: ci,
             qualifier: Vec::new(),
-            result_metadata: Default::default(),
+            // `MAX(v) + INTERVAL 1 DAY` over a VARCHAR is an interval's text.
+            result_metadata: crate::predicate::with_interval_text(
+                expr,
+                &|arg| ident_index(arg, schema).map(|i| schema.columns[i].clone()),
+                Default::default(),
+            ),
         });
+        // `COALESCE(MAX(d), MAX(dt))`: over the types of the aggregates.
+        settle_hybrid(&mut out_cols, &rewritten, &|e| match e {
+            Expr::Identifier(id) if id.value.starts_with("__agg_") => {
+                let slot: usize = id.value["__agg_".len()..].parse().ok()?;
+                aggregate_column(slot, &aggs, &arg_exprs, &agg_types, schema)
+            }
+            _ => ident_index(e, schema).map(|i| schema.columns[i].clone()),
+        });
+        describe_last(&mut out_cols, expr, schema);
         plan.push(OutCol::Computed(Box::new(rewritten)));
     }
 
@@ -751,31 +991,20 @@ pub fn build_plan(
     // `__agg_i` column per aggregate.
     let mut eval_schema = schema.clone();
     for (i, t) in agg_types.iter().enumerate() {
-        eval_schema.columns.push(ColumnDef {
-            name: format!("__agg_{i}"),
-            ty: t.clone(),
-            nullable: true,
-            collation: ci,
-            qualifier: Vec::new(),
-            result_metadata: Default::default(),
-        });
+        eval_schema.columns.push(
+            aggregate_column(i, &aggs, &arg_exprs, &agg_types, schema)
+                .unwrap_or_else(|| ColumnDef::new(format!("__agg_{i}"), t.clone(), true)),
+        );
     }
 
     let group_collations: Vec<elyra_core::Collation> = group_cols
         .iter()
         .map(|&c| match schema.columns.get(c) {
             Some(col) => col.collation,
-            // An appended computed group column has no stored collation: an
-            // explicit `COLLATE` gives it one, or the function computing it
-            // (`GROUP BY doc->>'$.s'` groups under `utf8mb4_bin`), else
-            // case-insensitive.
+            // An appended computed group column has that of its expression.
             None => arg_exprs
                 .get(c - schema.columns.len())
-                .and_then(|e| {
-                    crate::predicate::explicit_collation(e)
-                        .or_else(|| crate::predicate::derived_collation(e))
-                })
-                .unwrap_or(elyra_core::Collation::Ci),
+                .map_or(ci, |e| collationfn::of(e, schema)),
         })
         .collect();
     let out_tables = plan
@@ -787,7 +1016,7 @@ pub fn build_plan(
                 .map(str::to_owned)
                 .or_else(|| column.qualifier.last().cloned())
                 .unwrap_or_default(),
-            OutCol::Agg(_) | OutCol::Computed(_) => String::new(),
+            OutCol::Agg(_) | OutCol::Computed(_) | OutCol::Key(..) => String::new(),
         })
         .collect();
     for column in &mut out_cols {
@@ -808,6 +1037,134 @@ pub fn build_plan(
 /// Register an aggregate call, returning its slot in `aggs` (its type is pushed
 /// to `agg_types`). Shared by bare aggregates and aggregates nested in
 /// expressions.
+/// The argument a numeric aggregate reads in place of `e`, a column of an
+/// interval's text that is still the interval (a merged derived table's,
+/// view's or CTE's): its date's number, as MySQL's `SUM`, `AVG`, `STD`,
+/// `VAR_*` and `BIT_*` read the interval (`SUM(x)` over 2024-02-01 and
+/// 2024-02-29 05:06:07 is 20240249290808), a DOUBLE but for the bit
+/// aggregates. Its text's number was summed: 4048. `DISTINCT` reads the
+/// text MySQL wrote to a temporary table, as `MIN`/`MAX` return it.
+fn interval_number(func: AggFunc, distinct: bool, e: &Expr, schema: &Schema) -> Option<Expr> {
+    use sqlparser::ast::{BinaryOperator, CastKind, DataType, Value as SqlValue};
+    let numeric = matches!(
+        func,
+        AggFunc::Sum
+            | AggFunc::Avg
+            | AggFunc::StddevPop
+            | AggFunc::StddevSamp
+            | AggFunc::VarPop
+            | AggFunc::VarSamp
+    );
+    let bits = matches!(func, AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor);
+    let item = ident_index(e, schema).is_some_and(|ci| {
+        let column = &schema.columns[ci];
+        column.ty == ColumnType::Text
+            && column.result_metadata.interval_text == Some(elyra_core::IntervalText::Item)
+    });
+    // The distinct numbers of an ENUM or SET, which are otherwise read where
+    // they are added up.
+    let member = distinct && matches!(KeyForm::of(e, schema), KeyForm::Number(_));
+    if !(numeric || bits) || !(member || (item && !distinct)) {
+        return None;
+    }
+    // `x + 0` reads the text as the interval's date (see
+    // `predicate::member_number`).
+    let number = Expr::BinaryOp {
+        left: Box::new(e.clone()),
+        op: BinaryOperator::Plus,
+        right: Box::new(Expr::Value(SqlValue::Number("0".into(), false))),
+    };
+    Some(if bits {
+        number
+    } else {
+        Expr::Cast {
+            kind: CastKind::Cast,
+            expr: Box::new(number),
+            data_type: DataType::Double,
+            format: None,
+        }
+    })
+}
+
+/// Whether the aggregate `f` has an `ORDER BY`: `GROUP_CONCAT(b ORDER BY id)`
+/// joins a BIT's digits, which MySQL has sorted as such.
+fn is_ordered(f: &sqlparser::ast::Function) -> bool {
+    use sqlparser::ast::FunctionArgumentClause;
+    matches!(&f.args, FunctionArguments::List(list)
+        if list.clauses.iter().any(|c| matches!(c, FunctionArgumentClause::OrderBy(_))))
+}
+
+/// The BIT `e` as the value it is in a document: `CAST(e AS JSON)`. `None`
+/// for anything else.
+pub(crate) fn bit_document(e: &Expr, schema: &Schema) -> Option<Expr> {
+    if !crate::hybrid::is_bit(e, schema) {
+        return None;
+    }
+    Some(Expr::Cast {
+        kind: sqlparser::ast::CastKind::Cast,
+        expr: Box::new(e.clone()),
+        data_type: sqlparser::ast::DataType::JSON,
+        format: None,
+    })
+}
+
+/// The argument `e` of `func` as the number the function reads it as, when it
+/// is a string: `e + 0e0`, or `e | 0` for the bits, which gives MySQL's 1292
+/// for one that is not all a number.
+fn text_number(func: AggFunc, e: &Expr, schema: &Schema) -> Result<Option<Expr>> {
+    use sqlparser::ast::{BinaryOperator, Value as SqlValue};
+    let (op, zero) = match func {
+        AggFunc::Sum
+        | AggFunc::Avg
+        | AggFunc::StddevPop
+        | AggFunc::StddevSamp
+        | AggFunc::VarPop
+        | AggFunc::VarSamp => (BinaryOperator::Plus, "0e0"),
+        AggFunc::BitOr | AggFunc::BitAnd | AggFunc::BitXor => (BinaryOperator::BitwiseOr, "0"),
+        AggFunc::JsonArrayAgg => return Ok(bit_document(e, schema)),
+        AggFunc::GroupConcat => {
+            let bytes = crate::hybrid::bit_width(e, schema).is_some();
+            return Ok(
+                (bytes && crate::hybrid::joins_bytes(e)).then(|| Expr::Cast {
+                    kind: sqlparser::ast::CastKind::Cast,
+                    expr: Box::new(e.clone()),
+                    data_type: sqlparser::ast::DataType::Binary(None),
+                    format: None,
+                }),
+            );
+        }
+        _ => return Ok(None),
+    };
+    let bits = zero == "0";
+    let column_of = |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+    if bits && crate::hybrid::expression_type(e, &column_of) == Some(ColumnType::Bytes) {
+        return Err(Error::Unsupported(
+            "BIT_AND, BIT_OR and BIT_XOR over binary strings".into(),
+        ));
+    }
+    // An ENUM or SET is its index.
+    let op = match bits && crate::predicate::is_member_column(e, schema) {
+        true => BinaryOperator::Plus,
+        false => op,
+    };
+    let text = matches!(
+        crate::hybrid::expression_type(e, &column_of),
+        Some(ColumnType::Text | ColumnType::Bytes)
+    );
+    let whole = ident_index(e, schema).is_some_and(|i| {
+        matches!(
+            schema.columns[i].ty,
+            ColumnType::Int | ColumnType::UInt | ColumnType::Bool
+        )
+    });
+    // The bits of any number are those `|` reads.
+    Ok((text || bits && !whole).then(|| Expr::BinaryOp {
+        left: Box::new(Expr::Nested(Box::new(e.clone()))),
+        op,
+        right: Box::new(Expr::Value(SqlValue::Number(zero.into(), false))),
+    }))
+}
+
 fn register_agg(
     mut func: AggFunc,
     f: &sqlparser::ast::Function,
@@ -830,14 +1187,57 @@ fn register_agg(
         }
     };
     validate_function_arity(&name, arity)?;
+    check_arguments(f)?;
     let (arg_expr, distinct) = agg_arg(f);
-    // MySQL's grammar has no DISTINCT for the JSON aggregates (a 1064 there).
-    if distinct && matches!(func, AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg) {
-        return Err(Error::Parse(format!(
-            "DISTINCT is not allowed in {}",
-            name.to_ascii_uppercase()
-        )));
-    }
+    let args = agg_args(f);
+    let several = args.len() > 1 && matches!(func, AggFunc::Count | AggFunc::GroupConcat);
+    let joined;
+    let arg_expr = match func {
+        AggFunc::Count if several => {
+            joined = crate::rowkey::call(&args, schema);
+            Some(&joined)
+        }
+        AggFunc::GroupConcat if several => {
+            let args = args.iter().map(|e| (*e).clone()).collect();
+            joined = crate::sessfn::call_expr("concat", args);
+            Some(&joined)
+        }
+        _ => arg_expr,
+    };
+    let reread;
+    let arg_expr = match arg_expr.and_then(|e| interval_number(func, distinct, e, schema)) {
+        Some(number) => {
+            reread = number;
+            Some(&reread)
+        }
+        // `GROUP_CONCAT(dt)` over a DATETIME(3) writes its three digits.
+        None => match arg_expr {
+            Some(e)
+                if func == AggFunc::GroupConcat
+                    && ident_index(e, schema).is_some_and(|i| {
+                        let digits = schema.columns[i].result_metadata.fractional_digits;
+                        digits.is_some_and(|n| n > 0)
+                    }) =>
+            {
+                reread = crate::sessfn::call_expr("concat", vec![e.clone()]);
+                Some(&reread)
+            }
+            e => e,
+        },
+    };
+    let number;
+    // MySQL has no warning for a string of `SUM(DISTINCT s)`.
+    let read = arg_expr
+        .filter(|_| !distinct && !(func == AggFunc::GroupConcat && is_ordered(f)))
+        .map(|e| text_number(func, e, schema))
+        .transpose()?;
+    let arg_expr = match read.flatten() {
+        Some(e) => {
+            number = e;
+            Some(&number)
+        }
+        None => arg_expr,
+    };
     if arg_expr
         .is_some_and(|expression| contains_aggregate(expression) || contains_window(expression))
     {
@@ -845,6 +1245,7 @@ fn register_agg(
             "aggregate function {name} cannot contain an aggregate or window function"
         )));
     }
+    let mut expression_digits = None;
     let (arg, arg_ty): (Option<usize>, Option<ColumnType>) = match arg_expr {
         None => (None, None),
         Some(e) => match ident_index(e, schema) {
@@ -858,24 +1259,25 @@ fn register_agg(
                 // exact DECIMAL in MySQL, and MIN/MAX of it a BIGINT.
                 // Checked first, so MIN/MAX of an integer expression is BIGINT
                 // rather than a scale-0 DECIMAL.
-                let ty = if is_integer_expr(e, schema) {
+                let column_of =
+                    |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+                let ty = if let Some(typed) = crate::hybrid::column_type(e, &column_of) {
+                    // `MAX(COALESCE(u, 0))` over a BIGINT UNSIGNED is the
+                    // DECIMAL the COALESCE is.
+                    Some(typed.ty)
+                } else if is_integer_expr(e, schema) {
                     Some(ColumnType::Int)
-                } else if matches!(
-                    e,
-                    Expr::BinaryOp {
-                        op: sqlparser::ast::BinaryOperator::BitwiseAnd
-                            | sqlparser::ast::BinaryOperator::BitwiseOr
-                            | sqlparser::ast::BinaryOperator::BitwiseXor
-                            | sqlparser::ast::BinaryOperator::PGBitwiseShiftLeft
-                            | sqlparser::ast::BinaryOperator::PGBitwiseShiftRight,
-                        ..
-                    }
-                ) {
-                    // Bit arithmetic is BIGINT UNSIGNED in MySQL.
-                    Some(ColumnType::UInt)
                 } else {
                     decimal_scale_of(e, schema)
                         .map(|scale| ColumnType::Decimal(MAX_DECIMAL_PRECISION, scale))
+                        .or_else(|| {
+                            let typed = crate::hybrid::expression_typed(e, &column_of)?;
+                            expression_digits = typed.digits;
+                            match typed.ty {
+                                ColumnType::Text | ColumnType::Bytes | ColumnType::Json => None,
+                                ty => Some(ty),
+                            }
+                        })
                 };
                 arg_exprs.push(e.clone());
                 (Some(ci), ty)
@@ -885,11 +1287,17 @@ fn register_agg(
     if func == AggFunc::Count && arg.is_none() {
         func = AggFunc::CountStar;
     }
+    let binary = func == AggFunc::GroupConcat
+        && arg_expr.is_some_and(|e| {
+            collationfn::is_binary_text(e, schema)
+                && (crate::hybrid::joins_bytes(e) || !crate::hybrid::is_bit(e, schema))
+        });
     // A `DATETIME(3)` sums at scale 3, as MySQL's does: its fraction is the
     // number's (`20240115103000.125`).
     let temporal_digits = arg
         .and_then(|ci| schema.columns.get(ci))
         .and_then(|c| c.result_metadata.fractional_digits)
+        .or(expression_digits)
         .unwrap_or(0);
     let ty = match func {
         AggFunc::CountStar | AggFunc::Count => ColumnType::Int,
@@ -919,6 +1327,7 @@ fn register_agg(
         AggFunc::StddevPop | AggFunc::StddevSamp | AggFunc::VarPop | AggFunc::VarSamp => {
             ColumnType::Float
         }
+        AggFunc::GroupConcat if binary => ColumnType::Bytes,
         AggFunc::GroupConcat => ColumnType::Text,
         AggFunc::Facet | AggFunc::JsonArrayAgg | AggFunc::JsonObjectAgg => ColumnType::Json,
         AggFunc::Percentile => ColumnType::Float,
@@ -939,6 +1348,9 @@ fn register_agg(
             Some(ColumnType::Date) | Some(ColumnType::DateTime) | Some(ColumnType::Time) => {
                 ColumnType::Decimal(MAX_DECIMAL_PRECISION, temporal_digits)
             }
+            // Text sums as the numbers it reads as, a DOUBLE in MySQL. Typed
+            // as text, `SUM(v)` over a VARCHAR was sent as a string.
+            Some(ColumnType::Text) | Some(ColumnType::Bytes) => ColumnType::Float,
             other => other.unwrap_or(ColumnType::Float),
         },
         // MIN and MAX return one of their values, so they are typed as the
@@ -951,24 +1363,54 @@ fn register_agg(
         }),
     };
     let mut order = Vec::new();
-    for (e, asc) in agg_order(f) {
-        let idx = match ident_index(&e, schema) {
-            Some(i) => i,
-            None => {
-                let i = schema.columns.len() + arg_exprs.len();
-                arg_exprs.push(e);
-                i
+    let mut order_collations = Vec::new();
+    let mut fed = |e: Expr| match ident_index(&e, schema) {
+        Some(i) => i,
+        None => {
+            let i = schema.columns.len() + arg_exprs.len();
+            arg_exprs.push(e);
+            i
+        }
+    };
+    let mut keys = agg_order(f);
+    if func == AggFunc::GroupConcat {
+        for (e, _) in &mut keys {
+            // `ORDER BY 2` is the second argument.
+            if let Some(n) = position(e) {
+                let argument = n
+                    .parse()
+                    .ok()
+                    .and_then(|n: usize| args.get(n.checked_sub(1)?));
+                *e = argument
+                    .map(|e| (*e).clone())
+                    .ok_or_else(|| Error::UnknownColumnIn(n.to_string(), "order clause"))?;
             }
-        };
-        order.push((idx, asc));
+        }
+        // With DISTINCT alone MySQL gives them in their order.
+        if distinct && keys.is_empty() {
+            keys = args.iter().map(|e| ((*e).clone(), true)).collect();
+        }
     }
-    let collation = arg_expr
-        .and_then(|e| {
-            crate::predicate::explicit_collation(e)
-                .or_else(|| ident_index(e, schema).map(|ci| schema.columns[ci].collation))
-                .or_else(|| crate::predicate::derived_collation(e))
-        })
-        .unwrap_or_default();
+    for (e, asc) in keys {
+        order_collations.push(collationfn::of(&e, schema));
+        // An ENUM or SET by its number.
+        let e = match KeyForm::of(&e, schema) {
+            KeyForm::Number(_) => Expr::BinaryOp {
+                left: Box::new(e),
+                op: sqlparser::ast::BinaryOperator::Plus,
+                right: Box::new(Expr::Value(sqlparser::ast::Value::Number(
+                    "0".into(),
+                    false,
+                ))),
+            },
+            _ => e,
+        };
+        order.push((fed(e), asc));
+    }
+    // `('1', '12')` and `('11', '2')` are two.
+    let distinct_col = (distinct && several && func == AggFunc::GroupConcat)
+        .then(|| fed(crate::rowkey::call(&args, schema)));
+    let collation = arg_expr.map_or_else(Default::default, |e| collationfn::of(e, schema));
     // `JSON_OBJECTAGG(k, v)`: `v` is a second fed column.
     let value_col = match (func, &f.args) {
         (AggFunc::JsonObjectAgg, FunctionArguments::List(list)) => match list.args.get(1) {
@@ -978,6 +1420,8 @@ fn register_agg(
                         "aggregate function {name} cannot contain an aggregate or window function"
                     )));
                 }
+                let document = bit_document(e, schema);
+                let e = document.as_ref().unwrap_or(e);
                 Some(match ident_index(e, schema) {
                     Some(ci) => ci,
                     None => {
@@ -996,12 +1440,15 @@ fn register_agg(
         func,
         arg_col: arg,
         distinct,
+        distinct_col,
+        binary,
         collation,
         separator: agg_separator(f),
         group_concat_max_len: None,
         facet_top: facet_top_of(f),
         percentile: percentile_of(f),
         order,
+        order_collations,
         value_col,
     });
     agg_types.push(ty);
@@ -1009,48 +1456,9 @@ fn register_agg(
 }
 
 /// Does `expr` contain an aggregate function anywhere?
-fn contains_aggregate(expr: &Expr) -> bool {
-    if agg_of(expr).is_some() {
-        return true;
-    }
-    match expr {
-        Expr::Nested(e)
-        | Expr::Collate { expr: e, .. }
-        | Expr::UnaryOp { expr: e, .. }
-        | Expr::Cast { expr: e, .. }
-        | Expr::IsNull(e)
-        | Expr::IsNotNull(e) => contains_aggregate(e),
-        Expr::BinaryOp { left, right, .. } => contains_aggregate(left) || contains_aggregate(right),
-        Expr::Between {
-            expr, low, high, ..
-        } => contains_aggregate(expr) || contains_aggregate(low) || contains_aggregate(high),
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &f.args {
-                list.args.iter().any(|a| match a {
-                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                    | FunctionArg::Named {
-                        arg: FunctionArgExpr::Expr(e),
-                        ..
-                    } => contains_aggregate(e),
-                    _ => false,
-                })
-            } else {
-                false
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            operand.as_deref().is_some_and(contains_aggregate)
-                || conditions.iter().any(contains_aggregate)
-                || results.iter().any(contains_aggregate)
-                || else_result.as_deref().is_some_and(contains_aggregate)
-        }
-        _ => false,
-    }
+pub(crate) fn contains_aggregate(expr: &Expr) -> bool {
+    agg_of(expr).is_some()
+        || crate::operands::of(expr).is_some_and(|ops| ops.into_iter().any(contains_aggregate))
 }
 
 fn contains_window(expr: &Expr) -> bool {
@@ -1099,57 +1507,14 @@ fn rewrite_aggregates(
         return Ok(expr.clone());
     }
     let mut e = expr.clone();
-    match &mut e {
-        Expr::Nested(inner)
-        | Expr::Collate { expr: inner, .. }
-        | Expr::UnaryOp { expr: inner, .. }
-        | Expr::Cast { expr: inner, .. } => {
-            **inner = rewrite_aggregates(inner, schema, aggs, arg_exprs, agg_types)?;
-        }
-        Expr::BinaryOp { left, right, .. } => {
-            **left = rewrite_aggregates(left, schema, aggs, arg_exprs, agg_types)?;
-            **right = rewrite_aggregates(right, schema, aggs, arg_exprs, agg_types)?;
-        }
-        Expr::Function(f) => {
-            if let FunctionArguments::List(list) = &mut f.args {
-                for a in &mut list.args {
-                    match a {
-                        FunctionArg::Unnamed(FunctionArgExpr::Expr(x))
-                        | FunctionArg::Named {
-                            arg: FunctionArgExpr::Expr(x),
-                            ..
-                        } => {
-                            *x = rewrite_aggregates(x, schema, aggs, arg_exprs, agg_types)?;
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Expr::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-        } => {
-            if let Some(o) = operand {
-                **o = rewrite_aggregates(o, schema, aggs, arg_exprs, agg_types)?;
-            }
-            for c in conditions.iter_mut() {
-                *c = rewrite_aggregates(c, schema, aggs, arg_exprs, agg_types)?;
-            }
-            for r in results.iter_mut() {
-                *r = rewrite_aggregates(r, schema, aggs, arg_exprs, agg_types)?;
-            }
-            if let Some(er) = else_result {
-                **er = rewrite_aggregates(er, schema, aggs, arg_exprs, agg_types)?;
-            }
-        }
-        _ => {
-            return Err(Error::Unsupported(
-                "aggregate nested in an unsupported expression".into(),
-            ))
-        }
+    // `contains_aggregate` found one among the operands, so there are some.
+    let Some(ops) = crate::operands::of_mut(&mut e) else {
+        return Err(Error::Unsupported(
+            "aggregate nested in an unsupported expression".into(),
+        ));
+    };
+    for op in ops {
+        *op = rewrite_aggregates(op, schema, aggs, arg_exprs, agg_types)?;
     }
     Ok(e)
 }
@@ -1166,7 +1531,7 @@ const MAX_DECIMAL_PRECISION: u8 = 65;
 /// `MEMBER OF`, `EXISTS` or `TRUE`/`FALSE`. Its value is 1, 0 or NULL, and MySQL
 /// types it as an integer: `SUM(status = 'paid')` is an exact DECIMAL and
 /// `MAX(n > 4)` a BIGINT.
-fn is_predicate(expr: &Expr) -> bool {
+pub(crate) fn is_predicate(expr: &Expr) -> bool {
     use sqlparser::ast::BinaryOperator::*;
     match expr {
         Expr::Nested(e) => is_predicate(e),
@@ -1199,6 +1564,7 @@ fn is_predicate(expr: &Expr) -> bool {
         | Expr::SimilarTo { .. }
         | Expr::Exists { .. }
         | Expr::Value(sqlparser::ast::Value::Boolean(_)) => true,
+        Expr::Function(f) => crate::rowcmp::reads_subqueries(f),
         _ => false,
     }
 }
@@ -1227,6 +1593,8 @@ fn is_integer_function(name: &str) -> bool {
             | "bit_count"
             | "crc32"
             | "to_days"
+            | "to_seconds"
+            | "microsecond"
             | "datediff"
             | "day"
             | "dayofmonth"
@@ -1408,6 +1776,11 @@ fn decimal_scale_of(expr: &Expr, schema: &Schema) -> Option<u8> {
                 None if integral(e) => Some(0),
                 None => None,
             };
+            // No DECIMAL on either side: integers stay integers (`n + 0` is a
+            // BIGINT), but `n / 2` is a DECIMAL, as MySQL divides.
+            if ls.is_none() && rs.is_none() && !matches!(op, Divide) {
+                return None;
+            }
             let (ls, rs) = (scale_of(ls, left), scale_of(rs, right));
             if ls.is_none() && rs.is_none() {
                 return None;
@@ -1511,7 +1884,96 @@ fn second_arg_int(f: &sqlparser::ast::Function) -> Option<i64> {
     }
 }
 
+/// The column the aggregate in `slot` is to an expression over it: of its
+/// type, with the digits `MIN` and `MAX` keep of a DATETIME or TIME column, and
+/// text with the collation of what it is made of.
+fn aggregate_column(
+    slot: usize,
+    aggs: &[AggSpec],
+    arg_exprs: &[Expr],
+    agg_types: &[ColumnType],
+    schema: &Schema,
+) -> Option<ColumnDef> {
+    let ty = agg_types.get(slot)?.clone();
+    let mut column = ColumnDef::new(format!("__agg_{slot}"), ty, true);
+    let spec = aggs.get(slot)?;
+    if let Some(arg) = spec.arg_col {
+        match schema.columns.get(arg) {
+            Some(c) => {
+                column.collation = c.collation;
+                column.result_metadata.coercibility = c.result_metadata.coercibility;
+            }
+            None => collationfn::describe(
+                &mut column,
+                arg_exprs.get(arg - schema.columns.len())?,
+                schema,
+            ),
+        }
+    }
+    if matches!(spec.func, AggFunc::Min | AggFunc::Max) {
+        let arg = spec.arg_col?;
+        match schema.columns.get(arg) {
+            Some(c) => {
+                column.result_metadata.bit = c.result_metadata.bit;
+                column.result_metadata.bit_item = c.result_metadata.bit_item;
+            }
+            None => {
+                let arg = arg_exprs.get(arg - schema.columns.len())?;
+                let column_of =
+                    |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+                if let Some(typed) = crate::hybrid::column_type(arg, &column_of) {
+                    column.result_metadata.bit_item = crate::hybrid::bit_item(&typed);
+                }
+            }
+        }
+        crate::hybrid::store_bit(&mut column.result_metadata);
+        column.result_metadata.fractional_digits = match schema.columns.get(arg) {
+            Some(c) => c.result_metadata.fractional_digits,
+            None => crate::predicate::fractional_digits_with(
+                arg_exprs.get(arg - schema.columns.len())?,
+                &|e| ident_index(e, schema).map(|i| schema.columns[i].clone()),
+            ),
+        };
+    }
+    Some(column)
+}
+
+/// Give the last of `out_cols` the collation of `expr`, which it holds.
+fn describe_last(out_cols: &mut [ColumnDef], expr: &Expr, schema: &Schema) {
+    if let Some(column) = out_cols.last_mut() {
+        collationfn::describe(column, expr, schema);
+    }
+}
+
+/// Type the last of `out_cols`, computed by `expr`, by the type its branches
+/// share when it is a `COALESCE`, `IF`, `CASE` or the like and that is known.
+fn settle_hybrid(
+    out_cols: &mut [ColumnDef],
+    expr: &Expr,
+    column_of: crate::predicate::ColumnOf<'_>,
+) {
+    let Some(column) = out_cols.last_mut() else {
+        return;
+    };
+    if let Some(typed) = crate::hybrid::column_type(expr, column_of) {
+        crate::hybrid::describe(&mut column.result_metadata, &typed);
+        column.ty = typed.ty;
+    }
+}
+
+/// The type of `expr`, a bit operator: bytes between binary strings.
+fn static_or_uint(expr: &Expr, schema: &Schema) -> ColumnType {
+    let column_of = |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+    crate::hybrid::expression_type(expr, &column_of).unwrap_or(ColumnType::UInt)
+}
+
 fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
+    // `MAX(COALESCE(d, dt))` is a DATETIME, whichever of the two it found.
+    if let Some(typed) = crate::hybrid::column_type(expr, &|arg| {
+        ident_index(arg, schema).map(|i| schema.columns[i].clone())
+    }) {
+        return typed.ty;
+    }
     // An exact-decimal result must be declared as one, or the wire sends it as a
     // DOUBLE and the client re-introduces the binary rounding the engine avoided.
     if let Some(scale) = decimal_scale_of(expr, schema) {
@@ -1526,9 +1988,16 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
     }
     // `ADDTIME(t, '1:00')` over a TIME is a TIME, `TIMESTAMP(d)` a DATETIME.
     if let Some(ty) = crate::predicate::time_arith_type(expr, &|arg| {
-        ident_index(arg, schema).map(|i| schema.columns[i].ty.clone())
+        ident_index(arg, schema).map(|i| schema.columns[i].clone())
     }) {
         return ty;
+    }
+    // An interval not typed as a date or time by its operand is text: over
+    // a VARCHAR it is in MySQL. `MAX(v) + INTERVAL 1 DAY` was a DOUBLE, and
+    // its value, a date, could not be sent as one, which took the
+    // connection.
+    if crate::predicate::is_interval_expr(expr) {
+        return ColumnType::Text;
     }
     match expr {
         Expr::BinaryOp { op, .. } => {
@@ -1537,7 +2006,7 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 Plus | Minus | Multiply | Divide | Modulo => ColumnType::Float,
                 MyIntegerDivide => ColumnType::Int,
                 BitwiseAnd | BitwiseOr | BitwiseXor | PGBitwiseShiftLeft | PGBitwiseShiftRight => {
-                    ColumnType::UInt
+                    static_or_uint(expr, schema)
                 }
                 _ => ColumnType::Text,
             }
@@ -1549,7 +2018,7 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 // especially important for native prepared statements, whose
                 // binary rows must agree with the declared result metadata.
                 Not | BangNot => ColumnType::Int,
-                PGBitwiseNot => ColumnType::UInt,
+                PGBitwiseNot => static_or_uint(expr, schema),
                 PGSquareRoot | PGCubeRoot => ColumnType::Float,
                 Plus | Minus | PGPostfixFactorial | PGPrefixFactorial | PGAbs => {
                     infer_computed_type(e, schema)
@@ -1577,6 +2046,10 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
             data_type: sqlparser::ast::DataType::Custom(name, _),
             ..
         } if crate::exec::is_year_type(name) => ColumnType::Int,
+        // `CAST(x AS SIGNED)` beside an aggregate is a BIGINT; it was text.
+        Expr::Cast { data_type, .. } => {
+            crate::hybrid::cast_type(data_type).unwrap_or(ColumnType::Text)
+        }
         // A CASE is as exact as the branch it returns; take the first branch
         // that says anything definite, which is how the value will be typed too.
         Expr::Case {
@@ -1648,9 +2121,12 @@ fn infer_computed_type(expr: &Expr, schema: &Schema) -> ColumnType {
                 | "json_array_append"
                 | "json_array_insert"
                 | "json_keys"
-                | "json_search"
-                | "json_quote" => ColumnType::Json,
-                _ => ColumnType::Text,
+                | "json_search" => ColumnType::Json,
+                _ => {
+                    let column_of =
+                        |e: &Expr| ident_index(e, schema).map(|i| schema.columns[i].clone());
+                    crate::hybrid::expression_type(expr, &column_of).unwrap_or(ColumnType::Text)
+                }
             }
         }
         _ => ColumnType::Text,

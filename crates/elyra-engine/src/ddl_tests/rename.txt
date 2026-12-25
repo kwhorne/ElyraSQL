@@ -1,0 +1,64 @@
+CREATE TABLE a (id INT PRIMARY KEY, k INT, KEY kk (k), CHECK (k > 0))
+= ok
+CREATE TABLE b (id INT PRIMARY KEY, a_id INT, CONSTRAINT fk FOREIGN KEY (a_id) REFERENCES a (id))
+= ok
+INSERT INTO a VALUES (1, 10)
+= ok
+INSERT INTO b VALUES (5, 1)
+= ok
+RENAME TABLE a TO tmp, b TO a, tmp TO b
+= ok
+SELECT * FROM a
+= 5 | 1
+SELECT * FROM b
+= 1 | 10
+SHOW CREATE TABLE a
+= a | CREATE TABLE `a` (\n  `id` int NOT NULL,\n  `a_id` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `fk` (`a_id`),\n  CONSTRAINT `fk` FOREIGN KEY (`a_id`) REFERENCES `b` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SHOW CREATE TABLE b
+= b | CREATE TABLE `b` (\n  `id` int NOT NULL,\n  `k` int DEFAULT NULL,\n  PRIMARY KEY (`id`),\n  KEY `kk` (`k`),\n  CONSTRAINT `b_chk_1` CHECK ((`k` > 0))\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DELETE FROM b
+= ERR 1451
+INSERT INTO b VALUES (2, 0)
+= ERR 3819
+RENAME TABLE a TO c, nope TO d
+= ERR 1146
+RENAME TABLE a TO c, b TO c
+= ERR 1050
+SHOW TABLES
+= a
+= b
+RENAME TABLE a TO a2, a2 TO a3
+= ok
+SELECT * FROM a3
+= 5 | 1
+RENAME TABLE a3 TO a3
+= ERR 1050
+CREATE VIEW v AS SELECT id FROM b
+= ok
+RENAME TABLE v TO w, a3 TO a
+= ok
+SELECT * FROM w
+= 1
+RENAME TABLE w TO b
+= ERR 1050
+RENAME TABLE b TO other_db_r41.b
+= ERR 1049
+CREATE TRIGGER bt BEFORE INSERT ON b FOR EACH ROW SET NEW.k = NEW.k + 1
+= ok
+RENAME TABLE b TO bb
+= ok
+INSERT INTO bb VALUES (7, 1)
+= ok
+SELECT * FROM bb ORDER BY id
+= 1 | 10
+= 7 | 2
+LOCK TABLES bb WRITE
+= ok
+RENAME TABLE bb TO b
+= ok
+INSERT INTO b VALUES (8, 1)
+= ok
+UNLOCK TABLES
+= ok
+SELECT COUNT(*) FROM b
+= 3
