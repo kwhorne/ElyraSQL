@@ -412,12 +412,12 @@ impl ElyraShim {
         let user = self.user();
         self.session.set_client_found_rows(found_rows);
         let start = std::time::Instant::now();
-        let res =
-            with_query_timeout(
-                self.engine
-                    .execute_text(query, privilege, &user, &self.session),
-            )
-            .await;
+        let res = with_query_timeout(
+            &self.session,
+            self.engine
+                .execute_text(query, privilege, &user, &self.session),
+        )
+        .await;
         self.record(query, &res, start.elapsed());
         if let Some(a) = &self.audit {
             a.record(self.conn_id, &user, query, res.is_ok());
@@ -1157,7 +1157,7 @@ impl<W: AsyncWrite + Send + Unpin> AsyncMysqlShim<W> for ElyraShim {
         // The statement as parsed at prepare time, with the parameters put in
         // its tree -- or, when it has no plan or this execution can't use it,
         // the text with them substituted, as every execution used to run.
-        let res = with_query_timeout(async {
+        let res = with_query_timeout(&self.session, async {
             // Prepared again when what it reads changed, as in MySQL: then
             // checked under the sql_mode of now; else not checked again.
             let _checked = match &stmt.group_by {
@@ -2217,10 +2217,16 @@ fn query_timeout() -> Option<std::time::Duration> {
 /// Run a query future under the configured timeout, if any. On expiry the client
 /// receives a query error immediately; CPU-bound work already handed to a
 /// blocking thread may finish in the background, but the connection is unblocked.
-async fn with_query_timeout<T, F>(fut: F) -> std::result::Result<T, elyra_core::Error>
+/// While it computes, the other connections are served (see
+/// [`elyra_engine::statement_bound`]).
+async fn with_query_timeout<T, F>(
+    session: &elyra_engine::Session,
+    fut: F,
+) -> std::result::Result<T, elyra_core::Error>
 where
     F: std::future::Future<Output = std::result::Result<T, elyra_core::Error>>,
 {
+    let fut = elyra_engine::statement_bound(session, fut);
     match query_timeout() {
         Some(d) => match tokio::time::timeout(d, fut).await {
             Ok(r) => r,

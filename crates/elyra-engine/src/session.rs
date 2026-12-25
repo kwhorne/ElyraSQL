@@ -1050,6 +1050,11 @@ impl Session {
         self.cancel.check()
     }
 
+    /// The running statement has read `rows` rows at once (see [`have_read`]).
+    pub(crate) async fn have_read(&self, rows: usize) {
+        have_read(&self.cancel, rows).await;
+    }
+
     /// Take the cancellation token of the connection this session serves, which
     /// outlives it: `COM_RESET_CONNECTION` makes a new session, and a `KILL`
     /// finds the connection all the same. For a session just made.
@@ -2812,6 +2817,7 @@ impl Session {
     }
 
     pub async fn multi_get(&self, keys: Vec<Vec<u8>>) -> Result<Vec<Option<Vec<u8>>>> {
+        self.have_read(keys.len()).await;
         let snapshot = {
             let mut guard = self.txn.lock().unwrap();
             match guard.as_mut() {
@@ -2870,11 +2876,14 @@ impl Session {
         end: Option<Vec<u8>>,
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        if !self.in_txn() {
-            return self.db.scan_range(start, end, limit).await;
-        }
-        // Boxed: every read's future holds this one.
-        Box::pin(self.scan_range_in_txn(start, end, limit)).await
+        let rows = if self.in_txn() {
+            // Boxed: every read's future holds this one.
+            Box::pin(self.scan_range_in_txn(start, end, limit)).await?
+        } else {
+            self.db.scan_range(start, end, limit).await?
+        };
+        self.have_read(rows.len()).await;
+        Ok(rows)
     }
 
     async fn scan_range_in_txn(
@@ -2991,7 +3000,9 @@ impl Session {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if !self.in_txn() {
-            return self.db.scan_range_rev(start, end, limit).await;
+            let rows = self.db.scan_range_rev(start, end, limit).await?;
+            self.have_read(rows.len()).await;
+            return Ok(rows);
         }
         let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         // What is left to read: below it.
@@ -3044,6 +3055,7 @@ impl Session {
             _ => start,
         };
         self.record_range(read_from, Some(end));
+        self.have_read(out.len()).await;
         Ok(out)
     }
 
@@ -3067,7 +3079,9 @@ impl Session {
         limit: usize,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         if !self.in_txn() {
-            return self.db.scan_batch(prefix, after, limit).await;
+            let rows = self.db.scan_batch(prefix, after, limit).await?;
+            self.have_read(rows.len()).await;
+            return Ok(rows);
         }
         let start = match after {
             Some(a) => {
@@ -3254,6 +3268,15 @@ fn prefix_upper_bound(prefix: &[u8]) -> Vec<u8> {
         end.pop();
     }
     end
+}
+
+/// The statement of `cancel` has read `rows` rows at once: many make it a long
+/// one, which leaves its worker to the others from its next poll on (see
+/// `exec::statement_bound`): that is now, before it goes over these rows.
+pub(crate) async fn have_read(cancel: &elyra_core::cancel::QueryCancel, rows: usize) {
+    if rows >= elyra_core::cancel::CHECK_INTERVAL as usize && cancel.long() {
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn spawn<F, T>(f: F) -> Result<T>

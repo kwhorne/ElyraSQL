@@ -14312,6 +14312,35 @@ pub(crate) async fn cpu_bound_async<F: std::future::Future>(work: F) -> F::Outpu
     std::future::poll_fn(|context| cpu_bound(|| work.as_mut().poll(context))).await
 }
 
+/// Run what a client sent so that it keeps no other session waiting while it
+/// computes.
+///
+/// A statement over many rows waits for its scan and then computes at length
+/// between two awaits: it merges groups, sorts, compares the halves of a UNION,
+/// stages an UPDATE. Once it is a long one ([`QueryCancel::is_long`]), each poll
+/// of it is [`cpu_bound`], whatever it computes. The handoff costs more than a
+/// short statement, which never gets one.
+///
+/// This decides between polls. What can be long before the statement has read
+/// many rows and waited still needs [`cpu_bound`] itself.
+///
+/// For the server's entry, which a statement passes once. Around each statement
+/// a trigger or a function runs, it would cost stack on every level of them.
+///
+/// [`QueryCancel::is_long`]: elyra_core::cancel::QueryCancel::is_long
+pub async fn statement_bound<F: std::future::Future>(session: &Session, statement: F) -> F::Output {
+    let token = session.cancel_token();
+    let mut statement = std::pin::pin!(statement);
+    std::future::poll_fn(|context| {
+        if token.is_long() {
+            cpu_bound(|| statement.as_mut().poll(context))
+        } else {
+            statement.as_mut().poll(context)
+        }
+    })
+    .await
+}
+
 /// Cooperative yielding for a long-running async loop whose iterations are each
 /// short. Where one iteration can be long, use [`cpu_bound`].
 ///
@@ -32301,9 +32330,11 @@ async fn pinned_scan_batch(
             };
             let end = prefix_successor(prefix);
             let s = s.clone();
-            diag::spawn_blocking(move || s.scan_range(&start, Some(&end), limit))
+            let rows = diag::spawn_blocking(move || s.scan_range(&start, Some(&end), limit))
                 .await
-                .map_err(|e| Error::Analytics(format!("scan task failed: {e}")))?
+                .map_err(|e| Error::Analytics(format!("scan task failed: {e}")))??;
+            db.have_read(rows.len()).await;
+            Ok(rows)
         }
     }
 }

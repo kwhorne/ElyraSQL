@@ -6,6 +6,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **Statements over many rows no longer keep other connections waiting.** What a
+  statement computes after it has read its rows held one of the runtime's
+  workers: merging the groups of a `GROUP BY`, sorting, comparing the halves of a
+  `UNION`, building an `IN (SELECT ...)` list, staging an `UPDATE`. With one CPU
+  nobody else was answered meanwhile, for longer the more rows there were. A
+  statement that has read some thousand rows now leaves the worker to the others.
+
 ## [1.13.47] - 2026-12-25
 
 A recursive CTE or a large join no longer freezes the server while it runs, and

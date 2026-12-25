@@ -243,6 +243,59 @@ async fn a_join_does_not_keep_the_server_from_a_kill() {
     }
 }
 
+/// What a statement computes once it has read its rows keeps no other session
+/// waiting: it merges groups, sorts, compares the halves of a UNION. The single
+/// worker was kept for up to nearly all of that, longer the more rows there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_statement_over_many_rows_leaves_the_worker_to_the_others() {
+    let srv = TestServer::start().await;
+    let mut conn = srv.conn().await;
+    all(
+        &mut conn,
+        &["CREATE TABLE big (id INT PRIMARY KEY, a INT, s VARCHAR(20))"],
+    )
+    .await;
+    for from in (0..40_000).step_by(4000) {
+        let rows: Vec<String> = (from..from + 4000)
+            .map(|i| format!("({i}, {}, 'str{}')", i * 7919 % 40_000, i * 31 % 40_000))
+            .collect();
+        all(
+            &mut conn,
+            &[&format!("INSERT INTO big VALUES {}", rows.join(","))],
+        )
+        .await;
+    }
+    for sql in [
+        "SELECT s, COUNT(*), MAX(a) FROM big GROUP BY s ORDER BY 2 DESC, 1 LIMIT 5",
+        "SELECT a + 1, COUNT(*) FROM big GROUP BY a + 1 LIMIT 1",
+        "SELECT id FROM big ORDER BY a * 3, s LIMIT 39999, 1",
+        "SELECT COUNT(*) FROM (SELECT s FROM big UNION SELECT s FROM big) u",
+        "SELECT COUNT(*) FROM big WHERE a IN (SELECT id + 1 FROM big WHERE a < 30000)",
+        "UPDATE big SET a = a + 1",
+    ] {
+        // The shortest of a few: a busy machine makes a pause of its own.
+        let mut shortest = Duration::MAX;
+        for _ in 0..4 {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stopped = stop.clone();
+            let other = tokio::spawn(async move {
+                let (mut longest, mut last) = (Duration::ZERO, Instant::now());
+                while !stopped.load(Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    longest = longest.max(last.elapsed());
+                    last = Instant::now();
+                }
+                longest
+            });
+            tokio::task::yield_now().await;
+            all(&mut conn, &[sql]).await;
+            stop.store(true, Ordering::Relaxed);
+            shortest = shortest.min(within(other).await.unwrap());
+        }
+        assert!(shortest < Duration::from_millis(30), "{shortest:?}: {sql}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn kill_reaches_a_statement_that_waits_for_a_lock() {
     let (srv, mut admin) = server().await;

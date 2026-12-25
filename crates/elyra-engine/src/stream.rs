@@ -430,6 +430,9 @@ impl Scan {
             .await
             .map_err(|e| Error::Storage(format!("scan task failed: {e}")))??;
 
+            if let Some(cancel) = cancel {
+                crate::session::have_read(cancel, chunk.len()).await;
+            }
             if chunk.len() < SCAN_CHUNK {
                 self.done = true;
             }

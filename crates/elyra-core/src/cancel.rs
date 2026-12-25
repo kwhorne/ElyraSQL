@@ -64,6 +64,8 @@ const CUT_OFF: u8 = 8;
 const READS: u8 = 16;
 /// The connection's client went away, which is why it was killed.
 const ABANDONED: u8 = 32;
+/// The running statement goes over many rows ([`QueryCancel::is_long`]).
+const LONG: u8 = 64;
 
 /// The server is stopping.
 static STOPPING: AtomicBool = AtomicBool::new(false);
@@ -152,7 +154,7 @@ impl QueryCancel {
     /// stop it goes with it.
     pub fn end(&self) {
         self.state
-            .fetch_and(!(RUNNING | QUERY_KILLED | READS), Ordering::AcqRel);
+            .fetch_and(!(RUNNING | QUERY_KILLED | READS | LONG), Ordering::AcqRel);
     }
 
     /// `KILL QUERY`: ask the statement running now to stop at its next check.
@@ -188,6 +190,21 @@ impl QueryCancel {
     pub fn only_reads(&self) -> bool {
         let running = RUNNING | READS;
         self.state.load(Ordering::Acquire) & running == running
+    }
+
+    /// The running statement has gone over [`CHECK_INTERVAL`] rows in one loop.
+    /// Whether that is news.
+    pub fn long(&self) -> bool {
+        // Looked at first: the threads of one scan would write it in turns.
+        self.state.load(Ordering::Relaxed) & (RUNNING | LONG) == RUNNING
+            && self.state.fetch_or(LONG, Ordering::Relaxed) & LONG == 0
+    }
+
+    /// Whether the running statement goes over many rows, and so may compute
+    /// at length. It is told by its rows and not by the clock: on a busy server
+    /// a short statement takes long as well, waiting for its turn.
+    pub fn is_long(&self) -> bool {
+        self.state.load(Ordering::Relaxed) & LONG != 0
     }
 
     /// The client is gone: stop its query, if it is running one, and end the
@@ -335,6 +352,7 @@ impl CancelCheck {
     pub fn tick(&mut self) -> Result<(), Error> {
         self.tick = self.tick.wrapping_add(1);
         if self.tick.is_multiple_of(CHECK_INTERVAL) {
+            self.token.long();
             return self.token.check();
         }
         Ok(())
@@ -467,6 +485,27 @@ mod tests {
         assert!(t.check_budget().is_err());
         t.arm(None);
         assert!(t.check_budget().is_ok());
+    }
+
+    /// Rows make a statement long, and only that one.
+    #[test]
+    fn a_statement_over_many_rows_is_long() {
+        let t = Arc::new(QueryCancel::new());
+        let rows = |n: u32| {
+            let mut check = CancelCheck::new(t.clone());
+            (0..n).for_each(|_| check.tick().unwrap());
+        };
+        assert!(t.begin());
+        rows(CHECK_INTERVAL - 1);
+        assert!(!t.is_long());
+        rows(CHECK_INTERVAL);
+        assert!(t.is_long());
+        t.end();
+        assert!(!t.is_long());
+        // Between two statements there is none to be long.
+        rows(CHECK_INTERVAL);
+        assert!(t.begin());
+        assert!(!t.is_long());
     }
 
     #[test]
