@@ -6,6 +6,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.48] - 2026-12-25
+
+Large statements no longer keep other connections waiting: neither while they
+compute, which mattered most with one CPU, nor while a large write is committed
+on a server started without accounts. Upgrading from 1.13.47 needs no changes.
+
 ### Fixed
 
 - **Statements over many rows no longer keep other connections waiting.** What a
