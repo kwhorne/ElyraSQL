@@ -23,7 +23,7 @@ sha2 = "0.10"
 # (RustCrypto as well).
 aes = "0.8"
 cbc = { version = "0.1", features = ["alloc"] }
-cfb-mode = "0.8"
+cfb-mode = "0.9"
 cfb8 = "0.8"
 ofb = "0.6"
 hkdf = "0.12"
