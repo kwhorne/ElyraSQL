@@ -60,6 +60,39 @@ pub fn fold(s: &str) -> String {
     }
 }
 
+/// [`fold`] under `coll`, which is not `Bin`: what text is stored and grouped
+/// under.
+pub fn fold_coll(s: &str, coll: crate::Collation) -> String {
+    match coll {
+        crate::Collation::AsCi => crate::collaccent::key(s),
+        crate::Collation::Ci | crate::Collation::Bin => fold(s),
+    }
+}
+
+/// [`fold_cmp`] under `coll`, which is not `Bin`: the order of [`fold_coll`].
+pub fn fold_cmp_coll(a: &str, b: &str, coll: crate::Collation) -> Ordering {
+    use crate::collaccent;
+    if coll == crate::Collation::AsCi && !(collaccent::is_plain(a) && collaccent::is_plain(b)) {
+        return collaccent::cmp(a, b);
+    }
+    fold_cmp(a, b)
+}
+
+/// Whether `s` is ASCII that every collation reads character by character: what
+/// two such strings compare as under the default collation, they do under
+/// `utf8mb4_0900_as_ci`.
+pub fn is_plain(s: &str) -> bool {
+    crate::collaccent::is_plain(s)
+}
+
+/// [`fold_like_char`] under `coll`, which is not `Bin`.
+pub fn fold_like_char_coll(c: char, coll: crate::Collation) -> char {
+    match coll {
+        crate::Collation::AsCi => crate::collaccent::like_char(c),
+        crate::Collation::Ci | crate::Collation::Bin => fold_like_char(c),
+    }
+}
+
 /// One character as `LIKE` compares it under the default collation: lower-cased,
 /// and accent-folded where the fold is a single letter (`É` is `e`). MySQL
 /// matches `LIKE` a character at a time, so an expansion does not apply there:
@@ -388,7 +421,8 @@ impl Value {
         self.compare_coll(other, crate::Collation::Ci)
     }
 
-    /// Compare under an explicit text collation (`Bin` = case-sensitive).
+    /// Compare under an explicit text collation (`Bin` = case-sensitive, `AsCi` =
+    /// accent-sensitive).
     pub fn compare_coll(&self, other: &Value, coll: crate::Collation) -> Option<Ordering> {
         use Value::*;
         if self.is_null() || other.is_null() {
@@ -466,10 +500,9 @@ impl Value {
             (Time(_), _) | (_, Time(_)) => to_micros_of_day(self)
                 .zip(to_micros_of_day(other))
                 .map(|(a, b)| a.cmp(&b)),
-            // Text compares under the default case-insensitive collation.
-            (Text(a), Text(b)) => Some(fold_cmp(a, b)),
-            (Json(a), Json(b)) => Some(fold_cmp(a, b)),
-            (Json(a), Text(b)) | (Text(b), Json(a)) => Some(fold_cmp(a, b)),
+            (Text(a), Text(b)) => Some(fold_cmp_coll(a, b, coll)),
+            (Json(a), Json(b)) => Some(fold_cmp_coll(a, b, coll)),
+            (Json(a), Text(b)) | (Text(b), Json(a)) => Some(fold_cmp_coll(a, b, coll)),
             (Bool(a), Bool(b)) => Some(a.cmp(b)),
             (Bytes(a), Bytes(b)) => Some(a.cmp(b)),
             // A binary string against a text one compares as bytes, as in MySQL
@@ -477,11 +510,11 @@ impl Value {
             // text's collation outranks the bytes: `s = x'41'` over a column
             // compares as text.
             (Bytes(a), Text(b) | Json(b)) => Some(match std::str::from_utf8(a) {
-                Ok(a) if !coll.is_bin() => fold_cmp(a, b),
+                Ok(a) if !coll.is_bin() => fold_cmp_coll(a, b, coll),
                 _ => a.as_slice().cmp(b.as_bytes()),
             }),
             (Text(a) | Json(a), Bytes(b)) => Some(match std::str::from_utf8(b) {
-                Ok(b) if !coll.is_bin() => fold_cmp(a, b),
+                Ok(b) if !coll.is_bin() => fold_cmp_coll(a, b, coll),
                 _ => a.as_bytes().cmp(b.as_slice()),
             }),
             // Exact integer comparisons (avoid f64 precision loss above 2^53).
@@ -632,7 +665,8 @@ impl Value {
     /// Append this value's collation key under an explicit text collation. Under
     /// `Bin`, text/JSON is keyed by its exact bytes (case-sensitive) instead of
     /// case-folded, so `GROUP BY`/`DISTINCT` on a `_bin` column distinguishes
-    /// case. Non-text values are unaffected. The tag bytes match
+    /// case; under `AsCi` its accents are part of the key. Non-text values are
+    /// unaffected. The tag bytes match
     /// [`push_collation_key`], so keys are only ever compared within one column
     /// (which uses a single collation), never across.
     pub fn push_collation_key_coll(&self, out: &mut Vec<u8>, coll: crate::Collation) {
@@ -641,6 +675,12 @@ impl Value {
                 out.push(4);
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
+            }
+            Value::Text(s) if coll == crate::Collation::AsCi && !crate::collaccent::is_plain(s) => {
+                let key = crate::collaccent::key(s);
+                out.push(4);
+                out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+                out.extend_from_slice(key.as_bytes());
             }
             _ => self.push_collation_key(out),
         }

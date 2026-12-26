@@ -1104,16 +1104,26 @@ pub fn tblcomment_key(table: &str) -> Vec<u8> {
     format!("tblcomment::{table}").into_bytes()
 }
 
-/// A table's collation when it compares exactly (`b"bin"`); absent for the
-/// default, `utf8mb4_0900_ai_ci`.
+/// A table's collation (see [`tblcollation_value`]); absent for the default,
+/// `utf8mb4_0900_ai_ci`.
 pub fn tblcollation_key(table: &str) -> Vec<u8> {
     format!("tblcollation::{table}").into_bytes()
+}
+
+/// What [`tblcollation_key`] holds for `collation`, none for the default.
+pub fn tblcollation_value(collation: elyra_core::Collation) -> Option<&'static [u8]> {
+    match collation {
+        elyra_core::Collation::Ci => None,
+        elyra_core::Collation::Bin => Some(b"bin"),
+        elyra_core::Collation::AsCi => Some(b"as_ci"),
+    }
 }
 
 /// `table`'s own collation, which its text columns take unless they name one.
 pub async fn load_table_collation(db: &Session, table: &str) -> Result<elyra_core::Collation> {
     Ok(match db.get(tblcollation_key(table)).await? {
         Some(bytes) if bytes == b"bin" => elyra_core::Collation::Bin,
+        Some(bytes) if bytes == b"as_ci" => elyra_core::Collation::AsCi,
         _ => elyra_core::Collation::Ci,
     })
 }

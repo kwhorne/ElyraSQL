@@ -652,6 +652,14 @@ primary weight in MySQL (`þ`, `ŋ`, `ı`) are case-folded but not reduced to AS
 and non-Latin scripts (Greek, Cyrillic, CJK) order by codepoint rather than full
 UCA weights.
 
+`utf8mb4_0900_as_ci` is supported too, for a column, a table or one expression:
+case-insensitive like the default, but `'blå' <> 'bla'` and `'ø' <> 'o'`. Letters
+sort first and accents only decide between strings of the same letters (`cote,
+coté, côte, côté`). Its table also comes from `WEIGHT_STRING`, and covers what
+the default collation's does not: a no-break space equals a space, and `a` with
+a combining ring equals `å`. Letters that are not Latin compare by themselves,
+with their accents, and order by codepoint.
+
 A database created by ElyraSQL before 1.5.0 is migrated automatically on first
 open: text index entries are rebuilt and text primary keys re-keyed, before any
 connection is accepted. Databases whose indexed text is pure ASCII are unaffected.

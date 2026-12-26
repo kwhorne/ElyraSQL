@@ -1951,7 +1951,7 @@ fn sort_output(
             form => form,
         });
         let collation = collationfn::of(expr, out_schema);
-        collations.push(if collation.is_bin() {
+        collations.push(if collation != elyra_core::Collation::Ci {
             collation
         } else {
             collationfn::of(expr, schema)

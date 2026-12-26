@@ -708,7 +708,11 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             // accent-insensitively; a `_bin` column or an explicit `COLLATE
             // utf8mb4_bin` exactly. ILIKE always folds. LIKE used to fold for
             // every column, and only case.
-            let ci = ilike || cmp_collation(expr, pattern, schema) != Collation::Bin;
+            let ci = if ilike {
+                Collation::Ci
+            } else {
+                cmp_collation(expr, pattern, schema)
+            };
             let m = like_eval(
                 &text.to_wire_string().unwrap_or_default(),
                 &pat.to_wire_string().unwrap_or_default(),
@@ -754,21 +758,30 @@ pub(crate) fn position_of(s: &str, sub: &str, collation: impl FnOnce() -> Collat
     if sub.is_empty() {
         return 1;
     }
+    let under = |coll: Collation| {
+        s.char_indices().map(|(at, _)| at).find(|&at| {
+            s.get(at..at + sub.len())
+                .is_some_and(|part| elyra_core::value::fold_cmp_coll(part, sub, coll).is_eq())
+        })
+    };
+    let plain = elyra_core::value::is_plain(s) && elyra_core::value::is_plain(sub);
     let folded = match s.is_ascii() && sub.is_ascii() {
         true => s
             .as_bytes()
             .windows(sub.len())
             .position(|part| part.eq_ignore_ascii_case(sub.as_bytes())),
-        false => s.char_indices().map(|(at, _)| at).find(|&at| {
-            s.get(at..at + sub.len())
-                .is_some_and(|part| elyra_core::value::fold_cmp(part, sub).is_eq())
-        }),
+        false => under(Collation::Ci),
     };
-    // Where the exact string is not even found folded, or is what was found,
-    // the collation does not matter.
+    // Where plain text is not even found folded, or the exact string is what was
+    // found, the collation does not matter.
     let at = match folded {
-        Some(at) if !s[at..].starts_with(sub) && collation().is_bin() => s.find(sub),
-        folded => folded,
+        Some(at) if s[at..].starts_with(sub) => folded,
+        None if plain => None,
+        _ => match collation() {
+            Collation::Ci => folded,
+            Collation::Bin => s.find(sub),
+            Collation::AsCi => under(Collation::AsCi),
+        },
     };
     at.map_or(0, |at| s[..at].chars().count() as i64 + 1)
 }
@@ -783,13 +796,10 @@ enum LikeTok {
 /// optional escape character makes the next `%`/`_`/escape literal. Case-
 /// insensitive when `ci` (the default collation). Iterative with `%`
 /// backtracking (no per-row regex compilation).
-fn like_eval(text: &str, pattern: &str, esc: Option<char>, ci: bool) -> bool {
-    let fold = |c: char| {
-        if ci {
-            elyra_core::value::fold_like_char(c)
-        } else {
-            c
-        }
+fn like_eval(text: &str, pattern: &str, esc: Option<char>, coll: Collation) -> bool {
+    let fold = |c: char| match coll {
+        Collation::Bin => c,
+        coll => elyra_core::value::fold_like_char_coll(c, coll),
     };
     let t: Vec<char> = text.chars().map(fold).collect();
     let esc = esc.map(fold);
@@ -2475,13 +2485,11 @@ fn eval_scalar(
         },
         "find_in_set" => match (sstr(a, 0), sstr(a, 1)) {
             (Some(needle), Some(set)) => {
-                let folded = set
-                    .split(',')
-                    .position(|x| elyra_core::value::fold_cmp(x, &needle).is_eq());
-                let pos = match folded {
-                    Some(_) if collation().is_bin() => set.split(',').position(|x| x == needle),
-                    folded => folded,
-                };
+                let collation = collation();
+                let pos = set.split(',').position(|x| match collation {
+                    Collation::Bin => x == needle,
+                    c => elyra_core::value::fold_cmp_coll(x, &needle, c).is_eq(),
+                });
                 Value::Int(pos.map(|p| p as i64 + 1).unwrap_or(0))
             }
             _ => Value::Null,
@@ -6312,9 +6320,16 @@ fn compare_sql_under(
 fn text_order(l: &str, r: &str, collation: impl FnOnce() -> Collation) -> std::cmp::Ordering {
     let folded = elyra_core::value::fold_cmp(l, r);
     let exact = l.cmp(r);
-    match folded == exact || !collation().is_bin() {
-        true => folded,
-        false => exact,
+    // The collation is looked up only where it could matter. An accent-sensitive
+    // one reads characters the default one does not, a no-break space for one.
+    let plain = || elyra_core::value::is_plain(l) && elyra_core::value::is_plain(r);
+    if folded == exact && (exact.is_eq() || plain()) {
+        return folded;
+    }
+    match collation() {
+        Collation::Ci => folded,
+        Collation::Bin => exact,
+        coll => elyra_core::value::fold_cmp_coll(l, r, coll),
     }
 }
 
@@ -6727,10 +6742,9 @@ pub(crate) fn read_from(value: Expr, column: &ColumnDef) -> Expr {
         (Expr::Value(SqlValue::HexStringLiteral(_)), _) => "binary",
         (Expr::Value(SqlValue::SingleQuotedString(_) | SqlValue::DoubleQuotedString(_)), c) => {
             match c {
-                Collation::Bin => "utf8mb4_bin",
                 // As a literal compares.
                 Collation::Ci if level == 4 => return value,
-                Collation::Ci => "utf8mb4_0900_ai_ci",
+                c => c.name(),
             }
         }
         _ => return value,
@@ -6748,7 +6762,7 @@ pub(crate) fn read_from(value: Expr, column: &ColumnDef) -> Expr {
 pub(crate) fn read_literal(v: &Value, collation: Collation, literal: String) -> String {
     let collation = match (v, collation) {
         (Value::Bytes(_), _) => "binary",
-        (Value::Text(_), Collation::Bin) => "utf8mb4_bin",
+        (Value::Text(_), Collation::Bin | Collation::AsCi) => collation.name(),
         _ => return literal,
     };
     read_as(&literal, collation)

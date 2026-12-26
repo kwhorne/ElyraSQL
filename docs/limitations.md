@@ -419,14 +419,19 @@ judge fit before deploying.
   `COLLATE utf8mb4_bin` / `BINARY` in its definition, which applies to
   equality/range comparisons (`WHERE`), `UNIQUE`, `PRIMARY KEY`, secondary
   indexes, `ORDER BY`, `GROUP BY`, `DISTINCT` and equi-join keys (a `_bin`
-  column sorts, groups, de-duplicates and joins by exact bytes). Those are the
-  only two collations, and `utf8mb4` the only character set. Any other
+  column sorts, groups, de-duplicates and joins by exact bytes), or into one
+  that tells accents but not case apart with `COLLATE utf8mb4_0900_as_ci`
+  (`'blå' <> 'bla'`, `'blå' = 'BLÅ'`), everywhere the same. Those are the only
+  three collations, and `utf8mb4` the only character set. Any other
   collation or character set a table declares is accepted and mapped, and
   `information_schema` reports what it was mapped to: an accent- and
   case-sensitive `..._as_cs` collation to `utf8mb4_bin`, everything else --
-  `utf8mb4_0900_as_ci`, `utf8mb4_unicode_ci`, `latin1_swedish_ci`, ... -- to
-  `utf8mb4_0900_ai_ci`. An `_as_ci` column is therefore accent-insensitive,
-  where MySQL's is not. A table's collation (`CREATE TABLE ...
+  `utf8mb4_unicode_ci`, `latin1_swedish_ci`, ... -- to `utf8mb4_0900_ai_ci`.
+  MySQL's `utf8mb4_unicode_ci` and `utf8mb4_general_ci` tell a few letters
+  apart that this one does not: `ø` and `o`, `æ` and `ae`, `đ` and `d`, `ł` and
+  `l`. A column that 1.13.49 or older created as `utf8mb4_0900_as_ci` was
+  mapped too, and stays `utf8mb4_0900_ai_ci` until it is altered (see
+  [Installation](installation.md)). A table's collation (`CREATE TABLE ...
   COLLATE=utf8mb4_bin`, `ALTER TABLE ... COLLATE ...`) reaches its text
   columns as in MySQL, with one difference: a primary-key text column keeps
   its collation when `MODIFY` / `CHANGE` redefines it without one (MySQL's
@@ -436,7 +441,8 @@ judge fit before deploying.
   work as in MySQL -- `WHERE s COLLATE utf8mb4_bin = 'x'`, `WHERE BINARY s =
   'x'`, `ORDER BY s COLLATE utf8mb4_bin`, `GROUP BY`, `DISTINCT`, `LIKE`, `IN`,
   `MIN`/`MAX` -- with the same mapping: a `_bin` or `_cs` collation compares
-  exactly, any other `utf8mb4` one as `utf8mb4_0900_ai_ci`. Another character
+  exactly, `utf8mb4_0900_as_ci` by accents, any other `utf8mb4` one as
+  `utf8mb4_0900_ai_ci`. Another character
   set's collation is 1253, an unknown name 1273, and two different explicit
   collations in one comparison 1267. `LIKE` folds a character at a time, as
   MySQL does: `'É' LIKE 'e'` matches, `'æ' LIKE 'ae'` does not.

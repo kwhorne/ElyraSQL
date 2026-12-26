@@ -119,7 +119,16 @@ SELECT 'Æ' = 'æ';             -- 1
 SELECT 'ae' = 'æ';            -- 1  (æ expands to ae)
 ```
 
-Ordering follows the same folding, so Nordic and other European text interleaves
+To tell accents apart but not case, declare a column or a table
+`COLLATE utf8mb4_0900_as_ci`; to compare exactly, `COLLATE utf8mb4_bin`:
+
+```sql
+CREATE TABLE places (name VARCHAR(80) COLLATE utf8mb4_0900_as_ci, UNIQUE KEY (name));
+INSERT INTO places VALUES ('Bø'), ('Bo');          -- two different names
+SELECT name FROM places WHERE name = 'BØ';         -- Bø
+```
+
+In the default collation, ordering follows the same folding, so Nordic and other European text interleaves
 with ASCII instead of sorting after `z`:
 
 ```

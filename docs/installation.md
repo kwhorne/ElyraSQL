@@ -35,6 +35,22 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     it open is detected, and the new version refuses to start. In a cluster or
     with replicas, each node converts its own file, and backs up its own.
 
+!!! warning "Upgrading from 1.13.49 or earlier: columns declared `utf8mb4_0900_as_ci`"
+
+    Earlier versions accepted this collation but compared as `utf8mb4_0900_ai_ci`,
+    and recorded the column as that. Such a column keeps comparing as before until
+    it is told otherwise, table by table:
+
+    ```sql
+    ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci;
+    ```
+
+    `CONVERT` changes every text column of the table; for one column, use `MODIFY`
+    with its full definition. The indexes are rebuilt. The collation of a text
+    column in the primary key cannot be changed: create the table again and copy
+    the rows. An import from MySQL that reported `Duplicate entry` for names that
+    differ by an accent lost those rows, and has to be done again.
+
 !!! note "Upgrading to 1.13.49"
 
     A 1.13.48 database opens in 1.13.49 without conversion, and no

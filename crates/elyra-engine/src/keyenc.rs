@@ -5,7 +5,7 @@
 //! concatenate per-component encodings; fixed-width components are inherently
 //! self-delimiting, and text is escaped + terminated so it is too.
 
-use elyra_core::{fold, Collation, Error, Result, Value};
+use elyra_core::{Collation, Error, Result, Value};
 
 /// Encode a composite key honoring each component's collation (case-sensitive
 /// for `Bin`). `colls` is matched positionally; missing entries default to `Ci`.
@@ -104,7 +104,7 @@ fn encode_component(value: &Value, coll: Collation, out: &mut Vec<u8>) -> Result
             let s: &str = if coll.is_bin() {
                 s
             } else {
-                folded = fold(s);
+                folded = elyra_core::value::fold_coll(s, coll);
                 &folded
             };
             for &b in s.as_bytes() {

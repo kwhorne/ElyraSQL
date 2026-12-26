@@ -287,14 +287,6 @@ fn duplicate_bytes_text(bytes: &[u8]) -> String {
     out
 }
 
-/// The MySQL name a collation is shown as.
-fn collation_name(collation: elyra_core::Collation) -> &'static str {
-    match collation {
-        elyra_core::Collation::Bin => "utf8mb4_bin",
-        elyra_core::Collation::Ci => "utf8mb4_0900_ai_ci",
-    }
-}
-
 /// Record `table`'s own collation (see `catalog::tblcollation_key`).
 pub async fn set_table_collation(
     db: &Session,
@@ -302,12 +294,12 @@ pub async fn set_table_collation(
     collation: elyra_core::Collation,
 ) -> Result<()> {
     let key = catalog::tblcollation_key(table);
-    match collation {
-        elyra_core::Collation::Bin => {
-            db.commit_write(vec![(key, b"bin".to_vec())], Vec::new())
+    match catalog::tblcollation_value(collation) {
+        Some(value) => {
+            db.commit_write(vec![(key, value.to_vec())], Vec::new())
                 .await
         }
-        elyra_core::Collation::Ci => db.commit_write(Vec::new(), vec![key]).await,
+        None => db.commit_write(Vec::new(), vec![key]).await,
     }
 }
 
@@ -1670,8 +1662,8 @@ async fn create_table_named(
         (catalog::coldecl_time_key(&name), b"1".to_vec()),
     ]);
     // Kept for the columns added later (DROP removes it).
-    if table_collation == elyra_core::Collation::Bin {
-        puts.push((catalog::tblcollation_key(&name), b"bin".to_vec()));
+    if let Some(value) = catalog::tblcollation_value(table_collation) {
+        puts.push((catalog::tblcollation_key(&name), value.to_vec()));
     }
     db.commit_write(puts, table_trigger_keys(db, &name).await?)
         .await?;
@@ -2289,6 +2281,7 @@ pub fn show_collation(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> R
     let rows: Vec<Vec<Value>> = [
         ("utf8mb4_0900_ai_ci", "utf8mb4", "255", "Yes"),
         ("utf8mb4_general_ci", "utf8mb4", "45", ""),
+        ("utf8mb4_0900_as_ci", "utf8mb4", "305", ""),
         ("utf8mb4_bin", "utf8mb4", "46", ""),
     ]
     .into_iter()
@@ -2691,10 +2684,7 @@ fn type_columns(declared: Option<&Declared>) -> Vec<Value> {
         number(about.numeric_scale),
         number(temporal.then(|| u64::from(digits.unwrap_or(0)))),
         named("utf8mb4"),
-        named(match column.collation {
-            elyra_core::Collation::Bin => "utf8mb4_bin",
-            _ => "utf8mb4_0900_ai_ci",
-        }),
+        named(column.collation.name()),
         Value::Text(about.column_type.clone()),
     ]
 }
@@ -3151,7 +3141,7 @@ pub async fn show_table_status(db: &Session, pattern: Option<&str>) -> Result<Qu
             Value::Null
         };
         let comment = catalog::load_table_comment(db, &n).await?;
-        let collation = collation_name(catalog::load_table_collation(db, &n).await?);
+        let collation = catalog::load_table_collation(db, &n).await?.name();
         rows.push(vec![
             Value::Text(n),                // Name
             Value::Text("InnoDB".into()),  // Engine
@@ -3696,13 +3686,9 @@ impl InformationSchemaColumn<'_> {
     fn into_row(self) -> Vec<Value> {
         let (charset, collation) = match self.character {
             None => (Value::Null, Value::Null),
-            Some(elyra_core::Collation::Bin) => (
+            Some(collation) => (
                 Value::Text("utf8mb4".into()),
-                Value::Text("utf8mb4_bin".into()),
-            ),
-            Some(_) => (
-                Value::Text("utf8mb4".into()),
-                Value::Text("utf8mb4_0900_ai_ci".into()),
+                Value::Text(collation.name().into()),
             ),
         };
         vec![
@@ -4417,7 +4403,7 @@ async fn information_schema(
                     Value::Null
                 };
                 let comment = catalog::load_table_comment(db, &n).await?;
-                let table_collation = collation_name(catalog::load_table_collation(db, &n).await?);
+                let table_collation = catalog::load_table_collation(db, &n).await?.name();
                 rows.push(vec![
                     Value::Text(database.clone()),
                     Value::Text(n),
@@ -5107,10 +5093,15 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "collation_character_set_applicability" => {
-            let rows = ["utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_bin"]
-                .into_iter()
-                .map(|collation| vec![Value::Text(collation.into()), Value::Text("utf8mb4".into())])
-                .collect();
+            let rows = [
+                "utf8mb4_0900_ai_ci",
+                "utf8mb4_0900_as_ci",
+                "utf8mb4_unicode_ci",
+                "utf8mb4_bin",
+            ]
+            .into_iter()
+            .map(|collation| vec![Value::Text(collation.into()), Value::Text("utf8mb4".into())])
+            .collect();
             Ok((schema, rows))
         }
         other => Err(Error::Unsupported(format!(
@@ -15741,11 +15732,11 @@ struct Compared(Option<(Expr, elyra_core::Collation)>);
 impl Compared {
     fn see(&mut self, resolved: Expr, schema: &Schema) {
         use elyra_core::Collation;
-        if matches!(self.0, Some((_, Collation::Bin))) {
+        if matches!(self.0, Some((_, Collation::Bin | Collation::AsCi))) {
             return;
         }
         let collation = collationfn::of(&resolved, schema);
-        if self.0.is_none() || collation == Collation::Bin {
+        if self.0.is_none() || collation != Collation::Ci {
             self.0 = Some((resolved, collation));
         }
     }
@@ -18280,7 +18271,8 @@ fn combine(
                 // The merge join compares keys under the default collation,
                 // so skip it for a `_bin` join key (fall through to the
                 // collation-aware hash join below).
-                let bin_key = collationfn::join(lkey, lschema, rkey, rschema).is_bin();
+                let bin_key =
+                    collationfn::join(lkey, lschema, rkey, rschema) != elyra_core::Collation::Ci;
                 if !bin_key
                     && kind == JoinKind::Inner
                     && lrows.len() >= MERGE_MIN
@@ -18762,7 +18754,7 @@ fn hashable_equi_keys(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<(
 struct CrossComparison {
     left_col: usize,
     right_col: usize,
-    bin: bool,
+    coll: elyra_core::Collation,
     op: ComparisonOp,
 }
 
@@ -18796,11 +18788,7 @@ impl CrossComparison {
         if lrow[self.left_col].is_null() || rrow[self.right_col].is_null() {
             return false;
         }
-        let coll = if self.bin {
-            elyra_core::Collation::Bin
-        } else {
-            elyra_core::Collation::Ci
-        };
+        let coll = self.coll;
         // `compare_sql`, as the predicate evaluator compares: a SQL value
         // against JSON compares as JSON (`'x'` equals `"x"`, `'1'` is not `1`).
         let ordering = lrow[self.left_col].compare_sql(&rrow[self.right_col], coll);
@@ -18845,11 +18833,11 @@ fn cross_comparison(on: &Expr, lschema: &Schema, rschema: &Schema) -> Option<Cro
     };
     let left_col = expr_col_index(lexpr, lschema)?;
     let right_col = expr_col_index(rexpr, rschema)?;
-    let bin = collationfn::join(lexpr, lschema, rexpr, rschema).is_bin();
+    let coll = collationfn::join(lexpr, lschema, rexpr, rschema);
     Some(CrossComparison {
         left_col,
         right_col,
-        bin,
+        coll,
         op,
     })
 }
@@ -18873,7 +18861,7 @@ struct SimpleConjunct {
     left: usize,
     right: usize,
     op: ComparisonOp,
-    bin: bool,
+    coll: elyra_core::Collation,
 }
 
 impl FastFilter {
@@ -18916,11 +18904,7 @@ impl SimpleConjunct {
         if row[self.left].is_null() || row[self.right].is_null() {
             return false;
         }
-        let coll = if self.bin {
-            elyra_core::Collation::Bin
-        } else {
-            elyra_core::Collation::Ci
-        };
+        let coll = self.coll;
         let ordering = row[self.left].compare_sql(&row[self.right], coll);
         match self.op {
             ComparisonOp::Eq => ordering == Some(std::cmp::Ordering::Equal),
@@ -18950,12 +18934,12 @@ fn simple_conjunct(expr: &Expr, schema: &Schema) -> Option<SimpleConjunct> {
     };
     let li = expr_col_index(left, schema)?;
     let ri = expr_col_index(right, schema)?;
-    let bin = collationfn::cmp_collation(left, right, schema).is_bin();
+    let coll = collationfn::cmp_collation(left, right, schema);
     Some(SimpleConjunct {
         left: li,
         right: ri,
         op,
-        bin,
+        coll,
     })
 }
 
