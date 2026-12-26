@@ -4,8 +4,8 @@
 use aes::cipher::block_padding::Pkcs7;
 use aes::cipher::consts::U16;
 use aes::cipher::{
-    AsyncStreamCipher, BlockCipher, BlockDecrypt, BlockDecryptMut, BlockEncrypt, BlockEncryptMut,
-    BlockSizeUser, KeyInit, KeyIvInit, StreamCipher,
+    BlockCipherDecrypt, BlockCipherEncrypt, BlockModeDecrypt, BlockModeEncrypt, BlockSizeUser,
+    KeyInit, KeyIvInit, StreamCipher,
 };
 use aes::{Aes128, Aes192, Aes256};
 use elyra_core::{Error, Result, Value};
@@ -203,32 +203,26 @@ fn leading_number(text: &[u8]) -> u32 {
 /// `None` for bytes that are not a text encrypted with the key.
 fn run<C>(name: &str, mode: Mode, key: &[u8], iv: &[u8], text: &[u8]) -> Option<Vec<u8>>
 where
-    C: BlockCipher
-        + BlockSizeUser<BlockSize = U16>
-        + BlockEncrypt
-        + BlockDecrypt
-        + BlockEncryptMut
-        + BlockDecryptMut
-        + KeyInit,
+    C: BlockSizeUser<BlockSize = U16> + BlockCipherEncrypt + BlockCipherDecrypt + KeyInit,
 {
     let encrypts = name == "aes_encrypt";
     let mut stream = text.to_vec();
     match (mode.chaining(), encrypts) {
         (0, true) => {
-            let cipher = C::new_from_slice(key).ok()?;
+            let cipher = ecb::Encryptor::<C>::new_from_slice(key).ok()?;
             return Some(cipher.encrypt_padded_vec::<Pkcs7>(text));
         }
         (0, false) => {
-            let cipher = C::new_from_slice(key).ok()?;
+            let cipher = ecb::Decryptor::<C>::new_from_slice(key).ok()?;
             return cipher.decrypt_padded_vec::<Pkcs7>(text).ok();
         }
         (1, true) => {
             let cipher = cbc::Encryptor::<C>::new_from_slices(key, iv).ok()?;
-            return Some(cipher.encrypt_padded_vec_mut::<Pkcs7>(text));
+            return Some(cipher.encrypt_padded_vec::<Pkcs7>(text));
         }
         (1, false) => {
             let cipher = cbc::Decryptor::<C>::new_from_slices(key, iv).ok()?;
-            return cipher.decrypt_padded_vec_mut::<Pkcs7>(text).ok();
+            return cipher.decrypt_padded_vec::<Pkcs7>(text).ok();
         }
         (3, true) => cfb8::Encryptor::<C>::new_from_slices(key, iv)
             .ok()?

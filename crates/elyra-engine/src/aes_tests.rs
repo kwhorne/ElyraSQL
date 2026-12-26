@@ -154,3 +154,53 @@ async fn columns() {
     ])
     .await;
 }
+
+/// Texts of many blocks, which the crates work on several at a time, by code of
+/// its own: every mode and key derivation, and the digests.
+#[tokio::test]
+async fn long_texts() {
+    check(&[
+        ("SET block_encryption_mode='aes-128-ecb'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["c94ce092af380e5d1d80a4b37e3437ca\t1"]),
+        ("SET block_encryption_mode='aes-192-ecb'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["5362834f2db327ebf61da7445cdb24d6\t1"]),
+        ("SET block_encryption_mode='aes-256-ecb'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["da593419a127af0f2d2dfcf6407ee0cc\t1"]),
+        ("SET block_encryption_mode='aes-128-cbc'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["cd45e3adcb86459c5bf04b663b69595e\t1"]),
+        ("SET block_encryption_mode='aes-192-cbc'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["fdccc5cc2f4e8875064b70f02dbec920\t1"]),
+        ("SET block_encryption_mode='aes-256-cbc'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["5d2729e6565e531e177427ddf3349f78\t1"]),
+        ("SET block_encryption_mode='aes-128-cfb8'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["c4a7be25e68ebfe12265c71246f00847\t1"]),
+        ("SET block_encryption_mode='aes-192-cfb8'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["ec69c615539dde4b7f9487663ce2014e\t1"]),
+        ("SET block_encryption_mode='aes-256-cfb8'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["0fea279ab41d2fbb0102d4a921b4091e\t1"]),
+        ("SET block_encryption_mode='aes-128-cfb128'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["9293fd7517b4d9f9683652d7d77fd252\t1"]),
+        ("SET block_encryption_mode='aes-192-cfb128'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["854bc2058c9d8357162a1284e84c6f34\t1"]),
+        ("SET block_encryption_mode='aes-256-cfb128'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["5fdd1b2173a8339279dc28c32387e9b9\t1"]),
+        ("SET block_encryption_mode='aes-128-ofb'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["a05ae42b97f467b70a1a5c3e1db9afa0\t1"]),
+        ("SET block_encryption_mode='aes-192-ofb'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["49a907b8aaa3082b14d6377ce6dc0c16\t1"]),
+        ("SET block_encryption_mode='aes-256-ofb'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210')), AES_DECRYPT(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),'a key','fedcba9876543210'),'a key','fedcba9876543210')=CONCAT(REPEAT('0123456789abc',400),'1234567')", &["6c4069d73829084c62c22c0671fb1407\t1"]),
+        ("SET block_encryption_mode='aes-256-cbc'", &[]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),REPEAT('key',99),'fedcba9876543210','hkdf','salt','info'))", &["776e3e5f62f483159f77fb98568abb55"]),
+        ("SELECT MD5(AES_ENCRYPT(CONCAT(REPEAT('0123456789abc',400),'1234567'),REPEAT('key',99),'fedcba9876543210','pbkdf2_hmac','salt','2000'))", &["8bd5e0d5ac044d637d177530ccb0479b"]),
+        ("SELECT AES_DECRYPT(REPEAT('x',5008),'a key','fedcba9876543210') IS NULL", &["1"]),
+        ("SELECT AES_DECRYPT(REPEAT('x',5207),'a key','fedcba9876543210') IS NULL", &["1"]),
+        ("SELECT AES_DECRYPT('','a key','fedcba9876543210') IS NULL", &["1"]),
+        ("SELECT MD5(CONCAT(REPEAT('0123456789abc',400),'1234567')), SHA1(CONCAT(REPEAT('0123456789abc',400),'1234567'))", &["c2e00cb8d76d56927904362d80d36cf2\t8b30a3587acf8af777985ed9593eab098e1a8358"]),
+        ("SELECT SHA2(CONCAT(REPEAT('0123456789abc',400),'1234567'),224)", &["d309dd0dea85c5310214a7ec476b8cd611816507889222609c9e7fd8"]),
+        ("SELECT SHA2(CONCAT(REPEAT('0123456789abc',400),'1234567'),256)", &["d47c18e05c607ca340e8ed1ccb89d0edae6d8f12b6f7066d77e68b97c5f9c999"]),
+        ("SELECT SHA2(CONCAT(REPEAT('0123456789abc',400),'1234567'),384)", &["fe3ccbcca118c9251bfc3b9ac8621db87d3a5b0baf2b18ce14e600f4808ea61e9be884f3d1aeb566f65d7f9870349972"]),
+        ("SELECT SHA2(CONCAT(REPEAT('0123456789abc',400),'1234567'),512)", &["b49f60f75e6792fed3ecf2995557c516c548c554b26f4058b02fb37bff46e739b3506d54ed98189a9f4956f9860cf529619baf989588a1a0410aae4c3cd899d9"]),
+    ])
+    .await;
+}

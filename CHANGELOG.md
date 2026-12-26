@@ -15,6 +15,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
   to open the file afterwards**, nor a backup this version makes. See
   [Installation](docs/installation.md).
 - Building from source requires Rust 1.90 (from 1.88).
+- The libraries behind `AES_ENCRYPT()`, `AES_DECRYPT()` and the hash functions
+  are upgraded. What they return is the same.
 
 ### Fixed
 
