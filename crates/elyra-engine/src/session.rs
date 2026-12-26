@@ -2316,6 +2316,13 @@ impl Session {
         }
     }
 
+    /// Whether what this session read of the schema since `generation` was
+    /// loaded may be put in the process-wide caches under it: see
+    /// [`elyra_storage::schema_unchanged_since`].
+    pub fn may_cache_schema(&self, generation: u64) -> bool {
+        self.schema_cache_ok() && elyra_storage::schema_unchanged_since(generation)
+    }
+
     /// Mark statements run from here until the guard drops as the engine's own,
     /// exempt from the implicit commit a user's DDL causes.
     pub(crate) fn internal_statements(&self) -> InternalStatements<'_> {
