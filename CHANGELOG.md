@@ -18,6 +18,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **A query beside an `ALTER TABLE` no longer reads another column's values.** In
+  the moment between the commit of the new definition and the caches learning of
+  it, another statement could cache the new definition as the old one. A query
+  that was reading the rows from before the change then used it, and could return
+  a value of the wrong column, or no row. Seen as one failed test in CI; it was
+  there in 1.13.48 too.
 - **Statements that read several rows no longer wait while a large write is
   committed.** Such a read waited for the commit to write its pages out: 0.3 to
   0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.

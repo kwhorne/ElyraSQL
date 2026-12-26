@@ -22394,7 +22394,7 @@ async fn referencing_children(db: &Session, parent: &str) -> Result<Vec<TableDef
     for t in catalog::tables_referencing(db, parent).await? {
         out.push(catalog::load(db, &t).await?);
     }
-    if db.schema_cache_ok() {
+    if db.may_cache_schema(tag.1) {
         let mut cache = cache.write().unwrap();
         if cache.len() >= 4096 {
             cache.clear();
