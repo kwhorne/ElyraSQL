@@ -4964,7 +4964,7 @@ impl ColumnsChecked {
     /// before it): a schema change committed since moved the tag on, so a
     /// later `holds` checks again.
     fn record(&self, tag: catalog::CacheTag, sess: &Session) {
-        if sess.schema_cache_ok() && !sess.has_temp_tables() {
+        if sess.may_cache_schema(tag.1) && !sess.has_temp_tables() {
             *self.0.lock().unwrap() = Some((tag, sess.database()));
         }
     }

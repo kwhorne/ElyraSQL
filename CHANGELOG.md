@@ -6,6 +6,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.49] - 2026-12-26
+
+A query that runs beside an `ALTER TABLE` no longer risks a wrong answer. This is
+the only change to the server since 1.13.48, and upgrading needs no changes.
+
+### Fixed
+
+- **A query beside an `ALTER TABLE` no longer reads another column's values.** In
+  the moment between the commit of the new definition and the caches learning of
+  it, another statement could cache the new definition as the old one. A query
+  that was reading the rows from before the change then used it, and could return
+  a value of the wrong column, or no row. Rare, and seen only in queries that
+  read; the stored rows were not changed. It was there in 1.13.48 too.
+
 ## [1.13.48] - 2026-12-25
 
 Large statements no longer keep other connections waiting: neither while they

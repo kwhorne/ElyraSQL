@@ -761,7 +761,7 @@ pub async fn load_triggers(db: &Session, table: &str) -> Result<Vec<TriggerDef>>
             .filter_map(|(_, v)| TriggerDef::decode(v))
             .collect(),
     );
-    if db.schema_cache_ok() {
+    if db.may_cache_schema(epoch.1) {
         trigger_cache()
             .write()
             .unwrap()
@@ -1473,7 +1473,7 @@ pub async fn load(db: &Session, table: &str) -> Result<TableDef> {
             declaration.describe(column, time_marked);
         }
     }
-    if db.schema_cache_ok() {
+    if db.may_cache_schema(epoch.1) {
         catalog_cache()
             .write()
             .unwrap()

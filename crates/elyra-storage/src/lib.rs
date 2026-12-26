@@ -354,6 +354,25 @@ pub fn schema_generation() -> u64 {
     SCHEMA_GEN.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// How many commits that touch the schema keyspace are under way, in any
+/// database of the process: from before their writes can be read until the
+/// generation has moved on.
+static SCHEMA_COMMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether schema keys read since `generation` was loaded hold what they held
+/// at that generation, so that they may be cached under it.
+///
+/// A commit can be read a moment before it moves the generation on. What was
+/// read in that moment is newer than `generation`. Cached under it, it was
+/// served to a transaction whose snapshot is from before the commit, and which
+/// had seen no change either: it read its rows by a definition they were not
+/// stored by.
+pub fn schema_unchanged_since(generation: u64) -> bool {
+    // In this order: a commit no longer under way has moved the generation on.
+    SCHEMA_COMMITS.load(std::sync::atomic::Ordering::SeqCst) == 0
+        && schema_generation() == generation
+}
+
 fn bump_schema_generation() {
     SCHEMA_GEN.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
@@ -397,6 +416,9 @@ impl SchemaTouch {
     /// Held over the commit of the write, and what moves the generations on
     /// after it.
     fn committing(self, definitions: &Definitions) -> SchemaCommit<'_> {
+        if self.schema {
+            SCHEMA_COMMITS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
         if self.definition {
             let changing = &definitions.changing;
             changing.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -412,6 +434,7 @@ impl Drop for SchemaCommit<'_> {
         use std::sync::atomic::Ordering::SeqCst;
         if self.0.schema {
             bump_schema_generation();
+            SCHEMA_COMMITS.fetch_sub(1, SeqCst);
         }
         if self.0.definition {
             self.1.generation.fetch_add(1, SeqCst);
@@ -1836,6 +1859,31 @@ impl Storage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a commit wrote can be read before the generation moves on. A read
+    /// made then is not to be cached under the generation it began at.
+    #[test]
+    fn a_read_beside_a_schema_commit_is_not_of_the_generation_before_it() {
+        let definitions = Definitions::default();
+        for key in [&b"catalog::t"[..], b"sys::user::u"] {
+            let generation = schema_generation();
+            let commit = SchemaTouch::of(std::iter::once(key)).committing(&definitions);
+            // Under way: the generation alone does not tell.
+            assert!(!schema_unchanged_since(generation));
+            drop(commit);
+            assert!(!schema_unchanged_since(generation));
+        }
+        // Another test's commit may be under way; not for long.
+        while !schema_unchanged_since(schema_generation()) {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            definitions
+                .changing
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+    }
 
     fn text_kv(k: &str, v: &str) -> (Vec<u8>, Vec<u8>) {
         (k.as_bytes().to_vec(), v.as_bytes().to_vec())
