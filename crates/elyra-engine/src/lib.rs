@@ -2320,6 +2320,7 @@ impl Engine {
             if let Some(stripped) = strip_create_table_options(trimmed) {
                 let column_list = stripped
                     .strip_suffix(EXACT_TABLE_COLLATION)
+                    .or_else(|| stripped.strip_suffix(ACCENT_TABLE_COLLATION))
                     .unwrap_or(&stripped);
                 if let Some((name, if_not_exists, options)) =
                     tableopts::create_table(trimmed, column_list)
@@ -9201,19 +9202,18 @@ fn strip_create_table_options(sql: &str) -> Option<String> {
     // Everything after the column list is table options -> drop it, but for
     // the table's collation when it compares exactly: written back in the one
     // spelling the parser reads, it reaches the columns (see `create_table`).
-    let exact = tableopts::parse(tail)
-        .and_then(|options| options.collation)
-        .is_some_and(|collation| collation == elyra_core::Collation::Bin);
-    Some(if exact {
-        format!("{}{EXACT_TABLE_COLLATION}", &sql[..=close])
-    } else {
-        sql[..=close].to_string()
-    })
+    let kept = match tableopts::parse(tail).and_then(|options| options.collation) {
+        Some(elyra_core::Collation::Bin) => EXACT_TABLE_COLLATION,
+        Some(elyra_core::Collation::AsCi) => ACCENT_TABLE_COLLATION,
+        _ => "",
+    };
+    Some(format!("{}{kept}", &sql[..=close]))
 }
 
 /// The table option `strip_create_table_options` keeps for a table whose
-/// collation compares exactly.
+/// collation compares exactly, or by accents.
 const EXACT_TABLE_COLLATION: &str = " COLLATE=utf8mb4_bin";
+const ACCENT_TABLE_COLLATION: &str = " COLLATE=utf8mb4_0900_as_ci";
 
 /// `TEXT(n)` in a column definition, as the TEXT type MySQL makes of it:
 /// the smallest that holds `n` characters of the column's character set --
@@ -14378,6 +14378,8 @@ mod schema_cache_race_tests {
 #[cfg(test)]
 mod prepared_plan_tests;
 
+#[cfg(test)]
+mod accent_collation_tests;
 #[cfg(test)]
 mod conversion_warnings_tests;
 #[cfg(test)]

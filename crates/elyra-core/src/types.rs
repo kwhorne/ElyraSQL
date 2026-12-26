@@ -52,12 +52,16 @@ impl ColumnType {
 
 /// Text collation for a column: the default is case-insensitive (`Ci`); `Bin`
 /// makes comparison, ordering, indexing and uniqueness case-sensitive
-/// (`COLLATE ..._bin` / `BINARY`).
+/// (`COLLATE ..._bin` / `BINARY`), and `AsCi` accent-sensitive
+/// (`utf8mb4_0900_as_ci`).
+///
+/// The catalog stores a column's by its position here: add new ones last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Collation {
     #[default]
     Ci,
     Bin,
+    AsCi,
 }
 
 impl Collation {
@@ -66,13 +70,16 @@ impl Collation {
         let n = name.to_ascii_lowercase();
         if n == "binary" || n.ends_with("_bin") || n.ends_with("_cs") {
             Collation::Bin
+        } else if n.ends_with("_as_ci") {
+            Collation::AsCi
         } else {
             Collation::Ci
         }
     }
     /// The collation an explicit `COLLATE name` asks for. Every `utf8mb4`
-    /// collation is accepted -- a binary or case-sensitive one is `Bin`, the
-    /// rest `Ci` -- and `binary`; another character set's collation is MySQL's
+    /// collation is accepted -- a binary or case-sensitive one is `Bin`,
+    /// `utf8mb4_0900_as_ci` `AsCi`, the rest `Ci` -- and `binary`; another
+    /// character set's collation is MySQL's
     /// 1253, and a name that is no collation 1273.
     pub fn explicit(name: &str) -> crate::Result<Collation> {
         let n = name.to_ascii_lowercase();
@@ -101,6 +108,15 @@ impl Collation {
                 Err(crate::Error::CollationCharset(name.to_string()))
             }
             _ => Err(crate::Error::UnknownCollation(name.to_string())),
+        }
+    }
+
+    /// The MySQL name it is shown by.
+    pub fn name(self) -> &'static str {
+        match self {
+            Collation::Ci => "utf8mb4_0900_ai_ci",
+            Collation::Bin => "utf8mb4_bin",
+            Collation::AsCi => "utf8mb4_0900_as_ci",
         }
     }
 

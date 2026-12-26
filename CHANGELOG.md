@@ -6,6 +6,16 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **The collation `utf8mb4_0900_as_ci`**, which tells accents apart but not case,
+  as in MySQL: `'blå' = 'BLÅ'`, `'blå' <> 'bla'`. It was accepted and treated as
+  the accent-insensitive default, so `bla` and `blå` could not both be in a
+  unique key -- an import lost every row of the `INSERT` that held them -- and
+  `WHERE name = 'blå'` found `bla` too. Tables created from now on have it.
+  **Columns created by an older version stay accent-insensitive until they are
+  altered**; see [Installation](docs/installation.md).
+
 ### Changed
 
 - **The database file is converted the first time this version opens it.** The

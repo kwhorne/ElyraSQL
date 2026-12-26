@@ -733,13 +733,6 @@ pub(super) fn describe(
     }
 }
 
-fn collation_name(collation: elyra_core::Collation) -> &'static str {
-    match collation {
-        elyra_core::Collation::Bin => "utf8mb4_bin",
-        _ => "utf8mb4_0900_ai_ci",
-    }
-}
-
 /// The `Key` letter (PRI/UNI/MUL/empty) for column `i` of a table. Without a
 /// primary key, the first unique key that can hold no NULL is shown as one.
 pub(super) fn column_key(def: &TableDef, i: usize) -> &'static str {
@@ -822,11 +815,7 @@ pub async fn show_columns(
         let text = |text: &str| Value::Text(text.to_string());
         let mut row = vec![text(name), text(column_type)];
         if full {
-            row.push(
-                column
-                    .collation
-                    .map_or(Value::Null, |c| text(collation_name(c))),
-            );
+            row.push(column.collation.map_or(Value::Null, |c| text(c.name())));
         }
         row.extend([
             text(if nullable { "YES" } else { "NO" }),
@@ -948,12 +937,10 @@ fn column_sql(
     );
     if column.ty == ColumnType::Text && !is_spatial_declaration(declaration) {
         if column.collation != table_collation {
-            sql += &format!(
-                " CHARACTER SET utf8mb4 COLLATE {}",
-                collation_name(column.collation)
-            );
-        } else if table_collation == elyra_core::Collation::Bin {
-            sql += " COLLATE utf8mb4_bin";
+            sql += &format!(" CHARACTER SET utf8mb4 COLLATE {}", column.collation.name());
+        } else if table_collation != elyra_core::Collation::Ci {
+            sql += " COLLATE ";
+            sql += table_collation.name();
         }
     }
     if let Some(generated) = &meta.generated {
@@ -1138,7 +1125,7 @@ async fn create_table_sql(db: &Session, def: &TableDef) -> Result<String> {
     }
     ddl += &format!(
         " DEFAULT CHARSET=utf8mb4 COLLATE={}",
-        collation_name(table_collation)
+        table_collation.name()
     );
     let comment = catalog::load_table_comment(db, name).await?;
     if !comment.is_empty() {
