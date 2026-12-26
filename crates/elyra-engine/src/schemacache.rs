@@ -12,8 +12,10 @@
 //! commit of every write that touches a schema key, on every path: sessions,
 //! replicas applying their primary's stream, cluster followers. The generation
 //! is loaded *before* the read, so a commit the read might have missed always
-//! leaves the entry stale. An entry is therefore served only while it equals
-//! the committed state.
+//! leaves the entry stale. And a read is not cached when a schema commit was
+//! under way after it: it may hold what that commit wrote, which is newer than
+//! the generation it would be cached under. An entry is therefore served only
+//! while it equals the committed state.
 //!
 //! A transaction uses the cache only while no schema change has committed
 //! since it began, and it has written none (see `Session::schema_cache_ok`):
@@ -112,7 +114,9 @@ pub async fn get(sess: &Session, key: Vec<u8>) -> Result<Option<Vec<u8>>> {
         return Ok(v);
     }
     let v = sess.get(ck.2.clone()).await?;
-    store(ck, generation, Read::Value(v.clone()));
+    if sess.may_cache_schema(generation) {
+        store(ck, generation, Read::Value(v.clone()));
+    }
     Ok(v)
 }
 
@@ -145,6 +149,8 @@ pub async fn keys(sess: &Session, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
         return Ok(keys);
     }
     let keys = scan().await?;
-    store(ck, generation, Read::Keys(keys.clone()));
+    if sess.may_cache_schema(generation) {
+        store(ck, generation, Read::Keys(keys.clone()));
+    }
     Ok(keys)
 }
