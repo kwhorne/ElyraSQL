@@ -432,7 +432,7 @@ judge fit before deploying.
   case-sensitive `..._as_cs` collation to `utf8mb4_bin`, everything else --
   `utf8mb4_general_ci`, `latin1_swedish_ci`, ... -- to `utf8mb4_0900_ai_ci`.
   MySQL's `utf8mb4_general_ci` tells a few letters apart that this one does
-  not: `ø` and `o`, `æ` and `ae`, `đ` and `d`, `ł` and `l`. A column that 1.13.49
+  not: `ø` and `o`, `æ` and `ae`, `đ` and `d`, `ł` and `l`. A column that 1.13.50
   or older created as `utf8mb4_0900_as_ci` or `utf8mb4_unicode_ci` was mapped
   too, and stays `utf8mb4_0900_ai_ci` until it is altered (see
   [Installation](installation.md)). A table's collation (`CREATE TABLE ...
