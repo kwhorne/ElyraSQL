@@ -12,9 +12,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
   as in MySQL: `'blå' = 'BLÅ'`, `'blå' <> 'bla'`. It was accepted and treated as
   the accent-insensitive default, so `bla` and `blå` could not both be in a
   unique key -- an import lost every row of the `INSERT` that held them -- and
-  `WHERE name = 'blå'` found `bla` too. Tables created from now on have it.
-  **Columns created by an older version stay accent-insensitive until they are
-  altered**; see [Installation](docs/installation.md).
+  `WHERE name = 'blå'` found `bla` too.
+- **The collation `utf8mb4_unicode_ci`**, the default of Laravel, as in MySQL:
+  `ø`, `æ`, `đ` and `ł` are letters of their own, and spaces at the end do not
+  count. It too was treated as `utf8mb4_0900_ai_ci`, so `Bo` and `Bø` could not
+  both be in a unique key, and a search for one found the other. Two different
+  emoji are not equal, which they are in MySQL.
+- Tables created from now on have these collations. **Columns created by an older
+  version keep comparing as `utf8mb4_0900_ai_ci` until they are altered**; see
+  [Installation](docs/installation.md).
 
 ### Changed
 
@@ -30,6 +36,8 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
+- `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
 - **Statements that read several rows no longer wait while a large write is
   committed.** Such a read waited for the commit to write its pages out: 0.3 to
   0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.

@@ -65,30 +65,35 @@ pub fn fold(s: &str) -> String {
 pub fn fold_coll(s: &str, coll: crate::Collation) -> String {
     match coll {
         crate::Collation::AsCi => crate::collaccent::key(s),
+        crate::Collation::UnicodeCi => crate::collunicode::key(s),
         crate::Collation::Ci | crate::Collation::Bin => fold(s),
     }
 }
 
 /// [`fold_cmp`] under `coll`, which is not `Bin`: the order of [`fold_coll`].
 pub fn fold_cmp_coll(a: &str, b: &str, coll: crate::Collation) -> Ordering {
-    use crate::collaccent;
-    if coll == crate::Collation::AsCi && !(collaccent::is_plain(a) && collaccent::is_plain(b)) {
-        return collaccent::cmp(a, b);
+    use crate::Collation;
+    match coll {
+        Collation::AsCi if !(crate::collaccent::is_plain(a) && crate::collaccent::is_plain(b)) => {
+            crate::collaccent::cmp(a, b)
+        }
+        Collation::UnicodeCi => crate::collunicode::cmp(a, b),
+        _ => fold_cmp(a, b),
     }
-    fold_cmp(a, b)
 }
 
-/// Whether `s` is ASCII that every collation reads character by character: what
-/// two such strings compare as under the default collation, they do under
-/// `utf8mb4_0900_as_ci`.
+/// Whether `s` is only ASCII letters, digits and spaces between them: what two
+/// such strings compare as under the default collation, they do under each but
+/// `Bin`. Other characters `utf8mb4_unicode_ci` sorts in an order of its own.
 pub fn is_plain(s: &str) -> bool {
-    crate::collaccent::is_plain(s)
+    s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b' ') && !s.ends_with(' ')
 }
 
 /// [`fold_like_char`] under `coll`, which is not `Bin`.
 pub fn fold_like_char_coll(c: char, coll: crate::Collation) -> char {
     match coll {
         crate::Collation::AsCi => crate::collaccent::like_char(c),
+        crate::Collation::UnicodeCi => crate::collunicode::like_char(c),
         crate::Collation::Ci | crate::Collation::Bin => fold_like_char(c),
     }
 }
@@ -665,7 +670,7 @@ impl Value {
     /// Append this value's collation key under an explicit text collation. Under
     /// `Bin`, text/JSON is keyed by its exact bytes (case-sensitive) instead of
     /// case-folded, so `GROUP BY`/`DISTINCT` on a `_bin` column distinguishes
-    /// case; under `AsCi` its accents are part of the key. Non-text values are
+    /// case; the others have a key of their own, see [`fold_coll`]. Non-text values are
     /// unaffected. The tag bytes match
     /// [`push_collation_key`], so keys are only ever compared within one column
     /// (which uses a single collation), never across.
@@ -676,8 +681,11 @@ impl Value {
                 out.extend_from_slice(&(s.len() as u32).to_le_bytes());
                 out.extend_from_slice(s.as_bytes());
             }
-            Value::Text(s) if coll == crate::Collation::AsCi && !crate::collaccent::is_plain(s) => {
-                let key = crate::collaccent::key(s);
+            Value::Text(s)
+                if coll == crate::Collation::UnicodeCi
+                    || (coll == crate::Collation::AsCi && !crate::collaccent::is_plain(s)) =>
+            {
+                let key = fold_coll(s, coll);
                 out.push(4);
                 out.extend_from_slice(&(key.len() as u32).to_le_bytes());
                 out.extend_from_slice(key.as_bytes());

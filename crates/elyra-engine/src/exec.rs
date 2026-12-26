@@ -2280,6 +2280,7 @@ pub fn show_collation(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> R
     let pat = show_filter_pattern(filter);
     let rows: Vec<Vec<Value>> = [
         ("utf8mb4_0900_ai_ci", "utf8mb4", "255", "Yes"),
+        ("utf8mb4_unicode_ci", "utf8mb4", "224", ""),
         ("utf8mb4_general_ci", "utf8mb4", "45", ""),
         ("utf8mb4_0900_as_ci", "utf8mb4", "305", ""),
         ("utf8mb4_bin", "utf8mb4", "46", ""),
@@ -2294,7 +2295,13 @@ pub fn show_collation(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> R
             Value::Text(def.to_string()),
             Value::Text("Yes".to_string()),
             Value::Text("1".to_string()),
-            Value::Text("PAD SPACE".to_string()),
+            Value::Text(
+                match coll.contains("_0900_") {
+                    true => "NO PAD",
+                    false => "PAD SPACE",
+                }
+                .to_string(),
+            ),
         ]
     })
     .collect();
@@ -15732,7 +15739,7 @@ struct Compared(Option<(Expr, elyra_core::Collation)>);
 impl Compared {
     fn see(&mut self, resolved: Expr, schema: &Schema) {
         use elyra_core::Collation;
-        if matches!(self.0, Some((_, Collation::Bin | Collation::AsCi))) {
+        if self.0.as_ref().is_some_and(|(_, c)| *c != Collation::Ci) {
             return;
         }
         let collation = collationfn::of(&resolved, schema);

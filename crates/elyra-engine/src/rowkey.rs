@@ -16,6 +16,7 @@ pub(crate) fn call(args: &[&Expr], schema: &Schema) -> Expr {
             Collation::Ci => 'c',
             Collation::Bin => 'b',
             Collation::AsCi => 'a',
+            Collation::UnicodeCi => 'u',
         })
         .collect();
     let collations = Expr::Value(SqlValue::SingleQuotedString(collations));
@@ -38,6 +39,7 @@ pub(crate) fn eval(args: &[&Expr], schema: &Schema, row: &[Value]) -> Result<Val
         let collation = match collation {
             b'b' => Collation::Bin,
             b'a' => Collation::AsCi,
+            b'u' => Collation::UnicodeCi,
             _ => Collation::Ci,
         };
         value.push_collation_key_coll(&mut key, collation);

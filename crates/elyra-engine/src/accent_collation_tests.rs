@@ -17,7 +17,7 @@ async fn answer(e: &crate::Engine, s: &crate::Session, sql: &str) -> Vec<String>
 
 /// Runs `cases` in turn on one session, each query in a transaction too, which
 /// takes other paths.
-async fn check(cases: &[(&str, &[&str])]) {
+pub(super) async fn check(cases: &[(&str, &[&str])]) {
     let (e, s) = session();
     let mut wrong = Vec::new();
     for (sql, want) in cases {

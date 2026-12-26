@@ -1396,7 +1396,9 @@ fn bits_number(bytes: &[u8]) -> Option<u64> {
 fn same(member: &str, text: &str, collation: Collation) -> bool {
     match collation {
         Collation::Bin => member == text,
-        Collation::AsCi => elyra_core::value::fold_cmp_coll(member, text, collation).is_eq(),
+        Collation::AsCi | Collation::UnicodeCi => {
+            elyra_core::value::fold_cmp_coll(member, text, collation).is_eq()
+        }
         Collation::Ci => {
             member == text || elyra_core::value::fold(member) == elyra_core::value::fold(text)
         }

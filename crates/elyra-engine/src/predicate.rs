@@ -780,7 +780,7 @@ pub(crate) fn position_of(s: &str, sub: &str, collation: impl FnOnce() -> Collat
         _ => match collation() {
             Collation::Ci => folded,
             Collation::Bin => s.find(sub),
-            Collation::AsCi => under(Collation::AsCi),
+            coll => under(coll),
         },
     };
     at.map_or(0, |at| s[..at].chars().count() as i64 + 1)
@@ -802,22 +802,23 @@ fn like_eval(text: &str, pattern: &str, esc: Option<char>, coll: Collation) -> b
         coll => elyra_core::value::fold_like_char_coll(c, coll),
     };
     let t: Vec<char> = text.chars().map(fold).collect();
-    let esc = esc.map(fold);
-    let pchars: Vec<char> = pattern.chars().map(fold).collect();
+    // The wildcards and the escape character are themselves, never a character
+    // that a collation only holds for equal, such as a full-width `%`.
+    let pchars: Vec<char> = pattern.chars().collect();
 
     let mut toks: Vec<LikeTok> = Vec::with_capacity(pchars.len());
     let mut i = 0;
     while i < pchars.len() {
         let c = pchars[i];
         if Some(c) == esc && i + 1 < pchars.len() {
-            toks.push(LikeTok::Lit(pchars[i + 1]));
+            toks.push(LikeTok::Lit(fold(pchars[i + 1])));
             i += 2;
             continue;
         }
         toks.push(match c {
             '%' => LikeTok::Any,
             '_' => LikeTok::One,
-            _ => LikeTok::Lit(c),
+            _ => LikeTok::Lit(fold(c)),
         });
         i += 1;
     }
@@ -6320,8 +6321,9 @@ fn compare_sql_under(
 fn text_order(l: &str, r: &str, collation: impl FnOnce() -> Collation) -> std::cmp::Ordering {
     let folded = elyra_core::value::fold_cmp(l, r);
     let exact = l.cmp(r);
-    // The collation is looked up only where it could matter. An accent-sensitive
-    // one reads characters the default one does not, a no-break space for one.
+    // The collation is looked up only where it could matter. The others read
+    // characters the default one does not, a no-break space for one, and
+    // `utf8mb4_unicode_ci` no spaces at the end.
     let plain = || elyra_core::value::is_plain(l) && elyra_core::value::is_plain(r);
     if folded == exact && (exact.is_eq() || plain()) {
         return folded;
@@ -6762,7 +6764,7 @@ pub(crate) fn read_from(value: Expr, column: &ColumnDef) -> Expr {
 pub(crate) fn read_literal(v: &Value, collation: Collation, literal: String) -> String {
     let collation = match (v, collation) {
         (Value::Bytes(_), _) => "binary",
-        (Value::Text(_), Collation::Bin | Collation::AsCi) => collation.name(),
+        (Value::Text(_), other) if other != Collation::Ci => other.name(),
         _ => return literal,
     };
     read_as(&literal, collation)
