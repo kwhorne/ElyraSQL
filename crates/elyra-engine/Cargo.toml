@@ -16,18 +16,20 @@ regex.workspace = true
 # Snowball stemmers (English + many other languages) for full-text search.
 rust-stemmers = "1.2"
 # Hashing for MD5()/SHA1()/SHA2() SQL functions (RustCrypto, pure Rust, musl-safe).
-md-5 = "0.10"
-sha1 = "0.10"
-sha2 = "0.10"
+md-5 = "0.11"
+sha1 = "0.11"
+sha2 = "0.11"
 # AES_ENCRYPT()/AES_DECRYPT(): the cipher, its modes and the key derivations
-# (RustCrypto as well).
-aes = "0.8"
-cbc = { version = "0.1", features = ["alloc"] }
-cfb-mode = "0.8"
-cfb8 = "0.8"
-ofb = "0.6"
-hkdf = "0.12"
-pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+# (RustCrypto as well). They and the hashes share the `cipher` and `digest`
+# crates, so they are upgraded together.
+aes = "0.9"
+cbc = { version = "0.2", features = ["alloc"] }
+cfb-mode = "0.9"
+cfb8 = "0.9"
+ecb = { version = "0.2", features = ["alloc"] }
+ofb = "0.7"
+hkdf = "0.13"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 # COMPRESS()/UNCOMPRESS(), in Rust alone.
 flate2 = "1"
 # RANDOM_BYTES().
