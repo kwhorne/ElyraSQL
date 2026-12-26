@@ -21,7 +21,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 # AES_ENCRYPT()/AES_DECRYPT(): the cipher, its modes and the key derivations
 # (RustCrypto as well).
-aes = "0.8"
+aes = "0.9"
 cbc = { version = "0.1", features = ["alloc"] }
 cfb-mode = "0.8"
 cfb8 = "0.8"
