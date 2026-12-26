@@ -19,7 +19,7 @@ exclude = ["fuzz", "testbench/sql-dump"]
 [workspace.package]
 version = "1.13.48"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.90"
 license = "MIT"
 authors = ["Elyra"]
 repository = "https://github.com/elyra/elyra-sql"
@@ -44,7 +44,10 @@ sqlparser = { version = "0.53", features = ["visitor"] }
 regex = "1"
 
 # Single-file ACID storage engine
-redb = "2.2"
+redb = "5.0.1"
+# Only to convert the files that ElyraSQL 1.13.48 and older wrote, which later
+# versions of redb do not read.
+redb2 = { package = "redb", version = "2.6.4" }
 # Physical memory and page size, to size the page cache (already a transitive
 # dependency through tokio).
 libc = "0.2"

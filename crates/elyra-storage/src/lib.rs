@@ -15,6 +15,7 @@
 
 pub mod binlog;
 mod db;
+mod file;
 pub use db::{
     read_batch_in_place, read_in_place, set_read_context, CloseWaiter, Consensus, Db, ReadContext,
     Validation, WriteEvent, WriteOp,
@@ -28,7 +29,8 @@ use std::sync::Arc;
 
 use elyra_core::{DuplicateError, Error, Result};
 use redb::{
-    Database, Durability, ReadTransaction, ReadableTable, TableDefinition, WriteTransaction,
+    Database, Durability, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition,
+    WriteTransaction,
 };
 
 /// A scanned range and its content at snapshot time, validated on a
@@ -70,9 +72,11 @@ impl Snapshot {
             .rtx
             .open_table(KV)
             .map_err(|e| Error::Storage(e.to_string()))?;
-        Ok(t.get(key)
+        let v = t
+            .get(key)
             .map_err(|e| Error::Storage(e.to_string()))?
-            .map(|v| v.value().to_vec()))
+            .map(|v| v.value().to_vec());
+        Ok(v)
     }
 
     pub fn multi_get(&self, keys: &[Vec<u8>]) -> Result<Vec<Option<Vec<u8>>>> {
@@ -168,7 +172,7 @@ impl Snapshot {
         };
         let mut out = Vec::with_capacity(limit.min(1024));
         for item in t
-            .range::<&[u8]>((Bound::Included(start), upper))
+            .range((Bound::Included(start), upper))
             .map_err(|e| Error::Storage(e.to_string()))?
         {
             let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
@@ -197,7 +201,7 @@ impl Snapshot {
             .map_err(|e| Error::Storage(e.to_string()))?;
         let mut out = Vec::with_capacity(limit.min(1024));
         for item in t
-            .range::<&[u8]>(start..end)
+            .range(start..end)
             .map_err(|e| Error::Storage(e.to_string()))?
             .rev()
             .take(limit)
@@ -229,7 +233,7 @@ impl Snapshot {
         let mut out = Vec::with_capacity(limit.min(1024));
         let mut last = None;
         for item in t
-            .range::<&[u8]>((Bound::Included(start), upper))
+            .range((Bound::Included(start), upper))
             .map_err(|e| Error::Storage(e.to_string()))?
         {
             let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
@@ -265,7 +269,7 @@ impl Snapshot {
             .open_table(KV)
             .map_err(|e| Error::Storage(e.to_string()))?;
         for item in t
-            .range::<&[u8]>((Bound::Included(start), Bound::Excluded(end)))
+            .range((Bound::Included(start), Bound::Excluded(end)))
             .map_err(|e| Error::Storage(e.to_string()))?
         {
             let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
@@ -286,8 +290,8 @@ impl Snapshot {
             .map_err(|e| Error::Storage(e.to_string()))?;
         let upper = prefix_upper_bound(prefix);
         let range = match &upper {
-            Some(e) => t.range::<&[u8]>((Bound::Included(prefix), Bound::Excluded(e.as_slice()))),
-            None => t.range::<&[u8]>((Bound::Included(prefix), Bound::Unbounded)),
+            Some(e) => t.range((Bound::Included(prefix), Bound::Excluded(e.as_slice()))),
+            None => t.range((Bound::Included(prefix), Bound::Unbounded)),
         }
         .map_err(|e| Error::Storage(e.to_string()))?;
         for item in range {
@@ -577,7 +581,7 @@ fn validation_holds(
         };
         let mut current = Vec::with_capacity(r.content.len());
         for item in t
-            .range::<&[u8]>((Bound::Included(r.start.as_slice()), upper))
+            .range((Bound::Included(r.start.as_slice()), upper))
             .map_err(|e| Error::Storage(e.to_string()))?
         {
             let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
@@ -654,6 +658,8 @@ fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
 /// Handle to an ElyraSQL storage file.
 pub struct Storage {
     db: Database,
+    /// Keeps older versions out of the file; after `db`, to be let go last.
+    _old_lock: file::OldLock,
     /// The data file path (for deriving sibling artifacts like the vector-index
     /// cache). `None` for in-memory/unknown backings.
     path: Option<std::path::PathBuf>,
@@ -721,17 +727,8 @@ impl Storage {
                 "page cache at the default; available memory could not be read"
             ),
         }
-        let db = redb::Builder::new()
-            .set_cache_size(usize::try_from(cache_bytes).unwrap_or(usize::MAX))
-            .create(&pathbuf)
-            .map_err(|e| match e {
-                // redb reports this as its own variant, so the distinction survives
-                // without anyone matching on the message text.
-                redb::DatabaseError::DatabaseAlreadyOpen => {
-                    Error::StorageLocked(pathbuf.display().to_string())
-                }
-                other => Error::Storage(other.to_string()),
-            })?;
+        let cache = usize::try_from(cache_bytes).unwrap_or(usize::MAX);
+        let file::OpenFile { db, lock } = file::open(&pathbuf, cache)?;
         // Ensure the KV table exists so first reads don't fail, and pick up
         // the write sequence where the file left it.
         let wtx = db
@@ -749,6 +746,7 @@ impl Storage {
         bump_schema_generation();
         Ok(Self {
             db,
+            _old_lock: lock,
             path: Some(pathbuf),
             durability: configured_durability(),
             flush_seq: std::sync::atomic::AtomicU64::new(0),
@@ -776,7 +774,8 @@ impl Storage {
             .db
             .begin_write()
             .map_err(|e| Error::Storage(e.to_string()))?;
-        wtx.set_durability(self.durability);
+        wtx.set_durability(self.durability)
+            .map_err(|e| Error::Storage(e.to_string()))?;
         Ok(wtx)
     }
 
@@ -850,7 +849,8 @@ impl Storage {
             .db
             .begin_write()
             .map_err(|e| Error::Storage(e.to_string()))?;
-        wtx.set_durability(Durability::Immediate);
+        wtx.set_durability(Durability::Immediate)
+            .map_err(|e| Error::Storage(e.to_string()))?;
         {
             let mut t = wtx
                 .open_table(KV)
@@ -906,6 +906,7 @@ impl Storage {
         bump_schema_generation();
         Ok(Self {
             db,
+            _old_lock: Default::default(),
             path: None,
             durability: Durability::Immediate,
             flush_seq: std::sync::atomic::AtomicU64::new(0),
@@ -1075,7 +1076,7 @@ impl Storage {
             None => Bound::Unbounded,
         };
         let range = t
-            .range::<&[u8]>((Bound::Included(prefix), upper_bound))
+            .range((Bound::Included(prefix), upper_bound))
             .map_err(|e| Error::Storage(e.to_string()))?;
         let mut n = 0u64;
         for item in range {
@@ -1173,7 +1174,7 @@ impl Storage {
             None => Bound::Unbounded,
         };
         let range = t
-            .range::<&[u8]>((Bound::Included(prefix), ub))
+            .range((Bound::Included(prefix), ub))
             .map_err(|e| Error::Storage(e.to_string()))?;
         let mut remaining_skip = skip;
         for item in range.rev() {
@@ -1231,7 +1232,7 @@ impl Storage {
             None => Bound::Unbounded,
         };
         let range = t
-            .range::<&[u8]>((Bound::Included(index_prefix), ub))
+            .range((Bound::Included(index_prefix), ub))
             .map_err(|e| Error::Storage(e.to_string()))?;
         let mut remaining_skip = skip;
         // Fetch the row referenced by one index entry (entry value = data key)
@@ -1310,7 +1311,7 @@ impl Storage {
                 None => Bound::Unbounded,
             };
             let range = t
-                .range::<&[u8]>((Bound::Included(prefix), ub))
+                .range((Bound::Included(prefix), ub))
                 .map_err(|e| Error::Storage(e.to_string()))?;
             macro_rules! handle {
                 ($v:expr) => {{
@@ -1366,7 +1367,7 @@ impl Storage {
             .open_table(KV)
             .map_err(|e| Error::Storage(e.to_string()))?;
         let range = t
-            .range::<&[u8]>((Bound::Included(start), Bound::Excluded(end)))
+            .range((Bound::Included(start), Bound::Excluded(end)))
             .map_err(|e| Error::Storage(e.to_string()))?;
         for item in range {
             let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
@@ -1398,7 +1399,7 @@ impl Storage {
             None => Bound::Unbounded,
         };
         let mut range = t
-            .range::<&[u8]>((Bound::Included(prefix), upper_bound))
+            .range((Bound::Included(prefix), upper_bound))
             .map_err(|e| Error::Storage(e.to_string()))?;
         let first = match range.next() {
             Some(item) => {
@@ -1439,7 +1440,7 @@ impl Storage {
             .map_err(|e| Error::Storage(e.to_string()))?;
         let mut out = Vec::with_capacity(limit.min(1024));
         for item in t
-            .range::<&[u8]>(start..end)
+            .range(start..end)
             .map_err(|e| Error::Storage(e.to_string()))?
             .rev()
             .take(limit)
@@ -1479,7 +1480,7 @@ impl Storage {
         };
         let mut out = Vec::with_capacity(limit.min(1024));
         for item in t
-            .range::<&[u8]>((lower, upper))
+            .range((lower, upper))
             .map_err(|e| Error::Storage(e.to_string()))?
         {
             let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;
@@ -1596,7 +1597,7 @@ impl Storage {
                 };
                 let mut current = Vec::with_capacity(r.content.len());
                 for item in t
-                    .range::<&[u8]>((Bound::Included(r.start.as_slice()), upper))
+                    .range((Bound::Included(r.start.as_slice()), upper))
                     .map_err(|e| Error::Storage(e.to_string()))?
                 {
                     let (k, v) = item.map_err(|e| Error::Storage(e.to_string()))?;

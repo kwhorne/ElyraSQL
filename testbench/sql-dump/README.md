@@ -12,7 +12,7 @@ bug, add a focused workspace regression test as well.
 
 ## Prerequisites
 
-- Rust 1.88 or newer.
+- Rust 1.90 or newer.
 - Docker with the Compose plugin and a running daemon.
 - `just` is optional; raw equivalents are documented below.
 - ShellCheck is needed for `just stress-check` or `just check-all`.

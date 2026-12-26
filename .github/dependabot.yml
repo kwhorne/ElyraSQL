@@ -71,7 +71,7 @@ updates:
       actions:
         patterns: ["*"]
     ignore:
-      # `dtolnay/rust-toolchain@1.88.0` pins the *Rust* version, not a version
+      # `dtolnay/rust-toolchain@1.90.0` pins the *Rust* version, not a version
       # of the action -- the action publishes a tag per toolchain. Dependabot
       # reads it as an action version and "upgrades" it to whatever number is
       # highest, which silently rewrites the MSRV gate in ci.yml and the release

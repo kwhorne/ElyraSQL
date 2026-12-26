@@ -6,6 +6,23 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Changed
+
+- **The database file is converted the first time this version opens it.** The
+  storage library, redb, is 5.0 (from 2.6), which reads a newer file format.
+  The conversion is automatic and in place, does not touch the rows, and
+  usually takes less than a second; interrupted, it starts over at the next open. **Take a backup first: 1.13.48 and older cannot be relied on
+  to open the file afterwards**, nor a backup this version makes. See
+  [Installation](docs/installation.md).
+- Building from source requires Rust 1.90 (from 1.88).
+
+### Fixed
+
+- **Statements that read several rows no longer wait while a large write is
+  committed.** Such a read waited for the commit to write its pages out: 0.3 to
+  0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.
+  `INSERT ... SELECT`, and large `UPDATE`s and `DELETE`s, are also faster.
+
 ## [1.13.48] - 2026-12-25
 
 Large statements no longer keep other connections waiting: neither while they

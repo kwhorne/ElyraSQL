@@ -17,6 +17,24 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! warning "Upgrading from 1.13.48 or earlier: the database file is converted"
+
+    Versions after 1.13.48 store the database in a newer file format. A file that
+    an earlier version wrote is converted, in place, the first time it is opened,
+    whether by the server, a command such as `elyrasql backup`, or an embedding
+    application. The rows are not rewritten, so it usually takes less than a
+    second, also for a large file. Interrupted, it starts over at the next open.
+
+    **Take a backup with the old version first, and keep it.** 1.13.48 and
+    earlier cannot be relied on to open a converted file, or a backup that a later
+    version made: they may stop with `internal error: entered unreachable code`.
+    To go back, restore the backup taken before the upgrade, or load a
+    [dump](backup.md) into a new database.
+
+    Stop every process of the old version that uses the file. One that still has
+    it open is detected, and the new version refuses to start. In a cluster or
+    with replicas, each node converts its own file, and backs up its own.
+
 !!! note "Upgrading to 1.13.48"
 
     A 1.13.47 database opens in 1.13.48 without conversion, and no
@@ -1411,7 +1429,7 @@ The image is ~15 MB, runs as a non-root user, stores data in the
 
 ## Build from source
 
-Requires Rust 1.88+ and the platform toolchain. On macOS, install Xcode Command
+Requires Rust 1.90+ and the platform toolchain. On macOS, install Xcode Command
 Line Tools first (`xcode-select --install`).
 
 ```bash
