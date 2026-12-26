@@ -11,7 +11,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **The database file is converted the first time this version opens it.** The
   storage library, redb, is 5.0 (from 2.6), which reads a newer file format.
   The conversion is automatic and in place, does not touch the rows, and
-  usually takes less than a second; interrupted, it starts over at the next open. **Take a backup first: 1.13.48 and older cannot be relied on
+  usually takes less than a second; interrupted, it starts over at the next open. **Take a backup first: 1.13.49 and older cannot be relied on
   to open the file afterwards**, nor a backup this version makes. See
   [Installation](docs/installation.md).
 - Building from source requires Rust 1.90 (from 1.88).
@@ -20,16 +20,24 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
-- **A query beside an `ALTER TABLE` no longer reads another column's values.** In
-  the moment between the commit of the new definition and the caches learning of
-  it, another statement could cache the new definition as the old one. A query
-  that was reading the rows from before the change then used it, and could return
-  a value of the wrong column, or no row. Seen as one failed test in CI; it was
-  there in 1.13.48 too.
 - **Statements that read several rows no longer wait while a large write is
   committed.** Such a read waited for the commit to write its pages out: 0.3 to
   0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.
   `INSERT ... SELECT`, and large `UPDATE`s and `DELETE`s, are also faster.
+
+## [1.13.49] - 2026-12-26
+
+A query that runs beside an `ALTER TABLE` no longer risks a wrong answer. This is
+the only change to the server since 1.13.48, and upgrading needs no changes.
+
+### Fixed
+
+- **A query beside an `ALTER TABLE` no longer reads another column's values.** In
+  the moment between the commit of the new definition and the caches learning of
+  it, another statement could cache the new definition as the old one. A query
+  that was reading the rows from before the change then used it, and could return
+  a value of the wrong column, or no row. Rare, and seen only in queries that
+  read; the stored rows were not changed. It was there in 1.13.48 too.
 
 ## [1.13.48] - 2026-12-25
 
