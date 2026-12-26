@@ -6,6 +6,18 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.50] - 2026-12-26
+
+`GROUP BY` with many groups is no longer slow for some data. This is the only
+change to the server since 1.13.49, and upgrading needs no changes.
+
+### Fixed
+
+- **`GROUP BY` with many groups no longer slows down with the square of their
+  number** for some data: whole numbers in a `DOUBLE`, some texts that end in a
+  number, dates, and multiples of a power of two. 200,000 groups of a `DOUBLE`
+  took 5.9 seconds, now 0.03. The answers were right.
+
 ## [1.13.49] - 2026-12-26
 
 A query that runs beside an `ALTER TABLE` no longer risks a wrong answer. This is
