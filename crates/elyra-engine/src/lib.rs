@@ -2319,9 +2319,10 @@ impl Engine {
         if head.starts_with("create") {
             if let Some(stripped) = strip_create_table_options(trimmed) {
                 let column_list = stripped
-                    .strip_suffix(EXACT_TABLE_COLLATION)
-                    .or_else(|| stripped.strip_suffix(ACCENT_TABLE_COLLATION))
-                    .unwrap_or(&stripped);
+                    .rsplit_once(TABLE_COLLATION)
+                    // Not one in a comment: the list ends in a parenthesis.
+                    .filter(|(_, name)| !name.contains(')'))
+                    .map_or(stripped.as_str(), |(list, _)| list);
                 if let Some((name, if_not_exists, options)) =
                     tableopts::create_table(trimmed, column_list)
                 {
@@ -9200,20 +9201,21 @@ fn strip_create_table_options(sql: &str) -> Option<String> {
         return None;
     }
     // Everything after the column list is table options -> drop it, but for
-    // the table's collation when it compares exactly: written back in the one
+    // the table's collation when it is not the default: written back in the one
     // spelling the parser reads, it reaches the columns (see `create_table`).
-    let kept = match tableopts::parse(tail).and_then(|options| options.collation) {
-        Some(elyra_core::Collation::Bin) => EXACT_TABLE_COLLATION,
-        Some(elyra_core::Collation::AsCi) => ACCENT_TABLE_COLLATION,
-        _ => "",
-    };
-    Some(format!("{}{kept}", &sql[..=close]))
+    let collation = tableopts::parse(tail)
+        .and_then(|options| options.collation)
+        .unwrap_or_default();
+    let list = &sql[..=close];
+    Some(match collation {
+        elyra_core::Collation::Ci => list.to_string(),
+        other => format!("{list}{TABLE_COLLATION}{}", other.name()),
+    })
 }
 
 /// The table option `strip_create_table_options` keeps for a table whose
-/// collation compares exactly, or by accents.
-const EXACT_TABLE_COLLATION: &str = " COLLATE=utf8mb4_bin";
-const ACCENT_TABLE_COLLATION: &str = " COLLATE=utf8mb4_0900_as_ci";
+/// collation is not the default, before its name.
+const TABLE_COLLATION: &str = " COLLATE=";
 
 /// `TEXT(n)` in a column definition, as the TEXT type MySQL makes of it:
 /// the smallest that holds `n` characters of the column's character set --
@@ -14402,6 +14404,8 @@ mod row_comparison_tests;
 mod text_limit_tests;
 #[cfg(test)]
 mod truncation_tests;
+#[cfg(test)]
+mod unicode_collation_tests;
 #[cfg(test)]
 mod warnings_tests;
 

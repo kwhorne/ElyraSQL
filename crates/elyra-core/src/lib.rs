@@ -7,6 +7,7 @@
 pub mod cancel;
 mod collaccent;
 mod collfold;
+mod collunicode;
 pub mod datetime;
 pub mod error;
 pub mod json;

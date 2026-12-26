@@ -35,21 +35,33 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     it open is detected, and the new version refuses to start. In a cluster or
     with replicas, each node converts its own file, and backs up its own.
 
-!!! warning "Upgrading from 1.13.49 or earlier: columns declared `utf8mb4_0900_as_ci`"
+!!! warning "Upgrading from 1.13.49 or earlier: `utf8mb4_unicode_ci` and `utf8mb4_0900_as_ci`"
 
-    Earlier versions accepted this collation but compared as `utf8mb4_0900_ai_ci`,
-    and recorded the column as that. Such a column keeps comparing as before until
-    it is told otherwise, table by table:
+    Earlier versions accepted these collations but compared as
+    `utf8mb4_0900_ai_ci`, and recorded the columns as that: `ø` was equal to `o`,
+    and for `utf8mb4_0900_as_ci` also `å` to `a`. Tables created from now on have
+    the collation they declare. Those already there keep comparing as before until
+    they are told otherwise, table by table:
 
     ```sql
-    ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_ci;
+    ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
     ```
 
     `CONVERT` changes every text column of the table; for one column, use `MODIFY`
-    with its full definition. The indexes are rebuilt. The collation of a text
-    column in the primary key cannot be changed: create the table again and copy
-    the rows. An import from MySQL that reported `Duplicate entry` for names that
-    differ by an accent lost those rows, and has to be done again.
+    with its full definition. The indexes are rebuilt. It is refused with
+    `Duplicate entry` where values are equal under the new collation that were not
+    before, such as `'a'` and `'a '` under `utf8mb4_unicode_ci`.
+
+    **Convert all tables that are joined on text columns, not some of them.** A
+    join between a column that is converted and one that is not gives an answer,
+    but cannot use the index of the latter, and a foreign key between them is
+    refused (3780). A new migration that adds a table to an existing database makes
+    such a pair.
+
+    The collation of a text column in the primary key cannot be changed: create the
+    table again and copy the rows. An import from MySQL that reported `Duplicate
+    entry` for names that differ by a letter such as `ø` or an accent lost those
+    rows, and has to be done again.
 
 !!! note "Upgrading to 1.13.49"
 

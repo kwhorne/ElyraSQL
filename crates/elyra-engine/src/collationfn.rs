@@ -4,7 +4,7 @@
 //! `COLLATION(x)`, `CHARSET(x)` and `COERCIBILITY(x)`.
 //!
 //! The rules are MySQL 8.4.3's, measured on it. ElyraSQL has one character set
-//! and three collations, and a column answers with the one it has: a
+//! and four collations, and a column answers with the one it has: a
 //! `utf8mb4_general_ci` column was mapped to `utf8mb4_0900_ai_ci` when it was
 //! declared, and that is how it compares. The three functions refuse an
 //! expression no rule here covers rather than guess at it; a comparison takes
@@ -21,6 +21,7 @@ use crate::predicate::function_arg_exprs;
 const DEFAULT: &str = "utf8mb4_0900_ai_ci";
 const BIN: &str = "utf8mb4_bin";
 const ACCENTS: &str = "utf8mb4_0900_as_ci";
+const UNICODE: &str = "utf8mb4_unicode_ci";
 const BINARY: &str = "binary";
 /// The collation of the strings the server makes: names, versions.
 const SYSTEM: &str = "utf8mb3_general_ci";
@@ -859,13 +860,14 @@ fn stronger<'a>(a: (&'a str, i64), b: (&'a str, i64)) -> Result<(&'a str, i64)> 
             "collation".into(),
         ));
     }
-    // Bytes outrank text, and an exact collation another, by accents or in full.
+    // Bytes outrank text, and a collation that tells more apart one that tells less.
     let rank = |name: &str| match name {
         BINARY => 0,
         BIN => 1,
         ACCENTS => 2,
-        DEFAULT => 3,
-        _ => 4,
+        UNICODE => 3,
+        DEFAULT => 4,
+        _ => 5,
     };
     Ok(if rank(a.0) <= rank(b.0) { a } else { b })
 }

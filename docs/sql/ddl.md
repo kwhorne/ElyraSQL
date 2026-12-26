@@ -120,7 +120,9 @@ SELECT 'ae' = 'æ';            -- 1  (æ expands to ae)
 ```
 
 To tell accents apart but not case, declare a column or a table
-`COLLATE utf8mb4_0900_as_ci`; to compare exactly, `COLLATE utf8mb4_bin`:
+`COLLATE utf8mb4_0900_as_ci`; to have `ø` and `æ` as letters of their own and
+other accents ignored, `COLLATE utf8mb4_unicode_ci`; to compare exactly,
+`COLLATE utf8mb4_bin`:
 
 ```sql
 CREATE TABLE places (name VARCHAR(80) COLLATE utf8mb4_0900_as_ci, UNIQUE KEY (name));

@@ -660,6 +660,12 @@ the default collation's does not: a no-break space equals a space, and `a` with
 a combining ring equals `å`. Letters that are not Latin compare by themselves,
 with their accents, and order by codepoint.
 
+`utf8mb4_unicode_ci`, the default of Laravel and of MySQL 5.7 applications, is
+supported as well: accents do not count, but `ø`, `æ`, `đ` and `ł` are letters of
+their own (`'bø' <> 'bo'`), which sort behind `o`, `a`, `d` and `l`, and spaces at
+the end do not count (`'a' = 'a '`), except to `LIKE`. Punctuation sorts as in
+MySQL. Unlike in MySQL, two different emoji are not equal.
+
 A database created by ElyraSQL before 1.5.0 is migrated automatically on first
 open: text index entries are rebuilt and text primary keys re-keyed, before any
 connection is accepted. Databases whose indexed text is pure ASCII are unaffected.

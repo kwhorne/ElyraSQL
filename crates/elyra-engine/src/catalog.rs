@@ -1116,6 +1116,7 @@ pub fn tblcollation_value(collation: elyra_core::Collation) -> Option<&'static [
         elyra_core::Collation::Ci => None,
         elyra_core::Collation::Bin => Some(b"bin"),
         elyra_core::Collation::AsCi => Some(b"as_ci"),
+        elyra_core::Collation::UnicodeCi => Some(b"unicode_ci"),
     }
 }
 
@@ -1124,6 +1125,7 @@ pub async fn load_table_collation(db: &Session, table: &str) -> Result<elyra_cor
     Ok(match db.get(tblcollation_key(table)).await? {
         Some(bytes) if bytes == b"bin" => elyra_core::Collation::Bin,
         Some(bytes) if bytes == b"as_ci" => elyra_core::Collation::AsCi,
+        Some(bytes) if bytes == b"unicode_ci" => elyra_core::Collation::UnicodeCi,
         _ => elyra_core::Collation::Ci,
     })
 }
