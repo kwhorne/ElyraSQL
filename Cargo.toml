@@ -17,7 +17,7 @@ members = [
 exclude = ["fuzz", "testbench/sql-dump"]
 
 [workspace.package]
-version = "1.13.48"
+version = "1.13.49"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT"
@@ -45,7 +45,7 @@ regex = "1"
 
 # Single-file ACID storage engine
 redb = "5.0.1"
-# Only to convert the files that ElyraSQL 1.13.48 and older wrote, which later
+# Only to convert the files that ElyraSQL 1.13.49 and older wrote, which later
 # versions of redb do not read.
 redb2 = { package = "redb", version = "2.6.4" }
 # Physical memory and page size, to size the page cache (already a transitive
