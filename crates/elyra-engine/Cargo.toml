@@ -26,7 +26,7 @@ cbc = { version = "0.1", features = ["alloc"] }
 cfb-mode = "0.8"
 cfb8 = "0.8"
 ofb = "0.6"
-hkdf = "0.12"
+hkdf = "0.13"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 # COMPRESS()/UNCOMPRESS(), in Rust alone.
 flate2 = "1"
