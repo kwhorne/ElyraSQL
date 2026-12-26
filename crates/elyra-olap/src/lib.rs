@@ -34,9 +34,14 @@ impl FxHasher {
 }
 
 impl Hasher for FxHasher {
+    /// A product's low bits depend on nothing but the low bits of its factors,
+    /// and those are what a hash table picks a bucket by: every whole number as
+    /// a `DOUBLE` ends in zeros, and all of them would share one. So the high
+    /// bits are folded into the low ones, multiplied, and folded in again.
     #[inline]
     fn finish(&self) -> u64 {
-        self.hash
+        let mixed = (self.hash ^ (self.hash >> 32)).wrapping_mul(FX_SEED);
+        mixed ^ (mixed >> 32)
     }
     #[inline]
     fn write(&mut self, mut bytes: &[u8]) {
@@ -869,4 +874,47 @@ fn num(v: &Value) -> Option<f64> {
 /// [`Value::total_cmp`] so date/decimal ordering is consistent everywhere.
 pub fn value_cmp(a: &Value, b: &Value) -> Ordering {
     a.total_cmp(b)
+}
+
+#[cfg(test)]
+mod hash_tests {
+    use super::*;
+    use std::collections::HashSet;
+    use std::hash::BuildHasher;
+
+    /// Keys that differ get buckets that differ, about as often as by chance.
+    /// Where they did not, a `GROUP BY` took time by the square of its groups.
+    #[test]
+    fn group_keys_spread_over_the_buckets() {
+        const KEYS: u32 = 1 << 14;
+        let value = |make: &dyn Fn(u32) -> Value| -> Vec<Vec<u8>> {
+            (0..KEYS)
+                .map(|n| make(n).collation_key_coll(elyra_core::Collation::Ci))
+                .collect()
+        };
+        let sets = [
+            ("double", value(&|n| Value::Float(n as f64))),
+            (
+                "double and a quarter",
+                value(&|n| Value::Float(n as f64 + 0.25)),
+            ),
+            ("cents", value(&|n| Value::Float(n as f64 * 0.01))),
+            ("integer", value(&|n| Value::Int(n as i64))),
+            ("multiple of 1024", value(&|n| Value::Int(n as i64 * 1024))),
+            ("multiple of 2^32", value(&|n| Value::Int((n as i64) << 32))),
+            ("text", value(&|n| Value::Text(format!("bjorn {n}")))),
+            ("short text", value(&|n| Value::Text(format!("a{n}")))),
+            ("padded text", value(&|n| Value::Text(format!("{n:08}")))),
+        ];
+        // Of 2^14 keys thrown into 2^14 buckets, 63 % of the buckets are hit.
+        let by_chance = KEYS as f64 * 0.632;
+        for (name, keys) in sets {
+            let buckets: HashSet<u64> = keys
+                .iter()
+                .map(|key| FxBuild::default().hash_one(key) % KEYS as u64)
+                .collect();
+            let share = buckets.len() as f64 / by_chance;
+            assert!(share > 0.5, "{name}: {share:.3} of what chance gives");
+        }
+    }
 }

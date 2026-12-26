@@ -38,6 +38,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 - `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
 - `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
+- **`GROUP BY` with many groups no longer slows down with the square of their
+  number** for some data: whole numbers in a `DOUBLE`, some texts that end in a
+  number, dates, and multiples of a power of two. 200,000 groups of a `DOUBLE`
+  took 5.9 seconds, now 0.03. The answers were right.
 - **Statements that read several rows no longer wait while a large write is
   committed.** Such a read waited for the commit to write its pages out: 0.3 to
   0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.
