@@ -89,7 +89,8 @@ Run nodes in `cluster` mode for **automatic failover** via Raft-style leader
 election. The elected leader accepts writes and serves the replication endpoint;
 followers are read-only and replicate from the current leader. If the leader
 fails, a surviving node is elected (given a majority) and starts accepting
-writes — no manual intervention.
+writes — no manual intervention. It first applies what the leader before it had
+committed, and refuses writes until then, as a follower does.
 
 ```bash
 # 3-node cluster (each node lists the others as peers by control address)
