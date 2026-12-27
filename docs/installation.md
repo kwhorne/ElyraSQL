@@ -23,7 +23,8 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     an earlier version wrote is converted, in place, the first time it is opened,
     whether by the server, a command such as `elyrasql backup`, or an embedding
     application. The rows are not rewritten, so it usually takes less than a
-    second, also for a large file. Interrupted, it starts over at the next open.
+    second, also for a large file. Interrupted, also by a power cut, it starts
+    over at the next open.
 
     **Take a backup with the old version first, and keep it.** 1.13.50 and
     earlier cannot be relied on to open a converted file, or a backup that a later
