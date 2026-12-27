@@ -35,6 +35,26 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     it open is detected, and the new version refuses to start. In a cluster or
     with replicas, each node converts its own file, and backs up its own.
 
+!!! warning "Upgrading from 1.13.50 or earlier: replicas first, the primary last"
+
+    1.13.50 and later versions replicate to each other in both directions, so the
+    servers can be upgraded one at a time. But **1.13.50 and earlier cannot read a
+    table that has a column with `utf8mb4_unicode_ci` or `utf8mb4_0900_as_ci` made
+    by a later version.** On such a replica, every query of that table fails with
+    error 1146 (`catalog error: invalid value`). It keeps replicating and logs no
+    warning, and its other tables work as before.
+
+    An ordinary migration is enough to cause it: a `CREATE TABLE` with one of these
+    collations on an upgraded primary. So:
+
+    - **With replicas:** upgrade every replica first, and the primary last.
+    - **In a cluster:** upgrade one node at a time, the leader last, and wait until
+      each has caught up. Run no migrations, and no `ALTER TABLE` that sets one of
+      these collations, until every node is upgraded.
+
+    A replica that is already in this state needs no new copy of the data: it reads
+    the tables again once it is upgraded.
+
 !!! warning "Upgrading from 1.13.50 or earlier: `utf8mb4_unicode_ci` and `utf8mb4_0900_as_ci`"
 
     Earlier versions accepted these collations but compared as

@@ -133,6 +133,13 @@ elyrasql serve --data /var/lib/elyrasql/replica.edb --listen 0.0.0.0:3307
 
 Then repoint clients (and any remaining replicas) at the new primary.
 
+## Upgrading
+
+Upgrade the replicas first and the primary last; in a cluster, one node at a
+time and the leader last. A server of an older version may be unable to read
+tables that a newer one creates or alters. Read the notes for the versions in
+between in [Installation](installation.md) first.
+
 ## Guarantees & limits
 
 - **Asynchronous**: a replica lags the primary slightly; a committed write is
