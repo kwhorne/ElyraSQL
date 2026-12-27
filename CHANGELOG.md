@@ -52,6 +52,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **A new cluster leader no longer replaces rows stored just before it was
+  elected.** It took writes before it had applied the last ones of the leader
+  before it. In a table without a primary key, a new row could then get the
+  internal id of one of those and replace it, so a row whose `INSERT` had
+  succeeded was gone, on every node. A new leader now takes writes once it holds
+  the earlier ones. Only `elyrasql cluster` had this fault, 1.13.51 and older
+  included.
 - `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
 - `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
 - **`ALTER TABLE ... CONVERT TO CHARACTER SET` no longer damages an index when
