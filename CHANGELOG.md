@@ -33,6 +33,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - Building from source requires Rust 1.90 (from 1.88).
 - The libraries behind `AES_ENCRYPT()`, `AES_DECRYPT()` and the hash functions
   are upgraded. What they return is the same.
+- **TLS prefers the key exchange P-384** over X25519, where the client has both:
+  rustls is 0.23.49, which ranks it as the stronger one. A new TLS connection
+  takes about 1 ms longer (0.9 ms to 2.0 ms on one machine), plus a network round
+  trip for clients that guess X25519. Connections already open, and those
+  without TLS, are not affected.
+- `ureq`, which makes the requests of `ai_embed()`, is 3.6.0.
 
 ### Fixed
 

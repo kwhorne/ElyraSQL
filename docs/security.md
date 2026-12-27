@@ -312,7 +312,8 @@ Notes and current limitations:
 
 Provide a PEM certificate and key to enable TLS (rustls 0.23). Clients that
 request SSL are upgraded to an encrypted connection; others continue in
-plaintext.
+plaintext. The key exchange is P-384, X25519 or P-256, the first of them that the
+client has; there is no post-quantum key exchange.
 
 ```bash
 elyrasql serve --tls-cert server.crt --tls-key server.key

@@ -105,6 +105,11 @@ pub async fn embed_with(text: &str, model_override: Option<&str>) -> Result<Vec<
         let mut req = ureq::post(&url)
             .config()
             .proxy(None)
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .unversioned_rustls_crypto_provider(crate::tls::crypto_provider())
+                    .build(),
+            )
             .timeout_global(Some(std::time::Duration::from_secs(30)))
             .build();
         if let Some(k) = &key {
