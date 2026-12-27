@@ -47,7 +47,7 @@ has open is refused: stop the server first.
 
 A backup made by an older version restores into a newer one, which converts it.
 The other way round does not work across the change of file format after
-1.13.50: see [Installation](installation.md).
+1.13.51: see [Installation](installation.md).
 
 ## Restoring a hot backup
 

@@ -17,16 +17,16 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
-!!! warning "Upgrading from 1.13.50 or earlier: the database file is converted"
+!!! warning "Upgrading from 1.13.51 or earlier: the database file is converted"
 
-    Versions after 1.13.50 store the database in a newer file format. A file that
+    Versions after 1.13.51 store the database in a newer file format. A file that
     an earlier version wrote is converted, in place, the first time it is opened,
     whether by the server, a command such as `elyrasql backup`, or an embedding
     application. The rows are not rewritten, so it usually takes less than a
     second, also for a large file. Interrupted, also by a power cut, it starts
     over at the next open.
 
-    **Take a backup with the old version first, and keep it.** 1.13.50 and
+    **Take a backup with the old version first, and keep it.** 1.13.51 and
     earlier cannot be relied on to open a converted file, or a backup that a later
     version made: they may stop with `internal error: entered unreachable code`.
     To go back, restore the backup taken before the upgrade, or load a
@@ -36,10 +36,10 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     it open is detected, and the new version refuses to start. In a cluster or
     with replicas, each node converts its own file, and backs up its own.
 
-!!! warning "Upgrading from 1.13.50 or earlier: replicas first, the primary last"
+!!! warning "Upgrading from 1.13.51 or earlier: replicas first, the primary last"
 
     1.13.50 and later versions replicate to each other in both directions, so the
-    servers can be upgraded one at a time. But **1.13.50 and earlier cannot read a
+    servers can be upgraded one at a time. But **1.13.51 and earlier cannot read a
     table that has a column with `utf8mb4_unicode_ci` or `utf8mb4_0900_as_ci` made
     by a later version.** On such a replica, every query of that table fails with
     error 1146 (`catalog error: invalid value`). It keeps replicating and logs no
@@ -56,7 +56,7 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     A replica that is already in this state needs no new copy of the data: it reads
     the tables again once it is upgraded.
 
-!!! warning "Upgrading from 1.13.50 or earlier: `utf8mb4_unicode_ci` and `utf8mb4_0900_as_ci`"
+!!! warning "Upgrading from 1.13.51 or earlier: `utf8mb4_unicode_ci` and `utf8mb4_0900_as_ci`"
 
     Earlier versions accepted these collations but compared as
     `utf8mb4_0900_ai_ci`, and recorded the columns as that: `ø` was equal to `o`,
@@ -95,6 +95,17 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     `ELYRASQL_TXN_MAX_BYTES` is refused and left as it was. An import from MySQL
     that reported `Duplicate entry` for names that differ by a letter such as `ø`
     or an accent lost those rows, and has to be done again.
+
+!!! note "Upgrading to 1.13.51"
+
+    A 1.13.50 database opens in 1.13.51 without conversion, and no
+    configuration changes are needed.
+
+    An index that `ALTER TABLE ... CONVERT TO CHARACTER SET` damaged in an earlier
+    version, because other sessions wrote to the table meanwhile, is not repaired
+    by the upgrade. If you have run that statement on a table in use, run `CHECK
+    TABLE` on it. Where it says `Corrupt`, drop the index it names and create it
+    again.
 
 !!! note "Upgrading to 1.13.50"
 
@@ -1490,8 +1501,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.50   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.50
+docker pull ghcr.io/kwhorne/elyrasql:1.13.51   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.51
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
