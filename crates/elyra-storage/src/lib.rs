@@ -21,6 +21,7 @@ pub use db::{
 };
 
 mod cache;
+mod file;
 pub use cache::{page_cache_bytes, CacheSource, PAGE_CACHE_ENV};
 
 use std::path::Path;
@@ -744,17 +745,15 @@ impl Storage {
                 "page cache at the default; available memory could not be read"
             ),
         }
-        let db = redb::Builder::new()
-            .set_cache_size(usize::try_from(cache_bytes).unwrap_or(usize::MAX))
-            .create(&pathbuf)
-            .map_err(|e| match e {
-                // redb reports this as its own variant, so the distinction survives
-                // without anyone matching on the message text.
-                redb::DatabaseError::DatabaseAlreadyOpen => {
-                    Error::StorageLocked(pathbuf.display().to_string())
-                }
-                other => Error::Storage(other.to_string()),
-            })?;
+        let cache = usize::try_from(cache_bytes).unwrap_or(usize::MAX);
+        let db = file::open(&pathbuf, cache).map_err(|e| match e {
+            // redb reports this as its own variant, so the distinction survives
+            // without anyone matching on the message text.
+            redb::DatabaseError::DatabaseAlreadyOpen => {
+                Error::StorageLocked(pathbuf.display().to_string())
+            }
+            other => Error::Storage(other.to_string()),
+        })?;
         // Ensure the KV table exists so first reads don't fail, and pick up
         // the write sequence where the file left it.
         let wtx = db

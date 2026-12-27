@@ -6,6 +6,27 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A power cut just after a start no longer risks the database.** A server that
+  is stopped leaves a file that the next start has to recover. That start then
+  marked the file as in order in the same sync as the list of pages in use, which
+  the mark relies on. Where the power went before both were on the disk, the mark
+  could be there without the list; the next start then wrote over pages in use,
+  and the database could not be opened, or stopped with `DB corrupted`. The file
+  is now marked only when it is closed, once all else is on the disk. Commits
+  cost no more than before. 1.13.50 has this fault, and so do earlier versions
+  with the same storage library.
+- A start after a power cut in that moment could also stop once, with `assertion
+  failed: !self.needs_recovery`, and work the next time.
+- **`ALTER TABLE ... CONVERT TO CHARACTER SET` no longer damages an index when
+  other sessions write to the table meanwhile.** A row stored while the indexes
+  were built could be left with an entry under the old collation, which `CHECK
+  TABLE` reports as `Corrupt`; `DROP INDEX` and `CREATE INDEX` repair it. The
+  statement is now one transaction, which starts over if the table was written
+  to. It is held in memory, so a table that needs more than
+  `ELYRASQL_TXN_MAX_BYTES` (1 GiB) for its indexes is refused and left as it was.
+
 ## [1.13.50] - 2026-12-26
 
 `GROUP BY` with many groups is no longer slow for some data. This is the only
