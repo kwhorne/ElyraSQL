@@ -68,15 +68,31 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      # `latest` follows the highest version, not the newest tag: a 1.13.x patch
+      # after 1.14.0 must not take it back to a version that may be unable to
+      # open a converted database file. Pre-releases never get it.
+      - name: Is this the highest version?
+        id: highest
+        run: |
+          highest=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' \
+            | grep -xE '[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)
+          test -n "$highest" || { echo "cannot read the tags" >&2; exit 1; }
+          if [ "${GITHUB_REF_NAME#v}" = "$highest" ]; then latest=true; else latest=false; fi
+          echo "highest is $highest"
+          echo "latest=$latest" | tee -a "$GITHUB_OUTPUT"
+
       - name: Image metadata
         id: meta
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}
+          # The semver patterns add `latest` by themselves unless told not to.
+          flavor: |
+            latest=false
           tags: |
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest
+            type=raw,value=latest,enable=${{ steps.highest.outputs.latest }}
 
       - name: Build and push (amd64 + arm64)
         uses: docker/build-push-action@v7
