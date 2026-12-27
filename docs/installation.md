@@ -17,10 +17,10 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
-!!! warning "Upgrading from 1.13.52 or earlier: the database file is converted"
+!!! warning "Upgrading to 1.14.0 or later: the database file is converted"
 
-    Versions after 1.13.52 store the database in a newer file format. A file that
-    an earlier version wrote is converted, in place, the first time it is opened,
+    1.14.0 and later store the database in a newer file format. A file that
+    1.13.52 or earlier wrote is converted, in place, the first time it is opened,
     whether by the server, a command such as `elyrasql backup`, or an embedding
     application. The rows are not rewritten, so it usually takes less than a
     second, also for a large file. Interrupted, also by a power cut, it starts
@@ -36,7 +36,10 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     it open is detected, and the new version refuses to start. In a cluster or
     with replicas, each node converts its own file, and backs up its own.
 
-!!! warning "Upgrading from 1.13.52 or earlier: replicas first, the primary last"
+    The Docker tag `latest` moves to 1.14.0 too, so a container that pulls it
+    converts its database when it starts. To wait, use the tag `1.13`.
+
+!!! warning "Upgrading to 1.14.0 or later: replicas first, the primary last"
 
     1.13.50 and later versions replicate to each other in both directions, so the
     servers can be upgraded one at a time. But **1.13.52 and earlier cannot read a
@@ -56,7 +59,7 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     A replica that is already in this state needs no new copy of the data: it reads
     the tables again once it is upgraded.
 
-!!! warning "Upgrading from 1.13.52 or earlier: `utf8mb4_unicode_ci` and `utf8mb4_0900_as_ci`"
+!!! warning "Upgrading to 1.14.0 or later: `utf8mb4_unicode_ci` and `utf8mb4_0900_as_ci`"
 
     Earlier versions accepted these collations but compared as
     `utf8mb4_0900_ai_ci`, and recorded the columns as that: `ø` was equal to `o`,
@@ -1508,8 +1511,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.52   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.52
+docker pull ghcr.io/kwhorne/elyrasql:1.14.0   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.14.0
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
