@@ -27,7 +27,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
   primary-key column that `MODIFY` redefines without a collation takes the
   table's; it used to keep its own.
 - **Upgrade replicas before the primary, and every node of a cluster before
-  running migrations.** 1.13.51 and older cannot read a table that has one of
+  running migrations.** 1.13.52 and older cannot read a table that has one of
   these two collations from a newer version: queries of it fail with 1146 there
   until that server is upgraded.
 
@@ -37,7 +37,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
   storage library, redb, is 5.0 (from 2.6), which reads a newer file format.
   The conversion is automatic and in place, does not touch the rows, and
   usually takes less than a second; interrupted, also by a power cut, it starts
-  over at the next open. **Take a backup first: 1.13.51 and older cannot be
+  over at the next open. **Take a backup first: 1.13.52 and older cannot be
   relied on to open the file afterwards**, nor a backup this version makes. See
   [Installation](docs/installation.md).
 - Building from source requires Rust 1.90 (from 1.88).
@@ -52,6 +52,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
+- `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
+- **Statements that read several rows no longer wait while a large write is
+  committed.** Such a read waited for the commit to write its pages out: 0.3 to
+  0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.
+  `INSERT ... SELECT`, and large `UPDATE`s and `DELETE`s, are also faster.
+
+## [1.13.52] - 2026-12-27
+
+A change of leader in a cluster no longer risks rows that were just stored. This
+is the only change to the server since 1.13.51, and upgrading needs no changes.
+
+### Fixed
+
 - **A new cluster leader no longer replaces rows stored just before it was
   elected.** It took writes before it had applied the last ones of the leader
   before it. In a table without a primary key, a new row could then get the
@@ -59,12 +73,6 @@ All notable changes to ElyraSQL are documented here. The format is based on
   succeeded was gone, on every node. A new leader now takes writes once it holds
   the earlier ones. Only `elyrasql cluster` had this fault, 1.13.51 and older
   included.
-- `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
-- `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
-- **Statements that read several rows no longer wait while a large write is
-  committed.** Such a read waited for the commit to write its pages out: 0.3 to
-  0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.
-  `INSERT ... SELECT`, and large `UPDATE`s and `DELETE`s, are also faster.
 
 ## [1.13.51] - 2026-12-27
 
