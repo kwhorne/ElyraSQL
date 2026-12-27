@@ -6,6 +6,12 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.51] - 2026-12-27
+
+Two faults that could damage data are fixed: a power cut just after a start, and
+`CONVERT TO CHARACTER SET` on a table that others write to. These are the only
+changes to the server since 1.13.50, and upgrading needs no changes.
+
 ### Fixed
 
 - **A power cut just after a start no longer risks the database.** A server that

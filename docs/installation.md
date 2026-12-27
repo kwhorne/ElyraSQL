@@ -17,6 +17,17 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.51"
+
+    A 1.13.50 database opens in 1.13.51 without conversion, and no
+    configuration changes are needed.
+
+    An index that `ALTER TABLE ... CONVERT TO CHARACTER SET` damaged in an earlier
+    version, because other sessions wrote to the table meanwhile, is not repaired
+    by the upgrade. If you have run that statement on a table in use, run `CHECK
+    TABLE` on it. Where it says `Corrupt`, drop the index it names and create it
+    again.
+
 !!! note "Upgrading to 1.13.50"
 
     A 1.13.49 database opens in 1.13.50 without conversion, and no
@@ -1411,8 +1422,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.50   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.50
+docker pull ghcr.io/kwhorne/elyrasql:1.13.51   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.51
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
