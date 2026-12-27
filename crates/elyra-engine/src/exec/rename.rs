@@ -10,6 +10,8 @@ const REWRITE_ATTEMPTS: usize = 10;
 /// A change of table definitions that is made as a whole or not at all.
 pub(super) enum Change<'a> {
     Alter(&'a ObjectName, &'a [AlterTableOperation]),
+    /// `CONVERT TO CHARACTER SET`, of the table stored as this.
+    Convert(&'a str, elyra_core::Collation),
     Rename(&'a [(String, String)]),
 }
 
@@ -17,13 +19,32 @@ impl Change<'_> {
     async fn run(&self, db: &Session) -> Result<QueryResult> {
         match self {
             Change::Alter(name, ops) => alter_table_inner(db, name, ops).await,
+            Change::Convert(table, collation) => {
+                convert_table_collation_inner(db, table, *collation).await?;
+                Ok(QueryResult::Affected(0))
+            }
             Change::Rename(pairs) => rename_all(db, pairs).await,
+        }
+    }
+
+    /// Have the commit fail if another session wrote to the table after the
+    /// transaction's snapshot: its rows would keep keys of the old layout.
+    fn validate(&self, db: &Session) -> Result<()> {
+        match self {
+            // Every write to the table counts it up, so that this is enough
+            // for a table of any size: the rows are not read again.
+            Change::Convert(table, _) => {
+                db.lock_keys(&[wcount_key(table), catalog_key(table)]);
+                Ok(())
+            }
+            _ => db.require_serializable_validation(),
         }
     }
 
     fn tables(&self, db: &Session) -> Result<Vec<String>> {
         Ok(match self {
             Change::Alter(name, _) => vec![stored_table_ident(db, name)?],
+            Change::Convert(table, _) => vec![table.to_string()],
             Change::Rename(pairs) => pairs.iter().map(|(old, _)| old.clone()).collect(),
         })
     }
@@ -33,7 +54,7 @@ impl Change<'_> {
     /// step that fails must leave nothing of those before it.
     pub(super) async fn apply(&self, db: &Session) -> Result<QueryResult> {
         if db.in_txn() {
-            db.require_serializable_validation()?;
+            self.validate(db)?;
             let checkpoint = db.transaction_checkpoint()?;
             return match self.run(db).await {
                 Ok(result) => {
@@ -50,10 +71,10 @@ impl Change<'_> {
         let conditions = diag::current().map(|area| (area.snapshot(), area));
         for attempt in 1.. {
             db.begin()?;
-            // A rewrite scans a snapshot before staging new keys. The ranges
-            // it scanned are validated at commit, so that a concurrent write
+            // A rewrite scans a snapshot before staging new keys. What it
+            // scanned is validated at commit, so that a concurrent write
             // cannot survive in an obsolete row or key layout.
-            db.require_serializable_validation()?;
+            self.validate(db)?;
             let result = match self.run(db).await {
                 Ok(result) => db.commit().await.map(|()| result),
                 Err(error) => {

@@ -6787,8 +6787,18 @@ async fn rebuild_indexes_for_columns(
 
 /// `ALTER TABLE ... CONVERT TO CHARACTER SET cs [COLLATE c]`: every text column
 /// to `collation`, and the table's own collation with them, as in MySQL. A
-/// primary-key column it would change is refused, as `MODIFY` refuses it.
+/// primary-key column it would change is refused, as `MODIFY` refuses it. As a
+/// whole or not at all, also beside other sessions that write to the table.
 pub async fn convert_table_collation(
+    db: &Session,
+    table: &str,
+    collation: elyra_core::Collation,
+) -> Result<()> {
+    Box::pin(rename::Change::Convert(table, collation).apply(db)).await?;
+    Ok(())
+}
+
+async fn convert_table_collation_inner(
     db: &Session,
     table: &str,
     collation: elyra_core::Collation,

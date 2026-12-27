@@ -280,3 +280,50 @@ async fn the_selects_of_a_union_can_name_the_same_table() {
     ])
     .await;
 }
+
+/// Rows that others store while `CONVERT TO` builds the indexes are in them
+/// under the new collation. It used to miss those that came after its scan.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_stored_during_convert_to_are_in_the_indexes() {
+    let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+    let s = e.session();
+    answer(
+        &e,
+        &s,
+        "CREATE TABLE t (id INT PRIMARY KEY, n VARCHAR(20), KEY kn (n))",
+    )
+    .await;
+    let rows: Vec<String> = (0..500).map(|i| format!("({i},'Ø{i}')")).collect();
+    let sql = format!("INSERT INTO t VALUES {}", rows.join(","));
+    assert_eq!(answer(&e, &s, &sql).await, "ok");
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = tokio::spawn({
+        let (e, s, done) = (e.clone(), e.session(), done.clone());
+        async move {
+            let mut stored = 0;
+            for i in 500.. {
+                if done.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                let sql = format!("INSERT INTO t VALUES ({i},'Ø{i}')");
+                // Refused where the definition changed under it.
+                stored += usize::from(answer(&e, &s, &sql).await == "ok");
+            }
+            stored
+        }
+    });
+    for i in 0..6 {
+        let to = ["utf8mb4_bin", "utf8mb4_0900_ai_ci"][i % 2];
+        let sql = format!("ALTER TABLE t CONVERT TO CHARACTER SET utf8mb4 COLLATE {to}");
+        assert_eq!(answer(&e, &s, &sql).await, "ok");
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    let stored: usize = writer.await.unwrap();
+    assert!(stored > 0);
+    let count = answer(&e, &s, "SELECT COUNT(*) FROM t").await;
+    assert_eq!(count, (500 + stored).to_string());
+    let checked = answer(&e, &s, "CHECK TABLE t").await;
+    assert!(checked.ends_with("OK"), "{checked}");
+    let found = answer(&e, &s, "SELECT id FROM t WHERE n = 'ø500'").await;
+    assert_eq!(found, "500");
+}
