@@ -226,6 +226,19 @@ jobs:
           fi
           wc -l RELEASE_NOTES.md
 
+      # `latest` follows the highest version, not the newest tag: a 1.13.x patch
+      # after 1.14.0 must not take it back to a version that may be unable to
+      # open a converted database file. Pre-releases never get it.
+      - name: Is this the highest version?
+        id: highest
+        run: |
+          highest=$(git ls-remote --tags --refs origin 'v*' | sed 's#.*refs/tags/v##' \
+            | grep -xE '[0-9]+\.[0-9]+\.[0-9]+' | sort -V | tail -n 1)
+          test -n "$highest" || { echo "cannot read the tags" >&2; exit 1; }
+          if [ "${RELEASE_TAG#v}" = "$highest" ]; then latest=true; else latest=false; fi
+          echo "highest is $highest"
+          echo "latest=$latest" | tee -a "$GITHUB_OUTPUT"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
         with:
@@ -233,6 +246,7 @@ jobs:
             artifacts/elyrasql-*.tar.gz
             artifacts/elyrasql-*.tar.gz.sha256
           tag_name: ${{ env.RELEASE_TAG }}
+          make_latest: ${{ steps.highest.outputs.latest }}
           body_path: RELEASE_NOTES.md
           append_body: true
           generate_release_notes: true
