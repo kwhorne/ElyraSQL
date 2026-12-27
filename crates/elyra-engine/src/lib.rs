@@ -231,6 +231,7 @@ mod stream;
 mod strfn;
 mod sysvars;
 mod tableopts;
+pub mod tls;
 mod trigger;
 #[cfg(test)]
 mod trigger_order_tests;

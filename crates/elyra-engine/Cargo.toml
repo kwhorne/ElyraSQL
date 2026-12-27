@@ -34,9 +34,12 @@ pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
 flate2 = "1"
 # RANDOM_BYTES().
 getrandom = "0.2"
-# HTTP client for ai_embed() (OpenAI-compatible embeddings). rustls+ring keeps
-# the static musl builds working (no aws-lc-rs).
-ureq = { version = "3", features = ["json"] }
+# HTTP client for ai_embed() (OpenAI-compatible embeddings). ureq's `rustls`
+# feature, which its defaults turn on, brings in aws-lc-rs since 3.6: a second
+# crypto library, in C, that wants cmake. So the features are named one by one,
+# and src/tls.rs says which provider is used.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "gzip", "json"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
 serde_json = "1"
 tokio = { workspace = true }
 bincode.workspace = true

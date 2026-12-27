@@ -71,8 +71,7 @@ pub(crate) fn cluster_client_tls() -> std::io::Result<Option<(TlsConnector, Serv
             .add(c)
             .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
     }
-    let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
-    let cfg = ClientConfig::builder_with_provider(provider)
+    let cfg = ClientConfig::builder_with_provider(elyra_engine::tls::crypto_provider())
         .with_safe_default_protocol_versions()
         .map_err(|e| Error::new(ErrorKind::InvalidInput, e))?
         .with_root_certificates(roots)
