@@ -6,6 +6,13 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.14.0] - 2026-12-27
+
+Two more collations compare text as MySQL does, reads no longer wait for a large
+commit, and the storage library is upgraded. **The database file is converted the
+first time 1.14.0 opens it, so take a backup with the old version first**, and
+upgrade replicas before their primary.
+
 ### Added
 
 - **The collation `utf8mb4_0900_as_ci`**, which tells accents apart but not case,
