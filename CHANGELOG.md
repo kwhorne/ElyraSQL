@@ -27,7 +27,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **The database file is converted the first time this version opens it.** The
   storage library, redb, is 5.0 (from 2.6), which reads a newer file format.
   The conversion is automatic and in place, does not touch the rows, and
-  usually takes less than a second; interrupted, it starts over at the next open. **Take a backup first: 1.13.49 and older cannot be relied on
+  usually takes less than a second; interrupted, it starts over at the next open. **Take a backup first: 1.13.50 and older cannot be relied on
   to open the file afterwards**, nor a backup this version makes. See
   [Installation](docs/installation.md).
 - Building from source requires Rust 1.90 (from 1.88).
@@ -38,14 +38,22 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 - `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
 - `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
-- **`GROUP BY` with many groups no longer slows down with the square of their
-  number** for some data: whole numbers in a `DOUBLE`, some texts that end in a
-  number, dates, and multiples of a power of two. 200,000 groups of a `DOUBLE`
-  took 5.9 seconds, now 0.03. The answers were right.
 - **Statements that read several rows no longer wait while a large write is
   committed.** Such a read waited for the commit to write its pages out: 0.3 to
   0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.
   `INSERT ... SELECT`, and large `UPDATE`s and `DELETE`s, are also faster.
+
+## [1.13.50] - 2026-12-26
+
+`GROUP BY` with many groups is no longer slow for some data. This is the only
+change to the server since 1.13.49, and upgrading needs no changes.
+
+### Fixed
+
+- **`GROUP BY` with many groups no longer slows down with the square of their
+  number** for some data: whole numbers in a `DOUBLE`, some texts that end in a
+  number, dates, and multiples of a power of two. 200,000 groups of a `DOUBLE`
+  took 5.9 seconds, now 0.03. The answers were right.
 
 ## [1.13.49] - 2026-12-26
 
