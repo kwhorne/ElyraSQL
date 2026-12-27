@@ -437,11 +437,10 @@ judge fit before deploying.
   too, and stays `utf8mb4_0900_ai_ci` until it is altered (see
   [Installation](installation.md)). A table's collation (`CREATE TABLE ...
   COLLATE=utf8mb4_bin`, `ALTER TABLE ... COLLATE ...`) reaches its text
-  columns as in MySQL, with one difference: a primary-key text column keeps
-  its collation when `MODIFY` / `CHANGE` redefines it without one (MySQL's
-  takes the table's), and a collation change to one -- by `MODIFY ... COLLATE`
-  or `CONVERT TO CHARACTER SET` -- is refused, since its rows would have to
-  move to new keys. In an expression, `COLLATE` and the `BINARY` operator
+  columns as in MySQL. Changing the collation of a primary-key column moves
+  every row to a new key, in one transaction: a table that needs more than
+  `ELYRASQL_TXN_MAX_BYTES` for it is refused and left as it was, and memory use
+  can be a few times that. In an expression, `COLLATE` and the `BINARY` operator
   work as in MySQL -- `WHERE s COLLATE utf8mb4_bin = 'x'`, `WHERE BINARY s =
   'x'`, `ORDER BY s COLLATE utf8mb4_bin`, `GROUP BY`, `DISTINCT`, `LIKE`, `IN`,
   `MIN`/`MAX` -- with the same mapping: a `_bin` or `_cs` collation compares

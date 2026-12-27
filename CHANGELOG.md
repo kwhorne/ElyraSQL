@@ -21,6 +21,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - Tables created from now on have these collations. **Columns created by an older
   version keep comparing as `utf8mb4_0900_ai_ci` until they are altered**; see
   [Installation](docs/installation.md).
+- **`CONVERT TO CHARACTER SET` and `MODIFY ... COLLATE` change text in a primary
+  key too**, and move the rows to their new keys. They were refused with 1235, and
+  so were the tables with a foreign key to such a column. As in MySQL, a
+  primary-key column that `MODIFY` redefines without a collation takes the
+  table's; it used to keep its own.
 
 ### Changed
 
@@ -44,6 +49,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 - `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
 - `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
+- **`ALTER TABLE ... CONVERT TO CHARACTER SET` no longer damages an index when
+  other sessions write to the table meanwhile.** A row stored while the indexes
+  were built could be left with an entry under the old collation, which `CHECK
+  TABLE` reports as `Corrupt`. It is now one transaction, which starts over if
+  the table was written to. It was there in 1.13.50 too.
 - **Statements that read several rows no longer wait while a large write is
   committed.** Such a read waited for the commit to write its pages out: 0.3 to
   0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.

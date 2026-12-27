@@ -67,7 +67,7 @@ ALTER TABLE users ADD PRIMARY KEY (id);
 - **RENAME COLUMN** is a metadata-only change.
 - **MODIFY / CHANGE COLUMN** retypes a column (existing values are converted),
   renames it (`CHANGE`), and resets its options (nullability, default). The
-  type of a primary-key column cannot be changed.
+  type of a primary-key column cannot be changed; its collation can.
 - **ALTER COLUMN** sets or drops a `DEFAULT`, or toggles `NOT NULL`.
 - **ADD PRIMARY KEY** validates existing values, atomically reclusters the
   table on the new key, and rebuilds its secondary indexes. NULL or duplicate

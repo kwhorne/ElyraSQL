@@ -55,13 +55,25 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     **Convert all tables that are joined on text columns, not some of them.** A
     join between a column that is converted and one that is not gives an answer,
     but cannot use the index of the latter, and a foreign key between them is
-    refused (3780). A new migration that adds a table to an existing database makes
-    such a pair.
+    refused (3780). So where text columns are in foreign keys, turn the checks off
+    while the tables are converted, in the same session:
 
-    The collation of a text column in the primary key cannot be changed: create the
-    table again and copy the rows. An import from MySQL that reported `Duplicate
-    entry` for names that differ by a letter such as `ø` or an accent lost those
-    rows, and has to be done again.
+    ```sql
+    SET foreign_key_checks = 0;
+    ALTER TABLE parent CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+    ALTER TABLE child CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+    SET foreign_key_checks = 1;
+    ```
+
+    The rows are not checked again: a child row that found its parent only because
+    `ø` was equal to `o` has none afterwards. A new migration that adds a table to
+    an existing database makes such a pair of collations too.
+
+    A table with text in its primary key is stored anew, which takes memory: about
+    1.3 GB for 500,000 rows with two indexes. One that needs more than
+    `ELYRASQL_TXN_MAX_BYTES` is refused and left as it was. An import from MySQL
+    that reported `Duplicate entry` for names that differ by a letter such as `ø`
+    or an accent lost those rows, and has to be done again.
 
 !!! note "Upgrading to 1.13.50"
 
