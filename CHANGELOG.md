@@ -27,7 +27,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
   primary-key column that `MODIFY` redefines without a collation takes the
   table's; it used to keep its own.
 - **Upgrade replicas before the primary, and every node of a cluster before
-  running migrations.** 1.13.50 and older cannot read a table that has one of
+  running migrations.** 1.13.51 and older cannot read a table that has one of
   these two collations from a newer version: queries of it fail with 1146 there
   until that server is upgraded.
 
@@ -37,7 +37,7 @@ All notable changes to ElyraSQL are documented here. The format is based on
   storage library, redb, is 5.0 (from 2.6), which reads a newer file format.
   The conversion is automatic and in place, does not touch the rows, and
   usually takes less than a second; interrupted, also by a power cut, it starts
-  over at the next open. **Take a backup first: 1.13.50 and older cannot be
+  over at the next open. **Take a backup first: 1.13.51 and older cannot be
   relied on to open the file afterwards**, nor a backup this version makes. See
   [Installation](docs/installation.md).
 - Building from source requires Rust 1.90 (from 1.88).
@@ -54,15 +54,37 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 - `SHOW COLLATION` says `NO PAD` for the `utf8mb4_0900` collations.
 - `LIKE ... ESCAPE 'x'` no longer takes `X` for the escape character.
-- **`ALTER TABLE ... CONVERT TO CHARACTER SET` no longer damages an index when
-  other sessions write to the table meanwhile.** A row stored while the indexes
-  were built could be left with an entry under the old collation, which `CHECK
-  TABLE` reports as `Corrupt`. It is now one transaction, which starts over if
-  the table was written to. It was there in 1.13.50 too.
 - **Statements that read several rows no longer wait while a large write is
   committed.** Such a read waited for the commit to write its pages out: 0.3 to
   0.6 seconds for an `UPDATE` of 1.2 million rows, now a few milliseconds.
   `INSERT ... SELECT`, and large `UPDATE`s and `DELETE`s, are also faster.
+
+## [1.13.51] - 2026-12-27
+
+Two faults that could damage data are fixed: a power cut just after a start, and
+`CONVERT TO CHARACTER SET` on a table that others write to. These are the only
+changes to the server since 1.13.50, and upgrading needs no changes.
+
+### Fixed
+
+- **A power cut just after a start no longer risks the database.** A server that
+  is stopped leaves a file that the next start has to recover. That start then
+  marked the file as in order in the same sync as the list of pages in use, which
+  the mark relies on. Where the power went before both were on the disk, the mark
+  could be there without the list; the next start then wrote over pages in use,
+  and the database could not be opened, or stopped with `DB corrupted`. The file
+  is now marked only when it is closed, once all else is on the disk. Commits
+  cost no more than before. 1.13.50 has this fault, and so do earlier versions
+  with the same storage library.
+- A start after a power cut in that moment could also stop once, with `assertion
+  failed: !self.needs_recovery`, and work the next time.
+- **`ALTER TABLE ... CONVERT TO CHARACTER SET` no longer damages an index when
+  other sessions write to the table meanwhile.** A row stored while the indexes
+  were built could be left with an entry under the old collation, which `CHECK
+  TABLE` reports as `Corrupt`; `DROP INDEX` and `CREATE INDEX` repair it. The
+  statement is now one transaction, which starts over if the table was written
+  to. It is held in memory, so a table that needs more than
+  `ELYRASQL_TXN_MAX_BYTES` (1 GiB) for its indexes is refused and left as it was.
 
 ## [1.13.50] - 2026-12-26
 
