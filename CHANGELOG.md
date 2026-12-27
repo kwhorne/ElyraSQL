@@ -36,8 +36,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
 - **The database file is converted the first time this version opens it.** The
   storage library, redb, is 5.0 (from 2.6), which reads a newer file format.
   The conversion is automatic and in place, does not touch the rows, and
-  usually takes less than a second; interrupted, it starts over at the next open. **Take a backup first: 1.13.50 and older cannot be relied on
-  to open the file afterwards**, nor a backup this version makes. See
+  usually takes less than a second; interrupted, also by a power cut, it starts
+  over at the next open. **Take a backup first: 1.13.50 and older cannot be
+  relied on to open the file afterwards**, nor a backup this version makes. See
   [Installation](docs/installation.md).
 - Building from source requires Rust 1.90 (from 1.88).
 - The libraries behind `AES_ENCRYPT()`, `AES_DECRYPT()` and the hash functions
