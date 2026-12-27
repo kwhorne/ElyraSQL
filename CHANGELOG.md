@@ -26,6 +26,10 @@ All notable changes to ElyraSQL are documented here. The format is based on
   so were the tables with a foreign key to such a column. As in MySQL, a
   primary-key column that `MODIFY` redefines without a collation takes the
   table's; it used to keep its own.
+- **Upgrade replicas before the primary, and every node of a cluster before
+  running migrations.** 1.13.50 and older cannot read a table that has one of
+  these two collations from a newer version: queries of it fail with 1146 there
+  until that server is upgraded.
 
 ### Changed
 
