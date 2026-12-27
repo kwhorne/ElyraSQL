@@ -17,6 +17,13 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.13.52"
+
+    A 1.13.51 database opens in 1.13.52 without conversion, and no
+    configuration changes are needed. The change concerns `elyrasql cluster`
+    only: upgrade every node, since any of them can become the leader. Rows that
+    an earlier version lost at a change of leader do not come back.
+
 !!! note "Upgrading to 1.13.51"
 
     A 1.13.50 database opens in 1.13.51 without conversion, and no
@@ -1422,8 +1429,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.13.51   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.51
+docker pull ghcr.io/kwhorne/elyrasql:1.13.52   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.13.52
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the

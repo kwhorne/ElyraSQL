@@ -6,6 +6,21 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+## [1.13.52] - 2026-12-27
+
+A change of leader in a cluster no longer risks rows that were just stored. This
+is the only change to the server since 1.13.51, and upgrading needs no changes.
+
+### Fixed
+
+- **A new cluster leader no longer replaces rows stored just before it was
+  elected.** It took writes before it had applied the last ones of the leader
+  before it. In a table without a primary key, a new row could then get the
+  internal id of one of those and replace it, so a row whose `INSERT` had
+  succeeded was gone, on every node. A new leader now takes writes once it holds
+  the earlier ones. Only `elyrasql cluster` had this fault, 1.13.51 and older
+  included.
+
 ## [1.13.51] - 2026-12-27
 
 Two faults that could damage data are fixed: a power cut just after a start, and

@@ -315,6 +315,10 @@ struct State {
     election_deadline: Instant,
     /// When this node last heard from a leader of its current term.
     heard_from_leader: Option<Instant>,
+    /// The first entry of this node's own leadership. Until it is applied this
+    /// node may lack writes that earlier leaders acknowledged, so it takes none
+    /// itself (see [`Node::open_for_writes`]).
+    leads_from: u64,
 }
 
 const HEARTBEAT_MS: u64 = 150;
@@ -461,6 +465,7 @@ impl Node {
                 leader: None,
                 election_deadline: Instant::now() + election_timeout(cfg_id),
                 heard_from_leader: None,
+                leads_from: 0,
             })),
             log: Arc::new(Mutex::new(log)),
             db,
@@ -1364,51 +1369,76 @@ impl Node {
                 }
             }
         }
-        let become_leader = {
+        let noop = bincode::serialize(&WriteOp::Plain {
+            puts: vec![],
+            deletes: vec![],
+        })
+        .unwrap_or_default();
+        // The role and the first entry of the leadership together, so that no
+        // write is proposed between them.
+        let last = {
             let mut s = self.state.lock().unwrap();
-            if s.role == Role::Candidate && s.term == term && votes >= self.majority() {
-                s.role = Role::Leader;
-                s.leader = Some(self.cfg.id);
-                true
-            } else {
-                false
+            if s.role != Role::Candidate || s.term != term || votes < self.majority() {
+                return;
             }
+            s.role = Role::Leader;
+            s.leader = Some(self.cfg.id);
+            // A no-op, so entries from prior terms become committable in this
+            // term (Raft §5.4.2).
+            let mut log = self.log.lock().unwrap();
+            let last = log.last_index();
+            s.leads_from = log.leader_append(term, noop);
+            last
         };
-        if become_leader {
-            info!(id = self.cfg.id, term, votes, "elected leader");
-            *self.lease.lock().unwrap() = Instant::now(); // fresh lease on election
-                                                          // Initialise follower progress and append a no-op so entries from
-                                                          // prior terms become committable in this term (Raft §5.4.2).
-                                                          // Waiters of an earlier leadership of this node are not this one's:
-                                                          // their indexes may be filled by other entries now.
-            self.drain_pending("leadership changed");
-            let last = self.log.lock().unwrap().last_index();
-            {
-                let mut prog = self.progress.lock().unwrap();
-                prog.clear();
-                for peer in self.peer_snapshot() {
-                    prog.insert(
-                        peer.id,
-                        Progress {
-                            next: last + 1,
-                            match_: 0,
-                        },
-                    );
-                }
+        info!(id = self.cfg.id, term, votes, "elected leader");
+        *self.lease.lock().unwrap() = Instant::now(); // fresh lease on election
+
+        // Waiters of an earlier leadership of this node are not this one's:
+        // their indexes may be filled by other entries now.
+        self.drain_pending("leadership changed");
+        {
+            let mut prog = self.progress.lock().unwrap();
+            prog.clear();
+            for peer in self.peer_snapshot() {
+                prog.insert(
+                    peer.id,
+                    Progress {
+                        next: last + 1,
+                        match_: 0,
+                    },
+                );
             }
-            let noop = bincode::serialize(&WriteOp::Plain {
-                puts: vec![],
-                deletes: vec![],
-            })
-            .unwrap_or_default();
-            self.log.lock().unwrap().leader_append(term, noop);
-            self.publish(Some(Leader {
-                id: self.cfg.id,
-                is_self: true,
-                repl_addr: self.cfg.replication_addr.clone(),
-            }));
-            self.replicate.notify_one();
         }
+        // Clients' writes are taken once that entry is applied: see
+        // `open_for_writes`.
+        self.replicate.notify_one();
+    }
+
+    /// Publish this node as the leader once it has applied the first entry of
+    /// its leadership, and so every entry of the leaders before it.
+    ///
+    /// It was published when it was elected. Entries of the leader before it
+    /// may then not be applied here yet, though their clients had their answer,
+    /// and a write computed from the data without them undid them: in a table
+    /// without a primary key a new row got the id of the last one, and replaced
+    /// it.
+    fn open_for_writes(&self, term: u64) {
+        let s = self.state.lock().unwrap();
+        if s.role != Role::Leader
+            || s.term != term
+            || self.log.lock().unwrap().last_applied() < s.leads_from
+            || matches!(self.leader_rx.borrow().as_ref(), Some(l) if l.is_self)
+        {
+            return;
+        }
+        // Under the lock: whoever ends the leadership changes the role first
+        // and publishes after, so this is not published over that.
+        self.publish(Some(Leader {
+            id: self.cfg.id,
+            is_self: true,
+            repl_addr: self.cfg.replication_addr.clone(),
+        }));
+        info!(id = self.cfg.id, term, "accepting writes");
     }
 
     /// One leader replication round: push entries to every follower that is not
@@ -1767,6 +1797,8 @@ impl Node {
                 let _ = tx.send(result);
             }
         }
+        drop(pending);
+        self.open_for_writes(term);
     }
 }
 
@@ -1781,7 +1813,9 @@ impl Consensus for Node {
     async fn propose(&self, op: WriteOp) -> elyra_core::Result<()> {
         let term = {
             let s = self.state.lock().unwrap();
-            if s.role != Role::Leader {
+            // Nor one that does not hold all earlier writes yet: this one was
+            // computed without them.
+            if s.role != Role::Leader || self.log.lock().unwrap().last_applied() < s.leads_from {
                 return Err(elyra_core::Error::Storage(
                     "not the leader: writes must go to the current leader".into(),
                 ));
@@ -2793,6 +2827,102 @@ mod tests {
         let (node, db) = single_node(&dir);
         assert!(!node.discard_install.load(Ordering::SeqCst));
         close(node, db).await;
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Consensus that keeps what is proposed: the entries of another node.
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<WriteOp>>);
+
+    #[async_trait::async_trait]
+    impl Consensus for Recorder {
+        async fn propose(&self, op: WriteOp) -> elyra_core::Result<()> {
+            self.0.lock().unwrap().push(op);
+            Ok(())
+        }
+    }
+
+    async fn sql(
+        engine: &elyra_engine::Engine,
+        sess: &elyra_engine::Session,
+        sql: &str,
+    ) -> elyra_core::Result<Vec<elyra_engine::QueryResult>> {
+        engine
+            .execute(sql, elyra_core::Privilege::Admin, sess)
+            .await
+    }
+
+    const KEYLESS: &str = "CREATE TABLE t (v INT)";
+
+    /// The entry an earlier leader logged for `insert` into [`KEYLESS`].
+    async fn logged_elsewhere(insert: &str) -> Vec<u8> {
+        let db = Db::in_memory().unwrap();
+        let engine = elyra_engine::Engine::new(db.clone());
+        let sess = engine.session();
+        sql(&engine, &sess, KEYLESS).await.unwrap();
+        let recorder = Arc::new(Recorder::default());
+        db.set_consensus(recorder.clone());
+        sql(&engine, &sess, insert).await.unwrap();
+        let ops = recorder.0.lock().unwrap();
+        assert_eq!(ops.len(), 1);
+        entry(&ops[0])
+    }
+
+    /// How many rows of [`KEYLESS`] `db` holds.
+    async fn rows_stored(db: &Db) -> usize {
+        let prefix = b"data::t::".to_vec();
+        let all = db.snapshot().unwrap().scan_range(b"data::", None, 1000);
+        let all = all.unwrap();
+        all.iter().filter(|(k, _)| k.starts_with(&prefix)).count()
+    }
+
+    /// A new leader holds entries of the one before it that it has not applied:
+    /// it learns that they are committed only with its own first entry. It took
+    /// writes at once, computed from the data without them. In a table without
+    /// a primary key the next row got the id of one of theirs, and replaced it:
+    /// a row whose client had been told that it was stored was gone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_new_leader_takes_writes_once_it_holds_the_earlier_ones() {
+        let dir = temp_dir("new-leader");
+        let (node, db) = single_node(&dir);
+        let engine = elyra_engine::Engine::new(db.clone());
+        let sess = engine.session();
+        sql(&engine, &sess, KEYLESS).await.unwrap();
+        db.set_consensus(node.clone());
+        let theirs = logged_elsewhere("INSERT INTO t VALUES (1)").await;
+        node.log.lock().unwrap().leader_append(1, theirs);
+        node.state.lock().unwrap().term = 1;
+        node.start_election().await;
+        assert!(node.is_leader());
+
+        let mut repl = Replication::new();
+        let writable = |node: &Arc<Node>| matches!(&*node.leader_rx.borrow(), Some(l) if l.is_self);
+        let mut rounds = 0;
+        while !writable(&node) {
+            // Nor does it take one that did not ask first.
+            let err = node.propose(WriteOp::Plain {
+                puts: vec![],
+                deletes: vec![],
+            });
+            let err = err.await.expect_err("proposed before it may write");
+            assert!(err.to_string().contains("not the leader"), "{err}");
+            node.replicate_round(&mut repl).await;
+            rounds += 1;
+            assert!(rounds < 10, "the leader never took writes");
+        }
+        let ours = tokio::spawn(async move {
+            sql(&engine, &sess, "INSERT INTO t VALUES (2)")
+                .await
+                .map(drop)
+        });
+        while !ours.is_finished() {
+            node.replicate_round(&mut repl).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        ours.await.unwrap().unwrap();
+        assert_eq!(rows_stored(&db).await, 2);
+        node.step_down("test");
+        assert!(!writable(&node));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
