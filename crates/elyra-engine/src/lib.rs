@@ -14394,6 +14394,8 @@ mod insert_column_count_tests;
 #[cfg(test)]
 mod join_comparison_tests;
 #[cfg(test)]
+mod key_collation_tests;
+#[cfg(test)]
 mod name_alias_tests;
 #[cfg(test)]
 mod number_type_tests;

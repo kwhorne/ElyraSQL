@@ -31,6 +31,7 @@ mod fkdef;
 pub(crate) mod groups;
 pub(crate) mod maintain;
 mod onupdate;
+mod rekey;
 mod rename;
 mod serial;
 pub use rename::rename_tables;
@@ -6649,23 +6650,15 @@ async fn alter_change_column(
     let old_ty = def.schema.columns[i].ty.clone();
     let old_collation = def.schema.columns[i].collation;
     // A text column redefined without a collation takes the table's, as in
-    // MySQL -- but a primary-key column keeps its own: its rows would have to
-    // move to new keys, which is not supported (see below).
+    // MySQL.
     let new_collation = match options.iter().rev().find_map(option_collation) {
         Some(named) => named,
-        None if new_ty == ColumnType::Text && !def.pk_cols.contains(&i) => {
-            catalog::load_table_collation(db, &def.name).await?
-        }
+        None if new_ty == ColumnType::Text => catalog::load_table_collation(db, &def.name).await?,
         None => old_collation,
     };
     if def.pk_cols.contains(&i) && new_ty != old_ty {
         return Err(Error::Unsupported(
             "cannot change the type of a primary key column".into(),
-        ));
-    }
-    if def.pk_cols.contains(&i) && new_collation != old_collation {
-        return Err(Error::Unsupported(
-            "cannot change the collation of a primary key column".into(),
         ));
     }
     let mut checked = options.to_vec();
@@ -6715,6 +6708,7 @@ async fn alter_change_column(
         recoerce_column(db, def, i, &declared_type).await?;
     }
     if new_collation != old_collation {
+        let old = def.clone();
         def.schema.columns[i].collation = new_collation;
         let schema_collations = def
             .schema
@@ -6731,11 +6725,26 @@ async fn alter_change_column(
                     .collect();
             }
         }
-        rebuild_indexes_for_columns(db, def, &[i]).await?;
+        store_collations(db, &old, def, &[i]).await?;
     }
     adjust_widths(db, &def.name, i, WidthOp::Set(declared_int_bits(data_type))).await?;
     adjust_declarations(db, &def.name, i, DeclarationOp::Set(declared_type)).await?;
     Ok(())
+}
+
+/// Write `def`, in which `columns` have another collation than in `old`, and
+/// what is stored by it: index entries, and the rows where one of them is in
+/// the primary key.
+async fn store_collations(
+    db: &Session,
+    old: &TableDef,
+    def: &TableDef,
+    columns: &[usize],
+) -> Result<()> {
+    if columns.iter().any(|column| def.pk_cols.contains(column)) {
+        return rekey::move_rows(db, old, def).await;
+    }
+    rebuild_indexes_for_columns(db, def, columns).await
 }
 
 /// Rebuild the indexes on `columns` after their collation changed, and write
@@ -6784,9 +6793,18 @@ async fn rebuild_indexes_for_columns(
 }
 
 /// `ALTER TABLE ... CONVERT TO CHARACTER SET cs [COLLATE c]`: every text column
-/// to `collation`, and the table's own collation with them, as in MySQL. A
-/// primary-key column it would change is refused, as `MODIFY` refuses it.
+/// to `collation`, and the table's own collation with them, as in MySQL. As a
+/// whole or not at all, also beside other sessions that write to the table.
 pub async fn convert_table_collation(
+    db: &Session,
+    table: &str,
+    collation: elyra_core::Collation,
+) -> Result<()> {
+    Box::pin(rename::Change::Convert(table, collation).apply(db)).await?;
+    Ok(())
+}
+
+async fn convert_table_collation_inner(
     db: &Session,
     table: &str,
     collation: elyra_core::Collation,
@@ -6798,12 +6816,8 @@ pub async fn convert_table_collation(
                 && def.schema.columns[i].collation != collation
         })
         .collect::<Vec<_>>();
-    if changed.iter().any(|i| def.pk_cols.contains(i)) {
-        return Err(Error::Unsupported(
-            "cannot change the collation of a primary key column".into(),
-        ));
-    }
     if !changed.is_empty() {
+        let old = def.clone();
         for &i in &changed {
             def.schema.columns[i].collation = collation;
         }
@@ -6820,7 +6834,7 @@ pub async fn convert_table_collation(
         let declared = catalog::load_declarations(db, table).await?;
         let after = fkdef::Defined::new(def.clone(), declared);
         fkdef::check_altered(db, &before, &after, str::to_string).await?;
-        rebuild_indexes_for_columns(db, &def, &changed).await?;
+        store_collations(db, &old, &def, &changed).await?;
     }
     set_table_collation(db, table, collation).await
 }

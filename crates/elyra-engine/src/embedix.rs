@@ -452,6 +452,26 @@ fn state_key(table: &str, index: &str, row_key: &[u8]) -> Vec<u8> {
     k
 }
 
+impl EmbeddingIndex {
+    /// What moves the state of a row that gets another key: without it the row
+    /// would be sent to the provider again.
+    pub(crate) async fn move_state(
+        &self,
+        sess: &Session,
+        from: &[u8],
+        to: &[u8],
+    ) -> Result<(Option<(Vec<u8>, Vec<u8>)>, Option<Vec<u8>>)> {
+        let old = state_key(&self.table, &self.name, from);
+        Ok(match sess.get(old.clone()).await? {
+            Some(state) => (
+                Some((state_key(&self.table, &self.name, to), state)),
+                Some(old),
+            ),
+            None => (None, None),
+        })
+    }
+}
+
 /// Stable content hash of the (model, text) pair.
 ///
 /// SHA-256 rather than `DefaultHasher`, because this value is **persisted**:
@@ -1201,6 +1221,29 @@ mod tests {
             2,
             "an idle sweep must not call the provider"
         );
+    }
+
+    /// Its row gets another key, and what is recorded of the row goes along.
+    #[tokio::test]
+    async fn a_new_collation_of_the_key_re_embeds_nothing() {
+        let (engine, session) = fixture().await;
+        for sql in [
+            "CREATE TABLE k (n VARCHAR(20) PRIMARY KEY, body TEXT, embedding VECTOR(4))",
+            "INSERT INTO k (n, body) VALUES ('ø', 'privacy law'), ('b', 'tax law')",
+            "CREATE EMBEDDING INDEX kx ON k(body) INTO embedding",
+        ] {
+            run(&engine, &session, sql).await.unwrap();
+        }
+        let index = load(&session, "k", "kx").await.unwrap().unwrap();
+        let provider = FakeProvider::new(4);
+        for collation in ["utf8mb4_0900_ai_ci", "utf8mb4_unicode_ci", "utf8mb4_bin"] {
+            let sql = format!("ALTER TABLE k CONVERT TO CHARACTER SET utf8mb4 COLLATE {collation}");
+            run(&engine, &session, &sql).await.unwrap();
+            sweep_index(&session, &index, 100, &provider.embedder())
+                .await
+                .unwrap();
+            assert_eq!(provider.calls(), 2, "{collation}");
+        }
     }
 
     #[tokio::test]
