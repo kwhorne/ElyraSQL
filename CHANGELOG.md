@@ -6,6 +6,26 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Fixed
+
+- **A cluster whose nodes listen on `0.0.0.0` survives a change of leader.** With
+  `--control-listen 0.0.0.0:4501`, as the guide showed, the leader told the other
+  nodes that it could be reached at `0.0.0.0`, and they replaced the address they
+  had for it. Once another node led, the old leader got no more writes, and one
+  more failure stopped the cluster. With the same port on every node, as is usual
+  in containers, `0.0.0.0` led each node back to itself: it counted its own vote
+  twice, two nodes could be elected at once, and the cluster took no writes after
+  the first change of leader. Nodes on one machine, or with a name or an IP
+  address in `--control-listen`, were not affected. Upgrade every node: one of an
+  earlier version still replaces the address.
+- **A cluster node no longer answers its own votes**, whatever its `--peer`
+  addresses lead to, so it cannot be elected without a majority.
+
+### Added
+
+- **A cluster node logs a peer it cannot reach**, with the address and the
+  reason, after 3 seconds and then every minute. Nothing was logged before.
+
 ## [1.14.0] - 2026-12-27
 
 Two more collations compare text as MySQL does, reads no longer wait for a large
