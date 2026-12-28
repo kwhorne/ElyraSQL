@@ -394,7 +394,22 @@ pub struct Node {
     /// The data holds part of a snapshot whose install will not be finished:
     /// it is discarded before this node takes part again.
     discard_install: AtomicBool,
+    /// Peers this node could not reach the last time it tried.
+    unreachable: Mutex<HashMap<u64, Unreachable>>,
+    /// This node has warned that a message of its own came back to it.
+    met_itself: AtomicBool,
 }
+
+/// Since when a peer cannot be reached, and when that was last logged.
+struct Unreachable {
+    since: Instant,
+    warned: Option<Instant>,
+}
+
+/// A peer is reported as unreachable once it has been for this long, so an
+/// ordinary restart is not, and then again at this interval.
+const UNREACHABLE_AFTER: Duration = Duration::from_secs(3);
+const UNREACHABLE_AGAIN: Duration = Duration::from_secs(60);
 
 impl Node {
     /// A node with its election state and log loaded from `cfg`'s files. A file
@@ -481,6 +496,8 @@ impl Node {
             apply_lock: tokio::sync::Mutex::new(()),
             install: tokio::sync::Mutex::new(None),
             discard_install: AtomicBool::new(interrupted),
+            unreachable: Mutex::new(HashMap::new()),
+            met_itself: AtomicBool::new(false),
         }))
     }
 
@@ -543,16 +560,91 @@ impl Node {
         n / 2 + 1
     }
 
+    /// Take on the leader's member list.
+    ///
+    /// A leader puts itself on it under the address it listens on, and
+    /// `0.0.0.0` is not one it can be reached at. It used to replace the
+    /// address this node was started with, so once another node led, the old
+    /// leader was never reached again and fell behind; and where all nodes use
+    /// the same port, `0.0.0.0` led back to the node itself. The address known
+    /// for that node is kept instead.
     fn adopt_members(&self, members: &[(u64, String)]) {
         let mut p = self.peers.lock().unwrap();
-        *p = members
+        let known = |id: u64| {
+            p.iter()
+                .chain(&self.cfg.peers)
+                .find(|x| x.id == id && !is_wildcard(&x.control_addr))
+                .map(|x| x.control_addr.clone())
+        };
+        let adopted = members
             .iter()
             .filter(|(id, _)| *id != self.cfg.id)
             .map(|(id, addr)| Peer {
                 id: *id,
-                control_addr: addr.clone(),
+                control_addr: match is_wildcard(addr) {
+                    true => known(*id).unwrap_or_else(|| addr.clone()),
+                    false => addr.clone(),
+                },
             })
             .collect();
+        *p = adopted;
+    }
+
+    /// Note whether a peer could be reached, and log it when it has not been
+    /// for a while, and when it is again. Nothing was logged before: a cluster
+    /// without a majority, or one node short of its next outage, looked
+    /// healthy.
+    fn note_reach(&self, peer: u64, addr: &str, failure: Option<&std::io::Error>) {
+        let mut all = self.unreachable.lock().unwrap();
+        let Some(error) = failure else {
+            if all.remove(&peer).is_some_and(|u| u.warned.is_some()) {
+                info!(id = self.cfg.id, peer, addr, "peer can be reached again");
+            }
+            return;
+        };
+        let now = Instant::now();
+        let u = all.entry(peer).or_insert(Unreachable {
+            since: now,
+            warned: None,
+        });
+        let due = match u.warned {
+            None => now.duration_since(u.since) >= UNREACHABLE_AFTER,
+            Some(at) => now.duration_since(at) >= UNREACHABLE_AGAIN,
+        };
+        if due {
+            u.warned = Some(now);
+            warn!(
+                id = self.cfg.id,
+                peer,
+                addr,
+                error = %error,
+                seconds = now.duration_since(u.since).as_secs(),
+                "cannot reach a peer"
+            );
+        }
+    }
+
+    /// Whether a message says it is from this node. One that does came back
+    /// over a peer address that leads here, or is from another node started
+    /// with the same id. Answering it let a node count its own vote twice, and
+    /// so be elected without a majority.
+    fn is_from_itself(&self, m: &Msg) -> bool {
+        let from = match m {
+            Msg::RequestVote { candidate, .. } | Msg::PreVote { candidate, .. } => *candidate,
+            Msg::AppendEntries { leader, .. } | Msg::InstallSnapshot { leader, .. } => *leader,
+            _ => return false,
+        };
+        if from != self.cfg.id {
+            return false;
+        }
+        if !self.met_itself.swap(true, Ordering::Relaxed) {
+            warn!(
+                id = self.cfg.id,
+                "refusing messages from this node's own id: a --peer address leads back to this \
+                 node, or another node has the same --id"
+            );
+        }
+        true
     }
 
     fn members(&self) -> Vec<(u64, String)> {
@@ -641,6 +733,9 @@ impl Node {
         // AppendEntries (batched throughput); one-shot RPCs simply send one
         // message and close, ending the loop at EOF.
         while let Some(msg) = recv(&mut stream).await? {
+            if self.is_from_itself(&msg) {
+                return Ok(());
+            }
             let reply = match msg {
                 // Membership is the leader's: it sends its member list with
                 // every AppendEntries, and followers adopt it. A change made on
@@ -787,7 +882,8 @@ impl Node {
         let replies =
             futures_util::future::join_all(peers.iter().map(|p| rpc(&p.control_addr, &m))).await;
         let mut granted = 1;
-        for reply in replies {
+        for (peer, reply) in peers.iter().zip(replies) {
+            self.note_reach(peer.id, &peer.control_addr, reply.as_ref().err());
             match reply {
                 Ok(Msg::PreVoteReply { granted: true, .. }) => granted += 1,
                 Ok(Msg::PreVoteReply { term, .. }) => {
@@ -1553,13 +1649,16 @@ impl Node {
             let peer_id = peer.id;
             repl.inflight.insert(peer_id, round);
             launched += 1;
+            let node = self.clone();
             tokio::spawn(async move {
                 let (conn, reply) = tokio::time::timeout(
                     Duration::from_millis(PEER_RPC_MS),
                     append_exchange(conn, &addr, &m),
                 )
                 .await
-                .unwrap_or((None, None));
+                .unwrap_or_else(|_| (None, Err(Error::new(ErrorKind::TimedOut, "no answer"))));
+                node.note_reach(peer_id, &addr, reply.as_ref().err());
+                let reply = reply.ok();
                 let _ = tx.send(PeerReply {
                     peer: peer_id,
                     term,
@@ -2278,21 +2377,21 @@ async fn append_exchange(
     conn: Option<PeerConn>,
     addr: &str,
     m: &Msg,
-) -> (Option<PeerConn>, Option<Msg>) {
+) -> (Option<PeerConn>, std::io::Result<Msg>) {
     if let Some(mut s) = conn {
         if let Ok(reply) = append_rpc(&mut s, m).await {
-            return (Some(s), Some(reply));
+            return (Some(s), Ok(reply));
         }
     }
-    let Ok(mut s) = connect_peer(addr).await else {
-        return (None, None);
+    let afresh = async {
+        let mut s = connect_peer(addr).await?;
+        auth_connect(&mut s).await?;
+        let reply = append_rpc(&mut s, m).await?;
+        Ok((s, reply))
     };
-    if auth_connect(&mut s).await.is_err() {
-        return (None, None);
-    }
-    match append_rpc(&mut s, m).await {
-        Ok(reply) => (Some(s), Some(reply)),
-        Err(_) => (None, None),
+    match afresh.await {
+        Ok((s, reply)) => (Some(s), Ok(reply)),
+        Err(e) => (None, Err(e)),
     }
 }
 
@@ -2314,6 +2413,17 @@ pub async fn send_membership(
             "membership change was not acknowledged (send it to the current leader)",
         )),
     }
+}
+
+/// Whether `addr` (`host:port`) is a wildcard: an address to listen on, not one
+/// to connect to.
+fn is_wildcard(addr: &str) -> bool {
+    let host = addr.rsplit_once(':').map_or(addr, |(host, _)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    host.is_empty()
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_unspecified())
 }
 
 /// Parse `id@host:port` peer specs.
@@ -2951,6 +3061,164 @@ mod tests {
             s.role = Role::Leader;
         }
         node
+    }
+
+    fn peers_of(node: &Node) -> Vec<(u64, String)> {
+        let mut p: Vec<_> = node.peer_snapshot().into_iter().collect();
+        p.sort_by_key(|x| x.id);
+        p.into_iter().map(|x| (x.id, x.control_addr)).collect()
+    }
+
+    fn node_with_peers(id: u64, peers: &[(u64, &str)]) -> Arc<Node> {
+        Node::new(
+            ClusterConfig {
+                id,
+                control_listen: "0.0.0.0:4501".into(),
+                replication_addr: String::new(),
+                peers: peers
+                    .iter()
+                    .map(|(id, addr)| Peer {
+                        id: *id,
+                        control_addr: addr.to_string(),
+                    })
+                    .collect(),
+                state_path: None,
+                log_path: None,
+            },
+            Db::in_memory().unwrap(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn wildcard_addresses() {
+        for a in [
+            "0.0.0.0:4501",
+            "[::]:4501",
+            ":4501",
+            "[::ffff:0.0.0.0]:1",
+            "",
+        ] {
+            assert!(is_wildcard(a), "{a}");
+        }
+        for a in [
+            "node1:4501",
+            "10.0.0.1:4501",
+            "127.0.0.1:1",
+            "[::1]:4501",
+            "0.example:1",
+        ] {
+            assert!(!is_wildcard(a), "{a}");
+        }
+    }
+
+    /// A leader that listens on `0.0.0.0` lists itself with that address. It
+    /// replaced the one its followers were started with, so the next leader
+    /// could not reach it: it never caught up again.
+    #[tokio::test]
+    async fn a_leader_listening_on_a_wildcard_keeps_its_known_address() {
+        let known = [(2, "node2:4501"), (3, "node3:4501")];
+        let node = node_with_peers(1, &known);
+        let from_leader_2 = node_with_peers(2, &[(1, "node1:4501"), (3, "node3:4501")]).members();
+        assert!(from_leader_2.contains(&(2, "0.0.0.0:4501".into())));
+        node.adopt_members(&from_leader_2);
+        assert_eq!(peers_of(&node), known.map(|(i, a)| (i, a.to_string())));
+
+        // An address that can be used is adopted, as is a new member; one that
+        // left is dropped.
+        node.adopt_members(&[(2, "moved:4501".into()), (4, "node4:4501".into())]);
+        let want = [(2, "moved:4501".to_string()), (4, "node4:4501".to_string())];
+        assert_eq!(peers_of(&node), want);
+        // The latest address known is the one kept, and one this node was
+        // started with is found again.
+        node.adopt_members(&[(2, "[::]:4501".into()), (3, "0.0.0.0:4501".into())]);
+        let want = [(2, "moved:4501".to_string()), (3, "node3:4501".to_string())];
+        assert_eq!(peers_of(&node), want);
+        // A member with no known address still counts for the majority.
+        node.adopt_members(&[
+            (2, "a:1".into()),
+            (3, "b:1".into()),
+            (5, "0.0.0.0:1".into()),
+        ]);
+        assert_eq!((node.peer_snapshot().len(), node.majority()), (3, 3));
+    }
+
+    /// Peer addresses that lead back to the node itself give it no votes and no
+    /// acknowledgements. It used to grant its own requests, and was elected
+    /// though no other node was there.
+    #[tokio::test]
+    async fn a_node_does_not_vote_for_itself_twice() {
+        let _env = crate::test_env::ENV_LOCK.lock().await;
+        crate::test_env::set_env("ELYRASQL_CLUSTER_SECRET", None);
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let own = l.local_addr().unwrap().to_string();
+        let node = node_with_peers(1, &[(2, &own), (3, &own)]);
+        let srv = node.clone();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = l.accept().await {
+                let n = srv.clone();
+                tokio::spawn(async move { n.handle_control(stream).await });
+            }
+        });
+        assert!(!node.pre_vote().await, "it would vote for itself");
+        node.start_election().await;
+        {
+            let s = node.state.lock().unwrap();
+            assert_eq!((s.role, s.term), (Role::Follower, 0));
+        }
+        let vote = Msg::RequestVote {
+            term: 1,
+            candidate: 1,
+            last_log_index: 0,
+            last_log_term: 0,
+        };
+        assert!(rpc(&own, &vote).await.is_err(), "it answered its own vote");
+        // Another node's request is answered as before.
+        let vote = Msg::RequestVote {
+            term: 1,
+            candidate: 2,
+            last_log_index: 0,
+            last_log_term: 0,
+        };
+        let got = rpc(&own, &vote).await;
+        assert!(matches!(got, Ok(Msg::Vote { granted: true, .. })));
+
+        // Leading, it does not count what it sent itself as a majority.
+        {
+            let mut s = node.state.lock().unwrap();
+            (s.role, s.term) = (Role::Leader, 1);
+        }
+        node.log.lock().unwrap().leader_append(1, vec![]);
+        node.replicate_round(&mut Replication::new()).await;
+        assert_eq!(node.log.lock().unwrap().commit_index(), 0);
+        assert_eq!(node.unreachable.lock().unwrap().len(), 2);
+    }
+
+    /// An unreachable peer is logged after a while and then once in a while,
+    /// not at every heartbeat; one that answers again is forgotten.
+    #[tokio::test]
+    async fn an_unreachable_peer_is_reported_once_in_a_while() {
+        let node = node_with_peers(1, &[(2, "node2:4501")]);
+        let down = Error::new(ErrorKind::ConnectionRefused, "refused");
+        let warned = || node.unreachable.lock().unwrap()[&2].warned;
+        let age = |by: Duration| {
+            let mut all = node.unreachable.lock().unwrap();
+            let u = all.get_mut(&2).unwrap();
+            u.since -= by;
+            u.warned = u.warned.map(|at| at - by);
+        };
+        node.note_reach(2, "node2:4501", Some(&down));
+        assert!(warned().is_none(), "reported at once");
+        age(UNREACHABLE_AFTER);
+        node.note_reach(2, "node2:4501", Some(&down));
+        let first = warned().expect("not reported");
+        node.note_reach(2, "node2:4501", Some(&down));
+        assert_eq!(warned(), Some(first), "reported again at once");
+        age(UNREACHABLE_AGAIN);
+        node.note_reach(2, "node2:4501", Some(&down));
+        assert!(warned().unwrap() > first);
+        node.note_reach(2, "node2:4501", None);
+        assert!(node.unreachable.lock().unwrap().is_empty());
     }
 
     /// The quorum is over the members. A member that has not answered yet
