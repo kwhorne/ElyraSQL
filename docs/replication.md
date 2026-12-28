@@ -95,10 +95,21 @@ committed, and refuses writes until then, as a follower does.
 ```bash
 # 3-node cluster (each node lists the others as peers by control address)
 elyrasql cluster --id 1 --data /var/lib/elyrasql/n1.edb \
-  --listen 0.0.0.0:3307 --control-listen 0.0.0.0:4501 --replication-listen 0.0.0.0:5501 \
+  --listen 0.0.0.0:3307 --control-listen node1:4501 --replication-listen 0.0.0.0:5501 \
   --peer 2@node2:4502 --peer 3@node3:4503 \
   --user root --password s3cret
 ```
+
+Give `--control-listen` the address the other nodes have for this node in their
+`--peer`: its name or its IP address. Use the IP address if the name leads to
+`127.0.0.1` or `127.0.1.1` on the machine itself, as it does on many Debian and
+Ubuntu machines. **Up to 1.13.52, and in 1.14.0, it must not be `0.0.0.0`**: the
+leader told the others to reach it there, so once another node led, the old leader fell behind
+for good, and with the same port on every node, as is usual in containers, the
+cluster took no writes at all. Later versions keep the address from `--peer`.
+
+A node that cannot reach another for 3 seconds logs `cannot reach a peer`, with
+the address and the reason, and repeats it every minute until it can.
 
 A cluster node takes accounts for its MySQL listener as `serve` does:
 `--user`/`--password` (`ELYRASQL_USER`/`ELYRASQL_PASSWORD`) and `--auth
