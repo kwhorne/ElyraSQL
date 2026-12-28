@@ -17,16 +17,24 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     done, so an interrupted upgrade simply resumes on the next start. **Take a backup
     first, and note that downgrading to 1.4.x afterwards is not supported.**
 
+!!! note "Upgrading to 1.14.1"
+
+    A 1.14.0 database opens in 1.14.1 without conversion, and no
+    configuration changes are needed. From 1.13 or older, read the three warnings
+    below first. The change concerns `elyrasql cluster` only. Upgrade every node:
+    one of an earlier version still replaces the address it has for a leader that
+    listens on `0.0.0.0`.
+
 !!! warning "Upgrading to 1.14.0 or later: the database file is converted"
 
     1.14.0 and later store the database in a newer file format. A file that
-    1.13.52 or earlier wrote is converted, in place, the first time it is opened,
+    1.13 or earlier wrote is converted, in place, the first time it is opened,
     whether by the server, a command such as `elyrasql backup`, or an embedding
     application. The rows are not rewritten, so it usually takes less than a
     second, also for a large file. Interrupted, also by a power cut, it starts
     over at the next open.
 
-    **Take a backup with the old version first, and keep it.** 1.13.52 and
+    **Take a backup with the old version first, and keep it.** 1.13 and
     earlier cannot be relied on to open a converted file, or a backup that a later
     version made: they may stop with `internal error: entered unreachable code`.
     To go back, restore the backup taken before the upgrade, or load a
@@ -37,13 +45,13 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     it open is detected, and the new version refuses to start. In a cluster or
     with replicas, each node converts its own file, and backs up its own.
 
-    The Docker tag `latest` moves to 1.14.0 too, so a container that pulls it
+    The Docker tag `latest` is 1.14.0 or later, so a container that pulls it
     converts its database when it starts. To wait, use the tag `1.13`.
 
 !!! warning "Upgrading to 1.14.0 or later: replicas first, the primary last"
 
     1.13.50 and later versions replicate to each other in both directions, so the
-    servers can be upgraded one at a time. But **1.13.52 and earlier cannot read a
+    servers can be upgraded one at a time. But **1.13 and earlier cannot read a
     table that has a column with `utf8mb4_unicode_ci` or `utf8mb4_0900_as_ci` made
     by a later version.** On such a replica, every query of that table fails with
     error 1146 (`catalog error: invalid value`). It keeps replicating and logs no
@@ -99,6 +107,13 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     `ELYRASQL_TXN_MAX_BYTES` is refused and left as it was. An import from MySQL
     that reported `Duplicate entry` for names that differ by a letter such as `ø`
     or an accent lost those rows, and has to be done again.
+
+!!! note "Upgrading to 1.13.53"
+
+    A 1.13.52 database opens in 1.13.53 without conversion, and no
+    configuration changes are needed. The change concerns `elyrasql cluster`
+    only. Upgrade every node: one of an earlier version still replaces the
+    address it has for a leader that listens on `0.0.0.0`.
 
 !!! note "Upgrading to 1.13.52"
 
@@ -1512,8 +1527,8 @@ macOS).
 Multi-arch image (`amd64` + `arm64`) on the GitHub Container Registry:
 
 ```bash
-docker pull ghcr.io/kwhorne/elyrasql:1.14.0   # or :latest
-docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.14.0
+docker pull ghcr.io/kwhorne/elyrasql:1.14.1   # or :latest
+docker run -p 3307:3307 -v elyra:/var/lib/elyrasql ghcr.io/kwhorne/elyrasql:1.14.1
 ```
 
 The image is ~15 MB, runs as a non-root user, stores data in the
