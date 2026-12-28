@@ -30,7 +30,8 @@ ElyraSQL release builds target **Ubuntu 24.04+** and **Apple Silicon macOS
     earlier cannot be relied on to open a converted file, or a backup that a later
     version made: they may stop with `internal error: entered unreachable code`.
     To go back, restore the backup taken before the upgrade, or load a
-    [dump](backup.md) into a new database.
+    [dump](backup.md) into a new database. For a container, see
+    [Backup with Docker](backup.md#with-docker).
 
     Stop every process of the old version that uses the file. One that still has
     it open is detected, and the new version refuses to start. In a cluster or

@@ -89,6 +89,10 @@ Because the storage engine is crash-safe and copy-on-write, you can snapshot the
 file at the filesystem/volume level. For a consistent copy, prefer a moment of
 low write activity or a volume snapshot.
 
+[Backup & Restore](backup.md) describes the built-in backup, which copies a
+consistent snapshot while the server runs, and
+[how to use it with Docker](backup.md#with-docker).
+
 ## Restart policy
 
 Release binaries abort on panic rather than unwinding, so **the process must be

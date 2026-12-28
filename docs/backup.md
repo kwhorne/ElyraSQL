@@ -60,6 +60,62 @@ cp /var/backups/elyra-2026-07-09.edb /var/lib/elyrasql/elyra.edb
 systemctl start elyrasql
 ```
 
+## With Docker
+
+The paths in `BACKUP TO`, `--data` and `--out` are paths inside the container,
+and the server runs there as a user that is not root. The data volume,
+`/var/lib/elyrasql`, is a place it can write to, so put the backup there and
+copy it out afterwards. The commands below assume a container named `elyrasql`
+with the volume `elyra-data`, as in [Deployment](deployment.md#docker).
+
+While the server is running, connect and run:
+
+```sql
+BACKUP TO '/var/lib/elyrasql/backup.edb';
+```
+
+With the server stopped, run `backup` from **the image the container uses**. A
+newer image would convert the database file before it copies it, which is not
+what you want from a backup taken before an upgrade:
+
+```bash
+IMAGE=$(docker inspect -f '{{.Image}}' elyrasql)
+docker stop elyrasql
+docker run --rm -v elyra-data:/var/lib/elyrasql "$IMAGE" \
+  backup --out /var/lib/elyrasql/backup.edb
+docker start elyrasql
+```
+
+Either way, copy the file out: a backup in the same volume is lost with it.
+The image has no shell to delete the file with, so the last command borrows one:
+
+```bash
+docker cp elyrasql:/var/lib/elyrasql/backup.edb ./backup.edb
+docker run --rm -v elyra-data:/data alpine rm /data/backup.edb
+```
+
+To restore, mount the folder that holds the backup. The server's user has to be
+able to read both the folder and the file:
+
+```bash
+IMAGE=$(docker inspect -f '{{.Image}}' elyrasql)
+docker stop elyrasql
+docker run --rm -v elyra-data:/var/lib/elyrasql -v "$PWD":/backup:ro "$IMAGE" \
+  restore --input /backup/backup.edb --force
+docker start elyrasql
+```
+
+To go back to an older version after an upgrade, set `IMAGE` to the older image
+instead, and create the container again from it rather than starting the old one.
+
+!!! note "`Permission denied` when backing up to another volume or folder"
+
+    A new volume mounted at a path such as `/backup` belongs to root, and a
+    folder on the host to whoever made it, so the server's user cannot write
+    there. Add `--user 0` to the `docker run` that makes the **backup**. Leave it
+    out of the one that restores: the database file would then belong to root,
+    and the server could not open it.
+
 ## Recommended routine
 
 - Schedule a periodic `BACKUP TO` (e.g. via a cron job that connects and runs
