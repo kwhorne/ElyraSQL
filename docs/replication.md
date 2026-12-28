@@ -103,8 +103,8 @@ elyrasql cluster --id 1 --data /var/lib/elyrasql/n1.edb \
 Give `--control-listen` the address the other nodes have for this node in their
 `--peer`: its name or its IP address. Use the IP address if the name leads to
 `127.0.0.1` or `127.0.1.1` on the machine itself, as it does on many Debian and
-Ubuntu machines. **Up to 1.14.0 it must not be `0.0.0.0`**: the leader told the
-others to reach it there, so once another node led, the old leader fell behind
+Ubuntu machines. **Up to 1.13.52, and in 1.14.0, it must not be `0.0.0.0`**: the
+leader told the others to reach it there, so once another node led, the old leader fell behind
 for good, and with the same port on every node, as is usual in containers, the
 cluster took no writes at all. Later versions keep the address from `--peer`.
 

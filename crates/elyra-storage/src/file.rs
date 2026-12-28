@@ -16,7 +16,7 @@ pub(crate) struct OpenFile {
 }
 
 /// Open (or create) the database file at `path` with `cache` bytes of page
-/// cache, converting it first if ElyraSQL 1.13.52 or older wrote it.
+/// cache, converting it first if ElyraSQL 1.13 or older wrote it.
 pub(crate) fn open(path: &Path, cache: usize) -> Result<OpenFile> {
     let create = || redb::Builder::new().set_cache_size(cache).create(path);
     let db = match create() {
@@ -53,7 +53,7 @@ fn convert(path: &Path, cache: usize) -> Result<()> {
     tracing::info!(
         path = %path.display(),
         "converting the database file to the format of this version; \
-         ElyraSQL 1.13.52 and older cannot be relied on to open it afterwards"
+         ElyraSQL 1.13 and older cannot be relied on to open it afterwards"
     );
     let started = std::time::Instant::now();
     let failed = |e: String| {
@@ -154,7 +154,7 @@ impl<B: redb2::StorageBackend> redb2::StorageBackend for HeaderLast<B> {
     }
 }
 
-/// The whole-file lock that ElyraSQL 1.13.52 and older look for.
+/// The whole-file lock that ElyraSQL 1.13 and older look for.
 ///
 /// redb 5 locks ranges of bytes. On Linux those are another kind of lock, which
 /// the older versions do not see: an old `elyrasql backup` run beside a new
