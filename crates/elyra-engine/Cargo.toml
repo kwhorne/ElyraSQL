@@ -14,7 +14,7 @@ elyra-olap.workspace = true
 sqlparser = { workspace = true, features = ["visitor"] }
 regex.workspace = true
 # Snowball stemmers (English + many other languages) for full-text search.
-rust-stemmers = "1.2"
+rust-stemmers = "2.0"
 # Hashing for MD5()/SHA1()/SHA2() SQL functions (RustCrypto, pure Rust, musl-safe).
 md-5 = "0.11"
 sha1 = "0.11"
