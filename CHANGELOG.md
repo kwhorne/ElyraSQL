@@ -6,6 +6,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ## [Unreleased]
 
+### Added
+
+- **The embedded guide shows how to use the engine from Python**, through the C
+  library and `ctypes`, with nothing to install.
+
 ## [1.14.1] - 2026-12-28
 
 A cluster whose nodes listen on `0.0.0.0` can lose its leader and keep taking
