@@ -96,6 +96,28 @@ mod tests {
         assert_eq!(stem("feed"), "feed");
     }
 
+    /// `FULLTEXT` indexes store the stems, so a library that stems a word in
+    /// another way no longer finds the rows indexed before. If this fails after
+    /// an upgrade of `rust-stemmers`, existing indexes have to be rebuilt.
+    #[test]
+    fn stems_stored_in_indexes_do_not_change() {
+        for (algorithm, word, stored) in [
+            (Algorithm::English, "added", "ad"),
+            (Algorithm::English, "emergency", "emerg"),
+            (Algorithm::English, "internally", "intern"),
+            (Algorithm::English, "organized", "organ"),
+            (Algorithm::Finnish, "barhin", "barhin"),
+            (Algorithm::French, "mauvais", "mauv"),
+            (Algorithm::German, "abgebildet", "abgebildet"),
+            (Algorithm::German, "besitzerin", "besitzerin"),
+            (Algorithm::Norwegian, "tvers", "tver"),
+            (Algorithm::Romanian, "absenţa", "absenţ"),
+            (Algorithm::Spanish, "evaluacion", "evaluacion"),
+        ] {
+            assert_eq!(Stemmer::create(algorithm).stem(word), stored, "{word}");
+        }
+    }
+
     #[test]
     fn tokenize_splits_and_stems() {
         assert_eq!(tokenize("The Running Dogs!"), vec!["the", "run", "dog"]);
