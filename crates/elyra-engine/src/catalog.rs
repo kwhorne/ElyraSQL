@@ -96,6 +96,10 @@ pub struct TableExtras {
     /// [`TableDef::checks`]. One without a name here goes by its number.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub check_names: Vec<(String, String)>,
+    /// The names of the CHECK constraints that are `NOT ENFORCED`. An older
+    /// version, which does not read this, enforces them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unenforced: Vec<String>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub indexes: std::collections::BTreeMap<String, IndexExtra>,
 }
@@ -141,6 +145,28 @@ impl TableExtras {
 
     pub fn index(&self, name: &str) -> Option<&IndexExtra> {
         self.indexes.get(&name.to_lowercase())
+    }
+
+    /// Whether the CHECK constraint `name` is enforced.
+    pub fn enforces(&self, name: &str) -> bool {
+        !self.unenforced.iter().any(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    pub fn set_enforced(&mut self, name: &str, enforced: bool) {
+        self.unenforced.retain(|n| !n.eq_ignore_ascii_case(name));
+        if !enforced {
+            self.unenforced.push(name.to_string());
+        }
+    }
+
+    /// Give the CHECK constraints `new` has a name for that name.
+    pub fn rename_checks(&mut self, new: impl Fn(&str) -> Option<String>) {
+        let names = self.check_names.iter_mut().map(|(_, name)| name);
+        for name in names.chain(&mut self.unenforced) {
+            if let Some(new) = new(name) {
+                *name = new;
+            }
+        }
     }
 
     /// Record `extra` for index `name`, replacing what it had.
@@ -1214,6 +1240,12 @@ pub struct PartitionSpec {
     pub source: Option<PartitionSource>,
 }
 
+impl PartitionSpec {
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        bincode::serialize(self).map_err(|e| Error::Storage(e.to_string()))
+    }
+}
+
 /// What `PARTITION BY` says (see `crate::partdef`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PartitionSource {
@@ -1241,7 +1273,8 @@ pub fn partmeta_key(table: &str) -> Vec<u8> {
 
 /// Load a table's partitioning scheme, if partitioned.
 pub async fn load_partspec(db: &Session, table: &str) -> Result<Option<PartitionSpec>> {
-    match db.get(partmeta_key(table)).await? {
+    // Every statement that writes to a table asks this.
+    match crate::schemacache::get(db, partmeta_key(table)).await? {
         Some(b) => {
             if let Ok(spec) = bincode::deserialize(&b) {
                 return Ok(Some(spec));

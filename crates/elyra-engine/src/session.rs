@@ -629,6 +629,9 @@ pub struct State {
     /// The definer clauses taken out of the statement being run, for the
     /// `CREATE VIEW` in it (see `crate::definer`).
     view_clauses: Mutex<Option<crate::definer::Clauses>>,
+    /// The `PARTITION BY` of the `CREATE TABLE` that runs next, which the
+    /// parser does not read: the table is stored with it in one write.
+    partitioning: Mutex<Option<crate::catalog::PartitionSpec>>,
     /// The working relations of the `WITH RECURSIVE` statements running on
     /// this session, by name (see [`Session::local_relation`]).
     local_relations: Mutex<std::collections::HashMap<String, LocalRelation>>,
@@ -809,6 +812,7 @@ impl Session {
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
             run_as_memo: Mutex::default(),
             view_clauses: Mutex::new(None),
+            partitioning: Mutex::new(None),
             local_relations: Mutex::new(std::collections::HashMap::new()),
             temp_tables: Mutex::new(std::collections::HashMap::new()),
             temp_tables_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1358,6 +1362,14 @@ impl Session {
     pub fn foreign_key_checks(&self) -> bool {
         self.foreign_key_checks
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_partitioning(&self, spec: Option<crate::catalog::PartitionSpec>) {
+        *self.partitioning.lock().unwrap() = spec;
+    }
+
+    pub(crate) fn take_partitioning(&self) -> Option<crate::catalog::PartitionSpec> {
+        self.partitioning.lock().unwrap().take()
     }
 
     pub fn set_foreign_key_checks(&self, enabled: bool) {

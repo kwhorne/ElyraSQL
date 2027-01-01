@@ -13,9 +13,9 @@ use elyra_core::{Error, Result, Schema, Value};
 use sqlparser::ast::{ColumnDef, Expr, Ident, ObjectName, VisitMut, VisitorMut};
 
 use crate::catalog::{PartitionDef, PartitionSource, PartitionSpec};
-use crate::{exec, spanned_tokens, sqllex, Session, SpanTok};
+use crate::{exec, partroute, spanned_tokens, sqllex, Session, SpanTok};
 
-const MAXVALUE: &str = "MAXVALUE";
+pub(crate) const MAXVALUE: &str = "MAXVALUE";
 
 /// Reads a `PARTITION BY` clause, from its method on.
 struct Reader<'a> {
@@ -381,12 +381,7 @@ pub(crate) fn check_columns(
             .find(|c| c.name.value.eq_ignore_ascii_case(name))
     };
     let names = partition_columns(spec)?;
-    if let Some(name) = names.iter().find(|name| find(name).is_none()) {
-        return Err(Error::Raised(
-            1054,
-            format!("Unknown column '{name}' in 'partition function'"),
-        ));
-    }
+    check_names(spec, columns.iter().map(|c| c.name.value.as_str()))?;
     let (Some(source), [name]) = (&spec.source, names.as_slice()) else {
         return Ok(());
     };
@@ -415,6 +410,22 @@ pub(crate) fn check_columns(
         };
         if let Value::Int(1) | Value::Bool(true) = exec::eval_scalar_as(sess, &wrong)? {
             return Err(not_increasing());
+        }
+    }
+    Ok(())
+}
+
+/// MySQL's 1054 when the partitioning is over a column not in `columns`.
+pub(crate) fn check_names<'a>(
+    spec: &PartitionSpec,
+    columns: impl Iterator<Item = &'a str> + Clone,
+) -> Result<()> {
+    for name in partition_columns(spec)? {
+        if !columns.clone().any(|c| c.eq_ignore_ascii_case(&name)) {
+            return Err(Error::Raised(
+                1054,
+                format!("Unknown column '{name}' in 'partition function'"),
+            ));
         }
     }
     Ok(())
@@ -477,15 +488,9 @@ pub(crate) fn condition(
              it is partitioned. Name the rows in a WHERE, or create the table again"
         ))
     };
+    let several = spec.source.is_some() && items(spec).len() > 1;
     let expr = match &spec.source {
-        Some(source) => {
-            if sqllex::split_top_level(&source.expr, ',').len() > 1 {
-                return Err(Error::Unsupported(format!(
-                    "partitions of '{table}', which is partitioned by several columns"
-                )));
-            }
-            format!("({})", source.expr)
-        }
+        Some(source) => format!("({})", source.expr),
         None => {
             let is = |c: &elyra_core::ColumnDef| c.name.eq_ignore_ascii_case(&spec.column);
             if !schema.columns.iter().any(is) {
@@ -508,13 +513,19 @@ pub(crate) fn condition(
         let Some(at) = spec.parts.iter().position(named) else {
             return Ok(None);
         };
-        let bounds = match &spec.source {
-            Some(source) if source.bounds.len() == spec.parts.len() => source.bounds.clone(),
-            Some(_) => return Err(lost()),
-            None => stored_bounds(spec).ok_or_else(lost)?,
-        };
+        let bounds = bounds(spec).ok_or_else(lost)?;
         let mut any = Vec::new();
-        if spec.method == "LIST" {
+        if several && spec.method == "LIST" {
+            any.push(partroute::listed(&items(spec), bounds[at].iter()));
+        } else if several {
+            let below = |at: usize| {
+                partroute::below(&items(spec), &bounds[at]).unwrap_or_else(|| "1 = 1".into())
+            };
+            any.push(match at.checked_sub(1) {
+                Some(low) => format!("({} AND NOT {})", below(at), below(low)),
+                None => below(at),
+            });
+        } else if spec.method == "LIST" {
             let (nulls, values): (Vec<_>, Vec<_>) = bounds[at]
                 .iter()
                 .map(String::as_str)
@@ -550,6 +561,26 @@ pub(crate) fn condition(
         any.join(" OR ")
     };
     exec::parse_scalar_expr(&format!("({sql})")).map(Some)
+}
+
+/// Each partition's bounds as SQL; `None` when they are not known.
+pub(crate) fn bounds(spec: &PartitionSpec) -> Option<Vec<Vec<String>>> {
+    match &spec.source {
+        Some(source) => (source.bounds.len() == spec.parts.len()).then(|| source.bounds.clone()),
+        None => stored_bounds(spec),
+    }
+}
+
+/// What the table is partitioned by: an expression, or the columns of
+/// `COLUMNS`.
+pub(crate) fn items(spec: &PartitionSpec) -> Vec<String> {
+    match &spec.source {
+        Some(source) => sqllex::split_top_level(&source.expr, ',')
+            .iter()
+            .map(|item| item.trim().to_string())
+            .collect(),
+        None => vec![format!("`{}`", spec.column.replace('`', "``"))],
+    }
 }
 
 /// The bounds of a table made before [`PartitionSource`], `None` when one is

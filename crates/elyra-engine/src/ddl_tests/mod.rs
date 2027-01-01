@@ -152,7 +152,6 @@ async fn what_is_not_supported_is_refused() {
         "CREATE TABLE f (a INT PRIMARY KEY) AS SELECT 1 AS a",
         "CREATE TABLE f (a INT, KEY (a)) AS SELECT 1 AS a",
         "CREATE TABLE f (a INT CHECK (a > 5)) AS SELECT 1 AS a",
-        "ALTER TABLE t DROP PRIMARY KEY",
     ] {
         assert_eq!(answer(&e, &s, sql).await, "ERR 1235", "{sql}");
     }
