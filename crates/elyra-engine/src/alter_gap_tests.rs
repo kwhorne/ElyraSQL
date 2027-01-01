@@ -333,6 +333,9 @@ async fn checks_not_enforced() {
         ("CREATE TABLE fm (a INT CHECK (a > 1) /*!80016 NOT ENFORCED */, CONSTRAINT q CHECK ((a < 9)) /*!80016 NOT ENFORCED */)", "ok 0"),
         ("SHOW CREATE TABLE fm", "fm,CREATE TABLE `fm` (\n  `a` int DEFAULT NULL,\n  CONSTRAINT `fm_chk_1` CHECK ((`a` > 1)) /*!80016 NOT ENFORCED */,\n  CONSTRAINT `q` CHECK ((`a` < 9)) /*!80016 NOT ENFORCED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"),
         ("INSERT INTO fm VALUES (0),(10)", "ok 2"),
+        ("CREATE TABLE uc (v INT, w INT, CONSTRAINT CHECK (v > 0))", "ok 0"),
+        ("ALTER TABLE uc ADD CONSTRAINT CHECK (w > 0) NOT ENFORCED, ADD CONSTRAINT FOREIGN KEY (v) REFERENCES ce3 (id)", "ok 0"),
+        ("SHOW CREATE TABLE uc", "uc,CREATE TABLE `uc` (\n  `v` int DEFAULT NULL,\n  `w` int DEFAULT NULL,\n  KEY `v` (`v`),\n  CONSTRAINT `uc_ibfk_1` FOREIGN KEY (`v`) REFERENCES `ce3` (`id`),\n  CONSTRAINT `uc_chk_1` CHECK ((`v` > 0)),\n  CONSTRAINT `uc_chk_2` CHECK ((`w` > 0)) /*!80016 NOT ENFORCED */\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"),
         ("CREATE TABLE enforced (enforced INT CHECK (enforced > 0), `not` INT)", "ok 0"),
         ("INSERT INTO enforced VALUES (0, 1)", "error 3819"),
     ])
@@ -561,7 +564,17 @@ async fn files_keep_partitions_and_keys() {
             assert_eq!(answer(&e, &s, sql).await, want, "{sql}");
         }
     }
-    let e = Engine::new(elyra_storage::Db::open(&data).unwrap());
+    // The rows under the old keys are cleaned up after the statement, which
+    // holds the file a moment longer.
+    let mut file = elyra_storage::Db::open(&data);
+    for _ in 0..500 {
+        if file.is_ok() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        file = elyra_storage::Db::open(&data);
+    }
+    let e = Engine::new(file.unwrap());
     let s = e.session();
     for (sql, want) in [
         ("SELECT * FROM r ORDER BY id, v", "1,1 1,9 2,2"),

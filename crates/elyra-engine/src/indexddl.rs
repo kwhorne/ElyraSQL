@@ -403,7 +403,13 @@ fn name_end(sql: &str, start: usize) -> Option<usize> {
 /// A column, index or constraint as the parser takes it; `None` if it takes it
 /// as it is.
 fn definition_item(item: &str) -> Option<String> {
-    let enforced = crate::ddlclause::enforcement(item);
+    // `CONSTRAINT CHECK (...)`, without a name, says no more than `CHECK`.
+    let words = leading_words(item, 2);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let unnamed = matches!(words[..], ["constraint", "check" | "foreign"])
+        .then(|| format!(" {}", &item.trim_start()["constraint".len()..]));
+    let item = unnamed.as_deref().unwrap_or(item);
+    let enforced = crate::ddlclause::enforcement(item).or(unnamed.clone());
     let item = enforced.as_deref().unwrap_or(item);
     index_item(item).or_else(|| column_item(item)).or(enforced)
 }

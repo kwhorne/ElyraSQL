@@ -153,12 +153,10 @@ pub(crate) fn changed(
     let hash = spec.method == "HASH";
     let mut left = spec.clone();
     match change {
-        Change::AddCount(0) => {
-            return Err(Error::Raised(
-                1514,
-                "At least one partition must be added".into(),
-            ))
-        }
+        Change::AddCount(0) => Err(Error::Raised(
+            1514,
+            "At least one partition must be added".into(),
+        )),
         Change::AddCount(more) if hash => {
             left.hash_count = left.hash_count.saturating_add(*more);
             Ok(left)
@@ -281,10 +279,7 @@ pub(crate) fn changed(
             }
             Ok(left)
         }
-        Change::By(clause) => {
-            let new = partdef::read(sess, clause)?;
-            Ok(new)
-        }
+        Change::By(clause) => partdef::read(sess, clause),
         Change::Remove | Change::Rebuild(_) | Change::Maintain(..) => Ok(left),
     }
 }
