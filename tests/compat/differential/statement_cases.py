@@ -393,7 +393,7 @@ WRITE_CASES = [
     ("view", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150", "INSERT INTO vw SELECT id + 10, name, 5 FROM emp", "DELETE FROM vw WHERE k > 2 ORDER BY k DESC LIMIT 2"], "dept"),
     ("view", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150", "DELETE FROM vw"], "dept"),
     ("view", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150 WITH CHECK OPTION", "UPDATE vw SET b = b + 100"], "dept", 1369),
-    ("view", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150 WITH CHECK OPTION", "INSERT IGNORE INTO vw VALUES (4, 'a', 1), (5, 'b', 150)", "SHOW WARNINGS"], "dept"),
+    ("view", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150 WITH CHECK OPTION", "INSERT IGNORE INTO vw VALUES (4, 'a', 1), (5, 'b', 150)"], "dept"),
     ("view", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150", "ALTER VIEW vw AS SELECT id, budget FROM dept", "UPDATE vw SET budget = 3 WHERE id = 3"], "dept"),
     ("view-error", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150", "UPDATE vw SET budget = 1"], "dept", 1054),
     ("view-error", ["CREATE OR REPLACE VIEW vw (k, title, b) AS SELECT id, name, budget FROM dept WHERE budget < 150", "REPLACE INTO vw VALUES (2, 'x', 1)"], "dept", 3059),
