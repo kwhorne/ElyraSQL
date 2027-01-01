@@ -249,3 +249,52 @@ pub(crate) fn drop_index_options(words: &[Option<&str>]) -> Result<usize> {
     }
     Ok(end)
 }
+
+/// What a `CREATE TABLE` says that the parser does not read, held for the
+/// statement while the rest of it runs.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct CreateExtras {
+    /// Its `PARTITION BY`.
+    pub partitioning: Option<crate::catalog::PartitionSpec>,
+    pub duplicates: Option<Duplicates>,
+}
+
+/// What becomes of a row of a `CREATE TABLE ... SELECT` whose key is taken,
+/// if it is not an error.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Duplicates {
+    Ignore,
+    Replace,
+}
+
+/// A `CREATE TABLE ... {IGNORE | REPLACE} [AS] SELECT` without the word.
+pub(crate) fn split_duplicates(sql: &str) -> Option<(String, Duplicates)> {
+    if !crate::contains_ci(sql, "ignore") && !crate::contains_ci(sql, "replace") {
+        return None;
+    }
+    let tokens = crate::spanned_tokens(sql);
+    let word = |i: usize, kw: &str| {
+        tokens.get(i).is_some_and(|(kind, range)| {
+            *kind == crate::SpanTok::Word && sql[range.clone()].eq_ignore_ascii_case(kw)
+        })
+    };
+    let mut depth = 0i32;
+    for (i, (kind, range)) in tokens.iter().enumerate() {
+        match kind {
+            crate::SpanTok::Punct(b'(') => depth += 1,
+            crate::SpanTok::Punct(b')') => depth -= 1,
+            _ if depth > 0 || i < 3 => {}
+            _ if word(i, "select") || word(i, "with") => return None,
+            _ if word(i, "ignore") || word(i, "replace") => {
+                let duplicates = match word(i, "ignore") {
+                    true => Duplicates::Ignore,
+                    false => Duplicates::Replace,
+                };
+                let rest = format!("{} {}", &sql[..range.start], &sql[range.end..]);
+                return Some((rest, duplicates));
+            }
+            _ => {}
+        }
+    }
+    None
+}

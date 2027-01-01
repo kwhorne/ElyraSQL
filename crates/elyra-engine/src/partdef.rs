@@ -18,14 +18,14 @@ use crate::{exec, partroute, spanned_tokens, sqllex, Session, SpanTok};
 pub(crate) const MAXVALUE: &str = "MAXVALUE";
 
 /// Reads a `PARTITION BY` clause, from its method on.
-struct Reader<'a> {
+pub(crate) struct Reader<'a> {
     sql: &'a str,
     tokens: Vec<(SpanTok, std::ops::Range<usize>)>,
-    at: usize,
+    pub(crate) at: usize,
 }
 
 impl<'a> Reader<'a> {
-    fn new(sql: &'a str) -> Self {
+    pub(crate) fn new(sql: &'a str) -> Self {
         Reader {
             sql,
             tokens: spanned_tokens(sql),
@@ -33,28 +33,28 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn text(&self, at: usize) -> &'a str {
+    pub(crate) fn text(&self, at: usize) -> &'a str {
         self.tokens
             .get(at)
             .map_or("", |(_, range)| &self.sql[range.clone()])
     }
 
-    fn is(&self, word: &str) -> bool {
+    pub(crate) fn is(&self, word: &str) -> bool {
         matches!(self.tokens.get(self.at), Some((SpanTok::Word, _)))
             && self.text(self.at).eq_ignore_ascii_case(word)
     }
 
-    fn is_punct(&self, byte: u8) -> bool {
+    pub(crate) fn is_punct(&self, byte: u8) -> bool {
         matches!(self.tokens.get(self.at), Some((SpanTok::Punct(b), _)) if *b == byte)
     }
 
-    fn take(&mut self, word: &str) -> bool {
+    pub(crate) fn take(&mut self, word: &str) -> bool {
         let taken = self.is(word);
         self.at += usize::from(taken);
         taken
     }
 
-    fn error(&self) -> Error {
+    pub(crate) fn error(&self) -> Error {
         let at = self
             .tokens
             .get(self.at)
@@ -62,7 +62,7 @@ impl<'a> Reader<'a> {
         Error::Parse(sqllex::syntax_error_at(self.sql, at))
     }
 
-    fn expect(&mut self, word: &str) -> Result<()> {
+    pub(crate) fn expect(&mut self, word: &str) -> Result<()> {
         match self.take(word) {
             true => Ok(()),
             false => Err(self.error()),
@@ -70,7 +70,7 @@ impl<'a> Reader<'a> {
     }
 
     /// The items of the parenthesised group that starts here, as written.
-    fn group(&mut self) -> Result<Vec<&'a str>> {
+    pub(crate) fn group(&mut self) -> Result<Vec<&'a str>> {
         if !self.is_punct(b'(') {
             return Err(self.error());
         }
@@ -106,7 +106,7 @@ impl<'a> Reader<'a> {
         Err(self.error())
     }
 
-    fn name(&mut self) -> Result<String> {
+    pub(crate) fn name(&mut self) -> Result<String> {
         let name = match self.tokens.get(self.at) {
             Some((SpanTok::Word, _)) => self.text(self.at).to_string(),
             Some((SpanTok::Quoted, _)) => {
@@ -134,6 +134,27 @@ impl<'a> Reader<'a> {
             }
         }
         Err(self.error())
+    }
+
+    /// Where the token it is at starts.
+    pub(crate) fn start(&self) -> usize {
+        let token = self.tokens.get(self.at);
+        token.map_or(self.sql.len(), |(_, range)| range.start)
+    }
+
+    pub(crate) fn rest(&self) -> &'a str {
+        self.sql[self.start()..].trim()
+    }
+
+    /// Whether the statement ends here.
+    pub(crate) fn done(&self) -> bool {
+        self.rest().trim_end_matches(';').trim().is_empty()
+    }
+
+    pub(crate) fn number(&mut self) -> Result<u32> {
+        let n = self.text(self.at).parse().map_err(|_| self.error())?;
+        self.at += 1;
+        Ok(n)
     }
 }
 
@@ -269,6 +290,16 @@ pub(crate) fn read(sess: &Session, clause: &str) -> Result<PartitionSpec> {
             return Err(not_increasing());
         }
     }
+    let listed: Vec<&String> = match method == "LIST" {
+        true => bounds.iter().flatten().collect(),
+        false => Vec::new(),
+    };
+    if (1..listed.len()).any(|i| listed[..i].contains(&listed[i])) {
+        return Err(Error::Raised(
+            1495,
+            "Multiple definition of same constant in list partitioning".into(),
+        ));
+    }
     Ok(PartitionSpec {
         method,
         column: stored_column(&expr, columns),
@@ -282,7 +313,7 @@ pub(crate) fn read(sess: &Session, clause: &str) -> Result<PartitionSpec> {
     })
 }
 
-fn own(items: Vec<&str>) -> Vec<String> {
+pub(crate) fn own(items: Vec<&str>) -> Vec<String> {
     items.into_iter().map(str::to_string).collect()
 }
 
@@ -382,37 +413,76 @@ pub(crate) fn check_columns(
     };
     let names = partition_columns(spec)?;
     check_names(spec, columns.iter().map(|c| c.name.value.as_str()))?;
-    let (Some(source), [name]) = (&spec.source, names.as_slice()) else {
+    let ty = |name| find(name).map_or(String::new(), |c| c.data_type.to_string().to_uppercase());
+    check_increasing(sess, spec, &names.iter().map(ty).collect::<Vec<_>>())
+}
+
+/// That the bounds of `RANGE COLUMNS` grow, as values of its columns, whose
+/// types are `types`, in capitals.
+pub(crate) fn check_increasing(
+    sess: &Session,
+    spec: &PartitionSpec,
+    types: &[String],
+) -> Result<()> {
+    let Some(source) = &spec.source else {
         return Ok(());
     };
     if !source.columns || spec.method != "RANGE" {
         return Ok(());
     }
-    let ty = find(name).map_or(String::new(), |c| c.data_type.to_string().to_uppercase());
     for pair in source.bounds.windows(2) {
-        let ([low], [high]) = (pair[0].as_slice(), pair[1].as_slice()) else {
-            continue;
-        };
-        if high == MAXVALUE {
-            continue;
-        }
-        let wrong = if ty.starts_with("DATE") || ty.starts_with("TIME") {
-            let to = match ty.starts_with("TIME") && !ty.starts_with("TIMESTAMP") {
-                true => "TIME(6)",
-                false => "DATETIME(6)",
-            };
-            format!("CAST({low} AS {to}) >= CAST({high} AS {to})")
-        } else if ty.contains("CHAR") {
-            // Whichever collation the column has.
-            format!("{low} >= {high} AND {low} COLLATE utf8mb4_bin >= {high}")
-        } else {
-            format!("{low} >= {high}")
-        };
-        if let Value::Int(1) | Value::Bool(true) = exec::eval_scalar_as(sess, &wrong)? {
+        if !increases(sess, &pair[0], &pair[1], types)? {
             return Err(not_increasing());
         }
     }
     Ok(())
+}
+
+/// Whether the bound `low` comes before `high`, item by item.
+pub(crate) fn increases(
+    sess: &Session,
+    low: &[String],
+    high: &[String],
+    types: &[String],
+) -> Result<bool> {
+    let holds = |sql: &str| -> Result<bool> {
+        let value = exec::eval_scalar_as(sess, sql)?;
+        Ok(matches!(value, Value::Int(1) | Value::Bool(true)))
+    };
+    for (at, (low, high)) in low.iter().zip(high).enumerate() {
+        match (low == MAXVALUE, high == MAXVALUE) {
+            (true, true) => continue,
+            (is, _) if is || high == MAXVALUE => return Ok(!is),
+            _ => {}
+        }
+        let ty = types.get(at).map_or("", String::as_str);
+        let (less, same) = if ty.starts_with("DATE") || ty.starts_with("TIME") {
+            let to = match ty.starts_with("TIME") && !ty.starts_with("TIMESTAMP") {
+                true => "TIME(6)",
+                false => "DATETIME(6)",
+            };
+            let (low, high) = (
+                format!("CAST({low} AS {to})"),
+                format!("CAST({high} AS {to})"),
+            );
+            (format!("{low} < {high}"), format!("{low} = {high}"))
+        } else if ty.contains("CHAR") {
+            // Whichever collation the column has.
+            (
+                format!("{low} < {high} OR {low} COLLATE utf8mb4_bin < {high}"),
+                format!("{low} = {high}"),
+            )
+        } else {
+            (format!("{low} < {high}"), format!("{low} = {high}"))
+        };
+        if holds(&less)? {
+            return Ok(true);
+        }
+        if !holds(&same)? {
+            return Ok(false);
+        }
+    }
+    Ok(false)
 }
 
 /// MySQL's 1054 when the partitioning is over a column not in `columns`.

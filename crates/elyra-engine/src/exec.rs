@@ -26,6 +26,7 @@ use sqlparser::ast::{
 use std::ops::ControlFlow;
 
 mod altercols;
+mod ctaskeys;
 mod declared;
 mod fkdef;
 pub(crate) mod groups;
@@ -35,6 +36,7 @@ pub(crate) mod maintain;
 mod onupdate;
 mod rekey;
 mod rename;
+pub(crate) mod repartition;
 mod serial;
 pub use rename::rename_tables;
 mod showtable;
@@ -1212,7 +1214,8 @@ async fn create_table_named(
     name: String,
     ct: CreateTable,
 ) -> Result<QueryResult> {
-    let partitioning = db.take_partitioning();
+    let extras = db.take_create_extras();
+    let partitioning = extras.partitioning.clone();
     if catalog::exists(db, &name).await? {
         if ct.if_not_exists {
             diag::note(1050, || format!("Table '{name}' already exists"));
@@ -1261,7 +1264,7 @@ async fn create_table_named(
 
     // CREATE TABLE ... AS SELECT: derive structure from the query, copy rows.
     if let Some(q) = &ct.query {
-        return create_table_as(db, vindex, &name, &ct, q, partitioning.as_ref()).await;
+        return create_table_as(db, vindex, &name, &ct, q, extras).await;
     }
 
     // The table's collation, which its text columns take unless they name
@@ -5474,10 +5477,12 @@ async fn create_table_as(
     name: &str,
     ct: &CreateTable,
     q: &SqlQuery,
-    partitioning: Option<&catalog::PartitionSpec>,
+    create_extras: crate::ddlclause::CreateExtras,
 ) -> Result<QueryResult> {
-    // Before the query runs, and nothing of a declaration is dropped.
-    let dropped = !ct.constraints.is_empty()
+    // What a table without a query is made with, and its rows inserted: see
+    // `ctaskeys`.
+    let keyed = create_extras.duplicates.is_some()
+        || !ct.constraints.is_empty()
         || ct.columns.iter().flat_map(|c| &c.options).any(|option| {
             matches!(
                 option.option,
@@ -5488,13 +5493,6 @@ async fn create_table_as(
                     | ColumnOption::DialectSpecific(_)
             )
         });
-    if dropped {
-        return Err(Error::Unsupported(
-            "a key, a constraint, AUTO_INCREMENT or a generated column in CREATE TABLE ... \
-             SELECT; add it with ALTER TABLE"
-                .into(),
-        ));
-    }
     let mut col_meta = Vec::new();
     let mut extras = catalog::TableExtras::default();
     let mut required = Vec::new();
@@ -5537,6 +5535,53 @@ async fn create_table_as(
         let _strict = diag::strict_write(db.strict_sql_mode());
         run_subquery_schema(db, vindex, &q).await?
     };
+    // MySQL has the declared columns before the query's, but for those of one
+    // name, which are the query's as declared.
+    let same = ct.columns.is_empty()
+        || ct.columns.len() == qschema.columns.len()
+            && ct
+                .columns
+                .iter()
+                .zip(&qschema.columns)
+                .all(|(declared, selected)| {
+                    predicate::identifier_eq(&declared.name.value, column_name(selected))
+                });
+    if keyed || !same {
+        let declared = Box::pin(selected_declarations(db, vindex, &q, &qschema)).await?;
+        let types = (0..qschema.columns.len())
+            .map(|i| {
+                let known = declared.as_ref().and_then(|(_, types)| types[i].clone());
+                let storage = &qschema.columns[i].ty;
+                let text = match (&declared, storage) {
+                    // Of any length, as its value may have.
+                    (_, ColumnType::Text) => "longtext".to_string(),
+                    (_, ColumnType::Bytes) => "longblob".to_string(),
+                    (Some((declarations, _)), _) => declarations[i].column_type.clone(),
+                    (None, ColumnType::DateTime) => "datetime(6)".to_string(),
+                    (None, ty) => declaration_from_storage_type(ty).column_type,
+                };
+                known
+                    .or_else(|| parse_declared_type(&text))
+                    .ok_or_else(|| Error::Unsupported(format!("a column of type {text}")))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let selected = ctaskeys::Selected {
+            table: name.to_string(),
+            schema: qschema,
+            rows,
+        };
+        return Box::pin(ctaskeys::create(
+            db,
+            vindex,
+            ct,
+            &q,
+            selected,
+            types,
+            create_extras,
+        ))
+        .await;
+    }
+    let partitioning = create_extras.partitioning.as_ref();
     // The declared types: the column list's, or else those of the columns
     // the query takes as they are (see `selected_declarations`).
     let (declarations, data_types): (Option<Vec<_>>, Vec<Option<DataType>>) =
@@ -5599,21 +5644,6 @@ async fn create_table_as(
         }
         v
     };
-    // MySQL has the declared columns beside the query's, but for those of one
-    // name. A query's column was stored in the declared one at its place.
-    let same = columns.len() == qschema.columns.len()
-        && columns
-            .iter()
-            .zip(&qschema.columns)
-            .all(|(declared, selected)| {
-                predicate::identifier_eq(&declared.name, column_name(selected))
-            });
-    if !same {
-        return Err(Error::Unsupported(
-            "CREATE TABLE (columns) SELECT whose columns are not the query's, in its order".into(),
-        ));
-    }
-
     let def = TableDef {
         name: name.to_string(),
         schema: Schema::new(columns),
@@ -8731,11 +8761,24 @@ async fn adapt_selected(
 }
 
 pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Result<QueryResult> {
+    insert_from(db, vindex, ins, None).await
+}
+
+/// [`insert`], where the rows of its query may be there already.
+async fn insert_from(
+    db: &Session,
+    vindex: &VectorRegistry,
+    ins: Insert,
+    selected: Option<ctaskeys::Selected>,
+) -> Result<QueryResult> {
     // In strict mode, without IGNORE, MySQL makes some warnings errors.
     let _strict = diag::strict_write(db.strict_sql_mode() && !ins.ignore);
     // Taken, so that an INSERT of the table's triggers is not one of the file's.
     let loaded = LOADED.try_with(|first_row| first_row.take()).ok().flatten();
-    let name = stored_table_ident(db, &ins.table_name)?;
+    let name = match &selected {
+        Some(selected) => selected.table.clone(),
+        None => stored_table_ident(db, &ins.table_name)?,
+    };
     // Read before the definition: see `Session::hold_definition`.
     let seen = elyra_storage::schema_generation();
     let def = catalog::load(db, &name).await?;
@@ -8749,14 +8792,22 @@ pub async fn insert(db: &Session, vindex: &VectorRegistry, ins: Insert) -> Resul
     // Rows come either from `VALUES (...)` (literal expressions, evaluated
     // here) or from `INSERT ... SELECT` (executed through the query engine).
     let mut from_select = false;
-    let rows: Vec<Vec<Value>> = match source_rows(source)? {
+    let listed = match selected {
+        Some(_) => None,
+        None => source_rows(source)?,
+    };
+    let rows: Vec<Vec<Value>> = match listed {
         Some(rows) => Box::pin(listed_rows(db, vindex, &ins, &def, &target, rows)).await?,
         None => {
             from_select = true;
-            validate_query_columns(db, source).await?;
             // Counted whether or not the query has rows.
-            let (source_schema, mut rows) =
-                run_subquery_capped(db, vindex, source, usize::MAX).await?;
+            let (source_schema, mut rows) = match selected {
+                Some(selected) => (selected.schema, selected.rows),
+                None => {
+                    validate_query_columns(db, source).await?;
+                    run_subquery_capped(db, vindex, source, usize::MAX).await?
+                }
+            };
             let width = source_schema.columns.len();
             check_value_count(width, target.len(), 1)?;
             check_generated_targets(&target, &def)?;

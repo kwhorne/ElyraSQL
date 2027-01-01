@@ -104,6 +104,17 @@ fn text_column(name: &str, length: u32) -> ColumnDef {
     column
 }
 
+/// `name` as the rows say it: with its database.
+pub(super) fn shown(db: &Session, name: &ObjectName) -> String {
+    match name.0.as_slice() {
+        [table] => format!("{}.{}", db.database(), table.value),
+        parts => {
+            let parts: Vec<&str> = parts.iter().map(|part| part.value.as_str()).collect();
+            parts.join(".")
+        }
+    }
+}
+
 /// Run `what` over `names`, whose rights have been checked.
 pub(crate) async fn run(
     db: &Session,
@@ -122,13 +133,7 @@ pub(crate) async fn run(
     }
     let mut rows = Vec::new();
     for name in names {
-        let shown = match name.0.as_slice() {
-            [table] => format!("{}.{}", db.database(), table.value),
-            parts => {
-                let parts: Vec<&str> = parts.iter().map(|part| part.value.as_str()).collect();
-                parts.join(".")
-            }
-        };
+        let shown = shown(db, name);
         let found = find(db, name, &shown, what).await?;
         if let Maintenance::Checksum { quick } = what {
             let sum = match found {

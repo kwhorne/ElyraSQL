@@ -139,6 +139,7 @@ mod opprec;
 mod order_walk_tests;
 mod orderwalk;
 pub mod params;
+mod partalter;
 mod partdef;
 #[cfg(test)]
 mod partition_selection_tests;
@@ -2492,12 +2493,24 @@ impl Engine {
         // partition scheme as managed primary-key ranges (metadata + cheap
         // DROP/TRUNCATE PARTITION; scan pruning comes free from PK range scans).
         if head.starts_with("create table") {
+            if let Some((base, duplicates)) = ddlclause::split_duplicates(trimmed) {
+                sess.set_create_extras(ddlclause::CreateExtras {
+                    duplicates: Some(duplicates),
+                    ..Default::default()
+                });
+                let created = Box::pin(self.execute_as(&base, privilege, user, sess)).await;
+                sess.take_create_extras();
+                return created;
+            }
             if let Some((base, clause)) = split_partition_by(trimmed) {
                 let spec = partdef::read(sess, clause)?;
                 // `exec::create_table` stores it with the table.
-                sess.set_partitioning(Some(spec));
+                sess.set_create_extras(ddlclause::CreateExtras {
+                    partitioning: Some(spec),
+                    ..sess.take_create_extras()
+                });
                 let created = Box::pin(self.execute_as(&base, privilege, user, sess)).await;
-                sess.set_partitioning(None);
+                sess.take_create_extras();
                 return created;
             }
         }
@@ -2530,6 +2543,31 @@ impl Engine {
                         .await?;
                 }
                 return Ok(vec![QueryResult::empty_ok()]);
+            }
+        }
+
+        // The other changes of partitions, and PARTITION BY.
+        if head.starts_with("alter table") {
+            if let Some(read) = partalter::parse(trimmed) {
+                let (name, change) = read?;
+                let name = mysql_table_name_fragment(name)?;
+                if let partalter::Change::Maintain(what, names) = &change {
+                    let tables = std::slice::from_ref(&name);
+                    self.authorize_maintenance(privilege, user, *what, tables, sess)
+                        .await?;
+                    let done = exec::repartition::maintain(sess, &self.vindex, &name, *what, names);
+                    let result = Box::pin(done).await?;
+                    sess.set_row_count(-1);
+                    return Ok(vec![result]);
+                }
+                let needs = [(name.clone(), priv_bits::ALTER)];
+                self.authorize_definition(privilege, user, sess, &needs)
+                    .await?;
+                let table = exec::stored_table_ident(sess, &name)?;
+                own_write_lock(sess, &table)?;
+                exec::repartition::change(sess, &table, &change).await?;
+                sess.set_row_count(0);
+                return Ok(vec![with_records_info(QueryResult::Affected(0))]);
             }
         }
 

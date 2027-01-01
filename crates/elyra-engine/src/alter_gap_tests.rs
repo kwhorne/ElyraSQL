@@ -353,3 +353,283 @@ async fn national_character_types() {
     ])
     .await;
 }
+
+/// `ADD`, `REORGANIZE` and `COALESCE PARTITION` leave every row in the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn added_and_reorganized_partitions() {
+    check(&[
+        ("CREATE TABLE a (id INT, v INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20))", "ok 0"),
+        ("INSERT INTO a VALUES (1,1),(5,2),(15,3)", "ok 3"),
+        ("ALTER TABLE a ADD PARTITION (PARTITION p2 VALUES LESS THAN (30), PARTITION p3 VALUES LESS THAN MAXVALUE)", "ok 0"),
+        ("INSERT INTO a VALUES (25,4),(99,5)", "ok 2"),
+        ("SELECT v FROM a PARTITION (p2, p3) ORDER BY v", "4 5"),
+        ("ALTER TABLE a ADD PARTITION (PARTITION p4 VALUES LESS THAN (50))", "error 1481"),
+        ("ALTER TABLE a DROP PARTITION p3", "ok 0"),
+        ("ALTER TABLE a ADD PARTITION (PARTITION p4 VALUES LESS THAN (30))", "error 1493"),
+        ("ALTER TABLE a ADD PARTITION (PARTITION p2 VALUES LESS THAN (50))", "error 1517"),
+        ("ALTER TABLE a REORGANIZE PARTITION p0 INTO (PARTITION n0 VALUES LESS THAN (3), PARTITION n1 VALUES LESS THAN (10))", "ok 0"),
+        ("SELECT v FROM a PARTITION (n0)", "1"),
+        ("SELECT v FROM a PARTITION (n1)", "2"),
+        ("ALTER TABLE a REORGANIZE PARTITION n0, n1 INTO (PARTITION p0 VALUES LESS THAN (9))", "error 1520"),
+        ("ALTER TABLE a REORGANIZE PARTITION n0, n1 INTO (PARTITION p0 VALUES LESS THAN (10))", "ok 0"),
+        ("ALTER TABLE a REORGANIZE PARTITION p2 INTO (PARTITION p2 VALUES LESS THAN (40))", "ok 0"),
+        ("ALTER TABLE a REORGANIZE PARTITION p2 INTO (PARTITION p2 VALUES LESS THAN (25))", "error 1520"),
+        ("ALTER TABLE a REORGANIZE PARTITION p0, p2 INTO (PARTITION p9 VALUES LESS THAN (40))", "error 1519"),
+        ("ALTER TABLE a REORGANIZE PARTITION nope INTO (PARTITION p9 VALUES LESS THAN (40))", "error 1507"),
+        ("ALTER TABLE a REORGANIZE PARTITION p0 INTO (PARTITION p1 VALUES LESS THAN (10))", "error 1517"),
+        ("SHOW CREATE TABLE a", "a,CREATE TABLE `a` (\n  `id` int DEFAULT NULL,\n  `v` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY RANGE (`id`)\n(PARTITION p0 VALUES LESS THAN (10) ENGINE = InnoDB,\n PARTITION p1 VALUES LESS THAN (20) ENGINE = InnoDB,\n PARTITION p2 VALUES LESS THAN (40) ENGINE = InnoDB) */"),
+        ("SELECT COUNT(*) FROM a", "4"),
+        ("CREATE TABLE b (id INT) PARTITION BY LIST (id) (PARTITION p0 VALUES IN (1,2), PARTITION p1 VALUES IN (3))", "ok 0"),
+        ("INSERT INTO b VALUES (1),(2),(3)", "ok 3"),
+        ("ALTER TABLE b ADD PARTITION (PARTITION p2 VALUES IN (3,4))", "error 1495"),
+        ("ALTER TABLE b ADD PARTITION (PARTITION p2 VALUES IN (4,NULL))", "ok 0"),
+        ("INSERT INTO b VALUES (4),(NULL)", "ok 2"),
+        ("ALTER TABLE b REORGANIZE PARTITION p0, p1 INTO (PARTITION p0 VALUES IN (1), PARTITION p1 VALUES IN (2,3,5))", "ok 0"),
+        ("INSERT INTO b VALUES (5)", "ok 1"),
+        ("SELECT * FROM b PARTITION (p1) ORDER BY id", "2 3 5"),
+        ("SHOW CREATE TABLE b", "b,CREATE TABLE `b` (\n  `id` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY LIST (`id`)\n(PARTITION p0 VALUES IN (1) ENGINE = InnoDB,\n PARTITION p1 VALUES IN (2,3,5) ENGINE = InnoDB,\n PARTITION p2 VALUES IN (NULL,4) ENGINE = InnoDB) */"),
+        ("CREATE TABLE bad (id INT) PARTITION BY LIST (id) (PARTITION p0 VALUES IN (1,2), PARTITION p1 VALUES IN (2))", "error 1495"),
+        ("CREATE TABLE h (id INT) PARTITION BY HASH (id) PARTITIONS 4", "ok 0"),
+        ("INSERT INTO h VALUES (1),(2),(3),(4),(5)", "ok 5"),
+        ("ALTER TABLE h COALESCE PARTITION 2", "ok 0"),
+        ("SELECT * FROM h PARTITION (p1) ORDER BY id", "1 3 5"),
+        ("ALTER TABLE h COALESCE PARTITION 2", "error 1508"),
+        ("ALTER TABLE h COALESCE PARTITION 0", "error 1515"),
+        ("ALTER TABLE h ADD PARTITION PARTITIONS 3", "ok 0"),
+        ("ALTER TABLE h ADD PARTITION", "error 1514"),
+        ("SHOW CREATE TABLE h", "h,CREATE TABLE `h` (\n  `id` int DEFAULT NULL\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY HASH (`id`)\nPARTITIONS 5 */"),
+        ("SELECT COUNT(*) FROM h", "5"),
+        ("ALTER TABLE a COALESCE PARTITION 1", "error 1509"),
+        ("ALTER TABLE a ADD PARTITION PARTITIONS 2", "error 1492"),
+        ("ALTER TABLE h REORGANIZE PARTITION p0 INTO (PARTITION p0)", "ok 0"),
+        ("ALTER TABLE h ADD PARTITION (PARTITION x VALUES LESS THAN (5))", "error 1480"),
+        ("CREATE TABLE plain (id INT)", "ok 0"),
+        ("ALTER TABLE plain ADD PARTITION (PARTITION x VALUES LESS THAN (5))", "error 1505"),
+        ("ALTER TABLE plain COALESCE PARTITION 1", "error 1505"),
+        ("ALTER TABLE nosuch ADD PARTITION (PARTITION x VALUES LESS THAN (5))", "error 1146"),
+    ])
+    .await;
+}
+
+/// `PARTITION BY` and `REMOVE PARTITIONING` of a table that is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn repartitioned_tables() {
+    check(&[
+        ("CREATE TABLE t1 (id INT, d DATE, s VARCHAR(5), KEY (id))", "ok 0"),
+        ("INSERT INTO t1 VALUES (1,'2020-05-05','a'),(20,NULL,'b')", "ok 2"),
+        ("ALTER TABLE t1 REMOVE PARTITIONING", "error 1505"),
+        ("ALTER TABLE t1 PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))", "error 1526"),
+        ("ALTER TABLE t1 PARTITION BY RANGE (zz) (PARTITION p0 VALUES LESS THAN (10))", "error 1054"),
+        ("ALTER TABLE t1 PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (50))", "ok 0"),
+        ("SELECT id FROM t1 PARTITION (p1)", "20"),
+        ("ALTER TABLE t1 PARTITION BY RANGE COLUMNS (d) (PARTITION p0 VALUES LESS THAN ('2021-01-01'), PARTITION p1 VALUES LESS THAN ('2020-01-01'))", "error 1493"),
+        ("ALTER TABLE t1 PARTITION BY RANGE COLUMNS (d) (PARTITION p0 VALUES LESS THAN ('2020-01-01'), PARTITION p1 VALUES LESS THAN ('2021-01-01'))", "ok 0"),
+        ("SELECT id FROM t1 PARTITION (p0)", "20"),
+        ("ALTER TABLE t1 PARTITION BY HASH (id) PARTITIONS 3", "ok 0"),
+        ("SHOW CREATE TABLE t1", "t1,CREATE TABLE `t1` (\n  `id` int DEFAULT NULL,\n  `d` date DEFAULT NULL,\n  `s` varchar(5) DEFAULT NULL,\n  KEY `id` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci\n/*!50100 PARTITION BY HASH (`id`)\nPARTITIONS 3 */"),
+        ("ALTER TABLE t1 REMOVE PARTITIONING", "ok 0"),
+        ("SHOW CREATE TABLE t1", "t1,CREATE TABLE `t1` (\n  `id` int DEFAULT NULL,\n  `d` date DEFAULT NULL,\n  `s` varchar(5) DEFAULT NULL,\n  KEY `id` (`id`)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci"),
+        ("INSERT INTO t1 VALUES (1000,NULL,NULL)", "ok 1"),
+        ("SELECT COUNT(*) FROM t1", "3"),
+        ("CREATE TABLE t2 (id INT PRIMARY KEY, b INT)", "ok 0"),
+        ("ALTER TABLE t2 PARTITION BY HASH (b) PARTITIONS 2", "error 1503"),
+        ("ALTER TABLE t2 PARTITION BY HASH (id) PARTITIONS 2", "ok 0"),
+        ("ALTER TABLE t2 DROP PRIMARY KEY, ADD PRIMARY KEY (b)", "error 1503"),
+        ("ALTER TABLE t2 DROP PRIMARY KEY, ADD PRIMARY KEY (b, id)", "ok 0"),
+    ])
+    .await;
+}
+
+/// Partitions over several columns are read, emptied and dropped as others are.
+#[tokio::test(flavor = "multi_thread")]
+async fn partitions_of_several_columns() {
+    check(&[
+        ("CREATE TABLE m (a INT, b VARCHAR(5), v INT) PARTITION BY RANGE COLUMNS (a, b) (PARTITION p0 VALUES LESS THAN (1,'m'), PARTITION p1 VALUES LESS THAN (5,'m'), PARTITION p2 VALUES LESS THAN (MAXVALUE,MAXVALUE))", "ok 0"),
+        ("INSERT INTO m VALUES (1,'a',1),(1,'m',2),(5,'a',3),(5,NULL,4),(5,'z',5),(NULL,'z',6),(1,NULL,7)", "ok 7"),
+        ("SELECT v FROM m PARTITION (p0) ORDER BY v", "1 6 7"),
+        ("SELECT v FROM m PARTITION (p1) ORDER BY v", "2 3 4"),
+        ("SELECT v FROM m PARTITION (p2) ORDER BY v", "5"),
+        ("ALTER TABLE m TRUNCATE PARTITION p1", "ok 0"),
+        ("SELECT v FROM m ORDER BY v", "1 5 6 7"),
+        ("ALTER TABLE m DROP PARTITION p0", "ok 0"),
+        ("SELECT v FROM m ORDER BY v", "5"),
+        ("INSERT INTO m VALUES (0,'a',8)", "ok 1"),
+        ("SELECT v FROM m PARTITION (p1)", "8"),
+        ("CREATE TABLE lm (a INT, b VARCHAR(5), v INT) PARTITION BY LIST COLUMNS (a, b) (PARTITION p0 VALUES IN ((1,'a'),(2,NULL)), PARTITION p1 VALUES IN ((3,'c'),(NULL,NULL)))", "ok 0"),
+        ("INSERT INTO lm VALUES (1,'A',1),(2,NULL,2),(3,'c',3),(NULL,NULL,4)", "ok 4"),
+        ("SELECT v FROM lm PARTITION (p1) ORDER BY v", "3 4"),
+        ("ALTER TABLE lm DROP PARTITION p0", "ok 0"),
+        ("SELECT v FROM lm ORDER BY v", "3 4"),
+    ])
+    .await;
+}
+
+/// The maintenance statements of single partitions.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintained_partitions() {
+    check(&[
+        ("CREATE TABLE mp (id INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES LESS THAN (20))", "ok 0"),
+        ("INSERT INTO mp VALUES (1),(15)", "ok 2"),
+        ("ALTER TABLE mp ANALYZE PARTITION p0", "elyra.mp,analyze,status,OK"),
+        ("ALTER TABLE mp CHECK PARTITION p0, p1", "elyra.mp,check,status,OK"),
+        ("ALTER TABLE mp OPTIMIZE PARTITION p0", "elyra.mp,optimize,note,Table does not support optimize on partitions. All partitions will be rebuilt and analyzed. elyra.mp,optimize,status,OK"),
+        ("ALTER TABLE mp REPAIR PARTITION ALL", "elyra.mp,repair,status,OK"),
+        ("ALTER TABLE mp REBUILD PARTITION p0, p1", "ok 0"),
+        ("ALTER TABLE mp REBUILD PARTITION ALL", "ok 0"),
+        ("ALTER TABLE mp REBUILD PARTITION nope", "error 1507"),
+        ("ALTER TABLE mp ANALYZE PARTITION nope", "elyra.mp,analyze,Error,Error in list of partitions to elyra.mp elyra.mp,analyze,status,Operation failed"),
+        ("ALTER TABLE mp CHECK PARTITION p0, nope", "elyra.mp,check,Error,Error in list of partitions to elyra.mp elyra.mp,check,status,Operation failed"),
+        ("SELECT COUNT(*) FROM mp", "2"),
+        ("CREATE TABLE np (id INT)", "ok 0"),
+        ("ALTER TABLE np REBUILD PARTITION p0", "error 1505"),
+        ("ALTER TABLE np ANALYZE PARTITION p0", "elyra.np,analyze,Error,Partition management on a not partitioned table is not possible elyra.np,analyze,status,Operation failed"),
+    ])
+    .await;
+}
+
+/// `CREATE TABLE (columns, keys) [IGNORE | REPLACE] SELECT`.
+#[tokio::test(flavor = "multi_thread")]
+async fn created_with_keys_and_rows() {
+    check(&[
+        ("CREATE TABLE src (id INT NOT NULL, a VARCHAR(10), n DECIMAL(6,2))", "ok 0"),
+        ("INSERT INTO src VALUES (1,'x',1.5),(2,'y',2.5),(1,'z',3.5)", "ok 3"),
+        ("CREATE TABLE c1 (id INT PRIMARY KEY, a VARCHAR(10)) SELECT id, a FROM src", "error 1062"),
+        ("SELECT COUNT(*) FROM c1", "error 1146"),
+        ("CREATE TABLE c1 (id INT PRIMARY KEY, a VARCHAR(10)) IGNORE SELECT id, a FROM src", "ok 2"),
+        ("SHOW WARNINGS", "Warning,1062,Duplicate entry '1' for key 'c1.PRIMARY'"),
+        ("SELECT * FROM c1 ORDER BY id", "1,x 2,y"),
+        ("CREATE TABLE c2 (id INT PRIMARY KEY, a VARCHAR(10)) REPLACE SELECT id, a FROM src", "ok 4"),
+        ("SELECT * FROM c2 ORDER BY id", "1,z 2,y"),
+        ("CREATE TABLE c3 (k INT AUTO_INCREMENT PRIMARY KEY, a VARCHAR(10), KEY ia (a)) AS SELECT a, n, id + 1 AS m FROM src ORDER BY n", "ok 3"),
+        ("SELECT * FROM c3 ORDER BY k", "1,x,1.50,2 2,y,2.50,3 3,z,3.50,2"),
+        ("CREATE TABLE c4 (KEY (a), x INT DEFAULT 7, g INT AS (id * 2)) SELECT * FROM src WHERE n < 3", "ok 2"),
+        ("SELECT * FROM c4 ORDER BY id", "7,2,1,x,1.50 7,4,2,y,2.50"),
+        ("INSERT INTO c4 (id, a) VALUES (9,'q')", "ok 1"),
+        ("SELECT x, g FROM c4 WHERE id = 9", "7,18"),
+        ("CREATE TABLE c5 (UNIQUE KEY (id)) SELECT id FROM src", "error 1062"),
+        ("CREATE TABLE c5 (UNIQUE KEY (zz)) SELECT id FROM src", "error 1072"),
+        ("CREATE TABLE c5 (id INT CHECK (id < 2)) SELECT id FROM src", "error 3819"),
+        ("CREATE TABLE c5 (nn INT NOT NULL) SELECT id FROM src", "error 1364"),
+        ("SELECT COUNT(*) FROM c5", "error 1146"),
+        ("CREATE TABLE c6 (a INT, id INT) SELECT id, 5 AS a FROM src WHERE n = 2.5", "ok 1"),
+        ("SELECT * FROM c6", "2,5"),
+        ("CREATE TEMPORARY TABLE tc (id INT PRIMARY KEY, x INT) SELECT 3 AS id", "ok 1"),
+        ("SELECT * FROM tc", "NULL,3"),
+        ("SELECT column_name FROM information_schema.columns WHERE table_name = 'c6' ORDER BY ordinal_position", "id a"),
+        ("CREATE TABLE c7 (id INT PRIMARY KEY) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (2)) IGNORE SELECT id FROM src", "ok 1"),
+        ("SELECT * FROM c7", "1"),
+        ("CREATE TABLE IF NOT EXISTS c7 (id INT PRIMARY KEY) SELECT 50 AS id", "ok 0"),
+        ("SELECT * FROM c7", "1"),
+        ("CREATE TABLE c8 (id INT, FOREIGN KEY (id) REFERENCES c2 (id)) SELECT 77 AS id", "error 3978"),
+        ("CREATE TABLE c9 (id INT PRIMARY KEY) SELECT 1 AS id, 2 AS id", "error 1060"),
+        ("SHOW TABLES", "c1 c2 c3 c4 c6 c7 src"),
+    ])
+    .await;
+}
+
+/// `LOAD DATA` is held to the partitions too, and a table altered on disk is
+/// what it was after the file is opened again.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_keep_partitions_and_keys() {
+    use super::recorded::answer;
+    use super::Engine;
+    let dir = std::env::temp_dir().join(format!("elyra-alter-gap-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (data, rows) = (dir.join("x.edb"), dir.join("rows.csv"));
+    std::fs::write(&rows, "1,1\n2,2\n30,3\n").unwrap();
+    let load = |how: &str| {
+        format!(
+            "LOAD DATA INFILE '{}' {how} INTO TABLE r FIELDS TERMINATED BY ','",
+            rows.display()
+        )
+    };
+    {
+        let e = Engine::new(elyra_storage::Db::open(&data).unwrap());
+        let s = e.session();
+        for (sql, want) in [
+            ("CREATE TABLE r (id INT PRIMARY KEY, v INT, KEY kv (v)) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10))", "ok 0"),
+            (load("").as_str(), "error 1526"),
+            ("SELECT COUNT(*) FROM r", "0"),
+            (load("IGNORE").as_str(), "ok 2"),
+            ("ALTER TABLE r DROP PRIMARY KEY", "ok 0"),
+            ("INSERT INTO r VALUES (1, 9)", "ok 1"),
+            ("ALTER TABLE r DROP PRIMARY KEY, ADD PRIMARY KEY (id)", "error 1091"),
+            ("ALTER TABLE r ADD PRIMARY KEY (id, v), RENAME INDEX kv TO k2", "ok 0"),
+            ("ALTER TABLE r DROP PRIMARY KEY, ADD PRIMARY KEY (id)", "error 1062"),
+            ("ALTER TABLE r ADD CONSTRAINT c CHECK (v < 5) NOT ENFORCED", "ok 0"),
+        ] {
+            assert_eq!(answer(&e, &s, sql).await, want, "{sql}");
+        }
+    }
+    let e = Engine::new(elyra_storage::Db::open(&data).unwrap());
+    let s = e.session();
+    for (sql, want) in [
+        ("SELECT * FROM r ORDER BY id, v", "1,1 1,9 2,2"),
+        ("SELECT id FROM r WHERE v = 9", "1"),
+        ("INSERT INTO r VALUES (1, 9)", "error 1062"),
+        ("INSERT INTO r VALUES (11, 1)", "error 1526"),
+        ("INSERT INTO r VALUES (3, 30)", "ok 1"),
+        ("ALTER TABLE r ALTER CHECK c ENFORCED", "error 3819"),
+    ] {
+        assert_eq!(answer(&e, &s, sql).await, want, "{sql}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A file of an earlier version may hold rows in no partition and keys without
+/// the partitioning columns. It is read as it is, and such a row can be
+/// changed, moved into a partition and deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_from_before_the_check() {
+    use super::recorded::answer;
+    use super::{catalog, Engine};
+    let e = Engine::new(elyra_storage::Db::in_memory().unwrap());
+    let s = e.session();
+    for sql in [
+        "CREATE TABLE o (id INT PRIMARY KEY, b INT, v INT)",
+        "INSERT INTO o VALUES (1,1,1),(2,50,2),(3,60,3)",
+    ] {
+        assert!(!answer(&e, &s, sql).await.starts_with("error"), "{sql}");
+    }
+    let spec = crate::partdef::read(&s, "RANGE (b) (PARTITION p0 VALUES LESS THAN (10))").unwrap();
+    s.commit_write(
+        vec![(catalog::partmeta_key("o"), spec.encode().unwrap())],
+        vec![],
+    )
+    .await
+    .unwrap();
+    for (sql, want) in [
+        ("SELECT * FROM o ORDER BY id", "1,1,1 2,50,2 3,60,3"),
+        ("UPDATE o SET v = v + 1", "ok 3"),
+        ("UPDATE o SET b = 70 WHERE id = 2", "error 1526"),
+        ("UPDATE o SET b = 5 WHERE id = 2", "ok 1"),
+        (
+            "ALTER TABLE o ADD COLUMN z INT, ADD UNIQUE KEY (b, v)",
+            "ok 0",
+        ),
+        ("ALTER TABLE o ADD UNIQUE KEY (v)", "error 1503"),
+        (
+            "ALTER TABLE o ADD PARTITION (PARTITION p1 VALUES LESS THAN (55))",
+            "ok 0",
+        ),
+        (
+            "ALTER TABLE o PARTITION BY RANGE (b) (PARTITION p0 VALUES LESS THAN (10))",
+            "error 1503",
+        ),
+        ("DELETE FROM o WHERE id = 3", "ok 1"),
+        ("SELECT * FROM o ORDER BY id", "1,1,2,NULL 2,5,3,NULL"),
+    ] {
+        assert_eq!(answer(&e, &s, sql).await, want, "{sql}");
+    }
+}
+
+/// What a table's definition keeps beside it, as an earlier version wrote it,
+/// reads as before: every CHECK is enforced.
+#[test]
+fn definitions_from_before_not_enforced() {
+    let old = r#"{"check_names":[["a > 1","c"]],"indexes":{"k":{"invisible":true}}}"#;
+    let extras: crate::catalog::TableExtras = serde_json::from_str(old).unwrap();
+    assert!(extras.enforces("c"));
+    assert!(extras.index("K").unwrap().invisible);
+    assert_eq!(serde_json::to_string(&extras).unwrap(), old);
+}
