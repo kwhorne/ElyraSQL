@@ -1300,7 +1300,19 @@ impl Engine {
     /// included -- onto the base table if it writes to a view, and check the
     /// rights the views on the way have. Returns what the write holds to;
     /// `None` where it writes to no view.
-    pub(crate) async fn write_through_view(
+    pub(crate) fn write_through_view<'a>(
+        &'a self,
+        stmt: &'a mut Statement,
+        modifiers: &'a mut Option<UpdateModifiers>,
+        limit: Option<usize>,
+        privilege: Privilege,
+        user: &'a str,
+        sess: &'a Session,
+    ) -> crate::Running<'a, Option<Arc<Rule>>> {
+        Box::pin(self.rewrite_view_write(stmt, modifiers, limit, privilege, user, sess))
+    }
+
+    async fn rewrite_view_write(
         &self,
         stmt: &mut Statement,
         modifiers: &mut Option<UpdateModifiers>,

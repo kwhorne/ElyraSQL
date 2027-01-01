@@ -58,6 +58,9 @@ ALTER TABLE users ALTER COLUMN status SET DEFAULT 'new';
 ALTER TABLE users ALTER COLUMN status DROP DEFAULT;
 ALTER TABLE users ALTER COLUMN status SET NOT NULL;
 ALTER TABLE users ADD PRIMARY KEY (id);
+ALTER TABLE users DROP PRIMARY KEY, ADD PRIMARY KEY (id, region);
+ALTER TABLE users ADD FULLTEXT INDEX ft (note), RENAME INDEX a TO b;
+ALTER TABLE users ALTER CHECK positive NOT ENFORCED;
 ```
 
 - **ADD COLUMN** backfills existing rows with the default (or `NULL`). Adding a
@@ -71,10 +74,14 @@ ALTER TABLE users ADD PRIMARY KEY (id);
 - **ALTER COLUMN** sets or drops a `DEFAULT`, or toggles `NOT NULL`.
 - **ADD PRIMARY KEY** validates existing values, atomically reclusters the
   table on the new key, and rebuilds its secondary indexes. NULL or duplicate
-  key values reject the whole ALTER without changing the table. The rewrite is
-  buffered as one transaction and is therefore bounded by
-  `ELYRASQL_TXN_MAX_BYTES`; very large tables may need to be copied into a new
-  table instead.
+  key values reject the whole ALTER without changing the table.
+- **DROP PRIMARY KEY** (since 1.14.2) stores the rows under hidden row ids; the
+  key's columns stay `NOT NULL`. An `AUTO_INCREMENT` column needs another key
+  (1075), or to lose the attribute in the same statement: `MODIFY id INT NOT
+  NULL, DROP PRIMARY KEY`.
+- Either of them, or both, is written in batches whatever the table's size.
+  Beside other clauses the rewrite is one transaction, bounded by
+  `ELYRASQL_TXN_MAX_BYTES`.
 - Type conversions follow MySQL-style leniency (e.g. `'10'` → `10`, `99` →
   `'99'`).
 - **RENAME TABLE** re-keys the data and rebuilds index entries.
@@ -99,7 +106,9 @@ CREATE TABLE orders (
   **NOT NULL** are enforced (duplicate key → error 1062). Multiple `NULL`s are
   allowed in a unique index.
 - **CHECK(expr)** (column- or table-level) is enforced on INSERT/UPDATE; it
-  passes when the expression is TRUE or NULL and fails only when FALSE.
+  passes when the expression is TRUE or NULL and fails only when FALSE. With
+  `NOT ENFORCED` (since 1.14.2) it is kept and shown, and checks nothing until
+  `ALTER TABLE t ALTER CHECK c ENFORCED`.
 - **FOREIGN KEY** requires a matching parent row in a primary key or unique
   index (error 1452). `ON DELETE` supports `RESTRICT`/`NO ACTION` (default,
   blocks), `CASCADE` (deletes children), and `SET NULL`. Referencing columns
@@ -193,9 +202,17 @@ CREATE TABLE big_sales AS SELECT id, amount FROM sales WHERE amount >= 100;
 CREATE TABLE totals AS SELECT region, SUM(amount) AS total FROM sales GROUP BY region;
 ```
 
-The new table's columns are derived from the query's output (or an explicit
-column list) and the result rows are copied in. The table has no primary key or
-indexes; declaring one there is refused, so add it with `ALTER TABLE`.
+The new table's columns are derived from the query's output and the result rows
+are copied in. Columns, keys and constraints may be declared too (since 1.14.2):
+
+```sql
+CREATE TABLE seen (id INT AUTO_INCREMENT PRIMARY KEY, UNIQUE KEY (email))
+  IGNORE SELECT email, name FROM visits;
+```
+
+Declared columns the query lacks come first, and one of a name it has declares
+that column. `IGNORE` leaves out a row whose key is taken, `REPLACE` keeps the
+last one; without either it is error 1062 and no table.
 
 ## CREATE TABLE ... LIKE
 
@@ -203,8 +220,8 @@ indexes; declaring one there is refused, so add it with `ALTER TABLE`.
 CREATE TABLE sales_archive LIKE sales;
 ```
 
-Copies the structure (columns, primary key, indexes) of an existing table
-without copying any rows.
+Copies the structure (columns, primary key, indexes, and since 1.14.2
+partitions) of an existing table without copying any rows.
 
 ## Column order
 

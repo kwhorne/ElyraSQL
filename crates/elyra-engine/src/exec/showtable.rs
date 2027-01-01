@@ -1089,9 +1089,13 @@ async fn create_table_sql(db: &Session, def: &TableDef) -> Result<String> {
     checks.sort_by_key(|(name, _)| name.to_lowercase());
     for (name, text) in checks {
         lines.push(format!(
-            "  CONSTRAINT {} CHECK ({})",
+            "  CONSTRAINT {} CHECK ({}){}",
             quoted_name(&name),
-            stored_expression(text)
+            stored_expression(text),
+            match def.extras.enforces(&name) {
+                true => "",
+                false => " /*!80016 NOT ENFORCED */",
+            }
         ));
     }
     // An ENUM's or SET's membership CHECK is the type itself, shown as the

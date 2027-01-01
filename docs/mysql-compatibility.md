@@ -927,6 +927,27 @@ gaps:
   primary key 1068. `SHOW CREATE TABLE` echoes
   `CHECK` and `FOREIGN KEY` constraints (with their referential actions) since
   1.8.0, so its output can be replayed without losing them.
+  Since 1.14.2 also, alone or beside other clauses: **`DROP PRIMARY KEY`** (with
+  `ADD PRIMARY KEY` for another one; 1075 when an AUTO_INCREMENT column is left
+  without a key, 1553 when a foreign key needs it), `ADD FULLTEXT [INDEX |
+  KEY]`, `RENAME INDEX a TO b` (two may swap names), `ALTER INDEX i {VISIBLE |
+  INVISIBLE}`, and `ALTER {CHECK | CONSTRAINT} c [NOT] ENFORCED`, which checks
+  the rows when it turns one on (3819). The count of affected rows of an
+  `ALTER TABLE` is always 0, where MySQL counts the rows it copied.
+- **`[NOT] ENFORCED`** after a `CHECK` (since 1.14.2) is shown by `SHOW CREATE
+  TABLE` and `information_schema.TABLE_CONSTRAINTS`.
+- **`NCHAR`, `NVARCHAR`, `NATIONAL [VAR]CHAR`** and `CHAR VARYING` are `CHAR` and
+  `VARCHAR` (since 1.14.2), in utf8mb4, where MySQL makes the national ones
+  utf8mb3.
+- **`information_schema.STATISTICS`** has all of MySQL's columns, in its order,
+  since 1.14.2 (`IS_VISIBLE`, `INDEX_COMMENT`, `EXPRESSION`, ...).
+- **Partitions**: a row in none of them is 1526 and a key without the
+  partitioning columns 1503, and their `ALTER TABLE` clauses work, since 1.14.2
+  (see the [limitations](limitations.md#partitioning)).
+- **`CREATE TABLE (columns, keys) [IGNORE | REPLACE] SELECT`** (since 1.14.2): the
+  columns the query lacks come first, with their defaults, and a taken key is
+  1062, skipped or replaced. Nothing is left of a statement that fails. A foreign
+  key there is 3978, as in MySQL.
 - Table options, in `CREATE TABLE` and as `ALTER TABLE` specifications:
   `AUTO_INCREMENT = n` sets the next value (no lower than one past the largest
   in the column, as in MySQL) and `COMMENT = '...'` is kept and shown by

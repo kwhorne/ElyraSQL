@@ -400,7 +400,13 @@ pub fn expand_version_comments(sql: &str, server: u32) -> Option<String> {
                         n => n.min(5),
                     };
                     let version: u32 = sql[i + 3..i + 3 + len].parse().unwrap_or(0);
-                    if len == 0 || version <= server {
+                    // `SHOW CREATE TABLE` writes this one itself, for a version
+                    // past the one reported: skipped, a restored CHECK would
+                    // refuse the rows it was not enforced on.
+                    let known = sql[i + 3 + len..]
+                        .split_once("*/")
+                        .is_some_and(|(body, _)| body.trim().eq_ignore_ascii_case("not enforced"));
+                    if len == 0 || version <= server || known {
                         out.push_str(&sql[copied..i]);
                         out.push_str(&" ".repeat(3 + len));
                         i += 3 + len;

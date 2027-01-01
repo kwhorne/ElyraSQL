@@ -831,15 +831,9 @@ impl Engine {
                 order_by: order_by.to_vec(),
                 limit: None,
             });
-            let through = Box::pin(self.write_through_view(
-                &mut stmt,
-                &mut modifiers,
-                None,
-                privilege,
-                user,
-                sess,
-            ))
-            .await;
+            let through = self
+                .write_through_view(&mut stmt, &mut modifiers, None, privilege, user, sess)
+                .await;
             let order_by = modifiers.map(|m| m.order_by).unwrap_or_default();
             match (through, &*stmt) {
                 (Err(error), _) => return prepare_error(error).map_or(Ok(true), Err),

@@ -27,6 +27,8 @@ mod aggregate;
 mod aggregate_function_tests;
 mod aggspill;
 mod aiembed;
+#[cfg(test)]
+mod alter_gap_tests;
 mod assign;
 #[cfg(test)]
 mod assignment_tests;
@@ -59,6 +61,7 @@ mod ctewrite;
 mod date_number_json_path_tests;
 #[cfg(test)]
 mod ddl_tests;
+mod ddlclause;
 mod definer;
 #[cfg(test)]
 mod delete_order_tests;
@@ -141,9 +144,11 @@ mod opprec;
 mod order_walk_tests;
 mod orderwalk;
 pub mod params;
+mod partalter;
 mod partdef;
 #[cfg(test)]
 mod partition_selection_tests;
+mod partroute;
 mod partsel;
 #[cfg(test)]
 mod pasted_mark_tests;
@@ -488,6 +493,10 @@ pub(crate) type SharedStartupAccounts = std::sync::Arc<std::sync::RwLock<Startup
 type RetryGates = std::sync::Arc<
     std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
 >;
+
+/// A future of which only the result is known.
+pub(crate) type Running<'a, T> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>>;
 
 impl Engine {
     pub fn new(db: Db) -> Self {
@@ -2372,41 +2381,27 @@ impl Engine {
             }
         }
 
-        // sqlparser 0.53 does not recognize standalone RENAME TABLE, and parses
-        // ALTER TABLE ... RENAME INDEX as a malformed column rename. Handle
-        // those narrow MySQL forms before the generic frontend.
-        if let Some(rename) = parse_mysql_rename(trimmed) {
-            let result = match rename {
-                MysqlRename::Tables(named) => {
-                    // RENAME TABLE names tables in the database, never a
-                    // session's temporary ones (1146 for those), as in MySQL.
-                    let mut pairs: Vec<(String, String)> = Vec::new();
-                    for (old, new) in &named {
-                        pairs.push((
-                            exec::object_ident(sess, old)?,
-                            exec::object_ident(sess, new)?,
-                        ));
-                    }
-                    for (old, new) in &pairs {
-                        self.authorize_rename(privilege, user, old, new, sess)
-                            .await?;
-                    }
-                    for (at, (old, _)) in pairs.iter().enumerate() {
-                        if !pairs[..at].iter().any(|(_, new)| new == old) {
-                            own_write_lock(sess, old)?;
-                        }
-                    }
-                    Box::pin(exec::rename_tables(sess, &pairs)).await?
+        // sqlparser 0.53 does not recognize standalone RENAME TABLE.
+        if let Some(named) = parse_mysql_rename(trimmed) {
+            // RENAME TABLE names tables in the database, never a
+            // session's temporary ones (1146 for those), as in MySQL.
+            let mut pairs: Vec<(String, String)> = Vec::new();
+            for (old, new) in &named {
+                pairs.push((
+                    exec::object_ident(sess, old)?,
+                    exec::object_ident(sess, new)?,
+                ));
+            }
+            for (old, new) in &pairs {
+                self.authorize_rename(privilege, user, old, new, sess)
+                    .await?;
+            }
+            for (at, (old, _)) in pairs.iter().enumerate() {
+                if !pairs[..at].iter().any(|(_, new)| new == old) {
+                    own_write_lock(sess, old)?;
                 }
-                MysqlRename::Index { table, old, new } => {
-                    let needs = [(table.clone(), priv_bits::ALTER)];
-                    self.authorize_definition(privilege, user, sess, &needs)
-                        .await?;
-                    let table = exec::stored_table_ident(sess, &table)?;
-                    own_write_lock(sess, &table)?;
-                    with_records_info(exec::rename_index(sess, &table, &old, &new).await?)
-                }
-            };
+            }
+            let result = Box::pin(exec::rename_tables(sess, &pairs)).await?;
             sess.set_row_count(0);
             return Ok(vec![result]);
         }
@@ -2436,7 +2431,7 @@ impl Engine {
         // sqlparser 0.53 does not recognize MySQL's DROP INDEX / DROP FOREIGN
         // KEY forms. Parse these narrow DDL statements before the generic
         // frontend so schema tools can remove indexes and keys.
-        if let Some(drop) = parse_mysql_drop(trimmed) {
+        if let Some(drop) = parse_mysql_drop(trimmed)? {
             // `DROP INDEX i ON t` needs INDEX; `ALTER TABLE t DROP ...`, ALTER.
             let need = if head.starts_with("drop") {
                 priv_bits::INDEX
@@ -2519,30 +2514,25 @@ impl Engine {
         // partition scheme as managed primary-key ranges (metadata + cheap
         // DROP/TRUNCATE PARTITION; scan pruning comes free from PK range scans).
         if head.starts_with("create table") {
+            if let Some((base, duplicates)) = ddlclause::split_duplicates(trimmed) {
+                sess.set_create_extras(ddlclause::CreateExtras {
+                    duplicates: Some(duplicates),
+                    ..Default::default()
+                });
+                let created = Box::pin(self.execute_as(&base, privilege, user, sess)).await;
+                sess.take_create_extras();
+                return created;
+            }
             if let Some((base, clause)) = split_partition_by(trimmed) {
                 let spec = partdef::read(sess, clause)?;
-                let statements = opprec::parse_sql(&MySqlDialect {}, base)
-                    .map_err(|error| Error::Parse(error.to_string()))?;
-                let table = match statements.as_slice() {
-                    [Statement::CreateTable(table)] => {
-                        if table.query.is_none() {
-                            partdef::check_columns(sess, &spec, &table.columns)?;
-                        }
-                        table.name.clone()
-                    }
-                    _ => return Err(Error::Parse("expected one CREATE TABLE statement".into())),
-                };
-                let table = exec::stored_table_ident(sess, &table)?;
-                // One that is there already, with IF NOT EXISTS, stays as it is.
-                let there = sess.get(catalog::catalog_key(&table)).await?.is_some();
-                let created = Box::pin(self.execute_as(base, privilege, user, sess)).await?;
-                if there {
-                    return Ok(created);
-                }
-                let enc = bincode::serialize(&spec).map_err(|e| Error::Storage(e.to_string()))?;
-                sess.commit_write(vec![(catalog::partmeta_key(&table), enc)], vec![])
-                    .await?;
-                return Ok(vec![QueryResult::empty_ok()]);
+                // `exec::create_table` stores it with the table.
+                sess.set_create_extras(ddlclause::CreateExtras {
+                    partitioning: Some(spec),
+                    ..sess.take_create_extras()
+                });
+                let created = Box::pin(self.execute_as(&base, privilege, user, sess)).await;
+                sess.take_create_extras();
+                return created;
             }
         }
         // ALTER TABLE t DROP|TRUNCATE PARTITION p
@@ -2574,6 +2564,31 @@ impl Engine {
                         .await?;
                 }
                 return Ok(vec![QueryResult::empty_ok()]);
+            }
+        }
+
+        // The other changes of partitions, and PARTITION BY.
+        if head.starts_with("alter table") {
+            if let Some(read) = partalter::parse(trimmed) {
+                let (name, change) = read?;
+                let name = mysql_table_name_fragment(name)?;
+                if let partalter::Change::Maintain(what, names) = &change {
+                    let tables = std::slice::from_ref(&name);
+                    self.authorize_maintenance(privilege, user, *what, tables, sess)
+                        .await?;
+                    let done = exec::repartition::maintain(sess, &self.vindex, &name, *what, names);
+                    let result = Box::pin(done).await?;
+                    sess.set_row_count(-1);
+                    return Ok(vec![result]);
+                }
+                let needs = [(name.clone(), priv_bits::ALTER)];
+                self.authorize_definition(privilege, user, sess, &needs)
+                    .await?;
+                let table = exec::stored_table_ident(sess, &name)?;
+                own_write_lock(sess, &table)?;
+                exec::repartition::change(sess, &table, &change).await?;
+                sess.set_row_count(0);
+                return Ok(vec![with_records_info(QueryResult::Affected(0))]);
             }
         }
 
@@ -3875,14 +3890,14 @@ impl Engine {
             // A write to a view is one to its table from here on.
             let rule = match &*stmt {
                 Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => {
-                    Box::pin(self.write_through_view(
+                    self.write_through_view(
                         &mut stmt,
                         &mut update_modifiers,
                         dml_limit,
                         privilege,
                         user,
                         sess,
-                    ))
+                    )
                     .await?
                 }
                 _ => None,
@@ -4008,7 +4023,7 @@ impl Engine {
                         .take()
                         .expect("a statement without a retry runs once")
                 };
-                let running = Box::pin(self.run_statement_attempt(
+                let running = self.run_statement_attempt(
                     stmt,
                     sess,
                     need,
@@ -4018,7 +4033,7 @@ impl Engine {
                     statement_transaction,
                     columns_checked,
                     used_tables.as_deref(),
-                ));
+                );
                 let outcome = exec::viewwrite::under(rule.as_ref(), running).await;
                 match outcome {
                     Err(Error::Conflict(_))
@@ -4136,10 +4151,38 @@ impl Engine {
     /// `statement_transaction` (see `run_statements`), committed or rolled
     /// back before it returns.
     ///
-    /// Called boxed: inlined into `run_statements`, the extra state of the
-    /// retry loop grew its future past what small thread stacks hold.
+    /// Boxed: inlined into `run_statements`, the extra state of the retry loop
+    /// grew its future past what small thread stacks hold. And its type ends
+    /// here: with all that may run inside a statement it is nested too deep for
+    /// the compiler to see through.
     #[allow(clippy::too_many_arguments)]
-    async fn run_statement_attempt(
+    fn run_statement_attempt<'a>(
+        &'a self,
+        stmt: Box<Statement>,
+        sess: &'a Session,
+        need: Privilege,
+        update_modifiers: Option<&'a UpdateModifiers>,
+        dml_limit: Option<usize>,
+        delete_ignore: bool,
+        statement_transaction: bool,
+        columns_checked: Option<&'a ColumnsChecked>,
+        used_tables: Option<&'a [String]>,
+    ) -> Running<'a, QueryResult> {
+        Box::pin(self.attempt_statement(
+            stmt,
+            sess,
+            need,
+            update_modifiers,
+            dml_limit,
+            delete_ignore,
+            statement_transaction,
+            columns_checked,
+            used_tables,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn attempt_statement(
         &self,
         stmt: Box<Statement>,
         sess: &Session,
@@ -8676,7 +8719,7 @@ fn mysql_table_name_fragment(raw_name: &str) -> Result<sqlparser::ast::ObjectNam
 
 /// A `CREATE TABLE` with a `PARTITION BY`: the statement before that, and what
 /// follows it.
-fn split_partition_by(sql: &str) -> Option<(&str, &str)> {
+fn split_partition_by(sql: &str) -> Option<(String, &str)> {
     if !contains_ci(sql, "partition") {
         return None;
     }
@@ -8693,8 +8736,26 @@ fn split_partition_by(sql: &str) -> Option<(&str, &str)> {
             SpanTok::Punct(b')') => depth = depth.saturating_sub(1),
             SpanTok::Word if depth == 0 && word(i, "partition") && word(i + 1, "by") => {
                 let after = tokens[i + 1].1.end;
-                let clause = sql[after..].trim().trim_end_matches(';');
-                return Some((sql[..range.start].trim_end(), clause));
+                // A query comes last: `PARTITION BY ... [IGNORE | REPLACE] [AS] SELECT`.
+                let mut depth = 0i32;
+                let query = tokens[i + 2..].iter().find(|(kind, range)| {
+                    match kind {
+                        SpanTok::Punct(b'(') => depth += 1,
+                        SpanTok::Punct(b')') => depth -= 1,
+                        _ => {}
+                    }
+                    let starts = [
+                        "select", "as", "with", "table", "values", "ignore", "replace",
+                    ];
+                    let word = &sql[range.clone()];
+                    depth == 0
+                        && *kind == SpanTok::Word
+                        && starts.iter().any(|w| word.eq_ignore_ascii_case(w))
+                });
+                let end = query.map_or(sql.len(), |(_, range)| range.start);
+                let clause = sql[after..end].trim().trim_end_matches(';');
+                let base = format!("{} {}", sql[..range.start].trim_end(), &sql[end..]);
+                return Some((base.trim_end().to_string(), clause));
             }
             _ => {}
         }
@@ -8905,19 +8966,11 @@ fn mysql_show_index_table(sql: &str) -> Result<sqlparser::ast::ObjectName> {
     Ok(sqlparser::ast::ObjectName(parts))
 }
 
-enum MysqlRename {
-    /// `RENAME TABLE a TO b [, c TO d]`: the old and the new names.
-    Tables(Vec<(sqlparser::ast::ObjectName, sqlparser::ast::ObjectName)>),
-    Index {
-        table: sqlparser::ast::ObjectName,
-        old: String,
-        new: String,
-    },
-}
-
-/// Parse MySQL rename forms absent from sqlparser 0.53: `RENAME TABLE a TO b
-/// [, c TO d]`, with quoted and schema-qualified names, and `RENAME INDEX`.
-fn parse_mysql_rename(sql: &str) -> Option<MysqlRename> {
+/// Parse a MySQL form absent from sqlparser 0.53: `RENAME TABLE a TO b
+/// [, c TO d]`, with quoted and schema-qualified names: the old and the new.
+fn parse_mysql_rename(
+    sql: &str,
+) -> Option<Vec<(sqlparser::ast::ObjectName, sqlparser::ast::ObjectName)>> {
     let tokens = mysql_ddl_tokens(sql)?;
 
     if mysql_keyword(&tokens, 0, "rename")
@@ -8933,26 +8986,7 @@ fn parse_mysql_rename(sql: &str) -> Option<MysqlRename> {
                     mysql_table_name(pair, to + 1, pair.len())?,
                 ))
             })
-            .collect::<Option<Vec<_>>>()
-            .map(MysqlRename::Tables);
-    }
-
-    if tokens.len() >= 7 && mysql_keyword(&tokens, 0, "alter") && mysql_keyword(&tokens, 1, "table")
-    {
-        let rename_position = tokens.iter().position(
-            |token| matches!(token, Token::Word(word) if word.value.eq_ignore_ascii_case("rename")),
-        )?;
-        if rename_position + 5 == tokens.len()
-            && (mysql_keyword(&tokens, rename_position + 1, "index")
-                || mysql_keyword(&tokens, rename_position + 1, "key"))
-            && mysql_keyword(&tokens, rename_position + 3, "to")
-        {
-            return Some(MysqlRename::Index {
-                table: mysql_table_name(&tokens, 2, rename_position)?,
-                old: mysql_word(&tokens, rename_position + 2)?.to_string(),
-                new: mysql_word(&tokens, rename_position + 4)?.to_string(),
-            });
-        }
+            .collect();
     }
 
     None
@@ -8973,45 +9007,54 @@ struct MysqlDrop {
 /// Parse the MySQL-only index/key removal forms rejected by sqlparser 0.53:
 /// `ALTER TABLE t DROP INDEX i`, `ALTER TABLE t DROP FOREIGN KEY fk`, and
 /// `DROP INDEX i ON t`. Quoted and schema-qualified table names are accepted.
-fn parse_mysql_drop(sql: &str) -> Option<MysqlDrop> {
-    let tokens = mysql_ddl_tokens(sql)?;
+fn parse_mysql_drop(sql: &str) -> Result<Option<MysqlDrop>> {
+    let Some(mut tokens) = mysql_ddl_tokens(sql) else {
+        return Ok(None);
+    };
+    if mysql_keyword(&tokens, 0, "drop") && mysql_keyword(&tokens, 1, "index") {
+        let words: Vec<Option<&str>> = (0..tokens.len()).map(|i| mysql_word(&tokens, i)).collect();
+        let end = ddlclause::drop_index_options(&words)?;
+        tokens.truncate(end);
+    }
+    Ok(mysql_drop(&tokens))
+}
 
-    if tokens.len() >= 6 && mysql_keyword(&tokens, 0, "alter") && mysql_keyword(&tokens, 1, "table")
-    {
+fn mysql_drop(tokens: &[Token]) -> Option<MysqlDrop> {
+    if tokens.len() >= 6 && mysql_keyword(tokens, 0, "alter") && mysql_keyword(tokens, 1, "table") {
         let drop_position = tokens.iter().position(
             |token| matches!(token, Token::Word(word) if word.value.eq_ignore_ascii_case("drop")),
         )?;
-        let table = mysql_table_name(&tokens, 2, drop_position)?;
+        let table = mysql_table_name(tokens, 2, drop_position)?;
         if drop_position + 3 == tokens.len()
-            && (mysql_keyword(&tokens, drop_position + 1, "index")
-                || mysql_keyword(&tokens, drop_position + 1, "key"))
+            && (mysql_keyword(tokens, drop_position + 1, "index")
+                || mysql_keyword(tokens, drop_position + 1, "key"))
         {
             return Some(MysqlDrop {
                 table,
-                name: mysql_word(&tokens, drop_position + 2)?.to_string(),
+                name: mysql_word(tokens, drop_position + 2)?.to_string(),
                 kind: MysqlDropKind::Index,
             });
         }
         if drop_position + 4 == tokens.len()
-            && mysql_keyword(&tokens, drop_position + 1, "foreign")
-            && mysql_keyword(&tokens, drop_position + 2, "key")
+            && mysql_keyword(tokens, drop_position + 1, "foreign")
+            && mysql_keyword(tokens, drop_position + 2, "key")
         {
             return Some(MysqlDrop {
                 table,
-                name: mysql_word(&tokens, drop_position + 3)?.to_string(),
+                name: mysql_word(tokens, drop_position + 3)?.to_string(),
                 kind: MysqlDropKind::ForeignKey,
             });
         }
     }
 
     if tokens.len() >= 5
-        && mysql_keyword(&tokens, 0, "drop")
-        && mysql_keyword(&tokens, 1, "index")
-        && mysql_keyword(&tokens, 3, "on")
+        && mysql_keyword(tokens, 0, "drop")
+        && mysql_keyword(tokens, 1, "index")
+        && mysql_keyword(tokens, 3, "on")
     {
         return Some(MysqlDrop {
-            table: mysql_table_name(&tokens, 4, tokens.len())?,
-            name: mysql_word(&tokens, 2)?.to_string(),
+            table: mysql_table_name(tokens, 4, tokens.len())?,
+            name: mysql_word(tokens, 2)?.to_string(),
             kind: MysqlDropKind::Index,
         });
     }
@@ -10408,7 +10451,7 @@ mod mysql_ddl_compat_tests {
     use super::{
         mysql_show_index_table, parse_mysql_rename, require_privilege,
         rewrite_alter_column_collations, rewrite_text_lengths, strip_create_table_options,
-        strip_index_prefix_lengths, Engine, MysqlRename, PrivilegedAction,
+        strip_index_prefix_lengths, Engine, PrivilegedAction,
     };
     use crate::catalog;
     use crate::dialect::MySqlDialect;
@@ -10590,7 +10633,7 @@ mod mysql_ddl_compat_tests {
     #[test]
     fn parses_mysql_rename_forms() {
         match parse_mysql_rename("RENAME TABLE `old_table` TO `new_table`") {
-            Some(MysqlRename::Tables(pairs)) => {
+            Some(pairs) => {
                 let [(old, new)] = pairs.as_slice() else {
                     panic!("expected one pair");
                 };
@@ -10598,14 +10641,6 @@ mod mysql_ddl_compat_tests {
                 assert_eq!(new.to_string(), "new_table");
             }
             _ => panic!("expected a table rename"),
-        }
-        match parse_mysql_rename("ALTER TABLE db.t RENAME INDEX `old_i` TO `new_i`") {
-            Some(MysqlRename::Index { table, old, new }) => {
-                assert_eq!(table.to_string(), "db.t");
-                assert_eq!(old, "old_i");
-                assert_eq!(new, "new_i");
-            }
-            _ => panic!("expected an index rename"),
         }
     }
 

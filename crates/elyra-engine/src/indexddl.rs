@@ -77,11 +77,11 @@ pub(crate) fn index_options(name: &str) -> Option<(String, bool)> {
     Some((comment.to_string(), visible == "invisible"))
 }
 
-fn quoted(name: &str) -> String {
+pub(crate) fn quoted(name: &str) -> String {
     format!("`{}`", name.replace('`', "``"))
 }
 
-fn unquoted(name: &str) -> String {
+pub(crate) fn unquoted(name: &str) -> String {
     match name.strip_prefix('`').and_then(|n| n.strip_suffix('`')) {
         Some(inner) => inner.replace("``", "`"),
         None => name.to_string(),
@@ -120,15 +120,13 @@ fn create_table(sql: &str) -> Option<String> {
     let mut changed = false;
     let items = split_top_level(&sql[open + 1..close], ',')
         .into_iter()
-        .map(
-            |item| match index_item(&item).or_else(|| column_item(&item)) {
-                Some(normal) => {
-                    changed = true;
-                    normal
-                }
-                None => item,
-            },
-        )
+        .map(|item| match definition_item(&item) {
+            Some(normal) => {
+                changed = true;
+                normal
+            }
+            None => item,
+        })
         .collect::<Vec<_>>();
     changed.then(|| format!("{}{}{}", &sql[..=open], items.join(","), &sql[close..]))
 }
@@ -177,6 +175,10 @@ fn alter_table(sql: &str) -> Option<String> {
         written.truncate(ordered.unwrap_or_default());
         written.push(order);
     }
+    if let Some(rewritten) = crate::ddlclause::rewrite(&written) {
+        changed = true;
+        written = rewritten;
+    }
     for spec in written {
         let words = leading_words(&spec, 1);
         match words.first().map(String::as_str) {
@@ -186,7 +188,7 @@ fn alter_table(sql: &str) -> Option<String> {
             Some("add") => {
                 let trimmed = spec.trim_start();
                 let body = &trimmed[3..];
-                match index_item(body).or_else(|| column_item(body)) {
+                match definition_item(body) {
                     Some(normal) => {
                         changed = true;
                         specs.push(format!(" ADD {}", normal.trim_start()));
@@ -201,7 +203,7 @@ fn alter_table(sql: &str) -> Option<String> {
                 }
                 None => specs.push(spec),
             },
-            Some("modify" | "change") => match column_item(&spec) {
+            Some("modify" | "change") => match definition_item(&spec) {
                 Some(normal) => {
                     changed = true;
                     specs.push(normal);
@@ -398,6 +400,20 @@ fn name_end(sql: &str, start: usize) -> Option<usize> {
     }
 }
 
+/// A column, index or constraint as the parser takes it; `None` if it takes it
+/// as it is.
+fn definition_item(item: &str) -> Option<String> {
+    // `CONSTRAINT CHECK (...)`, without a name, says no more than `CHECK`.
+    let words = leading_words(item, 2);
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let unnamed = matches!(words[..], ["constraint", "check" | "foreign"])
+        .then(|| format!(" {}", &item.trim_start()["constraint".len()..]));
+    let item = unnamed.as_deref().unwrap_or(item);
+    let enforced = crate::ddlclause::enforcement(item).or(unnamed.clone());
+    let item = enforced.as_deref().unwrap_or(item);
+    index_item(item).or_else(|| column_item(item)).or(enforced)
+}
+
 /// One table-level index definition, normalised; `None` if `item` is not an
 /// index definition or needed no change.
 fn index_item(item: &str) -> Option<String> {
@@ -456,9 +472,13 @@ fn column_item(item: &str) -> Option<String> {
     ) {
         return None;
     }
+    // `CHANGE old new type`.
+    let name = skip + usize::from(words.first().map(String::as_str) == Some("change"));
+    let typed = crate::ddlclause::character_type(item, name);
+    let mut changed = typed.is_some();
+    let item = typed.as_deref().unwrap_or(item);
     let tokens = tokens(item);
     let mut out = item.to_string();
-    let mut changed = false;
     // Back to front, so earlier offsets stay valid.
     for pair in tokens.windows(2).rev() {
         if let [Tok::Word(unique), Tok::Word(key)] = pair {
