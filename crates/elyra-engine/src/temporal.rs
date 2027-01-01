@@ -509,13 +509,7 @@ fn name_items(body: &mut SetExpr) {
                 if let SelectItem::UnnamedExpr(expr) = item {
                     if has_literal(expr) {
                         let name = item_name(expr);
-                        if name.contains('?') {
-                            RECORDED.with(|r| {
-                                if let Some(names) = r.borrow_mut().as_mut() {
-                                    names.push(name.clone());
-                                }
-                            });
-                        }
+                        record_item_names(std::slice::from_ref(&name));
                         let expr = std::mem::replace(expr, Expr::Value(SqlValue::Null));
                         *item = SelectItem::ExprWithAlias {
                             expr,
@@ -568,7 +562,8 @@ pub(crate) fn bind_item_names(
                             if alias.quote_style == Some('`')
                                 && self.generated.contains(&alias.value)
                             {
-                                alias.value = bind_name(&alias.value, self.value);
+                                let name = bind_name(&alias.value, self.value);
+                                alias.value = crate::itemname::cut(&name).to_string();
                             }
                         }
                     }
@@ -646,6 +641,16 @@ std::thread_local! {
     /// The names [`name_items`] gives while [`recording_item_names`] runs.
     static RECORDED: std::cell::RefCell<Option<Vec<String>>> =
         const { std::cell::RefCell::new(None) };
+}
+
+/// Add `names`, given to select items, to what [`recording_item_names`]
+/// returns, if they hold a placeholder.
+pub(crate) fn record_item_names(names: &[String]) {
+    RECORDED.with(|r| {
+        if let Some(recorded) = r.borrow_mut().as_mut() {
+            recorded.extend(names.iter().filter(|name| name.contains('?')).cloned());
+        }
+    });
 }
 
 /// Run `parse`, and return the names [`name_items`] gave select items

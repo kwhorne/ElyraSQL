@@ -48,6 +48,8 @@ mod charset;
 mod colcache;
 mod collationfn;
 pub mod collmig;
+#[cfg(test)]
+mod column_name_tests;
 mod convert;
 mod cpred;
 #[cfg(test)]
@@ -95,6 +97,7 @@ mod indexddl;
 mod interval;
 #[cfg(test)]
 mod interval_tests;
+mod itemname;
 #[cfg(test)]
 mod json_table_tests;
 mod jsonerror;
@@ -206,6 +209,8 @@ mod table_definition_tests;
 mod temporal;
 #[cfg(test)]
 mod temporal_number_tests;
+#[cfg(test)]
+mod tool_statement_tests;
 mod uniontype;
 #[cfg(test)]
 mod value_list_tests;
@@ -222,6 +227,7 @@ pub use exec::{filter_status_rows, statement_bound};
 pub use sessfn::Identity;
 mod session;
 mod setvar;
+mod showstmt;
 mod signal;
 mod sleep;
 mod sort;
@@ -1707,6 +1713,7 @@ impl Engine {
         guard_sql_complexity(sql).ok()?;
         let sql = crate::sqllex::keep_like_escapes(sql).unwrap_or_else(|| sql.to_string());
         let mut stmts = opprec::parse_sql(&MySqlDialect {}, &sql).ok()?;
+        itemname::name(&mut stmts, &sql);
         rowcmp::lower(&mut stmts).ok()?;
         if stmts.len() != 1 {
             return None;
@@ -2026,6 +2033,10 @@ impl Engine {
         // Cheap keyword dispatch on a short prefix — statements can be huge
         // (bulk INSERT), so never lowercase the whole thing here.
         let trimmed = sql.trim_start();
+        // Another spelling of a statement the parser reads.
+        if let Some(rewritten) = showstmt::rewrite(trimmed)? {
+            return Box::pin(self.execute_as(&rewritten, privilege, user, sess)).await;
+        }
         // An account statement with comments, a tab or a newline between its
         // words, or a trailing `;` runs as its plain form: the checks below
         // that read the statement's first bytes (implicit commit, read-only
@@ -2266,6 +2277,10 @@ impl Engine {
             let (database, if_not_exists) = mysql_show_create_database(trimmed)?;
             exec::selected_database_ident(sess, &database)?;
             return Ok(vec![exec::show_create_database(sess, if_not_exists)?]);
+        }
+
+        if let Some(answer) = showstmt::show(trimmed, &head, sess)? {
+            return Ok(vec![answer]);
         }
 
         // SHOW [FULL] PROCESSLIST — handled in-engine so it works over the
@@ -3417,6 +3432,7 @@ impl Engine {
             let head = self.parse_frontend(&format!("{} SELECT 1", &sql[..at]), sess)?;
             return ctewrite::join(head, self.parse_frontend(&sql[at..], sess)?);
         }
+        let written = sql;
         let plain = uservar::plain_assignments(sql);
         let sql = plain.as_deref().unwrap_or(sql);
         // Substitute @user variables (leaving @@system vars) before parsing.
@@ -3438,6 +3454,11 @@ impl Engine {
         }
         if sess.ansi_quotes() {
             subst_sql = Cow::Owned(rewrite_ansi_quoted_identifiers(&subst_sql));
+        }
+        if !sess.pipes_as_concat() {
+            if let Some(rewritten) = opprec::pipes_as_or(&subst_sql) {
+                subst_sql = Cow::Owned(rewritten);
+            }
         }
         if let Some(rewritten) = rewrite_multi_set(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
@@ -3570,6 +3591,10 @@ impl Engine {
             }
         };
         let extras = stmtform::finish(&mut statements, &forms)?;
+        // A value put into the text is not what the query wrote.
+        if !written.contains(params::PASTED) {
+            temporal::record_item_names(&itemname::name(&mut statements, written));
+        }
         // An invalid `DATE '…'` / `TIME '…'` / `TIMESTAMP '…'` is an error
         // before the statement runs, as in MySQL (1525), even where it would
         // never be evaluated.
@@ -4515,14 +4540,22 @@ impl Engine {
                 sess.begin_with_access(access)?;
                 Ok(QueryResult::empty_ok())
             }
-            Statement::Commit { .. } => {
+            Statement::Commit { chain } => {
+                let access = sess.transaction_access();
                 sess.commit().await?;
+                if chain {
+                    chain_transaction(sess, access)?;
+                }
                 Ok(QueryResult::empty_ok())
             }
-            Statement::Rollback { savepoint, .. } => {
+            Statement::Rollback { savepoint, chain } => {
+                let access = sess.transaction_access();
                 match savepoint {
                     Some(name) => sess.rollback_to(&name.value)?,
                     None => sess.rollback(),
+                }
+                if chain {
+                    chain_transaction(sess, access)?;
                 }
                 Ok(QueryResult::empty_ok())
             }
@@ -4633,9 +4666,14 @@ impl Engine {
             // ElyraSQL always uses utf8mb4, so changing its connection encoding
             // to that same fixed charset is an honest no-op. This form commonly
             // shares a comma-separated SET statement with real session settings.
-            Statement::SetNames { .. } | Statement::SetNamesDefault {} => {
+            Statement::SetNames {
+                charset_name,
+                collation_name,
+            } => {
+                setvar::check_names(&charset_name, collation_name.as_deref())?;
                 Ok(QueryResult::empty_ok())
             }
+            Statement::SetNamesDefault {} => Ok(QueryResult::empty_ok()),
             Statement::Use(use_expr) => {
                 use sqlparser::ast::Use;
                 let database = match use_expr {
@@ -4689,7 +4727,6 @@ impl Engine {
             }
             Statement::ShowStatus { filter, .. } => exec::show_status(filter.as_ref()),
             Statement::ShowCollation { filter } => exec::show_collation(filter.as_ref()),
-            Statement::ShowDatabases { .. } => exec::show_databases(sess),
             Statement::ShowVariable { variable } => {
                 let kw = variable
                     .iter()
@@ -4850,6 +4887,8 @@ impl Engine {
             return None;
         }
         let lower = t.to_ascii_lowercase();
+        // The column is named as the query wrote it.
+        let name = t.split_ascii_whitespace().nth(1).unwrap_or_default();
 
         match lower.as_str() {
             "select @@version_comment limit 1" | "select @@version_comment" => {
@@ -4860,12 +4899,12 @@ impl Engine {
                 ))
             }
             "select @@version" | "select version()" => Some(QueryResult::scalar(
-                "version()",
+                name,
                 ColumnType::Text,
                 Value::Text(elyra_core::SERVER_VERSION.into()),
             )),
             "select database()" | "select schema()" => Some(QueryResult::scalar(
-                "database()",
+                name,
                 ColumnType::Text,
                 Value::Text(sess.database()),
             )),
@@ -8153,15 +8192,24 @@ fn mysql_show_tail(
     Ok((database, filter))
 }
 
+/// The transaction that `AND CHAIN` starts after the one it ends, with the
+/// same access mode. (The isolation level is the session's.)
+fn chain_transaction(sess: &Session, access: Option<bool>) -> Result<()> {
+    release_table_locks_for_transaction(sess);
+    sess.begin_with_access(access)
+}
+
 /// What a `FLUSH` statement asks for, of the forms ElyraSQL takes.
 enum MysqlFlush {
     Tables,
     TablesWithReadLock,
+    /// `PRIVILEGES`, and the caches, counters and logs there are none of.
     Privileges,
 }
 
 /// `FLUSH [NO_WRITE_TO_BINLOG | LOCAL] {TABLES [name, ...] [WITH READ LOCK] |
-/// PRIVILEGES}`; `None` for any other `FLUSH`.
+/// PRIVILEGES | STATUS | USER_RESOURCES | OPTIMIZER_COSTS | {ENGINE | ERROR |
+/// GENERAL | SLOW | RELAY} LOGS, ...}`; `None` for any other `FLUSH`.
 fn mysql_flush(sql: &str) -> Option<Result<MysqlFlush>> {
     let tokens = mysql_ddl_tokens(sql)?;
     let mut position = 1;
@@ -8170,8 +8218,25 @@ fn mysql_flush(sql: &str) -> Option<Result<MysqlFlush>> {
     {
         position += 1;
     }
-    if mysql_keyword(&tokens, position, "privileges") {
-        return (position + 1 == tokens.len()).then_some(Ok(MysqlFlush::Privileges));
+    let nothing_to_do = tokens.get(position..).is_some_and(|options| {
+        options.split(|token| *token == Token::Comma).all(|option| {
+            let is = |at, word| mysql_keyword(option, at, word);
+            match option.len() {
+                1 => ["privileges", "status", "user_resources", "optimizer_costs"]
+                    .iter()
+                    .any(|word| is(0, word)),
+                2 => {
+                    is(1, "logs")
+                        && ["engine", "error", "general", "slow", "relay"]
+                            .iter()
+                            .any(|word| is(0, word))
+                }
+                _ => false,
+            }
+        })
+    });
+    if nothing_to_do {
+        return Some(Ok(MysqlFlush::Privileges));
     }
     if !(mysql_keyword(&tokens, position, "tables") || mysql_keyword(&tokens, position, "table")) {
         return None;
@@ -11286,6 +11351,8 @@ mod mysqldump_statement_tests {
             ("FLUSH TABLES WITH READ LOCK", "read lock"),
             ("FLUSH TABLES t WITH READ LOCK", "refused"),
             ("FLUSH PRIVILEGES", "privileges"),
+            ("FLUSH LOCAL PRIVILEGES, STATUS", "privileges"),
+            ("FLUSH SLOW LOGS", "privileges"),
             ("FLUSH LOGS", "other"),
         ] {
             assert_eq!(kind(sql), want, "{sql}");

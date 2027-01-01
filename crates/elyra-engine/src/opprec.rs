@@ -61,6 +61,8 @@ pub(crate) fn parse_rewritten(
     dialect: &dyn Dialect,
     sql: &str,
 ) -> Result<Vec<Statement>, ParserError> {
+    let joined = crate::itemname::join_strings(sql);
+    let sql = joined.as_deref().unwrap_or(sql);
     let rewritten = rewrite(sql);
     let mut statements = Parser::parse_sql(dialect, rewritten.as_deref().unwrap_or(sql))?;
     if rewritten.is_some() {
@@ -135,10 +137,15 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
     let mut edits: Vec<(usize, usize, &str)> = Vec::new();
     for code in crate::sqllex::code_bytes(sql) {
         let i = code.index;
-        if !matches!(code.byte | 0x20, b'd' | b'm' | b'x' | b's' | b'u') {
+        if !matches!(code.byte | 0x20, b'&' | b'd' | b'm' | b'x' | b's' | b'u') {
             continue;
         }
         if edits.last().is_some_and(|(start, len, _)| i < start + len) {
+            continue;
+        }
+        // `&&` is `AND`, which the dialect does not read.
+        if code.byte == b'&' && bytes.get(i + 1) == Some(&b'&') {
+            edits.push((i, 2, "AND"));
             continue;
         }
         let after_dot = bytes[..i]
@@ -176,6 +183,27 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
     }
     out.push_str(&sql[at..]);
     Some(out)
+}
+
+/// `sql` with `||` written `OR`, which it is unless `PIPES_AS_CONCAT` is set.
+/// The parser gives `||` the precedence it has as a concatenation, above the
+/// comparisons: `a = 1 || a = 2` was `a = (1 || a) = 2`.
+pub(crate) fn pipes_as_or(sql: &str) -> Option<String> {
+    if !sql.contains("||") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 8);
+    let mut at = 0;
+    for code in crate::sqllex::code_bytes(sql) {
+        let i = code.index;
+        if i >= at && code.byte == b'|' && bytes.get(i + 1) == Some(&b'|') {
+            out.push_str(&sql[at..i]);
+            out.push_str(" OR ");
+            at = i + 2;
+        }
+    }
+    (at > 0).then(|| out + &sql[at..])
 }
 
 /// Turn every `(a / __elyra_div__) / b` that [`rewrite`] produced back into

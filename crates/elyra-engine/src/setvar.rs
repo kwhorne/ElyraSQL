@@ -333,6 +333,27 @@ pub(crate) struct Setting {
     effect: Effect,
 }
 
+/// Check `SET NAMES charset [COLLATE collation]`: both exist, and the
+/// collation is the character set's (1253).
+pub(crate) fn check_names(charset: &str, collation: Option<&str>) -> Result<()> {
+    let check = |name, value: &str| {
+        check_value(Scope::Session, name, Value::Text(value.into()), Value::Null)
+    };
+    check("character_set_client", charset)?;
+    let Some(collation) = collation else {
+        return Ok(());
+    };
+    check("collation_connection", collation)?;
+    let of = collation.split('_').next().unwrap_or_default();
+    if !of.eq_ignore_ascii_case(charset) {
+        return Err(Error::Raised(
+            1253,
+            format!("COLLATION '{collation}' is not valid for CHARACTER SET '{charset}'"),
+        ));
+    }
+    Ok(())
+}
+
 /// `value` as the variable `name` takes it: 1231 or 1232 where it cannot be
 /// one of its values, and 1235 where ElyraSQL does not do as it says. `now` is
 /// what the variable is.

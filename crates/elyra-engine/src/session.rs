@@ -2443,6 +2443,11 @@ impl Session {
         Ok(())
     }
 
+    /// Whether the open transaction is read-only; `None` with none open.
+    pub(crate) fn transaction_access(&self) -> Option<bool> {
+        self.txn.lock().unwrap().as_ref().map(|tx| tx.read_only)
+    }
+
     /// Start the transaction an autocommit statement runs in by itself, to
     /// notice a concurrent write to what it read.
     pub fn begin_statement(&self) -> Result<()> {

@@ -1763,7 +1763,7 @@ pub async fn show_tables(
 }
 
 /// Build a schema of all-Text columns (for SHOW-style tabular results).
-fn text_schema(names: &[&str]) -> Schema {
+pub(crate) fn text_schema(names: &[&str]) -> Schema {
     Schema::new(
         names
             .iter()
@@ -2279,7 +2279,6 @@ pub fn filter_status_rows(filter: &str, rows: Vec<(String, String)>) -> Option<V
 
 /// `SHOW COLLATION [LIKE ...]` — the collations ElyraSQL supports.
 pub fn show_collation(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> Result<QueryResult> {
-    let pat = show_filter_pattern(filter);
     let rows: Vec<Vec<Value>> = [
         ("utf8mb4_0900_ai_ci", "utf8mb4", "255", "Yes"),
         ("utf8mb4_unicode_ci", "utf8mb4", "224", ""),
@@ -2288,7 +2287,6 @@ pub fn show_collation(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> R
         ("utf8mb4_bin", "utf8mb4", "46", ""),
     ]
     .into_iter()
-    .filter(|(name, ..)| pat.as_deref().is_none_or(|p| show_like(name, p)))
     .map(|(coll, cs, id, def)| {
         vec![
             Value::Text(coll.to_string()),
@@ -2307,31 +2305,29 @@ pub fn show_collation(filter: Option<&sqlparser::ast::ShowStatementFilter>) -> R
         ]
     })
     .collect();
-    Ok(QueryResult::Rows(RowStream::literal(
-        text_schema(&[
-            "Collation",
-            "Charset",
-            "Id",
-            "Default",
-            "Compiled",
-            "Sortlen",
-            "Pad_attribute",
-        ]),
-        rows,
-    )))
+    let schema = text_schema(&[
+        "Collation",
+        "Charset",
+        "Id",
+        "Default",
+        "Compiled",
+        "Sortlen",
+        "Pad_attribute",
+    ]);
+    let rows = filter_show_rows(&schema, rows, filter, 0, false)?;
+    Ok(QueryResult::Rows(RowStream::literal(schema, rows)))
 }
 
-/// `SHOW DATABASES` / `SHOW SCHEMAS`.
-pub fn show_databases(db: &Session) -> Result<QueryResult> {
-    let rows = vec![
-        vec![Value::Text("information_schema".into())],
-        vec![Value::Text(db.database())],
-    ];
-    Ok(QueryResult::Rows(RowStream::literal(
-        text_schema(&["Database"]),
-        rows,
-    )))
-}
+/// The one storage engine, as `SHOW ENGINES` and
+/// `information_schema.engines` list it.
+pub(crate) const ENGINE: [&str; 6] = [
+    "InnoDB",
+    "DEFAULT",
+    "ElyraSQL storage engine (single-file, ACID, MVCC)",
+    "YES",
+    "NO",
+    "YES",
+];
 
 /// `SHOW [FULL] PROCESSLIST` — a single representative row (the engine does not
 /// track a live connection table); handled in-engine so it works over both the
@@ -2358,7 +2354,7 @@ pub fn show_processlist(db: &Session) -> Result<QueryResult> {
 /// The rows of a SHOW result its filter keeps: `LIKE` matches the column at
 /// `like_column` (case-sensitively for a table name, as MySQL's does), and
 /// `WHERE` is evaluated over the result's own columns.
-fn filter_show_rows(
+pub(crate) fn filter_show_rows(
     schema: &Schema,
     rows: Vec<Vec<Value>>,
     filter: Option<&sqlparser::ast::ShowStatementFilter>,
@@ -4901,15 +4897,8 @@ async fn information_schema(
             Ok((schema, rows))
         }
         "engines" => {
-            let rows = vec![vec![
-                Value::Text("InnoDB".into()),
-                Value::Text("DEFAULT".into()),
-                Value::Text("ElyraSQL storage engine (single-file, ACID, MVCC)".into()),
-                Value::Text("YES".into()),
-                Value::Text("NO".into()),
-                Value::Text("YES".into()),
-            ]];
-            Ok((schema, rows))
+            let row = ENGINE.map(|v| Value::Text(v.into()));
+            Ok((schema, vec![row.into()]))
         }
         "triggers" => {
             let triggers = all_triggers(db).await?;
@@ -10497,7 +10486,11 @@ pub(crate) fn eval_scalar_as(sess: &Session, sql: &str) -> Result<Value> {
 /// [`eval_scalar_as`], and the collation of a string that has another than the
 /// default.
 pub(crate) fn eval_scalar_collated(sess: &Session, sql: &str) -> Result<(Value, Option<String>)> {
-    let mut e = parse_scalar_expr(sql)?;
+    let pipes = match sess.pipes_as_concat() {
+        true => None,
+        false => crate::opprec::pipes_as_or(sql),
+    };
+    let mut e = parse_scalar_expr(pipes.as_deref().unwrap_or(sql))?;
     let collation = crate::collationfn::other_name(&e);
     crate::hexlit::resolve_scalar(&mut e)?;
     crate::sessfn::rewrite_identity(
