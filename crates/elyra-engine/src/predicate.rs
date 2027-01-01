@@ -210,6 +210,7 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     let (mut differs, mut has_null) = (false, false);
                     for (i, (lv, re_e)) in lhs.iter().zip(re).enumerate() {
                         let rv = eval_row(re_e, schema, row)?;
+                        let rv = against_date_column(&le[i], lv, re_e, rv);
                         let collation = match re_e {
                             Expr::Value(_) => collations[i],
                             _ => cmp_collation(&le[i], re_e, schema),
@@ -251,6 +252,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let coll = || *of_list.get_or_init(|| in_list_collation(expr, list, schema));
             // A string is read as a number once for the whole list.
             let mut read = false;
+            let dates =
+                matches!(v, Value::Date(_) | Value::DateTime(_)) && are_date_numbers(list, schema);
             for item in list {
                 let rv = against_integer_column(expr, &v, item, eval_row(item, schema, row)?);
                 if rv.is_null() {
@@ -276,6 +279,10 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
                     &v
                 };
                 temporal_against_constant(expr, v, item, &rv)?;
+                let rv = match dates {
+                    true => against_date_column(expr, v, item, rv),
+                    false => rv,
+                };
                 let again = matches!(v, Value::Text(_) | Value::Bytes(_))
                     && is_number(&rv)
                     && std::mem::replace(&mut read, true);
@@ -338,6 +345,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let v = eval_row(expr, schema, row)?;
             let lo = against_integer_column(expr, &v, low, eval_row(low, schema, row)?);
             let hi = against_integer_column(expr, &v, high, eval_row(high, schema, row)?);
+            let lo = against_date_column(expr, &v, low, lo);
+            let hi = against_date_column(expr, &v, high, hi);
             // An ENUM or SET between numbers is its index.
             let v = match (is_number(&lo), is_number(&hi)) {
                 (true, _) => member_number(expr, v, &lo, schema),
@@ -962,11 +971,22 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         }
         let mut found = Vec::new();
         for path in &args[1..] {
-            if eval_row(path, schema, row)?.is_null() {
+            let text = eval_row(path, schema, row)?;
+            if text.is_null() {
                 return Ok(Value::Null);
             }
             if let Value::Json(v) = json_path(doc.clone(), path, schema, row, false)? {
-                found.push(v);
+                // What `$[*]` finds is in an array of its own: its items.
+                let several = match &text {
+                    Value::Text(path) | Value::Json(path) => {
+                        elyra_core::jsonpath::Path::parse(path).is_some_and(|p| !p.is_single())
+                    }
+                    _ => false,
+                };
+                found.push(match several {
+                    true => v[1..v.len() - 1].to_string(),
+                    false => v,
+                });
             }
         }
         if found.is_empty() {
@@ -1141,6 +1161,7 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
             let b = eval_row(args_exprs[1], schema, row)?;
             let left = member_number(args_exprs[0], a.clone(), &b, schema);
             let b = member_number(args_exprs[1], b, &a, schema);
+            let b = against_date_column(args_exprs[0], &a, args_exprs[1], b);
             crate::convert::check_comparison(&left, &b)?;
             let order = compare_under(&left, &b, || {
                 cmp_collation(args_exprs[0], args_exprs[1], schema)
@@ -1374,6 +1395,13 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             false => Err(json_path_error(json::PathError::Invalid, &path)),
         }
     };
+    let one_path = |v: &Value| -> Result<String> {
+        let path = as_str(v)?;
+        match json::single(&path) {
+            Ok(_) => Ok(path),
+            Err(e) => Err(json_path_error(e, &path)),
+        }
+    };
     // A NULL path gives NULL.
     let null_path = match name {
         "json_contains" | "json_overlaps" if vals[0].is_null() => true,
@@ -1440,7 +1468,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             None => Ok(Value::Null),
             Some(j) => {
                 let target = match vals.get(1) {
-                    Some(p) => j.extract(&as_path(p)?),
+                    Some(p) => j.extract(&one_path(p)?),
                     None => Some(j),
                 };
                 Ok(match target.and_then(|t| t.keys()) {
@@ -1456,7 +1484,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             match (target, candidate) {
                 (Some(mut t), Some(c)) => {
                     if let Some(p) = vals.get(2) {
-                        match t.extract(&as_path(p)?) {
+                        match t.extract(&one_path(p)?) {
                             Some(sub) => t = sub,
                             None => return Ok(Value::Null),
                         }
@@ -1483,10 +1511,8 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             }
             for pv in vals[1..].chunks(2) {
                 let path = as_str(&pv[0])?;
-                if !json::is_path(&path) {
-                    return Err(json_path_error(json::PathError::Invalid, &path));
-                }
-                doc.set_path(&path, Json::from_value(&pv[1]), mode);
+                doc.set_path(&path, Json::from_value(&pv[1]), mode)
+                    .map_err(|e| json_path_error(e, &path))?;
             }
             Ok(Value::Json(doc.to_json_string()))
         }
@@ -1496,10 +1522,8 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             };
             for p in &vals[1..] {
                 let path = as_str(p)?;
-                if !json::is_path(&path) {
-                    return Err(json_path_error(json::PathError::Invalid, &path));
-                }
-                doc.remove_path(&path);
+                doc.remove_path(&path)
+                    .map_err(|e| json_path_error(e, &path))?;
             }
             Ok(Value::Json(doc.to_json_string()))
         }
@@ -2935,6 +2959,16 @@ fn json_path_error(e: elyra_core::json::PathError, path: &str) -> Error {
         elyra_core::json::PathError::Invalid => Error::Json(
             JsonError::Path,
             format!("Invalid JSON path expression: '{path}'."),
+        ),
+        elyra_core::json::PathError::Wildcard => Error::Json(
+            JsonError::PathWildcard,
+            "In this situation, path expressions may not contain the * and ** tokens or an \
+             array range."
+                .into(),
+        ),
+        elyra_core::json::PathError::Root => Error::Json(
+            JsonError::PathRoot,
+            "The path expression '$' is not allowed in this context.".into(),
         ),
         elyra_core::json::PathError::NotArrayCell => Error::Json(
             JsonError::ArrayCell,
@@ -5596,6 +5630,8 @@ fn comparison_operands(
     let r = quiet_number(right, r, &l);
     temporal_against_constant(left, &l, right, &r)?;
     temporal_against_constant(right, &r, left, &l)?;
+    let r = against_date_column(left, &l, right, r);
+    let l = against_date_column(right, &r, left, l);
     let r = against_integer_column(left, &l, right, r);
     let l = against_integer_column(right, &r, left, l);
     let l = bool_column_as_number(left, l, &r);
@@ -6144,6 +6180,111 @@ fn temporal_against_constant(
         }
         _ => Ok(()),
     }
+}
+
+/// A constant number (`value`, of `constant`) compared with a DATE or
+/// DATETIME column (`column_value`, of `column`), as the date the column
+/// compares it as (see [`number_as_date`]): `d = 20240229` is midnight of that
+/// day, where the two numbers, `20240229000000` and `20240229`, are far apart.
+/// Any other operand keeps its value: `MAX(d)` and `CAST(d AS DATETIME)`
+/// compare as numbers in MySQL too.
+#[inline]
+pub(crate) fn against_date_column(
+    column: &Expr,
+    column_value: &Value,
+    constant: &Expr,
+    value: Value,
+) -> Value {
+    let datetime = match column_value {
+        Value::Date(_) => false,
+        Value::DateTime(_) => true,
+        _ => return value,
+    };
+    if is_number(&value) && names_column(column) && is_constant_number(constant) {
+        number_as_date(value, datetime)
+    } else {
+        value
+    }
+}
+
+/// Whether the column `name` is one of the engine's own, for what an
+/// expression or an aggregate gives (`HAVING MAX(d) = 20240229`): no column to
+/// MySQL.
+pub(crate) fn is_computed_column(name: &str) -> bool {
+    name.starts_with("\u{1}having") || name.starts_with("__agg_")
+}
+
+/// Whether `e` is a column of MySQL's (see [`is_computed_column`]).
+fn names_column(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(e) => names_column(e),
+        Expr::Identifier(id) => is_column_ref(e) && !is_computed_column(&id.value),
+        Expr::CompoundIdentifier(parts) => {
+            is_column_ref(e) && parts.last().is_some_and(|p| !is_computed_column(&p.value))
+        }
+        _ => false,
+    }
+}
+
+/// Whether every item of an IN list is a number a date column compares as a
+/// date: with one that is not (`5`, a string, NULL) MySQL leaves them all as
+/// they are, and compares numbers.
+pub(crate) fn are_date_numbers(list: &[Expr], schema: &Schema) -> bool {
+    list.iter().all(|item| {
+        is_constant_number(item)
+            && eval_row(item, schema, &[])
+                .is_ok_and(|v| is_number(&v) && !is_number_apart_from_dates(&v))
+    })
+}
+
+fn is_number_apart_from_dates(v: &Value) -> bool {
+    v.read_datetime().is_none() && number_as_date(v.clone(), true) == *v
+}
+
+/// A constant, or arithmetic of constants (`20240228 + 1`).
+pub(crate) fn is_constant_number(e: &Expr) -> bool {
+    use BinaryOperator::{Divide, Minus, Modulo, Multiply, MyIntegerDivide, Plus};
+    match e {
+        Expr::Nested(e) => is_constant_number(e),
+        Expr::BinaryOp {
+            left,
+            op: Plus | Minus | Multiply | Divide | Modulo | MyIntegerDivide,
+            right,
+        } => is_constant_number(left) && is_constant_number(right),
+        e => is_constant(e),
+    }
+}
+
+/// The number `value` as a DATE or DATETIME column compares it: the date it
+/// writes (`YYYYMMDD`, `YYMMDD`, `YYYYMMDDHHMMSS`), a DATE without its time of
+/// day. A day its month does not have (`20240230`) still has its place between
+/// the dates; any other number stays one, and orders as such.
+pub(crate) fn number_as_date(value: Value, datetime: bool) -> Value {
+    const DAY: i64 = 86_400_000_000;
+    if let Some(read) = value.read_datetime() {
+        return match datetime {
+            true => Value::DateTime(read.micros),
+            false => i32::try_from(read.micros.div_euclid(DAY)).map_or(value, Value::Date),
+        };
+    }
+    let Some((false, whole, _)) = value.temporal_parts() else {
+        return value;
+    };
+    let (month, day) = (whole / 100 % 100, whole % 100);
+    let year = match whole / 10_000 {
+        year @ 0..=69 => year + 2000,
+        year @ 70..=99 => year + 1900,
+        year => year,
+    };
+    if !datetime
+        || whole < 101
+        || !(1000..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+    {
+        return value;
+    }
+    Value::UInt((year * 10_000 + month * 100 + day) * 1_000_000)
 }
 
 pub(crate) fn against_integer_column(

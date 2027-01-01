@@ -58,6 +58,9 @@ ALTER TABLE users ALTER COLUMN status SET DEFAULT 'new';
 ALTER TABLE users ALTER COLUMN status DROP DEFAULT;
 ALTER TABLE users ALTER COLUMN status SET NOT NULL;
 ALTER TABLE users ADD PRIMARY KEY (id);
+ALTER TABLE users DROP PRIMARY KEY, ADD PRIMARY KEY (id, region);
+ALTER TABLE users ADD FULLTEXT INDEX ft (note), RENAME INDEX a TO b;
+ALTER TABLE users ALTER CHECK positive NOT ENFORCED;
 ```
 
 - **ADD COLUMN** backfills existing rows with the default (or `NULL`). Adding a
@@ -71,10 +74,14 @@ ALTER TABLE users ADD PRIMARY KEY (id);
 - **ALTER COLUMN** sets or drops a `DEFAULT`, or toggles `NOT NULL`.
 - **ADD PRIMARY KEY** validates existing values, atomically reclusters the
   table on the new key, and rebuilds its secondary indexes. NULL or duplicate
-  key values reject the whole ALTER without changing the table. The rewrite is
-  buffered as one transaction and is therefore bounded by
-  `ELYRASQL_TXN_MAX_BYTES`; very large tables may need to be copied into a new
-  table instead.
+  key values reject the whole ALTER without changing the table.
+- **DROP PRIMARY KEY** (since 1.14.2) stores the rows under hidden row ids; the
+  key's columns stay `NOT NULL`. An `AUTO_INCREMENT` column needs another key
+  (1075), or to lose the attribute in the same statement: `MODIFY id INT NOT
+  NULL, DROP PRIMARY KEY`.
+- Either of them, or both, is written in batches whatever the table's size.
+  Beside other clauses the rewrite is one transaction, bounded by
+  `ELYRASQL_TXN_MAX_BYTES`.
 - Type conversions follow MySQL-style leniency (e.g. `'10'` → `10`, `99` →
   `'99'`).
 - **RENAME TABLE** re-keys the data and rebuilds index entries.
@@ -99,7 +106,9 @@ CREATE TABLE orders (
   **NOT NULL** are enforced (duplicate key → error 1062). Multiple `NULL`s are
   allowed in a unique index.
 - **CHECK(expr)** (column- or table-level) is enforced on INSERT/UPDATE; it
-  passes when the expression is TRUE or NULL and fails only when FALSE.
+  passes when the expression is TRUE or NULL and fails only when FALSE. With
+  `NOT ENFORCED` (since 1.14.2) it is kept and shown, and checks nothing until
+  `ALTER TABLE t ALTER CHECK c ENFORCED`.
 - **FOREIGN KEY** requires a matching parent row in a primary key or unique
   index (error 1452). `ON DELETE` supports `RESTRICT`/`NO ACTION` (default,
   blocks), `CASCADE` (deletes children), and `SET NULL`. Referencing columns
@@ -193,9 +202,17 @@ CREATE TABLE big_sales AS SELECT id, amount FROM sales WHERE amount >= 100;
 CREATE TABLE totals AS SELECT region, SUM(amount) AS total FROM sales GROUP BY region;
 ```
 
-The new table's columns are derived from the query's output (or an explicit
-column list) and the result rows are copied in. The table has no primary key or
-indexes; declaring one there is refused, so add it with `ALTER TABLE`.
+The new table's columns are derived from the query's output and the result rows
+are copied in. Columns, keys and constraints may be declared too (since 1.14.2):
+
+```sql
+CREATE TABLE seen (id INT AUTO_INCREMENT PRIMARY KEY, UNIQUE KEY (email))
+  IGNORE SELECT email, name FROM visits;
+```
+
+Declared columns the query lacks come first, and one of a name it has declares
+that column. `IGNORE` leaves out a row whose key is taken, `REPLACE` keeps the
+last one; without either it is error 1062 and no table.
 
 ## CREATE TABLE ... LIKE
 
@@ -203,8 +220,8 @@ indexes; declaring one there is refused, so add it with `ALTER TABLE`.
 CREATE TABLE sales_archive LIKE sales;
 ```
 
-Copies the structure (columns, primary key, indexes) of an existing table
-without copying any rows.
+Copies the structure (columns, primary key, indexes, and since 1.14.2
+partitions) of an existing table without copying any rows.
 
 ## Column order
 
@@ -339,9 +356,50 @@ DROP VIEW big_sales;
 
 Views are stored SELECT statements, expanded as derived tables when queried.
 They support an optional column list, `OR REPLACE`, joins, aggregation over the
-view, and views that reference other views. Views are read-only (no inserts or
-updates through a view). Materialized views and `WITH CHECK OPTION` are not
-supported.
+view, and views that reference other views.
+
+### Writing through a view
+
+Since 1.14.2, `INSERT`, `REPLACE`, `UPDATE` and `DELETE` write through a view
+over one table, or over another such view:
+
+```sql
+CREATE VIEW open_orders (id, owner, state) AS
+    SELECT order_id, user_id, status FROM orders WHERE status < 5
+    WITH CHECK OPTION;
+
+UPDATE open_orders SET state = 2 WHERE owner = 7;   -- only rows the view shows
+INSERT INTO open_orders VALUES (100, 7, 9);         -- 1369: the view would not show it
+```
+
+The statement runs on the table with the view's `WHERE` added, so the table's
+triggers, constraints and defaults apply.
+
+- A view with an aggregate, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`, `LIMIT`,
+  a window function, a derived table, a CTE, an outer join, a subquery that
+  reads its own table or `ALGORITHM=TEMPTABLE` cannot be written through: 1288,
+  or 1471 for an `INSERT`. A computed column cannot be assigned (1348), and a
+  view that has one, or one column twice, takes no `INSERT` (1471). A column
+  the view leaves out that has no default is 1423.
+- **`WITH [CASCADED | LOCAL] CHECK OPTION`** refuses a row the view would not
+  show (1369). `CASCADED`, the default, checks the views under it too; `LOCAL`
+  only its own `WHERE` and what those views check themselves. On a view that
+  cannot be written through it is 1368. Without the option a view accepts rows
+  it does not show, as in MySQL.
+- `REPLACE` deletes no row the view does not show (3059). `ON DUPLICATE KEY
+  UPDATE` does update such a row, in MySQL too; `WITH CHECK OPTION` holds it to
+  what the view shows afterwards.
+- Writing takes the privilege on the view, and the definer's (or, for `SQL
+  SECURITY INVOKER`, the caller's) on the table: 1356 without the latter. A
+  view created before 1.12.7 takes the caller's.
+- Not supported (1235): writing one table of a join view, a check option or
+  `REPLACE` whose view has a subquery that reads the row's own columns
+  (`WHERE EXISTS (... = t.id)`), and `PARTITION (...)` on a view. In a
+  multi-table `UPDATE` or `DELETE` a view can be read, not written (1288).
+
+`ALTER VIEW v [(columns)] AS ...` replaces a view that exists (1146 if it does
+not, 1347 for a table), and keeps the definer, `SQL SECURITY` and `ALGORITHM`
+it does not name.
 
 ### Definer and SQL SECURITY
 
@@ -353,7 +411,7 @@ CREATE SQL SECURITY INVOKER VIEW all_docs AS SELECT * FROM docs;
 ```
 
 The clauses are MySQL's, in the form `mysqldump` writes them. `ALGORITHM` is
-accepted and has no effect.
+kept and changes no plan; a `TEMPTABLE` view cannot be written through.
 
 - **`SQL SECURITY DEFINER`** (the default): the view reads its tables with its
   definer's privileges, so a user granted `SELECT` on the view alone can read

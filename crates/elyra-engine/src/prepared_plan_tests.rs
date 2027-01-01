@@ -256,6 +256,17 @@ const CASES: &[(&str, &[&str])] = &[
     ("DELETE FROM t WHERE name LIKE ?", &["'name%'"]),
 ];
 
+/// A description without the columns' names: an item with a parameter is named
+/// with its `?`, and the text with the value (see `column_name_tests`).
+fn unnamed(description: &str) -> String {
+    let mut parts = description.split("name: \"");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str(part.split_once("\", ty: ").map_or(part, |(_, rest)| rest));
+    }
+    out
+}
+
 async fn compare(template: &str, literals: &[&str]) -> bool {
     let text = render(template, literals, false);
     let (e1, s1) = engine().await;
@@ -279,7 +290,8 @@ async fn compare(template: &str, literals: &[&str]) -> bool {
     .await
         + &after(&e2, &s2).await;
     assert_eq!(
-        got, expected,
+        unnamed(&got),
+        unnamed(&expected),
         "\n{template} with {literals:?}\ntext: {text}"
     );
     true

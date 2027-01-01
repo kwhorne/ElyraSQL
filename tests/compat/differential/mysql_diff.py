@@ -16,6 +16,10 @@ through:
   reported 1 where MySQL reports 2, in five shapes across two code paths, and
   nothing here looked at the count at all.
 
+The SELECT, INSERT, UPDATE and DELETE statements of statement_cases.py are
+compared more closely: each runs on a fresh fixture, and the error codes, the
+insert id and the content of the tables afterwards have to match as well.
+
 Usage:
     python3 tests/compat/differential/mysql_diff.py \
         --elyra-port 3307 --elyra-password '' \
@@ -24,10 +28,13 @@ Exit code 1 if any non-allowlisted divergence is found.
 """
 
 import argparse
+import re
 import sys
 from decimal import Decimal
 
 import pymysql
+
+from statement_cases import KNOWN_GAPS, SELECT_CASES, STATE, TABLES, WRITE_CASES
 
 
 # ---- comparison ------------------------------------------------------------
@@ -147,6 +154,94 @@ def compare(a, b):
             elif na != nb:
                 return f"row{i} col{j}: {ca!r} vs {cb!r}"
     return None
+
+
+# ---- statement cases -------------------------------------------------------
+
+def run_full(conn, sql):
+    """Like run(), with the affected rows and the insert id in a fourth field."""
+    res = run(conn, sql)
+    return res + ((conn.affected_rows(), conn.insert_id()) if res[0] == "ok" else None,)
+
+
+def reset_tables(conn, text=None):
+    """Create the fixture anew: all of it, or the tables that `text` names."""
+    tables = [t for t in TABLES if text is None or re.search(rf"\b{t}\b", text)]
+    if "pa" in tables or "ch" in tables:  # bound by their foreign keys
+        tables = [t for t in tables if t not in ("pa", "ch")] + ["pa", "ch"]
+    cur = conn.cursor()
+    for table in reversed(tables):
+        cur.execute(f"DROP TABLE IF EXISTS {table}")
+    for table in tables:
+        for sql in TABLES[table]:
+            cur.execute(sql)
+    cur.close()
+
+
+def compare_full(a, b):
+    """Return a divergence description of two run_full() results, or None."""
+    diff = compare(a[:3], b[:3]) or compare_types(a[:3], b[:3])
+    if diff:
+        return diff
+    if a[0] == "err" and a[1] != b[1]:
+        return f"error {a[1]} vs {b[1]}"
+    if a[3] != b[3]:
+        return f"(affected rows, insert id) {a[3]} vs {b[3]}"
+    return None
+
+
+def run_statement_case(connect_elyra, connect_ref, statements, tables, want_err):
+    """Run one case on both engines; return a divergence description or None."""
+    elyra, ref = connect_elyra(), connect_ref()
+    try:
+        if tables is not None:
+            used = " ".join([*statements, tables])
+            reset_tables(elyra, used)
+            reset_tables(ref, used)
+        for i, sql in enumerate(statements):
+            ra, rb = run_full(elyra, sql), run_full(ref, sql)
+            # A case MySQL does not answer as written down tests nothing.
+            want = want_err if i == len(statements) - 1 else None
+            got = rb[1] if rb[0] != "ok" else None
+            if got != want:
+                return f"BAD CASE: MySQL answers {got}, the case expects {want}: {sql}"
+            diff = compare_full(ra, rb)
+            if diff:
+                return diff if len(statements) == 1 else f"{diff} (in: {sql})"
+        for table in (tables or "").split():
+            diff = compare_full(run_full(elyra, STATE[table]), run_full(ref, STATE[table]))
+            if diff:
+                return f"table {table} afterwards: {diff}"
+        return None
+    finally:
+        elyra.close()
+        ref.close()
+
+
+def run_statement_cases(connect_elyra, connect_ref):
+    """Return (divergences, gaps), each a list of (category, sql, description)."""
+    for connect in (connect_elyra, connect_ref):
+        conn = connect()
+        reset_tables(conn)
+        conn.close()
+    # SELECT cases only read, so they share one fixture (tables None).
+    cases = [(c[0], c[1], None, *c[2:]) for c in SELECT_CASES] + WRITE_CASES
+    divergences, gaps, seen = [], [], set()
+    for cat, sql, tables, *err in cases:
+        statements = [sql] if isinstance(sql, str) else sql
+        text = "; ".join(statements)
+        seen.add(text)
+        diff = run_statement_case(connect_elyra, connect_ref, statements, tables,
+                                  err[0] if err else None)
+        if diff and text in KNOWN_GAPS and "CRASH" not in diff and "BAD CASE" not in diff:
+            gaps.append((cat, text, f"{KNOWN_GAPS[text]}: {diff}"))
+        elif diff:
+            divergences.append((cat, text, diff))
+        elif text in KNOWN_GAPS:
+            divergences.append((cat, text, "matches MySQL now: remove it from KNOWN_GAPS"))
+    for text in KNOWN_GAPS.keys() - seen:
+        divergences.append(("gap", text, "in KNOWN_GAPS, but no such case"))
+    return divergences, gaps
 
 
 # ---- the battery -----------------------------------------------------------
@@ -641,10 +736,15 @@ def main():
     ap.add_argument("--ref-password", default="root")
     a = ap.parse_args()
 
-    elyra = pymysql.connect(host=a.elyra_host, port=a.elyra_port, user=a.elyra_user,
-                            password=a.elyra_password, autocommit=True)
-    ref = pymysql.connect(host=a.ref_host, port=a.ref_port, user=a.ref_user,
-                          password=a.ref_password, autocommit=True)
+    def connect_elyra():
+        return pymysql.connect(host=a.elyra_host, port=a.elyra_port, user=a.elyra_user,
+                               password=a.elyra_password, autocommit=True)
+
+    def connect_ref(database="diffdb"):
+        return pymysql.connect(host=a.ref_host, port=a.ref_port, user=a.ref_user,
+                               password=a.ref_password, autocommit=True, database=database)
+
+    elyra, ref = connect_elyra(), connect_ref(database=None)
     for conn in (elyra, ref):
         cur = conn.cursor()
         # The reference needs a selected database; ElyraSQL is single-DB (ignore).
@@ -688,9 +788,14 @@ def main():
         elif sa == "ok" and va != vb:
             divergences.append((cat, sql, f"affected rows {va} vs {vb}"))
 
-    total = len(CASES) + len(DML_CASES)
+    diffs, gaps = run_statement_cases(connect_elyra, connect_ref)
+    divergences += diffs
+    allowed += gaps
+
+    statements = len(SELECT_CASES) + len(WRITE_CASES)
+    total = len(CASES) + len(DML_CASES) + statements
     print(f"\n{'='*74}\nMySQL differential — {len(CASES)} query + "
-          f"{len(DML_CASES)} DML cases\n{'='*74}")
+          f"{len(DML_CASES)} DML + {statements} statement cases\n{'='*74}")
     if crashes:
         print(f"\n!!! {len(crashes)} CRASH/driver-level divergence(s) !!!")
         for cat, sql, d in crashes:

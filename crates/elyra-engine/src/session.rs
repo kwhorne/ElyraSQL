@@ -629,6 +629,9 @@ pub struct State {
     /// The definer clauses taken out of the statement being run, for the
     /// `CREATE VIEW` in it (see `crate::definer`).
     view_clauses: Mutex<Option<crate::definer::Clauses>>,
+    /// What the `CREATE TABLE` that runs next says beyond what the parser
+    /// reads: the table is stored with its `PARTITION BY` in one write.
+    create_extras: Mutex<crate::ddlclause::CreateExtras>,
     /// The working relations of the `WITH RECURSIVE` statements running on
     /// this session, by name (see [`Session::local_relation`]).
     local_relations: Mutex<std::collections::HashMap<String, LocalRelation>>,
@@ -809,6 +812,7 @@ impl Session {
             definer_depth: std::sync::atomic::AtomicUsize::new(0),
             run_as_memo: Mutex::default(),
             view_clauses: Mutex::new(None),
+            create_extras: Mutex::default(),
             local_relations: Mutex::new(std::collections::HashMap::new()),
             temp_tables: Mutex::new(std::collections::HashMap::new()),
             temp_tables_generation: std::sync::atomic::AtomicU64::new(0),
@@ -1358,6 +1362,14 @@ impl Session {
     pub fn foreign_key_checks(&self) -> bool {
         self.foreign_key_checks
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_create_extras(&self, extras: crate::ddlclause::CreateExtras) {
+        *self.create_extras.lock().unwrap() = extras;
+    }
+
+    pub(crate) fn take_create_extras(&self) -> crate::ddlclause::CreateExtras {
+        std::mem::take(&mut *self.create_extras.lock().unwrap())
     }
 
     pub fn set_foreign_key_checks(&self, enabled: bool) {
@@ -2441,6 +2453,11 @@ impl Session {
             statement: false,
         });
         Ok(())
+    }
+
+    /// Whether the open transaction is read-only; `None` with none open.
+    pub(crate) fn transaction_access(&self) -> Option<bool> {
+        self.txn.lock().unwrap().as_ref().map(|tx| tx.read_only)
     }
 
     /// Start the transaction an autocommit statement runs in by itself, to

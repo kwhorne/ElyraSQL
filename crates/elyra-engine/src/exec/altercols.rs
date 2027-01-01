@@ -13,6 +13,7 @@
 //! transaction: all of it is there after a crash, or none.
 
 use super::*;
+use crate::ddlclause::Clause;
 use sqlparser::ast::MySQLColumnPosition;
 
 /// Where the columns of an `ALTER TABLE` end up, and which its clauses mean.
@@ -240,6 +241,9 @@ pub(super) async fn drop_constraint(db: &Session, def: &mut TableDef, name: &str
     if let Some(list) = name.strip_prefix(ROW_ORDER) {
         return order_rows(db, def, &crate::indexddl::read_row_order(list)).await;
     }
+    if let Some(clause) = Clause::read(name) {
+        return keychange::apply(db, def, clause).await;
+    }
     let missing = |name: &str| {
         Error::Raised(
             1091,
@@ -352,6 +356,12 @@ async fn order_rows(db: &Session, def: &TableDef, order: &[(&str, bool)]) -> Res
 pub(super) fn phase(op: &AlterTableOperation) -> u8 {
     use AlterTableOperation as Op;
     match op {
+        // Over the rows as the columns leave them.
+        Op::DropConstraint { name, .. }
+            if matches!(Clause::read(&name.value), Some(Clause::Enforced { .. })) =>
+        {
+            4
+        }
         Op::DropConstraint { .. } | Op::DropPrimaryKey => 0,
         Op::DropColumn { .. } => 1,
         Op::RenameColumn { .. }
@@ -491,7 +501,8 @@ fn drop_check(def: &mut TableDef, name: &str) -> bool {
         def.checks.remove(i);
     }
     def.extras.check_names = names;
-    def.extras.check_names.remove(at);
+    let (_, name) = def.extras.check_names.remove(at);
+    def.extras.set_enforced(&name, true);
     true
 }
 

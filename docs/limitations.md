@@ -11,7 +11,10 @@ judge fit before deploying.
   tables, CTEs (`WITH`, including `WITH RECURSIVE`), `HAVING`, window
   functions over any FROM with explicit `ROWS`/`RANGE` frames, set operations, and
   `FROM`-less `SELECT` are supported. A correlated subquery in a `JOIN ...
-  ON` runs once per joined row pair. As in MySQL, a write may not read its
+  ON` runs once per joined row pair, and a `LATERAL` derived table once for
+  each distinct set of the values it reads from the tables before it, its
+  results held in memory; it cannot read a table outside the parentheses of
+  the join it is in. As in MySQL, a write may not read its
   own table in a subquery (1093, or 1443 through a view) except through a
   derived table or CTE.
 - Stored procedures support `IN`/`OUT`/`INOUT` parameters, session `@user`
@@ -51,6 +54,12 @@ judge fit before deploying.
   UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
   and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` give their
   order since 1.13.42.
+- **Views** can be written through since 1.14.2 when they read one table (see
+  [DDL](sql/ddl.md#writing-through-a-view)). A join view cannot (1235, where
+  MySQL writes one of its tables), nor can a view in a multi-table `UPDATE` or
+  `DELETE` (1288). A `CHECK OPTION` whose `WHERE` has a subquery that reads the
+  row's own columns refuses `INSERT` and `UPDATE` (1235), and so does a session
+  whose temporary table hides the view's table.
 - **Materialized views**: `CREATE MATERIALIZED VIEW v AS <select>` stores the
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base
@@ -68,13 +77,13 @@ judge fit before deploying.
 - `RANGE` frames with a number or an `INTERVAL`, and `GROUPS` frames (which
   MySQL refuses), are supported. Other gaps include scheduled
   events.
-- **A correlated subquery inside an aggregate expression** is not supported —
-  `SUM(CASE WHEN t.col IN (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`,
-  over one table or a join. It is refused while the statement is planned, so an
-  empty table and a full one answer the same way. An **uncorrelated** subquery
-  in the same position is supported: it is evaluated once, before any row is
-  read. Where the correlation is only a lookup, resolving the keys first and
-  binding them as a list is also one query instead of one per row.
+- **A correlated subquery inside an aggregate** of the select list is
+  supported since 1.14.2: `SUM(CASE WHEN EXISTS (SELECT ... WHERE s.k = t.k)
+  THEN 1 ELSE 0 END)`, over one table or a join. It runs once for each row,
+  where an uncorrelated one runs once; where the correlation is only a lookup,
+  a join is faster. Beside the aggregates, or in an aggregate that only
+  `HAVING` or `ORDER BY` has, it is refused while the statement is planned
+  (1235), so an empty table and a full one answer the same way.
 - `INSERT ... SET col = val, ...` (MySQL shorthand) is supported — it is
   rewritten to `INSERT ... (cols) VALUES (...)` before parsing, including
   `ON DUPLICATE KEY UPDATE` and a row alias (`SET a = 1 AS new`).
@@ -139,8 +148,15 @@ judge fit before deploying.
   kept.
 - An index over an expression (`KEY k ((a + 1))`) is refused with 1235. Index
   a generated column instead.
-- `ALTER TABLE` cannot drop a primary key or one of its columns, and `NOT
-  ENFORCED` and `INVISIBLE` columns are refused.
+- `ALTER TABLE` cannot drop a column of the primary key unless it drops the key
+  too (`DROP PRIMARY KEY, DROP COLUMN id`, since 1.14.2), and `INVISIBLE`
+  columns are refused. `CHECK ... [NOT] ENFORCED` is kept since 1.14.2; a
+  version before it that opens the file enforces every `CHECK`.
+- `DROP PRIMARY KEY` and `ADD PRIMARY KEY`, alone or both, write the rows anew
+  in batches, whatever the table's size. Beside other clauses, in an open
+  transaction or on a table with an embedding index they are one transaction,
+  which `ELYRASQL_TXN_MAX_BYTES` limits. So is `CREATE TABLE ... SELECT` with
+  keys.
 - `ALTER TABLE ... FIRST | AFTER c` rewrites the table's rows, in one
   transaction: a table larger than `ELYRASQL_TXN_MAX_BYTES`, or with more than
   `ELYRASQL_SERIALIZABLE_MAX_RANGE` rows (5 million), is refused and left as it
@@ -353,16 +369,25 @@ judge fit before deploying.
   (metadata over the clustered PK), not physically separate files:
   `ALTER TABLE t DROP PARTITION p` / `TRUNCATE PARTITION {p | ALL}` delete a
   partition's rows (a range/`IN` delete, with index cleanup), and queries with a
-  PK predicate prune automatically via clustered range scans. Boundaries are not
-  enforced on INSERT, and this is single-node (partitioning does **not** shard
+  PK predicate prune automatically via clustered range scans. This is single-node (partitioning does **not** shard
   writes across nodes — horizontal write scale-out would require distributed
   sharding, which is out of scope by design).
-- Partitions of a table partitioned by several columns cannot be dropped,
-  emptied or selected (1235). Nor can those of a table that a version before
+- A row that belongs to no partition is refused with 1526 since 1.14.2
+  (`IGNORE` leaves it out with a warning), and a primary or unique key without
+  all partitioning columns with 1503. A table from before may have both: it is
+  read as it is, and an `UPDATE` may leave such a row where it is.
+- Partitions of a table partitioned by several columns can be selected, emptied
+  and dropped since 1.14.2. Those of a table that a version before
   1.13.42 created with a bound that is no plain number, a date for
-  example: that version did not keep the bound. Create the table again.
-- `KEY` partitioning is refused; `ADD`, `REORGANIZE`, `COALESCE` and `EXCHANGE
-  PARTITION` are not read (1064), nor is `ALTER TABLE ... PARTITION BY`.
+  example, cannot: that version did not keep the bound. Partition the table
+  again with `ALTER TABLE ... PARTITION BY` (since 1.14.2).
+- `ALTER TABLE ... PARTITION BY`, `REMOVE PARTITIONING`, and `ADD`,
+  `REORGANIZE`, `COALESCE`, `REBUILD`, `ANALYZE`, `CHECK`, `OPTIMIZE` and
+  `REPAIR PARTITION` work since 1.14.2, as the only clause of the statement.
+  None moves a row; the maintenance ones look at the whole table. A
+  `REORGANIZE` of `LIST` partitions that leaves out a value rows have is
+  refused with 1526, where MySQL deletes those rows.
+- `KEY` partitioning is refused, and `EXCHANGE PARTITION` is not read (1064).
   Subpartitions are accepted and not kept. A row for which a `HASH` expression is
   NULL is in the partition MySQL has it in since 1.13.46; it was in
   `p0`.

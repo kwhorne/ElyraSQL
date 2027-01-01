@@ -13,6 +13,8 @@ pub(super) enum Change<'a> {
     /// `CONVERT TO CHARACTER SET`, of the table stored as this.
     Convert(&'a str, elyra_core::Collation),
     Rename(&'a [(String, String)]),
+    /// Of the partitioning of the table stored as this.
+    Partitions(&'a str, &'a crate::partalter::Change),
 }
 
 impl Change<'_> {
@@ -24,6 +26,10 @@ impl Change<'_> {
                 Ok(QueryResult::Affected(0))
             }
             Change::Rename(pairs) => rename_all(db, pairs).await,
+            Change::Partitions(table, change) => {
+                repartition::run(db, table, change).await?;
+                Ok(QueryResult::Affected(0))
+            }
         }
     }
 
@@ -33,7 +39,7 @@ impl Change<'_> {
         match self {
             // Every write to the table counts it up, so that this is enough
             // for a table of any size: the rows are not read again.
-            Change::Convert(table, _) => {
+            Change::Convert(table, _) | Change::Partitions(table, _) => {
                 db.lock_keys(&[wcount_key(table), catalog_key(table)]);
                 Ok(())
             }
@@ -44,7 +50,7 @@ impl Change<'_> {
     fn tables(&self, db: &Session) -> Result<Vec<String>> {
         Ok(match self {
             Change::Alter(name, _) => vec![stored_table_ident(db, name)?],
-            Change::Convert(table, _) => vec![table.to_string()],
+            Change::Convert(table, _) | Change::Partitions(table, _) => vec![table.to_string()],
             Change::Rename(pairs) => pairs.iter().map(|(old, _)| old.clone()).collect(),
         })
     }

@@ -284,6 +284,12 @@ Since 1.13.43, measured against MySQL 8.4.3:
 - A view made with `SELECT *` keeps the columns of that moment. Not yet: with
   `RIGHT JOIN ... USING` or `NATURAL RIGHT JOIN` it follows its tables, and a
   view that lost a column is 1054, not 1356.
+- **Writing through views** (since 1.14.2, measured against MySQL 8.4):
+  `INSERT`, `REPLACE`, `UPDATE` and `DELETE` of a view over one table, `WITH
+  [CASCADED | LOCAL] CHECK OPTION`, `ALTER VIEW`, and `IS_UPDATABLE` and
+  `CHECK_OPTION` in `information_schema.VIEWS`; see
+  [DDL](sql/ddl.md#writing-through-a-view). Not yet: writing one table of a
+  join view (1235).
 - `CREATE TABLE (columns) AS SELECT` matches the declared columns with the
   query's by position. MySQL matches them by name, and puts a declared column
   the query does not have before the others.
@@ -732,7 +738,7 @@ programs, and with the privileges its plain form takes:
 - **`UPDATE` and `DELETE` over a join** when the table has no primary key. A
   row that the join finds several times is changed once. `ORDER BY` and
   `LIMIT` there are 1221. A table that is not one to write to -- a view, a
-  derived table, a CTE -- is 1288; MySQL writes through simple views.
+  derived table, a CTE -- is 1288; MySQL writes through simple views there too.
   `SET a.x = b.y` reads the row as the join found it, also when `b.y` is set
   in the same statement; MySQL's answer then depends on its plan. A `DELETE`
   of a parent and its cascading children counts both, where MySQL's count
@@ -741,6 +747,15 @@ programs, and with the privileges its plain form takes:
   CTE that reads the table written is 1093, as a subquery that does. Refused
   here and not in MySQL: a CTE with the name of the table written, as `WITH t
   AS (...) UPDATE db.t`.
+- **`c = DEFAULT` and `DEFAULT(c)`** in `UPDATE`, `ON DUPLICATE KEY UPDATE`
+  and, the second, `INSERT ... VALUES` (since 1.14.2). A column without a
+  default is 1364, one whose default is an expression 3773 for `DEFAULT(c)`.
+  Not yet: `DEFAULT(c)` in a `SELECT` or a `WHERE` (1235).
+- **`DELETE [LOW_PRIORITY] [QUICK] [IGNORE]`** (since 1.14.2). With `IGNORE` a
+  row that a foreign key refers to stays, with 1451 as a warning. The other
+  two change nothing.
+- **`INSERT INTO t VALUE (...)`** and ODBC's `{OJ a LEFT JOIN b ON ...}` (since
+  1.14.2).
 - **`SAVEPOINT` outside a transaction** does nothing, and `ROLLBACK TO` and
   `RELEASE` are 1305. With `autocommit = 0` it begins the transaction.
 - **`JSON_TABLE`** in `FROM`, with `NESTED PATH`, `FOR ORDINALITY`, `EXISTS
@@ -753,6 +768,15 @@ programs, and with the privileges its plain form takes:
   join (`a LEFT JOIN (JSON_TABLE(a.j, ...) j JOIN b ...)`, 1054). `EXISTS` and
   `IN` over a `JSON_TABLE` of the outer row find the rows there are; MySQL
   8.4.3 finds none unless its semijoin is turned off.
+- **`LATERAL` derived tables** (`FROM t, LATERAL (SELECT ... WHERE u.a = t.a
+  ORDER BY ... LIMIT 2) x`, `t LEFT JOIN LATERAL (...) x ON ...`) read the
+  columns of the tables before them, qualified or not, as in MySQL. The query
+  runs once for each distinct set of the values it reads, or once if it reads
+  none; its rows are held in memory and count against
+  `ELYRASQL_JOIN_MAX_ROWS`. The right side of a `RIGHT JOIN` cannot read the
+  left (1054), as in MySQL. Not yet: one that reads a table outside the
+  parentheses of a join (`a LEFT JOIN (b JOIN LATERAL (SELECT a.x) l) ON ...`,
+  1054), and one that assigns a user variable (1235).
 
 `XA` and `HANDLER` are not supported.
 
@@ -903,6 +927,27 @@ gaps:
   primary key 1068. `SHOW CREATE TABLE` echoes
   `CHECK` and `FOREIGN KEY` constraints (with their referential actions) since
   1.8.0, so its output can be replayed without losing them.
+  Since 1.14.2 also, alone or beside other clauses: **`DROP PRIMARY KEY`** (with
+  `ADD PRIMARY KEY` for another one; 1075 when an AUTO_INCREMENT column is left
+  without a key, 1553 when a foreign key needs it), `ADD FULLTEXT [INDEX |
+  KEY]`, `RENAME INDEX a TO b` (two may swap names), `ALTER INDEX i {VISIBLE |
+  INVISIBLE}`, and `ALTER {CHECK | CONSTRAINT} c [NOT] ENFORCED`, which checks
+  the rows when it turns one on (3819). The count of affected rows of an
+  `ALTER TABLE` is always 0, where MySQL counts the rows it copied.
+- **`[NOT] ENFORCED`** after a `CHECK` (since 1.14.2) is shown by `SHOW CREATE
+  TABLE` and `information_schema.TABLE_CONSTRAINTS`.
+- **`NCHAR`, `NVARCHAR`, `NATIONAL [VAR]CHAR`** and `CHAR VARYING` are `CHAR` and
+  `VARCHAR` (since 1.14.2), in utf8mb4, where MySQL makes the national ones
+  utf8mb3.
+- **`information_schema.STATISTICS`** has all of MySQL's columns, in its order,
+  since 1.14.2 (`IS_VISIBLE`, `INDEX_COMMENT`, `EXPRESSION`, ...).
+- **Partitions**: a row in none of them is 1526 and a key without the
+  partitioning columns 1503, and their `ALTER TABLE` clauses work, since 1.14.2
+  (see the [limitations](limitations.md#partitioning)).
+- **`CREATE TABLE (columns, keys) [IGNORE | REPLACE] SELECT`** (since 1.14.2): the
+  columns the query lacks come first, with their defaults, and a taken key is
+  1062, skipped or replaced. Nothing is left of a statement that fails. A foreign
+  key there is 3978, as in MySQL.
 - Table options, in `CREATE TABLE` and as `ALTER TABLE` specifications:
   `AUTO_INCREMENT = n` sets the next value (no lower than one past the largest
   in the column, as in MySQL) and `COMMENT = '...'` is kept and shown by
@@ -937,9 +982,10 @@ gaps:
   RETURNING `FLOAT` is kept as `DOUBLE`. A path leg `[0]` on a value that is
   not an array is the value itself, as in MySQL. `JSON_CONTAINS_PATH` and
   `JSON_EXTRACT` with several paths work as in MySQL. `JSON_TABLE` is described
-  under [statement forms](#statement-forms). Not yet: `JSON_STORAGE_SIZE`, and
-  the `*` and `**` path wildcards outside `JSON_TABLE` (a path with one is
-  refused with 3143). JSON compares as in MySQL: two JSON values by
+  under [statement forms](#statement-forms). Since 1.14.2 every JSON function
+  takes the paths MySQL does: `[last]`, `[last-n]`, and where several values can
+  be read `.*`, `[*]`, `[n to m]` and `**`; one of those where a single place is
+  wanted is 3149. Not yet: `JSON_STORAGE_SIZE` and `JSON_SCHEMA_VALID`. JSON compares as in MySQL: two JSON values by
   value and type (`1` equals `1.0`, strings case-sensitively, null < number <
   string < object < array < boolean), which `ORDER BY`, `MIN`/`MAX`,
   `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in
@@ -1214,7 +1260,7 @@ gaps:
   The ODBC forms `{d '…'}`, `{t '…'}` and `{ts '…'}` are the same literals
   (since 1.13.38), but, as in MySQL, one that is no valid date or
   time is the string itself, not an error; `{fn f()}` and any other
-  `{name expr}` is `expr`. Not yet: `{oj …}` around a join.
+  `{name expr}` is `expr`. `{oj …}` around a join is the join (since 1.14.2).
 - **`COLLATION()`, `CHARSET()` and `COERCIBILITY()`** (since
   1.13.35) answer from the argument's type, as in MySQL, for columns,
   literals, operators and functions. Differences: a column's collation is
@@ -1241,7 +1287,10 @@ gaps:
 - **Dates and times as numbers** work as in MySQL (since 1.13.15): where a
   number is wanted, a DATE is `YYYYMMDD`, a DATETIME `YYYYMMDDHHMMSS` and a
   TIME `[-]HHMMSS` (a DECIMAL with a fraction of a second), so `d + 0`,
-  `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers.
+  `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers. A
+  constant number compared with a DATE or DATETIME column is read as the date
+  it writes (since 1.14.2), so that `d = 20240115` also holds for midnight of
+  that day in a DATETIME column, and `d > 20240115` is what comes after it.
 - **Date and time strings** are read as MySQL reads them (since 1.13.16) --
   in `CAST`, a date or time function's argument, a comparison, and a value
   written to a `DATE`, `DATETIME` or `TIME` column: any punctuation between
@@ -1395,10 +1444,8 @@ gaps:
   `SELECT NOW()` is `NOW()`, `DATABASE()` is `DATABASE()`, `USER()` is
   `USER()`, `1 || 0` is `1 || 0`. The same holds for a derived table, a view
   (`information_schema.columns` and `SHOW COLUMNS` too), `CREATE TABLE ...
-  AS SELECT` and a prepared statement. Not yet: the text is the parser's
-  rendering, not the query's own, so spacing and keyword case can differ
-  (`NOW( )` is `NOW()`, `CONCAT('a','b')` is `CONCAT('a', 'b')`, `x'41'` is
-  `X'41'`).
+  AS SELECT` and a prepared statement. Since 1.14.2 the text is the query's
+  own, with its spacing and case (`count( * )`).
 - **A bare name in `ORDER BY`, `GROUP BY` and `HAVING`** is the select-list
   item MySQL takes (since 1.13.34): `SELECT 'c', c FROM t ORDER BY c` sorts
   by the literal named `c`, which leaves the rows as read, as MySQL does; it
@@ -1494,9 +1541,9 @@ gaps:
   `*`, a query of no row) and at `PREPARE`; a column named twice is 1110; a
   generated column in an `INSERT ... SELECT` is 3105. A column list of a
   view, a derived table or a CTE of another length is 1353, and `CREATE VIEW
-  v (a, b)` takes a `*` and a `UNION`. Not yet: a value given to a generated
-  column by `INSERT ... VALUES` is ignored, where MySQL gives 3105 (`DEFAULT`
-  there is 1054, where MySQL takes it); `CREATE TABLE t (a INT, b INT) AS
+  v (a, b)` takes a `*` and a `UNION`. A value given to a generated column by
+  `INSERT ... VALUES` or `UPDATE` is 3105 since 1.14.2, where it was ignored;
+  `DEFAULT` is taken there. Not yet: `CREATE TABLE t (a INT, b INT) AS
   SELECT` with another number of columns than it declares is 1235, where
   MySQL adds the query's columns by name; a recursive CTE with a list of
   another length is 1353, where MySQL gives 1054.

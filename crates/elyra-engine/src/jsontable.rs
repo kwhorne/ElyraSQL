@@ -5,11 +5,10 @@
 //! evaluates that once for each row joined so far and asks [`Table::rows`]
 //! for what it gives.
 //!
-//! The paths are read here and not by `elyra_core::json`, which has no
-//! wildcards: `$`, `.key`, `."key"`, `.*`, `[n]`, `[last]`, `[last-n]`,
-//! `[n to m]`, `[*]` and `**`.
+//! Its paths are those of every JSON function (`elyra_core::jsonpath`).
 
 use elyra_core::json::{self, Json};
+use elyra_core::jsonpath::Path;
 use elyra_core::{ColumnDef, ColumnType, Error, JsonError, Result, Schema, Value};
 use sqlparser::ast::{
     DataType, JsonTableColumn, JsonTableColumnErrorHandling as Handling, JsonTableNamedColumn,
@@ -410,225 +409,14 @@ impl Kind {
     }
 }
 
-/// One step of a path.
-#[derive(Debug, PartialEq)]
-enum Leg {
-    Key(String),
-    AnyKey,
-    Items(At, At),
-    AnyItem,
-    /// `**`: the value and all in it.
-    Within,
-}
-
-/// A place in an array.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum At {
-    Start(usize),
-    /// `last-n`.
-    Last(usize),
-}
-
-impl At {
-    fn index(self, len: usize) -> Option<usize> {
-        match self {
-            At::Start(n) => Some(n),
-            At::Last(n) => len.checked_sub(n + 1),
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct Path(Vec<Leg>);
-
 fn path_of(value: &SqlValue) -> Result<Path> {
     let (SqlValue::SingleQuotedString(text) | SqlValue::DoubleQuotedString(text)) = value else {
         return Err(Error::Parse("a JSON_TABLE path is a string".into()));
     };
-    parse_path(text).ok_or_else(|| {
+    Path::parse(text).ok_or_else(|| {
         Error::Json(
             JsonError::Path,
             format!("Invalid JSON path expression: '{text}'."),
         )
     })
-}
-
-fn parse_path(text: &str) -> Option<Path> {
-    let mut rest = text.trim().strip_prefix('$')?.trim_start();
-    let mut legs = Vec::new();
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("**") {
-            legs.push(Leg::Within);
-            rest = after;
-        } else if let Some(after) = rest.strip_prefix('[') {
-            let (inside, after) = after.split_once(']')?;
-            legs.push(match inside.trim() {
-                "*" => Leg::AnyItem,
-                inside => match inside.split_once(" to ") {
-                    Some((from, to)) => Leg::Items(at(from)?, at(to)?),
-                    None => {
-                        let at = at(inside)?;
-                        Leg::Items(at, at)
-                    }
-                },
-            });
-            rest = after;
-        } else {
-            let after = rest.strip_prefix('.')?.trim_start();
-            if let Some(after) = after.strip_prefix('*') {
-                legs.push(Leg::AnyKey);
-                rest = after;
-            } else if after.starts_with('"') {
-                let bytes = after.as_bytes();
-                let mut end = 1;
-                while *bytes.get(end)? != b'"' {
-                    end += if bytes[end] == b'\\' { 2 } else { 1 };
-                }
-                let Json::Str(key) = json::parse(&after[..=end])? else {
-                    return None;
-                };
-                legs.push(Leg::Key(key));
-                rest = &after[end + 1..];
-            } else {
-                let end = after
-                    .find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
-                    .unwrap_or(after.len());
-                let key = &after[..end];
-                if key.is_empty() || key.starts_with(|c: char| c.is_numeric()) {
-                    return None;
-                }
-                legs.push(Leg::Key(key.into()));
-                rest = &after[end..];
-            }
-        }
-        rest = rest.trim_start();
-    }
-    // A path does not end in `**`.
-    (legs.last() != Some(&Leg::Within)).then_some(Path(legs))
-}
-
-fn at(text: &str) -> Option<At> {
-    let number = |text: &str| -> Option<usize> {
-        let text = text.trim();
-        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
-        digits
-            .then(|| text.parse::<u32>().ok())?
-            .map(|n| n as usize)
-    };
-    match text.trim().strip_prefix("last") {
-        Some("") => Some(At::Last(0)),
-        Some(rest) => number(rest.trim_start().strip_prefix('-')?).map(At::Last),
-        None => number(text).map(At::Start),
-    }
-}
-
-impl Path {
-    /// What the path leads to in `doc`, each value once.
-    fn find<'a>(&self, doc: &'a Json) -> Vec<&'a Json> {
-        let mut found = vec![doc];
-        for leg in &self.0 {
-            let mut next = Vec::new();
-            for json in found {
-                match (leg, json) {
-                    (Leg::Key(key), Json::Obj(pairs)) => {
-                        next.extend(pairs.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v));
-                    }
-                    (Leg::AnyKey, Json::Obj(pairs)) => {
-                        next.extend(json::mysql_key_order(pairs).into_iter().map(|(_, v)| v));
-                    }
-                    (Leg::AnyItem, Json::Arr(items)) => next.extend(items),
-                    (Leg::Items(from, to), Json::Arr(items)) => {
-                        // `last-9` of a shorter array: a range starts at its
-                        // first item, one place is nowhere.
-                        let first = from.index(items.len());
-                        let first = if from == to { first } else { first.or(Some(0)) };
-                        if let (Some(first), Some(last)) = (first, to.index(items.len())) {
-                            next.extend(items.iter().take(last.saturating_add(1)).skip(first));
-                        }
-                    }
-                    // Any other value is an array of itself.
-                    (Leg::Items(from, to), json) => {
-                        let first = from.index(1).unwrap_or(0);
-                        let missed = from == to && from.index(1).is_none();
-                        if !missed && first == 0 && to.index(1).is_some() {
-                            next.push(json);
-                        }
-                    }
-                    (Leg::Within, json) => within(json, &mut next),
-                    _ => {}
-                }
-            }
-            found = next;
-            // Two values can lead to one only after a `**`.
-            if self.0.contains(&Leg::Within) {
-                let mut seen = std::collections::HashSet::new();
-                found.retain(|json| seen.insert(std::ptr::from_ref::<Json>(json)));
-            }
-        }
-        found
-    }
-}
-
-/// `json` and all in it. A document's depth is bounded by its parser.
-fn within<'a>(json: &'a Json, out: &mut Vec<&'a Json>) {
-    out.push(json);
-    match json {
-        Json::Arr(items) => items.iter().for_each(|item| within(item, out)),
-        Json::Obj(pairs) => {
-            for (_, value) in json::mysql_key_order(pairs) {
-                within(value, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn paths() {
-        let found = |doc: &str, path: &str| -> Option<String> {
-            let doc = json::parse(doc).unwrap();
-            let path = parse_path(path)?;
-            let found = path.find(&doc);
-            Some(
-                found
-                    .iter()
-                    .map(|json| json.to_json_string())
-                    .collect::<Vec<_>>()
-                    .join(" "),
-            )
-        };
-        let doc = r#"{"a": {"b": [1, 2, 3]}, "b c": 4, "é": 5}"#;
-        for (path, want) in [
-            ("$.a.b[0]", Some("1")),
-            ("$ . a . b [ last - 1 ]", Some("2")),
-            ("$.a.b[1 to last]", Some("2 3")),
-            ("$.a.b[last-9 to 0]", Some("1")),
-            ("$.a.b[last-9]", Some("")),
-            ("$.a.b[2 to 1]", Some("")),
-            ("$.a.b[*]", Some("1 2 3")),
-            ("$.a[*]", Some("")),
-            ("$[0].a[last].b[1][0][0]", Some("2")),
-            ("$[1]", Some("")),
-            ("$.\"b c\"", Some("4")),
-            ("$.é", Some("5")),
-            ("$**.b", Some("[1, 2, 3]")),
-            ("$**[0]", Some("{\"a\": {\"b\": [1, 2, 3]}, \"é\": 5, \"b c\": 4} {\"b\": [1, 2, 3]} 1 2 3 5 4")),
-            ("", None),
-            ("a", None),
-            ("$.", None),
-            ("$.1", None),
-            ("$[", None),
-            ("$[-1]", None),
-            ("$[a]", None),
-            ("$.\"a", None),
-            ("$.\"a\\", None),
-            ("$**", None),
-        ] {
-            assert_eq!(found(doc, path).as_deref(), want, "{path}");
-        }
-    }
 }

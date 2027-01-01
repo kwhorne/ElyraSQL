@@ -532,22 +532,3 @@ fn changed_column(
         )
         .map(|(&from, _)| from)
 }
-
-/// A reason `table`'s primary key, or a column of it, may not go.
-pub(super) async fn check_primary_key_drop(db: &Session, def: &TableDef) -> Result<()> {
-    let needed = |key: &ForeignKey| {
-        referenced_column_indexes(def, &key.ref_columns).is_some_and(|columns| {
-            columns == def.pk_cols
-                && !def
-                    .indexes
-                    .iter()
-                    .any(|index| index.unique && index.cols == columns)
-        })
-    };
-    for child in referencing_children(db, &def.name).await? {
-        if keys_to(&child, &def.name).any(needed) {
-            return Err(index_needed("PRIMARY"));
-        }
-    }
-    Ok(())
-}

@@ -338,6 +338,7 @@ pub const SCHEMA_PREFIXES: &[&[u8]] = &[
     b"coldecl::",
     b"coldecltime::",
     b"colwidth::",
+    b"partmeta::",
     b"tblextra::",
     b"meta::generation::",
 ];

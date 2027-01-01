@@ -1765,8 +1765,17 @@ async fn show_grants(
             _ => return Err(table_denied(sess, caller, "SELECT", "user")),
         }
     }
+    // `Grants for root@%`; an account with no name here is the server's own.
+    let heading = match &name {
+        Some(Ok(id)) => {
+            use elyra_core::users::{id_host, id_name};
+            format!("Grants for {}@{}", id_name(id), id_host(id))
+        }
+        Some(Err((user, host))) => format!("Grants for {user}@{host}"),
+        None => "Grants".into(),
+    };
     let schema = Schema::new(vec![elyra_core::ColumnDef {
-        name: "Grants".into(),
+        name: heading,
         ty: elyra_core::ColumnType::Text,
         nullable: false,
         collation: elyra_core::Collation::Ci,
