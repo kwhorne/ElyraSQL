@@ -1,6 +1,8 @@
 //! Minimal JSON model with path extraction, for the `JSON` type's `->`,
 //! `->>`, and `JSON_EXTRACT` operators. Dependency-free.
 
+use crate::jsonpath::{End, Path, Place, Step};
+
 /// A parsed JSON value. Numbers keep their original text to avoid precision
 /// loss on round-trip.
 #[derive(Debug, Clone, PartialEq)]
@@ -153,21 +155,17 @@ impl Json {
         }
     }
 
-    /// Navigate a MySQL-style path (`$`, `$.key`, `$[0]`, chained).
+    /// What `JSON_EXTRACT` gives for one path: the value there, or for a path
+    /// that may lead to several (`$[*]`) those found, in an array. `None` if
+    /// there is none, or `path` is no path.
     pub fn extract(&self, path: &str) -> Option<Json> {
-        let steps = parse_path(path)?;
-        let mut cur = self;
-        for step in steps {
-            cur = match (cur, step) {
-                (Json::Obj(pairs), Step::Key(k)) => &pairs.iter().find(|(kk, _)| *kk == k)?.1,
-                (Json::Arr(items), Step::Index(i)) => items.get(i)?,
-                // MySQL reads any other value as an array of itself:
-                // `'{"a":1}'` at `$[0]` is the object.
-                (other, Step::Index(0)) => other,
-                _ => return None,
-            };
+        let path = Path::parse(path)?;
+        let mut found = path.find(self).into_iter().cloned();
+        if path.is_single() {
+            return found.next();
         }
-        Some(cur.clone())
+        let found: Vec<Json> = found.collect();
+        (!found.is_empty()).then_some(Json::Arr(found))
     }
 
     /// MySQL `JSON_TYPE` name.
@@ -265,31 +263,54 @@ impl Json {
         Json::Str(format!("base64:type{field_type}:{}", to_base64(bytes)))
     }
 
-    /// `JSON_SET`/`JSON_INSERT`/`JSON_REPLACE` at `path`. Returns whether the
-    /// document changed.
-    pub fn set_path(&mut self, path: &str, val: Json, mode: SetMode) -> bool {
-        let Some(steps) = parse_path(path) else {
-            return false;
-        };
-        if steps.is_empty() {
-            if mode != SetMode::Insert {
-                *self = val;
-                return true;
+    /// `JSON_SET`/`JSON_INSERT`/`JSON_REPLACE` at `path`. `Err` if it is no
+    /// path to one place.
+    pub fn set_path(&mut self, path: &str, val: Json, mode: SetMode) -> Result<(), PathError> {
+        match single(path)?.place(self) {
+            Place::Found(steps) if mode != SetMode::Insert => *at_steps(self, &steps) = val,
+            Place::NewMember(steps, key) if mode != SetMode::Replace => {
+                if let Json::Obj(pairs) = at_steps(self, &steps) {
+                    pairs.push((key, val));
+                }
             }
-            return false;
+            Place::NewItem(steps, end) if mode != SetMode::Replace => {
+                let target = at_steps(self, &steps);
+                if !matches!(target, Json::Arr(_)) {
+                    let old = std::mem::replace(target, Json::Null);
+                    *target = Json::Arr(vec![old]);
+                }
+                if let Json::Arr(items) = target {
+                    match end {
+                        End::First => items.insert(0, val),
+                        End::Last => items.push(val),
+                    }
+                }
+            }
+            _ => {}
         }
-        set_recurse(self, &steps, val, mode)
+        Ok(())
     }
 
-    /// `JSON_REMOVE` at `path`. Returns whether the document changed.
-    pub fn remove_path(&mut self, path: &str) -> bool {
-        let Some(steps) = parse_path(path) else {
-            return false;
-        };
-        if steps.is_empty() {
-            return false;
+    /// `JSON_REMOVE` at `path`. `Err` if it is no path to one place, or `$`.
+    pub fn remove_path(&mut self, path: &str) -> Result<(), PathError> {
+        let path = single(path)?;
+        if path.is_root() {
+            return Err(PathError::Root);
         }
-        remove_recurse(self, &steps)
+        if let Place::Found(mut steps) = path.place(self) {
+            let last = steps.pop();
+            match (at_steps(self, &steps), last) {
+                (Json::Obj(pairs), Some(Step::Member(at))) => {
+                    pairs.remove(at);
+                }
+                (Json::Arr(items), Some(Step::Item(at))) => {
+                    items.remove(at);
+                }
+                // `$[0]` of a value that is no array is the document.
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     /// `JSON_DEPTH`: 1 for a scalar or an empty array or object, else one more
@@ -403,9 +424,8 @@ impl Json {
     /// the value there an array of itself and `val`. A path to nothing changes
     /// nothing. `Err` if `path` is not a JSON path.
     pub fn array_append(&mut self, path: &str, val: Json) -> Result<(), PathError> {
-        let steps = parse_path(path).ok_or(PathError::Invalid)?;
-        if let Some(target) = at_path_mut(self, &steps) {
-            match target {
+        if let Place::Found(steps) = single(path)?.place(self) {
+            match at_steps(self, &steps) {
                 Json::Arr(items) => items.push(val),
                 other => {
                     let old = std::mem::replace(other, Json::Null);
@@ -420,12 +440,14 @@ impl Json {
     /// insert `val` there, or at the end when the index is past it. A path
     /// whose parent is not an array changes nothing.
     pub fn array_insert(&mut self, path: &str, val: Json) -> Result<(), PathError> {
-        let mut steps = parse_path(path).ok_or(PathError::Invalid)?;
-        let Some(Step::Index(at)) = steps.pop() else {
+        let path = single(path)?;
+        if !path.ends_in_item() {
             return Err(PathError::NotArrayCell);
-        };
-        if let Some(Json::Arr(items)) = at_path_mut(self, &steps) {
-            items.insert(at.min(items.len()), val);
+        }
+        if let Some((steps, at)) = path.insertion(self) {
+            if let Json::Arr(items) = at_steps(self, &steps) {
+                items.insert(at, val);
+            }
         }
         Ok(())
     }
@@ -597,10 +619,8 @@ impl Json {
         } else {
             let mut roots = Vec::new();
             for path in within {
-                let steps = parse_path(path).ok_or(PathError::Invalid)?;
-                if let Some(at) = at_path(self, &steps) {
-                    roots.push((render_path(&steps), at));
-                }
+                let path = Path::parse(path).ok_or(PathError::Invalid)?;
+                roots.extend(path.find_places(self));
             }
             roots
         };
@@ -622,14 +642,26 @@ impl Json {
 pub enum PathError {
     /// Not a JSON path at all (MySQL's 3143).
     Invalid,
+    /// A wildcard, a range or `**` where one place is wanted (MySQL's 3149).
+    Wildcard,
+    /// `$` where `JSON_REMOVE` wants a part of the document (MySQL's 3153).
+    Root,
     /// `JSON_ARRAY_INSERT` needs a path ending in an array index (MySQL's 3165).
     NotArrayCell,
 }
 
-/// Whether `path` is a JSON path this module navigates (`$`, `.key`,
-/// `."key"`, `[n]`).
+/// Whether `path` is a JSON path.
 pub fn is_path(path: &str) -> bool {
-    parse_path(path).is_some()
+    Path::parse(path).is_some()
+}
+
+/// `path`, which must lead to one place.
+pub fn single(path: &str) -> Result<Path, PathError> {
+    let path = Path::parse(path).ok_or(PathError::Invalid)?;
+    match path.is_single() {
+        true => Ok(path),
+        false => Err(PathError::Wildcard),
+    }
 }
 
 /// An object's members by key, a duplicated key keeping its last value.
@@ -637,45 +669,19 @@ fn into_member_map(pairs: Vec<(String, Json)>) -> std::collections::BTreeMap<Str
     pairs.into_iter().collect()
 }
 
-fn at_path<'a>(mut cur: &'a Json, steps: &[Step]) -> Option<&'a Json> {
+/// The value `steps`, which [`Path::place`] gave for this document, lead to.
+fn at_steps<'a>(mut json: &'a mut Json, steps: &[Step]) -> &'a mut Json {
     for step in steps {
-        cur = match (cur, step) {
-            (Json::Obj(pairs), Step::Key(k)) => &pairs.iter().rev().find(|(kk, _)| kk == k)?.1,
-            (Json::Arr(items), Step::Index(i)) => items.get(*i)?,
-            (other, Step::Index(0)) => other,
-            _ => return None,
+        json = match (json, step) {
+            (Json::Obj(pairs), Step::Member(at)) => &mut pairs[*at].1,
+            (Json::Arr(items), Step::Item(at)) => &mut items[*at],
+            (other, _) => other,
         };
     }
-    Some(cur)
+    json
 }
 
-fn at_path_mut<'a>(mut cur: &'a mut Json, steps: &[Step]) -> Option<&'a mut Json> {
-    for step in steps {
-        cur = match (cur, step) {
-            (Json::Obj(pairs), Step::Key(k)) => {
-                &mut pairs.iter_mut().rev().find(|(kk, _)| kk == k)?.1
-            }
-            (Json::Arr(items), Step::Index(i)) => items.get_mut(*i)?,
-            _ => return None,
-        };
-    }
-    Some(cur)
-}
-
-/// A path as MySQL writes one: `$`, then `.key` (`."key"` when the key is
-/// not an identifier) and `[n]`.
-fn render_path(steps: &[Step]) -> String {
-    let mut out = String::from("$");
-    for step in steps {
-        match step {
-            Step::Key(k) => push_key_step(&mut out, k),
-            Step::Index(i) => out.push_str(&format!("[{i}]")),
-        }
-    }
-    out
-}
-
-fn push_key_step(out: &mut String, key: &str) {
+pub(crate) fn push_key_step(out: &mut String, key: &str) {
     out.push('.');
     let mut chars = key.chars();
     let identifier = chars
@@ -800,146 +806,6 @@ pub enum SetMode {
     Set,
     Insert,
     Replace,
-}
-
-fn set_recurse(cur: &mut Json, steps: &[Step], val: Json, mode: SetMode) -> bool {
-    if steps.len() == 1 {
-        return match (cur, &steps[0]) {
-            (Json::Obj(pairs), Step::Key(k)) => {
-                if let Some(slot) = pairs.iter_mut().find(|p| &p.0 == k) {
-                    if mode != SetMode::Insert {
-                        slot.1 = val;
-                        return true;
-                    }
-                    false
-                } else if mode != SetMode::Replace {
-                    pairs.push((k.clone(), val));
-                    true
-                } else {
-                    false
-                }
-            }
-            (Json::Arr(items), Step::Index(i)) => {
-                if *i < items.len() {
-                    if mode != SetMode::Insert {
-                        items[*i] = val;
-                        return true;
-                    }
-                    false
-                } else if mode != SetMode::Replace {
-                    items.push(val);
-                    true
-                } else {
-                    false
-                }
-            }
-            _ => false,
-        };
-    }
-    let next = match (cur, &steps[0]) {
-        (Json::Obj(pairs), Step::Key(k)) => pairs.iter_mut().find(|p| &p.0 == k).map(|p| &mut p.1),
-        (Json::Arr(items), Step::Index(i)) => items.get_mut(*i),
-        _ => None,
-    };
-    match next {
-        Some(n) => set_recurse(n, &steps[1..], val, mode),
-        None => false,
-    }
-}
-
-fn remove_recurse(cur: &mut Json, steps: &[Step]) -> bool {
-    if steps.len() == 1 {
-        return match (cur, &steps[0]) {
-            (Json::Obj(pairs), Step::Key(k)) => {
-                if let Some(pos) = pairs.iter().position(|p| &p.0 == k) {
-                    pairs.remove(pos);
-                    true
-                } else {
-                    false
-                }
-            }
-            (Json::Arr(items), Step::Index(i)) if *i < items.len() => {
-                items.remove(*i);
-                true
-            }
-            _ => false,
-        };
-    }
-    let next = match (cur, &steps[0]) {
-        (Json::Obj(pairs), Step::Key(k)) => pairs.iter_mut().find(|p| &p.0 == k).map(|p| &mut p.1),
-        (Json::Arr(items), Step::Index(i)) => items.get_mut(*i),
-        _ => None,
-    };
-    match next {
-        Some(n) => remove_recurse(n, &steps[1..]),
-        None => false,
-    }
-}
-
-enum Step {
-    Key(String),
-    Index(usize),
-}
-
-/// Parse `$`, `$.a`, `$."a b"`, `$[0]`, `$.a[1].b` into navigation steps.
-fn parse_path(path: &str) -> Option<Vec<Step>> {
-    let b = path.as_bytes();
-    if b.first() != Some(&b'$') {
-        return None;
-    }
-    let mut p = 1;
-    let mut steps = Vec::new();
-    while p < b.len() {
-        match b[p] {
-            b'.' => {
-                p += 1;
-                if p < b.len() && b[p] == b'"' {
-                    p += 1;
-                    let start = p;
-                    while p < b.len() && b[p] != b'"' {
-                        p += 1;
-                    }
-                    // An unclosed `$."abc` is no path (3143), as in MySQL.
-                    if p == b.len() {
-                        return None;
-                    }
-                    steps.push(Step::Key(
-                        String::from_utf8_lossy(&b[start..p]).into_owned(),
-                    ));
-                    p += 1; // closing quote
-                } else {
-                    let start = p;
-                    while p < b.len() && b[p] != b'.' && b[p] != b'[' {
-                        p += 1;
-                    }
-                    let key = &b[start..p];
-                    // `$.` names nothing, and `$.*` / `$**` are wildcards
-                    // this module does not navigate: refused (3143) rather
-                    // than read as a member named `*`.
-                    if key.is_empty() || key.contains(&b'*') {
-                        return None;
-                    }
-                    steps.push(Step::Key(String::from_utf8_lossy(key).into_owned()));
-                }
-            }
-            b'[' => {
-                p += 1;
-                let start = p;
-                while p < b.len() && b[p] != b']' {
-                    p += 1;
-                }
-                // Nor is an unclosed `$[0`.
-                if p == b.len() {
-                    return None;
-                }
-                let idx: usize = String::from_utf8_lossy(&b[start..p]).trim().parse().ok()?;
-                steps.push(Step::Index(idx));
-                p += 1; // closing bracket
-            }
-            _ => return None,
-        }
-    }
-    Some(steps)
 }
 
 fn skip_ws(b: &[u8], p: &mut usize) {

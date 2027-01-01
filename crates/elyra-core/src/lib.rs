@@ -11,6 +11,7 @@ mod collunicode;
 pub mod datetime;
 pub mod error;
 pub mod json;
+pub mod jsonpath;
 mod sqlstate;
 pub mod types;
 pub mod users;

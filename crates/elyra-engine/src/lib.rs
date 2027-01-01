@@ -56,6 +56,8 @@ mod cpred;
 mod cte_write_tests;
 mod ctewrite;
 #[cfg(test)]
+mod date_number_json_path_tests;
+#[cfg(test)]
 mod ddl_tests;
 mod definer;
 #[cfg(test)]

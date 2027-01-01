@@ -458,16 +458,25 @@ pub(crate) fn eval(vals: &[Value]) -> Result<Value> {
         Value::Text(s) => json::parse_text(s),
         _ => return Err(type_error(1, "json_value")),
     };
-    if !json::is_path(path) {
+    let Some(path) = elyra_core::jsonpath::Path::parse(path) else {
         return Err(Error::Json(
             JsonError::Path,
             format!("Invalid JSON path expression: '{path}'."),
         ));
-    }
+    };
     let Some(doc) = doc else {
         return apply(on_error, || invalid_text(1, "json_value"));
     };
-    match doc.extract(path) {
+    let found = path.find(&doc);
+    if found.len() > 1 {
+        return apply(on_error, || {
+            Error::Json(
+                JsonError::Several,
+                "More than one value was found by 'json_value' on the specified path.".into(),
+            )
+        });
+    }
+    match found.first() {
         None => apply(on_empty, || {
             Error::Json(
                 JsonError::Missing,
@@ -475,7 +484,7 @@ pub(crate) fn eval(vals: &[Value]) -> Result<Value> {
             )
         }),
         Some(Json::Null) => Ok(Value::Null),
-        Some(found) => match convert(&found, ret) {
+        Some(found) => match convert(found, ret) {
             Some(v) => Ok(v),
             None => apply(on_error, || {
                 Error::ValueOutOfRange(format!(

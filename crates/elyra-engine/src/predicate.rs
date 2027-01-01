@@ -252,8 +252,8 @@ pub fn eval_row(expr: &Expr, schema: &Schema, row: &[Value]) -> Result<Value> {
             let coll = || *of_list.get_or_init(|| in_list_collation(expr, list, schema));
             // A string is read as a number once for the whole list.
             let mut read = false;
-            let dates = matches!(v, Value::Date(_) | Value::DateTime(_))
-                && are_date_numbers(list, schema);
+            let dates =
+                matches!(v, Value::Date(_) | Value::DateTime(_)) && are_date_numbers(list, schema);
             for item in list {
                 let rv = against_integer_column(expr, &v, item, eval_row(item, schema, row)?);
                 if rv.is_null() {
@@ -971,11 +971,22 @@ fn eval_function(f: &sqlparser::ast::Function, schema: &Schema, row: &[Value]) -
         }
         let mut found = Vec::new();
         for path in &args[1..] {
-            if eval_row(path, schema, row)?.is_null() {
+            let text = eval_row(path, schema, row)?;
+            if text.is_null() {
                 return Ok(Value::Null);
             }
             if let Value::Json(v) = json_path(doc.clone(), path, schema, row, false)? {
-                found.push(v);
+                // What `$[*]` finds is in an array of its own: its items.
+                let several = match &text {
+                    Value::Text(path) | Value::Json(path) => {
+                        elyra_core::jsonpath::Path::parse(path).is_some_and(|p| !p.is_single())
+                    }
+                    _ => false,
+                };
+                found.push(match several {
+                    true => v[1..v.len() - 1].to_string(),
+                    false => v,
+                });
             }
         }
         if found.is_empty() {
@@ -1384,6 +1395,13 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             false => Err(json_path_error(json::PathError::Invalid, &path)),
         }
     };
+    let one_path = |v: &Value| -> Result<String> {
+        let path = as_str(v)?;
+        match json::single(&path) {
+            Ok(_) => Ok(path),
+            Err(e) => Err(json_path_error(e, &path)),
+        }
+    };
     // A NULL path gives NULL.
     let null_path = match name {
         "json_contains" | "json_overlaps" if vals[0].is_null() => true,
@@ -1450,7 +1468,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             None => Ok(Value::Null),
             Some(j) => {
                 let target = match vals.get(1) {
-                    Some(p) => j.extract(&as_path(p)?),
+                    Some(p) => j.extract(&one_path(p)?),
                     None => Some(j),
                 };
                 Ok(match target.and_then(|t| t.keys()) {
@@ -1466,7 +1484,7 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             match (target, candidate) {
                 (Some(mut t), Some(c)) => {
                     if let Some(p) = vals.get(2) {
-                        match t.extract(&as_path(p)?) {
+                        match t.extract(&one_path(p)?) {
                             Some(sub) => t = sub,
                             None => return Ok(Value::Null),
                         }
@@ -1493,10 +1511,8 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             }
             for pv in vals[1..].chunks(2) {
                 let path = as_str(&pv[0])?;
-                if !json::is_path(&path) {
-                    return Err(json_path_error(json::PathError::Invalid, &path));
-                }
-                doc.set_path(&path, Json::from_value(&pv[1]), mode);
+                doc.set_path(&path, Json::from_value(&pv[1]), mode)
+                    .map_err(|e| json_path_error(e, &path))?;
             }
             Ok(Value::Json(doc.to_json_string()))
         }
@@ -1506,10 +1522,8 @@ fn eval_json_fn(name: &str, vals: &[Value]) -> Result<Value> {
             };
             for p in &vals[1..] {
                 let path = as_str(p)?;
-                if !json::is_path(&path) {
-                    return Err(json_path_error(json::PathError::Invalid, &path));
-                }
-                doc.remove_path(&path);
+                doc.remove_path(&path)
+                    .map_err(|e| json_path_error(e, &path))?;
             }
             Ok(Value::Json(doc.to_json_string()))
         }
@@ -2945,6 +2959,16 @@ fn json_path_error(e: elyra_core::json::PathError, path: &str) -> Error {
         elyra_core::json::PathError::Invalid => Error::Json(
             JsonError::Path,
             format!("Invalid JSON path expression: '{path}'."),
+        ),
+        elyra_core::json::PathError::Wildcard => Error::Json(
+            JsonError::PathWildcard,
+            "In this situation, path expressions may not contain the * and ** tokens or an \
+             array range."
+                .into(),
+        ),
+        elyra_core::json::PathError::Root => Error::Json(
+            JsonError::PathRoot,
+            "The path expression '$' is not allowed in this context.".into(),
         ),
         elyra_core::json::PathError::NotArrayCell => Error::Json(
             JsonError::ArrayCell,

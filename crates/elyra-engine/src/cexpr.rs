@@ -410,8 +410,8 @@ fn compile_in_list(
             return ast(whole);
         }
     }
-    let dates = predicate::is_temporal_column(operand, schema)
-        && predicate::are_date_numbers(list, schema);
+    let dates =
+        predicate::is_temporal_column(operand, schema) && predicate::are_date_numbers(list, schema);
     let mut items = Vec::with_capacity(list.len());
     for item in list {
         let constant = predicate::is_constant(item);
@@ -439,8 +439,9 @@ fn compile_in_list(
                 (number.clone(), predicate::int_constant(number))
             }
             (Some(ty), _)
-                if dates && !predicate::column_of(operand, schema)
-                    .is_some_and(|c| predicate::is_computed_column(&c.name)) =>
+                if dates
+                    && !predicate::column_of(operand, schema)
+                        .is_some_and(|c| predicate::is_computed_column(&c.name)) =>
             {
                 let datetime = *ty == elyra_core::ColumnType::DateTime;
                 let date = predicate::number_as_date(value, datetime);

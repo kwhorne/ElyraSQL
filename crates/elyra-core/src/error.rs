@@ -51,6 +51,12 @@ pub enum JsonError {
     Charset,
     /// Not a JSON path. `ER_INVALID_JSON_PATH` (3143).
     Path,
+    /// A path with a wildcard or a range where one place is wanted.
+    /// `ER_INVALID_JSON_PATH_WILDCARD` (3149).
+    PathWildcard,
+    /// The path `$` where a part of the document is wanted.
+    /// `ER_JSON_VACUOUS_PATH` (3153).
+    PathRoot,
     /// A value that is neither JSON nor a string where a document is wanted.
     /// `ER_INVALID_TYPE_FOR_JSON` (3146).
     Type,
@@ -66,6 +72,9 @@ pub enum JsonError {
     /// `JSON_VALUE ... ERROR ON EMPTY` found nothing at its path.
     /// `ER_MISSING_JSON_VALUE` (3966).
     Missing,
+    /// `JSON_VALUE ... ERROR ON ERROR` found more than one value at its path.
+    /// `ER_MULTIPLE_JSON_VALUES` (3967).
+    Several,
 }
 
 impl JsonError {
@@ -76,10 +85,13 @@ impl JsonError {
             JsonError::Path => 3143,
             JsonError::Charset => 3144,
             JsonError::Type => 3146,
+            JsonError::PathWildcard => 3149,
+            JsonError::PathRoot => 3153,
             JsonError::OneOrAll => 3154,
             JsonError::NullKey => 3158,
             JsonError::ArrayCell => 3165,
             JsonError::Missing => 3966,
+            JsonError::Several => 3967,
         }
     }
 
@@ -88,8 +100,13 @@ impl JsonError {
     pub fn sqlstate(self) -> &'static [u8; 5] {
         match self {
             JsonError::Text | JsonError::Charset | JsonError::Type | JsonError::NullKey => b"22032",
-            JsonError::Path | JsonError::OneOrAll | JsonError::ArrayCell => b"42000",
+            JsonError::Path
+            | JsonError::PathWildcard
+            | JsonError::PathRoot
+            | JsonError::OneOrAll
+            | JsonError::ArrayCell => b"42000",
             JsonError::Missing => b"22035",
+            JsonError::Several => b"22034",
         }
     }
 }
