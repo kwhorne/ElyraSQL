@@ -103,6 +103,8 @@ mod jsonvalue;
 mod keyenc;
 pub mod kill;
 #[cfg(test)]
+mod lateral_tests;
+#[cfg(test)]
 mod limit_operand_tests;
 mod loadfile;
 #[cfg(test)]
@@ -193,6 +195,8 @@ mod sessfn;
 mod session_variable_tests;
 #[cfg(test)]
 mod statement_describe_tests;
+#[cfg(test)]
+mod statement_gap_tests;
 #[cfg(test)]
 mod statement_rights_tests;
 #[cfg(test)]
@@ -3438,6 +3442,13 @@ impl Engine {
         if let Some(rewritten) = rewrite_multi_set(&subst_sql) {
             subst_sql = Cow::Owned(rewritten);
         }
+        // `DELETE [LOW_PRIORITY] [QUICK] [IGNORE]`, which the parser reads as
+        // names of tables.
+        let mut delete_ignore = false;
+        if let Some((stripped, ignore)) = strip_delete_modifiers(&subst_sql) {
+            subst_sql = Cow::Owned(stripped);
+            delete_ignore = ignore;
+        }
         // Index hints, `TABLE t`, `VALUES ROW(...)`, a SELECT's modifiers: before
         // the passes that look for an `ORDER BY` or a `SET` of the statement's.
         let forms = stmtform::rewrite(&subst_sql)?;
@@ -3605,6 +3616,7 @@ impl Engine {
             statements,
             update_modifiers,
             dml_limit,
+            delete_ignore,
             extras,
         })
     }
@@ -3802,6 +3814,7 @@ impl Engine {
             statements,
             update_modifiers,
             dml_limit,
+            delete_ignore,
             extras,
         } = frontend;
         let mut out = Vec::with_capacity(statements.len());
@@ -3959,6 +3972,7 @@ impl Engine {
                     need,
                     update_modifiers.as_ref(),
                     dml_limit,
+                    delete_ignore,
                     statement_transaction,
                     columns_checked,
                     used_tables.as_deref(),
@@ -4090,6 +4104,7 @@ impl Engine {
         need: Privilege,
         update_modifiers: Option<&UpdateModifiers>,
         dml_limit: Option<usize>,
+        delete_ignore: bool,
         statement_transaction: bool,
         columns_checked: Option<&ColumnsChecked>,
         used_tables: Option<&[String]>,
@@ -4177,7 +4192,14 @@ impl Engine {
             // The constants this statement reads once are its own.
             let _once = diag::once_scope();
             let result = self
-                .execute_stmt(stmt, sess, update_modifiers, dml_limit, columns_checked)
+                .execute_stmt(
+                    stmt,
+                    sess,
+                    update_modifiers,
+                    dml_limit,
+                    delete_ignore,
+                    columns_checked,
+                )
                 .await?;
             // The rows of a query that calls a stored function are read while
             // it can be called, and in the statement's transaction.
@@ -4277,6 +4299,7 @@ impl Engine {
         sess: &Session,
         update_modifiers: Option<&UpdateModifiers>,
         dml_limit: Option<usize>,
+        delete_ignore: bool,
         columns_checked: Option<&ColumnsChecked>,
     ) -> Result<QueryResult> {
         if matches!(
@@ -4397,7 +4420,7 @@ impl Engine {
                 Ok(r)
             }
             Statement::Delete(del) => {
-                let r = exec::delete(sess, &self.vindex, &del, dml_limit).await?;
+                let r = exec::delete(sess, &self.vindex, &del, dml_limit, delete_ignore).await?;
                 self.fire_triggers(sess).await?;
                 Ok(r)
             }
@@ -5074,6 +5097,8 @@ struct Frontend {
     statements: Vec<Statement>,
     update_modifiers: Option<UpdateModifiers>,
     dml_limit: Option<usize>,
+    /// `DELETE IGNORE`.
+    delete_ignore: bool,
     extras: stmtform::Extras,
 }
 
@@ -9619,6 +9644,9 @@ pub fn fuzz_preprocess_parse(sql: &str) {
     if let Some(x) = rewrite_insert_set(&s) {
         s = x;
     }
+    if let Some((x, _)) = strip_delete_modifiers(&s) {
+        s = x;
+    }
     if let Some(x) = rewrite_update_ignore(&s) {
         s = x;
     }
@@ -9828,6 +9856,28 @@ fn rewrite_update_ignore(sql: &str) -> Option<String> {
     });
     out.push_str(&sql[at..]);
     Some(out)
+}
+
+/// A `DELETE` without its modifiers `LOW_PRIORITY`, `QUICK` and `IGNORE`, and
+/// whether the last was one of them. The parser read them as the names of
+/// tables to delete from (1109). The first two only matter to engines that
+/// lock tables or merge index leaves.
+fn strip_delete_modifiers(sql: &str) -> Option<(String, bool)> {
+    let start = sql.len() - sql.trim_start().len();
+    if !crate::sqllex::keyword_at(sql, start, "DELETE") {
+        return None;
+    }
+    let skip_space = |at: usize| at + sql[at..].len() - sql[at..].trim_start().len();
+    let first = skip_space(start + "DELETE".len());
+    let (mut at, mut ignore) = (first, false);
+    while let Some(word) = ["LOW_PRIORITY", "QUICK", "IGNORE"]
+        .into_iter()
+        .find(|word| crate::sqllex::keyword_at(sql, at, word))
+    {
+        ignore |= word == "IGNORE";
+        at = skip_space(at + word.len());
+    }
+    (at > first).then(|| (format!("{}DELETE {}", &sql[..start], &sql[at..]), ignore))
 }
 
 /// Rewrite MySQL's comma-style multi-table `UPDATE t1, t2 SET ... WHERE ...`

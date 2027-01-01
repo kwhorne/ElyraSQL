@@ -60,7 +60,11 @@ compatibility job):
   fails on any non-allowlisted divergence. The `MySQL differential` workflow runs
   it in CI against a `mysql:8.4` service container; run it locally against any
   MySQL with `--ref-port`. Intentional/tracked differences are allowlisted in the
-  harness with a rationale.
+  harness with a rationale. `statement_cases.py` next to it holds `SELECT`,
+  `INSERT`, `UPDATE` and `DELETE` statements, each run on a fresh fixture, with
+  error codes, insert ids and the tables' content compared too. What is not as
+  in MySQL yet is in its `KNOWN_GAPS`, and an entry that starts to match fails
+  the run until it is removed.
 - **[SQL dump correctness stress test](https://github.com/kwhorne/ElyraSQL/blob/main/testbench/sql-dump/README.md)** —
   manually generates deterministic schemas and data, imports them into MySQL
   8.4 and an ephemeral ElyraSQL server, and compares metadata and typed

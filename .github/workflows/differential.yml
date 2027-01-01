@@ -62,6 +62,7 @@ jobs:
           done
 
       - name: Differential
+        shell: bash # with pipefail: `tee` would hide the exit code
         run: |
           python3 tests/compat/differential/mysql_diff.py \
             --elyra-port 3307 --elyra-password '' \

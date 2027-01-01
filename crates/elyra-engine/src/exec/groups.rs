@@ -129,7 +129,8 @@ async fn subquery_scopes(db: &Session, exprs: &[&Expr]) -> HashMap<String, NameS
         for from in &froms {
             qualifiers.extend(join_qualifiers(db, from));
             for table in from {
-                match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+                let left = columns.clone().unwrap_or_default();
+                match Box::pin(static_from_item_schema(db, table, &left, None, &ctes)).await {
                     Ok(schema) => {
                         columns = columns.map(|columns| combined_join_schema(&columns, &schema));
                     }
@@ -1053,7 +1054,7 @@ pub(super) async fn over_group_subqueries(
     let ctes = HashMap::new();
     let mut source = Schema::new(Vec::new());
     for table in &select.from {
-        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+        match Box::pin(static_from_item_schema(db, table, &source, None, &ctes)).await {
             Ok(schema) => source = combined_join_schema(&source, &schema),
             Err(_) => return Ok(None),
         }
@@ -1454,7 +1455,8 @@ pub(super) async fn over_groups(
     let ctes = HashMap::new();
     let mut source = Some(Schema::new(Vec::new()));
     for table in &select.from {
-        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+        let left = source.clone().unwrap_or_default();
+        match Box::pin(static_from_item_schema(db, table, &left, None, &ctes)).await {
             Ok(schema) => {
                 source = source.map(|source| combined_join_schema(&source, &schema));
             }

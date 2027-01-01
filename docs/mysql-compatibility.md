@@ -741,6 +741,15 @@ programs, and with the privileges its plain form takes:
   CTE that reads the table written is 1093, as a subquery that does. Refused
   here and not in MySQL: a CTE with the name of the table written, as `WITH t
   AS (...) UPDATE db.t`.
+- **`c = DEFAULT` and `DEFAULT(c)`** in `UPDATE`, `ON DUPLICATE KEY UPDATE`
+  and, the second, `INSERT ... VALUES` (since 1.14.2). A column without a
+  default is 1364, one whose default is an expression 3773 for `DEFAULT(c)`.
+  Not yet: `DEFAULT(c)` in a `SELECT` or a `WHERE` (1235).
+- **`DELETE [LOW_PRIORITY] [QUICK] [IGNORE]`** (since 1.14.2). With `IGNORE` a
+  row that a foreign key refers to stays, with 1451 as a warning. The other
+  two change nothing.
+- **`INSERT INTO t VALUE (...)`** and ODBC's `{OJ a LEFT JOIN b ON ...}` (since
+  1.14.2).
 - **`SAVEPOINT` outside a transaction** does nothing, and `ROLLBACK TO` and
   `RELEASE` are 1305. With `autocommit = 0` it begins the transaction.
 - **`JSON_TABLE`** in `FROM`, with `NESTED PATH`, `FOR ORDINALITY`, `EXISTS
@@ -753,6 +762,15 @@ programs, and with the privileges its plain form takes:
   join (`a LEFT JOIN (JSON_TABLE(a.j, ...) j JOIN b ...)`, 1054). `EXISTS` and
   `IN` over a `JSON_TABLE` of the outer row find the rows there are; MySQL
   8.4.3 finds none unless its semijoin is turned off.
+- **`LATERAL` derived tables** (`FROM t, LATERAL (SELECT ... WHERE u.a = t.a
+  ORDER BY ... LIMIT 2) x`, `t LEFT JOIN LATERAL (...) x ON ...`) read the
+  columns of the tables before them, qualified or not, as in MySQL. The query
+  runs once for each distinct set of the values it reads, or once if it reads
+  none; its rows are held in memory and count against
+  `ELYRASQL_JOIN_MAX_ROWS`. The right side of a `RIGHT JOIN` cannot read the
+  left (1054), as in MySQL. Not yet: one that reads a table outside the
+  parentheses of a join (`a LEFT JOIN (b JOIN LATERAL (SELECT a.x) l) ON ...`,
+  1054), and one that assigns a user variable (1235).
 
 `XA` and `HANDLER` are not supported.
 
@@ -1494,9 +1512,9 @@ gaps:
   `*`, a query of no row) and at `PREPARE`; a column named twice is 1110; a
   generated column in an `INSERT ... SELECT` is 3105. A column list of a
   view, a derived table or a CTE of another length is 1353, and `CREATE VIEW
-  v (a, b)` takes a `*` and a `UNION`. Not yet: a value given to a generated
-  column by `INSERT ... VALUES` is ignored, where MySQL gives 3105 (`DEFAULT`
-  there is 1054, where MySQL takes it); `CREATE TABLE t (a INT, b INT) AS
+  v (a, b)` takes a `*` and a `UNION`. A value given to a generated column by
+  `INSERT ... VALUES` or `UPDATE` is 3105 since 1.14.2, where it was ignored;
+  `DEFAULT` is taken there. Not yet: `CREATE TABLE t (a INT, b INT) AS
   SELECT` with another number of columns than it declares is 1235, where
   MySQL adds the query's columns by name; a recursive CTE with a list of
   another length is 1353, where MySQL gives 1054.
