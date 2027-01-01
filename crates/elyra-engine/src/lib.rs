@@ -103,6 +103,8 @@ mod jsonvalue;
 mod keyenc;
 pub mod kill;
 #[cfg(test)]
+mod lateral_tests;
+#[cfg(test)]
 mod limit_operand_tests;
 mod loadfile;
 #[cfg(test)]

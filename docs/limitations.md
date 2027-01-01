@@ -11,7 +11,10 @@ judge fit before deploying.
   tables, CTEs (`WITH`, including `WITH RECURSIVE`), `HAVING`, window
   functions over any FROM with explicit `ROWS`/`RANGE` frames, set operations, and
   `FROM`-less `SELECT` are supported. A correlated subquery in a `JOIN ...
-  ON` runs once per joined row pair. As in MySQL, a write may not read its
+  ON` runs once per joined row pair, and a `LATERAL` derived table once for
+  each distinct set of the values it reads from the tables before it, its
+  results held in memory; it cannot read a table outside the parentheses of
+  the join it is in. As in MySQL, a write may not read its
   own table in a subquery (1093, or 1443 through a view) except through a
   derived table or CTE.
 - Stored procedures support `IN`/`OUT`/`INOUT` parameters, session `@user`

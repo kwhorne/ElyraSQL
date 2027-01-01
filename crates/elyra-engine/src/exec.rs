@@ -29,6 +29,7 @@ mod altercols;
 mod declared;
 mod fkdef;
 pub(crate) mod groups;
+mod lateral;
 pub(crate) mod maintain;
 mod onupdate;
 mod rekey;
@@ -3195,27 +3196,34 @@ async fn view_columns(
     };
     let mut query = parse_view_query(db, &sql)?;
     normalize_query_qualifiers(&mut query, &db.database())?;
-    query_columns(db, vindex, &query, depth).await
+    query_columns(db, vindex, &query, None, depth).await
 }
 
 /// The columns of `query`. It is run, reading no rows (`LIMIT 0`), only when
-/// its column names cannot be worked out without running it.
+/// its column names cannot be worked out without running it. One of a `LATERAL`
+/// derived table reads `outer`, and is not run.
 async fn query_columns(
     db: &Session,
     vindex: &VectorRegistry,
     query: &SqlQuery,
+    outer: Option<&Schema>,
     depth: usize,
 ) -> Result<Vec<ViewColumn>> {
     if depth >= 32 {
         return Err(Error::Query("views nest too deeply".into()));
     }
     let sources = if query.with.is_none() {
-        Box::pin(set_expr_sources(db, vindex, &query.body, depth)).await?
+        match Box::pin(set_expr_sources(db, vindex, &query.body, depth)).await {
+            // A query inside it reads them too.
+            Err(error) if outer.is_some() && error.mysql_code() == 1054 => None,
+            sources => sources?,
+        }
     } else {
         None
     };
-    let schema = match Box::pin(static_query_schema(db, query, None)).await {
+    let schema = match Box::pin(static_query_schema(db, query, outer)).await {
         Ok(schema) => schema,
+        Err(error) if outer.is_some() => return Err(error),
         Err(_) => {
             let mut empty = query.clone();
             empty.limit = Some(Expr::Value(sqlparser::ast::Value::Number(
@@ -3379,10 +3387,16 @@ async fn view_column_sources(
                     (known_as, columns)
                 }
                 TableFactor::Derived {
-                    subquery, alias, ..
+                    subquery,
+                    alias,
+                    lateral,
                 } => {
-                    let mut columns =
-                        Box::pin(query_columns(db, vindex, subquery, depth + 1)).await?;
+                    let before = match lateral {
+                        true => Some(Box::pin(lateral::tables_before(db, select, factor)).await?),
+                        false => None,
+                    };
+                    let columns = query_columns(db, vindex, subquery, before.as_ref(), depth + 1);
+                    let mut columns = Box::pin(columns).await?;
                     let renamed = alias.as_ref().map(|a| &a.columns[..]).unwrap_or(&[]);
                     for (column, name) in columns.iter_mut().zip(renamed) {
                         column.name = name.name.value.clone();
@@ -11659,7 +11673,8 @@ async fn execute_rollup(
     let mut from_columns: Option<Schema> = Some(Schema::new(Vec::new()));
     for table in &base_select.from {
         let ctes = std::collections::HashMap::new();
-        match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+        let left = from_columns.clone().unwrap_or_default();
+        match Box::pin(static_from_item_schema(db, table, &left, None, &ctes)).await {
             Ok(schema) => {
                 if let Some(all) = &mut from_columns {
                     *all = combined_join_schema(all, &schema);
@@ -16513,6 +16528,22 @@ fn is_lateral(tf: &TableFactor) -> bool {
     reads.get()
 }
 
+/// The `ON` that the keys of a `USING` or `NATURAL` join are.
+fn using_condition(keys: &[UsingKey], left: &Schema, right: &Schema) -> Option<Expr> {
+    using_key_pairs(keys, left, right)
+        .into_iter()
+        .map(|(left, right)| Expr::BinaryOp {
+            left: Box::new(left),
+            op: sqlparser::ast::BinaryOperator::Eq,
+            right: Box::new(right),
+        })
+        .reduce(|left, right| Expr::BinaryOp {
+            left: Box::new(left),
+            op: sqlparser::ast::BinaryOperator::And,
+            right: Box::new(right),
+        })
+}
+
 /// `rows` joined with the `JSON_TABLE` `tf`, whose document is read from each
 /// of them.
 fn lateral_join(
@@ -16536,18 +16567,7 @@ fn lateral_join(
     }
     let using = resolve_using_keys(operator, schema, &partner)?;
     let on = match &using {
-        Some(keys) => using_key_pairs(keys, schema, &partner)
-            .into_iter()
-            .map(|(left, right)| Expr::BinaryOp {
-                left: Box::new(left),
-                op: sqlparser::ast::BinaryOperator::Eq,
-                right: Box::new(right),
-            })
-            .reduce(|left, right| Expr::BinaryOp {
-                left: Box::new(left),
-                op: sqlparser::ast::BinaryOperator::And,
-                right: Box::new(right),
-            }),
+        Some(keys) => using_condition(keys, schema, &partner),
         None => on,
     };
     let mut budget = JoinBudget::new();
@@ -17443,7 +17463,15 @@ async fn build_from(
     };
 
     for (ti, twj) in ordered {
-        if !first && is_lateral(&twj.relation) {
+        let lateral = match first {
+            true => None,
+            false => Box::pin(lateral::correlated(db, &cur_schema, &twj.relation)).await?,
+        };
+        if let Some(lateral) = lateral {
+            let rows = std::mem::take(&mut cur_rows);
+            let join = lateral.join(db, vindex, &cur_schema, rows, &JoinOperator::CrossJoin);
+            (cur_schema, cur_rows) = Box::pin(join).await?;
+        } else if !first && is_lateral(&twj.relation) {
             let rows = std::mem::take(&mut cur_rows);
             let join = &JoinOperator::CrossJoin;
             (cur_schema, cur_rows) =
@@ -17482,6 +17510,16 @@ async fn build_from(
             let (kind, on) = join_kind(&join.join_operator)?;
             let left_outer = kind == JoinKind::Left;
 
+            // A LATERAL derived table that reads the row joined so far.
+            if matches!(kind, JoinKind::Inner | JoinKind::Left) {
+                let lateral = lateral::correlated(db, &cur_schema, &join.relation);
+                if let Some(lateral) = Box::pin(lateral).await? {
+                    let rows = std::mem::take(&mut cur_rows);
+                    let join = lateral.join(db, vindex, &cur_schema, rows, &join.join_operator);
+                    (cur_schema, cur_rows) = Box::pin(join).await?;
+                    continue;
+                }
+            }
             // A JSON_TABLE that reads the row joined so far. The right side of a
             // RIGHT or FULL join does not see it.
             if is_lateral(&join.relation) && matches!(kind, JoinKind::Inner | JoinKind::Left) {
@@ -23806,7 +23844,7 @@ async fn bind_group_positions(db: &Session, query: &SqlQuery) -> Result<Option<S
         let ctes = std::collections::HashMap::new();
         for table in &select.from {
             let schema =
-                match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+                match Box::pin(static_from_item_schema(db, table, &source, None, &ctes)).await {
                     Ok(schema) => schema,
                     // A relation this cannot read without running the query
                     // (a table function): refused rather than grouped by a
@@ -26377,10 +26415,32 @@ async fn static_table_with_joins_schema(
     outer: Option<&Schema>,
     ctes: &std::collections::HashMap<String, Schema>,
 ) -> Result<Schema> {
-    let mut schema = Box::pin(static_factor_schema(db, &table.relation, outer, ctes)).await?;
+    static_from_item_schema(db, table, &Schema::default(), outer, ctes).await
+}
+
+/// The columns of `table`, an item of a FROM after those whose columns are
+/// `left`: a `LATERAL` derived table in it reads them.
+async fn static_from_item_schema(
+    db: &Session,
+    table: &TableWithJoins,
+    left: &Schema,
+    outer: Option<&Schema>,
+    ctes: &std::collections::HashMap<String, Schema>,
+) -> Result<Schema> {
+    let seen = lateral::seen_by(&table.relation, left, outer);
+    let seen = seen.as_ref().or(outer);
+    let mut schema = Box::pin(static_factor_schema(db, &table.relation, seen, ctes)).await?;
     for join in &table.joins {
-        let joined = Box::pin(static_factor_schema(db, &join.relation, outer, ctes)).await?;
         let (kind, _) = join_kind(&join.join_operator)?;
+        let seen = match kind {
+            JoinKind::Inner | JoinKind::Left => {
+                let left = combined_join_schema(left, &schema);
+                lateral::seen_by(&join.relation, &left, outer)
+            }
+            _ => None,
+        };
+        let seen = seen.as_ref().or(outer);
+        let joined = Box::pin(static_factor_schema(db, &join.relation, seen, ctes)).await?;
         let using_keys = resolve_using_keys(&join.join_operator, &schema, &joined)?;
         let physical = combined_join_schema(&schema, &joined);
         let constraint = join_constraint(&join.join_operator);
@@ -26419,7 +26479,7 @@ async fn static_select_schema(
     }
     let mut source = Schema::new(Vec::new());
     for table in &select.from {
-        let schema = Box::pin(static_table_with_joins_schema(db, table, outer, ctes)).await?;
+        let schema = Box::pin(static_from_item_schema(db, table, &source, outer, ctes)).await?;
         source = combined_join_schema(&source, &schema);
     }
 
@@ -26497,7 +26557,7 @@ async fn static_select_schema(
         .map_err(ambiguous_in("where clause"))?;
     }
     let default_table = single_relation_alias(select);
-    let output = project_exprs(
+    let mut output = project_exprs(
         &select.projection,
         &source,
         &[],
@@ -26505,6 +26565,9 @@ async fn static_select_schema(
         &mut db.cancel_check(),
     )
     .map(|(schema, _)| schema)?;
+    if let Some(outer) = outer {
+        lateral::type_outer_columns(&select.projection, &source, outer, &mut output);
+    }
     let visible = projected_expression_schema(&source, &output);
     if let sqlparser::ast::GroupByExpr::Expressions(expressions, _) = &select.group_by {
         for expression in expressions {
@@ -26758,7 +26821,8 @@ async fn static_query_schema_scoped_inner(
     let mut without_from = false;
     let (schema, order_schema) = match query.body.as_ref() {
         SetExpr::Select(select) => {
-            without_from = select.from.is_empty();
+            // Its names may be the outer query's tables.
+            without_from = select.from.is_empty() && outer.is_none();
             let schemas = static_select_schema(db, select, outer, &ctes)
                 .await
                 .map_err(|error| unknown_table_of(error, without_from))?;
@@ -26918,7 +26982,7 @@ pub(crate) async fn statement_schema(
     };
     let mut schema = Schema::new(Vec::new());
     for table in tables {
-        let joined = Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await;
+        let joined = Box::pin(static_from_item_schema(db, table, &schema, None, &ctes)).await;
         schema = combined_join_schema(&schema, &joined.ok()?);
     }
     Some(schema)
@@ -27027,7 +27091,7 @@ async fn query_sources(
             let mut source = Schema::new(Vec::new());
             let mut known = true;
             for table in &select.from {
-                match Box::pin(static_table_with_joins_schema(db, table, None, &ctes)).await {
+                match Box::pin(static_from_item_schema(db, table, &source, None, &ctes)).await {
                     Ok(schema) => source = combined_join_schema(&source, &schema),
                     Err(_) => {
                         known = false;
@@ -27350,7 +27414,7 @@ async fn target_schema(db: &Session, tables: &[TableWithJoins]) -> Result<Schema
     let none = std::collections::HashMap::new();
     let mut schema = Schema::new(Vec::new());
     for table in tables {
-        let joined = Box::pin(static_table_with_joins_schema(db, table, None, &none)).await?;
+        let joined = Box::pin(static_from_item_schema(db, table, &schema, None, &none)).await?;
         schema = combined_join_schema(&schema, &joined);
     }
     Ok(schema)
@@ -27551,7 +27615,7 @@ async fn wildcards_named(db: &Session, query: SqlQuery) -> Result<SqlQuery> {
         if let SetExpr::Select(select) = query.body.as_ref() {
             for table in &select.from {
                 let ctes = std::collections::HashMap::new();
-                let joined = Box::pin(static_table_with_joins_schema(db, table, None, &ctes));
+                let joined = Box::pin(static_from_item_schema(db, table, &source, None, &ctes));
                 let depth = std::cell::Cell::new(0);
                 let joined = QUERY_NESTING.scope(depth, joined).await;
                 let joined = joined?;
@@ -29925,10 +29989,14 @@ fn bare_unknown_column<'a>(error: &'a Error, expr: &Expr) -> Option<&'a str> {
     // Gated on the kind, so this can no longer fire on an unrelated catalog error
     // whose message happens to start the same way. Recovering the column *name*
     // is still textual: the variant carries the kind, not the identifier.
-    let Error::Catalog(CatalogError::UnknownColumn, message) = error else {
-        return None;
+    let column = match error {
+        Error::Catalog(CatalogError::UnknownColumn, message) => {
+            message.strip_prefix("unknown column: ")?
+        }
+        // Of a `LATERAL` derived table, whose names are checked first.
+        Error::UnknownColumnIn(column, _) => column,
+        _ => return None,
     };
-    let column = message.strip_prefix("unknown column: ")?;
     let is_bare = std::cell::Cell::new(false);
     let _ = map_expr(expr, &|candidate| {
         if let Expr::Identifier(identifier) = candidate {

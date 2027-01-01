@@ -171,9 +171,17 @@ SELECT_CASES = [
     ("subquery", "SELECT p, q FROM (SELECT id, name FROM dept) AS x (p, q) ORDER BY p"),
     ("subquery", "SELECT d.id, x.m FROM dept d, LATERAL (SELECT MAX(salary) m FROM emp WHERE dept_id = d.id) x ORDER BY d.id"),
     ("subquery", "SELECT d.id, x.id FROM dept d LEFT JOIN LATERAL (SELECT id FROM emp WHERE dept_id = d.id ORDER BY id LIMIT 1) x ON TRUE ORDER BY d.id"),
+    ("subquery", "SELECT d.id, x.id, x.salary FROM dept d JOIN LATERAL (SELECT id, salary FROM emp WHERE dept_id = d.id ORDER BY salary DESC, id LIMIT 2) x ON x.salary > 1000 ORDER BY 1, 2"),
+    ("subquery", "SELECT d.id, x.c, y.t FROM dept d, LATERAL (SELECT COUNT(*) FROM emp WHERE dept_id = d.id) x (c), LATERAL (SELECT x.c * 10 + d.id t) y ORDER BY d.id"),
+    ("subquery", "SELECT d.name, x.v FROM dept d, LATERAL (SELECT d.id v UNION ALL SELECT id FROM emp WHERE dept_id = d.id) x ORDER BY d.id, x.v"),
+    ("subquery", "SELECT d.id, x.m FROM dept d, (SELECT MAX(salary) m FROM emp WHERE dept_id = d.id) x", 1054),
+    ("subquery", "SELECT d.id, x.m FROM dept d RIGHT JOIN LATERAL (SELECT MAX(salary) m FROM emp WHERE dept_id = d.id) x ON TRUE", 1054),
     ("subquery", "SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM emp WHERE dept_id = d.id) THEN 1 ELSE 0 END) FROM dept d"),
     ("subquery", "SELECT budget > 100 b, SUM((SELECT MAX(salary) FROM emp WHERE dept_id = d.id)) FROM dept d GROUP BY b ORDER BY b"),
     ("subquery", "SELECT b.id, SUM((SELECT COUNT(*) FROM emp WHERE boss = e.id)) FROM emp e JOIN emp b ON b.id = e.boss GROUP BY b.id ORDER BY b.id"),
+    ("subquery", "SELECT d.id, SUM((SELECT COUNT(*) FROM emp WHERE boss = x.id)) n FROM dept d, LATERAL (SELECT id FROM emp WHERE dept_id = d.id) x GROUP BY d.id ORDER BY d.id"),
+    ("subquery", "SELECT d.id, x.n FROM dept d, LATERAL (SELECT SUM((SELECT COUNT(*) FROM emp b WHERE b.boss = e.id)) n FROM emp e WHERE e.dept_id = d.id) x ORDER BY d.id"),
+    ("subquery", "SELECT d.id, x.id FROM dept d, LATERAL (SELECT id FROM emp EXCEPT ALL SELECT d.id) x ORDER BY 1, 2"),
     ("subquery", "SELECT (SELECT id FROM emp)", 1242),
     ("subquery", "SELECT id FROM emp WHERE id = (SELECT 1, 2)", 1241),
     ("subquery", "SELECT * FROM (SELECT 1)", 1248),
@@ -390,9 +398,4 @@ WRITE_CASES = [
 # statements of a list joined with "; "), with what differs. They are reported
 # and do not fail the run. One that starts to match does: remove it here then,
 # so that the list stays true and the case guards the fix.
-KNOWN_GAPS = {
-    "SELECT d.id, x.m FROM dept d, LATERAL (SELECT MAX(salary) m FROM emp WHERE dept_id = d.id) x ORDER BY d.id":
-        "LATERAL",
-    "SELECT d.id, x.id FROM dept d LEFT JOIN LATERAL (SELECT id FROM emp WHERE dept_id = d.id ORDER BY id LIMIT 1) x ON TRUE ORDER BY d.id":
-        "LATERAL",
-}
+KNOWN_GAPS = {}

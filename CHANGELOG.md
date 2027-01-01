@@ -10,6 +10,9 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 - **The embedded guide shows how to use the engine from Python**, through the C
   library and `ctypes`, with nothing to install.
+- **A `LATERAL` derived table reads the tables before it in the `FROM`**, as in
+  `FROM t, LATERAL (SELECT ... WHERE u.a = t.a ORDER BY ... LIMIT 2) x`, also
+  with `JOIN` and `LEFT JOIN`. Their columns were unknown (1054).
 - **`UPDATE t SET c = DEFAULT`**, also over a join and in `ON DUPLICATE KEY
   UPDATE`, and `DEFAULT(c)` there and in `INSERT ... VALUES`. `DEFAULT` was
   read as the name of a column (1054).

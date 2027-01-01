@@ -762,6 +762,15 @@ programs, and with the privileges its plain form takes:
   join (`a LEFT JOIN (JSON_TABLE(a.j, ...) j JOIN b ...)`, 1054). `EXISTS` and
   `IN` over a `JSON_TABLE` of the outer row find the rows there are; MySQL
   8.4.3 finds none unless its semijoin is turned off.
+- **`LATERAL` derived tables** (`FROM t, LATERAL (SELECT ... WHERE u.a = t.a
+  ORDER BY ... LIMIT 2) x`, `t LEFT JOIN LATERAL (...) x ON ...`) read the
+  columns of the tables before them, qualified or not, as in MySQL. The query
+  runs once for each distinct set of the values it reads, or once if it reads
+  none; its rows are held in memory and count against
+  `ELYRASQL_JOIN_MAX_ROWS`. The right side of a `RIGHT JOIN` cannot read the
+  left (1054), as in MySQL. Not yet: one that reads a table outside the
+  parentheses of a join (`a LEFT JOIN (b JOIN LATERAL (SELECT a.x) l) ON ...`,
+  1054), and one that assigns a user variable (1235).
 
 `XA` and `HANDLER` are not supported.
 
