@@ -36,6 +36,20 @@ All notable changes to ElyraSQL are documented here. The format is based on
   `CHECK_OPTION` and `IS_UPDATABLE`.
 - **`ALTER VIEW`**, with `ALGORITHM`, `DEFINER` and `SQL SECURITY`. A view's
   `ALGORITHM` is kept and shown.
+- **Partitions of an existing table**: `ALTER TABLE ... PARTITION BY`, `REMOVE
+  PARTITIONING` and `ADD`, `REORGANIZE`, `COALESCE`, `REBUILD`, `ANALYZE`,
+  `CHECK`, `OPTIMIZE` and `REPAIR PARTITION`. Partitions over several columns
+  can be selected, truncated and dropped.
+- **`ALTER TABLE ... DROP PRIMARY KEY`**, also together with `ADD PRIMARY KEY`,
+  `ADD FULLTEXT`, and `RENAME INDEX` beside other clauses.
+- **`CHECK ... [NOT] ENFORCED`**, and `ALTER TABLE ... ALTER CHECK c [NOT]
+  ENFORCED`. An older version that opens the file enforces them all.
+- **`ALTER INDEX ... VISIBLE | INVISIBLE`** is kept and shown. It changes no
+  answer: an invisible index is still used.
+- **`CREATE TABLE (columns, keys) [IGNORE | REPLACE] SELECT`.**
+- The types `NCHAR`, `NVARCHAR`, `NATIONAL ...` and `CHARACTER VARYING`, `DROP
+  INDEX ... ALGORITHM= LOCK=`, and all of MySQL's columns in
+  `information_schema.STATISTICS`.
 - **JSON paths with `[last]`, `[last-n]`, `[n to m]`, `[*]`, `.*` and `**`** in
   every JSON function; they were 3143 outside `JSON_TABLE`. Where one place is
   wanted, as in `JSON_SET`, a path to several is 3149.
@@ -57,6 +71,11 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **A row that belongs to no partition is 1526.** It was stored, where no
+  `PARTITION (p)` found it. A primary or unique key without all the
+  partitioning columns is 1503. Tables that have such rows or keys keep them.
+- **`CREATE TABLE ... LIKE` keeps the partitioning.**
+- **`DROP INDEX` of an `AUTO_INCREMENT` column's only key is 1075.**
 - **`a = 1 || a = 2` was read as `a = (1 || a) = 2`** and found no rows, in
   `SELECT`, `UPDATE` and `DELETE` alike. `||` now binds as loosely as `OR`, as
   in MySQL, unless `PIPES_AS_CONCAT` is set. `a && b` was a syntax error.

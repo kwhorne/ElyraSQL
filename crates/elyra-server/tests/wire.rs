@@ -815,7 +815,7 @@ async fn create_database_fails_instead_of_succeeding_as_a_noop() {
     }
 
     let databases: Vec<String> = c.query("SHOW DATABASES").await.unwrap();
-    assert_eq!(databases, vec!["information_schema", "elyra"]);
+    assert_eq!(databases, vec!["elyra", "information_schema"]);
 
     let error = c.query_drop("DROP DATABASE elyra").await.unwrap_err();
     assert!(
@@ -2049,7 +2049,7 @@ async fn conditional_database_ddl_is_a_no_op() {
         .unwrap();
 
     let databases: Vec<String> = c.query("SHOW DATABASES").await.unwrap();
-    assert_eq!(databases, vec!["information_schema", "elyra"]);
+    assert_eq!(databases, vec!["elyra", "information_schema"]);
 
     // ... but dropping the database the session is using is not a no-op.
     let error = c
