@@ -284,6 +284,12 @@ Since 1.13.43, measured against MySQL 8.4.3:
 - A view made with `SELECT *` keeps the columns of that moment. Not yet: with
   `RIGHT JOIN ... USING` or `NATURAL RIGHT JOIN` it follows its tables, and a
   view that lost a column is 1054, not 1356.
+- **Writing through views** (since 1.14.2, measured against MySQL 8.4):
+  `INSERT`, `REPLACE`, `UPDATE` and `DELETE` of a view over one table, `WITH
+  [CASCADED | LOCAL] CHECK OPTION`, `ALTER VIEW`, and `IS_UPDATABLE` and
+  `CHECK_OPTION` in `information_schema.VIEWS`; see
+  [DDL](sql/ddl.md#writing-through-a-view). Not yet: writing one table of a
+  join view (1235).
 - `CREATE TABLE (columns) AS SELECT` matches the declared columns with the
   query's by position. MySQL matches them by name, and puts a declared column
   the query does not have before the others.
@@ -732,7 +738,7 @@ programs, and with the privileges its plain form takes:
 - **`UPDATE` and `DELETE` over a join** when the table has no primary key. A
   row that the join finds several times is changed once. `ORDER BY` and
   `LIMIT` there are 1221. A table that is not one to write to -- a view, a
-  derived table, a CTE -- is 1288; MySQL writes through simple views.
+  derived table, a CTE -- is 1288; MySQL writes through simple views there too.
   `SET a.x = b.y` reads the row as the join found it, also when `b.y` is set
   in the same statement; MySQL's answer then depends on its plan. A `DELETE`
   of a parent and its cascading children counts both, where MySQL's count

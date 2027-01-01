@@ -339,9 +339,50 @@ DROP VIEW big_sales;
 
 Views are stored SELECT statements, expanded as derived tables when queried.
 They support an optional column list, `OR REPLACE`, joins, aggregation over the
-view, and views that reference other views. Views are read-only (no inserts or
-updates through a view). Materialized views and `WITH CHECK OPTION` are not
-supported.
+view, and views that reference other views.
+
+### Writing through a view
+
+Since 1.14.2, `INSERT`, `REPLACE`, `UPDATE` and `DELETE` write through a view
+over one table, or over another such view:
+
+```sql
+CREATE VIEW open_orders (id, owner, state) AS
+    SELECT order_id, user_id, status FROM orders WHERE status < 5
+    WITH CHECK OPTION;
+
+UPDATE open_orders SET state = 2 WHERE owner = 7;   -- only rows the view shows
+INSERT INTO open_orders VALUES (100, 7, 9);         -- 1369: the view would not show it
+```
+
+The statement runs on the table with the view's `WHERE` added, so the table's
+triggers, constraints and defaults apply.
+
+- A view with an aggregate, `GROUP BY`, `HAVING`, `DISTINCT`, `UNION`, `LIMIT`,
+  a window function, a derived table, a CTE, an outer join, a subquery that
+  reads its own table or `ALGORITHM=TEMPTABLE` cannot be written through: 1288,
+  or 1471 for an `INSERT`. A computed column cannot be assigned (1348), and a
+  view that has one, or one column twice, takes no `INSERT` (1471). A column
+  the view leaves out that has no default is 1423.
+- **`WITH [CASCADED | LOCAL] CHECK OPTION`** refuses a row the view would not
+  show (1369). `CASCADED`, the default, checks the views under it too; `LOCAL`
+  only its own `WHERE` and what those views check themselves. On a view that
+  cannot be written through it is 1368. Without the option a view accepts rows
+  it does not show, as in MySQL.
+- `REPLACE` deletes no row the view does not show (3059). `ON DUPLICATE KEY
+  UPDATE` does update such a row, in MySQL too; `WITH CHECK OPTION` holds it to
+  what the view shows afterwards.
+- Writing takes the privilege on the view, and the definer's (or, for `SQL
+  SECURITY INVOKER`, the caller's) on the table: 1356 without the latter. A
+  view created before 1.12.7 takes the caller's.
+- Not supported (1235): writing one table of a join view, a check option or
+  `REPLACE` whose view has a subquery that reads the row's own columns
+  (`WHERE EXISTS (... = t.id)`), and `PARTITION (...)` on a view. In a
+  multi-table `UPDATE` or `DELETE` a view can be read, not written (1288).
+
+`ALTER VIEW v [(columns)] AS ...` replaces a view that exists (1146 if it does
+not, 1347 for a table), and keeps the definer, `SQL SECURITY` and `ALGORITHM`
+it does not name.
 
 ### Definer and SQL SECURITY
 
@@ -353,7 +394,7 @@ CREATE SQL SECURITY INVOKER VIEW all_docs AS SELECT * FROM docs;
 ```
 
 The clauses are MySQL's, in the form `mysqldump` writes them. `ALGORITHM` is
-accepted and has no effect.
+kept and changes no plan; a `TEMPTABLE` view cannot be written through.
 
 - **`SQL SECURITY DEFINER`** (the default): the view reads its tables with its
   definer's privileges, so a user granted `SELECT` on the view alone can read

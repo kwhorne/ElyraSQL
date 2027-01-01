@@ -35,6 +35,7 @@ mod onupdate;
 mod rekey;
 mod rename;
 mod serial;
+pub(crate) mod viewwrite;
 pub use rename::rename_tables;
 mod showtable;
 use showtable::{catalog_expression, column_key, index_parts, is_character_declaration};
@@ -3019,7 +3020,8 @@ pub async fn show_create_view(db: &Session, name: &str) -> Result<Option<QueryRe
     };
     let security = view_security(db, name).await?;
     let statement = format!(
-        "CREATE ALGORITHM=UNDEFINED DEFINER={} SQL SECURITY {} VIEW {} AS {}",
+        "CREATE ALGORITHM={} DEFINER={} SQL SECURITY {} VIEW {} AS {}{}",
+        security.algorithm.name(),
         quoted_account(&security.definer),
         if security.invoker {
             "INVOKER"
@@ -3027,7 +3029,8 @@ pub async fn show_create_view(db: &Session, name: &str) -> Result<Option<QueryRe
             "DEFINER"
         },
         quoted_name(name),
-        crate::casttype::shown(definition)
+        crate::casttype::shown(definition),
+        security.check.clause()
     );
     let schema = text_schema(&[
         "View",
@@ -5056,13 +5059,20 @@ async fn information_schema(
                     let name = String::from_utf8_lossy(&k[prefix.len()..]).to_string();
                     let def = crate::casttype::shown(String::from_utf8_lossy(v).to_string());
                     let security = view_security(db, &name).await?;
+                    let updatable = match parse_view_query(db, &String::from_utf8_lossy(v)) {
+                        Ok(query) => {
+                            let of = viewwrite::is_updatable(db, &query, security.algorithm, 0);
+                            Box::pin(of).await.unwrap_or(false)
+                        }
+                        Err(_) => false,
+                    };
                     rows.push(vec![
                         Value::Text("def".into()),
                         Value::Text(database.clone()),
                         Value::Text(name),
                         Value::Text(def),
-                        Value::Text("NONE".into()),
-                        Value::Text("NO".into()),
+                        Value::Text(security.check.name().into()),
+                        Value::Text(if updatable { "YES" } else { "NO" }.into()),
                         Value::Text(security.definer),
                         Value::Text(
                             if security.invoker {
@@ -9219,7 +9229,7 @@ async fn insert_rows(
                 // Left out of the column list with nothing to fill it: MySQL's
                 // 1364, not the 1048 of an explicit NULL.
                 if !provided[i] && default_exprs[i].is_none() && generated_exprs[i].is_none() {
-                    return Err(Error::NoDefault(col.name.clone()));
+                    return Err(viewwrite::no_default(def, i));
                 }
                 if loaded {
                     return Err(Error::Raised(1263, null_in_file(col, row_index + 1)));
@@ -9238,7 +9248,7 @@ async fn insert_rows(
             row_index + 1,
             lenient,
         ) {
-            Err(error @ Error::CheckViolated(_)) if ignore => {
+            Err(error @ (Error::CheckViolated(_) | Error::Raised(1369, _))) if ignore => {
                 ignored(&error);
                 // MySQL counts it in neither Records nor Duplicates.
                 records = records.saturating_sub(1);
@@ -9327,6 +9337,7 @@ async fn insert_rows(
             children.is_empty() && !has_delete_triggers,
         )
         .await?;
+        viewwrite::refuse_hidden_rows(def, &plan.removed)?;
         // Each row it deletes fires the DELETE triggers, as in MySQL.
         before_delete(
             db,
@@ -10046,7 +10057,7 @@ async fn resolve_upserts(
             row_index + 1,
             lenient,
         ) {
-            Err(error @ Error::CheckViolated(_)) if ignore => {
+            Err(error @ (Error::CheckViolated(_) | Error::Raised(1369, _))) if ignore => {
                 ignored(&error);
                 continue;
             }
@@ -11093,12 +11104,16 @@ enum CheckRule {
     /// for this column: MySQL refuses a non-member with 1265, "Data truncated",
     /// and an `IGNORE` statement stores `''` instead.
     Member(usize),
+    /// The `CHECK OPTION` of the view the statement writes through, with its
+    /// error, 1369: a row must be one the view shows.
+    View(String),
 }
 
 /// Parse a table's CHECK expressions once (for a whole statement).
 fn parse_checks(def: &TableDef) -> Result<Vec<RowCheck>> {
     let mut declared = declared_checks(def).into_iter().map(|(name, _)| name);
-    def.checks
+    let mut checks: Vec<RowCheck> = def
+        .checks
         .iter()
         .map(|text| {
             let rule = match member_check_column(def, text) {
@@ -11110,7 +11125,18 @@ fn parse_checks(def: &TableDef) -> Result<Vec<RowCheck>> {
                 rule,
             })
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    // After what may change the value, and before the constraints.
+    if let Some((expr, message)) = viewwrite::checked(&def.name) {
+        checks.sort_by_key(|check| !matches!(check.rule, CheckRule::Member(_)));
+        let members = checks
+            .iter()
+            .filter(|check| matches!(check.rule, CheckRule::Member(_)))
+            .count();
+        let rule = CheckRule::View(message);
+        checks.insert(members, RowCheck { expr, rule });
+    }
+    Ok(checks)
 }
 
 /// Whether a CHECK's value fails it: only FALSE (or a zero) does; NULL /
@@ -11142,10 +11168,17 @@ fn check_row(
                 continue;
             }
         }
-        if !check_fails(&predicate::eval_row(&c.expr, &def.schema, row)?) {
+        let value = predicate::eval_row(&c.expr, &def.schema, row)?;
+        let fails = match &c.rule {
+            // A row its WHERE is NULL for is none of the view's.
+            CheckRule::View(_) => !predicate::truthy(&value),
+            _ => check_fails(&value),
+        };
+        if !fails {
             continue;
         }
         match &c.rule {
+            CheckRule::View(message) => return Err(Error::Raised(1369, message.clone())),
             CheckRule::Member(i) if lenient => {
                 let column = &def.schema.columns[*i];
                 let left = match (&row[*i], column.result_metadata.members) {
@@ -21972,7 +22005,7 @@ async fn stage_row_updates(
             row_index + 1,
             ignore || !db.strict_sql_mode(),
         ) {
-            Err(error @ Error::CheckViolated(_)) if ignore => {
+            Err(error @ (Error::CheckViolated(_) | Error::Raised(1369, _))) if ignore => {
                 ignored(&error);
                 continue;
             }
@@ -22282,14 +22315,16 @@ fn once_for_column(code: u16, def: &TableDef, at: usize) {
     let mut key = std::collections::hash_map::DefaultHasher::new();
     ("column", code, &def.name, at).hash(&mut key);
     if diag::once(key.finish()) {
-        let name = def.schema.columns[at].name.clone();
-        diag::warning(code, || {
-            match code {
-                1364 => Error::NoDefault(name),
-                _ => Error::NotNull(name),
-            }
-            .to_string()
-        });
+        let error = match code {
+            1364 => viewwrite::no_default(def, at),
+            _ => Error::NotNull(def.schema.columns[at].name.clone()),
+        };
+        let code = if code == 1364 {
+            error.mysql_code()
+        } else {
+            code
+        };
+        diag::warning(code, || error.to_string());
     }
 }
 
@@ -27791,10 +27826,20 @@ pub async fn create_view(
     if crate::session::is_temp_table_name(&name) {
         return Err(Error::WrongTableName(name));
     }
+    let clauses = db.take_view_clauses().unwrap_or_default();
     if catalog::exists(db, &name).await? {
+        if or_replace {
+            return Err(Error::NotView(format!("{}.{name}", db.database())));
+        }
         return Err(Error::Catalog(
             CatalogError::Exists,
             format!("cannot create view: a table named '{name}' exists"),
+        ));
+    }
+    if clauses.alter && catalog::load_view(db, &name).await?.is_none() {
+        return Err(Error::Catalog(
+            CatalogError::Missing,
+            format!("no such table: {name}"),
         ));
     }
     if !or_replace && catalog::load_view(db, &name).await?.is_some() {
@@ -27815,11 +27860,27 @@ pub async fn create_view(
     }
 
     // Who the view runs as: the `DEFINER` clause, or whoever creates it.
-    let clauses = db.take_view_clauses().unwrap_or_default();
-    let security = crate::definer::ViewSecurity {
-        definer: clauses.definer.unwrap_or_else(|| db.current_account()),
-        invoker: clauses.invoker,
+    // ALTER VIEW keeps what it does not say of them.
+    let before = match clauses.alter {
+        true => Some(view_security(db, &name).await?),
+        false => None,
     };
+    let mut security = clauses.security(before, || db.current_account());
+    if security.check != crate::definer::CheckOption::None
+        && !Box::pin(viewwrite::is_updatable(db, &q, security.algorithm, 0)).await?
+    {
+        return Err(Error::Raised(
+            1368,
+            format!(
+                "CHECK OPTION on non-updatable view '{}.{name}'",
+                db.database()
+            ),
+        ));
+    }
+    // As in MySQL, one that cannot be merged has no algorithm to ask for.
+    if security.algorithm == crate::definer::Algorithm::Merge && !viewwrite::is_merged(&q) {
+        security.algorithm = crate::definer::Algorithm::Undefined;
+    }
     db.commit_write(
         vec![
             (catalog::view_key(&name), q.to_string().into_bytes()),

@@ -54,6 +54,12 @@ judge fit before deploying.
   UPDATE and DELETE, REPLACE (the DELETE triggers for the rows it replaces)
   and ON DUPLICATE KEY UPDATE included. `FOLLOWS` and `PRECEDES` give their
   order since 1.13.42.
+- **Views** can be written through since 1.14.2 when they read one table (see
+  [DDL](sql/ddl.md#writing-through-a-view)). A join view cannot (1235, where
+  MySQL writes one of its tables), nor can a view in a multi-table `UPDATE` or
+  `DELETE` (1288). A `CHECK OPTION` whose `WHERE` has a subquery that reads the
+  row's own columns refuses `INSERT` and `UPDATE` (1235), and so does a session
+  whose temporary table hides the view's table.
 - **Materialized views**: `CREATE MATERIALIZED VIEW v AS <select>` stores the
   result as a real table; `REFRESH MATERIALIZED VIEW v` recomputes it; `DROP
   MATERIALIZED VIEW v` removes it. Views **auto-refresh on read** when a base

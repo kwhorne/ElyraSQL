@@ -518,6 +518,8 @@ fn prepare_error(error: Error) -> Option<Error> {
         | 1136 | 1222 | 1318 | 1582
         // The partitions it names.
         | 1735 | 1747
+        // A view it cannot write through.
+        | 1288 | 1348 | 1395 | 1471
     )
     .then_some(error)
 }
@@ -824,6 +826,28 @@ impl Engine {
             if let Err(error) = resolved {
                 return prepare_error(error).map_or(Ok(true), Err);
             }
+            let mut modifiers = Some(crate::UpdateModifiers {
+                base_sql: String::new(),
+                order_by: order_by.to_vec(),
+                limit: None,
+            });
+            let through = Box::pin(self.write_through_view(
+                &mut stmt,
+                &mut modifiers,
+                None,
+                privilege,
+                user,
+                sess,
+            ))
+            .await;
+            let order_by = modifiers.map(|m| m.order_by).unwrap_or_default();
+            match (through, &*stmt) {
+                (Err(error), _) => return prepare_error(error).map_or(Ok(true), Err),
+                (Ok(Some(_)), sqlparser::ast::Statement::Insert(insert)) => {
+                    Box::pin(crate::exec::check_insert_columns(sess, insert)).await?;
+                }
+                _ => {}
+            }
             crate::exec::check_index_hints(sess, &extras.hints).await?;
             if extras.partitions {
                 if let Err(error) = crate::partsel::apply(sess, &mut stmt).await {
@@ -831,7 +855,7 @@ impl Engine {
                 }
             }
             let tag = crate::catalog::cache_tag();
-            match crate::exec::check_statement_names(sess, &stmt, order_by).await {
+            match crate::exec::check_statement_names(sess, &stmt, &order_by).await {
                 Ok(()) => {
                     if let (Some(columns), sqlparser::ast::Statement::Query(_)) = (columns, &*stmt)
                     {

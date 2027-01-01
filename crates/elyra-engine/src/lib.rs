@@ -3839,7 +3839,7 @@ impl Engine {
     ) -> Result<Vec<QueryResult>> {
         let Frontend {
             statements,
-            update_modifiers,
+            mut update_modifiers,
             dml_limit,
             delete_ignore,
             extras,
@@ -3872,6 +3872,21 @@ impl Engine {
             selectref_resolve(sess, &mut stmt).await?;
             predicate::check_collations(&stmt)?;
             let need = self.check_privileges(&stmt, privilege, user, sess).await?;
+            // A write to a view is one to its table from here on.
+            let rule = match &*stmt {
+                Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_) => {
+                    Box::pin(self.write_through_view(
+                        &mut stmt,
+                        &mut update_modifiers,
+                        dml_limit,
+                        privilege,
+                        user,
+                        sess,
+                    ))
+                    .await?
+                }
+                _ => None,
+            };
             if !extras.hints.is_empty() {
                 Box::pin(exec::check_index_hints(sess, &extras.hints)).await?;
             }
@@ -3993,7 +4008,7 @@ impl Engine {
                         .take()
                         .expect("a statement without a retry runs once")
                 };
-                let outcome = Box::pin(self.run_statement_attempt(
+                let running = Box::pin(self.run_statement_attempt(
                     stmt,
                     sess,
                     need,
@@ -4003,8 +4018,8 @@ impl Engine {
                     statement_transaction,
                     columns_checked,
                     used_tables.as_deref(),
-                ))
-                .await;
+                ));
+                let outcome = exec::viewwrite::under(rule.as_ref(), running).await;
                 match outcome {
                     Err(Error::Conflict(_))
                         if statement_transaction && attempt < STATEMENT_CONFLICT_RETRIES =>
@@ -4334,6 +4349,7 @@ impl Engine {
             Statement::Insert(_) | Statement::Update { .. } | Statement::Delete(_)
         ) {
             check_subquery_targets(sess, &stmt).await?;
+            exec::viewwrite::prepare(sess, &self.vindex).await?;
         }
         // From here on it is not stopped for its client being gone. A stored
         // function may write.
@@ -14528,6 +14544,8 @@ mod text_limit_tests;
 mod truncation_tests;
 #[cfg(test)]
 mod unicode_collation_tests;
+#[cfg(test)]
+mod updatable_view_tests;
 #[cfg(test)]
 mod warnings_tests;
 
