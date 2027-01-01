@@ -10,6 +10,32 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 - **The embedded guide shows how to use the engine from Python**, through the C
   library and `ctypes`, with nothing to install.
+- **`UPDATE t SET c = DEFAULT`**, also over a join and in `ON DUPLICATE KEY
+  UPDATE`, and `DEFAULT(c)` there and in `INSERT ... VALUES`. `DEFAULT` was
+  read as the name of a column (1054).
+- **`DELETE LOW_PRIORITY`, `QUICK` and `IGNORE`**, which were read as tables
+  (1109). `DELETE IGNORE` leaves out the rows that a foreign key refers to, with
+  a warning for each.
+- **A correlated subquery in an aggregate**, such as `SUM(CASE WHEN EXISTS
+  (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`, over one table or a join. It
+  was 1235.
+- **`INSERT INTO t VALUE (...)`** and ODBC's `{OJ a LEFT JOIN b ON ...}`.
+
+### Changed
+
+- **A value for a generated column is an error**, 3105 as in MySQL, in `INSERT
+  ... VALUES` and `UPDATE`. It was ignored. `DEFAULT` is still taken.
+- **Invalid JSON written to a JSON column is 3140**, with what is wrong and
+  where, as in MySQL. It was 1366.
+
+### Fixed
+
+- **`EXCEPT ALL` and `INTERSECT ALL` count the copies of a row.** `EXCEPT ALL`
+  removed every copy of a row that was on the right once, and `INTERSECT ALL`
+  kept every copy. Each row on the right now stands for one on the left.
+- **A delete that fires triggers, in a table that refers to itself with `ON
+  DELETE SET NULL`**, left an index entry behind for a row whose reference it
+  had set to NULL before deleting it.
 
 ## [1.14.1] - 2026-12-28
 

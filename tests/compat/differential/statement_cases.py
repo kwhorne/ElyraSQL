@@ -172,6 +172,8 @@ SELECT_CASES = [
     ("subquery", "SELECT d.id, x.m FROM dept d, LATERAL (SELECT MAX(salary) m FROM emp WHERE dept_id = d.id) x ORDER BY d.id"),
     ("subquery", "SELECT d.id, x.id FROM dept d LEFT JOIN LATERAL (SELECT id FROM emp WHERE dept_id = d.id ORDER BY id LIMIT 1) x ON TRUE ORDER BY d.id"),
     ("subquery", "SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM emp WHERE dept_id = d.id) THEN 1 ELSE 0 END) FROM dept d"),
+    ("subquery", "SELECT budget > 100 b, SUM((SELECT MAX(salary) FROM emp WHERE dept_id = d.id)) FROM dept d GROUP BY b ORDER BY b"),
+    ("subquery", "SELECT b.id, SUM((SELECT COUNT(*) FROM emp WHERE boss = e.id)) FROM emp e JOIN emp b ON b.id = e.boss GROUP BY b.id ORDER BY b.id"),
     ("subquery", "SELECT (SELECT id FROM emp)", 1242),
     ("subquery", "SELECT id FROM emp WHERE id = (SELECT 1, 2)", 1241),
     ("subquery", "SELECT * FROM (SELECT 1)", 1248),
@@ -191,6 +193,7 @@ SELECT_CASES = [
     ("set", "SELECT a FROM lg INTERSECT ALL SELECT a FROM lg WHERE b = 'x' ORDER BY 1"),
     ("set", "SELECT id FROM pa EXCEPT SELECT a FROM lg ORDER BY 1"),
     ("set", "SELECT a FROM lg EXCEPT ALL SELECT 1 ORDER BY 1"),
+    ("set", "SELECT a FROM lg INTERSECT ALL SELECT 1 ORDER BY 1"),
     ("set", "SELECT 1 UNION SELECT 2 INTERSECT SELECT 2 ORDER BY 1"),
     ("set", "(SELECT id FROM emp ORDER BY id DESC LIMIT 1) UNION ALL (SELECT id FROM pa ORDER BY id LIMIT 1) ORDER BY 1"),
     ("set", "(SELECT id FROM pa ORDER BY id LIMIT 2) ORDER BY id DESC LIMIT 1"),
@@ -268,6 +271,7 @@ WRITE_CASES = [
     ("odku", "INSERT INTO emp (name, salary) VALUES ('Ann', 1) ON DUPLICATE KEY UPDATE salary = salary + 1", "emp"),
     ("odku", ["INSERT INTO emp (name) VALUES ('Bob') ON DUPLICATE KEY UPDATE id = LAST_INSERT_ID(id), dept_id = 2", "SELECT LAST_INSERT_ID()"], "emp"),
     ("odku", "INSERT INTO dept (id, budget) SELECT dept_id, COUNT(*) FROM emp WHERE dept_id > 0 GROUP BY dept_id ON DUPLICATE KEY UPDATE budget = VALUES(budget)", "dept"),
+    ("odku", "INSERT INTO ty (id, nn) VALUES (1, 5) ON DUPLICATE KEY UPDATE nn = DEFAULT, un = DEFAULT(nn) + 1", "ty"),
     ("odku", "INSERT INTO dept SET id = 1, budget = 1 ON DUPLICATE KEY UPDATE budget = NULL", "dept"),
     # INSERT IGNORE
     ("ignore", ["INSERT IGNORE INTO dept VALUES (1,'X',5), (4,'N',9)", "SHOW WARNINGS"], "dept"),
@@ -306,6 +310,7 @@ WRITE_CASES = [
     ("update", "UPDATE emp SET salary = DEFAULT, hired = NULL WHERE id = 1", "emp"),
     ("update", "UPDATE ty SET nn = DEFAULT WHERE id = 1", "ty"),
     ("update", "UPDATE ty SET gen = DEFAULT, nn = 5 WHERE id = 1", "ty"),
+    ("update", "UPDATE ty SET un = DEFAULT(nn) * 2, vc = DEFAULT WHERE id = 1", "ty"),
     ("update", "UPDATE emp SET dept_id = 9 ORDER BY salary DESC, id LIMIT 2", "emp"),
     ("update", "UPDATE dept SET id = id + 1 ORDER BY id DESC", "dept"),
     ("update", "UPDATE lg SET b = 'w' WHERE a = 1", "lg"),
@@ -333,6 +338,7 @@ WRITE_CASES = [
     ("update-error", "UPDATE emp SET name = NULL", "emp", 1048),
     ("update-error", "UPDATE ty SET nn = nn - 2", "ty", 3819),
     ("update-error", "UPDATE ty SET gen = 1", "ty", 3105),
+    ("update-error", "UPDATE emp SET name = DEFAULT", "emp", 1364),
     ("update-error", "UPDATE dept SET nosuch = 1", "dept", 1054),
     ("update-error", "UPDATE emp SET salary = 1 WHERE id IN (SELECT boss FROM emp)", "emp", 1093),
     ("update-error", "UPDATE emp e JOIN dept d ON d.id = e.dept_id SET e.salary = 1 LIMIT 1", "emp", 1221),
@@ -350,6 +356,7 @@ WRITE_CASES = [
     ("delete", "DELETE LOW_PRIORITY FROM dept WHERE id = 1", "dept"),
     ("delete", "DELETE QUICK FROM dept WHERE id = 1", "dept"),
     ("delete", ["DELETE IGNORE FROM pa WHERE id > 1", "SHOW WARNINGS"], "pa ch"),
+    ("delete", ["DELETE IGNORE pa FROM pa JOIN dept ON dept.id = pa.id", "SHOW WARNINGS"], "pa ch"),
     # multi-table DELETE
     ("delete-join", "DELETE e FROM emp e JOIN dept d ON d.id = e.dept_id WHERE d.name = 'Dev'", "emp dept"),
     ("delete-join", "DELETE emp, dept FROM emp JOIN dept ON dept.id = emp.dept_id WHERE dept.id = 1", "emp dept"),
@@ -384,29 +391,8 @@ WRITE_CASES = [
 # and do not fail the run. One that starts to match does: remove it here then,
 # so that the list stays true and the case guards the fix.
 KNOWN_GAPS = {
-    # wrong result
-    "SELECT a FROM lg EXCEPT ALL SELECT 1 ORDER BY 1":
-        "EXCEPT ALL removes every copy of a row, not one for each on the right",
-    # taken where MySQL refuses it
-    "INSERT INTO ty (gen) VALUES (1)": "a value for a generated column is ignored, not 3105",
-    "UPDATE ty SET gen = 1": "a value for a generated column is ignored, not 3105",
-    # another error code
-    "INSERT INTO ty (js) VALUES ('{')": "invalid JSON is 1366, not 3140",
-    # refused
-    "UPDATE emp SET salary = DEFAULT, hired = NULL WHERE id = 1": "SET col = DEFAULT in UPDATE",
-    "UPDATE ty SET nn = DEFAULT WHERE id = 1": "SET col = DEFAULT in UPDATE",
-    "UPDATE ty SET gen = DEFAULT, nn = 5 WHERE id = 1": "SET col = DEFAULT in UPDATE",
-    "INSERT INTO ty (vc, nn) VALUES ('d', DEFAULT), ('e', DEFAULT(nn) + 1)": "DEFAULT(col) in INSERT",
-    "INSERT INTO dept (id) VALUE (4), (5)": "VALUE for VALUES",
-    "DELETE LOW_PRIORITY FROM dept WHERE id = 1": "DELETE modifiers",
-    "DELETE QUICK FROM dept WHERE id = 1": "DELETE modifiers",
-    "DELETE IGNORE FROM pa WHERE id > 1; SHOW WARNINGS": "DELETE modifiers",
     "SELECT d.id, x.m FROM dept d, LATERAL (SELECT MAX(salary) m FROM emp WHERE dept_id = d.id) x ORDER BY d.id":
         "LATERAL",
     "SELECT d.id, x.id FROM dept d LEFT JOIN LATERAL (SELECT id FROM emp WHERE dept_id = d.id ORDER BY id LIMIT 1) x ON TRUE ORDER BY d.id":
         "LATERAL",
-    "SELECT SUM(CASE WHEN EXISTS (SELECT 1 FROM emp WHERE dept_id = d.id) THEN 1 ELSE 0 END) FROM dept d":
-        "a correlated subquery in an aggregate",
-    "SELECT d.id, e.id FROM { OJ dept d LEFT OUTER JOIN emp e ON e.dept_id = d.id } ORDER BY 1, 2":
-        "the ODBC join escape",
 }

@@ -68,13 +68,13 @@ judge fit before deploying.
 - `RANGE` frames with a number or an `INTERVAL`, and `GROUPS` frames (which
   MySQL refuses), are supported. Other gaps include scheduled
   events.
-- **A correlated subquery inside an aggregate expression** is not supported —
-  `SUM(CASE WHEN t.col IN (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`,
-  over one table or a join. It is refused while the statement is planned, so an
-  empty table and a full one answer the same way. An **uncorrelated** subquery
-  in the same position is supported: it is evaluated once, before any row is
-  read. Where the correlation is only a lookup, resolving the keys first and
-  binding them as a list is also one query instead of one per row.
+- **A correlated subquery inside an aggregate** of the select list is
+  supported since 1.14.2: `SUM(CASE WHEN EXISTS (SELECT ... WHERE s.k = t.k)
+  THEN 1 ELSE 0 END)`, over one table or a join. It runs once for each row,
+  where an uncorrelated one runs once; where the correlation is only a lookup,
+  a join is faster. Beside the aggregates, or in an aggregate that only
+  `HAVING` or `ORDER BY` has, it is refused while the statement is planned
+  (1235), so an empty table and a full one answer the same way.
 - `INSERT ... SET col = val, ...` (MySQL shorthand) is supported — it is
   rewritten to `INSERT ... (cols) VALUES (...)` before parsing, including
   `ON DUPLICATE KEY UPDATE` and a row alias (`SET a = 1 AS new`).

@@ -12,7 +12,9 @@
 //!   with the columns `column_0`, `column_1`, ...
 //! - `INSERT INTO t (WITH ...)`, whose parentheses the parser takes for a list
 //!   of columns;
-//! - `DELETE a.*, b.* FROM ...`, which is `DELETE a, b FROM ...`.
+//! - `DELETE a.*, b.* FROM ...`, which is `DELETE a, b FROM ...`;
+//! - `INSERT INTO t VALUE (...)`, which is `VALUES (...)`;
+//! - ODBC's `{OJ a LEFT JOIN b ON ...}`, which is the join in it.
 //!
 //! [`rewrite`] does what can be done to the text before the parse, and
 //! [`finish`] the rest to the tree.
@@ -112,9 +114,11 @@ fn may_have_forms(sql: &str) -> bool {
                 is("straight_join") || (word.len() > 9 && word[..4].eq_ignore_ascii_case(b"sql_"))
             }
             b'h' => is("high_priority"),
+            b'o' => is("oj") && sql[..start].trim_end().ends_with('{'),
             b'd' => is("distinctrow") || (is("delete") && sql.contains(".*")),
             b't' => is("table"),
             b'r' => is("row") && b.get(blank(i)) == Some(&b'('),
+            b'v' => is("value") && b.get(blank(i)) == Some(&b'('),
             b'w' => is("with") && sql[..start].trim_end().ends_with('('),
             b'p' => is("partition") && b.get(blank(i)) == Some(&b'('),
             _ => false,
@@ -449,6 +453,8 @@ pub(crate) fn rewrite(sql: &str) -> Result<Rewritten> {
     let mut table_at_top = 0;
     // `VALUES (...)`, whose rows are not to be written `ROW(...)`.
     let mut plain_rows = false;
+    // The `{OJ` that are open.
+    let mut escapes = 0;
     let mut i = 0;
     while i < text.tokens.len() {
         let after_dot = i > 0 && text.punct(i - 1, b'.');
@@ -473,6 +479,16 @@ pub(crate) fn rewrite(sql: &str) -> Result<Rewritten> {
             }
             SpanTok::Punct(b')') => {
                 open.pop();
+            }
+            SpanTok::Punct(b'{') if text.word(i + 1, "OJ") => {
+                let at = text.tokens[i].1.start..text.tokens[i + 1].1.end;
+                text.edits.push((at, String::new()));
+                escapes += 1;
+            }
+            SpanTok::Punct(b'}') if escapes > 0 => {
+                let at = text.tokens[i].1.clone();
+                text.edits.push((at, " ".into()));
+                escapes -= 1;
             }
             SpanTok::Word if !after_dot => {
                 if text.word(i, "SELECT") {
@@ -530,6 +546,20 @@ pub(crate) fn rewrite(sql: &str) -> Result<Rewritten> {
                     } else if text.punct(i + 1, b'(') && open.is_empty() {
                         plain_rows = true;
                     }
+                }
+                if inserts
+                    && !begun
+                    && open.is_empty()
+                    && text.word(i, "VALUE")
+                    && text.punct(i + 1, b'(')
+                    // The table, if not a keyword before its name.
+                    && !text.any_word(i - 1, &["INSERT", "REPLACE", "INTO", "IGNORE"])
+                    && !text.any_word(i - 1, &["LOW_PRIORITY", "HIGH_PRIORITY", "DELAYED"])
+                {
+                    let at = text.tokens[i].1.clone();
+                    text.edits.push((at, "VALUES".into()));
+                    begun = true;
+                    plain_rows = true;
                 }
                 if plain_rows
                     && open.is_empty()

@@ -741,6 +741,15 @@ programs, and with the privileges its plain form takes:
   CTE that reads the table written is 1093, as a subquery that does. Refused
   here and not in MySQL: a CTE with the name of the table written, as `WITH t
   AS (...) UPDATE db.t`.
+- **`c = DEFAULT` and `DEFAULT(c)`** in `UPDATE`, `ON DUPLICATE KEY UPDATE`
+  and, the second, `INSERT ... VALUES` (since 1.14.2). A column without a
+  default is 1364, one whose default is an expression 3773 for `DEFAULT(c)`.
+  Not yet: `DEFAULT(c)` in a `SELECT` or a `WHERE` (1235).
+- **`DELETE [LOW_PRIORITY] [QUICK] [IGNORE]`** (since 1.14.2). With `IGNORE` a
+  row that a foreign key refers to stays, with 1451 as a warning. The other
+  two change nothing.
+- **`INSERT INTO t VALUE (...)`** and ODBC's `{OJ a LEFT JOIN b ON ...}` (since
+  1.14.2).
 - **`SAVEPOINT` outside a transaction** does nothing, and `ROLLBACK TO` and
   `RELEASE` are 1305. With `autocommit = 0` it begins the transaction.
 - **`JSON_TABLE`** in `FROM`, with `NESTED PATH`, `FOR ORDINALITY`, `EXISTS
@@ -1494,9 +1503,9 @@ gaps:
   `*`, a query of no row) and at `PREPARE`; a column named twice is 1110; a
   generated column in an `INSERT ... SELECT` is 3105. A column list of a
   view, a derived table or a CTE of another length is 1353, and `CREATE VIEW
-  v (a, b)` takes a `*` and a `UNION`. Not yet: a value given to a generated
-  column by `INSERT ... VALUES` is ignored, where MySQL gives 3105 (`DEFAULT`
-  there is 1054, where MySQL takes it); `CREATE TABLE t (a INT, b INT) AS
+  v (a, b)` takes a `*` and a `UNION`. A value given to a generated column by
+  `INSERT ... VALUES` or `UPDATE` is 3105 since 1.14.2, where it was ignored;
+  `DEFAULT` is taken there. Not yet: `CREATE TABLE t (a INT, b INT) AS
   SELECT` with another number of columns than it declares is 1235, where
   MySQL adds the query's columns by name; a recursive CTE with a list of
   another length is 1353, where MySQL gives 1054.
