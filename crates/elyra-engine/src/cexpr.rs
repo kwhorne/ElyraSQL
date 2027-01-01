@@ -146,8 +146,8 @@ impl CExpr {
                     // A date column against a constant string that is not
                     // all a date: read once here, or left to the interpreter
                     // to refuse (1525) or, in a strict write, fail on.
-                    if !temporal_column_constant(&l, &mut r, schema)
-                        || !temporal_column_constant(&r, &mut l, schema)
+                    if !temporal_column_constant(&l, right, &mut r, schema)
+                        || !temporal_column_constant(&r, left, &mut l, schema)
                     {
                         return ast(expr);
                     }
@@ -302,7 +302,12 @@ fn integer_column_constant(column: &CExpr, constant: &Expr, compiled: &mut CExpr
 /// with MySQL's one 1292. `false` where the interpreter must answer: a
 /// string that is no date (1525), or a strict write, where the 1292 is an
 /// error.
-fn temporal_column_constant(column: &CExpr, compiled: &mut CExpr, schema: &Schema) -> bool {
+fn temporal_column_constant(
+    column: &CExpr,
+    constant: &Expr,
+    compiled: &mut CExpr,
+    schema: &Schema,
+) -> bool {
     use crate::convert::TemporalConstant;
     let CExpr::Col(index) = column else {
         return true;
@@ -320,8 +325,19 @@ fn temporal_column_constant(column: &CExpr, compiled: &mut CExpr, schema: &Schem
         // A number that is no date warns: the interpreter raises it.
         CExpr::Lit(
             number @ (Value::Int(_) | Value::UInt(_) | Value::Decimal(..) | Value::Float(_)),
-        ) => return number.read_datetime().is_some(),
-        _ => return true,
+        ) => {
+            let read = number.read_datetime().is_some();
+            // HAVING's aggregate compares as a number
+            // (`predicate::against_date_column`).
+            if read && !predicate::is_computed_column(&col.name) {
+                let value = std::mem::replace(number, Value::Null);
+                *number = predicate::number_as_date(value, datetime);
+            }
+            return read;
+        }
+        CExpr::Lit(_) => return true,
+        // `d = 20240228 + 1`: the interpreter reads the sum as a date.
+        _ => return !predicate::is_constant_number(constant),
     };
     match crate::convert::temporal_constant(text) {
         TemporalConstant::Whole => true,
@@ -394,6 +410,8 @@ fn compile_in_list(
             return ast(whole);
         }
     }
+    let dates = predicate::is_temporal_column(operand, schema)
+        && predicate::are_date_numbers(list, schema);
     let mut items = Vec::with_capacity(list.len());
     for item in list {
         let constant = predicate::is_constant(item);
@@ -419,6 +437,14 @@ fn compile_in_list(
             (Some(ty), Value::Text(_)) if constant => {
                 let number = text_as_number(ty, value);
                 (number.clone(), predicate::int_constant(number))
+            }
+            (Some(ty), _)
+                if dates && !predicate::column_of(operand, schema)
+                    .is_some_and(|c| predicate::is_computed_column(&c.name)) =>
+            {
+                let datetime = *ty == elyra_core::ColumnType::DateTime;
+                let date = predicate::number_as_date(value, datetime);
+                (date.clone(), date)
             }
             _ => (value, integer),
         };

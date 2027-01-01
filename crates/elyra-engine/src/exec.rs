@@ -17034,6 +17034,11 @@ fn numeric_rounding(original: &Value, coerced: &Value) -> Option<std::cmp::Order
     if !numeric_original {
         return None;
     }
+    // A date column compares a number as the date it writes.
+    if let Value::Date(_) | Value::DateTime(_) = coerced {
+        let datetime = matches!(coerced, Value::DateTime(_));
+        return coerced.compare(&predicate::number_as_date(original.clone(), datetime));
+    }
     coerced.compare(original)
 }
 
@@ -24949,7 +24954,16 @@ fn apply_having(
     // HAVING reads those expressions as their output columns, under names
     // of their own. It used to read them by output name, which two columns
     // can share (`t1.a`, `t2.a`): ambiguous, or the wrong one.
-    let name_of = |at: usize| format!("\u{1}having{at}");
+    // A column of a table keeps being one (`predicate::is_computed_column`).
+    let plain: std::collections::HashSet<usize> = positions
+        .iter()
+        .filter(|(_, e)| predicate::is_column_ref(e))
+        .map(|(at, _)| *at)
+        .collect();
+    let name_of = |at: usize| match plain.contains(&at) {
+        true => format!("\u{1}column{at}"),
+        false => format!("\u{1}having{at}"),
+    };
     let mut map: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     for (at, e) in &positions {
         map.entry(e.to_string()).or_insert(*at);
