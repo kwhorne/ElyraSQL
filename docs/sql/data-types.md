@@ -156,7 +156,14 @@ FROM docs;
 The aggregates `JSON_ARRAYAGG(x)` and `JSON_OBJECTAGG(key, value)` collect a
 group into a JSON array or object (see [Aggregation](aggregation.md#json_arrayagg-and-json_objectagg)).
 Errors carry MySQL's JSON error codes (3141 invalid JSON text, 3143 invalid
-path, 3146 a value that is not JSON, 3154, 3158, 3165).
+path, 3146 a value that is not JSON, 3149 a path to several values where one
+place is wanted, 3153, 3154, 3158, 3165).
+
+A path is `$` followed by `.key`, `."any key"`, `[n]`, `[last]` or `[last-n]`.
+Where several values can be read (`JSON_EXTRACT`, `->`, `->>`,
+`JSON_CONTAINS_PATH`, `JSON_LENGTH`, `JSON_SEARCH`, `JSON_VALUE`) it may also
+have `.*`, `[*]`, `[n to m]` and `**`; `JSON_EXTRACT` then gives the values it
+finds in an array.
 
 ```sql
 SELECT JSON_SET('{"a":1}', '$.a', 10, '$.b', 2);   -- {"a": 10, "b": 2}

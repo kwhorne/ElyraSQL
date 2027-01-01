@@ -961,9 +961,10 @@ gaps:
   RETURNING `FLOAT` is kept as `DOUBLE`. A path leg `[0]` on a value that is
   not an array is the value itself, as in MySQL. `JSON_CONTAINS_PATH` and
   `JSON_EXTRACT` with several paths work as in MySQL. `JSON_TABLE` is described
-  under [statement forms](#statement-forms). Not yet: `JSON_STORAGE_SIZE`, and
-  the `*` and `**` path wildcards outside `JSON_TABLE` (a path with one is
-  refused with 3143). JSON compares as in MySQL: two JSON values by
+  under [statement forms](#statement-forms). Since 1.14.2 every JSON function
+  takes the paths MySQL does: `[last]`, `[last-n]`, and where several values can
+  be read `.*`, `[*]`, `[n to m]` and `**`; one of those where a single place is
+  wanted is 3149. Not yet: `JSON_STORAGE_SIZE` and `JSON_SCHEMA_VALID`. JSON compares as in MySQL: two JSON values by
   value and type (`1` equals `1.0`, strings case-sensitively, null < number <
   string < object < array < boolean), which `ORDER BY`, `MIN`/`MAX`,
   `DISTINCT` and `GROUP BY` follow; and JSON against a non-JSON value in
@@ -1238,7 +1239,7 @@ gaps:
   The ODBC forms `{d '…'}`, `{t '…'}` and `{ts '…'}` are the same literals
   (since 1.13.38), but, as in MySQL, one that is no valid date or
   time is the string itself, not an error; `{fn f()}` and any other
-  `{name expr}` is `expr`. Not yet: `{oj …}` around a join.
+  `{name expr}` is `expr`. `{oj …}` around a join is the join (since 1.14.2).
 - **`COLLATION()`, `CHARSET()` and `COERCIBILITY()`** (since
   1.13.35) answer from the argument's type, as in MySQL, for columns,
   literals, operators and functions. Differences: a column's collation is
@@ -1265,7 +1266,10 @@ gaps:
 - **Dates and times as numbers** work as in MySQL (since 1.13.15): where a
   number is wanted, a DATE is `YYYYMMDD`, a DATETIME `YYYYMMDDHHMMSS` and a
   TIME `[-]HHMMSS` (a DECIMAL with a fraction of a second), so `d + 0`,
-  `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers.
+  `SUM(d)`, `CAST(d AS SIGNED)` and `d = 20240115` give MySQL's answers. A
+  constant number compared with a DATE or DATETIME column is read as the date
+  it writes (since 1.14.2), so that `d = 20240115` also holds for midnight of
+  that day in a DATETIME column, and `d > 20240115` is what comes after it.
 - **Date and time strings** are read as MySQL reads them (since 1.13.16) --
   in `CAST`, a date or time function's argument, a comparison, and a value
   written to a `DATE`, `DATETIME` or `TIME` column: any punctuation between
@@ -1419,10 +1423,8 @@ gaps:
   `SELECT NOW()` is `NOW()`, `DATABASE()` is `DATABASE()`, `USER()` is
   `USER()`, `1 || 0` is `1 || 0`. The same holds for a derived table, a view
   (`information_schema.columns` and `SHOW COLUMNS` too), `CREATE TABLE ...
-  AS SELECT` and a prepared statement. Not yet: the text is the parser's
-  rendering, not the query's own, so spacing and keyword case can differ
-  (`NOW( )` is `NOW()`, `CONCAT('a','b')` is `CONCAT('a', 'b')`, `x'41'` is
-  `X'41'`).
+  AS SELECT` and a prepared statement. Since 1.14.2 the text is the query's
+  own, with its spacing and case (`count( * )`).
 - **A bare name in `ORDER BY`, `GROUP BY` and `HAVING`** is the select-list
   item MySQL takes (since 1.13.34): `SELECT 'c', c FROM t ORDER BY c` sorts
   by the literal named `c`, which leaves the rows as read, as MySQL does; it

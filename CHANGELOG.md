@@ -23,9 +23,33 @@ All notable changes to ElyraSQL are documented here. The format is based on
   (SELECT ... WHERE s.k = t.k) THEN 1 ELSE 0 END)`, over one table or a join. It
   was 1235.
 - **`INSERT INTO t VALUE (...)`** and ODBC's `{OJ a LEFT JOIN b ON ...}`.
+- **Writing through views.** `INSERT`, `REPLACE`, `UPDATE` and `DELETE` write
+  through a view over one table, or over another such view, as in MySQL (it was
+  1146): with the view's column names, its `WHERE`, aliases, `ORDER BY` and
+  `LIMIT`, `INSERT ... SELECT`, `ON DUPLICATE KEY UPDATE` and prepared
+  statements. What cannot be written gives MySQL's 1288, 1348, 1395, 1423,
+  1443, 1471 or 3059. The rights of the view's definer apply to the table, or
+  the caller's for `SQL SECURITY INVOKER`. Not yet: writing one table of a join
+  view (1235).
+- **`WITH [CASCADED | LOCAL] CHECK OPTION`** is kept, enforced (1369) and shown
+  by `SHOW CREATE VIEW`; `information_schema.VIEWS` has the real
+  `CHECK_OPTION` and `IS_UPDATABLE`.
+- **`ALTER VIEW`**, with `ALGORITHM`, `DEFINER` and `SQL SECURITY`. A view's
+  `ALGORITHM` is kept and shown.
+- **JSON paths with `[last]`, `[last-n]`, `[n to m]`, `[*]`, `.*` and `**`** in
+  every JSON function; they were 3143 outside `JSON_TABLE`. Where one place is
+  wanted, as in `JSON_SET`, a path to several is 3149.
+- **`COMMIT` and `ROLLBACK AND CHAIN`** start the next transaction. The words
+  were ignored, so that what followed was committed by itself.
+- **Statements that tools send**: `SHOW DATABASES LIKE` and `WHERE`, `SHOW OPEN
+  TABLES`, `SHOW PROFILES`, `SET CHARACTER SET`, `DESC t c`, `EXPLAIN
+  FORMAT=TRADITIONAL`, and more forms of `SHOW` and `FLUSH`.
 
 ### Changed
 
+- **A column without an alias is named by the query's own text**, as in MySQL:
+  `SELECT count( * )` is `count( * )`, where it was `COUNT(*)`.
+- **`CREATE OR REPLACE VIEW` over a table is 1347**, as in MySQL. It was 1050.
 - **A value for a generated column is an error**, 3105 as in MySQL, in `INSERT
   ... VALUES` and `UPDATE`. It was ignored. `DEFAULT` is still taken.
 - **Invalid JSON written to a JSON column is 3140**, with what is wrong and
@@ -33,6 +57,15 @@ All notable changes to ElyraSQL are documented here. The format is based on
 
 ### Fixed
 
+- **`a = 1 || a = 2` was read as `a = (1 || a) = 2`** and found no rows, in
+  `SELECT`, `UPDATE` and `DELETE` alike. `||` now binds as loosely as `OR`, as
+  in MySQL, unless `PIPES_AS_CONCAT` is set. `a && b` was a syntax error.
+- **A DATETIME column compared with a number such as `20240229`** was compared
+  with that number, which is less than any date: `d = 20240229` found nothing,
+  and `d > 20240229` every row, in `DELETE` too. The number is read as a date.
+- **`JSON_SET` and the other functions that change a document** read a value
+  that is no array as an array of itself: `JSON_SET('1', '$[1]', 2)` is `[1,
+  2]`, where nothing changed. `JSON_REMOVE(doc, '$')` is 3153.
 - **`EXCEPT ALL` and `INTERSECT ALL` count the copies of a row.** `EXCEPT ALL`
   removed every copy of a row that was on the right once, and `INTERSECT ALL`
   kept every copy. Each row on the right now stands for one on the left.

@@ -60,6 +60,12 @@ SELECT_CASES = [
     # select list
     ("select", "SELECT 1 FROM DUAL"),
     ("select", "SELECT *, id + 1 FROM dept ORDER BY id"),
+    ("select", "SELECT id FROM emp WHERE id = 1 || id = 3 ORDER BY id"),
+    ("select", "SELECT id FROM emp WHERE id > 1 && id < 4 ORDER BY id"),
+    ("select", "SELECT id FROM emp WHERE hired = 20210601 || hired > 20230000 ORDER BY id"),
+    ("select", "SELECT x.d FROM (SELECT TIMESTAMP(hired) d FROM emp LIMIT 9) x WHERE x.d > 20210601 ORDER BY 1"),
+    ("json", "SELECT JSON_EXTRACT('{\"a\": [1, {\"b\": 2}], \"b\": 3}', '$**.b', '$.a[last]', '$.a[0 to 1]')"),
+    ("json", "SELECT JSON_SET('[1, 2]', '$[last]', 9), JSON_REMOVE('[1, 2, 3]', '$[last-1]'), JSON_VALUE('[5]', '$[*]')"),
     ("select", "SELECT e.*, d.name FROM emp e JOIN dept d ON d.id = e.dept_id ORDER BY e.id"),
     ("select", "SELECT ALL dept_id FROM emp ORDER BY id"),
     ("select", "SELECT DISTINCT dept_id, salary IS NULL FROM emp ORDER BY 1, 2"),
@@ -399,6 +405,9 @@ WRITE_CASES = [
     ("non-strict", ["SET sql_mode = ''", "UPDATE ty SET nn = NULL WHERE id = 1", "SHOW WARNINGS"], "ty"),
     ("non-strict", ["SET sql_mode = 'NO_AUTO_VALUE_ON_ZERO'", "INSERT INTO emp (id, name) VALUES (0, 'Zed')"], "emp"),
     # transactions around writes
+    ("trx", ["BEGIN", "DELETE FROM emp", "COMMIT AND CHAIN", "INSERT INTO dept (id) VALUES (4)", "ROLLBACK"], "emp dept"),
+    ("delete", "DELETE FROM emp WHERE id = 1 || id = 5", "emp"),
+    ("update", "UPDATE dept SET budget = 0 WHERE id = 1 || id = 2", "dept"),
     ("trx", ["BEGIN", "DELETE FROM emp", "INSERT INTO dept (id) VALUES (4)", "ROLLBACK"], "emp dept"),
     ("trx", ["BEGIN", "UPDATE dept SET budget = 1", "SAVEPOINT s", "DELETE FROM dept", "ROLLBACK TO s", "COMMIT"], "dept"),
     ("trx", ["BEGIN", "INSERT INTO pa VALUES (4)", "SELECT COUNT(*) FROM pa", "UPDATE pa SET id = 5 WHERE id = 4", "COMMIT"], "pa"),
